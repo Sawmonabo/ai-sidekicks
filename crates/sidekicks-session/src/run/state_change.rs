@@ -155,7 +155,7 @@ impl RunStateChange {
         )
     }
 
-    /// Makes a spent workflow account resumable on its next turn, retaining the reset boundary.
+    /// Park only rolling plan refusals. A workspace spending cap needs a person's decision.
     pub(crate) async fn park_spent_workflow(
         &mut self,
         pool: &DatabaseReadPool,
@@ -165,6 +165,8 @@ impl RunStateChange {
                 Some(RunFailureCause::PlanAllowanceExhausted {
                     provider_account_id,
                     credential_generation,
+                    workspace_role: None,
+                    limit_id,
                     reset_boundary,
                     ..
                 }),
@@ -191,6 +193,7 @@ impl RunStateChange {
                 cause: ProviderUsageLimitCause::PlanAllowanceExhausted,
                 provider_account_id: provider_account_id.clone(),
                 credential_generation: *credential_generation,
+                limit_id: limit_id.clone(),
                 reset_boundary: reset_boundary.clone(),
             });
             self.entry = RunStateEntry::Interrupted {

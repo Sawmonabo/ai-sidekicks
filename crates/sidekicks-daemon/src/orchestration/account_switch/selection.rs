@@ -207,21 +207,14 @@ impl AccountSwitch {
                 }
                 let publication = self.deps.accounts.publication().await;
                 if let Some(selection) = automatic {
-                    self.check_selection(selection, &publication).await?;
+                    let mark = self.commit_selection(selection, &publication).await?;
+                    return Ok(Some((mark, publication)));
                 }
                 let mark = self
                     .deps
                     .accounts
-                    .make_current(
-                        &account_id,
-                        &provider,
-                        guard.is_none(),
-                        automatic.map(|choice| (&choice.from, choice.to.credential_generation)),
-                    )
+                    .make_current(&account_id, &provider, guard.is_none(), None)
                     .await?;
-                if mark.is_none() && automatic.is_some() {
-                    return Err(HandlerError::Canceled);
-                }
                 if mark.is_none() && rechecked {
                     return Err(dead_target::sign_in_gone(&account, reason.take()));
                 }

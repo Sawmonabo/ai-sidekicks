@@ -10,7 +10,8 @@
 //! person has no Codex folder, a config read or a probe runs on the transient service shared on an
 //! empty folder of the daemon's own, made for the first of them and removed once that service
 //! stopped, so the read makes no folder of theirs while Codex's system and managed layers still
-//! apply.
+//! apply. Terminal identity requires a fresh service because a running one can retain
+//! the previous terminal login after a sign-in or sign-out elsewhere.
 
 use std::future::Future;
 use std::io;
@@ -32,10 +33,11 @@ use sidekicks_std::missing_entry::MissingEntry as _;
 use super::check_personal_folder;
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::registry::account_home_read::{HeldServiceOnHome, HomeHold};
-use crate::service::registry::transient::TRANSIENT_HOLDS;
+use crate::service::registry::transient::{TRANSIENT_HOLDS, TransientUse};
 use crate::service::registry::{CodexServiceRegistry, is_terminal_reach_home, personal_folder};
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
+use crate::transport::connection::CodexAppServerConnection;
 
 /// The folder under the daemon's data folder a read runs in while the person has no Codex folder.
 pub(crate) const CODEX_ABSENT_FOLDER_READ_FOLDER: &str = "codex-personal-read";
@@ -355,6 +357,39 @@ impl CodexServiceRegistry {
             identity,
             location: None,
         })
+    }
+
+    /// Ask a newly started Codex which login the terminal folder holds. Wait for any earlier
+    /// transient to retire, then bind the read to the same directory and connection throughout.
+    /// An absent profile stays absent. Refuse a changed selection or a failed provider read.
+    pub(crate) async fn read_terminal_identity<Answer>(
+        &self,
+        read: impl AsyncFnOnce(&CodexAppServerConnection) -> Result<Option<Answer>, DriverError>,
+    ) -> Result<Option<Answer>, DriverError> {
+        let guest = self.passive_guest().await?;
+        let mut folder = self.select_personal_folder(guest.as_ref()).await?;
+        if folder.original().is_none() {
+            return Ok(None);
+        }
+        let hold = TRANSIENT_HOLDS.acquire(folder.home.clone()).await;
+        let hold = self.settle_prior_transient(hold).await?;
+        let _selection = folder.selection(self, guest.as_deref()).await?;
+        let held = self.transient_service(
+            hold,
+            guest.as_ref().map(|guest| (guest, folder.source())),
+            TransientUse::Private,
+        )?;
+        let service = held.service();
+        service
+            .ensure_started(self.dependencies.startup_timeout)
+            .await?;
+        let connection = service.connection()?;
+        let reading = read(&connection).await?;
+        folder.verify(service, PersonalFolderRead::Config).await?;
+        if !Arc::ptr_eq(&connection, &service.connection()?) {
+            return Ok(None);
+        }
+        Ok(reading)
     }
 
     /// Hold the service for an import on the folder identified before startup.

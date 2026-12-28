@@ -6,7 +6,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::definition::binding::ProviderToken;
-use crate::provider::account::record::{CredentialGeneration, ProviderAccountId};
+use crate::provider::account::record::{
+    CredentialGeneration, PROVIDER_QUOTA_LIMIT_ID_MAX_LEN, ProviderAccountId,
+};
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use crate::provider::driver::usage_limit::ProviderUsageLimitResetBoundary;
@@ -99,6 +101,14 @@ pub enum RunFailureCause {
         provider_account_id: ProviderAccountId,
         /// The account's credential generation when the limit was met.
         credential_generation: CredentialGeneration,
+        /// The spent allowance's usage window ID, when the provider identified it.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FreeFormText<PROVIDER_QUOTA_LIMIT_ID_MAX_LEN>")]
+        limit_id: Option<FreeFormText<PROVIDER_QUOTA_LIMIT_ID_MAX_LEN>>,
         /// An explicit workspace usage limit. Absent for an ordinary plan limit.
         #[serde(
             default,

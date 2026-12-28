@@ -1,5 +1,6 @@
 //! Compare only current, unexpired readings the provider maps to the requested model.
 
+use std::collections::HashMap;
 use std::time::SystemTime;
 
 use sidekicks_contracts::machine::settings::AccountSwitchPolicy;
@@ -7,10 +8,13 @@ use sidekicks_contracts::provider::account::record::{
     ProviderAccountHealthState, ProviderAccountUsageWindow, ProviderAuthMode,
 };
 use sidekicks_contracts::provider::driver::usage_limit::ProviderUsageLimitSignal;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::account::observer::{OBSERVATION_INTERVAL, ProviderAccountObserver};
 use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::driver::contract::account::{ProviderObserveLegs, QuotaPeriod};
+
+use super::Refusal;
 
 pub(super) struct Readings<'a> {
     pub(super) legs: &'a dyn ProviderObserveLegs,
@@ -26,6 +30,9 @@ pub(super) struct Capacity {
     pub(super) threshold_at: Option<SystemTime>,
     pub(super) weekly_reset: Option<SystemTime>,
     oldest: Option<SystemTime>,
+    whole: Option<SystemTime>,
+    meters: Vec<(QuotaPeriod, String)>,
+    shared_periods: bool,
     spent: bool,
 }
 
@@ -59,25 +66,72 @@ impl Readings<'_> {
         Some(at)
     }
 
+    // Keep a scoped refusal even when its window is missing. Only the provider
+    // can say that the meter belongs to a different model.
+    fn applies(
+        &self,
+        account: &RegisteredAccount,
+        model: &str,
+        signal: &ProviderUsageLimitSignal,
+    ) -> bool {
+        if signal.provider_account_id != account.account_id
+            || signal.credential_generation != account.credential_generation
+        {
+            return false;
+        }
+        let Some(id) = &signal.limit_id else {
+            return true;
+        };
+        let label = self.windows.iter().find_map(|window| {
+            if window.account_id != account.account_id
+                || window.observed_credential_generation != account.credential_generation
+                || window.limit_id != *id
+            {
+                return None;
+            }
+            window.label.as_ref().map(|text| text.as_str())
+        });
+        self.legs.quota_applies(id.as_str(), label, model)
+    }
+
+    // Each relevant prior failure on the destination needs its own confirmation.
+    // The provider's permission to resume must also be newer than the last such failure.
+    pub(super) fn clears_prior(
+        &self,
+        account: &RegisteredAccount,
+        model: &str,
+        capacity: &Capacity,
+        recorded: &HashMap<RunId, Refusal>,
+        after: &mut Option<SystemTime>,
+    ) -> bool {
+        for refusal in recorded.values() {
+            if self.applies(account, model, &refusal.limit) {
+                if !capacity.restores(&refusal.limit, refusal.at, false) {
+                    return false;
+                }
+                *after = (*after).max(Some(refusal.at));
+            }
+        }
+        true
+    }
+
     // A whole reading identifies the meters applicable on this particular subscription.
     // A partial push cannot establish that a known model-specific limit is absent.
     pub(super) fn covers(
         &self,
         source: &RegisteredAccount,
-        destination: &RegisteredAccount,
+        destination: &Capacity,
+        distinct: bool,
         model: &str,
     ) -> bool {
-        if destination
-            .limits_read_at
-            .as_ref()
-            .and_then(|at| self.fresh(destination, at))
-            .is_some()
-        {
+        if destination.whole.is_some() && distinct {
             return true;
         }
         self.windows_for(source, model).all(|(window, period)| {
-            self.windows_for(destination, model)
-                .any(|(other, kind)| kind == period && window.limit_id == other.limit_id)
+            destination
+                .meters
+                .iter()
+                .any(|(kind, id)| *kind == period && id == window.limit_id.as_str())
         })
     }
 
@@ -85,14 +139,24 @@ impl Readings<'_> {
         if !authenticated(account) {
             return None;
         }
-        let mut capacity = Capacity::default();
+        let mut capacity = Capacity {
+            shared_periods: self.legs.shared_quota_periods(),
+            whole: account
+                .limits_read_at
+                .as_ref()
+                .and_then(|at| self.fresh(account, at)),
+            ..Capacity::default()
+        };
         for (window, period) in self.windows_for(account, model) {
-            let at = self.fresh(account, &window.observed_at)?;
+            let at = self.fresh(account, &self.observer.confirmed_at(window))?;
             let reset = window.resets_at.as_ref().and_then(instant);
             if reset.is_some_and(|reset| reset <= self.now) {
                 return None;
             }
             capacity.oldest = Some(capacity.oldest.map_or(at, |oldest| oldest.min(at)));
+            capacity
+                .meters
+                .push((period, window.limit_id.as_str().to_owned()));
             let threshold = match period {
                 QuotaPeriod::Short => self.policy.short_threshold.get(),
                 QuotaPeriod::Weekly => {
@@ -121,18 +185,48 @@ impl Capacity {
         !self.spent
     }
 
-    pub(super) fn confirms_reset(
+    pub(super) fn newer_than(&self, at: SystemTime) -> bool {
+        self.oldest.is_some_and(|oldest| oldest > at)
+    }
+
+    // A distinct subscription can have its own complete set of meters. Otherwise
+    // require the named meter, or both periods when a partial push gives no scope.
+    pub(super) fn restores(
         &self,
         limit: &ProviderUsageLimitSignal,
         failed_at: SystemTime,
+        distinct: bool,
     ) -> bool {
-        self.available()
-            && self.oldest.is_some_and(|observed| {
-                observed > failed_at
-                    && limit.reset_boundary.as_ref().is_none_or(|boundary| {
-                        instant(&boundary.resets_at).is_some_and(|reset| observed >= reset)
-                    })
-            })
+        let after_reset = |observed| {
+            observed > failed_at
+                && limit.reset_boundary.as_ref().is_none_or(|boundary| {
+                    instant(&boundary.resets_at).is_some_and(|reset| observed >= reset)
+                })
+        };
+        if !self.available() || !distinct && !self.oldest.is_some_and(after_reset) {
+            return false;
+        }
+        if distinct && self.whole.is_some() {
+            return true;
+        }
+        let matches = |id: &str| {
+            limit
+                .limit_id
+                .as_ref()
+                .is_none_or(|limit| id == limit.as_str())
+        };
+        if !self.meters.iter().any(|(_, id)| matches(id)) {
+            return false;
+        }
+        limit.limit_id.is_some() && !self.shared_periods
+            || self.whole.is_some_and(after_reset)
+            || [QuotaPeriod::Short, QuotaPeriod::Weekly]
+                .iter()
+                .all(|period| {
+                    self.meters
+                        .iter()
+                        .any(|(kind, id)| kind == period && matches(id))
+                })
     }
 }
 

@@ -252,6 +252,10 @@ impl ClaudeDeliveryStream {
         let Some(generation) = session.permission_mode().launch_generation(&account) else {
             return;
         };
+        let model = self
+            .dependencies
+            .usage_probe_models
+            .model_of(&account, generation);
         {
             let mut readings = session.lock();
             if let Some(lead) = lead
@@ -259,19 +263,17 @@ impl ClaudeDeliveryStream {
                     turn.run_id == lead.run_id && turn.binding_id == lead.binding_id
                 })
             {
-                readings
-                    .turn_readings
-                    .allowance
-                    .observe(members, &account, generation);
+                readings.turn_readings.allowance.observe(
+                    members,
+                    &account,
+                    generation,
+                    model.as_deref(),
+                );
             }
         }
         let Some(sink) = self.dependencies.usage.port() else {
             return;
         };
-        let model = self
-            .dependencies
-            .usage_probe_models
-            .model_of(&account, generation);
         let windows = read_claude_quota_windows(members, model.as_deref());
         if let Err(error) = sink
             .record_quota_windows(

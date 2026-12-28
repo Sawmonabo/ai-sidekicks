@@ -26,9 +26,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app_server_protocol::{
     ACCOUNT_RATE_LIMITS_UPDATED_METHOD, COLLAB_AGENT_TOOL_CALL_ITEM_TYPE, CONFIG_WARNING_METHOD,
-    ERROR_METHOD, ITEM_COMPLETED_METHOD, ITEM_STARTED_METHOD, SUB_AGENT_ACTIVITY_ITEM_TYPE,
-    THREAD_CLOSED_METHOD, THREAD_STARTED_METHOD, THREAD_STATUS_CHANGED_METHOD,
-    TURN_COMPLETED_METHOD, TURN_STARTED_METHOD,
+    ITEM_COMPLETED_METHOD, ITEM_STARTED_METHOD, SUB_AGENT_ACTIVITY_ITEM_TYPE, THREAD_CLOSED_METHOD,
+    THREAD_STARTED_METHOD, THREAD_STATUS_CHANGED_METHOD, TURN_STARTED_METHOD,
 };
 use crate::delivery::rows::{CODEX_SPAWN_AGENT_TOOL, CODEX_SPAWNED_ACTIVITY_KIND};
 use crate::event_normalizer::{CODEX_ITEM_METHOD_PREFIX, resolve_codex_frame_emission_route};
@@ -429,10 +428,13 @@ impl CodexService {
                     .running_turns
                     .observe_key(self, dial, thread, method, &params);
             }
-            usage = match method {
-                ERROR_METHOD | TURN_COMPLETED_METHOD => routing.rate_limits.usage_at_receipt(self),
-                _ => None,
-            };
+            usage = routing.rate_limits.usage_at_receipt(
+                self,
+                dial,
+                method,
+                thread_id.as_deref(),
+                &params,
+            );
             routing.running_turns.observe(method, &params);
             // Only reported here, once per connection, when the method is outside the table; the
             // session's frame handler reads the route itself.
@@ -556,7 +558,10 @@ impl CodexService {
                 Ok(update) => {
                     has_rate_limits_changed = routing.rate_limits.merge_update(self, &update);
                 }
-                Err(_unreadable) => return (FrameAudience::Nobody, false),
+                Err(_unreadable) => {
+                    routing.rate_limits.forget_attempt();
+                    return (FrameAudience::Nobody, false);
+                }
             }
         }
         (FrameAudience::Sessions(sessions), has_rate_limits_changed)

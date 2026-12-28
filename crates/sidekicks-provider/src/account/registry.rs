@@ -69,6 +69,7 @@ use crate::wsl::{GuestHome, prepare_home};
 mod distribution;
 mod health;
 pub mod publication;
+pub mod quota;
 pub(crate) mod read_hold;
 pub mod record;
 pub mod removal;
@@ -76,8 +77,9 @@ pub(super) mod tokens;
 
 /// The registry reads all accounts, a provider's accounts, one account, removal intents,
 /// waiting workflow runs, display label use and sealed token authorization.
-/// The observer also reads stored quotas, the read hold, resets and the last window-start turn.
-pub const PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY: usize = 11;
+/// The observer reads stored quotas, the read hold, resets and the last window-start turn.
+/// Automatic selections compare a snapshot of the participating accounts.
+pub const PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY: usize = 12;
 
 // The provider's first account becomes its current one; a later one leaves the mark where it is.
 static INSERT_ACCOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -543,15 +545,16 @@ impl ProviderAccountRegistry {
         account_id: &ProviderAccountId,
         provider: &ProviderId,
         defers_login_check: bool,
-        automatic: Option<(&RegisteredAccount, CredentialGeneration)>,
+        automatic: Option<(&RegisteredAccount, CredentialGeneration, quota::QuotaGuard)>,
     ) -> Result<Option<CurrentAccountMark>, ProviderAccountRegistryError> {
         let id = text_binding("@account_id", account_id.as_str());
         let refused = (!defers_login_check).then_some(<&'static str>::from(
             ProviderAccountHealthState::ReauthRequired,
         ));
         let mut statements = Vec::new();
-        if let Some((from, generation)) = automatic {
+        if let Some((from, generation, guard)) = automatic {
             statements.extend([
+                guard.statement(),
                 current_account_guard(&from.account_id, provider),
                 credential_guard(&from.account_id, from.credential_generation, true),
                 credential_guard(account_id, generation, true),

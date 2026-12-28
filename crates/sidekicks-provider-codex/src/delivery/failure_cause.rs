@@ -147,12 +147,14 @@ pub(crate) async fn read_codex_turn_failure_cause(
                     let provider_account_id = usage.payer.clone();
                     return Some(match &usage.limit {
                         CodexReportedLimit::Plan {
+                            limit_id,
                             workspace_role,
                             reset_boundary,
                         } => RunFailureCause::PlanAllowanceExhausted {
                             origin,
                             provider_account_id,
                             credential_generation,
+                            limit_id: limit_id.clone(),
                             workspace_role: *workspace_role,
                             reset_boundary: reset_boundary.clone(),
                         },
@@ -298,6 +300,12 @@ mod tests {
             origin: ProviderFailureOrigin::Value,
             provider_account_id: account("account-a"),
             credential_generation: generation(2),
+            limit_id: Some(
+                sidekicks_contracts::wire::text::FreeFormText::new(
+                    crate::usage_limit_signal::CODEX_DEFAULT_LIMIT_ID.to_owned(),
+                )
+                .unwrap(),
+            ),
             workspace_role: None,
             reset_boundary: Some(ProviderUsageLimitResetBoundary {
                 resets_at: serde_json::from_value::<WireInstant>(Value::from(resets_at)).unwrap(),

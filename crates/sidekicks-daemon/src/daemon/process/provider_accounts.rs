@@ -76,6 +76,7 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 use crate::daemon::machine_settings::account::{
     UpdateMaintenance, WakeAccess, account_maintenance,
 };
+use crate::daemon::machine_settings::file::MachineSettingsFile;
 use crate::daemon::process::start::error::DaemonStartError;
 use crate::daemon::process::stop::{DaemonStopFailure, end_start_tasks};
 use crate::ipc::handlers::provider_account::ProviderAccountMethodSources;
@@ -98,6 +99,8 @@ pub(crate) struct ProviderAccountPlaneStart<'start> {
     pub(crate) project_changes: watch::Receiver<()>,
     /// The settings all accounts follow.
     pub(crate) settings: watch::Receiver<MachineSettings>,
+    /// Serializes an automatic account mark with changes to its policy.
+    pub(crate) settings_file: Arc<MachineSettingsFile>,
     /// The daemon's one read pool.
     pub(crate) reads: Arc<DatabaseReadPool>,
     /// The daemon's one database writer.
@@ -238,6 +241,7 @@ pub(crate) async fn build_provider_account_plane(
         is_isolated,
         project_changes,
         settings,
+        settings_file,
         reads,
         writer,
         data_folder,
@@ -379,6 +383,7 @@ pub(crate) async fn build_provider_account_plane(
         })
         .with_automatic(
             settings,
+            settings_file,
             Arc::clone(&providers),
             observe_legs,
             clock,
@@ -665,7 +670,9 @@ fn follow_quota_event(
         let Some(RunFailureCause::PlanAllowanceExhausted {
             provider_account_id,
             credential_generation,
+            limit_id,
             reset_boundary,
+            workspace_role: None,
             ..
         }) = failed.failure_cause
         else {
@@ -675,6 +682,7 @@ fn follow_quota_event(
             cause: ProviderUsageLimitCause::PlanAllowanceExhausted,
             provider_account_id,
             credential_generation,
+            limit_id,
             reset_boundary,
         };
         (

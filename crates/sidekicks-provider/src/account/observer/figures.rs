@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
+use rusqlite::types::Value;
 use sidekicks_contracts::event::usage::UsageRateLimitUpdatedPayload;
 use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, PROVIDER_QUOTA_DEFAULT_LIMIT_ID, ProviderAccountId,
@@ -25,21 +26,21 @@ use crate::account::usage_turns::credential_generation_binding;
 use crate::driver::contract::account::ProviderAccountFigures;
 use crate::port::usage_sink::{QuotaCoverage, QuotaCredential, QuotaReport};
 
-// A plan-only reading says nothing about the login. Once a reading identifies a person
-// or workspace, never fill its missing fields from a previous identity.
+// A partial reading can supply an initial hint. It must never erase a prior identity
+// or combine fields from different provider replies.
 static RECORD_READ_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE provider_accounts
      SET limits_read_at = COALESCE(@read_at, limits_read_at),
          token_check_read_at = @token_read_at,
          token_check_pending_at = NULL,
-         observed_account_email = CASE WHEN @email IS NOT NULL OR @org_id IS NOT NULL
-                                       THEN @email ELSE observed_account_email END,
+         observed_account_email = CASE WHEN @replace_identity THEN @email
+                                       ELSE observed_account_email END,
          observed_account_plan = COALESCE(@plan, observed_account_plan),
-         observed_account_org_id = CASE WHEN @email IS NOT NULL OR @org_id IS NOT NULL
-                                        THEN @org_id ELSE observed_account_org_id END,
-         observed_account_org_name = CASE WHEN @email IS NOT NULL OR @org_id IS NOT NULL
-                                          THEN @org_name ELSE observed_account_org_name END,
+         observed_account_org_id = CASE WHEN @replace_identity THEN @org_id
+                                        ELSE observed_account_org_id END,
+         observed_account_org_name = CASE WHEN @replace_identity THEN @org_name
+                                          ELSE observed_account_org_name END,
          last_refresh_observed_at = COALESCE(@refreshed_at, last_refresh_observed_at),
          updated_at = {DATABASE_NOW_SQL}
    WHERE account_id = @account_id AND credential_generation = @generation AND removal_intent = 0"
@@ -99,10 +100,18 @@ impl ObserverShared {
         if let Some(recorded) = recorded {
             recorded();
         }
-        let mut bindings = figures.identity.bindings();
+        let previous = &account.observed_identity;
+        let identity = &figures.identity;
+        let replace_identity = (previous.email.is_none() && previous.org_id.is_none())
+            || (identity.email.is_some() && identity.org_id.is_some());
+        let mut bindings = identity.bindings();
         bindings.extend([
             text_binding("@account_id", account.account_id.as_str()),
             credential_generation_binding("@generation", generation),
+            (
+                Cow::Borrowed("@replace_identity"),
+                Value::Integer(i64::from(replace_identity)),
+            ),
             // A sparse read says nothing about windows the provider omitted.
             nullable_text_binding(
                 "@read_at",
@@ -124,7 +133,7 @@ impl ObserverShared {
             .map_err(refusal_or_failure)?;
         if coverage.replaces_set() {
             let _publication = self.registry.publication().await;
-            self.publish_windows(&account.account_id, None).await?;
+            self.publish_windows(&account.account_id, |_| true).await?;
         }
         Ok(())
     }
@@ -150,7 +159,9 @@ impl ObserverShared {
         }
         // An unrelated display read failure must not leave a redundant start authorized.
         let armed = self.arm_windows(&account).await;
-        let published = self.publish_windows(id, Some(updated)).await;
+        let published = self
+            .publish_windows(id, |window| matches_push(window, updated))
+            .await;
         drop(publication);
         Arc::clone(self).spawn_wake_update();
         if let Err(error) = published {
@@ -162,10 +173,12 @@ impl ObserverShared {
         armed.map(drop)
     }
 
-    async fn publish_windows(
+    /// Publish selected committed windows under the account publication lock.
+    /// Fails when the stored windows cannot be read.
+    pub(super) async fn publish_windows(
         &self,
         id: &ProviderAccountId,
-        pushed: Option<&UsageRateLimitUpdatedPayload>,
+        mut include: impl FnMut(&ProviderAccountUsageWindow) -> bool,
     ) -> Result<(), ProviderAccountRegistryError> {
         let account_id = id.clone();
         let windows = self
@@ -176,7 +189,7 @@ impl ObserverShared {
             })
             .await?;
         for window in windows {
-            if pushed.is_some_and(|updated| !matches_push(&window, updated)) {
+            if !include(&window) {
                 continue;
             }
             self.publisher

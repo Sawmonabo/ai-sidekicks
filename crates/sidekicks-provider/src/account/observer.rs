@@ -38,6 +38,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::WallClock;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::{ScheduleError, Scheduler};
@@ -46,6 +47,7 @@ use sidekicks_store::database::writer::DatabaseWriter;
 
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::home_lock::{AccountHomeActEnded, AccountHomeFlights, AccountHomeLock};
+use crate::account::observer::confirmations::AccountMemory;
 use crate::account::observer::schedule::ObservationSchedule;
 use crate::account::observer::window_start::schedule::WindowSchedule;
 use crate::account::registry::{
@@ -64,6 +66,7 @@ use crate::driver::ports::RequestHeldListener;
 use crate::driver::{AccountFoldersError, ProviderAccountReader};
 use crate::port::usage_sink::UsageSink;
 
+mod confirmations;
 mod figures;
 mod ladder;
 mod reading;
@@ -77,6 +80,7 @@ mod window_start;
 pub mod window_store;
 
 pub use crate::account::registry::read_hold::query_read_hold;
+pub use ladder::{UsageReadGate, UsageReadOutcome};
 pub use schedule::OBSERVATION_INTERVAL;
 
 /// The deadline for an account status or limits read, including a window-start turn.
@@ -212,15 +216,6 @@ enum ReadAsker {
     Switch,
 }
 
-// What the observer remembers of an account between reads.
-#[derive(Default)]
-struct AccountMemory {
-    generation: Option<CredentialGeneration>,
-    last: Option<AccountReading>,
-    failed_at: Option<(CredentialGeneration, WireInstant)>,
-    unanswered_in_a_row: u32,
-}
-
 type ClosedWindow = (RegisteredAccount, Arc<dyn ProviderWindowTurnLegs>);
 // Timer changes belong to the read. Only a waiting caller can request a subsequent turn.
 type SharedReading =
@@ -272,6 +267,7 @@ struct ObserverShared {
     accounts_in_flight: Arc<AccountsInFlight>,
     scheduler: Arc<Scheduler>,
     wall_clock: Arc<dyn WallClock>,
+    usage_reads: KeyedLock<ProviderAccountId>,
     reads: AccountHomeFlights<SharedReading>,
     window_starts: AccountHomeFlights<SharedWindowStart>,
     accounts: Mutex<HashMap<ProviderAccountId, AccountMemory>>,
@@ -324,6 +320,7 @@ impl ProviderAccountObserver {
                 accounts_in_flight: deps.accounts_in_flight,
                 scheduler: Arc::clone(&deps.scheduler),
                 wall_clock: deps.wall_clock,
+                usage_reads: KeyedLock::new(),
                 reads: AccountHomeFlights::new(Arc::clone(&deps.home_lock)),
                 window_starts: AccountHomeFlights::new(deps.home_lock),
                 accounts: Mutex::default(),
@@ -340,6 +337,7 @@ impl ProviderAccountObserver {
                 wake_watch: Mutex::default(),
             }
         });
+        UsageReadGate::attach(&shared);
         Self { shared }
     }
 
@@ -760,12 +758,7 @@ impl ObserverShared {
             ),
             Some(ProviderObservation::OutOfScope) => (None, 0),
             Some(ProviderObservation::Throttled { retry_after }) => {
-                // The first refusal can leave health unchanged. Withdraw the affected
-                // wakes here even if the caller no longer waits for this home flight.
-                let _publication = self.registry.publication().await;
-                let hold = ladder::climb(&self.registry, account, now, *retry_after).await?;
-                self.windows.apply_hold(account_id, &hold);
-                Arc::clone(self).spawn_wake_update();
+                let hold = self.throttle_usage(account, now, *retry_after).await?;
                 let in_a_row = (unanswered_before + 1).max(hold.rung);
                 (indeterminate_after(in_a_row), in_a_row)
             }

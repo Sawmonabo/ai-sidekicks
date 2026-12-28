@@ -41,14 +41,13 @@ use crate::account::token_refresh::{CodexRenewalFlights, CodexTokenRenewer};
 use crate::rate_limits::CodexRateLimitFiling;
 use crate::service::home::{CodexHomeKind, CodexServiceHome};
 use crate::service::registry::CodexServiceRegistry;
-use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexServiceDependencies;
 
 pub(crate) mod api_key;
 pub(crate) mod auth_file;
 mod cloud;
 pub(super) mod helper_mode;
-mod limits;
+pub(crate) mod limits;
 pub(crate) mod login;
 pub(crate) mod memory;
 mod sign_in;
@@ -257,31 +256,23 @@ impl ProviderObserveLegs for CodexAccountLegs {
         &self,
     ) -> BoxFuture<'_, Result<Option<ObservedAccountIdentity>, DriverError>> {
         async move {
-            let guest = self.registry.passive_guest().await?;
-            let mut folder = self.registry.select_personal_folder(guest.as_ref()).await?;
-            if folder.original().is_none() {
-                return Ok(None);
-            }
-            // Keep the folder and connection that supplied the reading. An absent or
-            // replaced terminal home must never identify the app's own service.
-            let _selection = folder.selection(&self.registry, guest.as_deref()).await?;
-            let purpose = PersonalFolderRead::Config;
-            let held = self
+            let reading = self
                 .registry
-                .hold_selected_personal_service(guest.as_ref(), purpose, &folder)
+                .read_terminal_identity(sign_in::read_signed_in_mode)
                 .await?;
-            let service = held.service();
-            let connection = service.connection()?;
-            let reading = sign_in::read_signed_in_mode(&connection).await?;
-            folder.verify(service, purpose).await?;
-            if !Arc::ptr_eq(&connection, &service.connection()?) {
-                return Ok(None);
-            }
             Ok(reading.and_then(|(mode, identity)| {
                 (mode == ProviderAuthMode::OauthSubscription).then_some(identity)
             }))
         }
         .boxed()
+    }
+
+    fn shared_quota_periods(&self) -> bool {
+        true
+    }
+
+    fn quota_applies(&self, limit_id: &str, label: Option<&str>, model: &str) -> bool {
+        limits::quota_applies(limit_id, label, model)
     }
 
     fn quota_period(

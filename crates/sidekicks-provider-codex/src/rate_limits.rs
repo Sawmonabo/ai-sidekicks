@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::SystemTime;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -20,6 +21,7 @@ use sidekicks_contracts::provider::account::record::{
 use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::account::observer::UsageReadGate;
 use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::port::run_host::{
@@ -50,16 +52,17 @@ use crate::session::errors::CodexError;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 use crate::session::state::CodexSessionRecord;
 use crate::transport::connection::{
-    CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, CodexRequests, read_codex_object,
+    CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, CodexRequests,
 };
 use crate::usage_limit_signal::{
-    CodexRateLimitObservation, codex_epoch_seconds_to_wire_instant, observe_codex_rate_limit_read,
+    CodexRateLimitObservation, codex_epoch_seconds_to_wire_instant,
     observe_codex_rate_limit_windows, read_codex_epoch_seconds,
 };
 
 mod answers;
 pub(crate) mod live;
 mod notice;
+pub(crate) mod reading;
 
 /// Sequence read dispatches and push receipts across connection readers. A filing
 /// task may run long after another service has replaced that account's windows.
@@ -273,6 +276,7 @@ pub(crate) struct CodexRateLimitFiling {
 struct FiledRateLimits {
     accounts: HashMap<ProviderAccountId, FiledAccountLimits>,
     is_unfiled_reading_logged: bool,
+    gate: Option<UsageReadGate>,
 }
 
 // Identical numbers on a replacement credential are still a new reading.
@@ -292,6 +296,7 @@ struct WholeRead {
     credential: Arc<CatalogCredential>,
     sent: u64,
     orders: Vec<u64>,
+    ordinary_allowed: Option<SystemTime>,
 }
 
 #[derive(Clone)]
@@ -317,6 +322,14 @@ impl FiledRateLimits {
 }
 
 impl QuotaFiling for CodexRateLimitFiling {
+    fn watch_reads(&self, gate: UsageReadGate) {
+        lock(&self.filed).gate = Some(gate);
+    }
+
+    fn requires_usage_permission(&self) -> bool {
+        true
+    }
+
     fn track_read(&self, account: &ProviderAccountId) -> Arc<dyn Send + Sync> {
         let receipt = Arc::new(OnceLock::new());
         lock(&self.filed)
@@ -337,6 +350,7 @@ impl QuotaFiling for CodexRateLimitFiling {
             let hold = self.filings.acquire(account.clone()).await;
             let mut accepted = Vec::new();
             let mut sent = None;
+            let mut grant = None;
             if let Some(prior) = lock(&self.filed).accounts.get_mut(&account)
                 && let Some(receipt) = prior.whole.upgrade()
                 && let Some(whole) = receipt.get()
@@ -344,6 +358,9 @@ impl QuotaFiling for CodexRateLimitFiling {
                 && whole.credential.matches_generation(observed_generation)
             {
                 sent = Some(whole.sent);
+                if let Some(at) = whole.ordinary_allowed {
+                    grant = Some((Arc::clone(&whole.credential), at));
+                }
                 accepted.extend(
                     windows
                         .iter()
@@ -376,6 +393,9 @@ impl QuotaFiling for CodexRateLimitFiling {
                     {
                         prior.windows = accepted;
                         prior.boundary = sent;
+                    }
+                    if let (Some(ticket), Some((login, at))) = (sent, grant) {
+                        self.record_permission(&account, &login, ticket, at);
                     }
                     drop(hold);
                 }),
@@ -410,24 +430,6 @@ fn rate_limit_params(thread_id: Option<String>) -> GetAccountRateLimitsParams {
         supports_luna_reserve: None,
         thread_id,
     }
-}
-
-/// Ask the loaded thread's provider about its current allowance. This reading does not
-/// replace the account-wide service readings, which can belong to a different provider.
-pub(crate) async fn thread_rate_limits(
-    connection: &CodexAppServerConnection,
-    thread_id: &str,
-) -> Option<CodexRateLimitObservation> {
-    let reply = connection
-        .request_within(
-            ACCOUNT_RATE_LIMITS_READ_METHOD,
-            &rate_limit_params(Some(thread_id.to_owned())),
-            CODEX_ACCOUNT_READ_TIMEOUT,
-        )
-        .await
-        .ok()?;
-    let limits = read_codex_object(reply.get())?;
-    Some(observe_codex_rate_limit_read(&limits))
 }
 
 /// Codex can omit the workspace. An explicit mismatch must not replace either
@@ -507,8 +509,28 @@ impl CodexRateLimitFiling {
         service: &CodexService,
     ) -> Result<CodexRateLimitRead, CodexError> {
         let connection = service.connection()?;
-        self.read_for_account(service, (&connection).into(), None, false)
-            .await
+        let account = service.provider_account_id();
+        let current = || {
+            if service.provider_account_id() == account
+                && service
+                    .connection()
+                    .is_ok_and(|dial| Arc::ptr_eq(&dial, &connection))
+            {
+                Ok(())
+            } else {
+                Err(CodexError::Transport {
+                    detail: "The Codex usage login changed.".to_owned(),
+                    cause: None,
+                })
+            }
+        };
+        self.read_for_account(
+            service,
+            CodexRequests::checked(&connection, &current),
+            None,
+            false,
+        )
+        .await
     }
 
     /// Request the separate credit lookup only for the person's explicit list.
@@ -520,7 +542,11 @@ impl CodexRateLimitFiling {
         workspace: Option<&str>,
         credit_details: bool,
     ) -> Result<CodexRateLimitRead, CodexError> {
-        let (ticket, read) = Self::request(service, requests, workspace, credit_details).await?;
+        let (ticket, read) = self
+            .supplementary(service, async || {
+                Self::request(service, requests, workspace, credit_details).await
+            })
+            .await?;
         self.file(service, Some(ticket)).await;
         Ok(read)
     }
@@ -592,6 +618,7 @@ impl CodexRateLimitFiling {
                     credential,
                     sent: ticket,
                     orders,
+                    ordinary_allowed: reading.ordinary_allowed,
                 })
                 .is_err()
             {
@@ -607,7 +634,7 @@ impl CodexRateLimitFiling {
         requests: CodexRequests<'_>,
         workspace: Option<&str>,
         params: GetAccountRateLimitsParams,
-    ) -> Result<(u64, Box<serde_json::value::RawValue>), CodexError> {
+    ) -> Result<(u64, Value), CodexError> {
         let (order, hook) = service.rate_limit_read_hook(workspace.map(str::to_owned));
         let reply = requests
             .on_queued(&|| order.queued())?
@@ -617,7 +644,7 @@ impl CodexRateLimitFiling {
             detail: "The Codex usage reply has no matching dispatch.".to_owned(),
             cause: None,
         })?;
-        Ok((ticket, reply))
+        Ok((ticket, reading::decode_reply(reply.get())?))
     }
 
     // Sends the read on `service` and reads its reply, keeping its readings at the answer's place.
@@ -632,13 +659,6 @@ impl CodexRateLimitFiling {
             params.exclude_reset_credit_details = None;
         }
         let (ticket, reply) = Self::send(service, requests, workspace, params).await?;
-        let reply: Value =
-            serde_json::from_str(reply.get()).map_err(|error| CodexError::Transport {
-                detail: "The Codex app-server \"account/rateLimits/read\" response could not be \
-                         read."
-                    .to_owned(),
-                cause: Some(Box::new(error)),
-            })?;
         if !matches_workspace(&reply, workspace) {
             return Err(CodexError::Transport {
                 detail: "The Codex usage reading belongs to another workspace.".to_owned(),
@@ -662,6 +682,25 @@ impl CodexRateLimitFiling {
         Ok((ticket, read))
     }
 
+    fn record_permission(
+        &self,
+        account: &ProviderAccountId,
+        login: &Arc<CatalogCredential>,
+        ticket: u64,
+        at: SystemTime,
+    ) {
+        let gate = lock(&self.filed).gate.clone();
+        if let (Some(gate), Some(generation)) = (gate, login.generation()) {
+            let login = Arc::clone(login);
+            gate.allow_ordinary_usage(
+                account,
+                generation,
+                at,
+                Box::new(move || login.admits_ordinary_usage(ticket)),
+            );
+        }
+    }
+
     /// File the windows of this authenticated read, or only the slots actually pushed
     /// when there is no read ticket. A failed write leaves them eligible for another report.
     pub(crate) async fn file(&self, service: &CodexService, ticket: Option<u64>) {
@@ -678,7 +717,7 @@ impl CodexRateLimitFiling {
         };
         // Held through the recording, so a reading one clone is recording is not recorded again
         // by another, and one taken earlier is not recorded after it.
-        let _filing = self.filings.acquire(provider_account_id.clone()).await;
+        let filing = self.filings.acquire(provider_account_id.clone()).await;
         let Some(reading) = service.take_rate_limit_filing(&provider_account_id, ticket) else {
             return;
         };
@@ -691,6 +730,7 @@ impl CodexRateLimitFiling {
         };
         let login = Arc::downgrade(credential);
         let mut changed = Vec::new();
+        let mut confirmed = Vec::new();
         {
             let mut filed = lock(&self.filed);
             let prior = filed.for_login(provider_account_id.clone(), login.clone());
@@ -710,29 +750,34 @@ impl CodexRateLimitFiling {
                     if row.window == window {
                         // A newer identical push still survives an outstanding whole read.
                         row.order = order;
+                        confirmed.push(window);
                         continue;
                     }
                 }
                 changed.push(FiledWindow { window, order });
             }
         }
-        if changed.is_empty() {
+        if changed.is_empty() && confirmed.is_empty() {
             return;
         }
         let source = Arc::clone(credential);
-        let recorded = usage
-            .record_quota_windows(
-                DESCRIPTOR.provider_id(),
-                provider_account_id.clone(),
-                QuotaReport {
-                    credential: QuotaCredential::Login(Box::new(move |generation| {
-                        source.matches_generation(generation)
-                    })),
-                    coverage: QuotaCoverage::Sparse,
-                    windows: changed.iter().map(|row| row.window.clone()).collect(),
-                },
-            )
-            .await;
+        let recorded = if changed.is_empty() {
+            Ok(())
+        } else {
+            usage
+                .record_quota_windows(
+                    DESCRIPTOR.provider_id(),
+                    provider_account_id.clone(),
+                    QuotaReport {
+                        credential: QuotaCredential::Login(Box::new(move |generation| {
+                            source.matches_generation(generation)
+                        })),
+                        coverage: QuotaCoverage::Sparse,
+                        windows: changed.iter().map(|row| row.window.clone()).collect(),
+                    },
+                )
+                .await
+        };
         if let Err(error) = &recorded {
             tracing::warn!(
                 error = &**error as &(dyn std::error::Error + 'static),
@@ -742,13 +787,28 @@ impl CodexRateLimitFiling {
         // A service may already have switched after a successful filing. The original
         // login still owns that order on the other services using this account.
         if recorded.is_ok() && credential.available(service, &provider_account_id) {
-            let mut filed = lock(&self.filed);
-            let prior = filed.for_login(provider_account_id, login);
-            for update in changed {
-                prior
-                    .windows
-                    .retain(|row| !same_window(&row.window, &update.window));
-                prior.windows.push(update);
+            let gate = {
+                let mut filed = lock(&self.filed);
+                let prior = filed.for_login(provider_account_id.clone(), login);
+                for update in changed {
+                    prior
+                        .windows
+                        .retain(|row| !same_window(&row.window, &update.window));
+                    prior.windows.push(update);
+                }
+                filed.gate.clone()
+            };
+            let grant = ticket.zip(reading.ordinary_allowed);
+            if let Some((ticket, at)) = grant {
+                self.record_permission(&provider_account_id, credential, ticket, at);
+            }
+            if (grant.is_some() || !confirmed.is_empty())
+                && let (Some(gate), Some(generation)) = (gate, credential.generation())
+            {
+                gate.confirm(&provider_account_id, generation, confirmed);
+                drop(filing);
+                gate.publish_confirmation(&provider_account_id, generation)
+                    .await;
             }
         }
     }

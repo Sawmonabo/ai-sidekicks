@@ -54,7 +54,58 @@ enum SamplingKind {
     Unknown,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestError {
+    turn_id: String,
+    will_retry: bool,
+    error: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct Completion {
+    turn: CompletedTurn,
+}
+
+#[derive(Deserialize)]
+struct CompletedTurn {
+    id: String,
+    status: Option<String>,
+    error: Option<Value>,
+}
+
 impl CodexRequestAttempt {
+    /// Only a final error for this attempt's turn can settle it. An unrelated
+    /// frame or a retry leaves the caller waiting for an outcome.
+    pub(in crate::service) fn final_error_matches(
+        &self,
+        method: &str,
+        params: &RawValue,
+        matches: impl FnOnce(Option<&Value>) -> bool,
+    ) -> Option<bool> {
+        let error = match method {
+            ERROR_METHOD => {
+                let frame = read_codex_object::<RequestError>(params.get())?;
+                if frame.turn_id != self.turn_id || frame.will_retry {
+                    return None;
+                }
+                frame.error
+            }
+            TURN_COMPLETED_METHOD => {
+                let turn = read_codex_object::<Completion>(params.get())?.turn;
+                if turn.id != self.turn_id {
+                    return None;
+                }
+                if turn.status.as_deref() != Some("failed") {
+                    return Some(false);
+                }
+                turn.error
+            }
+            _ => return None,
+        };
+        Some(matches(error.as_ref()))
+    }
+
     // Background compaction can overlap and outlive a turn. Its errors cannot be paired
     // with that turn's terminal status.
     fn has_turn_outcome(&self) -> bool {
@@ -113,6 +164,8 @@ struct Admission {
     owner: Arc<()>,
     waiting: usize,
     active: bool,
+    // A quota push is unthreaded. Overlapping attempts lose the right to claim it.
+    sole_dial: Option<u64>,
     payer: Option<ProviderAccountId>,
 }
 
@@ -241,6 +294,41 @@ impl CodexRunningTurns {
     fn model_provider(&self, service: &CodexService, thread: &str) -> Option<&str> {
         let (dial, provider) = self.provider_dials.get(thread)?;
         service.is_routed_dial(*dial).then_some(provider.as_str())
+    }
+
+    // Quota pushes lack a thread ID. Only a single foreground attempt on the
+    // same dial can claim one. Loaded, idle conversations do not interfere.
+    fn queue_attempt(
+        &mut self,
+        service: &CodexService,
+        attempt: &CodexRequestAttempt,
+        origin: Option<&CodexProxy>,
+        uncontested: bool,
+    ) -> Arc<()> {
+        self.mark_observed(&attempt.thread_id, &attempt.turn_id);
+        let sole_dial = if uncontested
+            && self.attempts.is_empty()
+            && self.unobserved.is_empty()
+            && self.adopting.is_empty()
+            && attempt.has_turn_outcome()
+            && origin.is_some_and(CodexProxy::is_connected)
+            && self.model_provider(service, &attempt.thread_id) == Some(OPENAI_PROVIDER_ID)
+        {
+            self.provider_dials
+                .get(&attempt.thread_id)
+                .map(|(dial, _)| *dial)
+        } else {
+            for other in self.attempts.values_mut() {
+                other.sole_dial = None;
+            }
+            None
+        };
+        let admission = self.attempts.entry(attempt.clone()).or_default();
+        admission.sole_dial = sole_dial;
+        admission.waiting += 1;
+        let owner = Arc::clone(&admission.owner);
+        self.publish();
+        owner
     }
 
     /// Keep first-request evidence ordered with the turn's admission, retries and release.
@@ -485,7 +573,12 @@ impl CodexService {
             let held = {
                 let mut routing = self.lock_routing();
                 if first {
-                    routing.rate_limits.threads.loaded(&attempt.thread_id);
+                    let uncontested = routing.rate_limits.begin_attempt(attempt);
+                    parked.owner =
+                        routing
+                            .running_turns
+                            .queue_attempt(self, attempt, origin, uncontested);
+                    first = false;
                 }
                 // A failed binding write leaves only its own conversation parked. Its
                 // helpers use the same queue, and a correcting login can still proceed.
@@ -497,14 +590,6 @@ impl CodexService {
                     Some(held)
                 });
                 let turns = &mut routing.running_turns;
-                if first {
-                    turns.mark_observed(&attempt.thread_id, &attempt.turn_id);
-                    let admission = turns.attempts.entry(attempt.clone()).or_default();
-                    admission.waiting += 1;
-                    parked.owner = Arc::clone(&admission.owner);
-                    turns.publish();
-                    first = false;
-                }
                 let Some(admission) = turns.attempts.get_mut(attempt) else {
                     return false;
                 };
@@ -599,12 +684,29 @@ impl CodexService {
         origin: Option<&CodexProxy>,
         outcome: RequestOutcome,
     ) {
-        let turns = &mut self.lock_routing().running_turns;
+        let mut routing = self.lock_routing();
+        let CodexServiceRouting {
+            running_turns: turns,
+            rate_limits,
+            ..
+        } = &mut *routing;
+        rate_limits.forget_attempt();
         turns.mark_observed(&attempt.thread_id, &attempt.turn_id);
         if let Some(admission) = turns.attempts.remove(attempt)
             && admission.active
         {
             if origin.is_some_and(CodexProxy::is_connected) {
+                if let Some(dial) = admission.sole_dial
+                    && self.is_routed_dial(dial)
+                    && outcome.status.as_deref() == Some("failed")
+                    && turns.attempts.is_empty()
+                    && turns.unobserved.is_empty()
+                    && turns.adopting.is_empty()
+                    && turns.leased == 0
+                    && turns.model_provider(self, &attempt.thread_id) == Some(OPENAI_PROVIDER_ID)
+                {
+                    rate_limits.failed_attempt(self, dial, attempt, outcome.model.clone());
+                }
                 self.dependencies.switching.observe_key_request(
                     self,
                     KeyRequest::Finished(attempt, outcome.status.as_deref()),

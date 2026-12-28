@@ -83,7 +83,7 @@ pub(crate) fn codex_daemon_hook_rows() -> Vec<CodexHookRow> {
             if event == CodexHook::PostModelRequest {
                 // Codex sends null for an absent response ID or usage. Keep the whole
                 // value, since a template that dereferences a missing field fails the hook.
-                for member in ["status", "token_usage", "response_id"] {
+                for member in ["status", "model", "token_usage", "response_id"] {
                     input.insert(member.to_owned(), Value::from(format!("${{{member}}}")));
                 }
             }

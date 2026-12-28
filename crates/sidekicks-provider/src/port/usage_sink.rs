@@ -24,10 +24,17 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 
+use crate::account::observer::UsageReadGate;
 use crate::usage_delta_accountant::{MeteredUsageDelta, UsageAxisCounts};
 
 /// A provider that also files sparse pushes can order a complete account write with them.
 pub trait QuotaFiling: Send + Sync {
+    /// Apply the observer's usage-read holds to the driver's own requests too.
+    fn watch_reads(&self, gate: UsageReadGate);
+
+    /// This provider can explicitly authorize ordinary usage on a complete read.
+    fn requires_usage_permission(&self) -> bool;
+
     /// Keep the read's dispatch evidence until this home flight files or abandons it.
     /// Dropping the handle releases only this read, including on timeout or cancellation.
     fn track_read(&self, account: &ProviderAccountId) -> Arc<dyn Send + Sync>;

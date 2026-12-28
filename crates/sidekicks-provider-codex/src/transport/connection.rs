@@ -34,10 +34,10 @@ pub(crate) use self::asks::{RequestCapacity, Reservation as FrameReservation};
 use crate::DESCRIPTOR;
 use crate::account::login::CodexLoginAccountParams;
 use crate::app_server_protocol::{
-    ACCOUNT_LOGIN_START_METHOD, ACCOUNT_LOGOUT_METHOD, ACCOUNT_READ_METHOD, CONFIG_READ_METHOD,
-    CONFIG_REQUIREMENTS_READ_METHOD, INITIALIZE_METHOD, INITIALIZED_METHOD,
-    MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD, MCP_SERVER_OAUTH_LOGIN_METHOD, THREAD_FORK_METHOD,
-    THREAD_RESUME_METHOD, THREAD_START_METHOD, THREAD_TIMELINE_LIST_METHOD,
+    ACCOUNT_LOGIN_START_METHOD, ACCOUNT_LOGOUT_METHOD, ACCOUNT_RATE_LIMITS_READ_METHOD,
+    ACCOUNT_READ_METHOD, CONFIG_READ_METHOD, CONFIG_REQUIREMENTS_READ_METHOD, INITIALIZE_METHOD,
+    INITIALIZED_METHOD, MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD, MCP_SERVER_OAUTH_LOGIN_METHOD,
+    THREAD_FORK_METHOD, THREAD_RESUME_METHOD, THREAD_START_METHOD, THREAD_TIMELINE_LIST_METHOD,
 };
 use crate::event_normalizer::CODEX_OPT_OUT_NOTIFICATION_METHODS;
 use crate::plugins::accounts::files::generation::{FileGeneration, ThreadInputs};
@@ -647,7 +647,21 @@ impl CodexAppServerConnection {
                     reason,
                     data,
                 };
-                if self.shared.events.is_private() || is_private_method(method) {
+                if method == ACCOUNT_RATE_LIMITS_READ_METHOD && !refusal.is_service_draining() {
+                    if let CodexError::ProviderRequest {
+                        message,
+                        reason,
+                        data,
+                        ..
+                    } = &mut refusal
+                    {
+                        *message = crate::rate_limits::reading::usage_status(message)
+                            .unwrap_or("Codex refused the usage check.")
+                            .to_owned();
+                        *reason = None;
+                        *data = None;
+                    }
+                } else if self.shared.events.is_private() || is_private_method(method) {
                     refusal.remove_private_detail(self.shared.events.is_private());
                 }
                 if let CodexError::ProviderRequest { message, .. } = &refusal
@@ -672,6 +686,7 @@ impl CodexAppServerConnection {
 // credentials. A provider refusal can echo them anywhere in its payload.
 fn is_private_method(method: &str) -> bool {
     method.starts_with("account/login/")
+        || method == ACCOUNT_RATE_LIMITS_READ_METHOD
         || method.starts_with(ACCOUNT_READ_METHOD)
         || method.starts_with(CONFIG_READ_METHOD)
         || matches!(

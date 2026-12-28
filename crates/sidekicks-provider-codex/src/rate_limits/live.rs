@@ -124,7 +124,10 @@ impl LiveUsage {
             }
             let mut params = rate_limit_params(Some(thread.to_owned()));
             params.supports_luna_reserve = Some(true);
-            let (sent, _) = CodexRateLimitFiling::send(service, requests, None, params).await?;
+            let sent = parts.rate_limits.supplementary(service, async || {
+                let (sent, _) = CodexRateLimitFiling::send(service, requests, None, params).await?;
+                Ok(sent)
+            }).await?;
             Ok(Some(sent))
         }).await?;
         let Some(ticket) = ticket else {

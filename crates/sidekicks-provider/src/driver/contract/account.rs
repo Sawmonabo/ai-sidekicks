@@ -544,12 +544,23 @@ pub enum QuotaPeriod {
 
 /// A provider's account status and limits reads. Managed reads run only in the selected home.
 pub trait ProviderObserveLegs: Send + Sync {
-    /// Read the terminal's public identity without changing its login. An unavailable or
-    /// unnamed profile returns no identity. Fails if the provider read fails.
+    /// Ask the provider for terminal identity without requesting sign-in, renewal or a
+    /// selection change. The provider may refresh independently. Unsupported profiles
+    /// return no identity. A failed read returns an error.
     fn terminal_identity(
         &self,
     ) -> BoxFuture<'_, Result<Option<ObservedAccountIdentity>, DriverError>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// Whether one provider limit ID can cover both the short and weekly allowance.
+    fn shared_quota_periods(&self) -> bool {
+        false
+    }
+
+    /// Whether a refusal on this meter affects the selected model.
+    fn quota_applies(&self, _limit_id: &str, _label: Option<&str>, _model: &str) -> bool {
+        true
     }
 
     /// Match an account or model allowance. An unrelated or unknown meter cannot drive a switch.

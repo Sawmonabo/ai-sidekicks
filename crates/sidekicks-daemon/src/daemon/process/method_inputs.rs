@@ -396,6 +396,7 @@ pub(crate) async fn register_method_inputs(
         machine_device_id: machine_device_id.clone(),
         spawner: resource_copy_spawner.clone(),
         settings: live_settings.clone(),
+        settings_file: Arc::clone(&settings),
         daemon_program,
         voice: &session.changes.voice,
         provider_sessions: Arc::clone(&session.provider_sessions),

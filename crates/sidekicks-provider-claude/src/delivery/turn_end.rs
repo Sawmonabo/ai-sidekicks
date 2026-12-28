@@ -267,6 +267,7 @@ pub(crate) fn compose_claude_turn_end(
                         origin: ProviderFailureOrigin::Value,
                         provider_account_id: limit.provider_account_id,
                         credential_generation: limit.credential_generation,
+                        limit_id: limit.limit_id,
                         workspace_role: None,
                         reset_boundary: limit.reset_boundary,
                     })

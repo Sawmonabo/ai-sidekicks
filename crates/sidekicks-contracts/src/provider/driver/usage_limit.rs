@@ -8,9 +8,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 
-use crate::provider::account::record::{CredentialGeneration, ProviderAccountId};
+use crate::provider::account::record::{
+    CredentialGeneration, PROVIDER_QUOTA_LIMIT_ID_MAX_LEN, ProviderAccountId,
+};
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::instant::WireInstant;
+use crate::wire::text::FreeFormText;
 
 /// Why a provider refused for spend, on an axis apart from the recovery condition. Only the plan's
 /// allowance for a rolling window clears on its own; a spent credit balance, a payment fault or a
@@ -54,6 +57,15 @@ pub struct ProviderUsageLimitSignal {
     /// sign-in again reads as stale.
     #[garde(skip)]
     pub credential_generation: CredentialGeneration,
+    /// The spent allowance's usage window ID, when the provider identified it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROVIDER_QUOTA_LIMIT_ID_MAX_LEN>")]
+    #[garde(skip)]
+    pub limit_id: Option<FreeFormText<PROVIDER_QUOTA_LIMIT_ID_MAX_LEN>>,
     /// When the spent window resets, where the provider named it.
     #[serde(
         default,

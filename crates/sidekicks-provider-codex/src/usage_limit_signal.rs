@@ -9,12 +9,15 @@ use std::time::Duration;
 use jiff::Timestamp;
 use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
-use sidekicks_contracts::provider::account::record::{CredentialGeneration, ProviderAccountId};
+use sidekicks_contracts::provider::account::record::{
+    CredentialGeneration, PROVIDER_QUOTA_LIMIT_ID_MAX_LEN, ProviderAccountId,
+};
 use sidekicks_contracts::provider::driver::usage_limit::{
     ProviderUsageLimitCause, ProviderUsageLimitResetBoundary, ProviderUsageLimitSignal,
 };
 use sidekicks_contracts::run::failure_cause::UsageWorkspaceRole;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::record_readers::read_present_member;
 
 use self::banner::CodexBanner;
@@ -26,6 +29,8 @@ pub(crate) mod banner;
 pub(crate) enum CodexReportedLimit {
     /// A window that can reset, including the cap set by a workspace.
     Plan {
+        /// The bucket carrying the provider's reached mark.
+        limit_id: Option<FreeFormText<PROVIDER_QUOTA_LIMIT_ID_MAX_LEN>>,
         /// Who met the cap, absent for an ordinary plan allowance.
         workspace_role: Option<UsageWorkspaceRole>,
         /// The last spent window to lift, where Codex supplied its reset.
@@ -284,11 +289,12 @@ pub(crate) fn is_codex_hard_stop(update: &Value) -> bool {
 }
 
 fn is_workspace_stop(reached_type: &str) -> bool {
-    workspace_limit(reached_type, None).is_some()
+    workspace_limit(reached_type, None, None).is_some()
 }
 
 fn workspace_limit(
     reached_type: &str,
+    limit_id: Option<FreeFormText<PROVIDER_QUOTA_LIMIT_ID_MAX_LEN>>,
     reset_boundary: Option<ProviderUsageLimitResetBoundary>,
 ) -> Option<CodexReportedLimit> {
     use UsageWorkspaceRole::{Member, Owner};
@@ -300,6 +306,7 @@ fn workspace_limit(
         _ => return None,
     };
     Some(CodexReportedLimit::Plan {
+        limit_id,
         workspace_role: Some(role),
         reset_boundary,
     })
@@ -387,13 +394,19 @@ pub(crate) fn classify_codex_usage_limit_signal(
     provider_account_id: ProviderAccountId,
     credential_generation: CredentialGeneration,
 ) -> Option<ProviderUsageLimitSignal> {
-    let CodexReportedLimit::Plan { reset_boundary, .. } = observation.reported_limit()? else {
+    let CodexReportedLimit::Plan {
+        limit_id,
+        reset_boundary,
+        ..
+    } = observation.reported_limit()?
+    else {
         return None;
     };
     Some(ProviderUsageLimitSignal {
         cause: ProviderUsageLimitCause::PlanAllowanceExhausted,
         provider_account_id,
         credential_generation,
+        limit_id,
         reset_boundary,
     })
 }
@@ -418,12 +431,14 @@ impl CodexRateLimitObservation {
             .reduce(f64::max)
             .and_then(codex_epoch_seconds_to_wire_instant)
             .map(|resets_at| ProviderUsageLimitResetBoundary { resets_at });
+        let limit_id = FreeFormText::new(reached.limit_id.clone()).ok();
         match reached.reached_type.as_str()? {
             "rate_limit_reached" => Some(CodexReportedLimit::Plan {
+                limit_id,
                 workspace_role: None,
                 reset_boundary,
             }),
-            mark => workspace_limit(mark, reset_boundary),
+            mark => workspace_limit(mark, limit_id, reset_boundary),
         }
     }
 }

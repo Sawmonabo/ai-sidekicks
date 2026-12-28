@@ -17,8 +17,7 @@ use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexAppServerConnection, CodexRequests, read_codex_object};
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
-/// How long an account read after a sign-in or beside a limits read waits: it reads the home's
-/// local sign-in and gates nothing.
+/// How long to wait for Codex to report the selected home's sign-in.
 pub(crate) const CODEX_ACCOUNT_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a failed resume's sign-in read waits; short, so it never delays the failure.
@@ -129,7 +128,7 @@ pub(crate) fn read_codex_auth_mode(kind: &str) -> ProviderAuthMode {
     }
 }
 
-/// Asks `connection` for the account signed in, without a refresh, waiting at most `timeout`.
+/// Ask for the signed-in account without requesting a refresh. Wait at most `timeout`.
 /// Fails as the request does; a reply it cannot read answers `Unreadable`.
 pub(crate) async fn read_codex_account(
     connection: &CodexAppServerConnection,
@@ -171,7 +170,7 @@ pub(crate) async fn read_codex_account_state<'a>(
     Ok((account, requires_openai_auth))
 }
 
-/// The provider's current history scope, read without refreshing the sign-in.
+/// Read the provider's current history scope without requesting a sign-in refresh.
 /// Fail on transport errors. Missing identifiers cannot establish a restricted owner.
 pub(crate) async fn history_scope(
     connection: &CodexAppServerConnection,
@@ -182,7 +181,7 @@ pub(crate) async fn history_scope(
         .ok_or_else(|| crate::transport::connection::unreadable_reply(ACCOUNT_READ_METHOD))
 }
 
-/// Identify the terminal account on a remote plugin listing without refreshing its login.
+/// Identify the terminal account on a remote plugin listing without requesting a refresh.
 /// A local plugin never depends on this reading.
 pub(crate) async fn plugin_account(
     connection: &CodexAppServerConnection,
@@ -255,10 +254,9 @@ pub(crate) async fn classify_codex_resume_recovery_condition(
     }
 }
 
-// Sends `account/read`, which answers the sign-in Codex holds without touching a conversation,
-// renewing the sign-in only where `refresh_token`: the providers rotate refresh tokens single-use,
-// so only the renewer, under the home's hold, asks for one, and a read that only checks never ends
-// the sign-in it checks.
+// Only the managed home's renewer asks for a refresh. Discovery and other status reads send
+// `refreshToken: false` and request no network access. Codex can still contact its provider
+// and refresh the login independently, including when its service starts.
 async fn request_account(
     connection: CodexRequests<'_>,
     refresh_token: bool,

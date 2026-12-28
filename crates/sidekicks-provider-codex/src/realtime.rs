@@ -31,7 +31,6 @@ use crate::app_server_protocol::{
 };
 use crate::auth_status::{CODEX_ACCOUNT_READ_TIMEOUT, CodexAccountReading, read_codex_account};
 use crate::lifecycle::{CodexDriver, internal};
-use crate::rate_limits::thread_rate_limits;
 use crate::service::command::catalog::CatalogLogin;
 use crate::service::supervisor::CodexService;
 use crate::session::calls::call_codex_session;
@@ -172,7 +171,9 @@ impl VoiceCallLeg for CodexDriver {
             let (sign_in, model, limits) = tokio::join!(
                 read_codex_account(&connection, CODEX_ACCOUNT_READ_TIMEOUT),
                 voices::call_model(&connection, folder),
-                thread_rate_limits(&connection, &view.thread_id),
+                parts
+                    .rate_limits
+                    .thread_rate_limits(&view.service, &connection, &view.thread_id),
             );
             let current = call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
                 thread_id: None,

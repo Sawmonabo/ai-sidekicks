@@ -17,6 +17,7 @@ use sidekicks_contracts::provider::account::record::{
 };
 use sidekicks_contracts::provider::driver::usage_limit::ProviderUsageLimitSignal;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::summary::LeadTurnRetry;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -26,9 +27,10 @@ use sidekicks_platforms::WallClock;
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::account::observer::query_read_hold;
 use sidekicks_provider::account::observer::window_store::query_usage_windows;
-use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::account::registry::publication::{AccountPublication, DefaultChoice};
+use sidekicks_provider::account::registry::quota::QuotaGuard;
 use sidekicks_provider::account::registry::record::query_registered_account;
+use sidekicks_provider::account::registry::{CurrentAccountMark, RegisteredAccount};
 use sidekicks_provider::account::resolver::select_current_account;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::capabilities::model_for_binding;
@@ -45,6 +47,7 @@ use tokio_util::sync::CancellationToken;
 use self::capacity::{Readings, authenticated, instant};
 use self::work::Model;
 use super::{AccountSwitch, SwitchTarget};
+use crate::daemon::machine_settings::file::MachineSettingsFile;
 
 mod capacity;
 mod work;
@@ -57,6 +60,7 @@ type Failure = Box<dyn Error + Send + Sync>;
 
 pub(super) struct Automatic {
     settings: watch::Receiver<MachineSettings>,
+    settings_file: Arc<MachineSettingsFile>,
     providers: Arc<ProviderRegistry>,
     observe: HashMap<ProviderId, Arc<dyn ProviderObserveLegs>>,
     clock: Arc<dyn WallClock>,
@@ -64,15 +68,20 @@ pub(super) struct Automatic {
     changed: watch::Sender<()>,
     checking: KeyedLock<ProviderId>,
     stop: CancellationToken,
-    pending: Mutex<HashMap<ProviderAccountId, Option<CredentialGeneration>>>,
+    pending: Mutex<HashMap<Update, bool>>,
     // A later manual selection wins even if the person chose the same account again.
     manual: Mutex<HashMap<ProviderId, SystemTime>>,
-    // One refusal per participating login. A late reading of another account can make
-    // a previously unavailable destination eligible after the failed run has ended.
-    refused: Mutex<HashMap<ProviderAccountId, Refusal>>,
+    // A later failure on another model or pin must not hide an earlier refusal.
+    refused: Arc<Mutex<HashMap<RunId, Refusal>>>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Update {
+    Reading(ProviderAccountId, CredentialGeneration),
+    Resync(ProviderId),
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct Refusal {
     retry: LeadTurnRetry,
     limit: ProviderUsageLimitSignal,
@@ -85,6 +94,7 @@ pub(crate) struct QuotaChoice {
     pub(super) to: RegisteredAccount,
     pub(super) deadline: Instant,
     prior: Weak<DefaultChoice>,
+    ranked: Vec<(ProviderAccountId, CredentialGeneration)>,
     policy: AccountSwitchPolicy,
     opening: Option<Model>,
     models: HashSet<Model>,
@@ -93,7 +103,13 @@ pub(crate) struct QuotaChoice {
 struct Options {
     from: RegisteredAccount,
     models: HashSet<Model>,
-    candidates: Vec<RegisteredAccount>,
+    candidates: Vec<Candidate>,
+    guard: QuotaGuard,
+}
+
+struct Candidate {
+    account: RegisteredAccount,
+    after: Option<SystemTime>,
 }
 
 impl AccountSwitch {
@@ -101,6 +117,7 @@ impl AccountSwitch {
     pub(crate) fn with_automatic(
         mut self,
         settings: watch::Receiver<MachineSettings>,
+        settings_file: Arc<MachineSettingsFile>,
         providers: Arc<ProviderRegistry>,
         observe: HashMap<ProviderId, Arc<dyn ProviderObserveLegs>>,
         clock: Arc<dyn WallClock>,
@@ -108,6 +125,7 @@ impl AccountSwitch {
     ) -> Self {
         self.automatic = Some(Automatic {
             settings,
+            settings_file,
             providers,
             observe,
             started: clock.now(),
@@ -117,7 +135,7 @@ impl AccountSwitch {
             stop: CancellationToken::new(),
             pending: Mutex::default(),
             manual: Mutex::default(),
-            refused: Mutex::default(),
+            refused: Arc::default(),
         });
         self
     }
@@ -160,11 +178,25 @@ impl AccountSwitch {
     ) {
         let Some(auto) = &self.automatic else { return };
         auto.changed.send_replace(());
-        self.check_changed_account(
-            &window.account_id,
-            window.observed_credential_generation,
-            actor,
-        );
+        if auto.participates(&window.account_id) {
+            self.schedule(
+                Update::Reading(
+                    window.account_id.clone(),
+                    window.observed_credential_generation,
+                ),
+                actor,
+            );
+        }
+    }
+
+    pub(super) fn resync_quota(self: &Arc<Self>, actor: &DeviceId) {
+        let Some(auto) = &self.automatic else { return };
+        auto.changed.send_replace(());
+        for policy in &auto.settings.borrow().account_switching {
+            if policy.enabled && policy.accounts.len() > 1 {
+                self.schedule(Update::Resync(policy.provider.clone()), actor);
+            }
+        }
     }
 
     /// A live provider refusal can arrive before the next full account reading.
@@ -183,82 +215,80 @@ impl AccountSwitch {
             return;
         }
         let mut refused = lock(&auto.refused);
-        refused.retain(|id, _| auto.participates(id));
+        refused.retain(|_, item| auto.participates(&item.limit.provider_account_id));
         if refused
-            .get(&limit.provider_account_id)
-            .is_some_and(|prior| prior.at > at)
+            .get(&retry.run_id)
+            .is_some_and(|prior| prior.at >= at)
         {
             return;
         }
-        refused.insert(
-            limit.provider_account_id.clone(),
-            Refusal { retry, limit, at },
-        );
+        refused.insert(retry.run_id, Refusal { retry, limit, at });
         drop(refused);
-        self.check_changed_account(&account, generation, actor);
+        self.schedule(Update::Reading(account, generation), actor);
     }
 
-    // Coalesce all the windows of a single reading. At most one worker and one pending
-    // generation per account, including when the catalog takes longer than another update.
-    fn check_changed_account(
-        self: &Arc<Self>,
-        account: &ProviderAccountId,
-        generation: CredentialGeneration,
-        actor: &DeviceId,
-    ) {
+    // Coalesce windows and missed notices. One worker and at most one further pass
+    // per login or resync, including when another notice arrives during a catalog read.
+    fn schedule(self: &Arc<Self>, update: Update, actor: &DeviceId) {
         let Some(auto) = &self.automatic else { return };
-        if !auto.participates(account) || auto.stop.is_cancelled() {
+        if auto.stop.is_cancelled() {
             return;
         }
         let mut pending = lock(&auto.pending);
-        if let Some(next) = pending.get_mut(account) {
-            *next = Some(generation);
+        if let Some(again) = pending.get_mut(&update) {
+            *again = true;
             return;
         }
-        pending.insert(account.clone(), None);
+        pending.insert(update.clone(), false);
         drop(pending);
         let switch = Arc::clone(self);
-        let id = account.clone();
         let actor = actor.clone();
         tokio::spawn(async move {
             let Some(auto) = &switch.automatic else {
                 return;
             };
-            let mut expected = generation;
             loop {
-                match switch.deps.accounts.read(id.clone()).await {
-                    Ok(row) if row.credential_generation == expected => {
-                        let policy = auto
-                            .settings
-                            .borrow()
-                            .account_switch_policy(&row.provider)
-                            .filter(|policy| {
-                                policy.enabled
-                                    && policy.accounts.contains(&id)
-                                    && policy.accounts.len() > 1
-                            })
-                            .cloned();
-                        if let Some(policy) = policy {
-                            switch.consider(policy, None, actor.clone()).await;
-                        }
-                    }
-                    Ok(_) | Err(ProviderAccountRegistryError::NotFound) => {}
-                    Err(error) => tracing::warn!(
-                        error = &error as &(dyn Error + 'static),
-                        "a quota update could not be matched to a registered account"
-                    ),
+                if let Some(policy) = switch.updated_policy(auto, &update).await {
+                    switch.consider(policy, None, actor.clone()).await;
                 }
                 let mut pending = lock(&auto.pending);
-                if !auto.stop.is_cancelled()
-                    && let Some(next) = pending.get_mut(&id).and_then(Option::take)
+                if auto.stop.is_cancelled() || !pending.get_mut(&update).is_some_and(std::mem::take)
                 {
-                    expected = next;
-                } else {
-                    pending.remove(&id);
+                    pending.remove(&update);
                     return;
                 }
             }
         });
+    }
+
+    async fn updated_policy(
+        &self,
+        auto: &Automatic,
+        update: &Update,
+    ) -> Option<AccountSwitchPolicy> {
+        let provider = match update {
+            Update::Resync(provider) => provider.clone(),
+            Update::Reading(id, generation) => match self.deps.accounts.read(id.clone()).await {
+                Ok(row) if row.credential_generation == *generation => row.provider,
+                Ok(_) | Err(ProviderAccountRegistryError::NotFound) => return None,
+                Err(error) => {
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "a quota update could not be matched to a registered account"
+                    );
+                    return None;
+                }
+            },
+        };
+        let settings = auto.settings.borrow();
+        let policy = settings.account_switch_policy(&provider)?;
+        if !policy.enabled
+            || policy.accounts.len() < 2
+            || matches!(update, Update::Reading(id, _) if !policy.accounts.contains(id))
+        {
+            return None;
+        }
+        Some(policy.clone())
     }
 
     // Keep catalog work outside the provider writer. A manual switch never waits behind it.
@@ -323,7 +353,9 @@ impl AccountSwitch {
             }
         };
         let driver = auto.providers.lookup(provider).ok()?;
-        for to in options.candidates {
+        let mut ranked = Vec::new();
+        for Candidate { account: to, .. } in options.candidates {
+            ranked.push((to.account_id.clone(), to.credential_generation));
             if self.deps.accounts_in_flight.is_in_flight(&to.account_id) {
                 continue;
             }
@@ -347,7 +379,12 @@ impl AccountSwitch {
                         .iter()
                         .filter(|model| model.session_id == session_id)
                         .all(|model| {
-                            model_for_binding(&rows, model.id.as_str(), model.larger).is_some()
+                            model_for_binding(&rows, model.id.as_str(), model.larger.is_some())
+                                .is_some_and(|row| {
+                                    model.larger.is_none_or(|requested| {
+                                        row.context_window.is_some_and(|size| size >= requested)
+                                    })
+                                })
                         })
                 }) {
                     supported = false;
@@ -362,6 +399,7 @@ impl AccountSwitch {
                 to,
                 deadline,
                 prior,
+                ranked,
                 policy,
                 opening,
                 models: options.models,
@@ -371,11 +409,11 @@ impl AccountSwitch {
         None
     }
 
-    pub(super) async fn check_selection(
+    pub(super) async fn commit_selection(
         &self,
         choice: &QuotaChoice,
         publication: &AccountPublication<'_>,
-    ) -> Result<(), HandlerError> {
+    ) -> Result<CurrentAccountMark, HandlerError> {
         let auto = self.automatic.as_ref().ok_or(HandlerError::Canceled)?;
         let provider = &choice.policy.provider;
         if !publication.is_latest(provider, &choice.prior) || !auto.applies(&choice.policy) {
@@ -386,18 +424,52 @@ impl AccountSwitch {
             .await
             .map_err(HandlerError::Internal)?
             .ok_or(HandlerError::Canceled)?;
+        let ranked = current
+            .candidates
+            .get(..choice.ranked.len())
+            .ok_or(HandlerError::Canceled)?;
+        let target = ranked.last().ok_or(HandlerError::Canceled)?;
         if Instant::now() >= choice.deadline
             || !auto.applies(&choice.policy)
             || !choice.from.same_payer_as(&current.from)
             || !current.models.is_subset(&choice.models)
-            || !current
-                .candidates
+            || !choice.to.same_payer_as(&target.account)
+            || !ranked
                 .iter()
-                .any(|target| choice.to.same_payer_as(target))
+                .zip(&choice.ranked)
+                .all(|(candidate, (id, generation))| {
+                    candidate.account.account_id == *id
+                        && candidate.account.credential_generation == *generation
+                })
         {
             return Err(HandlerError::Canceled);
         }
-        Ok(())
+        // Serialize only the registry write with a policy change. The settings lock
+        // is released before publication, driver work or any follower callbacks.
+        auto.settings_file
+            .commit_if_policy_matches(&choice.policy, async {
+                if Instant::now() >= choice.deadline
+                    || auto.stop.is_cancelled()
+                    || !self
+                        .deps
+                        .observer
+                        .allows_ordinary_usage(&target.account, target.after)
+                {
+                    return Err(HandlerError::Canceled);
+                }
+                self.deps
+                    .accounts
+                    .make_current(
+                        &choice.to.account_id,
+                        provider,
+                        false,
+                        Some((&choice.from, choice.to.credential_generation, current.guard)),
+                    )
+                    .await?
+                    .ok_or(HandlerError::Canceled)
+            })
+            .await?
+            .ok_or(HandlerError::Canceled)?
     }
 
     async fn options(
@@ -412,13 +484,15 @@ impl AccountSwitch {
         let policy = policy.clone();
         let opening = opening.cloned();
         let manual = lock(&auto.manual).get(&policy.provider).copied();
-        let refused = lock(&auto.refused).clone();
+        let refused = Arc::clone(&auto.refused);
+        let damaged = Arc::clone(&self.deps.read_damaged_from_sequence);
         let clock = Arc::clone(&auto.clock);
         let started = auto.started;
         let observer = Arc::clone(&self.deps.observer);
         self.deps
             .reads
             .read(ReadLength::Short, move |reader| -> Result<_, Failure> {
+                let recorded = lock(&refused).clone();
                 let snapshot = reader.unchecked_transaction()?;
                 let provider = &policy.provider;
                 let CurrentProviderAccount::Current(id) =
@@ -449,32 +523,49 @@ impl AccountSwitch {
                     observer: &observer,
                     policy: &policy,
                 };
-                let mut models = work::live_models(&snapshot, provider)?
-                    .into_iter()
-                    .collect::<HashSet<_>>();
+                let mut pending = recorded.clone();
+                pending.retain(|_, refusal| {
+                    refusal.limit.provider_account_id == id
+                        && refusal.limit.credential_generation == from.credential_generation
+                        && manual.is_none_or(|chosen| refusal.at > chosen)
+                });
+                let work = work::read(&snapshot, provider, damaged.as_ref(), &pending)?;
+                pending.retain(|run, refusal| {
+                    work.stopped.get(run).is_some_and(|model| {
+                        !observer.allows_ordinary_usage(&from, Some(refusal.at))
+                            || !readings.capacity(&from, model.id.as_str()).is_some_and(
+                                |capacity| capacity.restores(&refusal.limit, refusal.at, false),
+                            )
+                    })
+                });
+                // Retire only the version we read. A concurrent retry can already have
+                // failed on a new generation by the time this snapshot is resolved.
+                lock(&refused).retain(|run, item| {
+                    item.limit.provider_account_id != id
+                        || pending.contains_key(run)
+                        || recorded.get(run) != Some(item)
+                });
+                let mut models = work.live;
                 models.extend(opening);
-                let mut exhausted = false;
-                if let Some(refusal) = refused.get(&id)
-                    && manual.is_none_or(|chosen| refusal.at > chosen)
-                    && let Some(model) = work::refused_model(&snapshot, &from, refusal)?
-                    && !readings
-                        .capacity(&from, model.id.as_str())
-                        .is_some_and(|capacity| capacity.confirms_reset(&refusal.limit, refusal.at))
-                {
-                    exhausted = true;
-                    models.insert(model);
-                }
-                if !exhausted
-                    && (held(&id)?
-                        || !models.iter().any(|model| {
-                            readings
-                                .capacity(&from, model.id.as_str())
-                                .and_then(|value| value.threshold_at)
-                                .is_some_and(|at| manual.is_none_or(|chosen| at > chosen))
-                        }))
-                {
+                models.extend(pending.keys().map(|run| work.stopped[run].clone()));
+                let threshold = if held(&id)? {
+                    None
+                } else {
+                    models
+                        .iter()
+                        .filter_map(|model| {
+                            readings.capacity(&from, model.id.as_str())?.threshold_at
+                        })
+                        .filter(|at| manual.is_none_or(|chosen| *at > chosen))
+                        .max()
+                };
+                if pending.is_empty() && threshold.is_none() {
                     return Ok(None);
                 }
+                let trigger = threshold
+                    .into_iter()
+                    .chain(pending.values().map(|item| item.at))
+                    .max();
                 let mut candidates = Vec::new();
                 for candidate in &policy.accounts {
                     if candidate == &id {
@@ -483,30 +574,42 @@ impl AccountSwitch {
                     let Some(account) = query_registered_account(&snapshot, candidate)? else {
                         continue;
                     };
-                    if account.provider != *provider
-                        || !authenticated(&account)
-                        || held(candidate)?
-                        || from
-                            .observed_identity
-                            .same_user_and_workspace(&account.observed_identity)
-                            == Some(true)
+                    if account.provider != *provider || !authenticated(&account) || held(candidate)?
                     {
                         continue;
                     }
+                    let distinct = match from
+                        .observed_identity
+                        .same_user_and_workspace(&account.observed_identity)
+                    {
+                        Some(true) => continue,
+                        Some(false) => true,
+                        None => false,
+                    };
+                    let required = if distinct { None } else { trigger };
+                    let mut after = required;
                     let mut weekly_reset: Option<SystemTime> = None;
                     let eligible = models.iter().all(|model| {
-                        let model = model.id.as_str();
-                        let Some(target) = readings.capacity(&account, model) else {
+                        let Some(target) = readings.capacity(&account, model.id.as_str()) else {
                             return false;
                         };
-                        if target.threshold_at.is_some() || !readings.covers(&from, &account, model)
+                        if target.threshold_at.is_some()
+                            || !readings.covers(&from, &target, distinct, model.id.as_str())
+                            || required.is_some_and(|at| !target.newer_than(at))
+                            || pending.iter().any(|(run, refusal)| {
+                                work.stopped.get(run) == Some(model)
+                                    && !target.restores(&refusal.limit, refusal.at, distinct)
+                            })
                         {
                             return false;
                         }
-                        if let Some(limit) = refused.get(candidate)
-                            && limit.limit.credential_generation == account.credential_generation
-                            && !target.confirms_reset(&limit.limit, limit.at)
-                        {
+                        if !readings.clears_prior(
+                            &account,
+                            model.id.as_str(),
+                            &target,
+                            &recorded,
+                            &mut after,
+                        ) {
                             return false;
                         }
                         if let Some(reset) = target.weekly_reset {
@@ -515,17 +618,24 @@ impl AccountSwitch {
                         }
                         true
                     });
-                    if eligible {
-                        candidates.push((weekly_reset, account));
+                    if eligible && observer.allows_ordinary_usage(&account, after) {
+                        candidates.push((weekly_reset, Candidate { account, after }));
                     }
                 }
                 if policy.preference == AccountSwitchPreference::SoonestReset {
                     candidates.sort_by_key(|(reset, _)| (reset.is_none(), *reset));
                 }
+                if candidates.is_empty() {
+                    return Ok(None);
+                }
                 Ok(Some(Options {
+                    guard: QuotaGuard::read(&snapshot, provider, &policy.accounts)?,
                     from,
                     models,
-                    candidates: candidates.into_iter().map(|(_, account)| account).collect(),
+                    candidates: candidates
+                        .into_iter()
+                        .map(|(_, candidate)| candidate)
+                        .collect(),
                 }))
             })
             .await
@@ -596,21 +706,21 @@ impl AccountSwitch {
             policy: &policy,
         };
         let capacity = readings.capacity(&current, model)?;
-        let same = current.account_id == source.account_id
-            || current
+        let distinct = current.account_id != source.account_id
+            && current
                 .observed_identity
                 .same_user_and_workspace(&source.observed_identity)
-                == Some(true);
-        if !capacity.available()
-            || !readings.covers(&source, &current, model)
-            || same && !capacity.confirms_reset(signal, failed_at)
-            || lock(&auto.refused)
-                .get(&current.account_id)
-                .is_some_and(|refusal| {
-                    refusal.limit.credential_generation == current.credential_generation
-                        && !capacity.confirms_reset(&refusal.limit, refusal.at)
-                })
+                == Some(false);
+        if !readings.covers(&source, &capacity, distinct, model)
+            || !capacity.restores(signal, failed_at, distinct)
         {
+            return None;
+        }
+        let mut after = (!distinct).then_some(failed_at);
+        if !readings.clears_prior(&current, model, &capacity, &lock(&auto.refused), &mut after) {
+            return None;
+        }
+        if !self.deps.observer.allows_ordinary_usage(&current, after) {
             return None;
         }
         Some((current.account_id, current.credential_generation))

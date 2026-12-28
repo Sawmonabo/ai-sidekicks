@@ -126,16 +126,7 @@ async fn on_sign_in<Request, T>(
     {
         return Err(ineligible());
     }
-    let folders = sources
-        .observer
-        .usage_action_folders(id)
-        .await?
-        .ok_or_else(|| {
-            DomainError::new(
-                "Usage checks are paused. Try again later.",
-                RefusalCode::ProviderUnavailable,
-            )
-        })?;
+    let folders = sources.observer.usage_action_folders(id).await?;
     if context.cancellation.is_cancelled() {
         return Err(HandlerError::Canceled);
     }

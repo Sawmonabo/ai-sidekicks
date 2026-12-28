@@ -94,18 +94,36 @@ pub fn read_child_invocation(
     run_id: RunId,
     read_bound: i64,
 ) -> Result<Option<AgentProviderBinding>, AgentTreeReadError> {
+    Ok(
+        read_child_invocations(reader, session_id, &HashSet::from([run_id]), read_bound)?
+            .remove(&run_id),
+    )
+}
+
+/// Resolve the requested child heads, including native helpers and independent agent
+/// invocations, from one session tree and one set of provider reports. Older heads are
+/// absent. Fails on a broken tree or an unreadable log.
+pub fn read_child_invocations(
+    reader: &Connection,
+    session_id: &SessionId,
+    heads: &HashSet<RunId>,
+    read_bound: i64,
+) -> Result<HashMap<RunId, AgentProviderBinding>, AgentTreeReadError> {
     let tree = SessionTree::read(reader, session_id, read_bound)?;
     let drafts = tree.link_drafts()?;
-    let Some(draft) = drafts.iter().find(|draft| draft.head_run == run_id) else {
-        return Ok(None);
-    };
-    let invocation = Invocations::read(reader, &tree, read_bound, &drafts)?.agent(
-        reader,
-        &tree,
-        draft,
-        &RunAgentReader::new(reader),
-    )?;
-    Ok(Some(invocation.agent.binding))
+    if !drafts.iter().any(|draft| heads.contains(&draft.head_run)) {
+        return Ok(HashMap::new());
+    }
+    let invocations = Invocations::read(reader, &tree, read_bound, &drafts)?;
+    let agents = RunAgentReader::new(reader);
+    drafts
+        .iter()
+        .filter(|draft| heads.contains(&draft.head_run))
+        .map(|draft| {
+            let invocation = invocations.agent(reader, &tree, draft, &agents)?;
+            Ok((draft.head_run, invocation.agent.binding))
+        })
+        .collect()
 }
 
 type Readings = HashMap<RunId, (i64, Option<ProviderToken>)>;

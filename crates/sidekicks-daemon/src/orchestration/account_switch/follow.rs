@@ -262,7 +262,8 @@ impl AccountSwitch {
     /// (an account first seen since the start counts as crossing), and at each signed-in reading
     /// of it while the provider's last follow saw a move fail; never on a reading that leaves it
     /// as it was otherwise. Where notices were missed, every provider's current account is
-    /// checked. Ends when the broadcast closes.
+    /// checked. Quota readings and missed notices also wake capacity checks. Ends when the
+    /// broadcast closes.
     pub(crate) async fn follow_accounts_able_to_run(
         self: Arc<Self>,
         mut notices: broadcast::Receiver<AccountUpdate>,
@@ -322,6 +323,7 @@ impl AccountSwitch {
                 // nothing to move moves none.
                 Ok(AccountUpdate::Resync) | Err(RecvError::Lagged(_)) => {
                     seen.clear();
+                    self.resync_quota(&actor);
                     for provider in self.deps.switch_legs.keys() {
                         let Some(after) =
                             self.deps.accounts.publication().await.automatic(provider)

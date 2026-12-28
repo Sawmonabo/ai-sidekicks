@@ -15,11 +15,15 @@ use sidekicks_contracts::provider::driver::usage_limit::{
     ProviderUsageLimitCause, ProviderUsageLimitResetBoundary, ProviderUsageLimitSignal,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::port::usage_sink::ProviderQuotaWindow;
 use sidekicks_std::mutex_lock::lock;
 
 /// The provider's kind for each weekly model meter.
 pub(crate) const WEEKLY_SCOPED: &str = "weekly_scoped";
+
+// This rolling allowance needs the name from the login's latest usage read.
+const SCOPED_WINDOW: &str = "seven_day_overage_included";
 
 /// The same meter must keep its identity and display name on both usage reads and turns.
 pub(crate) enum ClaudeLimit<'a> {
@@ -32,6 +36,25 @@ pub(crate) enum ClaudeLimit<'a> {
 }
 
 impl<'a> ClaudeLimit<'a> {
+    fn from_event(name: &str, scoped_model: Option<&'a str>) -> Option<Self> {
+        match name {
+            "five_hour" => Some(Self::Session),
+            "seven_day" => Some(Self::Weekly),
+            "seven_day_opus" => Some(Self::Model("Opus")),
+            "seven_day_sonnet" => Some(Self::Model("Sonnet")),
+            SCOPED_WINDOW => scoped_model.map(Self::Model),
+            _ => None,
+        }
+    }
+
+    fn id(&self) -> String {
+        match self {
+            Self::Session => "session".to_owned(),
+            Self::Weekly => "weekly_all".to_owned(),
+            Self::Model(name) => compose_scoped_limit_id(WEEKLY_SCOPED, name),
+        }
+    }
+
     /// Read a meter saved by either source of quota figures.
     pub(crate) fn from_id(id: &'a str) -> Option<Self> {
         match id {
@@ -50,17 +73,13 @@ impl<'a> ClaudeLimit<'a> {
         resets_at: Option<Timestamp>,
     ) -> ProviderQuotaWindow {
         const WEEK: i64 = 7 * 24 * 60;
-        let (limit_id, minutes, label) = match self {
-            Self::Session => ("session".to_owned(), 5 * 60, None),
-            Self::Weekly => ("weekly_all".to_owned(), WEEK, None),
-            Self::Model(name) => (
-                compose_scoped_limit_id(WEEKLY_SCOPED, name),
-                WEEK,
-                Some(name.to_owned()),
-            ),
+        let (minutes, label) = match self {
+            Self::Session => (5 * 60, None),
+            Self::Weekly => (WEEK, None),
+            Self::Model(name) => (WEEK, Some(name.to_owned())),
         };
         ProviderQuotaWindow {
-            limit_id,
+            limit_id: self.id(),
             window_mins: Some(minutes),
             label,
             used_percent,
@@ -140,14 +159,7 @@ fn read_window(
     window: &Map<String, Value>,
     scoped_model: Option<&str>,
 ) -> Option<ProviderQuotaWindow> {
-    let limit = match name {
-        "five_hour" => ClaudeLimit::Session,
-        "seven_day" => ClaudeLimit::Weekly,
-        "seven_day_opus" => ClaudeLimit::Model("Opus"),
-        "seven_day_sonnet" => ClaudeLimit::Model("Sonnet"),
-        "seven_day_overage_included" => ClaudeLimit::Model(scoped_model?),
-        _ => return None,
-    };
+    let limit = ClaudeLimit::from_event(name, scoped_model)?;
     let percent = window.get("utilization")?.as_f64()? * 100.0;
     if !percent.is_finite() || percent < 0.0 {
         return None;
@@ -164,7 +176,6 @@ fn read_reset(window: &Map<String, Value>) -> Option<Timestamp> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ClaudeRequestAllowance {
     rejected: Option<ProviderUsageLimitSignal>,
-    is_five_hour: bool,
     rate_error: Option<bool>,
 }
 
@@ -175,6 +186,7 @@ impl ClaudeRequestAllowance {
         members: &Map<String, Value>,
         account: &ProviderAccountId,
         generation: CredentialGeneration,
+        scoped_model: Option<&str>,
     ) {
         self.rejected = None;
         let Some(info) = members.get("rate_limit_info").and_then(Value::as_object) else {
@@ -204,13 +216,11 @@ impl ClaudeRequestAllowance {
         let Some(name) = info.get("rateLimitType").and_then(Value::as_str) else {
             return;
         };
-        self.is_five_hour = match name {
-            "five_hour" => true,
-            "seven_day" | "seven_day_opus" | "seven_day_sonnet" | "seven_day_overage_included" => {
-                false
-            }
-            _ => return,
-        };
+        let limit = ClaudeLimit::from_event(name, scoped_model);
+        // A rejected model window is still a known rolling refusal if its label is missing.
+        if limit.is_none() && name != SCOPED_WINDOW {
+            return;
+        }
         let reset_boundary = read_reset(info)
             .or_else(|| read_reset(info.get("unifiedWindows")?.get(name)?.as_object()?))
             .and_then(WireInstant::from_timestamp)
@@ -219,6 +229,7 @@ impl ClaudeRequestAllowance {
             cause: ProviderUsageLimitCause::PlanAllowanceExhausted,
             provider_account_id: account.clone(),
             credential_generation: generation,
+            limit_id: limit.and_then(|limit| FreeFormText::new(limit.id()).ok()),
             reset_boundary,
         });
     }
@@ -241,17 +252,22 @@ impl ClaudeRequestAllowance {
         frame: &Value,
         five_hour_line: bool,
     ) -> Option<ProviderUsageLimitSignal> {
+        let rejected = self.rejected?;
+        let meter = rejected
+            .limit_id
+            .as_ref()
+            .and_then(|id| ClaudeLimit::from_id(id.as_str()));
         if frame.get("is_error").and_then(Value::as_bool) != Some(true)
             || self.rate_error == Some(false)
-            || (five_hour_line && !self.is_five_hour)
+            || (five_hour_line && !matches!(meter, Some(ClaudeLimit::Session)))
         {
             return None;
         }
         match frame.get("api_error_status") {
             None | Some(Value::Null) if five_hour_line || self.rate_error == Some(true) => {
-                self.rejected
+                Some(rejected)
             }
-            Some(status) if status.as_u64() == Some(429) => self.rejected,
+            Some(status) if status.as_u64() == Some(429) => Some(rejected),
             _ => None,
         }
     }

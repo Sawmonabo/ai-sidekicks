@@ -1,6 +1,7 @@
 //! A model list can only borrow windows from its own running build and original payer.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use sidekicks_contracts::place::WslPlace;
@@ -62,6 +63,7 @@ pub(crate) struct CatalogCredential {
     /// Covers queued launches as well as reads from a synchronous session callback.
     pub(in crate::service) active: Arc<CancellationToken>,
     generation: OnceLock<CredentialGeneration>,
+    ordinary_stopped: AtomicU64,
 }
 
 impl CatalogCredential {
@@ -71,7 +73,26 @@ impl CatalogCredential {
             active: Arc::new(registration.child_token()),
             _registration: registration,
             generation: OnceLock::new(),
+            ordinary_stopped: AtomicU64::new(0),
         }
+    }
+
+    /// Withdraw grants across every service using this login, including pending reads.
+    pub(crate) fn stop_ordinary_usage(&self, order: u64) {
+        self.ordinary_stopped.fetch_max(order, Ordering::AcqRel);
+    }
+
+    /// The login must have been verified against the registry before filing.
+    pub(crate) fn generation(&self) -> Option<CredentialGeneration> {
+        self.generation
+            .get()
+            .copied()
+            .filter(|_| !self.active.is_cancelled())
+    }
+
+    /// A reader cannot reinstate permission after a later blocked usage update.
+    pub(crate) fn admits_ordinary_usage(&self, sent: u64) -> bool {
+        !self.active.is_cancelled() && sent > self.ordinary_stopped.load(Ordering::Acquire)
     }
 
     /// A fixed service can use the home it opened, or a new login it handled itself.

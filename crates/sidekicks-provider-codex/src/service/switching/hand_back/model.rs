@@ -4,18 +4,14 @@
 
 use std::sync::Arc;
 
-use serde::Deserialize;
-use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_provider::driver::contract::account::FirstRequestAfterMove;
 use sidekicks_std::mutex_lock::lock;
 use tokio_util::sync::CancellationToken;
 
 use super::{CarriedSignIn, CodexService, CodexSwitchingAccount};
-use crate::app_server_protocol::{ERROR_METHOD, TURN_COMPLETED_METHOD};
 use crate::delivery::memory::is_codex_http_unauthorized;
 use crate::service::supervisor::running_turns::CodexRequestAttempt;
-use crate::transport::connection::read_codex_object;
 
 /// Evidence delivered in admission order under the service's routing lock.
 #[derive(Clone, Copy)]
@@ -99,33 +95,13 @@ impl KeyCheck {
                 if attempt.thread_id != thread {
                     return None;
                 }
-                let error = match method {
-                    ERROR_METHOD => {
-                        let frame = read_codex_object::<RequestError>(params.get())?;
-                        if frame.turn_id != attempt.turn_id || frame.will_retry {
-                            return None;
-                        }
-                        frame.error
-                    }
-                    TURN_COMPLETED_METHOD => {
-                        let turn = read_codex_object::<Completion>(params.get())?.turn;
-                        if turn.id != attempt.turn_id {
-                            return None;
-                        }
-                        if turn.status.as_deref() != Some("failed") {
-                            return Some(Outcome::Unobserved);
-                        }
-                        turn.error
-                    }
-                    _ => return None,
-                };
-                Some(
-                    if self.failed && is_codex_http_unauthorized(error.as_ref()) {
-                        Outcome::Refused
-                    } else {
-                        Outcome::Unobserved
-                    },
-                )
+                let refused =
+                    attempt.final_error_matches(method, params, is_codex_http_unauthorized)?;
+                Some(if self.failed && refused {
+                    Outcome::Refused
+                } else {
+                    Outcome::Unobserved
+                })
             }
             KeyRequest::Lost(thread) => {
                 (self.attempt.as_ref()?.thread_id == thread).then_some(Outcome::Unobserved)
@@ -138,26 +114,6 @@ impl Drop for KeyCheck {
     fn drop(&mut self) {
         self.settled.cancel();
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RequestError {
-    turn_id: String,
-    will_retry: bool,
-    error: Option<Value>,
-}
-
-#[derive(Deserialize)]
-struct Completion {
-    turn: CompletedTurn,
-}
-
-#[derive(Deserialize)]
-struct CompletedTurn {
-    id: String,
-    status: Option<String>,
-    error: Option<Value>,
 }
 
 impl CodexSwitchingAccount {

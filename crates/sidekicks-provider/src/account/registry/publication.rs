@@ -15,8 +15,8 @@ use tokio::sync::MutexGuard;
 use super::{ProviderAccountRegistry, RegisteredAccount};
 use crate::account::errors::ProviderAccountRegistryError;
 
-/// A notification on the account plane's single broadcast. Only a real health observation or a
-/// sign-in can start an automatic move. The cause stays local to the daemon.
+/// A notification on the account plane's single broadcast. Login recovery uses health
+/// observations. Opted-in account selection uses quota readings.
 #[derive(Clone)]
 pub enum AccountUpdate {
     /// A wire event, including settings and default changes.

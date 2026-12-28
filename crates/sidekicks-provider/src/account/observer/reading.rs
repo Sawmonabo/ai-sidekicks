@@ -49,25 +49,17 @@ impl super::ProviderAccountObserver {
             })
     }
 
-    /// Resolve an usage action under the caller's account hold.
-    /// Existing backoff applies, but a cached count cannot supply a detailed list.
-    /// Fails on a missing account, a missing home or an unavailable registry.
+    /// Resolve a usage action under the caller's account hold. The driver
+    /// enforces backoff for the usage request itself, including a follow-up
+    /// after redeeming a credit. Fails if the account or home is unavailable.
     pub async fn usage_action_folders(
         &self,
         id: &ProviderAccountId,
-    ) -> Result<Option<ProviderAccountFolders>, ProviderAccountObserverError> {
-        let shared = &self.shared;
-        if ladder::hold_in_force(&shared.registry, id, shared.wall_clock.now())
-            .await?
-            .is_some()
-        {
-            return Ok(None);
-        }
-        shared
+    ) -> Result<ProviderAccountFolders, ProviderAccountObserverError> {
+        self.shared
             .account_reader
             .resolve_account_folders(id.clone())
             .await
-            .map(Some)
             .map_err(ProviderAccountObserverError::Folders)
     }
 }
@@ -261,6 +253,10 @@ impl ObserverShared {
         if !payer.same_payer_as(&account) {
             return Ok(ControlFlow::Break(AccountReadAnswer::NotNow { last: None }));
         }
+        // Other usage reads share the hold but never queue work on a model request.
+        let Ok(_usage) = self.usage_reads.try_acquire(account.account_id.clone()) else {
+            return Ok(ControlFlow::Break(AccountReadAnswer::NotNow { last: None }));
+        };
         let last = match self.read_gate(&account, asker, interval.as_ref()).await? {
             ControlFlow::Break(answer) => return Ok(ControlFlow::Break(answer)),
             ControlFlow::Continue(last) => last,

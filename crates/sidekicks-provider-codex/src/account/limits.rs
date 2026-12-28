@@ -5,12 +5,10 @@
 use jiff::Timestamp;
 use sidekicks_contracts::provider::account::label::plan_names_account;
 use sidekicks_contracts::provider::account::record::{
-    PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAccountId, ProviderAccountUsageWindow,
-    ProviderAuthMode,
+    ProviderAccountId, ProviderAccountUsageWindow, ProviderAuthMode,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_ipc::redaction::sanitize_sign_in_failure_reason;
 use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
@@ -23,9 +21,10 @@ use sidekicks_std::mutex_lock::lock;
 use crate::account::auth_file::{CodexAuthFile, read_codex_auth_file};
 use crate::account::{CodexAccountLegs, switch};
 use crate::auth_status::{
-    CODEX_ACCOUNT_READ_TIMEOUT, CodexAccountReading, read_codex_account, read_codex_auth_mode,
+    CODEX_ACCOUNT_READ_TIMEOUT, CodexAccountReading, read_codex_account_state, read_codex_auth_mode,
 };
 use crate::rate_limits::CodexRateLimitRead;
+use crate::rate_limits::reading::{THROTTLED, UNAUTHORIZED};
 use crate::service::home::{CodexHomeKind, CodexServiceHome, codex_account_home_kind};
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
@@ -44,7 +43,7 @@ enum LimitsRead {
     },
     Refused {
         observation: ProviderObservation,
-        refusal: Option<String>,
+        refusal: bool,
     },
 }
 
@@ -102,14 +101,31 @@ pub(super) async fn observe_codex_limits(
             .await?
     };
     if let LimitsRead::Read {
-        account: CodexAccountReading::SignedIn { scope, .. },
+        account: CodexAccountReading::SignedIn {
+            kind, email, scope, ..
+        },
         ..
     } = &read
-        && workspace
-            .zip(scope.account.as_deref())
-            .is_some_and(|(expected, actual)| expected != actual)
     {
-        return Ok(ProviderObservation::Unanswered);
+        let mode = read_codex_auth_mode(kind);
+        let mode_changed = registered.observed_auth_mode.is_some_and(|expected| {
+            expected != ProviderAuthMode::Unknown
+                && mode != ProviderAuthMode::Unknown
+                && expected != mode
+        });
+        let user_changed = token_home
+            .and(registered.signed_in_at.as_ref())
+            .and(registered.observed_identity.email.as_ref())
+            .zip(email.as_deref())
+            .is_some_and(|(expected, actual)| !expected.as_str().eq_ignore_ascii_case(actual));
+        if mode_changed
+            || user_changed
+            || workspace
+                .zip(scope.account.as_deref())
+                .is_some_and(|(expected, actual)| expected != actual)
+        {
+            return Ok(ProviderObservation::Unanswered);
+        }
     }
     let (observation, reset_credits, refusal) = match read {
         LimitsRead::Read { read, account } if !read.windows.is_empty() => (
@@ -123,12 +139,12 @@ pub(super) async fn observe_codex_limits(
                 coverage: QuotaCoverage::default(),
             }),
             Some(read.reset_credits.map(|summary| summary.available_count)),
-            None,
+            false,
         ),
         LimitsRead::Read { read, .. } => (
             ProviderObservation::Unanswered,
             Some(read.reset_credits.map(|summary| summary.available_count)),
-            None,
+            false,
         ),
         LimitsRead::Refused {
             observation,
@@ -147,7 +163,15 @@ pub(super) async fn observe_codex_limits(
     // The read may have renewed the sign-in, which the switching service then takes again. A
     // hand that fails fails the read, so the account's status says so; the token it did not take
     // still reads as renewed, so the next read hands it again.
-    switch::hand_switching_service_again(legs, &provider_account_id, token_home).await?;
+    if let Err(error) =
+        switch::hand_switching_service_again(legs, &provider_account_id, token_home).await
+    {
+        if !matches!(observation, ProviderObservation::Throttled { .. }) {
+            return Err(error);
+        }
+        // Keep the usage operation's own throttle even if the secondary hand failed.
+        tracing::debug!("Codex could not update the switching service after throttling usage");
+    }
     match (&observation, refusal) {
         (ProviderObservation::Figures(_), _) => {
             lock(&legs.dead_renewals).remove(&provider_account_id);
@@ -155,10 +179,10 @@ pub(super) async fn observe_codex_limits(
         }
         // Only a refusal of the sign-in the usage server answered judges the renewal; a read it
         // never answered leaves the count as it was.
-        (ProviderObservation::Unanswered, Some(message)) => {
-            judge_renewal(legs, &registered, token_home, before, observation, &message).await
+        (ProviderObservation::Unanswered, true) => {
+            judge_renewal(legs, &registered, token_home, before, observation).await
         }
-        (ProviderObservation::Unanswered, None)
+        (ProviderObservation::Unanswered, false)
         | (
             ProviderObservation::SignInRefusedBeforeAnswer
             | ProviderObservation::Throttled { .. }
@@ -200,20 +224,31 @@ pub(super) fn name_account(
     }
 }
 
-/// An additional limit names its model by the exact alias Codex uses for that bucket.
-/// A missing duration or an unfamiliar period says nothing about the rolling allowance.
+/// An additional limit can name its model by alias. Without a label an
+/// unrecognized key proves neither pressure on this model nor a safe recovery.
+pub(crate) fn applies_to_model(limit_id: &str, label: Option<&str>, model: &str) -> Option<bool> {
+    if limit_id == CODEX_DEFAULT_LIMIT_ID || limit_id == model {
+        Some(true)
+    } else {
+        label.map(|alias| alias == model)
+    }
+}
+
+/// A refusal with an ambiguous scope stays in force.
+pub(crate) fn quota_applies(limit_id: &str, label: Option<&str>, model: &str) -> bool {
+    applies_to_model(limit_id, label, model).unwrap_or(true)
+}
+
+/// Only a matching, recognized period establishes pressure on this model.
 pub(super) fn quota_period(
     window: &ProviderAccountUsageWindow,
     model: &str,
 ) -> Option<QuotaPeriod> {
-    let id = window.limit_id.as_str();
-    if id != CODEX_DEFAULT_LIMIT_ID
-        && id != model
-        && !window
-            .label
-            .as_ref()
-            .is_some_and(|name| name.as_str() == model)
-    {
+    if !applies_to_model(
+        window.limit_id.as_str(),
+        window.label.as_ref().map(FreeFormText::as_str),
+        model,
+    )? {
         return None;
     }
     match window.window_mins?.get() {
@@ -244,7 +279,6 @@ async fn judge_renewal(
     folders: &ProviderAccountFolders,
     before: Option<CodexAuthFile>,
     observation: ProviderObservation,
-    message: &str,
 ) -> Result<ProviderObservation, DriverError> {
     let Some(before) = before else {
         lock(&legs.dead_renewals).remove(&account.account_id);
@@ -276,92 +310,64 @@ async fn judge_renewal(
     }
     *count = count.saturating_add(1);
     Ok(if *count >= DEAD_RENEWALS_FOR_SIGN_IN_GONE {
-        sign_in_gone(message)
+        ProviderObservation::SignInGone {
+            reason: bound_provider_words(UNAUTHORIZED),
+        }
     } else {
         observation
     })
 }
 
-// Keep the provider's explanation, never an HTTP response body or its request address.
-fn sign_in_gone(message: &str) -> ProviderObservation {
-    let text = message
-        .split_once("; body=")
-        .map_or(message, |(text, _)| text);
-    ProviderObservation::SignInGone {
-        reason: bound_provider_words(&sanitize_sign_in_failure_reason(
-            text,
-            PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN,
-        )),
-    }
-}
-
-// Only a refused read needs the sign-in kind to decide whether limits apply.
-// A key with a usage address can return figures.
+// A follow-up account read may itself fail on an expired credential. It must
+// never erase an actual usage refusal or turn that refusal into a throttle.
 async fn finish_limits_read(
     limits: Result<CodexRateLimitRead, CodexError>,
     service: &CodexService,
 ) -> Result<LimitsRead, DriverError> {
-    match limits {
-        Ok(read) => Ok(LimitsRead::Read {
-            read,
-            account: read_naming_account(service).await,
-        }),
-        Err(CodexError::ProviderRequest { message, .. }) => {
-            // Only the usage GET's status can delay this operation. The app server forwards
-            // the status and body, but omits HTTP headers including Retry-After.
-            let status = usage_status(&message);
-            if status == Some("429 Too Many Requests") {
-                return Ok(LimitsRead::Refused {
-                    observation: ProviderObservation::Throttled { retry_after: None },
-                    refusal: None,
-                });
-            }
-            let account =
-                read_codex_account(&*service.connection()?, CODEX_ACCOUNT_READ_TIMEOUT).await?;
-            Ok(LimitsRead::Refused {
-                observation: match account {
-                    CodexAccountReading::SignedOut => sign_in_gone(&message),
-                    CodexAccountReading::SignedIn { kind, .. }
-                        if read_codex_auth_mode(&kind) == ProviderAuthMode::ApiKey =>
-                    {
-                        ProviderObservation::OutOfScope
-                    }
-                    CodexAccountReading::SignedIn { .. } | CodexAccountReading::Unreadable => {
-                        ProviderObservation::Unanswered
-                    }
-                },
-                refusal: (status == Some("401 Unauthorized")).then_some(message),
-            })
+    let result = match limits {
+        Err(CodexError::ProviderRequest { message, .. }) if message == THROTTLED => {
+            return Ok(LimitsRead::Refused {
+                observation: ProviderObservation::Throttled { retry_after: None },
+                refusal: false,
+            });
         }
-        Err(error) => Err(error.into()),
+        Err(CodexError::ProviderRequest { message, .. }) => Err(message == UNAUTHORIZED),
+        Err(error) => return Err(error.into()),
+        Ok(read) => Ok(read),
+    };
+    let (account, requires_auth) = async {
+        read_codex_account_state(&*service.connection()?, CODEX_ACCOUNT_READ_TIMEOUT).await
     }
-}
-
-// Match the app server's precise backend envelope, excluding any text in the response body.
-fn usage_status(message: &str) -> Option<&str> {
-    let request = message.strip_prefix("failed to fetch codex rate limits: GET ")?;
-    let (url, failure) = request.split_once(" failed: ")?;
-    if url.contains(char::is_whitespace)
-        || !(url.ends_with("/wham/usage") || url.ends_with("/api/codex/usage"))
-    {
-        return None;
+    .await
+    .unwrap_or_else(|_| {
+        tracing::debug!("Codex did not name the account for this usage reading");
+        (CodexAccountReading::Unreadable, None)
+    });
+    if matches!(account, CodexAccountReading::SignedOut) && requires_auth == Some(true) {
+        return Ok(LimitsRead::Refused {
+            observation: ProviderObservation::SignInGone {
+                reason: if matches!(result, Err(true)) {
+                    bound_provider_words(UNAUTHORIZED)
+                } else {
+                    None
+                },
+            },
+            refusal: false,
+        });
     }
-    let (status, _) = failure.split_once("; content-type=")?;
-    Some(status)
-}
-
-// The account `service` names after its limits answered; a read that fails names no one, so the
-// figures it follows are kept.
-async fn read_naming_account(service: &CodexService) -> CodexAccountReading {
-    let reading =
-        async { read_codex_account(&*service.connection()?, CODEX_ACCOUNT_READ_TIMEOUT).await }
-            .await;
-    reading.unwrap_or_else(|error| {
-        tracing::debug!(
-            error = &error as &(dyn std::error::Error + 'static),
-            "a Codex limits read's account read failed, so it names no one"
-        );
-        CodexAccountReading::Unreadable
+    Ok(match result {
+        Ok(read) => LimitsRead::Read { read, account },
+        Err(refusal) => LimitsRead::Refused {
+            observation: match account {
+                CodexAccountReading::SignedIn { kind, .. }
+                    if read_codex_auth_mode(&kind) == ProviderAuthMode::ApiKey =>
+                {
+                    ProviderObservation::OutOfScope
+                }
+                _ => ProviderObservation::Unanswered,
+            },
+            refusal,
+        },
     })
 }
 

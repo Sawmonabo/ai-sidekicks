@@ -49,7 +49,7 @@ pub(super) static TRANSIENT_HOLDS: LazyLock<KeyedLock<CodexServiceHome>> =
 
 /// Whether another reader can borrow this service and who removes its home.
 pub(super) enum TransientUse<'a> {
-    /// A stored turn read in an existing folder.
+    /// A stored turn or terminal identity read in an existing folder.
     Private,
     /// A probe or key check in a temporary home owned until the service stops.
     Temporary(ReadFolder),

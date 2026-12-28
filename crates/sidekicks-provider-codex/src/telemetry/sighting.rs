@@ -10,6 +10,7 @@ use std::sync::Mutex;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::event::usage::{UsageSighting, UsageSightingSource};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -24,6 +25,8 @@ use super::placement::KEPT_RESPONSES;
 pub(crate) struct RequestOutcome {
     /// The status used for the first request on a handed key.
     pub(crate) status: Option<String>,
+    /// The model named by the failed request, for matching a model-specific refusal.
+    pub(crate) model: Option<ProviderToken>,
     response_id: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
     counts: Option<[u64; 6]>,
 }
@@ -51,6 +54,11 @@ impl RequestOutcome {
                 .map(str::to_owned)
         };
         let status = text("status");
+        let model = if status.as_deref() == Some("failed") {
+            text("model").and_then(|model| ProviderToken::new(model).ok())
+        } else {
+            None
+        };
         let response_id = text("response_id")
             .filter(|id| !id.trim().is_empty())
             .and_then(BoundedText::new);
@@ -60,6 +68,7 @@ impl RequestOutcome {
             .map(|usage| sighting_counts(&usage.into()));
         Self {
             status,
+            model,
             response_id,
             counts,
         }

@@ -9,25 +9,37 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::SystemTime;
 
 use serde_json::Value;
 use serde_json::value::RawValue;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::account::limits::applies_to_model;
+use crate::app_server_protocol::{
+    ACCOUNT_RATE_LIMITS_UPDATED_METHOD, ERROR_METHOD, HOOK_COMPLETED_METHOD, HOOK_STARTED_METHOD,
+    THREAD_TOKEN_USAGE_UPDATED_METHOD, TURN_COMPLETED_METHOD,
+};
+use crate::delivery::failure_cause::CODEX_USAGE_LIMIT_EXCEEDED_ERROR;
+use crate::delivery::memory::read_codex_error_kind;
 use crate::rate_limits::next_quota_order;
+use crate::rate_limits::reading::{ordinary_allowed, valid_reply, valid_snapshot};
 use crate::service::command::catalog::CatalogCredential;
 use crate::service::home::CodexServiceKind;
 use crate::service::supervisor::CodexService;
+use crate::service::supervisor::running_turns::CodexRequestAttempt;
 use crate::service::supervisor::start::{
     LOADED_THREADS_PAGE_BOUND, LOADED_THREADS_PAGE_LIMIT, read_codex_loaded_threads,
 };
+use crate::token_usage::read_codex_token_usage;
 use crate::transport::connection::CodexAnswerHook;
 use crate::usage_limit_signal::{
-    CodexRateLimitObservation, CodexUsageAtReceipt, is_codex_hard_stop,
+    CodexRateLimitObservation, CodexReportedLimit, CodexUsageAtReceipt, is_codex_hard_stop,
     observe_codex_rate_limit_read, observe_codex_rate_limit_update,
 };
 
@@ -131,18 +143,18 @@ impl QuotaThreads {
 /// The writer stamps a read at the first queue, without entering service routing.
 /// The reader sees the stamp and its publication together, even on another worker.
 #[derive(Default)]
-pub(crate) struct ReadOrder(Mutex<Option<u64>>);
+pub(crate) struct ReadOrder(Mutex<Option<(u64, SystemTime)>>);
 
 impl ReadOrder {
     /// Called exactly once by the transport while the writer owns the request.
     pub(crate) fn queued(&self) {
         let mut sent = lock(&self.0);
-        *sent = Some(next_quota_order());
+        *sent = Some((next_quota_order(), SystemTime::now()));
     }
 
     /// A read waiting for the writer cannot yet supersede or overlay a push.
     pub(crate) fn ticket(&self) -> Option<u64> {
-        *lock(&self.0)
+        lock(&self.0).map(|(ticket, _)| ticket)
     }
 }
 
@@ -151,11 +163,22 @@ struct PendingRead {
     pushed: CodexRateLimitObservation,
 }
 
+// Codex can also report usageLimitExceeded for a billing refusal. Only an
+// explicit reached mark sent after this failed attempt can distinguish them.
+struct FailedAttempt {
+    attempt: CodexRequestAttempt,
+    dial: u64,
+    login: Arc<CatalogCredential>,
+    model: Option<ProviderToken>,
+    limit: Option<CodexReportedLimit>,
+}
+
 /// One account's readings across reconnects, until the next account or credential takes over.
 #[derive(Default)]
 pub(super) struct CodexRateLimitReadings {
     /// Native thread caches outlive individual turns and reads.
     pub(super) threads: QuotaThreads,
+    failed: Option<FailedAttempt>,
     observation: CodexRateLimitObservation,
     // A browser login can replace the credential without changing the account id.
     credential: Option<Arc<CatalogCredential>>,
@@ -167,6 +190,7 @@ pub(super) struct CodexRateLimitReadings {
     arrival: u64,
     // Registration binds the payer before waiting. Only the writer determines send order.
     reads_out: Vec<PendingRead>,
+    ordinary_allowed: Option<SystemTime>,
     // Only a surviving opted-in reply can authorize an automatic model change.
     applied: Option<u64>,
     // One receiver for all attached leads. Increment for a new payer or a usage failure.
@@ -182,6 +206,8 @@ pub(crate) struct CodexRateLimitReading {
     pub(crate) credential: Option<Arc<CatalogCredential>>,
     /// The last complete request whose answer still owns the snapshot.
     pub(crate) applied: Option<u64>,
+    /// Confirmed by Codex against the payer of the last complete reply.
+    pub(crate) ordinary_allowed: Option<SystemTime>,
     /// The readings.
     pub(crate) observation: CodexRateLimitObservation,
     pushed: BTreeMap<(String, bool), u64>,
@@ -231,6 +257,7 @@ impl CodexRateLimitReadings {
     /// Lay a push over each earlier queued read, or drop those reads on a hard stop.
     /// Return whether any slots should be compared with the shared account record.
     pub(super) fn merge_update(&mut self, service: &CodexService, update: &Value) -> bool {
+        let failed = self.failed.take();
         let arrival = next_quota_order();
         if self.threads.ambiguous() {
             return false;
@@ -249,7 +276,44 @@ impl CodexRateLimitReadings {
         {
             return false;
         }
+        let valid = update.get("rateLimits").is_some_and(valid_snapshot);
+        if (!valid
+            || is_codex_hard_stop(update)
+            || !crate::rate_limits::reading::ordinary_snapshot(&update["rateLimits"], None))
+            && let Some(login) = &self.credential
+        {
+            login.stop_ordinary_usage(arrival);
+        }
+        if !valid {
+            return false;
+        }
         let frame = observe_codex_rate_limit_update(CodexRateLimitObservation::default(), update);
+        if let Some(mut failed) = failed
+            && self
+                .credential
+                .as_ref()
+                .is_some_and(|login| Arc::ptr_eq(login, &failed.login))
+            && let Some(limit) = frame.reported_limit()
+        {
+            let applies = match &limit {
+                CodexReportedLimit::Plan { limit_id, .. } => limit_id.as_ref().is_some_and(|id| {
+                    let id = id.as_str();
+                    let label = frame
+                        .model_alias(id)
+                        .or_else(|| self.observation.model_alias(id));
+                    applies_to_model(
+                        id,
+                        label,
+                        failed.model.as_ref().map_or("", ProviderToken::as_str),
+                    ) == Some(true)
+                }),
+                CodexReportedLimit::Credits(_) => true,
+            };
+            if applies {
+                failed.limit = Some(limit);
+                self.failed = Some(failed);
+            }
+        }
         let stopped = is_codex_hard_stop(update);
         if stopped {
             self.applied = None;
@@ -307,6 +371,15 @@ impl CodexRateLimitReadings {
         let (Some(reply), Some(sent)) = (reply, order.ticket()) else {
             return;
         };
+        let valid = valid_reply(reply);
+        let allowed = valid && ordinary_allowed(reply);
+        if !allowed && let Some(login) = &self.credential {
+            login.stop_ordinary_usage(sent);
+        }
+        if !valid {
+            return;
+        }
+        self.ordinary_allowed = lock(&order.0).filter(|_| allowed).map(|(_, at)| at);
         self.reads_out.retain(|other| {
             other
                 .order
@@ -326,26 +399,99 @@ impl CodexRateLimitReadings {
         self.arrival = next_quota_order();
     }
 
-    /// Retain only the current payer's decision, while the connection still identifies the
-    /// sign-in whose limit was read. Delivery can trail a switch or a new credential.
-    pub(super) fn usage_at_receipt(
-        &self,
+    /// A different attempt starting before the final error makes both requests
+    /// ambiguous. Codex serializes retries of one foreground request.
+    pub(super) fn begin_attempt(&mut self, attempt: &CodexRequestAttempt) -> bool {
+        self.threads.loaded(&attempt.thread_id);
+        self.failed
+            .take()
+            .is_none_or(|failed| attempt.retries(&failed.attempt))
+    }
+
+    /// A competing attempt breaks the link to an unthreaded quota push.
+    pub(super) fn forget_attempt(&mut self) {
+        self.failed = None;
+    }
+
+    /// Keep at most one failed foreground attempt, bound to its original provider login.
+    pub(super) fn failed_attempt(
+        &mut self,
         service: &CodexService,
+        dial: u64,
+        attempt: &CodexRequestAttempt,
+        model: Option<ProviderToken>,
+    ) {
+        self.failed = service.usage_credential().map(|login| FailedAttempt {
+            attempt: attempt.clone(),
+            dial,
+            login,
+            model,
+            limit: None,
+        });
+    }
+
+    /// Codex sends a failed post-hook, optionally the turn's token count, the
+    /// unthreaded limits push, then the final error. Drop interrupted sequences
+    /// and never borrow a reached mark from a read or the service's cache.
+    pub(super) fn usage_at_receipt(
+        &mut self,
+        service: &CodexService,
+        dial: u64,
+        method: &str,
+        thread: Option<&str>,
+        params: &RawValue,
     ) -> Option<Arc<CodexUsageAtReceipt>> {
-        let limit = self.observation.reported_limit()?;
+        let failed = self.failed.take()?;
+        if failed.dial != dial {
+            return None;
+        }
+        let same_thread = thread == Some(failed.attempt.thread_id.as_str());
+        if failed.limit.is_none() {
+            let expected = match method {
+                ACCOUNT_RATE_LIMITS_UPDATED_METHOD => thread.is_none(),
+                HOOK_STARTED_METHOD | HOOK_COMPLETED_METHOD => same_thread,
+                THREAD_TOKEN_USAGE_UPDATED_METHOD => {
+                    same_thread
+                        && read_codex_token_usage(params)?.named_turn_id.as_deref()
+                            == Some(failed.attempt.turn_id.as_str())
+                }
+                _ => false,
+            };
+            if expected {
+                self.failed = Some(failed);
+            }
+            return None;
+        }
+        if !same_thread
+            || !matches!(method, ERROR_METHOD | TURN_COMPLETED_METHOD)
+            || !failed
+                .attempt
+                .final_error_matches(method, params, |error| {
+                    read_codex_error_kind(error).as_deref()
+                        == Some(CODEX_USAGE_LIMIT_EXCEEDED_ERROR)
+                })?
+        {
+            return None;
+        }
+        let limit = failed.limit?;
         let payer = service.provider_account_id()?;
-        let login = self.credential.as_ref()?;
+        let login = service.usage_credential()?;
+        if !Arc::ptr_eq(&login, &failed.login) {
+            return None;
+        }
         login.available(service, &payer).then(|| {
             Arc::new(CodexUsageAtReceipt {
                 payer,
-                login: Arc::clone(login),
+                login,
                 limit,
             })
         })
     }
 
     fn clear(&mut self) {
+        self.forget_attempt();
         self.observation = CodexRateLimitObservation::default();
+        self.ordinary_allowed = None;
         self.credential = None;
         self.applied = None;
         self.pushed.clear();
@@ -368,6 +514,7 @@ impl CodexRateLimitReadings {
             provider_account_id,
             credential: self.credential.clone(),
             applied: self.applied,
+            ordinary_allowed: self.ordinary_allowed,
             observation: match supplied {
                 Some(slots) => self.observation.selected_windows(slots),
                 None => self.observation.clone(),
@@ -601,6 +748,12 @@ impl CodexService {
             routing.rate_limits.restart();
         }
         result
+    }
+
+    /// Capture the original payer before awaiting the account-read gate.
+    pub(crate) fn usage_credential(&self) -> Option<Arc<CatalogCredential>> {
+        self.quota_login(self.catalog_credential())
+            .map(|(login, _)| login)
     }
 
     // Fixed pushes and login changes use launch authority. An authenticated read
