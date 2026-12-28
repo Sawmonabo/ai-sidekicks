@@ -24,11 +24,11 @@ The Preview pane and the machine-wide Browser page are served by two daemon JSON
 | `preview.screencast.acknowledge` | `mutation` | `PreviewScreencastAcknowledgeRequest` → `EmptyPayload` | Acknowledges one frame by its `ackToken`, which the service passes to `Page.screencastFrameAck` |
 | `preview.screencast.input.send` | `mutation` | `PreviewScreencastInputSendRequest` → `PreviewScreencastInputSendResponse` | One press, move, release, wheel, touch or key from the device, answered with the `messageId` the service gives it, which a menu, a file chooser or a download that input raised names |
 | `preview.screencast.edit` | `mutation` | `PreviewScreencastEditRequest` → `PreviewMenuEditResponse` | The device's menu's `Paste` with its text, `Select all`, or `Cut`'s removal, naming the menu's `messageId`; refused with `preview.editRefused`, changing nothing, where the page took other input after the menu opened |
-| `preview.screencast.file.stage.start` | `mutation` | `PreviewScreencastFileStageStartRequest` → `ArtifactIngestStartResponse` | Reserve a temporary file only for this device’s open sign-in chooser. Repeating the same opening returns the original handle |
-| `preview.screencast.file.stage.write` | `mutation` | `ArtifactIngestWriteRequest` → `ArtifactIngestWriteResponse` | One chunk under the same limits and numbering as attachment ingest, bound to the same viewer and chooser |
-| `preview.screencast.file.stage.complete` | `mutation` | `ArtifactIngestCompleteRequest` → `PreviewScreencastFileStageCompleteResponse` | Return a temporary file reference redeemable only on that chooser. An empty chooser answer or a disconnect discards remaining staged uploads |
+| `preview.screencast.fileStage.start` | `mutation` | `PreviewScreencastFileStageStartRequest` → `ArtifactIngestStartResponse` | Reserve a temporary file only for this device’s open sign-in chooser. Repeating the same opening returns the original handle |
+| `preview.screencast.fileStage.write` | `mutation` | `ArtifactIngestWriteRequest` → `ArtifactIngestWriteResponse` | One chunk under the same limits and numbering as attachment ingest, bound to the same viewer and chooser |
+| `preview.screencast.fileStage.complete` | `mutation` | `ArtifactIngestCompleteRequest` → `PreviewScreencastFileStageCompleteResponse` | Return a temporary file reference redeemable only on that chooser. An empty chooser answer or a disconnect discards remaining staged uploads |
 | `preview.screencast.save.read` | `mutation` | `PreviewScreencastSaveReadRequest` → `EmptyPayload` | A browser grants its stream one `savePart` at the next byte. A receiving desktop takes parts automatically under lane credit |
-| `preview.screencast.file.choose` | `mutation` | `PreviewScreencastFileChooseRequest` → `PreviewScreencastFileChooseResponse` | The device's answer to a file chooser or a File System Access picker its press or key opened: the files it picked from its own, each first staged on the machine through the `artifact.ingest.start` / `artifact.ingest.write` / `artifact.ingest.complete` trio (the `file.stage` trio for sign-in pages) and named here by its artifact id, a folder's each with its path inside the folder, which the service sets on the page's input or drops on the page for its picker, or none for a cancel; a malformed path is refused with `preview.filePathRefused` |
+| `preview.screencast.file.choose` | `mutation` | `PreviewScreencastFileChooseRequest` → `PreviewScreencastFileChooseResponse` | The device's answer to a file chooser or a File System Access picker its press or key opened: the files it picked from its own, each first staged on the machine through the `artifact.ingest.start` / `artifact.ingest.write` / `artifact.ingest.complete` trio (the `fileStage` trio for sign-in pages) and named here by its artifact id, a folder's each with its path inside the folder, which the service sets on the page's input or drops on the page for its picker, or none for a cancel; a malformed path is refused with `preview.filePathRefused` |
 | `preview.screencast.save.acknowledge` | `mutation` | `PreviewScreencastSaveAcknowledgeRequest` → `EmptyPayload` | The device has written a save's last part where its host keeps it, or thrown a held save away with `Cancel`, so the service deletes its copy and starts that device's next save |
 | `browser.siteData.list` | `query` | `EmptyPayload` → `BrowserSiteDataListResponse` | The sites with saved data, each saying whether it holds an unexpired cookie |
 | `browser.siteData.forget` | `mutation` | `BrowserSiteRequest` → `BrowserSiteDataForgetResponse` | `Forget`: one site's full erase — cookies, storage, cache and service workers — across its registrable domain |
@@ -444,8 +444,9 @@ interface PreviewScreencastFileChooseRequest {
   sessionId?: SessionId;
   pageId: string;
   messageId: string; // the chooser's
-  // Each from its artifact.ingest.complete; for `selectFolder` with the file's `/`-separated path
-  // inside the picked folder, as `sub/b.txt`.
+  // For a session page, use the id from `artifact.ingest.complete`. For a sign-in page, use the
+  // temporary id from `preview.screencast.fileStage.complete` for this chooser only.
+  // For `selectFolder`, include the file's `/`-separated path within the folder, as in `sub/b.txt`.
   files: Array<{ artifactId: ArtifactId; path?: string }>;
   folderName?: string; // the picked folder's own name, for `selectFolder`
 }

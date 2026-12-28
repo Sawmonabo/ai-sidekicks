@@ -480,11 +480,12 @@ pub struct PreviewMenuEditResponse {
 /// method's refusal, not the schema's, so an empty path still reaches the daemon.
 pub type PreviewChosenFilePath = BoundedText<0, FILE_PATH_MAX_LEN>;
 
-/// One file the device picked, already staged on the machine through the attachment ingest.
+/// One file the device picked and staged on the machine for a page's chooser.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PreviewChosenFile {
-    /// The staged artifact, from its ingest's completion.
+    /// A session page uses the id from `artifact.ingest.complete`. A sign-in page uses the
+    /// temporary id from `preview.screencast.fileStage.complete` for this chooser only.
     pub artifact_id: ArtifactId,
     /// For a folder, the file's path inside it, as `sub/b.txt`.
     #[serde(

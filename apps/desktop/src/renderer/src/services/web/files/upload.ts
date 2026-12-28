@@ -37,7 +37,7 @@ export async function writeUpload(
             ...description,
             sessionId: destination,
           })
-        : await callDaemon(bridge, "preview.screencast.file.stage.start", {
+        : await callDaemon(bridge, "preview.screencast.fileStage.start", {
             ...description,
             ...destination,
           });
@@ -54,7 +54,7 @@ export async function writeUpload(
         bridge,
         typeof destination === "string"
           ? "artifact.ingest.write"
-          : "preview.screencast.file.stage.write",
+          : "preview.screencast.fileStage.write",
         {
           ingestId,
           sequenceNumber,

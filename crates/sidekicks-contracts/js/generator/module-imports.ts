@@ -26,8 +26,9 @@ export const GENERATED_FOLDER = "generated";
 
 /** The import specifier from `fromModule`'s file to `toModule`'s, both paths under one folder. */
 export function moduleSpecifier(fromModule: string, toModule: string): string {
-  const relative = posix.relative(posix.dirname(fromModule), toModule);
-  return `${relative.startsWith(".") ? relative : `./${relative}`}.js`;
+  // A module can share its name with the directory containing the importer.
+  const relative = posix.relative(posix.dirname(fromModule), `${toModule}.js`);
+  return relative.startsWith(".") ? relative : `./${relative}`;
 }
 
 /** The imports of one generated module, rendered sorted by specifier. */

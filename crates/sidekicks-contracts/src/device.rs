@@ -163,6 +163,7 @@ pub struct DeviceListSnapshot {
     #[garde(dive)]
     pub account: AccountReadResponse,
     /// The signed-in user’s WebAuthn handle, for the authenticator’s credential list.
+    #[garde(skip)]
     pub user_handle: UserHandle,
     /// The latest statement reflected in these rows, `null` only before the chain opens.
     #[serde(deserialize_with = "nullable")]
@@ -327,6 +328,7 @@ pub struct TrustedDevice {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeviceTrustedListResponse {
     /// Latest statement verified by the machine in the same read as these devices.
+    #[garde(skip)]
     pub statement_head: TrustStatementHash,
     /// The devices.
     #[garde(dive)]

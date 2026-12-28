@@ -153,7 +153,7 @@ async function stage(
   if (ready.status === "refused") return ready;
   const complete = await callDaemon(
     bridge,
-    sessionId ? "artifact.ingest.complete" : "preview.screencast.file.stage.complete",
+    sessionId ? "artifact.ingest.complete" : "preview.screencast.fileStage.complete",
     { ingestId: ready.value },
   );
   if (complete.status === "refused") return complete;

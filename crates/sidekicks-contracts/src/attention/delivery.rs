@@ -222,11 +222,17 @@ pub struct AttentionDeliveryOutcome {
 #[serde(tag = "state", rename_all = "camelCase", deny_unknown_fields)]
 pub enum AttentionWebAddressReading {
     /// Only the scheme and host may leave the service.
-    Saved { host: NonEmptyText },
+    Saved {
+        /// The saved address as `scheme://host`, without the port, path or query.
+        host: NonEmptyText,
+    },
     /// No address has been saved.
     Empty {},
     /// The keychain refused the read.
-    Unavailable { cause: KeychainRefusalCause },
+    Unavailable {
+        /// Why the service could not check for a saved address.
+        cause: KeychainRefusalCause,
+    },
 }
 
 /// What the web address last did, independently of access to the address itself.
@@ -296,11 +302,16 @@ pub struct AttentionMailboxRequest {
 pub enum AttentionMailCredentials {
     /// Credentials for the recipient and transport currently displayed.
     Read {
+        /// The Microsoft sign-in status for this mailbox.
         sign_in: AttentionMailSignIn,
+        /// Whether a password is saved for this recipient, server, port and user name.
         password_saved: bool,
     },
     /// The keychain refused the read.
-    Unavailable { cause: KeychainRefusalCause },
+    Unavailable {
+        /// Why the service could not check this mailbox's credentials.
+        cause: KeychainRefusalCause,
+    },
     /// The saved recipient or transport changed since the window's settings read.
     MailboxChanged {},
     /// The machine's current mailbox could not be read.

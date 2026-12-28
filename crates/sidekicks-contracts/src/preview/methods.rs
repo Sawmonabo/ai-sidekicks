@@ -146,25 +146,28 @@ methods! {
             refusals: [SessionNotFound, PreviewPageNotFound, PreviewEditRefused],
         },
         /// Opens a sign-in's temporary upload on its own chooser.
-        PreviewScreencastFileStageStart = mutation "preview.screencast.file.stage.start" {
+        PreviewScreencastFileStageStart = mutation "preview.screencast.fileStage.start" {
             mutating: true,
             params: PreviewScreencastFileStageStartRequest,
             result: ArtifactIngestStartResponse,
-            refusals: [PreviewPageNotFound,PreviewFilePathRefused,ArtifactIdempotencyConflict,ArtifactTooLarge,ArtifactIngestCapacityExhausted],
+            refusals: [
+                PreviewPageNotFound, ArtifactIdempotencyConflict, ArtifactTooLarge,
+                ArtifactIngestCapacityExhausted,
+            ],
         },
         /// Spools one numbered chunk for the same device.
-        PreviewScreencastFileStageWrite = mutation "preview.screencast.file.stage.write" {
+        PreviewScreencastFileStageWrite = mutation "preview.screencast.fileStage.write" {
             mutating: true,
             params: ArtifactIngestWriteRequest,
             result: ArtifactIngestWriteResponse,
-            refusals: [ArtifactIngestStreamInvalid,ArtifactTooLarge],
+            refusals: [PreviewPageNotFound, ArtifactIngestStreamInvalid, ArtifactTooLarge],
         },
         /// Returns a temporary reference, never a path.
-        PreviewScreencastFileStageComplete = mutation "preview.screencast.file.stage.complete" {
+        PreviewScreencastFileStageComplete = mutation "preview.screencast.fileStage.complete" {
             mutating: true,
             params: ArtifactIngestCompleteRequest,
             result: PreviewScreencastFileStageCompleteResponse,
-            refusals: [ArtifactIngestStreamInvalid],
+            refusals: [PreviewPageNotFound, ArtifactIngestStreamInvalid],
         },
         /// Grants the browser's stream credit for exactly the next part.
         PreviewScreencastSaveRead = mutation "preview.screencast.save.read" {
