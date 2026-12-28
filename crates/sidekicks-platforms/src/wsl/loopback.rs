@@ -7,7 +7,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::place::WslPlace;
+use tokio::io::AsyncReadExt as _;
 use tokio::net::TcpStream;
+use tokio_util::sync::CancellationToken;
 
 use super::channel::StreamKind;
 use super::{Operation, WslStream};
@@ -163,6 +165,31 @@ impl Endpoint {
         connected(stream).await
     }
 
+    /// Keep an approved listener's current guest busy between connections without
+    /// dialing the listener. Dropping this future releases the guest request.
+    pub async fn hold(
+        self,
+        spawner: &Spawner,
+        place: &WslPlace,
+        ended: &CancellationToken,
+    ) -> io::Result<()> {
+        let channel =
+            super::client::live_channel(spawner, place).ok_or(io::ErrorKind::NotConnected)?;
+        if ended.is_cancelled() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let mut stream = tokio::time::timeout(super::CALL_DEADLINE, async {
+            let mut stream = channel
+                .open(&Request(Target::Hold(self)), StreamKind::Observer)
+                .await?;
+            stream.read_reply::<()>().await?;
+            Ok::<_, io::Error>(stream)
+        })
+        .await??;
+        stream.read(&mut [0]).await?;
+        Err(io::ErrorKind::NotConnected.into())
+    }
+
     #[cfg(any(target_os = "linux", windows))]
     async fn verify(self) -> io::Result<()> {
         tokio::task::spawn_blocking(move || {
@@ -222,6 +249,7 @@ impl Endpoint {
 enum Target {
     Loopback { address: Option<IpAddr>, port: u16 },
     Listener(Endpoint),
+    Hold(Endpoint),
 }
 
 /// A local port selected by a caller or a guest listener selected by discovery.
@@ -257,6 +285,22 @@ pub async fn serve(arguments: serde_json::Value, mut stream: WslStream) -> io::R
     let Request(target) = serde_json::from_value(arguments)?;
     let mut socket = match target {
         Target::Listener(endpoint) => endpoint.accept().await?,
+        Target::Hold(endpoint) => {
+            #[cfg(not(any(target_os = "linux", windows)))]
+            {
+                let _ = endpoint;
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            #[cfg(any(target_os = "linux", windows))]
+            {
+                endpoint.verify().await?;
+                // This observer counts only after verifying the selected listener.
+                let _hold = super::hold_guest_request();
+                stream.reply(&()).await?;
+                stream.read(&mut [0]).await?;
+                return Ok(());
+            }
+        }
         Target::Loopback {
             address: Some(address),
             port,

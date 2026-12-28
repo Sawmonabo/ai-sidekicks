@@ -17,6 +17,7 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio_util::either::Either;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::{Browser, Discovery, Endpoint, PageLink, Projects};
 
@@ -68,12 +69,77 @@ impl SharedListener {
 }
 
 /// A listening port's location and optional name for the shared-ports list.
-#[derive(Clone, PartialEq, Eq)]
 pub struct PortListening {
-    /// Absent on a single-place host.
-    pub place: Option<Place>,
     /// The listening program when recognized.
     pub framework: Option<NonEmptyText>,
+    selected: Option<SharedListener>,
+    hold: Option<AbortOnDropHandle<()>>,
+}
+
+impl PortListening {
+    /// Absent on a single-place host.
+    pub fn place(&self) -> Option<&Place> {
+        self.selected.as_ref().map(SharedListener::place)
+    }
+
+    /// A change in serving guests invalidates the uniqueness proof.
+    pub fn current(&self) -> bool {
+        self.selected
+            .as_ref()
+            .is_none_or(|target| target.check_places().is_ok())
+    }
+
+    /// A new registration must obtain its own reading before taking a hold.
+    pub fn release(&mut self) {
+        self.hold = None;
+    }
+
+    /// Called only after the grant owner accepts this exact place. An unchanged
+    /// listener keeps its existing stream between scans and between connections.
+    pub fn keep_serving(&mut self, previous: Option<&mut Self>, stop: &CancellationToken) {
+        let Some(target) = &self.selected else { return };
+        let Place::Wsl(place) = &target.place else {
+            return;
+        };
+        if stop.is_cancelled() || target.check_places().is_err() {
+            return;
+        }
+        if let Some(previous) = previous
+            && previous.selected.as_ref().is_some_and(|prior| {
+                prior.endpoint == target.endpoint
+                    && prior.place == target.place
+                    && prior.check_places().is_ok()
+            })
+            && previous
+                .hold
+                .as_ref()
+                .is_some_and(|hold| !hold.is_finished())
+        {
+            self.hold = previous.hold.take();
+            return;
+        }
+        let Some(ended) = wsl::server_disconnect(&target.spawner, place) else {
+            return;
+        };
+        let endpoint = target.endpoint;
+        let spawner = target.spawner.clone();
+        let place = place.clone();
+        let mut serving = target.running.clone();
+        let stop = stop.clone();
+        self.hold = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => {}
+                () = ended.cancelled() => {}
+                _ = serving.changed() => {}
+                result = endpoint.hold(&spawner, &place, &ended) => {
+                    if let Err(error) = result {
+                        tracing::debug!(%error, "The shared listener stopped serving");
+                    }
+                }
+            }
+        })));
+    }
 }
 
 /// The list instance and its complete current reading, never deltas from different places.
@@ -174,7 +240,7 @@ impl ScanPlan {
             if ambiguous.contains(&port) {
                 continue;
             }
-            let place = if wsl::is_host(spawner) {
+            let selected = if wsl::is_host(spawner) {
                 let Some((process, started)) = row.identity else {
                     continue;
                 };
@@ -187,23 +253,25 @@ impl ScanPlan {
                     continue;
                 }
                 let place = guest.map_or(Place::Windows(WindowsPlace::Value), Place::Wsl);
+                let listener = SharedListener {
+                    endpoint,
+                    place,
+                    spawner: spawner.clone(),
+                    running: self.running.clone(),
+                };
                 if let Some(request) = self.pending.get(&port) {
-                    request.send_replace(Some(SharedListener {
-                        endpoint,
-                        place: place.clone(),
-                        spawner: spawner.clone(),
-                        running: self.running.clone(),
-                    }));
+                    request.send_replace(Some(listener.clone()));
                 }
-                Some(place)
+                Some(listener)
             } else {
                 None
             };
             readings.insert(
                 port,
                 PortListening {
-                    place,
+                    selected,
                     framework: row.framework,
+                    hold: None,
                 },
             );
         }
@@ -215,6 +283,12 @@ impl ScanPlan {
 }
 
 impl<L: PageLink + 'static> Browser<L> {
+    /// Observe only already serving guests on a configured host.
+    pub fn serving_guests(&self) -> Option<watch::Receiver<Vec<WslPlace>>> {
+        let spawner = &self.inner.discovery.spawner;
+        wsl::is_host(spawner).then(|| wsl::running_distributions(spawner))
+    }
+
     /// The list wakes the existing discovery loop. It does not start a guest or probe HTTP.
     pub fn follow_listeners(
         &self,

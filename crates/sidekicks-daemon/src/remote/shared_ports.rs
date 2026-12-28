@@ -21,7 +21,7 @@ use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::remote::shared_ports::listening::{PortListeningReadings, SharedPortListeningSource};
 use crate::remote::shared_ports::loopback::{SharedPortConnectError, SharedPortConnection};
@@ -85,8 +85,8 @@ struct SharedPortList {
     listed: watch::Sender<Arc<[Port]>>,
     /// Each reader's outlet.
     readers: LatestValueOutlets<PreviewPortShareListFrame>,
-    /// Stops the listening source's follow, held while any reader reads the list.
-    listening_follow: Option<CancellationToken>,
+    /// Readers and an active registration on a serving WSL host share one discovery loop.
+    listening_follow: Weak<DropGuard>,
 }
 
 /// Both lifetimes are fixed synchronously at dispatch, before the handler can wait.
@@ -129,7 +129,7 @@ impl SharedPorts {
                 listening: PortListeningReadings::new(),
                 listed,
                 readers: LatestValueOutlets::default(),
-                listening_follow: None,
+                listening_follow: Weak::new(),
             }),
         }))
     }
@@ -270,44 +270,42 @@ impl SharedPorts {
         self.connect_loopback(&shared).await
     }
 
-    /// Sends the list as it stands through `outlet`, then every later list, until the answered
-    /// detach runs. The first reader starts following what listens on the ports, and the last
-    /// one's detach stops it.
+    /// Sends the current list and holds discovery until this reader detaches.
     pub(crate) fn follow(
         self: &Arc<Self>,
         outlet: LatestValueOutlet<PreviewPortShareListFrame>,
     ) -> impl FnOnce() + Send + use<> {
-        let (id, listening_follow) = {
+        let follow = self.follow_listeners();
+        let id = {
             let mut list = lock(&self.list);
-            let listening_follow = if list.listening_follow.is_none() {
-                // Readings from a follow that stopped are stale.
-                list.listening.clear();
-                let stop = CancellationToken::new();
-                list.listening_follow = Some(stop.clone());
-                Some((list.listed.subscribe(), stop))
-            } else {
-                None
-            };
             outlet.send(list.frame());
-            (list.readers.attach(outlet), listening_follow)
+            list.readers.attach(outlet)
         };
-        // Outside the lock, so a source that reads at once can hand its readings straight in.
-        if let Some((listed, stop)) = listening_follow {
-            let sink = self.listening_sink(stop.clone());
-            self.listening_source.follow(listed, sink, stop);
-        }
-        let shared_ports: Weak<Self> = Arc::downgrade(self);
+        let shared_ports = Arc::downgrade(self);
         move || {
             if let Some(shared_ports) = shared_ports.upgrade() {
-                let mut list = lock(&shared_ports.list);
-                list.readers.detach(id);
-                if list.readers.is_empty()
-                    && let Some(stop) = list.listening_follow.take()
-                {
-                    stop.cancel();
-                }
+                lock(&shared_ports.list).readers.detach(id);
             }
+            drop(follow);
         }
+    }
+
+    // Do not hold the list lock during startup. A source may report synchronously.
+    fn follow_listeners(self: &Arc<Self>) -> Arc<DropGuard> {
+        let (listed, stop, follow) = {
+            let mut list = lock(&self.list);
+            if let Some(follow) = list.listening_follow.upgrade() {
+                return follow;
+            }
+            list.listening.clear();
+            let stop = CancellationToken::new();
+            let follow = Arc::new(stop.clone().drop_guard());
+            list.listening_follow = Arc::downgrade(&follow);
+            (list.listed.subscribe(), stop, follow)
+        };
+        let sink = self.listening_sink(stop.clone());
+        self.listening_source.follow(listed, sink, stop);
+        follow
     }
 }
 
@@ -336,9 +334,13 @@ impl SharedPortList {
 
     // Tells the listening source and every reader of a change to the list.
     fn announce_list(&self) {
+        self.refresh_listed();
+        self.announce_frame();
+    }
+
+    fn refresh_listed(&self) {
         self.listed
             .send_replace(self.ports.iter().map(|shared| shared.port).collect());
-        self.announce_frame();
     }
 
     fn announce_frame(&self) {
@@ -392,6 +394,12 @@ mod tests {
     struct NoListeners;
 
     impl SharedPortListeningSource for NoListeners {
+        fn serving_guests(
+            &self,
+        ) -> Option<watch::Receiver<Vec<sidekicks_contracts::place::WslPlace>>> {
+            None
+        }
+
         fn follow(
             &self,
             _listed: watch::Receiver<Arc<[Port]>>,

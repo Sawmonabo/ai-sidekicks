@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use futures::{StreamExt as _, stream};
@@ -66,7 +66,7 @@ pub(crate) struct Discovery {
     roots: OnceLock<Box<Roots>>,
     shared: SharedPorts,
     forwards: Forwards,
-    wake: Notify,
+    wake: Arc<Notify>,
     spawner: Spawner,
     stop: CancellationToken,
 }
@@ -75,7 +75,17 @@ pub(crate) struct Discovery {
 pub(crate) struct Servers {
     updates: watch::Sender<ServerReading>,
     known: Mutex<Vec<Candidate>>,
-    routes: Mutex<HashMap<PreviewPageId, Arc<Route>>>,
+    routes: Mutex<HashMap<PreviewPageId, Weak<PageRoute>>>,
+}
+
+/// Only the live target owns its route. A discarded or retired target releases it
+/// even if its directory write is still queued.
+#[derive(Default)]
+pub(crate) struct PageRoute(Mutex<Option<Arc<Route>>>);
+
+fn attached_route(slot: &Weak<PageRoute>) -> Option<Arc<Route>> {
+    let page = slot.upgrade()?;
+    lock(&page.0).clone()
 }
 
 impl Default for Servers {
@@ -91,23 +101,76 @@ impl Default for Servers {
 impl Servers {
     /// True while a subscription or a live local page needs the next scan.
     pub(crate) fn active(&self) -> bool {
-        self.updates.receiver_count() != 0 || !lock(&self.routes).is_empty()
+        self.updates.receiver_count() != 0 || self.has_route()
     }
 
-    /// Drops routes when a tab disappears, is released or leaves its server.
-    pub(crate) fn retain(&self, frame: &mut PreviewPageListFrame) {
+    fn has_route(&self) -> bool {
+        lock(&self.routes)
+            .values()
+            .any(|slot| attached_route(slot).is_some())
+    }
+
+    /// Reserve a fresh slot when preparing a target. No route is published yet.
+    pub(crate) fn attach(&self, id: &PreviewPageId) -> Arc<PageRoute> {
+        let slot = Arc::new(PageRoute::default());
         let mut routes = lock(&self.routes);
-        routes.retain(|id, route| {
-            let Some(page) = frame.pages.iter_mut().find(|page| page.page_id == *id) else {
-                return false;
+        routes.retain(|_, slot| slot.strong_count() > 0);
+        routes.insert(id.clone(), Arc::downgrade(&slot));
+        slot
+    }
+
+    /// Project the proposed directory without disturbing any live page before commit.
+    pub(crate) fn stage(
+        &self,
+        frame: &mut PreviewPageListFrame,
+        replacement: Option<(&PreviewPageId, &Destination, &Discovery)>,
+    ) -> impl FnOnce() + Send + use<> {
+        let mut changes = Vec::new();
+        let mut wake = None;
+        for (id, slot) in lock(&self.routes).iter() {
+            let replacing = replacement.filter(|(page, _, _)| *page == id);
+            let route = match replacing {
+                Some((_, destination, discovery)) => {
+                    if destination.routed() {
+                        wake = Some(Arc::clone(&discovery.wake));
+                    }
+                    destination.route.clone()
+                }
+                None => attached_route(slot),
             };
-            if page.released {
-                return false;
+            if route.is_none() && replacing.is_none() {
+                continue;
             }
-            let matches = route.matches(page);
-            page.dev_server_port = matches.then(|| route.port());
-            matches
-        });
+            let active = frame
+                .pages
+                .iter_mut()
+                .find(|page| page.page_id == *id && !page.released);
+            let kept = active.is_some_and(|page| {
+                page.dev_server_port = route
+                    .as_ref()
+                    .filter(|route| route.matches(page))
+                    .map(|route| route.port());
+                page.dev_server_port.is_some()
+            });
+            if kept && replacing.is_none() {
+                continue;
+            }
+            changes.push((slot.clone(), route.filter(|_| kept)));
+        }
+        move || {
+            for (slot, route) in changes {
+                if let Some(slot) = slot.upgrade() {
+                    let mut current = lock(&slot.0);
+                    *current = route;
+                    if let Some(route) = current.as_ref() {
+                        route.accept();
+                    }
+                }
+            }
+            if let Some(wake) = wake {
+                wake.notify_one();
+            }
+        }
     }
 
     fn tracked(&self, frame: &PreviewPageListFrame) -> Vec<(PreviewPageId, Tracked)> {
@@ -117,7 +180,10 @@ impl Servers {
             .iter()
             .filter_map(|page| {
                 let port = page.dev_server_port?;
-                let endpoint = routes.get(&page.page_id).map(|route| route.endpoint);
+                let endpoint = routes
+                    .get(&page.page_id)
+                    .and_then(attached_route)
+                    .map(|route| route.endpoint);
                 (page.released || endpoint.is_some())
                     .then(|| (page.page_id.clone(), Tracked { endpoint, port }))
             })
@@ -130,7 +196,7 @@ impl Servers {
             return false;
         }
         let routes = lock(&self.routes);
-        let current = routes.get(&page.page_id);
+        let current = routes.get(&page.page_id).and_then(attached_route);
         match expected.endpoint {
             Some(endpoint) => current.is_some_and(|route| {
                 route.endpoint == endpoint
@@ -194,7 +260,7 @@ impl Discovery {
             stop,
             roots: OnceLock::new(),
             shared: SharedPorts::default(),
-            wake: Notify::new(),
+            wake: Arc::new(Notify::new()),
             forwards: Forwards::default(),
         }
     }
@@ -338,7 +404,12 @@ impl<L: PageLink + 'static> Browser<L> {
                         error.downcast_ref::<WorkingFolderReadError>(),
                         Some(WorkingFolderReadError::Refused(_))
                     ) {
-                        lock(&session.servers.routes).clear();
+                        for slot in lock(&session.servers.routes)
+                            .values()
+                            .filter_map(Weak::upgrade)
+                        {
+                            lock(&slot.0).take();
+                        }
                     } else {
                         retry = true;
                     }
@@ -347,7 +418,7 @@ impl<L: PageLink + 'static> Browser<L> {
                     continue;
                 }
             };
-            if folder.shape == SessionShape::Chat && lock(&session.servers.routes).is_empty() {
+            if folder.shape == SessionShape::Chat && !session.servers.has_route() {
                 continue;
             }
             let (place, mut scope) = self.inner.discovery.scope(&session, folder);
@@ -450,14 +521,14 @@ impl<L: PageLink + 'static> Browser<L> {
         // even if a new process has already taken its port in the guest.
         let prior = lock(&session.servers.routes)
             .values()
+            .filter_map(attached_route)
             .find(|route| {
                 !discovered
                     && place.is_some()
                     && route.address.port() == displayed.get()
                     && ip == Some(route.address.ip())
                     && requested.is_none_or(|port| port == route.port())
-            })
-            .cloned();
+            });
         let port = requested
             .or_else(|| prior.as_ref().map(|route| route.port()))
             .unwrap_or(displayed);
@@ -580,15 +651,9 @@ impl Destination {
         Ok(tab)
     }
 
-    /// Transfers the route to the page once the host has accepted it.
-    pub(crate) fn keep(&self, session: &Session, page: &PreviewPageId, discovery: &Discovery) {
-        let mut routes = lock(&session.servers.routes);
-        if let Some(route) = &self.route {
-            routes.insert(page.clone(), Arc::clone(route));
-            discovery.wake.notify_one();
-        } else {
-            routes.remove(page);
-        }
+    /// Only a local listener needs a live route restored with its directory entry.
+    pub(crate) fn routed(&self) -> bool {
+        self.route.is_some()
     }
 }
 

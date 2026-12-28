@@ -65,12 +65,20 @@ struct Authority {
     stop: CancellationToken,
 }
 
+impl Tunnels {
+    /// The same enrollment lifetime that admits new connections.
+    pub(super) fn listening_scope(&self) -> Option<CancellationToken> {
+        let active = lock(&self.active).upgrade()?;
+        (!active.stop.is_cancelled()).then(|| active.stop.clone())
+    }
+}
+
 impl SharedPorts {
     /// Hold the current enrollment across reconnects, until listening stops. Each accepted
     /// connection joins this grant's drain before dialing a local socket.
     #[must_use]
     pub(crate) fn allow_tunnels(
-        &self,
+        self: &Arc<Self>,
         grant: &RemoteGrant,
         stop: &CancellationToken,
         certificate: watch::Receiver<Option<PortCertificate>>,
@@ -82,7 +90,11 @@ impl SharedPorts {
             capacity: Mutex::default(),
             stop: stop.clone(),
         });
-        *lock(&self.tunnels.active) = Arc::downgrade(&registration);
+        {
+            let mut list = lock(&self.list);
+            *lock(&self.tunnels.active) = Arc::downgrade(&registration);
+            self.follow_guests(&mut list, stop);
+        }
         registration
     }
 

@@ -136,6 +136,7 @@ impl<L: PageLink + 'static> Browser<L> {
         let prepared = Prepared {
             changes,
             view: LivePage {
+                _route: session.servers.attach(id),
                 page,
                 owner,
                 sandboxed,
@@ -173,15 +174,32 @@ impl<L: PageLink + 'static> Browser<L> {
                 }
                 admission.check()?;
             }
+            if let Some(destination) = restoring
+                .as_ref()
+                .filter(|destination| destination.routed())
+            {
+                // A restored target can move to another local port. A viewer may
+                // reattach without a subsequent activation or navigation write.
+                let mut frame = session.list();
+                let at = pages::index(&frame, id)?;
+                page.commands(admission)
+                    .refresh(&mut frame.pages[at], None)
+                    .await?;
+                self.inner
+                    .pages
+                    .save(
+                        session,
+                        frame,
+                        Some((id, destination, &self.inner.discovery)),
+                    )
+                    .await?;
+            }
             Ok::<(), sidekicks_workflow::engine::ports::PortError>(())
         }
         .await;
         if let Err(error) = ready {
             self.discard(session, id, Some(prepared)).await;
             return Err(error);
-        }
-        if let Some(destination) = restoring {
-            destination.keep(session, id, &self.inner.discovery);
         }
         Ok(Some(prepared))
     }

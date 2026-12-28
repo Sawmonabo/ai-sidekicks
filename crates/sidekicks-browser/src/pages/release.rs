@@ -179,7 +179,7 @@ impl<L: PageLink + 'static> Browser<L> {
         }
         live.remove(&candidate.id);
         frame.pages[at].released = true;
-        self.inner.pages.save(session, frame).await?;
+        self.inner.pages.save(session, frame, None).await?;
         *last = Some(Instant::now());
         Ok((Some(candidate.id), true))
     }

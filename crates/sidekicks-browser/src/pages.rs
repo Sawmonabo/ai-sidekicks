@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::cdp::{Commands, Page, Result, field};
+use crate::dev_servers::{Destination, Discovery, PageRoute};
 
 /// Mints the identifier shared by a new tab and its debugger.
 pub(crate) fn new_id() -> PreviewPageId {
@@ -55,6 +56,8 @@ pub enum Refusal {
 
 /// A tab attached to one debugger with the host and mode that created it.
 pub(crate) struct LivePage {
+    /// Own the tab's local listener only as long as this target survives.
+    pub(crate) _route: Arc<PageRoute>,
     /// The page receiving calls.
     pub(crate) page: Page,
     /// Desktop transport for native pages, absent on the pipe.
@@ -222,24 +225,31 @@ impl Store {
         &self,
         session: &Session,
         mut frame: PreviewPageListFrame,
+        replacement: Option<(&PreviewPageId, &Destination, &Discovery)>,
     ) -> Result<()> {
         session.check_active()?;
-        session.servers.retain(&mut frame);
+        let publish = session.servers.stage(&mut frame, replacement);
         let written = icons::store(&mut frame)?;
+        let updates = session.updates.clone();
         self.writer
-            .write(vec![WriteStatement {
-                sql: Cow::Borrowed(
-                    "INSERT INTO preview_pages(session_id,frame) VALUES(@session,@frame)
+            .write_then(
+                vec![WriteStatement {
+                    sql: Cow::Borrowed(
+                        "INSERT INTO preview_pages(session_id,frame) VALUES(@session,@frame)
                 ON CONFLICT(session_id) DO UPDATE SET frame=excluded.frame",
-                ),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@session", session.id.text().as_str()),
-                    text_binding("@frame", &written),
-                ]),
-                expected_row_count: Some(1),
-            }])
+                    ),
+                    bindings: StatementBindings::Named(vec![
+                        text_binding("@session", session.id.text().as_str()),
+                        text_binding("@frame", &written),
+                    ]),
+                    expected_row_count: Some(1),
+                }],
+                Box::new(move |_| {
+                    publish();
+                    updates.send_replace(frame);
+                }),
+            )
             .await?;
-        session.updates.send_replace(frame);
         Ok(())
     }
 }

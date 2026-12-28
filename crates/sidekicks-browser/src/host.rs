@@ -199,7 +199,7 @@ impl<L: PageLink + 'static> Browser<L> {
         page.commands(None)
             .refresh(&mut frame.pages[at], None)
             .await?;
-        self.inner.pages.save(&session, frame).await
+        self.inner.pages.save(&session, frame, None).await
     }
 
     /// Accepts one event or reply only from the connection owning this page.
@@ -266,7 +266,7 @@ impl<L: PageLink + 'static> Browser<L> {
         let id = tab.page_id.clone();
         frame.active_index = pages::active(Some(frame.pages.len()));
         frame.pages.push(tab);
-        if let Err(error) = self.inner.pages.save(session, frame).await {
+        if let Err(error) = self.inner.pages.save(session, frame, None).await {
             self.discard(session, &id, prepared).await;
             return Err(error);
         }
@@ -331,8 +331,16 @@ impl<L: PageLink + 'static> Browser<L> {
             self.discard(session, &id, prepared).await;
             return Err(expired);
         }
-        destination.keep(session, &id, &self.inner.discovery);
-        if let Err(error) = self.inner.pages.save(session, frame.clone()).await {
+        if let Err(error) = self
+            .inner
+            .pages
+            .save(
+                session,
+                frame.clone(),
+                Some((&id, &destination, &self.inner.discovery)),
+            )
+            .await
+        {
             self.discard(session, &id, prepared).await;
             return Err(error);
         }
@@ -360,7 +368,7 @@ impl<L: PageLink + 'static> Browser<L> {
         } else {
             self.publish(session, live, &id, prepared)?;
         }
-        self.inner.pages.save(session, frame).await?;
+        self.inner.pages.save(session, frame, None).await?;
         if let Err(error) = result {
             if !matches!(source, OpenPage::Preview(_)) {
                 return Err(error);
@@ -404,7 +412,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 .await?;
         }
         frame.active_index = pages::active(Some(at));
-        self.inner.pages.save(session, frame).await?;
+        self.inner.pages.save(session, frame, None).await?;
         self.selection_changed(session.id);
         Ok(PreviewPageActivateResponse {
             active_page_id: request.page_id,
@@ -484,7 +492,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 index.min(last)
             })
         }));
-        self.inner.pages.save(session, frame).await?;
+        self.inner.pages.save(session, frame, None).await?;
         self.selection_changed(session.id);
         Ok(PreviewPageCloseResponse {
             closed: BoolLiteral,
@@ -517,7 +525,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 .iter()
                 .position(|id| Some(id) == selection.as_ref()),
         );
-        self.inner.pages.save(&session, frame).await?;
+        self.inner.pages.save(&session, frame, None).await?;
         Ok(PreviewPageReorderResponse { page_ids })
     }
 
@@ -598,14 +606,29 @@ impl<L: PageLink + 'static> Browser<L> {
                 page.commands(admission)
                     .send("Page.reload", json!({}))
                     .await?;
-                destination.keep(session, &request.page_id, &self.inner.discovery);
+                if destination.routed() {
+                    self.inner
+                        .pages
+                        .save(
+                            session,
+                            frame,
+                            Some((&request.page_id, &destination, &self.inner.discovery)),
+                        )
+                        .await?;
+                }
             } else {
                 pages::replace(
                     &mut frame.pages[at],
                     destination.opening(request.page_id.clone())?,
                 );
-                destination.keep(session, &request.page_id, &self.inner.discovery);
-                self.inner.pages.save(session, frame.clone()).await?;
+                self.inner
+                    .pages
+                    .save(
+                        session,
+                        frame.clone(),
+                        Some((&request.page_id, &destination, &self.inner.discovery)),
+                    )
+                    .await?;
                 self.selection_changed(session.id);
                 let page = page.commands(None);
                 let expected = history.filter(|_| destination.reaches(&url));
@@ -619,14 +642,14 @@ impl<L: PageLink + 'static> Browser<L> {
                 let result = page
                     .finish_navigation(&mut frame.pages[at], navigation, expected)
                     .await;
-                self.inner.pages.save(session, frame).await?;
+                self.inner.pages.save(session, frame, None).await?;
                 result?;
             }
         } else {
             page.commands(None)
                 .refresh(&mut frame.pages[at], None)
                 .await?;
-            self.inner.pages.save(session, frame).await?;
+            self.inner.pages.save(session, frame, None).await?;
         }
         let tab = &session.list().pages[at];
         let answer = PreviewPageNavigateResponse {
@@ -656,7 +679,7 @@ impl<L: PageLink + 'static> Browser<L> {
             view.page.commands(None).zoom(request.zoom_factor).await?;
         }
         frame.pages[at].zoom_factor = request.zoom_factor;
-        if let Err(error) = self.inner.pages.save(&session, frame).await {
+        if let Err(error) = self.inner.pages.save(&session, frame, None).await {
             if let Some(view) = page
                 && let Err(restore) = view.page.commands(None).zoom(previous).await
             {
@@ -744,7 +767,7 @@ impl<L: PageLink + 'static> Browser<L> {
                                 frame.pages[at].load_state,
                                 PreviewPageLoadState::Loaded {}
                             );
-                    if let Err(error) = runtime.pages.save(&session, frame).await {
+                    if let Err(error) = runtime.pages.save(&session, frame, None).await {
                         tracing::warn!(
                             error = error.as_ref(),
                             "Couldn't keep a Preview page change"

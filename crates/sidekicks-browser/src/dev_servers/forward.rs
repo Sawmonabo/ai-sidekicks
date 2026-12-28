@@ -10,9 +10,10 @@ use sidekicks_contracts::place::WslPlace;
 use sidekicks_platforms::Spawner;
 use sidekicks_platforms::wsl::loopback::NetworkingMode;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::discovery::Endpoint;
 
@@ -26,25 +27,29 @@ pub(super) struct Forwards {
 pub(super) struct Route {
     pub(super) endpoint: Endpoint,
     pub(super) address: SocketAddr,
-    ended: Option<CancellationToken>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    guest: Option<GuestRoute>,
 }
 
-impl Drop for Route {
-    fn drop(&mut self) {
-        if let Some(task) = &self.task {
-            task.abort();
-        }
-    }
+struct GuestRoute {
+    ended: CancellationToken,
+    accepted: Arc<Notify>,
+    forwarded: bool,
+    task: AbortOnDropHandle<()>,
 }
 
 impl Route {
+    /// The first committed page starts the guest hold. Further tabs share it.
+    pub(super) fn accept(&self) {
+        if let Some(guest) = &self.guest {
+            guest.accepted.notify_one();
+        }
+    }
+
     /// A failed listener or disconnected guest no longer has a usable address.
     pub(super) fn running(&self) -> bool {
-        self.ended
+        self.guest
             .as_ref()
-            .is_none_or(|ended| !ended.is_cancelled())
-            && self.task.as_ref().is_none_or(|task| !task.is_finished())
+            .is_none_or(|guest| !guest.ended.is_cancelled() && !guest.task.is_finished())
     }
 }
 
@@ -62,8 +67,7 @@ impl Forwards {
             return Ok(Arc::new(Route {
                 address: endpoint.address,
                 endpoint,
-                ended: None,
-                task: None,
+                guest: None,
             }));
         };
         let mut active = self.active.lock().await;
@@ -81,48 +85,71 @@ impl Forwards {
             };
             occupied.insert(route.address);
             if owner == place && route.endpoint == endpoint && route.running() {
-                if route.task.is_some() {
+                if route.guest.as_ref().is_some_and(|guest| guest.forwarded) {
                     return Ok(route);
                 }
                 direct = Some(route);
             }
         }
-        let mut route = Route {
-            address: endpoint.loopback(),
-            endpoint,
-            ended: Some(ended.clone()),
-            task: None,
-        };
         let listener = endpoint
             .reserve_forward(&occupied, mode, direct.is_some())
             .await?;
         if ended.is_cancelled() {
             return Err(io::ErrorKind::NotConnected.into());
         }
-        if let Some(listener) = listener {
-            route.address = listener.local_addr()?;
-            let stop = stop.clone();
-            let spawner = spawner.clone();
-            let distribution = place.clone();
-            route.task = Some(tokio::spawn(async move {
-                let result = tokio::select! {
-                    biased;
-                    () = stop.cancelled() => return,
-                    () = ended.cancelled() => return,
-                    result = forward(listener, &spawner, &distribution, endpoint, &ended) => result,
-                };
-                if let Err(error) = result {
-                    tracing::warn!(
-                        error = &error as &dyn std::error::Error,
-                        "Preview's local listener stopped"
-                    );
-                }
-            }));
-        } else if let Some(route) = direct {
-            // Keep the same weak entry for all pages using WSL's verified route.
+        if listener.is_none()
+            && let Some(route) = direct
+        {
             return Ok(route);
         }
-        let route = Arc::new(route);
+        let address = match &listener {
+            Some(listener) => listener.local_addr()?,
+            None => endpoint.loopback(),
+        };
+        let forwarded = listener.is_some();
+        let accepted = Arc::new(Notify::new());
+        let ready = Arc::clone(&accepted);
+        let stop = stop.clone();
+        let spawner = spawner.clone();
+        let distribution = place.clone();
+        let disconnected = ended.clone();
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
+            let hold = async {
+                ready.notified().await;
+                endpoint.hold(&spawner, &distribution, &disconnected).await
+            };
+            let carry = async {
+                match listener {
+                    Some(listener) => {
+                        forward(listener, &spawner, &distribution, endpoint, &disconnected).await
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            let result = tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                () = disconnected.cancelled() => return,
+                result = hold => result,
+                result = carry => result,
+            };
+            if let Err(error) = result {
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "Preview's local route stopped"
+                );
+            }
+        }));
+        let route = Arc::new(Route {
+            address,
+            endpoint,
+            guest: Some(GuestRoute {
+                ended,
+                accepted,
+                forwarded,
+                task,
+            }),
+        });
         active.push((place.clone(), Arc::downgrade(&route)));
         Ok(route)
     }
