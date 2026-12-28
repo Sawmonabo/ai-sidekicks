@@ -10,8 +10,9 @@ use sidekicks_contracts::transcript::turn_attribution::{
 };
 
 use crate::database::schema::{
-    RUN_TERMINAL_EVENT_TYPES_SQL, SESSION_EVENTS_CORRELATION_INDEX, SESSION_EVENTS_RUN_INDEX,
-    SESSION_EVENTS_TABLE, SESSION_EVENTS_TOOL_CALL_INDEX, SESSION_EVENTS_TYPE_INDEX,
+    COMMAND_ACTION_SQL, RUN_TERMINAL_EVENT_TYPES_SQL, SESSION_EVENTS_CORRELATION_INDEX,
+    SESSION_EVENTS_RUN_INDEX, SESSION_EVENTS_TABLE, SESSION_EVENTS_TOOL_CALL_INDEX,
+    SESSION_EVENTS_TYPE_INDEX,
 };
 use crate::database::sql_list::sql_list_of;
 use crate::events::session::skipped_ranges::DAMAGED_EVENTS_SKIPPED_TYPE;
@@ -23,6 +24,7 @@ pub(super) fn event_log_schema_sql() -> String {
     let skipped_type = DAMAGED_EVENTS_SKIPPED_TYPE.as_str();
     let backgrounded_type = SessionEventType::AgentToolCallBackgrounded.as_str();
     let terminal_types = RUN_TERMINAL_EVENT_TYPES_SQL.as_str();
+    let command_action = COMMAND_ACTION_SQL.as_str();
     let turn_end_types = sql_list_of(TURN_END_EVENT_TYPES);
     format!(
         "
@@ -130,6 +132,8 @@ CREATE INDEX idx_session_events_target_run
 CREATE INDEX {SESSION_EVENTS_TOOL_CALL_INDEX}
   ON {SESSION_EVENTS_TABLE}(session_id, tool_call_id, sequence)
   WHERE tool_call_id IS NOT NULL;
+-- Recover commands in bounded pages without walking unrelated transcript events.
+CREATE INDEX idx_session_events_command ON {SESSION_EVENTS_TABLE}(rowid) WHERE {command_action};
 -- A run's newest piece of one type under one message and block, which a later piece joins.
 CREATE INDEX idx_session_events_join_key
   ON {SESSION_EVENTS_TABLE}(session_id, run_id, type, join_key, sequence, joins_sequence)

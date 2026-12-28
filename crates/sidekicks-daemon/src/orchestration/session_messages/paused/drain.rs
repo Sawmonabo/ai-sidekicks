@@ -11,6 +11,7 @@ use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::contract::error::{
     DriverError, is_session_process_unavailable, is_session_turn_in_flight,
 };
+use sidekicks_provider::driver::run_control::DaemonTurnBindingError;
 use sidekicks_provider::driver::session_messages::{
     EventGrant, RequestNotSent, SessionMessageDelivery, SessionMessageKind, SessionMessageReceipt,
     SessionMessageSender, SessionMessageSent, SessionMessageTarget,
@@ -340,8 +341,8 @@ impl SessionMessageService {
     }
 }
 
-// Retry only failures which prove no input reached the provider. A lost reply stays
-// with the existing receipt observer, even after the person switches accounts.
+// Called only without a final reservation. A lost reply to setup or a missing binding
+// can then delay admission. A lost reply to input stays with the receipt observer.
 fn before_input(error: &SessionSendError) -> bool {
     if matches!(error, SessionSendError::RequestRefresh(_)) {
         return true;
@@ -357,6 +358,9 @@ fn before_input(error: &SessionSendError) -> bool {
         if matches!(
             cause.downcast_ref::<SessionSendError>(),
             Some(SessionSendError::RequestRefresh(_))
+        ) || matches!(
+            cause.downcast_ref::<DaemonTurnBindingError>(),
+            Some(DaemonTurnBindingError::NoProviderSession { .. })
         ) {
             return true;
         }

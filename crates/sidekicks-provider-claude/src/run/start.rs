@@ -17,6 +17,7 @@ use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{RunOpeningItem, StartRunParams};
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
+use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::ports::{LeadFreeRunner, MessageDispatch};
 use sidekicks_provider::driver::run_control::{
     DaemonTurnBindingError, DaemonTurnBindingResolver, DaemonTurnProcess, DriverRunRefusal,
@@ -303,12 +304,21 @@ impl ClaudeRunStart {
             || lost_target
             || (!is_provider_started && live.as_ref().is_some_and(|live| !self.is_live(live)))
         {
-            return Err(claude_session_unavailable(
+            let gone = claude_session_unavailable(
                 ClaudeSessionUnavailableReason::NoLiveSession,
                 session_id,
                 None,
-            )
-            .into());
+            );
+            if let ClaudeDaemonTurnOpening::Peer {
+                event: Some((EventGrant::RequestWatch(_), _)),
+                ..
+            } = &opening
+            {
+                return Err(session_process_unavailable(session_id)
+                    .with_source(gone)
+                    .into());
+            }
+            return Err(gone.into());
         }
         let (admitted_provider_account_id, execution_posture) = if let Some(live) = live {
             let execution_posture =

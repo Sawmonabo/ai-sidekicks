@@ -38,7 +38,7 @@ use sidekicks_std::retry::read::read_with_one_retry;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::appender::SessionEventAppender;
-use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
+use sidekicks_store::events::session::followers::SessionEventFollowers;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_workspace::folder::canonical_path::folder_key;
 use sidekicks_workspace::git::actions::{ActionError, Checkout, CommandFailure, Plan, Settlement};
@@ -55,6 +55,9 @@ mod review;
 mod settlements;
 pub(crate) mod watch;
 
+/// Command pages, completion positions and the two corresponding event reads.
+pub(crate) const SETTLEMENT_STATEMENT_CAPACITY: usize = 4;
+
 /// The daemon's shared checkout actions, hosted readers and watch wake.
 pub(crate) struct Actions {
     /// Signal demand changes, including a transfer restoring watches.
@@ -70,7 +73,6 @@ pub(crate) struct Actions {
     checkout_lock: Arc<KeyedLock<PathBuf>>,
     active: Mutex<HashMap<(SessionId, GitActId), progress::Receiver<GitActFrame>>>,
     requests: requests::Readers,
-    _hosting: FollowerAttachment,
 }
 
 /// Attaches the branch, candidate and action handlers to the session services.
@@ -88,12 +90,11 @@ pub(crate) fn register(
     notes: Arc<SessionReviewNoteStore>,
     (followers, damage): (&Arc<SessionEventFollowers>, &Arc<DamagedFromSequenceReader>),
 ) -> Result<Arc<Actions>, RegistrationError> {
-    let service = Arc::new_cyclic(|weak| Actions {
+    let service = Arc::new(Actions {
         watch_wake: Arc::new(Notify::new()),
         transition_lock,
         deliveries,
         damage: Arc::clone(damage),
-        _hosting: settlements::follow(followers, weak.clone(), Arc::clone(damage)),
         git,
         reads: Arc::clone(reads),
         writer: Arc::clone(writer),

@@ -22,6 +22,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     RunOpening, RunOpeningItem, StartRunParams,
 };
+use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::run_control::{
     DaemonTurnBindingResolver, DaemonTurnProcess, NativeHelperStart, RunToolBoundary,
     SteerTurnEndedError,
@@ -609,7 +610,20 @@ impl CodexPeerDelivery {
                     thread_id: None,
                     reply,
                 })
-                .await?;
+                .await
+                .map_err(|error| {
+                    // This task only reads the slot. Its disappearance cannot have sent input.
+                    if let IdleTurn::Message(message) = &input
+                        && matches!(
+                            message.sender,
+                            SessionMessageSender::Event(EventGrant::RequestWatch(_))
+                        )
+                    {
+                        let gone = session_process_unavailable(session_id).with_source(error);
+                        return CodexError::Driver(gone.into());
+                    }
+                    error
+                })?;
                 if let IdleTurn::Message(message) = &input
                     && let SessionMessageTarget::Caller { conversation, .. } = message.target
                 {

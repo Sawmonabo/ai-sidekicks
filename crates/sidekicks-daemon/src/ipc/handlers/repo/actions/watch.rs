@@ -63,6 +63,7 @@ pub(crate) fn start(
     stop: CancellationToken,
     followers: &Arc<SessionEventFollowers>,
 ) {
+    super::settlements::start(Arc::clone(&actions), followers, stop.clone());
     let wake = Arc::clone(&actions.watch_wake);
     let events = followers.follow_all(move |event| {
         if matches!(

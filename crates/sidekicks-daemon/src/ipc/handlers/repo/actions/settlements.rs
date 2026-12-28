@@ -1,173 +1,378 @@
-//! A completed hosting tool call invalidates the shared view even without an
-//! open Review pane. Only a verified create with a matching host URL also settles.
-//! No command text or output is ever used to launch a program.
+//! Recover hosting commands from the same committed log that drives the live follower.
+//! The log stores both ends. No command text or output is ever used to launch a program.
 
+use std::collections::HashSet;
 use std::error::Error;
-use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
-use lru::LruCache;
-use rusqlite::Connection;
-use sidekicks_contracts::event::envelope::{EventEnvelope, HydratedSessionEventContent};
+use rusqlite::{Connection, OptionalExtension as _, named_params, params};
+use sidekicks_contracts::event::envelope::HydratedSessionEventContent;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::git::hosting::{ChangeRequestIdentity, ChangeRequestSummary, GitHostKind};
-use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostingAddress};
-use sidekicks_contracts::provider::tool_call::{ToolCallActionKind, ToolCallId};
+use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
+use sidekicks_contracts::git::hosting::ChangeRequestIdentity;
+use sidekicks_contracts::git::shared::HostingAddress;
+use sidekicks_contracts::provider::tool_call::{ToolCallAction, ToolCallActionKind};
 use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::web_address::WebAddress;
-use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
-use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionEventReads};
-use sidekicks_workspace::git::actions::Settlement;
-use sidekicks_workspace::git::process::hosting::{GitHosting, HostingWrite, hosting_write};
+use sidekicks_store::database::schema::session_directory::read_session_state;
+use sidekicks_store::database::schema::{COMMAND_ACTION_SQL, SESSION_EVENTS_TABLE};
+use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::events::session::followers::SessionEventFollowers;
+use sidekicks_store::events::session::insert::TOOL_CALL_ID_PAYLOAD_KEY;
+use sidekicks_store::events::session::ownership::{forwarded, writable, writable_statement};
+use sidekicks_store::events::session::read::{
+    DamagedFromSequenceReader, SELECTED_COLUMNS, SessionEventReads, readable_event_sql,
+};
+use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
+use sidekicks_workspace::git::actions::{Checkout, Settlement};
+use sidekicks_workspace::git::links;
+use sidekicks_workspace::git::process::hosting::{HostingError, HostingWrite, hosting_write};
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::git::worktree::watch::WatchTarget;
 use sidekicks_workspace::working_folder::read_working_folder;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
+use tokio::time::{Instant, sleep_until};
+use tokio_util::sync::CancellationToken;
 
 use super::super::diff::commit_session;
 use super::Actions;
 
 type Failure = Box<dyn Error + Send + Sync>;
 
-const ACTIVE_CALLS: usize = 128;
+const BATCH: usize = 128;
+const RETRY: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Finished {
     session: SessionId,
-    run: RunId,
-    call: ToolCallId,
     sequence: i64,
-    create: Option<GitHostKind>,
 }
 
-/// The writer only correlates ids. Reads run serially off the commit pump and
-/// the queue closes with the service's single follower.
-pub(super) fn follow(
+struct Command {
+    run: RunId,
+    write: HostingWrite,
+    succeeded: bool,
+}
+
+// Seek directly to the next command, even across a very large answer or copied transcript.
+// Only the hosting classifier decides whether a command could open a request.
+static COMMANDS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT rowid, session_id, run_id, sequence,
+                json_extract(payload,'$.{TOOL_CALL_ID_PAYLOAD_KEY}'),
+                json_extract(payload,'$.action.subject')
+           FROM {SESSION_EVENTS_TABLE} AS event WHERE {predicate}
+            AND rowid>?1 AND {readable}
+          ORDER BY rowid LIMIT {BATCH}",
+        predicate = COMMAND_ACTION_SQL.as_str(),
+        readable = outside_skipped_ranges_sql("event")
+    )
+});
+
+// Providers may close a background call more than once and reuse its id later.
+// Only the last outcome before the next invocation belongs to this command.
+static OUTCOME: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT event.sequence FROM {SESSION_EVENTS_TABLE} AS event
+          WHERE event.session_id=?1 AND event.run_id=?2 AND event.sequence>=?4
+            AND event.type IN ('{completed}', '{failed}')
+            AND event.historical=0 AND event.joins_sequence IS NULL
+            AND json_valid(event.payload)
+            AND json_extract(event.payload,'$.{TOOL_CALL_ID_PAYLOAD_KEY}')=?3
+            AND {readable}
+            AND NOT EXISTS (SELECT 1 FROM {SESSION_EVENTS_TABLE} AS opening
+                WHERE opening.session_id=?1 AND opening.run_id=?2
+                  AND opening.type='{invoked}' AND opening.sequence>?4
+                  AND opening.sequence<event.sequence AND json_valid(opening.payload)
+                  AND json_extract(opening.payload,'$.{TOOL_CALL_ID_PAYLOAD_KEY}')=?3)
+          ORDER BY event.sequence DESC LIMIT 1",
+        completed = SessionEventType::AgentToolCallCompleted.as_str(),
+        failed = SessionEventType::AgentToolCallFailed.as_str(),
+        invoked = SessionEventType::AgentToolCallInvoked.as_str(),
+        readable = outside_skipped_ranges_sql("event")
+    )
+});
+
+fn page(reader: &Connection, after: i64) -> Result<(i64, Vec<Finished>), Failure> {
+    let mut commands = reader.prepare_cached(&COMMANDS)?;
+    let mut rows = commands.query([after])?;
+    let mut cursor = after;
+    let mut results = Vec::new();
+    while let Some(row) = rows.next()? {
+        cursor = row.get(0)?;
+        if !matches!(
+            hosting_write(&row.get::<_, String>(5)?),
+            Some(HostingWrite::Create(_))
+        ) {
+            continue;
+        }
+        let Some(call) = row.get::<_, Option<String>>(4)? else {
+            continue;
+        };
+        let session = text_column(row, 1, |s| SessionId::new(&s))?;
+        let run: String = row.get(2)?;
+        let start: i64 = row.get(3)?;
+        let Some(sequence) = reader
+            .prepare_cached(&OUTCOME)?
+            .query_row(params![session.text().as_str(), run, call, start], |row| {
+                row.get(0)
+            })
+            .optional()?
+        else {
+            continue;
+        };
+        results.push(Finished { session, sequence });
+    }
+    Ok((cursor, results))
+}
+
+/// Install before the first page. Overflow requests another pass, including any
+/// invocation that finished while the first pass was reading an earlier page.
+pub(super) fn start(
+    actions: Arc<Actions>,
     followers: &Arc<SessionEventFollowers>,
-    service: Weak<Actions>,
-    damage: Arc<DamagedFromSequenceReader>,
-) -> FollowerAttachment {
-    let calls = Mutex::new(LruCache::new(
-        NonZeroUsize::new(ACTIVE_CALLS).expect("positive bound"),
-    ));
-    let (send, mut receive) = mpsc::channel::<Finished>(ACTIVE_CALLS);
+    stop: CancellationToken,
+) {
+    let (send, mut receive) = mpsc::channel(BATCH);
+    let replay = Arc::new(Notify::new());
+    let signal = Arc::clone(&replay);
+    let events = followers.follow_all(move |event| {
+        if event.envelope.is_historical() {
+            return Ok(());
+        }
+        match event.envelope.event_type() {
+            SessionEventType::SessionReactivated => signal.notify_one(),
+            SessionEventType::AgentToolCallCompleted | SessionEventType::AgentToolCallFailed
+                if event
+                    .envelope
+                    .payload()
+                    .contains_key(TOOL_CALL_ID_PAYLOAD_KEY) =>
+            {
+                let done = Finished {
+                    session: event.envelope.session_id(),
+                    sequence: i64::from(event.sequence),
+                };
+                if send.try_send(done).is_err() {
+                    signal.notify_one();
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    });
     tokio::spawn(async move {
-        while let Some(done) = receive.recv().await {
-            let Some(actions) = service.upgrade() else {
-                break;
+        let _events = events;
+        let mut cursor = Some(0);
+        let mut backlog = Vec::new();
+        let mut delayed = HashSet::new();
+        let mut rescan = false;
+        let mut retry = None;
+        while !stop.is_cancelled() {
+            let (done, live) = tokio::select! {
+                () = stop.cancelled() => break,
+                Some(done) = receive.recv() => (done, true),
+                () = replay.notified(), if cursor.is_none() => {
+                    cursor = Some(0);
+                    continue;
+                }
+                () = async { if let Some(at) = retry { sleep_until(at).await; } },
+                    if retry.is_some() && backlog.is_empty() => {
+                    if rescan {
+                        cursor = Some(0);
+                        delayed.clear();
+                        rescan = false;
+                    } else {
+                        backlog.extend(delayed.drain());
+                    }
+                    retry = None;
+                    continue;
+                }
+                () = std::future::ready(()), if !backlog.is_empty() || cursor.is_some() => {
+                    if let Some(done) = backlog.pop() {
+                        (done, false)
+                    } else {
+                        let after = cursor.take().expect("a recovery page is pending");
+                        let batch = actions.reads.read(ReadLength::Short, move |reader| {
+                            page(reader, after)
+                        }).await;
+                        match batch {
+                            Ok((next, rows)) => {
+                                cursor = (next > after).then_some(next);
+                                backlog = rows;
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    error = &*error as &(dyn Error + 'static),
+                                    "could not read hosting commands"
+                                );
+                                rescan = true;
+                                retry = Some(Instant::now() + RETRY);
+                            }
+                        }
+                        continue;
+                    }
+                }
             };
-            if let Err(error) = done.refresh(&actions, Arc::clone(&damage)).await {
-                tracing::warn!(
-                    error = &*error as &(dyn Error + 'static),
-                    "could not verify the result of a hosting command"
-                );
+            // Keep only the affected positions across a freeze. Limit both queues even
+            // when the computer stays offline while new commands keep arriving.
+            if done.refresh(&actions, live).await {
+                if delayed.len() < BATCH {
+                    delayed.insert(done);
+                } else {
+                    rescan = true;
+                }
+                retry.get_or_insert_with(|| Instant::now() + RETRY);
+            } else {
+                delayed.remove(&done);
             }
         }
     });
-    followers.follow_all(move |event| {
-        let kind = event.envelope.event_type();
-        if !matches!(
-            kind,
-            SessionEventType::AgentToolCallInvoked
-                | SessionEventType::AgentToolCallCompleted
-                | SessionEventType::AgentToolCallFailed
-        ) {
-            return Ok(());
-        }
-        let payload = event.envelope.payload();
-        let Some(run) = event.envelope.run().map(|run| run.run_id) else {
-            return Ok(());
-        };
-        let session = event.envelope.session_id();
-        let Some(call) = payload
-            .get("toolCallId")
-            .and_then(serde_json::Value::as_str)
-        else {
-            return Ok(());
-        };
-        let key = (session, run, ToolCallId::new(call.to_owned())?);
-        let reported = payload.get("action").and_then(|action| {
-            if action.get("kind")?.as_str()? != <&'static str>::from(ToolCallActionKind::Command) {
-                return None;
-            }
-            hosting_write(action.get("subject")?.as_str()?)
-        });
-        if kind == SessionEventType::AgentToolCallInvoked {
-            if let Some(write) = reported {
-                lock(&calls).put(key, write);
-            }
-            return Ok(());
-        }
-        let pending = lock(&calls).pop(&key);
-        let Some(write) = reported.or(pending) else {
-            return Ok(());
-        };
-        let create = match (kind, write) {
-            (SessionEventType::AgentToolCallCompleted, HostingWrite::Create(host)) => Some(host),
-            _ => None,
-        };
-        let finished = Finished {
-            session,
-            run,
-            call: key.2,
-            sequence: i64::from(event.sequence),
-            create,
-        };
-        if send.try_send(finished).is_err() {
-            tracing::warn!("could not queue a hosting command refresh");
-        }
-        Ok(())
-    })
 }
 
+static FINISHED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {SELECTED_COLUMNS} FROM {SESSION_EVENTS_TABLE} AS event
+          WHERE session_id=@session AND sequence=@sequence AND historical=0 AND {}",
+        readable_event_sql("event")
+    )
+});
+
+static INVOCATION: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {SELECTED_COLUMNS} FROM {SESSION_EVENTS_TABLE} AS event
+          WHERE session_id=@session AND run_id=@run AND sequence<@sequence
+            AND sequence=(SELECT sequence FROM {SESSION_EVENTS_TABLE}
+                WHERE session_id=@session AND run_id=@run AND sequence<@sequence
+                  AND type='{}' AND json_valid(payload)
+                  AND json_extract(payload,'$.{TOOL_CALL_ID_PAYLOAD_KEY}')=@call
+                ORDER BY sequence DESC LIMIT 1)
+            AND historical=0 AND {}",
+        SessionEventType::AgentToolCallInvoked.as_str(),
+        readable_event_sql("event")
+    )
+});
+
 impl Finished {
-    async fn refresh(
+    fn command(
         self,
-        actions: &Actions,
-        damage: Arc<DamagedFromSequenceReader>,
-    ) -> Result<(), Failure> {
+        reader: &Connection,
+        reads: &SessionEventReads<'_, &DamagedFromSequenceReader>,
+    ) -> Result<Option<Command>, Failure> {
         let session = self.session;
-        let run = self.run;
-        let Some((target, source)) = actions
-            .reads
-            .read(ReadLength::Short, move |reader| owner(reader, session, run))
-            .await?
+        let bound = reads.read_bound(&session, None);
+        let session_text = session.text();
+        let bindings = named_params! {
+            "@session": session_text.as_str(),
+            "@sequence": self.sequence,
+            "@read_bound": bound,
+        };
+        let Some(event) = reads.read_envelopes(&FINISHED, bindings)?.pop() else {
+            return Ok(None);
+        };
+        let (run, call, action, succeeded) = match SessionEvent::from_envelope(&event)? {
+            SessionEvent::AgentToolCallCompleted(done) if done.session_id == session => {
+                (done.run_id, done.tool_call_id, done.action, true)
+            }
+            SessionEvent::AgentToolCallFailed(done) if done.session_id == session => {
+                (done.run_id, done.tool_call_id, done.action, false)
+            }
+            _ => return Ok(None),
+        };
+        let Some(call) = call else { return Ok(None) };
+        let action = if action
+            .as_ref()
+            .is_some_and(|action| action.subject.is_some())
+        {
+            action
+        } else {
+            let run_text = run.text();
+            let bindings = named_params! {
+                "@session": session_text.as_str(),
+                "@run": run_text.as_str(),
+                "@sequence": self.sequence,
+                "@call": call.as_str(),
+                "@read_bound": bound,
+            };
+            let Some(open) = reads.read_envelopes(&INVOCATION, bindings)?.pop() else {
+                return Ok(None);
+            };
+            let SessionEvent::AgentToolCallInvoked(start) = SessionEvent::from_envelope(&open)?
+            else {
+                return Ok(None);
+            };
+            if start.session_id != session
+                || start.run_id != run
+                || start.tool_call_id.as_ref() != Some(&call)
+            {
+                return Ok(None);
+            }
+            start.action
+        };
+        let Some(ToolCallAction {
+            kind: ToolCallActionKind::Command,
+            subject: Some(subject),
+            ..
+        }) = action
         else {
-            return Ok(());
+            return Ok(None);
         };
-        let place = target.place.as_ref();
-        let git = actions.git.clone().running_guests_only();
-        source.verify_bound(&git, place).await?;
-        actions.requests.refresh((place, &target.folder), None);
-        let Some(kind) = self.create else {
-            return Ok(());
+        let Some(write) = hosting_write(subject.as_str()) else {
+            return Ok(None);
         };
-        let host = GitHosting::open(&git, place, &target.folder, &actions.reads).await?;
-        if host.kind() != kind {
-            return Ok(());
+        // A newer close may have arrived while the host was answering the first one.
+        if succeeded && matches!(write, HostingWrite::Create(_)) {
+            let latest = reader
+                .prepare_cached(&OUTCOME)?
+                .query_row(
+                    params![
+                        session_text.as_str(),
+                        run.text().as_str(),
+                        call.as_str(),
+                        self.sequence
+                    ],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+            if latest != Some(self.sequence) {
+                return Ok(None);
+            }
         }
-        let Some(branch) = host.branch().await? else {
-            return Ok(());
+        Ok(Some(Command {
+            run,
+            write,
+            succeeded,
+        }))
+    }
+
+    fn inspect(
+        self,
+        reader: &Connection,
+        damage: &DamagedFromSequenceReader,
+        live: bool,
+    ) -> Result<Option<Candidate>, Failure> {
+        let session = self.session;
+        let reads = SessionEventReads::new(reader, damage);
+        let _snapshot = reads.snapshot()?;
+        let Some(command) = self.command(reader, &reads)? else {
+            return Ok(None);
         };
-        let rows = host.summaries(&branch).await?;
-        let mount = target.repo_mount_id;
-        let original = source.clone();
-        let Some((number, url)) = actions
-            .reads
-            .read(ReadLength::Long, move |reader| {
-                let reads = SessionEventReads::new(reader, damage.as_ref());
-                let _snapshot = reads.snapshot()?;
-                if owner(reader, session, run)?.is_none_or(|(_, source)| source != original) {
-                    return Ok::<_, Failure>(None);
-                }
+        if read_session_state(reader, &session)? != Some(SessionState::Active)
+            || forwarded(reader, session)?
+        {
+            return Ok(None);
+        }
+        let request = match command.write {
+            HostingWrite::Create(kind) if command.succeeded => {
                 let mut page = reads.read_hydrated_rows(&session, self.sequence - 1, 1)?;
-                let mut report = Report::new(&rows);
+                let mut report = Report::default();
                 if let Some(oversized) = page.oversized {
-                    if !self.matches(&oversized.event)? {
+                    if i64::from(oversized.event.sequence) != self.sequence {
                         return Ok(None);
                     }
                     oversized.stream(reader, |text| {
@@ -175,37 +380,143 @@ impl Finished {
                         Ok(())
                     })?;
                 } else if let Some(row) = page.events.pop()
-                    && self.matches(&row.event)?
+                    && i64::from(row.event.sequence) == self.sequence
                     && let HydratedSessionEventContent::Available { body, .. } = row.content
                 {
                     report.take(&body);
                 }
-                Ok(report.finish())
-            })
-            .await?
-        else {
-            return Ok(());
+                report.finish().filter(|request| request.host_kind == kind)
+            }
+            _ => None,
         };
-        let _held = actions.transition_lock.acquire(session).await;
-        actions.require_owner(session).await?;
-        source.verify_bound(&git, place).await?;
-        Settlement::opened(session, mount, kind, number, url, Some(run))
-            .publish(&actions.appender, Vec::new())
-            .await?;
-        Ok(())
+        // A tombstone is as conclusive as a receipt. Never create a new choice on replay.
+        let request = match request {
+            Some(id)
+                if links::portable(reader, session, damage)?
+                    .iter()
+                    .any(|record| record.link.request == id) =>
+            {
+                None
+            }
+            other => other,
+        };
+        if request.is_none() && !live {
+            return Ok(None);
+        }
+        let Some((target, source)) = owner(reader, session, command.run)? else {
+            return Ok(None);
+        };
+        Ok(Some(Candidate {
+            target,
+            source,
+            run: command.run,
+            request,
+            frozen: !writable(reader, session)?,
+        }))
     }
 
-    fn matches(&self, event: &EventEnvelope) -> Result<bool, Failure> {
-        if i64::from(event.sequence) != self.sequence {
-            return Ok(false);
+    async fn read(self, actions: &Actions, live: bool) -> Result<Option<Candidate>, Failure> {
+        let damage = Arc::clone(&actions.damage);
+        actions
+            .reads
+            .read(ReadLength::Long, move |reader| {
+                self.inspect(reader, damage.as_ref(), live)
+            })
+            .await
+    }
+
+    async fn refresh(self, actions: &Actions, live: bool) -> bool {
+        match self.settle(actions, live).await {
+            Ok(retry) => retry,
+            Err(error) => {
+                if let Some(host) = error.downcast_ref::<HostingError>() {
+                    return host.is_retryable() || matches!(host, HostingError::Limited { .. });
+                }
+                if let Some(failure) = error.downcast_ref::<std::io::Error>()
+                    && CheckoutSource::is_mismatch(failure)
+                {
+                    return false;
+                }
+                tracing::warn!(
+                    error = &*error as &(dyn Error + 'static),
+                    "could not verify the result of a hosting command"
+                );
+                true
+            }
         }
-        let SessionEvent::AgentToolCallCompleted(done) = SessionEvent::from_envelope(event)? else {
+    }
+
+    async fn settle(self, actions: &Actions, live: bool) -> Result<bool, Failure> {
+        let Some(candidate) = self.read(actions, live).await? else {
             return Ok(false);
         };
-        Ok(done.session_id == self.session
-            && done.run_id == self.run
-            && done.tool_call_id.as_ref() == Some(&self.call))
+        if candidate.frozen {
+            return Ok(candidate.request.is_some());
+        }
+        let session = self.session;
+        let target = &candidate.target;
+        let place = target.place.as_ref();
+        let git = actions.git.clone().running_guests_only();
+        candidate.source.verify_bound(&git, place).await?;
+        if live {
+            actions.requests.refresh((place, &target.folder), None);
+        }
+        let Some(request) = candidate.request else {
+            return Ok(false);
+        };
+        let checkout = Checkout::open(git.clone(), Arc::clone(&actions.reads), session).await?;
+        if checkout.folder() != (place, target.folder.as_path())
+            || checkout.hosting().await?.identity(request.number)? != request
+        {
+            return Ok(false);
+        }
+        // The checkout may have switched branches since the command. Confirm the exact
+        // repository and URL with the shared, viewer-scoped reader.
+        let observed = actions
+            .requests
+            .observe(&checkout, &request, None, false)
+            .await;
+        let detail = observed.detail?;
+        if links::identify(&detail.url, detail.number)? != request {
+            return Ok(false);
+        }
+        let _held = actions.transition_lock.acquire(session).await;
+        let Some(current) = self.read(actions, false).await? else {
+            return Ok(false);
+        };
+        if current.frozen {
+            return Ok(true);
+        }
+        if current.source != candidate.source
+            || current.target.repo_mount_id != target.repo_mount_id
+            || current.target.place != target.place
+            || current.request.as_ref() != Some(&request)
+            || current.run != candidate.run
+        {
+            return Ok(false);
+        }
+        candidate.source.verify_bound(&git, place).await?;
+        Settlement::opened(
+            session,
+            target.repo_mount_id,
+            request.host_kind,
+            request.number,
+            request.url.clone(),
+            Some(candidate.run),
+        )
+        .publish(&actions.appender, vec![writable_statement(session)])
+        .await?;
+        actions.requests.link_changed(session, &request);
+        Ok(false)
     }
+}
+
+struct Candidate {
+    run: RunId,
+    target: WatchTarget,
+    source: CheckoutSource,
+    request: Option<ChangeRequestIdentity>,
+    frozen: bool,
 }
 
 fn owner(
@@ -232,38 +543,20 @@ fn owner(
     Ok((id == session).then_some((target, source)))
 }
 
-// The hosting CLIs print the created URL on its own line. Match even across
-// stored frames, retaining at most the longest address reported by this host.
-struct Report<'a> {
-    rows: &'a [ChangeRequestSummary],
-    longest: usize,
+// Hosting CLIs print the created URL on its own line. Stream long output without
+// retaining the command body or accepting a second, different request.
+#[derive(Default)]
+struct Report {
     line: String,
     overflow: bool,
-    found: Option<&'a ChangeRequestSummary>,
+    found: Option<ChangeRequestIdentity>,
     ambiguous: bool,
 }
 
-impl<'a> Report<'a> {
-    fn new(rows: &'a [ChangeRequestSummary]) -> Self {
-        let longest = rows
-            .iter()
-            .filter_map(|row| row.url.as_ref())
-            .map(|url| url.0.as_str().len())
-            .max()
-            .unwrap_or(0);
-        Self {
-            rows,
-            longest,
-            line: String::new(),
-            overflow: false,
-            found: None,
-            ambiguous: false,
-        }
-    }
-
+impl Report {
     fn take(&mut self, text: &str) {
         for part in text.split_inclusive('\n') {
-            self.overflow |= self.line.len() + part.len() > self.longest + 2;
+            self.overflow |= self.line.len() + part.len() > FILE_PATH_MAX_LEN + 2;
             if !self.overflow {
                 self.line.push_str(part);
             }
@@ -279,21 +572,16 @@ impl<'a> Report<'a> {
             && line.starts_with("http")
             && let Some(address) = WebAddress::new(line)
             && let Some(request) = ChangeRequestIdentity::from_url(&HostingAddress(address))
-            && let Some(row) = self
-                .rows
-                .iter()
-                .find(|row| row.number == request.number && row.url.as_ref() == Some(&request.url))
         {
-            self.ambiguous |= self.found.is_some_and(|old| old.number != row.number);
-            self.found = Some(row);
+            self.ambiguous |= self.found.as_ref().is_some_and(|old| *old != request);
+            self.found = Some(request);
         }
         self.line.clear();
         self.overflow = false;
     }
 
-    fn finish(mut self) -> Option<(ChangeRequestNumber, HostingAddress)> {
+    fn finish(mut self) -> Option<ChangeRequestIdentity> {
         self.end_line();
-        let row = self.found.filter(|_| !self.ambiguous)?;
-        Some((row.number, row.url.clone()?))
+        self.found.filter(|_| !self.ambiguous)
     }
 }

@@ -9,6 +9,8 @@
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
+use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::session::transfer::{SessionTransferMode, SessionTransferPhase};
 use sidekicks_contracts::transcript::run_facts::RunStateEventType;
 use strum::VariantArray as _;
@@ -42,6 +44,19 @@ pub const SESSION_EVENTS_RUN_INDEX: &str = "idx_session_events_run";
 /// The index of a tool call's completions in log order, by the name the schema creates it under
 /// and the reads that name it use.
 pub const SESSION_EVENTS_TOOL_CALL_INDEX: &str = "idx_session_events_tool_call";
+
+/// Original tool events that name a command. A provider can supply its subject at either end.
+/// The recovery read uses the same predicate as the partial index.
+pub static COMMAND_ACTION_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "historical=0 AND type IN ('{}','{}') AND run_id IS NOT NULL
+         AND json_valid(payload) AND json_extract(payload,'$.action.kind')='{}'
+         AND json_extract(payload,'$.action.subject') IS NOT NULL",
+        SessionEventType::AgentToolCallInvoked.as_str(),
+        SessionEventType::AgentToolCallCompleted.as_str(),
+        <&'static str>::from(ToolCallActionKind::Command),
+    )
+});
 
 /// The event types that enter a terminal run state, as a SQL list of quoted words in the order the
 /// unique index on terminal records spells its predicate, so a read spelled the same way uses it.

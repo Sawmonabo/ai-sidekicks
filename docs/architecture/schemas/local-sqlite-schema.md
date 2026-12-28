@@ -95,6 +95,11 @@ CREATE INDEX idx_session_events_target_run ON session_events(session_id, target_
 CREATE INDEX idx_session_events_workflow_run ON session_events(session_id, workflow_run_id, sequence) WHERE workflow_run_id IS NOT NULL;
 -- A tool call's completions, newest last, for the read of the patches it left out.
 CREATE INDEX idx_session_events_tool_call ON session_events(session_id, tool_call_id, sequence) WHERE tool_call_id IS NOT NULL;
+-- Recover original command actions in log order, including subjects first supplied at completion.
+CREATE INDEX idx_session_events_command ON session_events(rowid)
+  WHERE historical=0 AND type IN ('agent.toolCall.invoked','agent.toolCall.completed')
+    AND run_id IS NOT NULL AND json_valid(payload) AND json_extract(payload,'$.action.kind')='command'
+    AND json_extract(payload,'$.action.subject') IS NOT NULL;
 -- A run's newest piece of one type under one message and block, which a later piece joins.
 CREATE INDEX idx_session_events_join_key ON session_events(session_id, run_id, type, join_key, sequence, joins_sequence) WHERE join_key IS NOT NULL;
 -- Every piece continuing a row, by the row's first piece, in log order.
