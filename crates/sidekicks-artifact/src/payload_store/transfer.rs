@@ -156,7 +156,7 @@ fn read(
             .as_ref()
             .ok_or_else(changed)?
             .repo_mount_id;
-        if read_held_chat_folder(reader, &session, mount)?
+        if read_held_chat_folder(reader, &session, mount)
             .optional()?
             .as_ref()
             != Some(folder)
@@ -286,12 +286,20 @@ fn existing(
             let mount = mount.ok_or_else(changed)?;
             statements.push(WriteStatement {
                 sql: "UPDATE artifact_manifests SET repo_mount_id=?1,workspace_path=?2,
-                      version_number=(SELECT COALESCE(MAX(version_number),0)+1 FROM artifact_manifests
+                      version_number=(SELECT COALESCE(MAX(version_number),0)+1 \
+                                      FROM artifact_manifests
                                       WHERE repo_mount_id=?1 AND workspace_path=?2)
-                      WHERE id=?3 AND session_id=?4 AND repo_mount_id=?5 AND workspace_path=?6 AND version_number=?7".into(),
+                      WHERE id=?3 AND session_id=?4 AND repo_mount_id=?5 \
+                        AND workspace_path=?6 AND version_number=?7"
+                    .into(),
                 bindings: StatementBindings::Positional(vec![
-                    new_mount.into(), new.path.as_str().to_owned().into(), row.manifest.id.to_string().into(),
-                    session.to_string().into(), mount.clone().into(), path.as_str().to_owned().into(), version.into(),
+                    new_mount.into(),
+                    new.path.as_str().to_owned().into(),
+                    row.manifest.id.to_string().into(),
+                    session.to_string().into(),
+                    mount.clone().into(),
+                    path.as_str().to_owned().into(),
+                    version.into(),
                 ]),
                 expected_row_count: Some(1),
             });
@@ -335,24 +343,40 @@ fn preserve_shared_version(
     });
     statements.push(WriteStatement {
         sql: "INSERT INTO artifact_manifests
-              (id, session_id, artifact_type, content_hash, size_bytes, metadata, first_page_of, page_count, created_at)
+              (id, session_id, artifact_type, content_hash, size_bytes, metadata, \
+               first_page_of, page_count, created_at)
               SELECT ?1, entry.session_id, page.artifact_type, page.content_hash, page.size_bytes,
                      page.metadata, entry.id, page.page_count, page.created_at
                 FROM artifact_manifests page JOIN artifact_manifests entry ON entry.id=?2
-               WHERE page.first_page_of=?3".into(),
-        bindings: StatementBindings::Positional(vec![page.clone().into(), entry.clone().into(), original.to_string().into()]),
+               WHERE page.first_page_of=?3"
+            .into(),
+        bindings: StatementBindings::Positional(vec![
+            page.clone().into(),
+            entry.clone().into(),
+            original.to_string().into(),
+        ]),
         expected_row_count: None,
     });
     statements.push(WriteStatement {
         sql: "INSERT INTO artifact_payload_refs
-              (id,manifest_id,storage_path,media_type,size_bytes,pixel_width,pixel_height,created_at)
+              (id,manifest_id,storage_path,media_type,size_bytes,\
+               pixel_width,pixel_height,created_at)
               SELECT CASE WHEN source.id=?1 THEN ?4 ELSE ?5 END, target.id,
-                     refs.storage_path, refs.media_type, refs.size_bytes, refs.pixel_width, refs.pixel_height, refs.created_at
-                FROM artifact_manifests source JOIN artifact_payload_refs refs ON refs.manifest_id=source.id
-                JOIN artifact_manifests target ON target.id=CASE WHEN source.id=?1 THEN ?2 ELSE ?3 END
-               WHERE source.id=?1 OR source.first_page_of=?1".into(),
-        bindings: StatementBindings::Positional(vec![original.to_string().into(),entry.into(),page.into(),
-            mint_uuid_v7().to_string().into(),mint_uuid_v7().to_string().into()]),
+                     refs.storage_path, refs.media_type, refs.size_bytes, \
+                     refs.pixel_width, refs.pixel_height, refs.created_at
+                FROM artifact_manifests source \
+                JOIN artifact_payload_refs refs ON refs.manifest_id=source.id
+                JOIN artifact_manifests target \
+                  ON target.id=CASE WHEN source.id=?1 THEN ?2 ELSE ?3 END
+               WHERE source.id=?1 OR source.first_page_of=?1"
+            .into(),
+        bindings: StatementBindings::Positional(vec![
+            original.to_string().into(),
+            entry.into(),
+            page.into(),
+            mint_uuid_v7().to_string().into(),
+            mint_uuid_v7().to_string().into(),
+        ]),
         expected_row_count: None,
     });
 }

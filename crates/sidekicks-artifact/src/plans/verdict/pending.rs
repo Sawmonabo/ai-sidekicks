@@ -15,7 +15,6 @@ use sidekicks_session::create::hand_off::{HandOffLead, SessionHandOff};
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::links::recorded::{RecordedSessionLink, recorded_session_link_statement};
 use sidekicks_std::keyed_lock::KeyHold;
-use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
