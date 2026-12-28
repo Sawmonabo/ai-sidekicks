@@ -15,9 +15,9 @@ use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::sign_in::{
-    McpNativeSignIn, McpServerAddressRead, McpSignInPurpose, McpSignInSelection,
+    McpNativeSignIn, McpServerAddressRead, McpSignInEntryReading, McpSignInPurpose,
+    McpSignInSelection,
 };
-use sidekicks_provider::driver::mcp_server::address::McpSignInEndpoint;
 use sidekicks_provider::driver::mcp_server::read::{
     McpAccountSignIn, McpServerDeclaration, McpServerSignInSettings,
 };
@@ -81,7 +81,7 @@ pub(in crate::sign_in) enum ObservedTarget<'a> {
     SharedGrant(&'a ServerAddressDigest),
 }
 
-fn changed(binding: &McpServerBindingRef) -> HandlerError {
+pub(super) fn changed(binding: &McpServerBindingRef) -> HandlerError {
     McpRefusal::ServerConfigUnreadable {
         binding: Box::new(binding.clone()),
     }
@@ -122,20 +122,6 @@ pub(in crate::sign_in) fn check_target(
     target: ObservedTarget<'_>,
 ) -> Result<(), HandlerError> {
     if observed.is_some_and(|value| *value != observed_sign_in(declaration, target)) {
-        return Err(changed(&declaration.binding));
-    }
-    Ok(())
-}
-
-/// Verify a reported endpoint against the actual address used to start authorization.
-/// A declared template is checked by the driver before it expands the selected entry.
-pub(super) fn check_launch(
-    declaration: &McpServerDeclaration,
-    address: &McpServerAddress,
-) -> Result<(), HandlerError> {
-    if let Some(McpAccountSignIn::Reported { endpoint, .. }) = &declaration.account_sign_in
-        && McpSignInEndpoint::of(address.as_str())? != *endpoint
-    {
         return Err(changed(&declaration.binding));
     }
     Ok(())
@@ -233,14 +219,7 @@ impl OwnerClientSecretReads for SignInTargetReads {
     ) -> BoxFuture<'a, Result<Option<SecretString>, HandlerError>> {
         Box::pin(async move {
             let binding = &source.binding;
-            let refused = || {
-                HandlerError::Refused(
-                    McpRefusal::ServerConfigUnreadable {
-                        binding: Box::new(binding.clone()),
-                    }
-                    .into(),
-                )
-            };
+            let refused = || changed(binding);
             let (declaration, accounts, selected) = self
                 .find_declaration(binding, super::SignInRead::Review)
                 .await?;
@@ -292,7 +271,10 @@ impl OwnerClientSecretReads for SignInTargetReads {
             let entry = driver
                 .read_mcp_sign_in_entry(request, McpSignInSelection { settings, purpose })
                 .await?;
-            Ok(entry.owner_client_secret)
+            match entry {
+                McpSignInEntryReading::Selected(entry) => Ok(entry.owner_client_secret),
+                McpSignInEntryReading::Changed => Err(refused()),
+            }
         })
     }
 }

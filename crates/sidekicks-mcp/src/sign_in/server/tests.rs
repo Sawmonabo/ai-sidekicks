@@ -12,7 +12,7 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::sign_in::{
-    McpServerAddressReading, McpSignInEntryReading,
+    McpServerAddressReading, McpSignInEntry, McpSignInEntryReading,
 };
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
 use sidekicks_provider::driver::mcp_server::read::{
@@ -169,7 +169,7 @@ pub(crate) fn answer_address_read(
 
 /// A sign-in's entry reading at `address`, with no callback of the provider's own and no secret.
 pub(crate) fn entry_reading(address: McpServerAddressReading) -> McpSignInEntryReading {
-    McpSignInEntryReading {
+    McpSignInEntryReading::Selected(Box::new(McpSignInEntry {
         profile: sidekicks_contracts::canonical_json::digest_canonical_json(&json!(
             DECLARED_ADDRESS
         ))
@@ -177,7 +177,7 @@ pub(crate) fn entry_reading(address: McpServerAddressReading) -> McpSignInEntryR
         address,
         callback: None,
         owner_client_secret: None,
-    }
+    }))
 }
 
 // The address read the driver receives and the target both carry the `Every project` rows

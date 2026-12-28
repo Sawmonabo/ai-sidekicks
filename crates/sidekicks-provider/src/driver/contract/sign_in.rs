@@ -189,7 +189,11 @@ pub struct McpSignInSelection {
 /// Which parts of the selected entry may be read.
 pub enum McpSignInPurpose {
     /// Prepare the first authorization request.
-    Launch,
+    Launch {
+        /// The selected account's reported endpoint, when the provider uses a report.
+        /// A declared URL is compared before expansion with the original settings.
+        reported_endpoint: Option<McpSignInEndpoint>,
+    },
     /// Confirm the original endpoint before a pending exchange or a saved grant is used.
     Review {
         /// The original whole address.
@@ -232,7 +236,7 @@ impl McpSignInSelection {
     ) -> bool {
         settings == self.settings.as_ref()
             && match &self.purpose {
-                McpSignInPurpose::Launch => true,
+                McpSignInPurpose::Launch { .. } => true,
                 McpSignInPurpose::Review {
                     address, profile, ..
                 } => {
@@ -258,9 +262,19 @@ impl McpSignInSelection {
     }
 }
 
-/// What a sign-in to one server reads from its entry in one read of the provider's config. Its
-/// `Debug` names no address and no secret.
-pub struct McpSignInEntryReading {
+/// A binding that disappeared fails with [`NoPersonServerEntry`]. An entry
+/// that still exists can instead disagree with the approved selection.
+#[derive(Debug)]
+pub enum McpSignInEntryReading {
+    /// The same server and client are still selected.
+    Selected(Box<McpSignInEntry>),
+    /// A different server or client now occupies the selected binding.
+    Changed,
+}
+
+/// What a sign-in reads from the selected entry in one read of the provider's config.
+/// Its `Debug` names no address and no secret.
+pub struct McpSignInEntry {
     /// Profile and client declaration used for this reading.
     pub profile: Sha256Hex,
     /// The whole address the entry declares.
@@ -332,10 +346,10 @@ impl fmt::Debug for McpServerAddressReading {
     }
 }
 
-impl fmt::Debug for McpSignInEntryReading {
+impl fmt::Debug for McpSignInEntry {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("McpSignInEntryReading")
+            .debug_struct("McpSignInEntry")
             .field("address", &self.address)
             .field("has_callback", &self.callback.is_some())
             .field(

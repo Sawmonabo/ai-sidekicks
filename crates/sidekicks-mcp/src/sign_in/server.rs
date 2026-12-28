@@ -25,11 +25,11 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::sign_in::{
-    McpServerAddressRead, McpServerAddressReading, McpSignInCallback, McpSignInPurpose,
-    McpSignInSelection, RedirectAddress,
+    McpServerAddressRead, McpServerAddressReading, McpSignInCallback, McpSignInEntryReading,
+    McpSignInPurpose, McpSignInSelection, RedirectAddress,
 };
 use sidekicks_provider::driver::mcp_server::read::{
-    McpNativeSignInState, McpServerDeclaration, McpServerSignInSettings,
+    McpAccountSignIn, McpNativeSignInState, McpServerDeclaration, McpServerSignInSettings,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::{CurrentProviderAccount, ProviderAccountReader};
@@ -250,12 +250,20 @@ impl SignInTargetReads {
                         entry_read,
                         McpSignInSelection {
                             settings: settings.cloned(),
-                            purpose: McpSignInPurpose::Launch,
+                            purpose: McpSignInPurpose::Launch {
+                                reported_endpoint: match &declaration.account_sign_in {
+                                    Some(McpAccountSignIn::Reported { endpoint, .. }) => {
+                                        Some(*endpoint)
+                                    }
+                                    _ => None,
+                                },
+                            },
                         },
                     )
                     .await
                 {
-                    Ok(entry) => entry,
+                    Ok(McpSignInEntryReading::Selected(entry)) => entry,
+                    Ok(McpSignInEntryReading::Changed) => return Err(authority::changed(binding)),
                     // The inventory listed the binding and its entry left before this read.
                     Err(DriverError::NoPersonServerEntry(_)) => return Err(not_found()),
                     Err(error) => return Err(HandlerError::from(error)),
@@ -269,7 +277,6 @@ impl SignInTargetReads {
                         ));
                     }
                 };
-                authority::check_launch(&declaration, &address)?;
                 let asks_offline_access_where_listed =
                     settings.is_some_and(|settings| settings.asks_offline_access_where_listed);
                 let mut owner_client =
@@ -395,14 +402,8 @@ impl SignInTargetReads {
         {
             authority::check_route(&declaration, provider_accounts.get(binding.provider()))?;
             // An account without a policy answer cannot authorize a shared sign-in.
-            let accounts = readable_accounts(&read.accounts, &read.unread).ok_or_else(|| {
-                HandlerError::Refused(
-                    McpRefusal::ServerConfigUnreadable {
-                        binding: Box::new(binding.clone()),
-                    }
-                    .into(),
-                )
-            })?;
+            let accounts = readable_accounts(&read.accounts, &read.unread)
+                .ok_or_else(|| authority::changed(binding))?;
             return Ok((declaration, accounts, provider_accounts));
         }
         Err(HandlerError::Refused(

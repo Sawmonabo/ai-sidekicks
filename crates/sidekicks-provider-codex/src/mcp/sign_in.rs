@@ -13,17 +13,17 @@ use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::mcp::server::config::McpServerAddress;
+use sidekicks_contracts::mcp::server::config::{McpServerAddress, McpServerConfigView};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::sign_in::{
-    BEARER_TOKEN_TYPE, McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading,
-    McpSignInPurpose, McpSignInSelection, NoPersonServerEntry, ProviderSignInFailure,
-    ProviderSignInTakeover, ProviderSignInTakeoverRequest,
+    BEARER_TOKEN_TYPE, McpServerAddressRead, McpServerAddressReading, McpSignInEntry,
+    McpSignInEntryReading, McpSignInPurpose, McpSignInSelection, NoPersonServerEntry,
+    ProviderSignInFailure, ProviderSignInTakeover, ProviderSignInTakeoverRequest,
 };
 use sidekicks_provider::driver::error_causes::provider_failure_refusal;
-use sidekicks_provider::driver::mcp_server::address::names_server_at;
+use sidekicks_provider::driver::mcp_server::address::{McpSignInEndpoint, names_server_at};
 use sidekicks_provider::driver::mcp_server::read::{McpServerSignInSettings, binding_project};
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::saved_secret::{read_optional_secret, read_secret};
@@ -190,10 +190,7 @@ pub(crate) async fn sign_in_with_codex_client(
         .await?
         .filter(|entry| {
             request.owner_client_id.as_deref() == owner_client_id(entry)
-                && entry
-                    .get(URL_MEMBER)
-                    .and_then(Value::as_str)
-                    .is_some_and(|url| names_server_at(url, &request.server_address))
+                && entry_url(entry).is_some_and(|url| names_server_at(url, &request.server_address))
         })
         .ok_or_else(|| {
             DriverError::from(NoPersonServerEntry {
@@ -250,7 +247,18 @@ pub(crate) async fn read_codex_server_addresses(
         let entry = entries
             .read(&request.binding, request.root_folder.as_deref())
             .await;
-        readings.push(entry.and_then(|entry| read_entry_address(entry.as_ref(), &request.binding)));
+        readings.push(entry.and_then(|entry| {
+            entry
+                .as_ref()
+                .and_then(entry_url)
+                .map(read_entry_address)
+                .ok_or_else(|| {
+                    NoPersonServerEntry {
+                        binding: request.binding,
+                    }
+                    .into()
+                })
+        }));
     }
     readings
 }
@@ -267,25 +275,38 @@ pub(crate) async fn read_codex_sign_in_entry(
     let mut entries = CodexServerEntryReader::new(registry, home_folder).for_session(guest.clone());
     let entry = entries
         .read(&request.binding, request.root_folder.as_deref())
-        .await?;
-    let address = read_entry_address(entry.as_ref(), &request.binding)?;
-    let entry = entry.expect("an entry whose address read is present");
-    let client_id = owner_client_id(&entry).map(str::to_owned);
-    let (profile, settings) =
-        entry_profile(guest.as_deref(), home_folder, &request.binding, &entry)?;
-    if !selection.accepts(settings.as_ref(), &address, &profile) {
-        return Err(NoPersonServerEntry {
-            binding: request.binding,
-        }
-        .into());
+        .await?
+        .ok_or_else(|| NoPersonServerEntry {
+            binding: request.binding.clone(),
+        })?;
+    let Some(url) = entry_url(&entry) else {
+        return Ok(McpSignInEntryReading::Changed);
+    };
+    if let McpSignInPurpose::Launch {
+        reported_endpoint: Some(endpoint),
+    } = &selection.purpose
+        && McpSignInEndpoint::of(url)? != *endpoint
+    {
+        return Ok(McpSignInEntryReading::Changed);
     }
+    let address = read_entry_address(url);
+    let (profile, settings) =
+        match entry_profile(guest.as_deref(), home_folder, &request.binding, &entry) {
+            Ok(pair) => pair,
+            Err(DriverError::NoPersonServerEntry(_)) => return Ok(McpSignInEntryReading::Changed),
+            Err(error) => return Err(error),
+        };
+    if !selection.accepts(settings.as_ref(), &address, &profile) {
+        return Ok(McpSignInEntryReading::Changed);
+    }
+    let client_id = owner_client_id(&entry).map(str::to_owned);
     let owner_client_secret = (selection.reads_secret()
         && matches!(address, McpServerAddressReading::Declared(_)))
     .then(|| read_owner_client_secret(&entry))
     .flatten();
     let callback = match (client_id, &address) {
         (Some(client_id), McpServerAddressReading::Declared(server))
-            if matches!(selection.purpose, McpSignInPurpose::Launch) =>
+            if matches!(selection.purpose, McpSignInPurpose::Launch { .. }) =>
         {
             let settings = entries
                 .read_callback_settings(&request.binding, request.root_folder.as_deref())
@@ -303,12 +324,12 @@ pub(crate) async fn read_codex_sign_in_entry(
         }
         _ => None,
     };
-    Ok(McpSignInEntryReading {
+    Ok(McpSignInEntryReading::Selected(Box::new(McpSignInEntry {
         profile,
         address,
         callback,
         owner_client_secret,
-    })
+    })))
 }
 
 fn entry_profile(
@@ -324,6 +345,7 @@ fn entry_profile(
     DriverError,
 > {
     let settings = read_codex_server_entry(&Value::Object(entry.clone()), binding)
+        .filter(|server| matches!(server.config, McpServerConfigView::Http { .. }))
         .ok_or_else(|| NoPersonServerEntry {
             binding: binding.clone(),
         })?
@@ -366,24 +388,15 @@ impl From<CodexSignInError> for DriverError {
     }
 }
 
-// The whole address `entry`, `binding`'s, declares in its `url`. Fails with `NoPersonServerEntry`
-// where there is no entry or it names no `url`.
-fn read_entry_address(
-    entry: Option<&Map<String, Value>>,
-    binding: &McpServerBindingRef,
-) -> Result<McpServerAddressReading, DriverError> {
-    let Some(url) = entry
-        .and_then(|entry| entry.get(URL_MEMBER))
-        .and_then(Value::as_str)
-    else {
-        return Err(DriverError::from(NoPersonServerEntry {
-            binding: binding.clone(),
-        }));
-    };
-    Ok(McpServerAddress::new(url).map_or(
+fn entry_url(entry: &Map<String, Value>) -> Option<&str> {
+    entry.get(URL_MEMBER)?.as_str()
+}
+
+fn read_entry_address(url: &str) -> McpServerAddressReading {
+    McpServerAddress::new(url).map_or(
         McpServerAddressReading::Unreadable,
         McpServerAddressReading::Declared,
-    ))
+    )
 }
 
 impl<'sources> CodexServerEntryReader<'sources> {

@@ -10,8 +10,8 @@ use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::sign_in::{
-    McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading, McpSignInSelection,
-    NoPersonServerEntry,
+    McpServerAddressRead, McpServerAddressReading, McpSignInEntry, McpSignInEntryReading,
+    McpSignInSelection, NoPersonServerEntry,
 };
 use sidekicks_provider::driver::mcp_server::address::{McpSignInEndpoint, names_server_at};
 use sidekicks_provider::driver::mcp_server::read::{McpServerSignInSettings, binding_distribution};
@@ -35,27 +35,26 @@ pub(crate) async fn read_selected(
     selection: McpSignInSelection,
 ) -> Result<McpSignInEntryReading, DriverError> {
     let mut entries = ClaudeServerEntryReader::new(&sources.person, &sources.plugin_home);
-    let (entry, settings) = read_sign_in_entry(
+    let declared = read_sign_in_entry(
         sources,
         &mut entries,
         &request.binding,
         request.provider_account_id.as_ref(),
     )
-    .await?
-    .into_sign_in(&request.binding)?;
-    let refused = || {
-        DriverError::from(NoPersonServerEntry {
-            binding: request.binding.clone(),
-        })
+    .await?;
+    let (entry, settings) = match declared.into_sign_in(&request.binding) {
+        Ok(pair) => pair,
+        Err(DriverError::NoPersonServerEntry(_)) => return Ok(McpSignInEntryReading::Changed),
+        Err(error) => return Err(error),
     };
-    if Some(&settings) != selection.settings.as_ref() {
-        return Err(refused());
+    if !remote(&entry) || Some(&settings) != selection.settings.as_ref() {
+        return Ok(McpSignInEntryReading::Changed);
     }
     let profile = profile(sources, &settings)?;
     let effective = effective_entry(sources, request, &entry).await?;
     let address = reading(effective.as_ref());
     if !selection.accepts(Some(&settings), &address, &profile) {
-        return Err(refused());
+        return Ok(McpSignInEntryReading::Changed);
     }
     let owner_client_secret = if let Some(effective) = effective.as_ref()
         && matches!(address, McpServerAddressReading::Declared(_))
@@ -65,12 +64,12 @@ pub(crate) async fn read_selected(
     } else {
         None
     };
-    Ok(McpSignInEntryReading {
+    Ok(McpSignInEntryReading::Selected(Box::new(McpSignInEntry {
         profile,
         address,
         callback: None,
         owner_client_secret,
-    })
+    })))
 }
 
 impl ClaudeDeclaredEntry {
