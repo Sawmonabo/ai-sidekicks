@@ -53,9 +53,9 @@ export function MergeActions({
     ...merge.methods.map((method) => ({ type: "merge" as const, method })),
     ...merge.autoMethods.map((method) => ({ type: "enableAutoMerge" as const, method })),
   ];
-  if (merge.canCancel) offered.push({ type: "cancelAutoMerge" });
-  const method =
-    confirmation && ("method" in confirmation ? confirmation.method : merge.autoMethod);
+  if (merge.canCancel && merge.autoMethod)
+    offered.push({ type: "cancelAutoMerge", method: merge.autoMethod });
+  const method = confirmation?.method;
   return (
     <>
       {merge.blockers.length > 0 && (
@@ -90,6 +90,13 @@ export function MergeActions({
                 {method && METHODS[method] + " · "}
                 <bdi>{viewerLogin}</bdi> · <code>{target.headCommitId}</code>
               </div>
+              {confirmation.type === "enableAutoMerge" && (
+                <div>
+                  {identity.hostKind === "github"
+                    ? "GitHub may also merge later pushes from people with write access."
+                    : "GitLab cancels auto-merge when new commits are pushed to this branch."}
+                </div>
+              )}
               <div className="meridian-review__line">
                 <button
                   className="meridian-action-button meridian-action-button--compact meridian-accent-fill"
@@ -140,7 +147,7 @@ export function MergeActions({
                 }}
               >
                 {actionName(action)}
-                {"method" in action && " · " + METHODS[action.method]}…
+                {" · " + METHODS[action.method]}…
               </button>
             ))
           )}

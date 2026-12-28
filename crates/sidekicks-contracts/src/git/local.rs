@@ -13,6 +13,7 @@ use crate::release_manifest::Sha256Hex;
 use crate::repo::git_reads::{
     GitDiffRange, GitObjectId, ProjectFileGap, ReviewCheckout, ReviewComparisonTag,
 };
+use crate::review_note::ReviewBranch;
 use crate::session::draft::ProviderRefusedReason;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule};
@@ -485,6 +486,14 @@ pub struct GitDiffFrame {
     )]
     #[schemars(with = "ReviewCheckout")]
     pub checkout: Option<ReviewCheckout>,
+    /// The original branch and hosted remote for publishing a branch draft.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ReviewBranch")]
+    pub review_branch: Option<ReviewBranch>,
     /// The head end.
     pub head: NonEmptyText,
     /// The branch or request tip, even when the comparison shows only one commit.

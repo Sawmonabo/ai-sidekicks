@@ -235,7 +235,12 @@ impl Review {
         let place = project.place.as_ref();
         let root = &project.root;
         let post_image = history.as_ref().map(|history| &history.post_image);
-        let tip = history.as_ref().and_then(History::checked_out_tip).cloned();
+        // An editor offer must never treat another repository's path as a session file.
+        let tip = history
+            .as_ref()
+            .filter(|_| gaps.linked.is_none())
+            .and_then(History::checked_out_tip)
+            .cloned();
         loop {
             let mut batch = patches.next_batch().await?;
             if batch.is_empty() {
@@ -298,7 +303,8 @@ impl Review {
                 if batch.is_empty() {
                     break;
                 }
-                let entries = if batch.iter().any(|(_, run)| run.is_some()) {
+                let entries = if gaps.linked.is_none() && batch.iter().any(|(_, run)| run.is_some())
+                {
                     self.attribution(move |reader, stop| {
                         attribute_commits(reader, stop, session, lineage, batch)
                     })

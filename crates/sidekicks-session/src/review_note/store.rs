@@ -10,6 +10,7 @@
 //! burst of changes during a read costs one more read, never one per change.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::error::Error;
 use std::sync::Arc;
 
@@ -63,7 +64,7 @@ macro_rules! retire_notes {
         concat!(
             "UPDATE session_review_notes SET retired = 1, scope = NULL, base = NULL,
                head_commit_id = NULL, working_tree_blob_id = NULL, request_number = NULL,
-               request_url = NULL, path = NULL, old_path = NULL, side = NULL, line = NULL,
+               request_url = NULL, review_branch = NULL, path = NULL, old_path = NULL, side = NULL, line = NULL,
                start_line = NULL, quote = NULL, body = NULL, created_at = NULL, updated_at = NULL
              WHERE retired = 0 AND session_id = @sessionId AND ",
             $selection
@@ -85,7 +86,7 @@ macro_rules! select_notes {
         concat!(
             "SELECT note_id, scope, base, head_commit_id, working_tree_blob_id, request_number,
                     path, old_path, side, line, start_line, quote, body, created_at, updated_at,
-                    request_url, retired
+                    request_url, retired, review_branch
                FROM session_review_notes ",
             $rest
         )
@@ -100,9 +101,9 @@ const SELECT_NOTE_SQL: &str = select_notes!("WHERE session_id = @sessionId AND n
 // A note added again under its id is kept as held.
 const INSERT_NOTE_SQL: &str = "INSERT INTO session_review_notes (session_id, note_id, scope, base,
     head_commit_id, working_tree_blob_id, request_number, path, old_path, side, line, start_line,
-    quote, body, created_at, updated_at, request_url)
+    quote, body, created_at, updated_at, request_url, review_branch)
   VALUES (@sessionId, @noteId, @scope, @base, @headCommitId, @workingTreeBlobId, @requestNumber,
-    @path, @oldPath, @side, @line, @startLine, @quote, @body, @createdAt, @updatedAt, @requestUrl)
+    @path, @oldPath, @side, @line, @startLine, @quote, @body, @createdAt, @updatedAt, @requestUrl, @reviewBranch)
   ON CONFLICT (session_id, note_id) DO NOTHING";
 
 const UPDATE_BODY_SQL: &str =
@@ -138,6 +139,7 @@ pub(crate) trait ReviewNoteFolders: Send + Sync {
     fn open_line_reader(
         &self,
         session_id: SessionId,
+        url: Option<HostingAddress>,
     ) -> BoxFuture<'_, Option<CheckedNoteReader<'_>>>;
 
     /// Calls `on_change` on each change until the subscription drops, waiting through periods
@@ -525,7 +527,8 @@ impl SessionReviewNoteStore {
     }
 
     async fn quote(&self, session_id: SessionId, location: NoteLocation<'_>) -> Option<String> {
-        let reader = self.folders.open_line_reader(session_id).await;
+        let url = request_url(location.comparison).cloned();
+        let reader = self.folders.open_line_reader(session_id, url).await;
         checked_quotes(reader, &[location]).await.pop().flatten()
     }
 
@@ -543,9 +546,31 @@ impl SessionReviewNoteStore {
         if stored.is_empty() {
             return Vec::new();
         }
-        let reader = self.folders.open_line_reader(session_id).await;
-        let locations: Vec<_> = stored.iter().map(StoredNote::location).collect();
-        let quotes = checked_quotes(reader, &locations).await;
+        // A session can hold drafts for several attached repositories simultaneously.
+        let mut groups = HashMap::<_, Vec<usize>>::new();
+        for (index, note) in stored.iter().enumerate() {
+            groups
+                .entry(request_url(&note.comparison))
+                .or_default()
+                .push(index);
+        }
+        let mut quotes = vec![None; stored.len()];
+        for (url, indices) in groups {
+            let reader = self
+                .folders
+                .open_line_reader(session_id, url.cloned())
+                .await;
+            let locations: Vec<_> = indices
+                .iter()
+                .map(|&index| stored[index].location())
+                .collect();
+            for (index, quote) in indices
+                .into_iter()
+                .zip(checked_quotes(reader, &locations).await)
+            {
+                quotes[index] = quote;
+            }
+        }
         stored
             .into_iter()
             .zip(quotes)
@@ -604,6 +629,13 @@ impl SessionReviewNoteStore {
     }
 }
 
+fn request_url(comparison: &ReviewNoteComparison) -> Option<&HostingAddress> {
+    match comparison {
+        ReviewNoteComparison::Committed(pair) => pair.request_url.as_ref(),
+        ReviewNoteComparison::WorkingTree(_) => None,
+    }
+}
+
 // A missing, replaced or unavailable checkout strands its notes. The session's stored
 // words and pending reviews stay available even when no comparison can be read.
 async fn checked_quotes(
@@ -646,6 +678,13 @@ pub(crate) fn portable_notes(
 
 /// Store a note with its original quote and timestamps. A repeated id keeps the first note.
 pub(crate) fn insert_note(session: SessionId, note: &ReviewNote) -> WriteStatement {
+    let branch = match &note.comparison {
+        ReviewNoteComparison::Committed(committed) => committed
+            .branch
+            .as_ref()
+            .map(|branch| json!(branch).to_string()),
+        ReviewNoteComparison::WorkingTree(_) => None,
+    };
     let (scope, base, head_commit_id, working_tree_blob_id, request_number, request_url) =
         match &note.comparison {
             ReviewNoteComparison::Committed(committed) => (
@@ -679,6 +718,7 @@ pub(crate) fn insert_note(session: SessionId, note: &ReviewNote) -> WriteStateme
             nullable_text_binding("@workingTreeBlobId", working_tree_blob_id),
             optional_integer_binding("@requestNumber", request_number),
             nullable_text_binding("@requestUrl", request_url),
+            nullable_text_binding("@reviewBranch", branch.as_deref()),
             text_binding("@path", note.path.as_str()),
             nullable_text_binding(
                 "@oldPath",
@@ -739,6 +779,9 @@ fn stored_note_of(row: &Row<'_>) -> rusqlite::Result<StoredNote> {
             base,
             head_commit_id,
             request_number,
+            branch: optional_text_column(row, 17, |text| {
+                serde_json::from_str(&text).map_err(|_| StoredNoteMemberInvalid("review branch"))
+            })?,
             request_url: optional_text_column(row, 15, |text| {
                 sidekicks_contracts::web_address::WebAddress::new(&text)
                     .map(HostingAddress)

@@ -86,6 +86,8 @@ export class ComparisonPages {
       shown.base !== next.base ||
       shown.headCommitId !== next.headCommitId ||
       shown.baseCommitId !== next.baseCommitId ||
+      shown.reviewBranch?.name !== next.reviewBranch?.name ||
+      shown.reviewBranch?.repository !== next.reviewBranch?.repository ||
       shown.requestUrl !== next.requestUrl ||
       shown.requestBaseCommitId !== next.requestBaseCommitId
     ) {
@@ -243,6 +245,7 @@ export function diffModelFromRead(
     comparisonTag: response.comparisonTag,
     checkout: response.checkout,
     headCommitId: response.headCommitId,
+    reviewBranch: response.reviewBranch,
     requestUrl: response.requestUrl,
     requestBaseCommitId: response.requestBaseCommitId,
     baseCommitId: response.baseCommitId,
@@ -258,6 +261,8 @@ export function diffModelFromRead(
     previous.headRef === model.headRef &&
     previous.headCommitId === model.headCommitId &&
     previous.baseCommitId === model.baseCommitId &&
+    previous.reviewBranch?.name === model.reviewBranch?.name &&
+    previous.reviewBranch?.repository === model.reviewBranch?.repository &&
     previous.requestUrl === model.requestUrl &&
     previous.requestBaseCommitId === model.requestBaseCommitId &&
     previous.comparisonTag === model.comparisonTag &&

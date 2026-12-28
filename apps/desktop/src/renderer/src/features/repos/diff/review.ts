@@ -99,7 +99,12 @@ export function noteAnchor(
       requestUrl: diff.requestUrl,
     };
   }
-  return { scope: comparison.scope, base, headCommitId };
+  return {
+    scope: comparison.scope,
+    base,
+    headCommitId,
+    ...(diff.reviewBranch && { branch: diff.reviewBranch }),
+  };
 }
 
 /** Navigation, held notes and the unsaved draft agree on the same pair and rename. */
@@ -125,6 +130,8 @@ export function matchesNoteAnchor(
     return (
       "headCommitId" in there &&
       here.headCommitId === there.headCommitId &&
+      here.branch?.name === there.branch?.name &&
+      here.branch?.repository === there.branch?.repository &&
       here.requestUrl === there.requestUrl
     );
   }

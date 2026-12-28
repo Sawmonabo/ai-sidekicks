@@ -21,7 +21,7 @@ mod merge;
 mod position;
 mod review;
 
-pub(super) use discussions::{reply, resolve};
+pub(super) use discussions::{previous_reply, reply, resolve};
 pub(super) use merge::apply;
 pub(super) use review::{reconcile, submit};
 
@@ -229,7 +229,9 @@ impl Status {
             state: match state {
                 "opened" => ChangeRequestState::Open,
                 "merged" => ChangeRequestState::Merged,
-                "closed" | "locked" => ChangeRequestState::Closed,
+                "closed" => ChangeRequestState::Closed,
+                // The host locks a merge request temporarily while merging.
+                "locked" => ChangeRequestState::Open,
                 _ => return Err(HostingError::Refused),
             },
             is_draft: self.draft,

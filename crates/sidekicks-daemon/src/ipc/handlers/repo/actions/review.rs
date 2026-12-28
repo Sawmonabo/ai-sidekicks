@@ -24,6 +24,7 @@ use sidekicks_session::review_note::store::{HeldReview, ReviewAttempt, SessionRe
 use sidekicks_std::retry::read::read_with_one_retry;
 use sidekicks_workspace::git::links;
 use sidekicks_workspace::git::process::hosting::HostingError;
+use sidekicks_workspace::git::repository::RequestSource;
 
 use super::{Actions, read_failure};
 
@@ -180,7 +181,15 @@ async fn submit(
         .iter()
         .any(|note| note.side == ReviewNoteSide::Removed)
     {
-        let pair = host.comparison(number).await.map_err(read_failure)?;
+        let (place, root) = checkout.folder();
+        let source =
+            RequestSource::resolve(&actions.git, &actions.reads, place, root, &selected.url)
+                .await
+                .map_err(read_failure)?;
+        let pair = host
+            .comparison(number, source.as_ref())
+            .await
+            .map_err(read_failure)?;
         held.check_removed_lines(pair.base.commit, pair.head.commit)
             .await?
     } else {

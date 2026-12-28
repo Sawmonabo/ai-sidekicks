@@ -3,7 +3,7 @@ import type { ReviewSubmitVerdict } from "@ai-sidekicks/contracts/git/hosting";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
-import { requestWords } from "#renderer/lib/change-request.js";
+import { requestRepository, requestWords } from "#renderer/lib/change-request.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { reviewNoteVersion } from "#renderer/services/daemon/session/review-note.js";
@@ -152,21 +152,24 @@ export function ReviewSend({
     : olderCommit
       ? "Review the latest commit before approving"
       : undefined;
-  const hasNotes = notes.some(
+  const selected = notes.filter(
     (note) =>
       !note.stranded &&
       "headCommitId" in note.comparison &&
       ((review.currentBranch &&
         note.comparison.scope === "branch" &&
+        note.comparison.branch?.name === request.headBranch &&
+        note.comparison.branch?.repository === requestRepository(review.identity) &&
         note.comparison.headCommitId === request.headCommitId) ||
-        (note.comparison.requestNumber === target.changeRequestNumber &&
+        (note.comparison.scope === "changeRequest" &&
+          note.comparison.requestNumber === target.changeRequestNumber &&
           note.comparison.requestUrl === target.requestUrl)),
   );
   const canPost =
     enabled &&
     !busy &&
     !(verdict === "approve" && approvalReason) &&
-    (verdict !== "comment" || summary.trim() !== "" || hasNotes);
+    (verdict !== "comment" || summary.trim() !== "" || selected.length > 0);
   return (
     <div className="meridian-review__send">
       <details>
@@ -215,6 +218,7 @@ export function ReviewSend({
             const submission = {
               sessionId,
               ...target,
+              notes: selected.map(reviewNoteVersion),
               verdict,
               ...(summary.trim() ? { body: summary } : {}),
             };
@@ -236,7 +240,7 @@ export function ReviewSend({
               },
               (answer) => {
                 retry.current = undefined;
-                const submission = submittedReview(answer, notes);
+                const submission = submittedReview(answer, selected);
                 setResult(submission);
                 if (
                   answer.verdictFailure === undefined &&

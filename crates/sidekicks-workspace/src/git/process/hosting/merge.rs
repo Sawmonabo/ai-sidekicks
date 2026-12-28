@@ -88,7 +88,9 @@ impl Confirmation<'_> {
         let permitted = match self.action {
             MergeAction::Merge { method } => options.methods.contains(&method),
             MergeAction::EnableAutoMerge { method } => options.auto_methods.contains(&method),
-            MergeAction::CancelAutoMerge {} => options.can_cancel,
+            MergeAction::CancelAutoMerge { method } => {
+                options.can_cancel && options.auto_method == Some(method)
+            }
         };
         if !permitted {
             return Err(HostingError::Host(
@@ -118,7 +120,7 @@ impl Confirmation<'_> {
                         && current.merge.auto_merge
                         && current.merge.auto_method == Some(method))
             }
-            MergeAction::CancelAutoMerge {} => open && !current.merge.auto_merge,
+            MergeAction::CancelAutoMerge { .. } => open && !current.merge.auto_merge,
         }
     }
 }

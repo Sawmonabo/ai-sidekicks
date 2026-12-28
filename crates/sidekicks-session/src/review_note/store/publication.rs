@@ -2,7 +2,7 @@
 //! settlement event. A lost reply replays that result without creating a second review.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{OptionalExtension as _, params};
 use serde_json::json;
@@ -130,10 +130,22 @@ impl SessionReviewNoteStore {
                 .iter()
                 .flat_map(|(_, receipt)| receipt.note_ids())
                 .collect();
+            let mut selected: HashMap<_, _> = request
+                .notes
+                .iter()
+                .map(|version| (version.note_id, version))
+                .collect();
+            if selected.len() != request.notes.len() {
+                return Err(unavailable("This review lists a note twice."));
+            }
             let eligible = stored
                 .into_iter()
                 .filter(|note| {
-                    if reserved.contains(&note.note_id) {
+                    if reserved.contains(&note.note_id)
+                        || !selected.remove(&note.note_id).is_some_and(|version| {
+                            version.body == note.body && version.updated_at == note.updated_at
+                        })
+                    {
                         return false;
                     }
                     let ReviewNoteComparison::Committed(comparison) = &note.comparison else {
@@ -142,7 +154,8 @@ impl SessionReviewNoteStore {
                     match comparison.scope {
                         ReviewNoteScope::Changes => false,
                         ReviewNoteScope::Branch => {
-                            comparison.request_number.is_none()
+                            comparison.branch.is_some()
+                                && comparison.request_number.is_none()
                                 && comparison.request_url.is_none()
                                 && comparison.head_commit_id == request.head_commit_id
                         }
@@ -158,8 +171,12 @@ impl SessionReviewNoteStore {
                     }
                 })
                 .collect();
-            let mut notes = self.resolve_lines(session, eligible).await;
-            notes.retain(|note| !note.stranded);
+            let notes = self.resolve_lines(session, eligible).await;
+            if notes.len() != request.notes.len() || notes.iter().any(|note| note.stranded) {
+                return Err(unavailable(
+                    "Review notes changed · Check the notes before posting",
+                ));
+            }
             (request.clone(), None, notes)
         } else {
             let (request, receipt) = publications
@@ -266,23 +283,29 @@ impl HeldReview<'_> {
 
     /// An explicit link can address another project or branch. Bind branch drafts
     /// through the checkout itself. A recovery always keeps exactly the journaled IDs.
-    pub async fn select_branch_notes(&mut self, checkout: &Checkout) -> Result<(), HostingError> {
-        let branch = |note: &ReviewNote| {
-            matches!(
-                &note.comparison,
-                ReviewNoteComparison::Committed(pair) if pair.scope == ReviewNoteScope::Branch
-            )
-        };
-        if self.pending.is_some() || !self.notes.iter().any(branch) {
+    pub async fn select_branch_notes(&self, checkout: &Checkout) -> Result<(), HostingError> {
+        if self.pending.is_some() {
             return Ok(());
         }
-        let include = match checkout.hosting().await {
-            Ok(host) => host.accepts_branch_notes(&self.request).await?,
-            Err(HostingError::NotAvailable) => false,
-            Err(error) => return Err(error),
+        let mut sources = self.notes.iter().filter_map(|note| match &note.comparison {
+            ReviewNoteComparison::Committed(pair) if pair.scope == ReviewNoteScope::Branch => {
+                pair.branch.as_ref()
+            }
+            _ => None,
+        });
+        let Some(first) = sources.next() else {
+            return Ok(());
         };
-        if !include {
-            self.notes.retain(|note| !branch(note));
+        if !sources.all(|source| source == first)
+            || !checkout
+                .hosting()
+                .await?
+                .accepts_branch_notes(&self.request, first)
+                .await?
+        {
+            return Err(HostingError::Host(
+                "Branch changed · Review the notes before posting".into(),
+            ));
         }
         Ok(())
     }
@@ -299,7 +322,11 @@ impl HeldReview<'_> {
         base: GitObjectId,
         head: GitObjectId,
     ) -> Result<Vec<ReviewNoteFailure>, ReviewNoteStoreError> {
-        let mut reader = self.store.folders.open_line_reader(*self.hold.key()).await;
+        let mut reader = self
+            .store
+            .folders
+            .open_line_reader(*self.hold.key(), Some(self.request.request_url.clone()))
+            .await;
         let base = match reader.as_mut() {
             Some(checked) => checked.reader.request_base(&base, &head).await?,
             None => None,
@@ -307,6 +334,7 @@ impl HeldReview<'_> {
         let comparison = base.map(|base| {
             ReviewNoteComparison::Committed(CommittedReviewNoteComparison {
                 scope: ReviewNoteScope::ChangeRequest,
+                branch: None,
                 base,
                 head_commit_id: head,
                 request_number: SafeInt::new(self.request.change_request_number.get()),

@@ -52,7 +52,8 @@ use sidekicks_workspace::git::diff::document::{registration, resolve_paths};
 use sidekicks_workspace::git::diff::working::{PlainCapture, read_summary, stream_changes};
 use sidekicks_workspace::git::links;
 use sidekicks_workspace::git::process::GitRunner;
-use sidekicks_workspace::git::process::hosting::HostingError;
+use sidekicks_workspace::git::process::hosting::{GitHosting, HostingError};
+use sidekicks_workspace::git::repository::RequestSource;
 use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
 use sidekicks_workspace::git::turn_snapshot::service::TurnSnapshotService;
 use sidekicks_workspace::git::turn_snapshot::service::run_refs::RunDiffError;
@@ -74,6 +75,7 @@ mod pages;
 pub(super) struct ProjectOwner {
     checkout: ReviewCheckout,
     registration: Sha256Hex,
+    linked: Option<Arc<RequestSource>>,
     source: Arc<CheckoutSource>,
     folder: Arc<SessionWorkingFolder>,
 }
@@ -322,7 +324,13 @@ impl Review {
         session_id: SessionId,
         expected: &ProjectOwner,
     ) -> Result<(), ReviewError> {
-        if self.project(session_id, Some(&expected.checkout)).await?.1 != *expected {
+        let url = expected.linked.as_ref().map(|source| &source.url);
+        if self
+            .comparison_project(session_id, Some(&expected.checkout), url)
+            .await?
+            .1
+            != *expected
+        {
             return Err(ReviewError::Unavailable);
         }
         Ok(())
@@ -333,6 +341,9 @@ impl Review {
         session_id: SessionId,
         expected: &ProjectOwner,
     ) -> Result<(), ReviewError> {
+        if expected.linked.is_some() {
+            return self.require_checkout(session_id, expected).await;
+        }
         // The exact session row pins the place as well as every field used to
         // compute the workspace revision. Never send old paths to a new disk.
         if self.folder(session_id).await? != *expected.folder {
@@ -347,6 +358,36 @@ impl Review {
             return Err(ReviewError::Unavailable);
         }
         Ok(())
+    }
+
+    // The session owns Review. Only the immutable Git reads move to an exact
+    // attached repository in the same execution environment.
+    async fn comparison_project(
+        &self,
+        session: SessionId,
+        checkout: Option<&ReviewCheckout>,
+        request: Option<&HostingAddress>,
+    ) -> Result<(Project<'_>, ProjectOwner), ReviewError> {
+        let (mut project, mut owner) = self.project(session, checkout).await?;
+        if let Some(url) = request {
+            if project.capture.is_some() {
+                return Err(ReviewError::Unavailable);
+            }
+            if let Some(source) = RequestSource::resolve(
+                &self.git,
+                &self.reads,
+                project.place.as_ref(),
+                &project.root,
+                url,
+            )
+            .await
+            .map_err(DiffError::Read)?
+            {
+                project.root.clone_from(&source.root);
+                owner.linked = Some(Arc::new(source));
+            }
+        }
+        Ok((project, owner))
     }
 
     async fn project(
@@ -380,6 +421,7 @@ impl Review {
             ProjectOwner {
                 checkout: origin,
                 registration,
+                linked: None,
                 source: Arc::new(source),
                 folder: Arc::new(folder),
             },
@@ -457,7 +499,13 @@ impl Review {
                     .await;
             }
         };
-        let (mut project, origin) = self.project(session_id, checkout).await?;
+        let requested = match request {
+            GitDiffReadRequest::ChangeRequest { request_url, .. } => Some(request_url),
+            _ => None,
+        };
+        let (mut project, origin) = self
+            .comparison_project(session_id, checkout, requested)
+            .await?;
         let gaps = self
             .gap_authority(session_id, GapOrigin::Project(&origin))
             .await?;
@@ -527,9 +575,15 @@ impl Review {
                 ..
             } if project.capture.is_none() => {
                 let request = links::identify(request_url, *change_request_number)?;
+                let session_root = origin
+                    .folder
+                    .repository
+                    .as_ref()
+                    .ok_or(ReviewError::Unavailable)?
+                    .checkout();
                 let host = links::selected_host(
                     &self.git,
-                    (place, root),
+                    (place, session_root),
                     &self.reads,
                     self.damage.as_ref(),
                     session_id,
@@ -537,7 +591,9 @@ impl Review {
                     false,
                 )
                 .await?;
-                let pair = host.comparison(*change_request_number).await?;
+                let pair = host
+                    .comparison(*change_request_number, origin.linked.as_deref())
+                    .await?;
                 self.branch(root, place, pair, commit_id.as_ref(), range.as_ref())
                     .await?
             }
@@ -545,11 +601,24 @@ impl Review {
             | GitDiffReadRequest::Branch { .. }
             | GitDiffReadRequest::ChangeRequest { .. } => return Err(ReviewError::Unavailable),
         };
+        let review_branch = if matches!(request, GitDiffReadRequest::Branch { .. }) {
+            match GitHosting::open(&self.git, place, root, &self.reads).await {
+                Ok(host) => host
+                    .review_branch()
+                    .await?
+                    .filter(|source| source.name.as_str() == head),
+                Err(HostingError::NotAvailable) => None,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
         let comparison_tag = gaps.comparison_tag(
             request,
             &base_commit_id,
             commits.as_ref().map(|history| &history.post_image),
             request_url.as_ref(),
+            review_branch.as_ref(),
         )?;
         let (catalog, content_digest) = self
             .project_catalog(
@@ -569,6 +638,7 @@ impl Review {
                 checkout: Some(origin.checkout),
                 content_digest: Some(content_digest),
                 comparison_tag: Some(comparison_tag),
+                review_branch,
                 head: label(head)?,
                 head_commit_id,
                 request_url,
@@ -671,6 +741,7 @@ impl Review {
                 checkout: None,
                 content_digest: None,
                 comparison_tag: None,
+                review_branch: None,
                 head: point_name(to),
                 head_commit_id: None,
                 request_url: None,

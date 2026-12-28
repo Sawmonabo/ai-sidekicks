@@ -156,6 +156,7 @@ export interface DiffModel {
   readonly checkout?: GitDiffFrame["checkout"];
   /** The reviewed tip and address stay with the patch through host updates. */
   readonly headCommitId?: GitDiffFrame["headCommitId"];
+  readonly reviewBranch?: GitDiffFrame["reviewBranch"];
   readonly requestUrl?: GitDiffFrame["requestUrl"];
   readonly requestBaseCommitId?: GitDiffFrame["requestBaseCommitId"];
   readonly baseCommitId?: DiffCommit["commitId"] | undefined;

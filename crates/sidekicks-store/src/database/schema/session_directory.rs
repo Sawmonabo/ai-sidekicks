@@ -146,6 +146,7 @@ CREATE TABLE session_review_notes (
   working_tree_blob_id  TEXT,                   -- absent for a deletion or a committed pair
   request_number        INTEGER CHECK (request_number IS NULL OR request_number >= 1),
   request_url           TEXT,
+  review_branch         TEXT,
   path                  TEXT,
   old_path              TEXT,
   side                  TEXT CHECK (side IN ({review_note_sides})),
@@ -164,7 +165,7 @@ CREATE TABLE session_review_notes (
        OR (scope <> '{changes}' AND head_commit_id IS NOT NULL AND working_tree_blob_id IS NULL)))
     OR
     (retired = 1 AND scope IS NULL AND base IS NULL AND head_commit_id IS NULL
-     AND working_tree_blob_id IS NULL AND request_number IS NULL AND request_url IS NULL
+     AND working_tree_blob_id IS NULL AND request_number IS NULL AND request_url IS NULL AND review_branch IS NULL
      AND path IS NULL AND old_path IS NULL AND side IS NULL AND line IS NULL AND start_line IS NULL
      AND quote IS NULL AND body IS NULL AND created_at IS NULL AND updated_at IS NULL)
   )

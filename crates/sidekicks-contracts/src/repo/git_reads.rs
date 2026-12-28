@@ -273,6 +273,14 @@ pub enum ProjectFileSide {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectFileGap {
+    /// Present when the verified comparison reads another attached repository.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "HostingAddress")]
+    pub request_url: Option<HostingAddress>,
     /// The Git blob whose line numbers the post-image uses.
     pub blob_id: GitObjectId,
     /// Where the service found it.

@@ -14,7 +14,7 @@ use sidekicks_contracts::repo::git_reads::{
     ProjectFileReadRequest, ProjectFileReadResponse, ProjectFileSide, ProjectFileWindow,
     ProjectWorkingFileReadRequest, ReviewCheckout, ReviewComparisonTag,
 };
-use sidekicks_contracts::review_note::{ReviewNoteComparison, ReviewNoteScope};
+use sidekicks_contracts::review_note::{ReviewBranch, ReviewNoteComparison, ReviewNoteScope};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::path::TranscriptPathResolveRequest;
 use sidekicks_contracts::wire::list::BoundedVec;
@@ -38,6 +38,7 @@ pub(super) enum GapOrigin<'a> {
 pub(super) struct GapAuthority {
     key: Arc<Seed>,
     owner: CanonicalBytes,
+    pub(super) linked: Option<HostingAddress>,
 }
 
 impl GapAuthority {
@@ -66,6 +67,7 @@ impl GapAuthority {
         base: &GitObjectId,
         head: Option<&GitObjectId>,
         url: Option<&HostingAddress>,
+        branch: Option<&ReviewBranch>,
         number: Option<u64>,
     ) -> Result<blake3::Hash, DiffError> {
         self.tag(serde_json::json!([
@@ -74,6 +76,7 @@ impl GapAuthority {
             base,
             head,
             url,
+            branch,
             number
         ]))
     }
@@ -84,6 +87,7 @@ impl GapAuthority {
         base: &GitObjectId,
         head: Option<&GitObjectId>,
         url: Option<&HostingAddress>,
+        branch: Option<&ReviewBranch>,
     ) -> Result<ReviewComparisonTag, ReviewError> {
         let (scope, number) = match request {
             GitDiffReadRequest::Changes { .. } => (ReviewNoteScope::Changes, None),
@@ -97,7 +101,7 @@ impl GapAuthority {
             ),
             GitDiffReadRequest::WorkflowRun { .. } => return Err(ReviewError::Unavailable),
         };
-        let tag = self.comparison(scope, base, head, url, number)?;
+        let tag = self.comparison(scope, base, head, url, branch, number)?;
         Ok(ReviewComparisonTag::new(tag.to_hex().to_string())
             .expect("a BLAKE3 tag has 64 lowercase hex digits"))
     }
@@ -119,6 +123,7 @@ impl GapAuthority {
     ) -> Result<ProjectFileGap, DiffError> {
         let tag = self.file_tag(path, blob, &side)?;
         Ok(ProjectFileGap {
+            request_url: self.linked.clone(),
             blob_id: blob.clone(),
             side,
             tag: ProjectFileGapTag::new(tag.to_hex().to_string())
@@ -127,6 +132,9 @@ impl GapAuthority {
     }
 
     fn verify(&self, file: &ProjectFileGapReadRequest) -> Result<(), ReviewError> {
+        if file.gap.request_url != self.linked {
+            return Err(ReviewError::Unavailable);
+        }
         let expected = self.file_tag(&file.path, &file.gap.blob_id, &file.gap.side)?;
         if blake3::Hash::from_hex(file.gap.tag.as_str()).ok() != Some(expected) {
             return Err(ReviewError::Unavailable);
@@ -146,7 +154,13 @@ impl Review {
         tag: &ReviewComparisonTag,
     ) -> Result<(), DomainError> {
         let result = async {
-            let (_, owner) = self.project(session_id, Some(checkout)).await?;
+            let url = match comparison {
+                ReviewNoteComparison::Committed(pair) => pair.request_url.as_ref(),
+                ReviewNoteComparison::WorkingTree(_) => None,
+            };
+            let (_, owner) = self
+                .comparison_project(session_id, Some(checkout), url)
+                .await?;
             let authority = self
                 .gap_authority(session_id, GapOrigin::Project(&owner))
                 .await?;
@@ -156,11 +170,13 @@ impl Review {
                     &note.base,
                     Some(&note.head_commit_id),
                     note.request_url.as_ref(),
+                    note.branch.as_ref(),
                     note.request_number.map(|number| number.get()),
                 )?,
                 ReviewNoteComparison::WorkingTree(note) => authority.comparison(
                     note.scope,
                     &note.base,
+                    None,
                     None,
                     None,
                     note.request_number.map(|number| number.get()),
@@ -186,9 +202,14 @@ impl Review {
         session_id: SessionId,
         origin: GapOrigin<'_>,
     ) -> Result<GapAuthority, ReviewError> {
+        let mut linked = None;
         let owner = match origin {
             GapOrigin::Project(owner) => {
-                serde_json::json!([session_id, owner.checkout, owner.registration])
+                let other = owner.linked.as_ref().map(|source| {
+                    linked = Some(source.url.clone());
+                    (&source.url, source.mount, source.identity.text())
+                });
+                serde_json::json!([session_id, owner.checkout, owner.registration, other])
             }
             GapOrigin::Workflow(definition, checkout) => {
                 // Preserve disk identities wider than JSON's safe integers.
@@ -204,6 +225,7 @@ impl Review {
             .await
             .map_err(ReviewError::GapKey)?;
         Ok(GapAuthority {
+            linked,
             key: Arc::clone(key),
             owner: canonicalize_json(&owner)
                 .map_err(io::Error::other)
@@ -252,7 +274,11 @@ impl Review {
                 }
             },
         };
-        let (project, origin) = self.project(session_id, checkout).await?;
+        let url = match request {
+            ProjectFileReadRequest::Gap(file) => file.gap.request_url.as_ref(),
+            ProjectFileReadRequest::WorkingFile(_) => None,
+        };
+        let (project, origin) = self.comparison_project(session_id, checkout, url).await?;
         if selected.get_or_init(|| async { origin.clone() }).await != &origin {
             return Err(ReviewError::Unavailable);
         }

@@ -21,6 +21,7 @@ use futures::future::BoxFuture;
 use notify::{RecommendedWatcher, Watcher};
 use rusqlite::Connection;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::git::shared::HostingAddress;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
@@ -39,6 +40,7 @@ use sidekicks_workspace::folder::canonical_path::listed_folder_key;
 use sidekicks_workspace::git::diff::document::project_registration;
 use sidekicks_workspace::git::diff::working::PlainCapture;
 use sidekicks_workspace::git::process::GitRunner;
+use sidekicks_workspace::git::repository::RequestSource;
 use sidekicks_workspace::git::worktree::fetch::{BackgroundFetch, FetchHold};
 use sidekicks_workspace::git::worktree::watch::{
     WatchHold, WatchSubscription, WatchTarget, WorkingFolderError, WorkingFolderWatcher,
@@ -413,7 +415,9 @@ impl<W: Watcher + Send + 'static> LiveSessionFolders<W> {
     async fn note_project(
         &self,
         session_id: SessionId,
-    ) -> Result<Option<(SessionWorkingFolder, Sha256Hex)>, LiveFolderError> {
+        url: Option<&HostingAddress>,
+    ) -> Result<Option<(SessionWorkingFolder, Sha256Hex, Option<RequestSource>)>, LiveFolderError>
+    {
         let working = self
             .deps
             .reads
@@ -424,7 +428,23 @@ impl<W: Watcher + Send + 'static> LiveSessionFolders<W> {
         let registration = project_registration(&self.deps.git, &self.deps.reads, &working)
             .await
             .map_err(LiveFolderError::Folder)?;
-        Ok(registration.map(|registration| (working, registration)))
+        let Some(registration) = registration else {
+            return Ok(None);
+        };
+        let linked = match (url, &working.repository) {
+            (Some(url), Some(repo)) if repo.vcs_type == VcsType::Git => RequestSource::resolve(
+                &self.deps.git,
+                &self.deps.reads,
+                working.place.as_ref(),
+                repo.checkout(),
+                url,
+            )
+            .await
+            .map_err(LiveFolderError::Folder)?,
+            (Some(_), _) => return Ok(None),
+            (None, _) => None,
+        };
+        Ok(Some((working, registration, linked)))
     }
 
     fn lock_held(&self) -> MutexGuard<'_, HashMap<SessionId, HeldFolder>> {
@@ -457,9 +477,10 @@ impl<W: Watcher + Send + 'static> ReviewNoteFolders for LiveSessionFolders<W> {
     fn open_line_reader(
         &self,
         session_id: SessionId,
+        url: Option<HostingAddress>,
     ) -> BoxFuture<'_, Option<CheckedNoteReader<'_>>> {
         async move {
-            let project = match self.note_project(session_id).await {
+            let project = match self.note_project(session_id, url.as_ref()).await {
                 Ok(project) => project?,
                 Err(error) => {
                     tracing::warn!(%error, "the review checkout is unavailable");
@@ -471,7 +492,10 @@ impl<W: Watcher + Send + 'static> ReviewNoteFolders for LiveSessionFolders<W> {
             let mut reader = NotedLineReader::new(
                 self.deps.git.clone(),
                 working.place.clone(),
-                repository.checkout().to_owned(),
+                project.2.as_ref().map_or_else(
+                    || repository.checkout().to_owned(),
+                    |source| source.root.clone(),
+                ),
             );
             if repository.vcs_type == VcsType::None {
                 reader.use_plain_capture(
@@ -483,7 +507,7 @@ impl<W: Watcher + Send + 'static> ReviewNoteFolders for LiveSessionFolders<W> {
                 );
             }
             let recheck = async move {
-                match self.note_project(session_id).await {
+                match self.note_project(session_id, url.as_ref()).await {
                     Ok(now) => now.as_ref() == Some(&project),
                     Err(error) => {
                         tracing::warn!(%error, "the review checkout could not be verified");

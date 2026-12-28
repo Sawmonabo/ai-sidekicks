@@ -107,6 +107,13 @@ pub(super) async fn options(
         .source_project
         .as_ref()
         .and_then(|project| host.head_repository(&project.full_path));
+    if request.state == "locked" {
+        let mut pending = MergeOptions::default();
+        pending
+            .blockers
+            .extend(NonEmptyText::new("Merge in progress".into()));
+        return Ok((source, pending));
+    }
     if request.state != "opened" {
         return Ok((source, MergeOptions::default()));
     }
@@ -242,7 +249,7 @@ pub(in super::super) async fn apply(
             host.api_empty("PUT", &format!("{path}/merge"), Some(&input))
                 .await
         }
-        MergeAction::CancelAutoMerge {} => {
+        MergeAction::CancelAutoMerge { .. } => {
             let cancel = if release >= Version::new(19, 5, 0) {
                 "cancel_auto_merge"
             } else {

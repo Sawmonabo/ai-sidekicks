@@ -101,11 +101,25 @@ macro_rules! review_note_comparison {
     };
 }
 
+/// The checkout branch and preferred host repository that supplied a branch draft.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewBranch {
+    /// The canonical host and repository path.
+    pub repository: NonEmptyText,
+    /// The branch name as Git reported it.
+    pub name: NonEmptyText,
+}
+
 review_note_comparison! {
     /// A comparison on committed lines, naming the head commit.
     pub struct CommittedReviewNoteComparison {
         /// The head commit.
         pub head_commit_id: GitObjectId,
+        /// Present only on a local branch with a verified hosted remote.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+        #[schemars(with = "ReviewBranch")]
+        pub branch: Option<ReviewBranch>,
         /// The hosting address the displayed request was read from.
         #[serde(
             default,
@@ -357,6 +371,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ReviewNoteId>(),
         Definition::read::<ReviewNoteScope>(),
         Definition::read::<ReviewNoteSide>(),
+        Definition::read::<ReviewBranch>(),
         Definition::read::<ReviewNoteComparison>(),
         Definition::read::<ReviewNote>(),
         Definition::read::<SessionReviewNoteAddRequest>(),

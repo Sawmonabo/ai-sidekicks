@@ -4,10 +4,22 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { formatDateTime } from "#renderer/lib/wire/figures.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
+import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import { draftKey, useHostedDraft } from "../hooks/useHostedDraft.js";
 import { useReviewAct } from "../hooks/useReviewAct.js";
 import type { HostedReview } from "../review.js";
 import { SendToAgent } from "./SendToAgent.js";
+
+// Preserve the original reply anchor with the draft when a thread moves off a line.
+const ATTEMPTS = new HeldValueKey<
+  Map<
+    string,
+    {
+      body: string;
+      afterCommentId: ReviewThread["comments"][number]["commentId"];
+    }
+  >
+>();
 
 /** A posted thread, at its line when available and in Discussion otherwise. */
 export function ReviewThreadCard({
@@ -26,10 +38,12 @@ export function ReviewThreadCard({
   const key = draftKey(request, threadId);
   const { body: reply, write: setReply } = useHostedDraft(review.session, key);
   const { pending, reading, run } = useReviewAct(review.session, key);
+  const attempts = review.session.heldValues.valueOf(ATTEMPTS, () => new Map());
   const target = {
     sessionId,
     changeRequestNumber: request.number,
     requestUrl: request.url,
+    reviewContext: request.reviewContext,
     threadId,
   };
   const count = comments.length - 1;
@@ -60,7 +74,10 @@ export function ReviewThreadCard({
             type="button"
             className="meridian-clickable-word"
             disabled={pending}
-            onClick={() => setReply(reply === undefined ? "" : undefined)}
+            onClick={() => {
+              attempts.delete(key);
+              setReply(reply === undefined ? "" : undefined);
+            }}
           >
             {reply === undefined ? "Reply" : "Cancel"}
           </button>
@@ -89,11 +106,21 @@ export function ReviewThreadCard({
             event.preventDefault();
             if (!review.writable || !reply.trim() || pending) return;
             run(async () => {
+              const attempt = attempts.get(key);
+              const afterCommentId =
+                attempt?.body === reply
+                  ? attempt.afterCommentId
+                  : (comments.at(-1) ?? first).commentId;
+              attempts.set(key, { body: reply, afterCommentId });
               const result = await callDaemon(bridge, "git.reviewThread.reply", {
                 ...target,
+                afterCommentId,
                 body: reply,
               });
-              if (result.status === "served") setReply(undefined);
+              if (result.status === "served") {
+                attempts.delete(key);
+                setReply(undefined);
+              }
               return result;
             });
           }}

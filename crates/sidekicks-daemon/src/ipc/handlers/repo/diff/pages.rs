@@ -204,7 +204,10 @@ impl Selection {
             let blob = selected.file.blob(before).ok_or(ReviewError::Unavailable)?;
             let picture = match &self.owner {
                 Owner::Project(origin) => {
-                    let project = review.project_in(self.session, &origin.folder)?;
+                    let mut project = review.project_in(self.session, &origin.folder)?;
+                    if let Some(source) = &origin.linked {
+                        project.root.clone_from(&source.root);
+                    }
                     Picture::project(
                         &review.git,
                         project.place.as_ref(),

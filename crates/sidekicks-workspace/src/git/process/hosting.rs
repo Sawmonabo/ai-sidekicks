@@ -9,13 +9,12 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::git::hosting::{
     ChangeRequestDetail, ChangeRequestIdentity, ChangeRequestState, GitCheckLogReadRequest,
     GitCheckLogReadResponse, GitHostKind, GitReviewSubmitRequest, GitReviewSubmitResponse,
-    GitReviewThreadReplyRequest, GitReviewThreadReplyResponse, GitReviewThreadResolveRequest,
-    GitReviewThreadResolveResponse, ResolvedThreadState, ReviewContext,
+    ReviewContext,
 };
 use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostHandle, HostingAddress};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
-use sidekicks_contracts::review_note::ReviewNote;
+use sidekicks_contracts::review_note::{ReviewBranch, ReviewNote};
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::redaction::{scrub_credentials, strip_url_queries};
 use sidekicks_platforms::find_executables;
@@ -29,6 +28,7 @@ use super::{GitCall, GitError, GitRunner, background_read};
 use crate::clone::destination::repository_key_of;
 use crate::git::diff::branch::{BranchPair, ComparisonEnd};
 use crate::git::hosting::read_kind;
+use crate::git::repository::RequestSource;
 
 mod api;
 mod github;
@@ -37,6 +37,7 @@ mod log;
 mod merge;
 mod publication;
 mod requests;
+mod thread;
 
 pub use publication::{HostReview, ReviewJournal};
 pub use requests::SummaryCache;
@@ -392,6 +393,7 @@ pub struct GitHosting<'repo> {
     kind: GitHostKind,
     repository: String,
     remote: Option<String>,
+    budget: api::ReadBudget,
 }
 
 impl<'repo> GitHosting<'repo> {
@@ -464,6 +466,7 @@ impl<'repo> GitHosting<'repo> {
             kind,
             repository,
             remote,
+            budget: api::ReadBudget::default(),
         })
     }
 
@@ -604,18 +607,34 @@ impl<'repo> GitHosting<'repo> {
         Ok(found && self.branch().await?.as_ref() == Some(&branch))
     }
 
+    /// Bind a local branch to the actual preferred host, leaving unhosted notes private.
+    pub async fn review_branch(&self) -> Result<Option<ReviewBranch>, HostingError> {
+        let Some(name) = self.branch().await?.and_then(NonEmptyText::new) else {
+            return Ok(None);
+        };
+        Ok(
+            ChangeRequestIdentity::canonical_repository(self.kind, &self.repository)
+                .and_then(NonEmptyText::new)
+                .map(|repository| ReviewBranch { repository, name }),
+        )
+    }
+
     /// Branch notes have no request identity. Only a checkout-selected host can bind
     /// them to a request on its active branch at the reviewed commit.
     pub async fn accepts_branch_notes(
         &self,
         request: &GitReviewSubmitRequest,
+        source: &ReviewBranch,
     ) -> Result<bool, HostingError> {
         let number = request.change_request_number;
         let target = self.identity(number)?;
         if self.remote.is_none() || !request.targets(&target.url) {
             return Ok(false);
         }
-        if !self.branch_contains(number, &target.url).await? {
+        if self.review_branch().await?.as_ref() != Some(source)
+            || !self.branch_contains(number, &target.url).await?
+            || self.review_branch().await?.as_ref() != Some(source)
+        {
             return Ok(false);
         }
         crate::git::diff::branch::is_current(
@@ -687,32 +706,6 @@ impl<'repo> GitHosting<'repo> {
         }
     }
 
-    /// Replies to a thread of this repository's request, returning the posted comment.
-    pub async fn reply(
-        &self,
-        request: &GitReviewThreadReplyRequest,
-    ) -> Result<GitReviewThreadReplyResponse, HostingError> {
-        match self.kind {
-            GitHostKind::Github => github::reply(self, request).await,
-            GitHostKind::Gitlab => gitlab::reply(self, request).await,
-        }
-    }
-
-    /// Marks the selected thread resolved. An already resolved thread succeeds too.
-    pub async fn resolve(
-        &self,
-        request: &GitReviewThreadResolveRequest,
-    ) -> Result<GitReviewThreadResolveResponse, HostingError> {
-        match self.kind {
-            GitHostKind::Github => github::resolve(self, request).await?,
-            GitHostKind::Gitlab => gitlab::resolve(self, request).await?,
-        }
-        Ok(GitReviewThreadResolveResponse {
-            thread_id: request.thread_id.clone(),
-            state: ResolvedThreadState::Value,
-        })
-    }
-
     /// Reads a check's log tail only after matching the check to the requested head.
     pub async fn check_log(
         &self,
@@ -729,6 +722,7 @@ impl<'repo> GitHosting<'repo> {
     pub async fn comparison(
         &self,
         number: ChangeRequestNumber,
+        source: Option<&RequestSource>,
     ) -> Result<BranchPair, HostingError> {
         let pair = match self.kind {
             GitHostKind::Github => {
@@ -778,7 +772,26 @@ impl<'repo> GitHosting<'repo> {
                 }
             }
         };
-        self.ensure_objects(&[&pair.base.commit, &pair.head.commit])
+        let objects;
+        let project = if let Some(source) = source {
+            if pair.request_url.as_ref() != Some(&source.url) {
+                return Err(HostingError::Refused);
+            }
+            objects = GitHosting {
+                root: &source.root,
+                git: self.git,
+                place: self.place,
+                kind: self.kind,
+                repository: self.repository.clone(),
+                remote: None,
+                budget: api::ReadBudget::default(),
+            };
+            &objects
+        } else {
+            self
+        };
+        project
+            .ensure_objects(&[&pair.base.commit, &pair.head.commit])
             .await?;
         Ok(pair)
     }

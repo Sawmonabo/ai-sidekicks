@@ -35,12 +35,6 @@ struct Submitted {
     review: Review,
 }
 
-#[derive(Deserialize)]
-struct Link {
-    id: HostHandle,
-    url: HostingAddress,
-}
-
 async fn read_pull(
     host: &GitHosting<'_>,
     number: ChangeRequestNumber,
@@ -479,47 +473,108 @@ fn thread_input(note: &ReviewNote, id: &HostHandle) -> Value {
     input
 }
 
-// Thread ids are global. Compare the thread's pull request id to the repository's own before
-// a write so a stale selection can never post to a different repository.
-async fn is_resolved(
+/// GitHub node IDs are global. Bind both the node and repository lookup to the
+/// immutable pull request and viewer from the displayed review.
+async fn thread(
     host: &GitHosting<'_>,
     number: ChangeRequestNumber,
     id: &HostHandle,
-) -> Result<bool, HostingError> {
+    context: &ReviewContext,
+) -> Result<Discussion, HostingError> {
     #[derive(Deserialize)]
     struct Data {
         repository: Repository,
-        thread: Thread,
+        thread: Discussion,
+        viewer: Id,
     }
     #[derive(Deserialize)]
     struct Repository {
         pull: Id,
     }
-    #[derive(Deserialize)]
-    struct Thread {
-        pull: Id,
-        resolved: bool,
-    }
 
     let (owner, name) = project(host)?;
     let query = "query($owner:String!, $name:String!, $number:Int!, $id:ID!) {
+        viewer { id }
         repository(owner:$owner, name:$name) { pull:pullRequest(number:$number) { id } }
         thread:node(id:$id) {
-            ... on PullRequestReviewThread { resolved:isResolved pull:pullRequest { id } }
+            ... on PullRequestReviewThread {
+                id resolved:isResolved pull:pullRequest { id }
+                comments(first:100) {
+                    nodes { id url body author { ... on Node { id } } }
+                    pageInfo { hasNextPage endCursor }
+                }
+            }
         }
     }";
     let data: Data = graph(
         host,
         query,
-        json!({
-            "owner":owner, "name":name, "number":number, "id":id
-        }),
+        json!({"owner":owner, "name":name, "number":number, "id":id}),
     )
     .await?;
-    if data.repository.pull.id != data.thread.pull.id {
+    if data.viewer.id != context.viewer_id {
+        return Err(account_changed());
+    }
+    if data.thread.id != *id
+        || data.repository.pull.id != context.request_id
+        || data.thread.pull.id != context.request_id
+    {
         return Err(HostingError::Refused);
     }
-    Ok(data.thread.resolved)
+    Ok(data.thread)
+}
+
+#[derive(Deserialize)]
+struct Discussion {
+    id: HostHandle,
+    pull: Id,
+    resolved: bool,
+    comments: Connection<Posted>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Posted {
+    id: HostHandle,
+    url: HostingAddress,
+    body: String,
+    author: Option<Id>,
+}
+
+pub(in super::super) async fn previous_reply(
+    host: &GitHosting<'_>,
+    request: &GitReviewThreadReplyRequest,
+) -> Result<Option<GitReviewThreadReplyResponse>, HostingError> {
+    let current = thread(
+        host,
+        request.change_request_number,
+        &request.thread_id,
+        &request.review_context,
+    )
+    .await?;
+    let comments = current
+        .comments
+        .all(
+            host,
+            &request.thread_id,
+            "PullRequestReviewThread",
+            "comments",
+            "id url body author { ... on Node { id } }",
+        )
+        .await?;
+    super::super::thread::confirmed(
+        request,
+        comments
+            .into_iter()
+            .map(|comment| super::super::thread::Comment {
+                id: comment.id,
+                own: comment
+                    .author
+                    .is_some_and(|user| user.id == request.review_context.viewer_id),
+                body: comment.body,
+                url: Some(comment.url),
+            }),
+    )
 }
 
 /// Resolves a thread after matching its request and checking its current state.
@@ -533,16 +588,29 @@ pub(in super::super) async fn resolve(
     }
     #[derive(Deserialize)]
     struct State {
+        id: HostHandle,
+        pull: Id,
         resolved: bool,
     }
-    if is_resolved(host, request.change_request_number, &request.thread_id).await? {
+    if thread(
+        host,
+        request.change_request_number,
+        &request.thread_id,
+        &request.review_context,
+    )
+    .await?
+    .resolved
+    {
         return Ok(());
     }
     let query = "mutation($id:ID!) {
-        result:resolveReviewThread(input:{threadId:$id}) { thread { resolved:isResolved } }
+        result:resolveReviewThread(input:{threadId:$id}) { thread { id pull:pullRequest { id } resolved:isResolved } }
     }";
     let data: Mutation<Resolution> = graph(host, query, json!({"id":request.thread_id})).await?;
-    if !data.result.thread.resolved {
+    if data.result.thread.id != request.thread_id
+        || data.result.thread.pull.id != request.review_context.request_id
+        || !data.result.thread.resolved
+    {
         return Err(HostingError::Refused);
     }
     Ok(())
@@ -555,11 +623,13 @@ pub(in super::super) async fn reply(
 ) -> Result<GitReviewThreadReplyResponse, HostingError> {
     #[derive(Deserialize)]
     struct Reply {
-        comment: Link,
+        comment: Posted,
     }
-    is_resolved(host, request.change_request_number, &request.thread_id).await?;
+    if host.viewer().await? != request.review_context.viewer_id {
+        return Err(account_changed());
+    }
     let query = "mutation($input:AddPullRequestReviewThreadReplyInput!) {
-        result:addPullRequestReviewThreadReply(input:$input) { comment { id url } }
+        result:addPullRequestReviewThreadReply(input:$input) { comment { id url body author { ... on Node { id } } } }
     }";
     let data: Mutation<Reply> = graph(
         host,
@@ -569,6 +639,15 @@ pub(in super::super) async fn reply(
         }),
     )
     .await?;
+    if !data
+        .result
+        .comment
+        .author
+        .is_some_and(|user| user.id == request.review_context.viewer_id)
+        || data.result.comment.body != request.body.as_str()
+    {
+        return Err(HostingError::Refused);
+    }
     Ok(GitReviewThreadReplyResponse {
         comment_id: data.result.comment.id,
         url: Some(data.result.comment.url),

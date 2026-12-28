@@ -3,34 +3,25 @@
 
 use serde::Deserialize;
 use sidekicks_contracts::git::hosting::{
-    ChangeRequestState, ChangeRequestSummary, GitHostKind, LabelCandidate, ReviewerCandidate,
+    ChangeRequestIdentity, ChangeRequestState, ChangeRequestSummary, GitHostKind, LabelCandidate,
+    ReviewerCandidate,
 };
 use sidekicks_contracts::git::local::ChangeRequestFormValues;
 use sidekicks_contracts::git::shared::{
     ChangeRequestNumber, GitRefName, HostHandle, HostingAddress,
 };
 use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::web_address::WebAddress;
 use sidekicks_contracts::wire::text::NonEmptyText;
 
 use super::{
-    GitHosting, HostingError, Output, account_status, github, gitlab, invoke, request_order, run,
+    GitHosting, HostingError, Output, account_status, github, gitlab, invoke, request_order,
     tool_name,
 };
 use crate::git::diff::DiffError;
 use crate::git::diff::branch::merge_base;
 use crate::git::diff::catalog::{FileStream, stream_patches};
 use crate::git::worktree::reads::{UpstreamDistanceRead, read_ref_heads};
-
-#[derive(Deserialize)]
-/// The stable number and address resolved after a successful create.
-pub(crate) struct Created {
-    #[serde(alias = "iid")]
-    /// The host-local number.
-    pub(crate) number: ChangeRequestNumber,
-    #[serde(alias = "web_url")]
-    /// The request page.
-    pub(crate) url: HostingAddress,
-}
 
 #[derive(Deserialize)]
 struct MergeRequest {
@@ -66,10 +57,6 @@ struct Label {
 }
 
 impl GitHosting<'_> {
-    async fn read(&self, args: &[&str]) -> Result<Vec<u8>, HostingError> {
-        run(self.git, self.kind, self.place, Some(self.root), args).await
-    }
-
     async fn require_account(&self) -> Result<(), HostingError> {
         match account_status(self.git, self.kind, self.place, self.address().0).await {
             Err(HostingError::Refused) => Err(HostingError::NotAvailable),
@@ -313,36 +300,28 @@ impl GitHosting<'_> {
         }
     }
 
-    /// Resolves the new request through the hosting tool’s structured report.
-    pub(crate) async fn created(&self, head: &str, output: &str) -> Result<Created, HostingError> {
-        let bytes = match self.kind {
-            GitHostKind::Github => {
-                self.read(&[
-                    "pr",
-                    "view",
-                    output.trim(),
-                    "--repo",
-                    &self.repository,
-                    "--json",
-                    "number,url",
-                ])
+    /// Only the URL printed by the successful create can select its result. In particular
+    /// a numeric source branch is not a merge request number.
+    pub(crate) async fn created(
+        &self,
+        head: &str,
+        output: &str,
+    ) -> Result<ChangeRequestIdentity, HostingError> {
+        let mut reports = output.lines().filter_map(|line| {
+            let url = HostingAddress(WebAddress::new(line.trim())?);
+            ChangeRequestIdentity::from_url(&url)
+        });
+        let request = reports.next().ok_or(HostingError::Refused)?;
+        if reports.any(|other| other != request)
+            || self.identity(request.number)? != request
+            || !self
+                .summaries(head)
                 .await?
-            }
-            GitHostKind::Gitlab => {
-                self.read(&[
-                    "mr",
-                    "view",
-                    head,
-                    "--repo",
-                    &self.gitlab_url(),
-                    "--output",
-                    "json",
-                ])
-                .await?
-            }
-        };
-        let mut created: Created = serde_json::from_slice(&bytes)?;
-        created.url = self.canonical_url(created.number, &created.url)?;
-        Ok(created)
+                .iter()
+                .any(|row| row.number == request.number && row.url.as_ref() == Some(&request.url))
+        {
+            return Err(HostingError::Refused);
+        }
+        Ok(request)
     }
 }

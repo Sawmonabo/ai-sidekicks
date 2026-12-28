@@ -5,18 +5,24 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::git::hosting::ChangeRequestIdentity;
 use sidekicks_contracts::git::links::ChangeRequestProject;
+use sidekicks_contracts::git::shared::HostingAddress;
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
 use crate::clone::destination::repository_key_of;
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::diff::checkout_head;
 use crate::git::process::hosting::preferred_remote;
 use crate::git::process::{GitError, GitRunner};
+use crate::git::turn_snapshot::source::CheckoutIdentity;
 use crate::git::worktree::reads::{
     read_current_branch, read_record_named_by, read_remote_default_branch, read_tree_git_folder,
 };
-use crate::project::records::AttachedProjectRoot;
+use crate::project::records::{AttachedProjectRoot, read_roots_on};
+use crate::service::{checkout::verify_checkout_path, read_attached_mount};
 
 /// Only the comparison result crosses the distribution boundary, never a remote URL.
 #[derive(Clone, Serialize, Deserialize)]
@@ -167,4 +173,97 @@ pub async fn read_remote_source(
         None => read_remote_default_branch(git, place, folder).await?,
     };
     Ok((git_folder, branch))
+}
+
+/// A different attached repository supplying an authorized request's immutable objects.
+/// The original session still owns the review, the hosting account and every write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestSource {
+    /// The request whose repository was matched.
+    pub url: HostingAddress,
+    /// The other checkout, always in the same execution environment.
+    pub root: PathBuf,
+    /// The mount registered for this checkout.
+    pub mount: RepoMountId,
+    /// Disk identity checked again before serving more of the comparison.
+    pub identity: CheckoutIdentity,
+}
+
+impl RequestSource {
+    /// Prefer the session repository. Otherwise find a matching attachment using the same
+    /// remote evidence as the project picker. No network calls or checkout switches.
+    pub async fn resolve(
+        git: &GitRunner,
+        reads: &DatabaseReadPool,
+        place: Option<&Place>,
+        checkout: &Path,
+        url: &HostingAddress,
+    ) -> io::Result<Option<Self>> {
+        let request = ChangeRequestIdentity::from_url(url).ok_or_else(stale_source)?;
+        let target = request.repository().ok_or_else(stale_source)?;
+        let repositories = RequestRepositories {
+            target: target.to_owned(),
+            source: None,
+        };
+        if match_remotes(git, place, checkout, Some(repositories.clone()))
+            .await?
+            .target
+        {
+            return Ok(None);
+        }
+        let roots = reads
+            .read(ReadLength::Short, |reader| {
+                read_roots_on(reader, None).map_err(crate::service::WorkspaceServiceError::from)
+            })
+            .await
+            .map_err(io::Error::other)?;
+        for candidate in roots {
+            if candidate.place.as_ref() != place || candidate.vcs_type != VcsType::Git {
+                continue;
+            }
+            let root = candidate.canonical_root;
+            if !match_remotes(git, place, &root, Some(repositories.clone()))
+                .await
+                .is_ok_and(|matched| matched.target)
+            {
+                continue;
+            }
+            let id = candidate.repo_mount_id;
+            let mount = reads
+                .read(ReadLength::Short, move |reader| {
+                    read_attached_mount(reader, id)
+                })
+                .await
+                .map_err(io::Error::other)?
+                .ok_or_else(stale_source)?;
+            if mount.canonical_root != root
+                || mount.place.as_ref() != place
+                || mount.managed_session_id.is_some()
+                || mount.vcs_type != VcsType::Git
+            {
+                return Err(stale_source());
+            }
+            let common = mount
+                .common_folder_anchor
+                .as_deref()
+                .ok_or_else(stale_source)?;
+            verify_checkout_path(git, place, &root, &root, Some(common))
+                .await
+                .map_err(io::Error::other)?;
+            let identity = CheckoutIdentity::sample(git, place, &root, &root, Some(common)).await?;
+            return Ok(Some(Self {
+                url: request.url.clone(),
+                mount: id,
+                root,
+                identity,
+            }));
+        }
+        // The session may already contain both verified objects, even on a fork.
+        // A fetch still requires a matching remote.
+        Ok(None)
+    }
+}
+
+fn stale_source() -> io::Error {
+    io::Error::other("The request’s repository changed · Reload the review")
 }

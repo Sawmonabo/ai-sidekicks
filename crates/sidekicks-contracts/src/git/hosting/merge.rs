@@ -37,7 +37,10 @@ pub enum MergeAction {
         method: MergeMethod,
     },
     /// Withdraw the host's pending auto-merge.
-    CancelAutoMerge {},
+    CancelAutoMerge {
+        /// The pending method shown at confirmation.
+        method: MergeMethod,
+    },
 }
 
 /// Available methods and pending host state. An empty list grants no action.

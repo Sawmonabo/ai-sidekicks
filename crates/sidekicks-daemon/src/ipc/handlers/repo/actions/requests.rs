@@ -271,6 +271,20 @@ impl Readers {
             .or_insert(until)
     }
 
+    // Publish the actual server deadline before a cached failure can suppress a refresh.
+    // Waiting on the local budget must never restart this timer.
+    fn source_error(&self, endpoint: &Endpoint, error: HostingError) -> SourceError {
+        if let HostingError::Limited { wait, .. } = error {
+            let now = Instant::now();
+            let until = now
+                .checked_add(wait.max(Duration::from_secs(1)))
+                .unwrap_or(now + ACTIVE);
+            SourceError::Waiting(self.delay(endpoint, until))
+        } else {
+            SourceError::Host(error)
+        }
+    }
+
     async fn viewer(
         &self,
         endpoint: &Endpoint,
@@ -280,18 +294,9 @@ impl Readers {
     ) -> Result<HostHandle, SourceError> {
         let read = || async {
             self.check_budget(endpoint)?;
-            match host.viewer().await {
-                Err(HostingError::Limited { wait, .. }) => {
-                    // Publish before waking any other reader, even if the frame already
-                    // has an outstanding failure and won't refresh on this pass.
-                    let now = Instant::now();
-                    // A server can give an already elapsed reset time.
-                    let wait = wait.max(Duration::from_secs(1));
-                    let until = now.checked_add(wait).unwrap_or(now + ACTIVE);
-                    Err(SourceError::Waiting(self.delay(endpoint, until)))
-                }
-                other => other.map_err(SourceError::Host),
-            }
+            host.viewer()
+                .await
+                .map_err(|error| self.source_error(endpoint, error))
         };
         // The last concurrent caller drops the result. Dispatch never joins an
         // earlier identity check, even in the same checkout.
@@ -331,7 +336,8 @@ impl Readers {
             let host = if let Some(request) = request {
                 let repo = request.repository().ok_or(HostingError::Refused)?;
                 repository = Some(repo.to_owned());
-                self.check_budget(endpoint.insert(Endpoint::new(checkout, repo)))?;
+                let selected = endpoint.insert(Endpoint::new(checkout, repo));
+                self.check_budget(selected)?;
                 if let Some((actions, session)) = selection {
                     links::selected_host(
                         &actions.git,
@@ -342,7 +348,8 @@ impl Readers {
                         request,
                         false,
                     )
-                    .await?
+                    .await
+                    .map_err(|error| self.source_error(selected, error))?
                 } else {
                     checkout.request_host(request).await?
                 }

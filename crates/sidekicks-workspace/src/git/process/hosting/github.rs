@@ -1,6 +1,8 @@
 //! GitHub's pull request data. A request list and each nested connection advance independently,
 //! so a long conversation cannot hide a later reviewer, thread or check.
 
+use std::collections::HashSet;
+
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -27,16 +29,12 @@ mod review;
 
 pub(super) use checks::check_log;
 pub(super) use merge::apply;
-pub(super) use review::{reconcile, reply, resolve, reviewed_head, submit};
+pub(super) use review::{previous_reply, reconcile, reply, resolve, reviewed_head, submit};
 
 const SUMMARY: &str = "id number url state isCrossRepository isDraft mergeable reviewDecision";
 const COMMENTS: &str = "id author { login __typename } viewerDidAuthor body createdAt";
 const THREADS: &str = "id path line diffSide isResolved isOutdated";
 const REVIEWS: &str = "author { login } state";
-const REQUESTS: &str = "requestedReviewer {
-    ... on User { login } ... on Bot { login } ... on Mannequin { login }
-    ... on Team { slug } ... on EnterpriseTeam { slug }
-}";
 const PAGE: &str = "pageInfo { hasNextPage endCursor }";
 
 #[derive(Deserialize)]
@@ -129,7 +127,7 @@ struct Asked {
 #[derive(Deserialize)]
 struct Reviewer {
     #[serde(alias = "slug")]
-    login: NonEmptyText,
+    login: Option<NonEmptyText>,
 }
 
 #[derive(Deserialize)]
@@ -289,6 +287,7 @@ async fn list(host: &GitHosting<'_>, branch: &str) -> Result<Vec<PullRequest>, H
         }
     }";
     let query = query.replace("SUMMARY", SUMMARY);
+    let mut seen = HashSet::new();
     let mut cursor = None::<String>;
     let mut requests = Vec::new();
     loop {
@@ -307,7 +306,7 @@ async fn list(host: &GitHosting<'_>, branch: &str) -> Result<Vec<PullRequest>, H
                 .into_iter()
                 .filter(|row| !row.is_cross_repository),
         );
-        cursor = page.page_info.next()?;
+        cursor = page.page_info.next(&mut seen)?;
         if cursor.is_none() {
             return Ok(requests);
         }
@@ -357,6 +356,18 @@ pub(super) async fn detail(
     let (owner, name) = project(host)?;
     let thread_fields = format!("{THREADS} comments(first:20) {{ nodes {{ {COMMENTS} }} {PAGE} }}");
     let review_fields = format!("{COMMENTS} state");
+    // GitHub Enterprise Server does not include EnterpriseTeam in RequestedReviewer.
+    let enterprise = if host.address().0.eq_ignore_ascii_case("github.com") {
+        "... on EnterpriseTeam { slug }"
+    } else {
+        ""
+    };
+    let requests = format!(
+        "requestedReviewer {{
+        ... on User {{ login }} ... on Bot {{ login }} ... on Mannequin {{ login }}
+        ... on Team {{ slug }} {enterprise}
+    }}"
+    );
     let query = format!(
         "query($owner:String!, $name:String!, $number:Int!) {{
         viewer {{ id login }}
@@ -368,7 +379,7 @@ pub(super) async fn detail(
             comments(first:100) {{ nodes {{ {COMMENTS} }} {PAGE} }}
             reviews(first:100) {{ nodes {{ {review_fields} }} {PAGE} }}
             latestReviews(first:100) {{ nodes {{ {REVIEWS} }} {PAGE} }}
-            reviewRequests(first:100) {{ nodes {{ {REQUESTS} }} {PAGE} }}
+            reviewRequests(first:100) {{ nodes {{ {requests} }} {PAGE} }}
             reviewThreads(first:50) {{ nodes {{ {thread_fields} }} {PAGE} }}
             statusCheckRollup {{ {rollup} }}
         }} }}
@@ -415,10 +426,10 @@ pub(super) async fn detail(
         .collect();
     let requested_reviewers = node
         .review_requests
-        .all(host, request_id, "PullRequest", "reviewRequests", REQUESTS)
+        .all(host, request_id, "PullRequest", "reviewRequests", &requests)
         .await?
         .into_iter()
-        .filter_map(|row| row.requested_reviewer.map(|item| item.login))
+        .filter_map(|row| row.requested_reviewer.and_then(|item| item.login))
         .collect();
     let mut threads = Vec::new();
     for thread in node
@@ -547,9 +558,13 @@ impl Thread {
 }
 
 impl PageInfo {
-    fn next(self) -> Result<Option<String>, HostingError> {
+    fn next(self, seen: &mut HashSet<String>) -> Result<Option<String>, HostingError> {
         if self.has_next_page {
-            return self.end_cursor.map(Some).ok_or(HostingError::Refused);
+            return self
+                .end_cursor
+                .filter(|cursor| !cursor.is_empty() && seen.insert(cursor.clone()))
+                .map(Some)
+                .ok_or(HostingError::Refused);
         }
         Ok(None)
     }
@@ -574,7 +589,8 @@ impl<T: DeserializeOwned> Connection<T> {
         }
         let mut rows = self.nodes;
         let mut page = self.page_info;
-        while let Some(cursor) = page.next()? {
+        let mut seen = HashSet::new();
+        while let Some(cursor) = page.next(&mut seen)? {
             let query = format!(
                 "query($id:ID!, $cursor:String!) {{
                 node(id:$id) {{ ... on {owner} {{

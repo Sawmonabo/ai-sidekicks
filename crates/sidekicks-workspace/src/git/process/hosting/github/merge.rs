@@ -12,7 +12,7 @@ use super::super::merge::Confirmation;
 use super::{GitHosting, HostingError, Id, PullRequest, SUMMARY, graph, project};
 
 pub(super) const FIELDS: &str = "
-    mergeStateStatus isMergeQueueEnabled viewerCanEnableAutoMerge viewerCanDisableAutoMerge
+    mergeStateStatus canBeRebased isMergeQueueEnabled viewerCanEnableAutoMerge viewerCanDisableAutoMerge
     autoMergeRequest { mergeMethod }
     repository { viewerPermission mergeCommitAllowed rebaseMergeAllowed squashMergeAllowed }
     baseRef { branchProtectionRule { requiresLinearHistory } }
@@ -23,6 +23,7 @@ pub(super) const FIELDS: &str = "
 pub(super) struct Permissions {
     repository: Repository,
     merge_state_status: String,
+    can_be_rebased: bool,
     is_merge_queue_enabled: bool,
     viewer_can_enable_auto_merge: bool,
     viewer_can_disable_auto_merge: bool,
@@ -128,7 +129,7 @@ impl Permissions {
         if repo.squash_merge_allowed {
             methods.push(MergeMethod::Squash);
         }
-        if repo.rebase_merge_allowed {
+        if repo.rebase_merge_allowed && self.can_be_rebased {
             methods.push(MergeMethod::Rebase);
         }
         if self.viewer_can_enable_auto_merge {
@@ -213,7 +214,7 @@ pub(in super::super) async fn apply(
             "enablePullRequestAutoMerge",
             "EnablePullRequestAutoMergeInput",
         ),
-        MergeAction::CancelAutoMerge {} => (
+        MergeAction::CancelAutoMerge { .. } => (
             "disablePullRequestAutoMerge",
             "DisablePullRequestAutoMergeInput",
         ),

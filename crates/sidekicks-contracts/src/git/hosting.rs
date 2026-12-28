@@ -12,21 +12,25 @@ use serde::{Deserialize, Serialize};
 use crate::free_form_string::FilesystemPath;
 use crate::git::shared::{ChangeRequestNumber, HostHandle, HostingAddress};
 use crate::repo::git_reads::GitObjectId;
-use crate::review_note::ReviewNoteId;
+use crate::review_note::{ReviewNoteId, ReviewNoteVersion};
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::id::ClientUuid;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::BoundedVec;
-use crate::wire::literal;
 use crate::wire::text::{BoundedText, FreeFormText, NonEmptyText};
 
 mod identity;
 mod merge;
+mod thread;
 
 pub use identity::ChangeRequestIdentity;
 pub use merge::{MergeAction, MergeMethod, MergeOptions};
+pub use thread::{
+    GitReviewThreadReplyRequest, GitReviewThreadReplyResponse, GitReviewThreadResolveRequest,
+    GitReviewThreadResolveResponse, ResolvedThreadState,
+};
 
 ts_constants! {
     /// The longest host name DNS allows.
@@ -618,8 +622,7 @@ pub struct ReviewContext {
     pub base_commit_id: Option<GitObjectId>,
 }
 
-/// `git.review.submit`. The notes are the session's held notes, read from the daemon's own
-/// store, so no note text crosses the wire; `body` is the verdict's one free-standing summary.
+/// `git.review.submit`. The daemon matches the selected versions under the session lock.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -634,6 +637,9 @@ pub struct GitReviewSubmitRequest {
     pub head_commit_id: GitObjectId,
     /// The request and account the person saw.
     pub review_context: ReviewContext,
+    /// The exact drafts shown at submission. Later edits need a new confirmation.
+    #[garde(dive)]
+    pub notes: Vec<ReviewNoteVersion>,
     /// Resending this key returns the original result, even after a disconnect.
     pub client_idempotency_key: ClientUuid,
     /// The verdict.
@@ -732,72 +738,6 @@ pub struct GitReviewSubmitResponse {
     pub posted_note_ids: Vec<ReviewNoteId>,
     /// The notes refused.
     pub failures: Vec<ReviewNoteFailure>,
-}
-
-/// `git.reviewThread.resolve`: one thread of one change request; resolving a resolved thread
-/// succeeds.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct GitReviewThreadResolveRequest {
-    /// The session.
-    pub session_id: SessionId,
-    /// The change request.
-    pub change_request_number: ChangeRequestNumber,
-    /// The address of the request the person selected.
-    pub request_url: HostingAddress,
-    /// The thread.
-    pub thread_id: HostHandle,
-}
-
-literal! {
-    /// The state a resolved thread reads.
-    pub enum ResolvedThreadState = "resolved";
-}
-
-/// The `git.reviewThread.resolve` result.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct GitReviewThreadResolveResponse {
-    /// The thread.
-    pub thread_id: HostHandle,
-    /// Its state.
-    pub state: ResolvedThreadState,
-}
-
-/// `git.reviewThread.reply`: a reply to one thread of one change request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct GitReviewThreadReplyRequest {
-    /// The session.
-    pub session_id: SessionId,
-    /// The change request.
-    pub change_request_number: ChangeRequestNumber,
-    /// The address of the request the person selected.
-    pub request_url: HostingAddress,
-    /// The thread.
-    pub thread_id: HostHandle,
-    /// The reply.
-    pub body: NonEmptyText,
-}
-
-/// The `git.reviewThread.reply` result: the posted comment and its address.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct GitReviewThreadReplyResponse {
-    /// The comment.
-    pub comment_id: HostHandle,
-    /// Its address.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "HostingAddress")]
-    pub url: Option<HostingAddress>,
 }
 
 /// `git.checkLog.read`: one check of one change request.

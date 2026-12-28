@@ -7,9 +7,10 @@ use serde_json::json;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::hosting::{
     DiffSide, GitReviewThreadReplyRequest, GitReviewThreadReplyResponse,
-    GitReviewThreadResolveRequest, ReviewThread, ReviewThreadComment, ReviewThreadState,
+    GitReviewThreadResolveRequest, ReviewContext, ReviewThread, ReviewThreadComment,
+    ReviewThreadState,
 };
-use sidekicks_contracts::git::shared::{HostHandle, HostingAddress};
+use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostHandle, HostingAddress};
 use sidekicks_contracts::review_note::{
     ReviewNote, ReviewNoteComparison, ReviewNoteId, ReviewNoteSide,
 };
@@ -20,7 +21,7 @@ use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::NonEmptyText;
 
 use super::super::api::graph;
-use super::{DiffRefs, GitHosting, HostingError, User, handle, read, request_path};
+use super::{DiffRefs, GitHosting, HostingError, User, handle, read};
 
 #[derive(Deserialize)]
 struct Discussion {
@@ -54,6 +55,8 @@ struct Position {
 #[derive(Deserialize)]
 struct Reply {
     id: u64,
+    author: User,
+    body: String,
 }
 
 /// Reads all discussions at the current head. A malformed anchor or comment fails the read.
@@ -200,14 +203,76 @@ pub(super) async fn confirm_posts(
     Ok(())
 }
 
+// Resolve the request and viewer immediately before the operation. A project path
+// may be reassigned, so the discussion endpoint uses the verified numeric project.
+async fn thread_path(
+    host: &GitHosting<'_>,
+    number: ChangeRequestNumber,
+    id: &HostHandle,
+    context: &ReviewContext,
+) -> Result<String, HostingError> {
+    let (merge, viewer) = tokio::try_join!(read(host, number), host.viewer())?;
+    if viewer != context.viewer_id || handle(merge.id) != context.request_id {
+        return Err(HostingError::Host(
+            "Request or account changed · Reload the review".into(),
+        ));
+    }
+    discussion_path(
+        &format!(
+            "projects/{}/merge_requests/{}",
+            merge.target_project_id,
+            number.get()
+        ),
+        id,
+    )
+}
+
+pub(in super::super) async fn previous_reply(
+    host: &GitHosting<'_>,
+    request: &GitReviewThreadReplyRequest,
+) -> Result<Option<GitReviewThreadReplyResponse>, HostingError> {
+    let path = thread_path(
+        host,
+        request.change_request_number,
+        &request.thread_id,
+        &request.review_context,
+    )
+    .await?;
+    let current: Discussion = host.api("GET", &path, None).await?;
+    if current.id != request.thread_id {
+        return Err(HostingError::Refused);
+    }
+    super::super::thread::confirmed(
+        request,
+        current
+            .notes
+            .into_iter()
+            .filter(|note| !note.system)
+            .map(|note| super::super::thread::Comment {
+                id: handle(note.id),
+                own: handle(note.author.id) == request.review_context.viewer_id,
+                body: note.body,
+                url: reply_url(request, note.id),
+            }),
+    )
+}
+
+fn reply_url(request: &GitReviewThreadReplyRequest, id: u64) -> Option<HostingAddress> {
+    WebAddress::new(&format!("{}#note_{id}", request.request_url.0.as_str())).map(HostingAddress)
+}
+
 /// Adds a reply under the selected merge request, returning GitLab's refusal on failure.
 pub(in super::super) async fn reply(
     host: &GitHosting<'_>,
     request: &GitReviewThreadReplyRequest,
 ) -> Result<GitReviewThreadReplyResponse, HostingError> {
-    let path = request_path(host, request.change_request_number);
-    let discussion = discussion_path(&path, &request.thread_id)?;
-    let merge_request = read(host, request.change_request_number).await?;
+    let discussion = thread_path(
+        host,
+        request.change_request_number,
+        &request.thread_id,
+        &request.review_context,
+    )
+    .await?;
     let reply: Reply = host
         .api(
             "POST",
@@ -215,14 +280,14 @@ pub(in super::super) async fn reply(
             Some(&json!({"body": request.body})),
         )
         .await?;
-    let url = WebAddress::new(&format!(
-        "{}#note_{}",
-        merge_request.web_url.0.as_str(),
-        reply.id
-    ));
+    if handle(reply.author.id) != request.review_context.viewer_id
+        || reply.body != request.body.as_str()
+    {
+        return Err(HostingError::Refused);
+    }
     Ok(GitReviewThreadReplyResponse {
         comment_id: handle(reply.id),
-        url: url.map(HostingAddress),
+        url: reply_url(request, reply.id),
     })
 }
 
@@ -231,16 +296,24 @@ pub(in super::super) async fn resolve(
     host: &GitHosting<'_>,
     request: &GitReviewThreadResolveRequest,
 ) -> Result<(), HostingError> {
-    let path = request_path(host, request.change_request_number);
-    let path = discussion_path(&path, &request.thread_id)?;
+    let path = thread_path(
+        host,
+        request.change_request_number,
+        &request.thread_id,
+        &request.review_context,
+    )
+    .await?;
     let current: Discussion = host.api("GET", &path, None).await?;
+    if current.id != request.thread_id {
+        return Err(HostingError::Refused);
+    }
     if current.is_resolved() {
         return Ok(());
     }
     let updated: Discussion = host
         .api("PUT", &path, Some(&json!({"resolved": true})))
         .await?;
-    if !updated.is_resolved() {
+    if updated.id != request.thread_id || !updated.is_resolved() {
         return Err(HostingError::Host("GitLab left the thread open.".into()));
     }
     Ok(())
