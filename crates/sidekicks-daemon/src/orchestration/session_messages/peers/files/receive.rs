@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-use sidekicks_artifact::payload_store::ContentHash;
+use sidekicks_artifact::payload_store::{ContentHash, VerifiedChunks};
 use sidekicks_artifact::staging::StagingSource;
 use sidekicks_artifact::validation::normalize_file_name;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
@@ -21,9 +21,9 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::{
-    AppendCancellation, ArtifactIngestWriteResponse, CHUNK, Endpoint, FilesystemPath, Folder,
-    PeerFile, PeerFileWrite, PeerRoute, RemoteGrant, SessionMessageService, SessionSendError,
-    TemporaryName, TemporaryUploads, Uploads, file_path, internal, new_key, require_authorization,
+    AppendCancellation, ArtifactIngestWriteResponse, Endpoint, FilesystemPath, Folder, PeerFile,
+    PeerFileWrite, PeerRoute, RemoteGrant, SessionMessageService, SessionSendError, TemporaryName,
+    TemporaryUploads, Uploads, file_path, internal, new_key, require_authorization,
 };
 use crate::orchestration::session_directory::SessionDirectoryEntry;
 
@@ -229,13 +229,9 @@ impl SessionMessageService {
             .ok_or(SessionSendError::Denied)?;
         let progress = &mut slot.progress;
         if let Some(chunk) = part {
-            let offset = chunk
-                .sequence_number
-                .get()
-                .checked_mul(CHUNK)
+            let range = VerifiedChunks::range(file.size.get(), chunk.sequence_number.get())
                 .ok_or(SessionSendError::Denied)?;
-            let remaining = file.size.get().saturating_sub(offset);
-            if remaining == 0 || chunk.chunk.as_bytes().len() as u64 != remaining.min(CHUNK) {
+            if chunk.chunk.as_bytes().len() != range.len {
                 return Err(SessionSendError::Denied);
             }
             batch.uploads.append(progress, chunk).await?;

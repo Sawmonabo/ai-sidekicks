@@ -23,9 +23,6 @@ use std::sync::{Arc, LazyLock};
 
 use rusqlite::OptionalExtension as _;
 use sha2::{Digest as _, Sha256};
-use sidekicks_contracts::artifacts::ingest::{
-    ARTIFACT_CHUNK_MAX_BYTES, ArtifactIngestWriteRequest,
-};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::HeldFolder;
 use sidekicks_std::file::run_on_blocking_thread;
@@ -39,6 +36,10 @@ use sidekicks_store::database::connection::read_pool::{
 
 use crate::refusals::ArtifactError;
 use crate::spool::Spool;
+
+mod chunks;
+
+pub use chunks::{ChunkRange, VerifiedChunks};
 
 // The digest's algorithm, the key's prefix and the store's top folder.
 const CONTENT_HASH_ALGORITHM: &str = "sha256";
@@ -366,6 +367,16 @@ pub(crate) fn copy_checked(
     output: &mut impl io::Write,
     canceled: impl Fn() -> bool,
 ) -> io::Result<()> {
+    let digest = copy_hashed(file, size, output, canceled)?;
+    expected.require_digest(&digest)
+}
+
+fn copy_hashed(
+    file: impl io::Read,
+    size: u64,
+    output: &mut impl io::Write,
+    canceled: impl Fn() -> bool,
+) -> io::Result<[u8; 32]> {
     let mut input = file.take(size.checked_add(1).ok_or_else(changed_payload)?);
     let mut hash = Sha256::new();
     let mut buffer = [0; 8192];
@@ -384,10 +395,10 @@ pub(crate) fn copy_checked(
         hash.update(&buffer[..count]);
         output.write_all(&buffer[..count])?;
     }
-    if remaining != 0 || ContentHash::of_sha256(&hash.finalize()) != *expected {
+    if remaining != 0 {
         return Err(changed_payload());
     }
-    Ok(())
+    Ok(hash.finalize().into())
 }
 
 /// Failure for a stored payload whose size or bytes no longer match the reference.
@@ -398,88 +409,39 @@ pub(crate) fn changed_payload() -> io::Error {
     )
 }
 
-/// One digest per wire chunk of a verified file. A later read from the same
-/// open handle can still observe a write made while the peer was waiting.
-pub struct VerifiedChunks(Vec<[u8; 32]>);
-
-impl VerifiedChunks {
-    /// Reject a missing sequence or changed bytes before sending the buffer.
-    pub fn check(&self, part: &ArtifactIngestWriteRequest) -> io::Result<()> {
-        let index = usize::try_from(part.sequence_number.get()).map_err(|_| changed_payload())?;
-        let digest: [u8; 32] = Sha256::digest(part.chunk.as_bytes()).into();
-        if self.0.get(index) != Some(&digest) {
-            return Err(changed_payload());
-        }
-        Ok(())
-    }
-}
-
-// The verification reader can split a wire chunk at any byte.
-#[derive(Default)]
-struct ChunkWriter {
-    digests: Vec<[u8; 32]>,
-    partial: Sha256,
-    used: usize,
-}
-
-impl io::Write for ChunkWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let count = bytes.len().min(ARTIFACT_CHUNK_MAX_BYTES - self.used);
-        self.partial.update(&bytes[..count]);
-        self.used += count;
-        if self.used == ARTIFACT_CHUNK_MAX_BYTES {
-            self.digests.push(self.partial.finalize_reset().into());
-            self.used = 0;
-        }
-        Ok(count)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 impl ContentHash {
     /// Check an isolated selected file from the first byte and return it rewound.
     /// Blocks on disk. Reject a canceled read, changed length, digest, link or file facts.
     pub fn verified(&self, file: File, size: u64, canceled: impl Fn() -> bool) -> io::Result<File> {
-        self.verify_into(file, size, &mut io::sink(), canceled)
+        let (file, digest) = Self::scan(file, size, &mut io::sink(), canceled)?;
+        self.require_digest(&digest)?;
+        Ok(file)
     }
 
-    /// Verify the file and remember the chunks from that same pass, including
-    /// a short final chunk. Blocks and fails as for [Self::verified].
-    pub fn verified_chunks(
-        &self,
-        file: File,
-        size: u64,
-        canceled: impl Fn() -> bool,
-    ) -> io::Result<(File, VerifiedChunks)> {
-        let mut chunks = ChunkWriter::default();
-        let file = self.verify_into(file, size, &mut chunks, canceled)?;
-        if chunks.used != 0 {
-            chunks.digests.push(chunks.partial.finalize().into());
+    fn require_digest(&self, digest: &[u8; 32]) -> io::Result<()> {
+        if Self::of_sha256(digest) != *self {
+            return Err(changed_payload());
         }
-        Ok((file, VerifiedChunks(chunks.digests)))
+        Ok(())
     }
 
-    fn verify_into(
-        &self,
+    fn scan(
         mut file: File,
         size: u64,
         output: &mut impl io::Write,
         canceled: impl Fn() -> bool,
-    ) -> io::Result<File> {
+    ) -> io::Result<(File, [u8; 32])> {
         let before = sidekicks_platforms::file_facts_of(&file)?;
         if before.size != size || before.link_count != 1 {
             return Err(changed_payload());
         }
         file.rewind()?;
-        copy_checked(&file, self, size, output, canceled)?;
+        let digest = copy_hashed(&file, size, output, canceled)?;
         if sidekicks_platforms::file_facts_of(&file)? != before {
             return Err(changed_payload());
         }
         file.rewind()?;
-        Ok(file)
+        Ok((file, digest))
     }
 
     /// The content hash of a payload whose SHA-256 digest is `digest`.

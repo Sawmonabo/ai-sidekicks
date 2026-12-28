@@ -4,7 +4,7 @@
 use std::io::{self, SeekFrom};
 use std::path::Path;
 
-use sidekicks_artifact::payload_store::ContentHash;
+use sidekicks_artifact::payload_store::{ContentHash, VerifiedChunks};
 use sidekicks_artifact::validation::normalize_file_name;
 use sidekicks_client::error::ClientError;
 use sidekicks_contracts::session::peer::SessionPeerFileWrite;
@@ -45,7 +45,9 @@ async fn read_part(
     offset: u64,
     size: u64,
 ) -> io::Result<ArtifactIngestWriteRequest> {
-    let count = usize::try_from((size - offset).min(CHUNK)).expect("a chunk fits in memory");
+    let count = VerifiedChunks::range(size, offset / CHUNK)
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .len;
     let mut buffer = vec![0; count];
     input.read_exact(&mut buffer).await?;
     Ok(ArtifactIngestWriteRequest {
@@ -250,7 +252,9 @@ impl SessionMessageService {
                 let part = read_part(&mut input, &ack.ingest_id, offset, size)
                     .await
                     .map_err(canceled)?;
-                chunks.check(&part).map_err(canceled)?;
+                chunks
+                    .check(part.sequence_number.get(), part.chunk.as_bytes())
+                    .map_err(canceled)?;
                 request.part = Some(part);
             }
         }
