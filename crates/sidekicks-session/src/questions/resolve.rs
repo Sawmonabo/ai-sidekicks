@@ -297,6 +297,7 @@ impl QuestionsService {
         orphaned: Option<OrphanedAnswer<'_>>,
     ) -> Result<(QuestionSettledState, bool), QuestionError> {
         let mut statements = vec![settle_question_statement(
+            session_id,
             &question_id,
             QuestionSettledState::Answered,
         )];

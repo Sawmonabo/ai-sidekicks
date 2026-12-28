@@ -2,7 +2,7 @@
 //! the affected sessions independently, including any whose lead has since changed.
 
 use futures::future::join_all;
-use sidekicks_contracts::approval::RememberedScopeKind;
+use sidekicks_contracts::approval::{RememberedRuleId, RememberedScopeKind};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::destructive_git::covers_destructive_git;
@@ -35,19 +35,16 @@ impl ApprovalRules {
             if !covers_destructive_git(&revoked.rule) {
                 self.remove_from_project_files(&hold, row, &revoked, None)
                     .await?;
-                rules.push(revoked);
+                let sessions = self
+                    .read_project_sessions(session_id, Some(row.rule_id))
+                    .await?
+                    .into_iter()
+                    .filter(|id| *id != session_id)
+                    .collect();
+                rules.push((revoked, sessions));
             }
         }
-        let other_sessions = self
-            .read_project_sessions(session_id)
-            .await?
-            .into_iter()
-            .filter(|id| *id != session_id)
-            .collect();
-        Ok(WithdrawnProjectRules {
-            rules,
-            other_sessions,
-        })
+        Ok(WithdrawnProjectRules { rules })
     }
 
     /// Apply the committed purge to all peers. Reports each failure after all sessions
@@ -58,9 +55,9 @@ impl ApprovalRules {
     ) -> Result<(), ApprovalRuleError> {
         let hold = self.hold_write().await;
         let mut failures = Vec::new();
-        for rule in withdrawn.rules {
+        for (rule, other_sessions) in withdrawn.rules {
             failures.extend(
-                self.refresh_sessions(&hold, &withdrawn.other_sessions, Some(&rule))
+                self.refresh_sessions(&hold, &other_sessions, Some(&rule))
                     .await,
             );
         }
@@ -82,7 +79,9 @@ impl ApprovalRules {
         if !is_project_rule(row) || covers_destructive_git(&revoked.rule) {
             return Ok(());
         }
-        let folders = self.read_project_folders(row.session_id, true).await?;
+        let folders = self
+            .read_project_folders(row.session_id, Some(row.rule_id))
+            .await?;
         if folders.is_empty() {
             return Ok(());
         }
@@ -103,11 +102,12 @@ impl ApprovalRules {
         &self,
         hold: &RuleWriteHold<'_>,
         session_id: SessionId,
+        grant: Option<RememberedRuleId>,
         kind: RememberedScopeKind,
         revoked: Option<RevokedRule>,
     ) -> Result<(), ApprovalRuleError> {
         let reached = match kind {
-            RememberedScopeKind::Project => self.read_project_sessions(session_id).await?,
+            RememberedScopeKind::Project => self.read_project_sessions(session_id, grant).await?,
             RememberedScopeKind::Session => vec![session_id],
         };
         finish_changes(

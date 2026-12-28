@@ -36,7 +36,7 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::database::damage::DatabaseDamageWatch;
 use sidekicks_store::database::schema::recovery::ProjectionCursorState;
 use sidekicks_store::database::statement::{
-    DATABASE_NOW_SQL, StatementBindings, WriteStatement, text_binding,
+    DATABASE_NOW_SQL, StatementBindings, WriteStatement, json_list_value, text_binding,
 };
 use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
@@ -51,9 +51,9 @@ use tokio_util::sync::CancellationToken;
 /// built from them are what a rebuild holds at once, and each page is one write.
 pub(crate) const REBUILD_PAGE_SIZE: u32 = 1_000;
 
-/// The statements the rebuild's own reads run: the sessions to rebuild, a session's cursor and its
-/// log's head. Its pages are read through the session service, whose set counts those.
-pub const PROJECTION_REBUILD_STATEMENT_CAPACITY: usize = 3;
+/// The statements the rebuild's own reads run: the sessions to rebuild, a session's cursor, its
+/// log's head and the origins of a page's rows. Its pages are read through the session service, whose set counts those.
+pub const PROJECTION_REBUILD_STATEMENT_CAPACITY: usize = 4;
 
 // Every session with events has a cursor, written with each event, and a current one is at its
 // newest sequence, so the sessions to rebuild are those whose cursor is not current. They go in id
@@ -67,6 +67,9 @@ static SELECT_SESSIONS_TO_REBUILD_SQL: LazyLock<String> = LazyLock::new(|| {
         <&str>::from(ProjectionCursorState::Current)
     )
 });
+
+const HISTORICAL_POSITIONS_SQL: &str = "SELECT sequence FROM session_events
+ WHERE session_id=?1 AND historical=1 AND sequence IN (SELECT value FROM json_each(?2))";
 
 const SELECT_CURSOR_SQL: &str =
     "SELECT last_sequence, state FROM projection_cursors WHERE session_id = ?";
@@ -435,6 +438,38 @@ impl ProjectionRebuildService {
                 next_sequence,
                 has_more,
             } = self.read_page(range, after_sequence).await?;
+            // A rebuild holds the session lock. Read only the origins needed by
+            // local-only projections, bounded by this page even across skipped rows.
+            let candidates: Vec<_> = events
+                .iter()
+                .filter(|row| {
+                    folds.iter().any(|(types, fold)| {
+                        !fold.accepts_history()
+                            && SessionEventType::from_wire_name(row.event_type.as_str())
+                                .is_some_and(|kind| types.contains(&kind))
+                    })
+                })
+                .map(|row| i64::from(row.sequence))
+                .collect();
+            let historical = if candidates.is_empty() {
+                HashSet::new()
+            } else {
+                self.pool
+                    .read(
+                        ReadLength::Short,
+                        move |reader| -> Result<_, ProjectionRebuildError> {
+                            let mut query = reader.prepare_cached(HISTORICAL_POSITIONS_SQL)?;
+                            let positions = json_list_value(&candidates);
+                            Ok(query
+                                .query_map((session_id.text().as_str(), positions), |row| {
+                                    row.get::<_, i64>(0)
+                                })?
+                                .collect::<rusqlite::Result<HashSet<_>>>()?)
+                        },
+                    )
+                    .await
+                    .map_err(FoldFailure::Rebuild)?
+            };
             let mut statements = Vec::new();
             // Each event's sequence beside the end of its statements, so a refused statement
             // names its event.
@@ -452,7 +487,9 @@ impl ProjectionRebuildService {
                     .map_err(|error| failure(ProjectionFailureCause::NotItsVariant(error)))?;
                 let event_type = event.event_type();
                 for (event_types, fold) in &mut folds {
-                    if event_types.contains(&event_type) {
+                    if event_types.contains(&event_type)
+                        && (fold.accepts_history() || !historical.contains(&sequence))
+                    {
                         fold.apply(envelope, &event, &mut statements)
                             .map_err(|contradiction| {
                                 failure(ProjectionFailureCause::Contradicted(contradiction))

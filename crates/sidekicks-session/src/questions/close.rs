@@ -129,7 +129,7 @@ impl QuestionsService {
     ) -> Result<(QuestionSettledState, bool), QuestionError> {
         statements.insert(
             0,
-            settle_question_statement(&question_id, QuestionSettledState::Canceled),
+            settle_question_statement(session_id, &question_id, QuestionSettledState::Canceled),
         );
         let canceled = canceled_event(session_id, question_id, reason, device_id)?;
         let moved = self

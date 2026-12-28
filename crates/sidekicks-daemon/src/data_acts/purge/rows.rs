@@ -308,6 +308,7 @@ const DELETES_THROUGH_SESSION_ROW: &[&str] = &[
     "DELETE FROM approval_resolutions WHERE request_id IN
        (SELECT id FROM approval_requests WHERE session_id = @sessionId)",
     "DELETE FROM approval_requests WHERE session_id = @sessionId",
+    "DELETE FROM approval_rule_projects WHERE session_id = @sessionId",
     "DELETE FROM approval_correction_uses WHERE session_id = @sessionId",
     "DELETE FROM approval_orphaned_answers WHERE session_id = @sessionId",
     "DELETE FROM question_orphaned_answers WHERE session_id = @sessionId",

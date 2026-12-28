@@ -28,13 +28,22 @@ use sidekicks_store::events::session::appender::SessionEventDraft;
 
 use super::{
     ApprovalRuleError, NOT_REVOKED_SQL, RULE_SELECT_LIST_SQL, RULE_SOURCE_SQL, RuleRow,
-    RuleWriteHold, SELECT_RULES_IN_FORCE_SQL, is_project_rule, provider_rule_of, revoked_payload,
-    revoked_rule_of, rule_row_of,
+    RuleWriteHold, is_project_rule, provider_rule_of, revoked_payload, revoked_rule_of,
+    rule_row_of,
 };
 use crate::permission_asks::{PermissionAsks, REMOVED_SERVER_REFUSAL};
 use crate::refusals::approval_rule_revoke_not_kept;
 
 // Narrow the read by server name. The typed comparison below also checks provider and scope.
+static OTHER_PROJECT_GRANTS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {RULE_SELECT_LIST_SQL} {}
+    AND grant_project.project_id = (SELECT project_id FROM approval_rule_projects WHERE rule_id=?1)
+    AND {}",
+        *RULE_SOURCE_SQL, *NOT_REVOKED_SQL
+    )
+});
+
 static SELECT_SERVER_RULES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {RULE_SELECT_LIST_SQL} {}
@@ -124,13 +133,19 @@ impl ServerRemoval<'_> {
         }
         let rules = self.hold.rules;
         let reached = rules
-            .read_project_sessions(row.session_id)
+            .read_project_sessions(row.session_id, Some(row.rule_id))
             .await
             .map_err(unavailable)?;
         self.refresh.extend(reached.into_iter().map(refresh));
         // A single provider entry can stand for two scoped bindings in the same project.
+        let grant = row.rule_id;
         let in_force = rules
-            .read_rule_rows(&SELECT_RULES_IN_FORCE_SQL, row.session_id)
+            .read(move |reader| {
+                reader
+                    .prepare_cached(&OTHER_PROJECT_GRANTS_SQL)?
+                    .query_map([grant.text().as_str()], rule_row_of)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
             .await
             .map_err(unavailable)?;
         if in_force.iter().any(|other| {
@@ -145,7 +160,7 @@ impl ServerRemoval<'_> {
             return Ok(());
         }
         for folder in rules
-            .read_project_folders(row.session_id, true)
+            .read_project_folders(row.session_id, Some(row.rule_id))
             .await
             .map_err(unavailable)?
         {

@@ -22,7 +22,8 @@ fn plan_schema_sql() -> String {
         "
 -- One row per plan, including its card and its latest hand-off failure.
 CREATE TABLE plans (
-  id                TEXT PRIMARY KEY,
+  proposal_order    INTEGER PRIMARY KEY,      -- insertion follows proposal order, including rebuilds
+  id                TEXT NOT NULL UNIQUE,
   session_id        TEXT NOT NULL,             -- the planning session
   run_id            TEXT NOT NULL,
   artifact_id       TEXT NOT NULL REFERENCES artifact_manifests(id),

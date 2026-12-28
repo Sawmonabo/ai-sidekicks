@@ -102,7 +102,11 @@ static RULE_SOURCE_SQL: LazyLock<String> = LazyLock::new(|| {
         "FROM session_events AS remembered
   JOIN approval_requests AS request
     ON request.id = json_extract(remembered.payload, '$.approvalRequestId')
+   AND request.session_id = remembered.session_id
+  LEFT JOIN approval_rule_projects AS grant_project
+    ON grant_project.rule_id = request.id AND grant_project.session_id = request.session_id
   WHERE remembered.type = '{}'
+    AND remembered.historical = 0
     AND json_valid(remembered.payload)
     AND json_extract(request.resource_descriptor, '$.action.kind') IS NOT NULL
     AND {}",
@@ -116,6 +120,7 @@ static NOT_REVOKED_SQL: LazyLock<String> = LazyLock::new(|| {
         "NOT EXISTS (SELECT 1 FROM session_events AS revoked
     WHERE revoked.session_id = remembered.session_id
       AND revoked.type = '{}'
+      AND revoked.historical = 0
       AND json_valid(revoked.payload)
       AND json_extract(revoked.payload, '$.ruleId')
         = json_extract(remembered.payload, '$.ruleId'))",
@@ -123,44 +128,40 @@ static NOT_REVOKED_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// The sessions of the session's project, itself among them; a chat's own alone. The project is
-// read once, and its sessions are found through the indexes on a mount's and a create request's
-// project, each then checked to belong to the project now.
-static PROJECT_SESSIONS_CTE: LazyLock<String> = LazyLock::new(|| {
+// Read a new grant's live project or an existing grant's original one. A
+// forgotten project never falls back to the session's current project.
+static GRANT_PROJECT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "WITH
-  session_project(id) AS (SELECT {}),
-  project_sessions(id) AS (
-    SELECT @session_id
-    UNION SELECT candidate.id FROM (
-        SELECT workspace.session_id AS id FROM repo_mounts AS mount
-          JOIN workspaces AS workspace ON workspace.repo_mount_id = mount.id
-         WHERE mount.project_id = (SELECT id FROM session_project) AND mount.origin = '{}'
-        UNION SELECT request.session_id FROM session_create_requests AS request
-         WHERE request.project_id = (SELECT id FROM session_project)) AS candidate
-      JOIN sessions AS session ON session.id = candidate.id
-     WHERE {} = (SELECT id FROM session_project))",
-        session_project_sql("@session_id"),
-        <&'static str>::from(MountOrigin::Attached),
-        session_project_sql("candidate.id")
+        "CASE WHEN @grant IS NULL THEN {} ELSE
+       (SELECT project_id FROM approval_rule_projects WHERE rule_id=@grant) END",
+        session_project_sql("@session_id")
     )
 });
 
-// The rules in force on a session: its own, and its project's made in any of the project's
-// sessions.
-static SELECT_RULES_IN_FORCE_SQL: LazyLock<String> = LazyLock::new(|| {
+// Both the allow list and the revoked list a driver checks must refer to
+// exactly the same project. A chat has no peers to share a rule with.
+static APPLICABLE_RULES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "{}
+        "WITH session_project(id) AS (SELECT {})
   SELECT {RULE_SELECT_LIST_SQL} {}
-    AND remembered.session_id IN (SELECT id FROM project_sessions)
-    AND (remembered.session_id = @session_id
-      OR json_extract(remembered.payload, '$.rememberedScope.kind') = '{}')
-    AND {}
-  ORDER BY remembered.occurred_at, remembered.sequence",
-        *PROJECT_SESSIONS_CTE,
+    AND remembered.session_id IN (
+      SELECT @session_id UNION SELECT session_id FROM approval_rule_projects
+        WHERE project_id = (SELECT id FROM session_project))
+    AND CASE WHEN json_extract(remembered.payload, '$.rememberedScope.kind') = '{}' THEN
+          grant_project.project_id = (SELECT id FROM session_project)
+          OR (grant_project.rule_id IS NOT NULL AND grant_project.project_id IS NULL
+              AND (SELECT id FROM session_project) IS NULL AND remembered.session_id = @session_id)
+        ELSE remembered.session_id = @session_id END",
+        session_project_sql("@session_id"),
         *RULE_SOURCE_SQL,
         <&'static str>::from(RememberedScopeKind::Project),
-        *NOT_REVOKED_SQL
+    )
+});
+
+static SELECT_RULES_IN_FORCE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{} AND {} ORDER BY remembered.occurred_at, remembered.sequence",
+        *APPLICABLE_RULES_SQL, *NOT_REVOKED_SQL
     )
 });
 
@@ -187,8 +188,25 @@ static SELECT_RULE_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-static SELECT_PROJECT_SESSIONS_SQL: LazyLock<String> =
-    LazyLock::new(|| format!("{} SELECT id FROM project_sessions", *PROJECT_SESSIONS_CTE));
+static SELECT_PROJECT_SESSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH session_project(id) AS (SELECT {})
+        SELECT @session_id WHERE (SELECT id FROM session_project) IS NULL
+          AND {} IS NULL
+        UNION SELECT candidate.id FROM (
+            SELECT workspace.session_id AS id FROM repo_mounts AS mount
+              JOIN workspaces AS workspace ON workspace.repo_mount_id = mount.id
+             WHERE mount.project_id = (SELECT id FROM session_project) AND mount.origin = '{}'
+            UNION SELECT request.session_id FROM session_create_requests AS request
+             WHERE request.project_id = (SELECT id FROM session_project)) AS candidate
+          JOIN sessions AS session ON session.id = candidate.id
+         WHERE {} = (SELECT id FROM session_project)",
+        *GRANT_PROJECT_SQL,
+        session_project_sql("@session_id"),
+        <&'static str>::from(MountOrigin::Attached),
+        session_project_sql("candidate.id")
+    )
+});
 
 // The working folders of the session's project, each worktree's own: the live ones a rule is
 // written into, or with the archived ones too, which a rule is taken out of where its file stayed.
@@ -199,9 +217,9 @@ static SELECT_PROJECT_FOLDERS_SQL: LazyLock<String> = LazyLock::new(|| {
   JOIN workspaces AS workspace ON workspace.repo_mount_id = mount.id
   WHERE mount.project_id = {}
     AND workspace.fs_root IS NOT NULL
-    AND (@includes_archived = 1 OR workspace.state <> '{}')
+    AND (@grant IS NOT NULL OR workspace.state <> '{}')
   ORDER BY workspace.fs_root",
-        session_project_sql("@session_id"),
+        *GRANT_PROJECT_SQL,
         <&'static str>::from(WorkspaceState::Archived)
     )
 });
@@ -280,8 +298,7 @@ pub enum ApprovalRuleError {
 /// sessions of the project whose providers read their rules again once the purge has run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WithdrawnProjectRules {
-    rules: Vec<RevokedRule>,
-    other_sessions: Vec<SessionId>,
+    rules: Vec<(RevokedRule, Vec<SessionId>)>,
 }
 
 /// One rule in force as the log holds it, with the action kind its ask's row names and whether the
@@ -441,12 +458,12 @@ impl ApprovalRules {
     }
 
     /// The working folders of the session's project a project rule is written into, each live
-    /// worktree's own, or with `includes_archived` those of archived workspaces too; none for a
+    /// worktree's own, or all of an existing grant's folders on removal; none for a
     /// chat. Fails as the read fails.
     pub(crate) async fn read_project_folders(
         &self,
         session_id: SessionId,
-        includes_archived: bool,
+        grant: Option<RememberedRuleId>,
     ) -> Result<Vec<PathBuf>, ApprovalRuleError> {
         self.read(move |connection| {
             connection
@@ -454,7 +471,7 @@ impl ApprovalRules {
                 .query_map(
                     named_params! {
                         "@session_id": session_id.text().as_str(),
-                        "@includes_archived": includes_archived,
+                        "@grant": grant.map(|id|id.to_string()),
                     },
                     |row| row.get::<_, String>(0).map(PathBuf::from),
                 )?
@@ -512,8 +529,14 @@ impl ApprovalRules {
         let payload = revoked_payload(&row, InvalidationTrigger::Explicit, None);
         let revoked_at = self.record_revoked(&hold, payload).await?;
         if row.provider_run.is_some() && !covers_destructive_git(&rule.rule) {
-            self.refresh_after_change(&hold, row.session_id, rule.rule.kind, Some(rule))
-                .await?;
+            self.refresh_after_change(
+                &hold,
+                row.session_id,
+                Some(row.rule_id),
+                rule.rule.kind,
+                Some(rule),
+            )
+            .await?;
         }
         Ok(ApprovalRuleRevokeResponse {
             rule_id,
@@ -547,17 +570,18 @@ impl ApprovalRules {
             .await
     }
 
-    /// The sessions of the session's project, itself among them; the session alone for a chat.
+    /// The sessions in a new or recorded grant's project, the session alone for a chat.
     /// Fails as the read fails.
     pub(crate) async fn read_project_sessions(
         &self,
         session_id: SessionId,
+        grant: Option<RememberedRuleId>,
     ) -> Result<Vec<SessionId>, ApprovalRuleError> {
         self.read(move |connection| {
             connection
                 .prepare_cached(&SELECT_PROJECT_SESSIONS_SQL)?
                 .query_map(
-                    named_params! { "@session_id": session_id.text().as_str() },
+                    named_params! { "@session_id": session_id.text().as_str(), "@grant":grant.map(|id|id.to_string()) },
                     session_id_of,
                 )?
                 .collect()

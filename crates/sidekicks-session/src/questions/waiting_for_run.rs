@@ -95,7 +95,10 @@ impl QuestionsService {
                     ..RunStateChange::new(held.run_id, RunStateEntry::WaitingForInput)
                 },
                 RunWriteCompanions {
-                    statements: vec![open_waiting_question_statement(&question_id)],
+                    statements: vec![open_waiting_question_statement(
+                        held.session_id,
+                        &question_id,
+                    )],
                     preceding_events: vec![opened],
                     ..RunWriteCompanions::default()
                 },
@@ -200,6 +203,7 @@ impl QuestionsService {
                 canceled_event(session_id, question_id, reason, None)?,
                 SessionEventLinkage {
                     transactional_prelude: vec![settle_question_statement(
+                        session_id,
                         &question_id,
                         QuestionSettledState::Canceled,
                     )],

@@ -40,7 +40,7 @@ const INSERT_QUESTION_SQL: &str = "INSERT INTO questions
 static SETTLE_QUESTION_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE questions SET state = @state
-  WHERE id = @questionId
+  WHERE session_id = @sessionId AND id = @questionId
     AND (state = '{open}' OR (state = '{waiting}' AND @state = '{canceled}'))",
         open = <&'static str>::from(QuestionState::Open),
         waiting = <&'static str>::from(QuestionState::WaitingForRun),
@@ -69,7 +69,7 @@ static OPEN_WAIT_QUESTION_SQL: LazyLock<String> = LazyLock::new(|| {
 // Opens a question that waited for its run; refused unless it still waits.
 static OPEN_WAITING_QUESTION_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "UPDATE questions SET state = '{open}' WHERE id = @questionId AND state = '{waiting}'",
+        "UPDATE questions SET state = '{open}' WHERE session_id = @sessionId AND id = @questionId AND state = '{waiting}'",
         open = <&'static str>::from(QuestionState::Open),
         waiting = <&'static str>::from(QuestionState::WaitingForRun)
     )
@@ -81,19 +81,20 @@ static PAIR_ANSWER_ITEM_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO question_answer_items (queue_item_id, question_id)
   SELECT @queueItemId, id FROM questions
-   WHERE id = @questionId AND state = '{}' AND is_agent_waiting = 0",
+   WHERE session_id = @sessionId AND id = @questionId AND state = '{}' AND is_agent_waiting = 0",
         <&'static str>::from(QuestionState::Open)
     )
 });
 
 const UNPAIR_ANSWER_ITEM_SQL: &str =
-    "DELETE FROM question_answer_items WHERE queue_item_id = @queueItemId";
+    "DELETE FROM question_answer_items WHERE queue_item_id = @queueItemId
+      AND question_id IN (SELECT id FROM questions WHERE session_id = @sessionId)";
 
 // The agent took a queued answer: its question is answered.
 static ANSWER_BY_ITEM_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE questions SET state = '{answered}'
-  WHERE state = '{open}'
+  WHERE session_id = @sessionId AND state = '{open}'
     AND id = (SELECT question_id FROM question_answer_items WHERE queue_item_id = @queueItemId)",
         answered = <&'static str>::from(QuestionState::Answered),
         open = <&'static str>::from(QuestionState::Open)
@@ -102,7 +103,8 @@ static ANSWER_BY_ITEM_SQL: LazyLock<String> = LazyLock::new(|| {
 
 // Every other queued answer of the question the taken one answered pairs nothing any longer.
 const UNPAIR_ANSWERED_SQL: &str = "DELETE FROM question_answer_items
-  WHERE question_id IN (SELECT question_id FROM question_answer_items
+  WHERE question_id IN (SELECT id FROM questions WHERE session_id = @sessionId)
+    AND question_id IN (SELECT question_id FROM question_answer_items
                          WHERE queue_item_id = @queueItemId)";
 
 const QUESTION_SQL: &str = "SELECT session_id, run_id, wait_id, is_agent_waiting, state
@@ -286,13 +288,16 @@ pub(crate) fn insert_question_statement(asked: &QuestionAskedPayload) -> WriteSt
 }
 
 /// Opens `question_id`, which waited for its run; refused unless it still waits.
-pub(crate) fn open_waiting_question_statement(question_id: &QuestionId) -> WriteStatement {
+pub(crate) fn open_waiting_question_statement(
+    session: SessionId,
+    question_id: &QuestionId,
+) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(OPEN_WAITING_QUESTION_SQL.as_str()),
-        bindings: StatementBindings::Named(vec![text_binding(
-            "@questionId",
-            question_id.text().as_str(),
-        )]),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@sessionId", session.text().as_str()),
+            text_binding("@questionId", question_id.text().as_str()),
+        ]),
         expected_row_count: Some(1),
     }
 }
@@ -300,12 +305,14 @@ pub(crate) fn open_waiting_question_statement(question_id: &QuestionId) -> Write
 /// Settles the open question `question_id` as `state`, or cancels it while it waits for its run;
 /// refused once it is settled, and an answer is refused while it waits.
 pub(crate) fn settle_question_statement(
+    session: SessionId,
     question_id: &QuestionId,
     state: QuestionSettledState,
 ) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(SETTLE_QUESTION_SQL.as_str()),
         bindings: StatementBindings::Named(vec![
+            text_binding("@sessionId", session.text().as_str()),
             text_binding("@questionId", question_id.text().as_str()),
             text_binding("@state", stored_state(state).into()),
         ]),
@@ -335,6 +342,7 @@ pub(crate) fn settle_wait_question_statement(
 /// question `answered` for an answer, `canceled` for a timeout or an end. Any other event writes
 /// none.
 pub(crate) fn wait_settled_statement(
+    session: SessionId,
     event_type: SessionEventType,
     payload: &Map<String, Value>,
 ) -> Option<WriteStatement> {
@@ -342,10 +350,6 @@ pub(crate) fn wait_settled_statement(
         return None;
     }
     let checked = "a stored question.wait.settled passed its payload's check";
-    let session_id = payload
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .expect(checked);
     let wait_id = payload
         .get("waitId")
         .and_then(Value::as_str)
@@ -358,7 +362,11 @@ pub(crate) fn wait_settled_statement(
             QuestionSettledState::Canceled
         }
     };
-    Some(settle_wait_question_statement(session_id, wait_id, state))
+    Some(settle_wait_question_statement(
+        session.text().as_str(),
+        wait_id,
+        state,
+    ))
 }
 
 // The word the store writes for a settled state.
@@ -375,6 +383,7 @@ fn stored_state(state: QuestionSettledState) -> QuestionState {
 /// other answer to it. Any other event writes none, and none of them is refused, so this runs on
 /// every append and in every rebuild.
 pub(crate) fn queued_answer_statements(
+    session: SessionId,
     event_type: SessionEventType,
     payload: &Map<String, Value>,
 ) -> Vec<WriteStatement> {
@@ -383,7 +392,10 @@ pub(crate) fn queued_answer_statements(
     };
     let item_statement = |sql: &'static str| WriteStatement {
         sql: Cow::Borrowed(sql),
-        bindings: StatementBindings::Named(vec![text_binding("@queueItemId", queue_item_id)]),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@sessionId", session.text().as_str()),
+            text_binding("@queueItemId", queue_item_id),
+        ]),
         expected_row_count: None,
     };
     if event_type == SessionEventType::UserMessageSent {
@@ -393,6 +405,7 @@ pub(crate) fn queued_answer_statements(
         vec![WriteStatement {
             sql: Cow::Borrowed(PAIR_ANSWER_ITEM_SQL.as_str()),
             bindings: StatementBindings::Named(vec![
+                text_binding("@sessionId", session.text().as_str()),
                 text_binding("@queueItemId", queue_item_id),
                 text_binding("@questionId", question_id),
             ]),

@@ -36,6 +36,16 @@ fn approval_schema_sql() -> String {
     format!(
         "
 -- ---------------------------------------------------------------------------
+-- Keep the project of a grant across session moves and projection rebuilds.
+-- Its authority and revocation still come from the local events.
+CREATE TABLE approval_rule_projects (
+  rule_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  project_id TEXT
+) STRICT;
+CREATE INDEX idx_approval_rule_projects_session ON approval_rule_projects(session_id);
+CREATE INDEX idx_approval_rule_projects_project ON approval_rule_projects(project_id);
+
 -- approval_requests: one row per ask, from a provider or from the daemon itself.
 -- ---------------------------------------------------------------------------
 -- No REFERENCES on the holder's columns or session_id: run state, the workflow's records and the

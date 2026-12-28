@@ -65,6 +65,15 @@ static SELECT_SESSION_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// Match a node's current native id to an older event under the `started` alias.
+pub(crate) const HELPER_ALIAS_JOIN: &str =
+    "LEFT JOIN agent_tree_aliases alias ON alias.session_id = started.session_id
+    AND alias.provider_name = json_extract(started.payload, '$.provider')
+    AND alias.original = json_extract(started.payload, '$.subagentId')";
+/// The provider-subagent id after any return to this computer.
+pub(crate) const CURRENT_HELPER_SQL: &str =
+    "coalesce(alias.current_id, json_extract(started.payload, '$.subagentId'))";
+
 // Each readable helper start that names the helper's own run, with the provider and its id for
 // the helper, which pair the run to its node; each readable stop of a helper already interrupted,
 // and each move of a helper to the background and back, which name its own run; in log order, so
@@ -74,12 +83,10 @@ static SELECT_HELPER_STARTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT json_extract(started.payload, '$.childRunId'),
        json_extract(started.payload, '$.provider'),
-       coalesce(alias.current_id, json_extract(started.payload, '$.subagentId')),
+       {CURRENT_HELPER_SQL},
        started.type
   FROM session_events AS started
-  LEFT JOIN agent_tree_aliases alias ON alias.session_id = started.session_id
-    AND alias.provider_name = json_extract(started.payload, '$.provider')
-    AND alias.original = json_extract(started.payload, '$.subagentId')
+  {HELPER_ALIAS_JOIN}
   WHERE started.session_id = @session_id
     AND started.type IN ('{started}', '{stopped}', '{backgrounded}', '{foregrounded}')
     AND json_extract(started.payload, '$.childRunId') IS NOT NULL

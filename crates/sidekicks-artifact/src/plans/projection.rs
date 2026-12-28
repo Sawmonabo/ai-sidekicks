@@ -134,7 +134,7 @@ impl SessionProjectionFold for PlansProjection {
                     "only an ended hand-off can restore a plan card".to_owned(),
                 ));
             }
-            statements.extend(hold_end_statements(hold_ended, envelope.sequence.into()));
+            statements.extend(hold_end_statements(hold_ended));
         }
         Ok(())
     }

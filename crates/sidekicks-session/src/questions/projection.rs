@@ -48,8 +48,17 @@ const QUESTION_EVENT_TYPES: [SessionEventType; 9] = [
 /// wait's end settles, in step with an append, run in the append's own write for each event it
 /// stores.
 pub fn question_projection_statements(envelope: &UnsequencedEventEnvelope) -> Vec<WriteStatement> {
-    let mut statements = queued_answer_statements(envelope.event_type(), envelope.payload());
+    if envelope.is_historical() {
+        // History folds all questions in event order in the publication prelude.
+        return Vec::new();
+    }
+    let mut statements = queued_answer_statements(
+        envelope.session_id(),
+        envelope.event_type(),
+        envelope.payload(),
+    );
     statements.extend(wait_settled_statement(
+        envelope.session_id(),
         envelope.event_type(),
         envelope.payload(),
     ));
@@ -96,11 +105,25 @@ impl SessionProjectionFold for QuestionsProjection {
         statements: &mut Vec<WriteStatement>,
     ) -> Result<(), ProjectionContradiction> {
         if let SessionEvent::QuestionAsked(asked) = event {
+            use sidekicks_contracts::question::QuestionAskedPayload;
+            let session = match asked {
+                QuestionAskedPayload::Run(row) => row.session_id,
+                QuestionAskedPayload::Wait(row) => row.session_id,
+            };
+            if session != envelope.session_id {
+                return Err(ProjectionContradiction(
+                    "The question belongs to another session".to_owned(),
+                ));
+            }
             statements.push(insert_question_statement(asked));
         } else if let SessionEvent::QuestionOpened(opened) = event {
-            statements.push(open_waiting_question_statement(&opened.question_id));
+            statements.push(open_waiting_question_statement(
+                envelope.session_id,
+                &opened.question_id,
+            ));
         } else if let SessionEvent::QuestionCanceled(canceled) = event {
             statements.push(settle_question_statement(
+                envelope.session_id,
                 &canceled.question_id,
                 QuestionSettledState::Canceled,
             ));
@@ -110,15 +133,18 @@ impl SessionProjectionFold for QuestionsProjection {
         {
             // A held question's answer, written beside its settle rather than through the queue.
             statements.push(settle_question_statement(
+                envelope.session_id,
                 &question_id,
                 QuestionSettledState::Answered,
             ));
         }
         statements.extend(queued_answer_statements(
+            envelope.session_id,
             event.event_type(),
             &envelope.payload,
         ));
         statements.extend(wait_settled_statement(
+            envelope.session_id,
             event.event_type(),
             &envelope.payload,
         ));

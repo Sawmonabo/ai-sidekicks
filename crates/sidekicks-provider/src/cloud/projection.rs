@@ -100,6 +100,10 @@ impl SessionProjection for CloudTasksProjection {
 }
 
 impl SessionProjectionFold for CloudTasksProjection {
+    fn accepts_history(&self) -> bool {
+        false
+    }
+
     fn apply(
         &mut self,
         envelope: &EventEnvelope,
@@ -131,6 +135,9 @@ impl SessionProjectionFold for CloudTasksProjection {
 pub fn cloud_statement(
     envelope: &UnsequencedEventEnvelope,
 ) -> Result<Option<WriteStatement>, serde_json::Error> {
+    if envelope.is_historical() {
+        return Ok(None);
+    }
     let kind = envelope.event_type();
     if kind == SessionEventType::UserMessageSent {
         if let Some(link) = envelope.payload().get("cloudTask") {

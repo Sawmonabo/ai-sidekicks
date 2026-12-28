@@ -113,6 +113,10 @@ impl SessionProjection for ApprovalsProjection {
 }
 
 impl SessionProjectionFold for ApprovalsFold {
+    fn accepts_history(&self) -> bool {
+        false
+    }
+
     fn apply(
         &mut self,
         envelope: &EventEnvelope,

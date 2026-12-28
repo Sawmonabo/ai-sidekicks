@@ -3,6 +3,7 @@
 //! provider's turn id opened, a thread's prior counts, whether a request's rows are held, the
 //! thread tier live at an instant and the tokens of a sighting record's row.
 
+use crate::agent_tree::read::{CURRENT_HELPER_SQL, HELPER_ALIAS_JOIN};
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
@@ -46,17 +47,21 @@ const SELECT_STORED_WINDOWS_SQL: &str = "
 static SELECT_HELPER_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     let started = SessionEventType::AgentSubagentStarted;
     format!(
-        "SELECT json_extract(payload, '$.childRunId')
-  FROM session_events
-  WHERE session_id = @session_id
+        "SELECT json_extract(started.payload, '$.childRunId')
+  FROM session_events AS started
+  {HELPER_ALIAS_JOIN}
+  WHERE started.session_id = @session_id
     AND category = '{started_category}'
     AND type = '{started}'
-    AND json_extract(payload, '$.provider') = @provider
-    AND json_extract(payload, '$.subagentId') = @subagent_id
-    AND json_extract(payload, '$.childRunId') IS NOT NULL
+    AND json_extract(started.payload, '$.provider') = @provider
+    AND {CURRENT_HELPER_SQL} = @subagent_id
+    AND {readable}
+    AND json_extract(started.payload, '$.childRunId') IS NOT NULL
   ORDER BY sequence DESC
   LIMIT 1",
         started = started.as_str(),
+        readable =
+            sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql("started"),
         started_category = started.category().as_str(),
     )
 });

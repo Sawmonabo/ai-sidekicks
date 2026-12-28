@@ -12,20 +12,19 @@ use sidekicks_provider::port::permission_ask::{McpToolAsk, ProviderAskAction};
 use sidekicks_provider::port::session_rules::{RecordedTool, SessionRuleCheck, SessionRulePort};
 
 use super::{
-    ApprovalRuleError, ApprovalRules, NOT_REVOKED_SQL, RULE_SELECT_LIST_SQL, RULE_SOURCE_SQL,
-    RuleRow, SELECT_RULES_IN_FORCE_SQL, provider_rule_of, provider_subject, query_rule_rows,
-    rule_over,
+    APPLICABLE_RULES_SQL, ApprovalRuleError, ApprovalRules, NOT_REVOKED_SQL, RuleRow,
+    SELECT_RULES_IN_FORCE_SQL, provider_rule_of, provider_subject, query_rule_rows, rule_over,
 };
 use crate::ask_description::{action_subject, read_command_line, rule_action};
 
 // The rules made in a session and revoked since, oldest first.
 static SELECT_REVOKED_IN_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT {RULE_SELECT_LIST_SQL} {}
+        "{}
     AND remembered.session_id = @session_id
     AND NOT {}
   ORDER BY remembered.occurred_at, remembered.sequence",
-        *RULE_SOURCE_SQL, *NOT_REVOKED_SQL
+        *APPLICABLE_RULES_SQL, *NOT_REVOKED_SQL
     )
 });
 

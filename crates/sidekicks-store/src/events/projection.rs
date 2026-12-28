@@ -27,6 +27,12 @@ pub trait SessionProjection: Send + Sync {
 
 /// One projection's fold over one session's events, applied in sequence order.
 pub trait SessionProjectionFold: Send {
+    /// Whether to project inherited rows. A provider task or permission stays
+    /// under the local operation that created it, even on a full rebuild.
+    fn accepts_history(&self) -> bool {
+        true
+    }
+
     /// Pushes onto `statements` the statements that apply the event, read as its `envelope` and its
     /// typed `event`, to the rows. Fails with [`ProjectionContradiction`] when the event
     /// contradicts what the fold already applied.

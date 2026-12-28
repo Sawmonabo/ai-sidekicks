@@ -1,6 +1,9 @@
 //! Commit a daemon rule with its answer and a provider rule once the driver has kept it.
 
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use std::borrow::Cow;
 use std::slice;
+use std::sync::LazyLock;
 
 use sidekicks_contracts::approval::events::ApprovalRuleRememberedPayload;
 use sidekicks_contracts::approval::{
@@ -22,6 +25,14 @@ use super::{
 };
 use crate::ask_description::rule_action;
 use crate::store::{StoredApprovalRequest, remembered_scope_statement};
+
+static RECORD_GRANT_PROJECT: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO approval_rule_projects (rule_id,session_id,project_id)
+     VALUES (@rule,@session,{})",
+        super::session_project_sql("@session")
+    )
+});
 
 impl RuleWriteHold<'_> {
     /// A network block can be made in another session while a card waits.
@@ -128,8 +139,8 @@ impl ApprovalRules {
         let (project_folders, project_sessions) =
             if scope.kind == RememberedScopeKind::Project && !covers_destructive_git(&rule) {
                 tokio::try_join!(
-                    self.read_project_folders(stored.session_id, false),
-                    self.read_project_sessions(stored.session_id),
+                    self.read_project_folders(stored.session_id, None),
+                    self.read_project_sessions(stored.session_id, None),
                 )?
             } else {
                 (Vec::new(), Vec::new())
@@ -216,7 +227,13 @@ impl ApprovalRules {
             || (made.rule.kind == RememberedScopeKind::Project
                 && !covers_destructive_git(&made.rule)))
             && let Err(error) = self
-                .refresh_after_change(&hold, request.session_id, made.rule.kind, revoked)
+                .refresh_after_change(
+                    &hold,
+                    request.session_id,
+                    Some(rule_id_of(request.approval_request_id)),
+                    made.rule.kind,
+                    revoked,
+                )
                 .await
         {
             failures.push(error);
@@ -273,13 +290,23 @@ impl ApprovalRules {
             remembered_scope: scope.clone(),
         };
         let draft = SessionEventDraft::new(payload, SessionEvent::ApprovalRuleRemembered)?;
-        let linkage = SessionEventLinkage {
+        let mut linkage = SessionEventLinkage {
             transactional_prelude: vec![remembered_scope_statement(
                 &request.approval_request_id,
                 scope,
             )],
             ..SessionEventLinkage::default()
         };
+        if scope.kind == RememberedScopeKind::Project {
+            linkage.transactional_prelude.push(WriteStatement {
+                sql: Cow::Borrowed(RECORD_GRANT_PROJECT.as_str()),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@session", request.session_id.text().as_str()),
+                    text_binding("@rule", request.approval_request_id.text().as_str()),
+                ]),
+                expected_row_count: Some(1),
+            });
+        }
         Ok((draft, linkage))
     }
 }

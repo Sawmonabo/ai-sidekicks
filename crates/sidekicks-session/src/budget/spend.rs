@@ -4,6 +4,7 @@
 //! helper's own runs fold under one member and a corrected parent moves its spend with it. A row
 //! no pair has priced yet carries no figure; nothing here splits or reprices a figure.
 
+use crate::agent_tree::read::{CURRENT_HELPER_SQL, HELPER_ALIAS_JOIN};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -97,10 +98,11 @@ static SELECT_RUN_MEMBERS_SQL: LazyLock<String> = LazyLock::new(|| {
    AND started.type = '{started}'
    AND json_extract(started.payload, '$.childRunId') = run.run_id
    AND {outside_started}
+  {HELPER_ALIAS_JOIN}
   LEFT JOIN agent_tree_nodes AS node
     ON node.session_id = run.session_id
    AND node.provider_name = json_extract(started.payload, '$.provider')
-   AND node.subagent_id = json_extract(started.payload, '$.subagentId')
+   AND node.subagent_id = {CURRENT_HELPER_SQL}
   LEFT JOIN runs AS newest ON newest.run_id = node.own_run_id
   LEFT JOIN session_events AS queued
     ON queued.session_id = run.session_id

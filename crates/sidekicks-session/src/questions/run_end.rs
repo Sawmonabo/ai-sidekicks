@@ -80,6 +80,7 @@ pub(crate) async fn settle_held_requests(
             continue;
         }
         companions.statements.push(settle_question_statement(
+            question.session_id,
             &question.question_id,
             QuestionSettledState::Canceled,
         ));
