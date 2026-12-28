@@ -2,51 +2,41 @@
 //! connects it to the retained local rows, even when the two providers' ids no longer match.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 use rusqlite::Connection;
-use serde_json::{Map, Value};
+use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
+use sidekicks_contracts::agent::tree::AgentTreeMember;
 use sidekicks_contracts::run::queued::ProviderChildStart;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::transfer::SessionTransferPlan;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 
 use super::{TransferError, changed};
 use crate::agent_tree::store::read_node;
+use crate::agents::projection::read_agent_row;
 
-pub(super) fn aliases(
+/// A returning prefix must still own its agents. A new birth cannot adopt an
+/// existing row, even if the caller supplied that row's id as the lead.
+pub(super) fn record_agent(
     reader: &Connection,
-    plan: &SessionTransferPlan,
-) -> rusqlite::Result<HashMap<String, String>> {
-    reader
-        .prepare(
-            "SELECT original,current_id FROM agent_tree_aliases
-                       WHERE session_id=? AND provider_name=?",
-        )?
-        .query_map(
-            [
-                plan.session_id.to_string(),
-                plan.provider.as_str().to_owned(),
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?
-        .collect()
-}
-
-pub(super) fn translate(payload: &mut Map<String, Value>, aliases: &HashMap<String, String>) {
-    if aliases.is_empty() {
-        return;
+    session: SessionId,
+    agents: &mut HashSet<AgentId>,
+    agent: &AgentSubscribeEntry,
+    retained: bool,
+) -> Result<(), TransferError> {
+    if agent.ancestry.iter().any(|member| {
+        matches!(member, AgentTreeMember::Agent { agent_id } if !agents.contains(agent_id))
+    }) {
+        return Err(changed());
     }
-    for field in ["subagentId", "parentSubagentId", "providerSubagentId"] {
-        if let Some(Value::String(id)) = payload.get_mut(field)
-            && let Some(current) = aliases.get(id)
-        {
-            id.clone_from(current);
+    if agents.insert(agent.agent_id) {
+        let owner = read_agent_row(reader, &agent.agent_id)?.map(|row| row.session_id);
+        if owner != retained.then_some(session) {
+            return Err(changed());
         }
     }
-    if let Some(Value::Object(child)) = payload.get_mut("providerChild") {
-        translate(child, aliases);
-    }
+    Ok(())
 }
 
 pub(super) fn rebind(

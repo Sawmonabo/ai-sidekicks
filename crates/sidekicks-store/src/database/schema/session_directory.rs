@@ -335,17 +335,18 @@ CREATE TABLE scratch_session_keys (
 ) STRICT;
 CREATE INDEX idx_scratch_session_keys_session ON scratch_session_keys(session_id);
 
--- The source can be in a different place from the destination session. One local copy
--- survives until purge. Native place is empty on systems without a Windows place.
+-- Each native source stays claimed until purge, including earlier placements of a
+-- returning session. Native place is empty on systems without a Windows place.
 CREATE TABLE session_imports (
   provider_name           TEXT NOT NULL,
   provider_session_id     TEXT NOT NULL,
   place                   TEXT NOT NULL,
   conversation_home       TEXT NOT NULL,
-  session_id              TEXT NOT NULL UNIQUE REFERENCES session_create_requests(session_id)
+  session_id              TEXT NOT NULL REFERENCES session_create_requests(session_id)
                           ON DELETE CASCADE,
   PRIMARY KEY(provider_name, provider_session_id, place, conversation_home)
 ) STRICT;
+CREATE INDEX idx_session_imports_session ON session_imports(session_id);
 
 -- The last progress line for each provider. An interrupted import settles as stopped on reopen.
 CREATE TABLE provider_import_progress (

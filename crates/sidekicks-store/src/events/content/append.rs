@@ -16,8 +16,8 @@ use sidekicks_contracts::event::registry::SessionEventType;
 
 use crate::events::content::codec::StoredBody;
 use crate::transcript::whole_patch::{
-    OMITTED_PATCHES_PAYLOAD_KEY, PATCH_FILES_OPENING, PATCH_OUTPUT_PAYLOAD_KEY, WholePatchFile,
-    has_patch_files, patch_file_parts,
+    OMITTED_PATCHES_PAYLOAD_KEY, PATCH_FILES_OPENING, PATCH_OUTPUT_PAYLOAD_KEY, PatchFilePart,
+    WholePatchFile, has_patch_files, patch_file_parts,
 };
 
 /// The `payload` members only this module may set; `contentType` is the producer's.
@@ -230,33 +230,69 @@ pub(crate) fn read_patch_output(
     Ok(printed_output(payload, decoded.output))
 }
 
+impl PatchFilesBody<'_> {
+    fn visit_parts(
+        &self,
+        mut visit: impl FnMut(usize, PatchFilePart),
+    ) -> Result<(), PatchFilesRefusedError> {
+        for (file_index, file) in self.files.iter().enumerate() {
+            let file = serde_json::from_str::<WholePatchFile>(file.get())
+                .map_err(|cause| PatchFilesRefusedError::File { file_index, cause })?;
+            for part in patch_file_parts(&file, file_index, self.files.len()) {
+                visit(file_index, part);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Rows a detached event and body will occupy on append, or none for an invalid
+/// content partition. Count the same file parts the writer will actually store.
+pub fn append_width(
+    event_type: SessionEventType,
+    payload: &Map<String, Value>,
+    body: Option<&str>,
+) -> Option<usize> {
+    assert_no_seeded_content_description(payload, "history").ok()?;
+    let mut width = 1;
+    if let Some(body) = body {
+        if !event_type.carries_content() {
+            return None;
+        }
+        if is_patch_bearing(event_type, payload) {
+            read_patch_body(payload, body)
+                .ok()?
+                .visit_parts(|_, _| width += 1)
+                .ok()?;
+        }
+    }
+    Some(width)
+}
+
 /// Cuts a completion into its own body and its bounded indexed file parts. Refuses a malformed
 /// list or file, or a different file count from the payload.
 pub(crate) fn compose_patch_file_rows(
     payload: &mut Map<String, Value>,
     body: &str,
 ) -> Result<PatchFileRows, PatchFilesRefusedError> {
-    let PatchFilesBody { files, output } = read_patch_body(payload, body)?;
+    let decoded = read_patch_body(payload, body)?;
     let mut part_payload = payload.clone();
     part_payload.remove(OMITTED_PATCHES_PAYLOAD_KEY);
     let mut parts = Vec::new();
-    for (file_index, file) in files.iter().enumerate() {
-        let file = serde_json::from_str::<WholePatchFile>(file.get())
-            .map_err(|cause| PatchFilesRefusedError::File { file_index, cause })?;
-        for part in patch_file_parts(&file, file_index, files.len()) {
-            let mut payload = part_payload.clone();
-            let body = describe_stored_body(&mut payload, StoredBody::new(part.body));
-            parts.push(PatchPartRow {
-                payload,
-                place: PatchPartPlace {
-                    file_index,
-                    text_offset: part.text_offset,
-                },
-                body,
-            });
-        }
-    }
-    let body = printed_output(payload, output).unwrap_or_else(|| PATCH_FILES_OPENING.to_owned());
+    decoded.visit_parts(|file_index, part| {
+        let mut payload = part_payload.clone();
+        let body = describe_stored_body(&mut payload, StoredBody::new(part.body));
+        parts.push(PatchPartRow {
+            payload,
+            place: PatchPartPlace {
+                file_index,
+                text_offset: part.text_offset,
+            },
+            body,
+        });
+    })?;
+    let body =
+        printed_output(payload, decoded.output).unwrap_or_else(|| PATCH_FILES_OPENING.to_owned());
     let opening = describe_stored_body(payload, StoredBody::new(body));
     Ok(PatchFileRows { opening, parts })
 }

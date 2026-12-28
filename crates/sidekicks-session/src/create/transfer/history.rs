@@ -42,7 +42,7 @@ use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::writer::history::{HISTORY_BYTES, METADATA_BYTES};
-use sidekicks_store::events::content::append::remove_content_description;
+use sidekicks_store::events::content::append::{append_width, remove_content_description};
 use sidekicks_store::events::projection::SessionProjection;
 use sidekicks_store::events::session::appender::{
     SessionEventDraft, SessionEventLinkage, payload_members,
@@ -61,7 +61,7 @@ use crate::checkpoints::store::kept::{fork_checkpoints, read_provider_message_id
 use crate::checkpoints::store::{Checkpoint, insert_checkpoint_statement};
 use crate::create::fork::ForkError;
 use crate::create::fork::history::{
-    Requests, inherit_links, rebind_positions, rekey, visit_history,
+    CopiedRuns, HelperAliases, Requests, inherit_links, rebind_positions, rekey, visit_history,
 };
 use crate::queue_store::{QueueItemBody, QueueItemReader, QueueMessageBody};
 use crate::run::conversation_anchors::ConversationRuns;
@@ -215,7 +215,7 @@ fn walk(
     TransferError,
 > {
     let events = SessionEventReads::new(reader, damaged);
-    let aliases = helpers::aliases(reader, plan)?;
+    let aliases = HelperAliases::read(reader, plan.session_id, &plan.provider)?;
     let mut lead = None;
     visit_history(&events, plan.session_id, head, |row, width| {
         let HydratedSessionEvent {
@@ -236,7 +236,7 @@ fn walk(
         }
         envelope.payload = payload_members(&event)?;
         remove_content_description(&mut envelope.payload);
-        helpers::translate(&mut envelope.payload, &aliases);
+        aliases.translate(&mut envelope.payload);
         let body = match content {
             HydratedSessionEventContent::Available { body, .. } => Some(body),
             HydratedSessionEventContent::Unavailable { .. } => None,
@@ -412,10 +412,13 @@ pub(super) fn restore(
     capture.lead.agent_id = AgentId::new(&ids.map(capture.lead.agent_id)).map_err(|_| changed())?;
     capture.lead.binding.provider_account_id =
         (!plan.follow_current).then(|| plan.account_id.clone());
+    let mut agents = HashSet::new();
+    helpers::record_agent(reader, session, &mut agents, &capture.lead, head.is_some())?;
+    let stored_runs = RunStateReader::new(reader);
     let mut run_rows = RunsProjection.fold(&session);
     let mut helpers = AgentTreeProjection.fold(&session);
     let mut requests = Requests::new(session, attachments);
-    let mut open = HashSet::new();
+    let mut runs = CopiedRuns::default();
     let mut helpers_returning = HashSet::new();
     let mut carried = HashSet::new();
     let mut appends = Vec::new();
@@ -423,6 +426,7 @@ pub(super) fn restore(
     let mut sequences = BTreeMap::from([(0, SafeInt::from_usize(0))]);
     let mut next = head.map_or(1, |head| head + 1);
     let mut count = 0;
+    let mut has_messages = false;
     let mut previous = None;
     let mut input = files::open(root, "history")?;
     while !input.fill_buf()?.is_empty() {
@@ -441,7 +445,6 @@ pub(super) fn restore(
         if row.envelope.session_id != plan.session_id
             || original > plan.revision
             || previous.is_some_and(|last| last >= original)
-            || row.width == 0
         {
             return Err(changed());
         }
@@ -451,7 +454,22 @@ pub(super) fn restore(
             .map_err(|error| ForkError::Draft(error.into()))?;
         let mut original_event =
             SessionEvent::from_envelope(&row.envelope).map_err(ForkError::from)?;
-        if !portable(&mut original_event, plan.session_id)? {
+        if !portable(&mut original_event, plan.session_id)?
+            || append_width(
+                original_event.event_type(),
+                &row.envelope.payload,
+                row.body.as_deref(),
+            ) != Some(row.width)
+        {
+            return Err(changed());
+        }
+        let queued_message = if let SessionEvent::UserMessageSent(sent) = &original_event {
+            has_messages = true;
+            sent.queue_item_id.is_some()
+        } else {
+            false
+        };
+        if queued_message != row.message.is_some() {
             return Err(changed());
         }
         files.include(&original_event);
@@ -490,6 +508,31 @@ pub(super) fn restore(
         inherit_links(plan.session_id, envelope, &mut event, &mut ids.mapped)?;
         rebind_positions(&mut event, &mut ids, &sequences)?;
         if let SessionEvent::AgentRunQueued(queued) = &event {
+            let owner = stored_runs
+                .read_run(&queued.run_id())?
+                .map(|run| run.session_id);
+            if owner != inherited.is_some().then_some(session) {
+                return Err(conflict());
+            }
+            match queued {
+                AgentRunQueuedPayload::ResolvedAgent(start) => {
+                    if start.resolved_agent.agent_id == capture.lead.agent_id {
+                        return Err(changed());
+                    }
+                    helpers::record_agent(
+                        reader,
+                        session,
+                        &mut agents,
+                        &start.resolved_agent,
+                        inherited.is_some(),
+                    )?;
+                }
+                AgentRunQueuedPayload::SessionAgent(start) => {
+                    if !agents.contains(&start.agent_id) {
+                        return Err(changed());
+                    }
+                }
+            }
             if inherited.is_some()
                 && let AgentRunQueuedPayload::SessionAgent(start) = queued
                 && let Some(child) = start.provider_child.as_ref()
@@ -497,7 +540,6 @@ pub(super) fn restore(
             {
                 helpers::rebind(reader, session, child, &mut statements)?;
             }
-            open.insert(queued.run_id());
             if row.carried && queued.parent_run_id().is_none() {
                 if head.is_some() {
                     statements.push(WriteStatement {
@@ -518,11 +560,7 @@ pub(super) fn restore(
                     Some(FreeFormText::new(binding.as_str().to_owned()).map_err(ForkError::from)?);
             }
         }
-        if let Some(swap) = crate::run::projection::state_change_swap_of(&event)
-            && sidekicks_contracts::run::state::RunState::from(swap.new_state).is_terminal()
-        {
-            open.remove(&swap.run_id);
-        }
+        runs.observe(&event)?;
         // Rebuild the fold's state from the retained prefix, but never rewrite its rows.
         let mut ignored = Vec::new();
         let target = if inherited.is_some() {
@@ -567,9 +605,12 @@ pub(super) fn restore(
             .ok_or_else(files::too_large)?;
         appends.push((draft, linkage));
     }
+    if has_messages != capture.history.has_messages || (has_messages && native.is_none()) {
+        return Err(changed());
+    }
     if count != capture.history.count
         || count < retained.len()
-        || !open.is_empty()
+        || runs.has_live()
         || requests.has_holds()
     {
         return Err(conflict());

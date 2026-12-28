@@ -470,13 +470,6 @@ impl SessionForks {
         prelude.append(&mut incoming.files.statements);
         prelude.append(&mut incoming.statements);
         if let (Some(native), Some(run)) = (&prepared, incoming.run) {
-            if incoming.returning {
-                prelude.push(WriteStatement {
-                    sql: Cow::Borrowed("DELETE FROM session_imports WHERE session_id=?"),
-                    bindings: StatementBindings::Positional(vec![session.to_string().into()]),
-                    expected_row_count: None,
-                });
-            }
             prelude.push(claim_import(
                 session,
                 &plan.provider,

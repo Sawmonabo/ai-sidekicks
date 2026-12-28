@@ -59,22 +59,29 @@ const INSERT_AGENT_SQL: &str = "INSERT INTO agents
           @options, @outputSpeed, @largerWindow, @resolvedConfiguration, @ancestry,
           @createdAt, @updatedAt)";
 
-// An agent's birth when its id is new; an agent already in the table keeps its row.
-static INSERT_NEW_AGENT_SQL: LazyLock<String> =
-    LazyLock::new(|| format!("{INSERT_AGENT_SQL}\n  ON CONFLICT(id) DO NOTHING"));
+// A repeated birth may keep an existing row only in its own session. Both forms of
+// birth must affect one row, so a conflicting owner refuses the entire transaction.
+static INSERT_NEW_AGENT_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{INSERT_AGENT_SQL}
+  ON CONFLICT(id) DO UPDATE SET id = excluded.id
+  WHERE agents.session_id = excluded.session_id"
+    )
+});
 
 // An agent's birth over the row a rebuild kept for its pending switch, which it leaves standing.
 static REFRESH_AGENT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "{INSERT_AGENT_SQL}
   ON CONFLICT(id) DO UPDATE SET
-    session_id = excluded.session_id, name = excluded.name,
+    name = excluded.name,
     provider_name = excluded.provider_name, model_id = excluded.model_id,
     provider_account_id = excluded.provider_account_id, effort = excluded.effort,
     options = excluded.options, output_speed = excluded.output_speed,
     larger_window = excluded.larger_window,
     resolved_configuration = excluded.resolved_configuration, ancestry = excluded.ancestry,
-    created_at = excluded.created_at, updated_at = excluded.updated_at"
+    created_at = excluded.created_at, updated_at = excluded.updated_at
+  WHERE agents.session_id = excluded.session_id"
     )
 });
 
@@ -88,7 +95,7 @@ const LAND_BINDING_SQL: &str = "UPDATE agents SET
     pending_switch = CASE WHEN json_extract(pending_switch, '$.switchId') = @switchId
                           THEN NULL ELSE pending_switch END,
     updated_at = @updatedAt
-  WHERE id = @agentId";
+  WHERE id = @agentId AND session_id = @sessionId";
 
 const WRITE_PENDING_SWITCH_SQL: &str = "UPDATE agents
   SET pending_switch = @pendingSwitch, updated_at = @updatedAt WHERE id = @agentId";
@@ -96,7 +103,8 @@ const WRITE_PENDING_SWITCH_SQL: &str = "UPDATE agents
 // Clears the pending switch `@switchId` names; a switch replaced since is left standing.
 const CLEAR_PENDING_SWITCH_SQL: &str =
     "UPDATE agents SET pending_switch = NULL, updated_at = @updatedAt
-  WHERE id = @agentId AND json_extract(pending_switch, '$.switchId') = @switchId";
+  WHERE id = @agentId AND (@sessionId IS NULL OR session_id = @sessionId)
+    AND json_extract(pending_switch, '$.switchId') = @switchId";
 
 // A rebuild keeps the rows holding a pending switch, which the log cannot write again.
 const CLEAR_SESSION_AGENTS_SQL: &str =
@@ -212,10 +220,11 @@ pub fn agents_projection_statements(
     }
     let event = SessionEvent::from_payload(envelope.event_type(), envelope.payload())?;
     Ok(event_statements(
+        envelope.session_id(),
         &event,
         envelope.occurred_at.as_str(),
         |_| BirthConflict::Keep,
-    ))
+    )?)
 }
 
 /// Writes `record` as the switch `agent_id` has pending, replacing any it had. Refused when the
@@ -240,7 +249,7 @@ pub fn write_pending_switch(agent_id: &AgentId, record: &StoredPendingSwitch) ->
 pub fn clear_pending_switch(agent_id: &AgentId, switch_id: &SwitchId) -> WriteStatement {
     WriteStatement {
         expected_row_count: Some(1),
-        ..clear_statement(agent_id, switch_id, WireInstant::now().as_str())
+        ..clear_statement(None, agent_id, switch_id, WireInstant::now().as_str())
     }
 }
 
@@ -411,6 +420,7 @@ impl SessionProjectionFold for AgentsFold {
         statements: &mut Vec<WriteStatement>,
     ) -> Result<(), ProjectionContradiction> {
         statements.extend(event_statements(
+            self.session_id,
             event,
             envelope.occurred_at.as_str(),
             |agent_id| {
@@ -420,7 +430,7 @@ impl SessionProjectionFold for AgentsFold {
                     BirthConflict::Keep
                 }
             },
-        ));
+        )?);
         Ok(())
     }
 
@@ -447,31 +457,60 @@ impl SessionProjectionFold for AgentsFold {
 // The statements `event`, occurring at `occurred_at`, writes; `conflict_of` answers what a birth
 // does to a row already holding its agent.
 fn event_statements(
+    session_id: SessionId,
     event: &SessionEvent,
     occurred_at: &str,
     mut conflict_of: impl FnMut(&AgentId) -> BirthConflict,
-) -> Vec<WriteStatement> {
-    let (session_id, agent) = if let SessionEvent::SessionCreated(created) = event {
-        let Some(lead) = &created.main_agent else {
-            return Vec::new();
-        };
-        (created.session_id, lead)
-    } else if let SessionEvent::AgentRunQueued(AgentRunQueuedPayload::ResolvedAgent(queued)) = event
-    {
-        (queued.session_id, &queued.resolved_agent)
-    } else if let SessionEvent::AgentProviderBindingChanged(changed) = event {
-        if changed.inherited_from_parent.is_some() {
-            return Vec::new();
+) -> Result<Vec<WriteStatement>, ProjectionContradiction> {
+    let owner = match event {
+        SessionEvent::SessionCreated(created) => created.session_id,
+        SessionEvent::AgentRunQueued(queued) => queued.session_id(),
+        SessionEvent::AgentProviderBindingChanged(changed) => changed.session_id,
+        SessionEvent::AgentProviderBindingChangeFailed(failed) => failed.session_id,
+        _ => return Ok(Vec::new()),
+    };
+    if owner != session_id {
+        return Err(ProjectionContradiction(
+            "The agent event belongs to a different session".to_owned(),
+        ));
+    }
+    let agent = match event {
+        SessionEvent::SessionCreated(created) => {
+            let Some(lead) = &created.main_agent else {
+                return Ok(Vec::new());
+            };
+            lead
         }
-        return vec![land_binding_statement(changed, occurred_at)];
-    } else if let SessionEvent::AgentProviderBindingChangeFailed(failed) = event {
-        return vec![clear_statement(
-            &failed.agent_id,
-            &failed.switch_id,
-            occurred_at,
-        )];
-    } else {
-        return Vec::new();
+        SessionEvent::AgentRunQueued(AgentRunQueuedPayload::ResolvedAgent(queued)) => {
+            &queued.resolved_agent
+        }
+        SessionEvent::AgentRunQueued(AgentRunQueuedPayload::SessionAgent(queued)) => {
+            return Ok(vec![WriteStatement {
+                sql: Cow::Borrowed(
+                    "SELECT 1 WHERE NOT EXISTS (
+                       SELECT 1 FROM agents WHERE id = ? AND session_id <> ?)",
+                ),
+                bindings: StatementBindings::Positional(vec![
+                    queued.agent_id.to_string().into(),
+                    session_id.to_string().into(),
+                ]),
+                expected_row_count: Some(1),
+            }]);
+        }
+        SessionEvent::AgentProviderBindingChanged(changed)
+            if changed.inherited_from_parent.is_none() =>
+        {
+            return Ok(vec![land_binding_statement(changed, occurred_at)]);
+        }
+        SessionEvent::AgentProviderBindingChangeFailed(failed) => {
+            return Ok(vec![clear_statement(
+                Some(session_id),
+                &failed.agent_id,
+                &failed.switch_id,
+                occurred_at,
+            )]);
+        }
+        _ => return Ok(Vec::new()),
     };
     let sql = match conflict_of(&agent.agent_id) {
         BirthConflict::Keep => INSERT_NEW_AGENT_SQL.as_str(),
@@ -499,11 +538,11 @@ fn event_statements(
         text_binding("@updatedAt", occurred_at),
     ];
     bindings.extend(binding_columns(&agent.binding));
-    vec![WriteStatement {
+    Ok(vec![WriteStatement {
         sql: Cow::Borrowed(sql),
         bindings: StatementBindings::Named(bindings),
-        expected_row_count: None,
-    }]
+        expected_row_count: Some(1),
+    }])
 }
 
 // The binding an applied switch lands, with the account its `to` pins and never the one it landed
@@ -515,6 +554,7 @@ fn land_binding_statement(
 ) -> WriteStatement {
     let mut bindings = vec![
         text_binding("@agentId", changed.agent_id.text().as_str()),
+        text_binding("@sessionId", changed.session_id.text().as_str()),
         text_binding("@switchId", changed.switch_id.as_str()),
         nullable_text_binding(
             "@name",
@@ -541,11 +581,17 @@ fn land_binding_statement(
 }
 
 // Clears the pending switch `switch_id` of `agent_id` at `updated_at`, whatever it finds.
-fn clear_statement(agent_id: &AgentId, switch_id: &SwitchId, updated_at: &str) -> WriteStatement {
+fn clear_statement(
+    session: Option<SessionId>,
+    agent_id: &AgentId,
+    switch_id: &SwitchId,
+    updated_at: &str,
+) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(CLEAR_PENDING_SWITCH_SQL),
         bindings: StatementBindings::Named(vec![
             text_binding("@agentId", agent_id.text().as_str()),
+            nullable_text_binding("@sessionId", session.map(|id| id.to_string()).as_deref()),
             text_binding("@switchId", switch_id.as_str()),
             text_binding("@updatedAt", updated_at),
         ]),
