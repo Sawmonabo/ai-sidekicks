@@ -212,13 +212,15 @@ export class AppearanceState {
     for (let next = this.#queued; next !== undefined; next = this.#queued) {
       this.#queued = undefined;
       const { change } = next;
-      // Carry a failed scheme into the next save. Otherwise an unrelated edit keeps the
-      // scheme another tab saved. A later press has its own place in the queue.
-      const scheme = change.scheme ?? (this.#painted.schemeSaveFailure ? this.scheme : undefined);
+      // A later press while waiting for the lock belongs to the next write.
+      const failedScheme = this.#painted.schemeSaveFailure ? this.scheme : undefined;
+      let scheme = change.scheme;
       // If a shared read fails, a stale tab cannot vouch for its cached scheme.
       let previousScheme = this.#storage.withLatest ? undefined : this.#savedScheme;
       const save = async (latest?: AppearanceRecord): Promise<AppearanceRecord> => {
         if (latest) previousScheme = latest.scheme;
+        // Retry a failed pick only while the scheme it would replace is still saved.
+        if (!latest || latest.scheme === this.#savedScheme) scheme ??= failedScheme;
         const base = latest ?? this.record;
         const record = { ...base, ...change, scheme: scheme ?? base.scheme };
         await this.#storage.write(record);
@@ -228,8 +230,13 @@ export class AppearanceState {
       try {
         saved = await (this.#storage.withLatest?.(save) ?? save());
       } catch (failure) {
-        this.#savedScheme = previousScheme;
-        if (scheme !== undefined) this.#reportSchemeFailure(scheme, failure);
+        if (scheme !== undefined) {
+          this.#savedScheme = previousScheme;
+          this.#reportSchemeFailure(scheme, failure);
+        } else if (previousScheme !== undefined) {
+          // A failed unrelated edit cannot make another tab's pick a basis for retrying ours.
+          this.#savedScheme = failedScheme === undefined ? previousScheme : undefined;
+        }
         next.completion.reject(failure);
         continue;
       }
