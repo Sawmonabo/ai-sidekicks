@@ -140,10 +140,12 @@ impl SessionReading<'_> {
                 Ok(self.terminal_id(&page.turn, row.index, row_revision(row)?.to_hex().as_str()))
             })
             .collect::<Result<Vec<_>, AgentToolError>>()?;
-        let rows = page.rows.iter().zip(&ids).map(|(row, id)| {
+        let mut entries = page.rows.iter().zip(&ids);
+        let rows = std::iter::from_fn(|| {
+            let (row, id) = entries.next()?;
             let parts = terminal_parts(row, id);
             let after = self.terminal_id(&page.turn, row.index + 1, &selection);
-            (Some(parts), after)
+            Some((Some(parts), after))
         });
         let next = page
             .next

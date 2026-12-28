@@ -117,13 +117,17 @@ impl SessionToolExecutor {
             .map(|(_, target)| labels.label(target.title()))
             .collect::<Vec<_>>();
         self.address_row(call, row, names.join(", @")).await?;
-        let lookups = stream::iter(selected.iter().copied().zip(names))
-            .map(|((id, target), name)| async move {
+        let mut requests = selected.iter().copied().zip(names);
+        let lookups = std::iter::from_fn(move || {
+            let ((id, target), name) = requests.next()?;
+            Some(async move {
                 match target {
                     Selected::Local(entry) => entry.wait_target(call, name, None, false),
                     Selected::Peer(choice) => choice.wait_target(call, id, name).await,
                 }
             })
+        });
+        let lookups = stream::iter(lookups)
             .buffered(MAX_CALLS_IN_FLIGHT)
             .try_collect::<Vec<_>>();
         let targets = tokio::select! {

@@ -11,7 +11,7 @@ use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_session::messaging::waits::{PeerWait, WaitTarget};
 
 use super::directory::Choice;
-use super::{AgentToolError, Peers, ToolResult};
+use super::{Peers, ToolResult};
 
 pub(super) fn register(
     builder: &mut MethodRegistryBuilder,

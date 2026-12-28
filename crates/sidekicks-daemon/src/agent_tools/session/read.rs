@@ -296,13 +296,14 @@ pub(super) async fn read_selected(
     if rows.is_empty() {
         return Ok(SessionReply::empty(&reading.name));
     }
+    let mut entries = rows.iter();
+    let rows = std::iter::from_fn(move || {
+        let row = entries.next()?;
+        Some((parts_of(row), row_cursor(row).as_str().to_owned()))
+    });
+    let next = continues_after.map(|cursor| cursor.as_str().to_owned());
     reading
-        .render(
-            rows.iter()
-                .map(|row| (parts_of(row), row_cursor(row).as_str().to_owned())),
-            &shown,
-            continues_after.map(|cursor| cursor.as_str().to_owned()),
-        )
+        .render(rows, &shown, next)
         .await
         .map_err(ReadError::from)
 }
