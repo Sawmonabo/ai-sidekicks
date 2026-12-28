@@ -289,12 +289,20 @@ impl ClaudeRunStart {
             self.wake_if_asleep(session_id).await?;
         }
         let live = self.slots.live_session(session_id);
+        // The slot can already show the new payer before the account move is recorded.
+        // The provider's own turn runs on the reader needed to complete that relaunch.
+        if !is_provider_started && let Some(live) = &live {
+            live.wait_for_relaunch().await;
+        }
         let lost_target = matches!(
             (&opening, &live),
             (ClaudeDaemonTurnOpening::Narration { target, .. }, Some(live))
                 if !target.owns(live) || self.idle_sleep.is_asleep(session_id)
         );
-        if (requires_live && live.is_none()) || lost_target {
+        if (requires_live && live.is_none())
+            || lost_target
+            || (!is_provider_started && live.as_ref().is_some_and(|live| !self.is_live(live)))
+        {
             return Err(claude_session_unavailable(
                 ClaudeSessionUnavailableReason::NoLiveSession,
                 session_id,
@@ -585,6 +593,9 @@ impl ClaudeRunStart {
         attachment_blocks: Vec<ClaudeUserContentBlock>,
         source: OpeningSource<'_>,
     ) -> Result<ExecutionPosture, DriverError> {
+        // Binding or model selection can have brought up a different process.
+        // An already settled launch returns immediately. Take no turn while waiting.
+        live.wait_for_relaunch().await;
         let command = source.check_command(live, text)?;
         let admission = live.account.admission();
         let ClaudeBoundRun { run_id, binding_id } = run;

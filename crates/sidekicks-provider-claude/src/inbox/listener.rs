@@ -405,9 +405,7 @@ impl ClaudeSessionInboxes {
                 // Hosted and direct peers can both start a turn. Wait only on this
                 // process's own relaunch, with the whole frame read and no locks held.
                 // Process replies and control messages keep flowing independently.
-                if let Some(ready) = &live.inbox_ready {
-                    ready.wait().await;
-                }
+                live.wait_for_relaunch().await;
                 // A connected sender can write again long after the receiver
                 // was selected or woken. Verify the same live process before
                 // installing a receipt route or handing over this input.

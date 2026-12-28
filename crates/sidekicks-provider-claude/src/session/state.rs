@@ -343,7 +343,7 @@ pub(crate) struct LiveClaudeSession {
     pub(crate) messaging_socket: Option<ProcessSocket>,
     /// A relaunch can publish this process before recording its binding and account.
     /// The relaunch mark signals its end on every exit, including cancellation.
-    pub(crate) inbox_ready: Option<ClaudeSlotSettled>,
+    pub(super) relaunch_settled: Option<ClaudeSlotSettled>,
     /// The last reading of each MCP server the process reported, and whether its leg ended.
     pub(crate) mcp_server_readings: Mutex<ClaudeMcpServerReadings>,
     /// Set once a turn Claude Code started by itself was interrupted for want of a run, until that
@@ -439,6 +439,14 @@ impl ClaudeSessionRoutingBand {
 }
 
 impl LiveClaudeSession {
+    /// Wait for this process's binding and account report before admitting new input.
+    /// The caller must recheck the live slot after the wait, including on cancellation.
+    pub(crate) async fn wait_for_relaunch(&self) {
+        if let Some(settled) = &self.relaunch_settled {
+            settled.wait().await;
+        }
+    }
+
     /// The account the process runs on now.
     pub(crate) fn admitted_provider_account_id(&self) -> ProviderAccountId {
         self.account

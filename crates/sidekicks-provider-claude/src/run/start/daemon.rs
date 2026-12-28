@@ -108,6 +108,15 @@ impl ClaudeRunStart {
         let (text, message_id, attachment_blocks) = match opening {
             opening
             @ (ClaudeDaemonTurnOpening::Provider | ClaudeDaemonTurnOpening::Peer { .. }) => {
+                // The binding may have opened the receiving process. Settle it before
+                // holding either the turn or permission sends. Never block the reader.
+                let receiver = if matches!(&opening, ClaudeDaemonTurnOpening::Peer { .. }) {
+                    let live = self.live_session(session_id)?;
+                    live.wait_for_relaunch().await;
+                    Some(live)
+                } else {
+                    None
+                };
                 self.routes
                     .hold_turn(
                         run_id,
@@ -123,9 +132,13 @@ impl ClaudeRunStart {
                         ))
                     })?;
                 let _permissions = hold_claude_permission_sends(session_id).await;
-                let live = self
-                    .live_session(session_id)
-                    .inspect_err(|_| self.routes.unbind_run(run_id))?;
+                let live = if let Some(receiver) = receiver {
+                    self.refuse_unless_live(&receiver, run_id)?;
+                    receiver
+                } else {
+                    self.live_session(session_id)
+                        .inspect_err(|_| self.routes.unbind_run(run_id))?
+                };
                 if let Some(stream) = self.streams.get(session_id) {
                     stream
                         .prepare_speed_send(&live)

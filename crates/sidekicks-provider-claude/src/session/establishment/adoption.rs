@@ -181,7 +181,7 @@ impl ClaudeSessionEstablishment {
             ToolCallArgumentStore::new(&sources.data_folder, session_id),
             ClaudeFileToolWrites::start(Arc::clone(&sources.ports.file_tool_writes)),
         ));
-        let inbox_ready = resumed_binding_id.as_ref().and_then(|binding_id| {
+        let relaunch_settled = resumed_binding_id.as_ref().and_then(|binding_id| {
             self.task_services
                 .restarts
                 .watch_account_move(&stream, binding_id)
@@ -433,7 +433,7 @@ impl ClaudeSessionEstablishment {
             process_exit: OnceLock::new(),
             task_ended: SetOnce::new(),
             messaging_socket,
-            inbox_ready,
+            relaunch_settled,
             mcp_server_readings: Mutex::new(
                 crate::session::mcp_server_readings::ClaudeMcpServerReadings::new(
                     started.local_server_names.clone(),
