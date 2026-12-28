@@ -11,12 +11,13 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{
     SessionRestoreCompletedPayload, SessionRestoreFailure, SessionRestoreFileOutcome,
-    SessionRestoreResend,
+    SessionRestoreResend, SnapshotId,
 };
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_provider::cloud::projection::restored_bring_back;
 use sidekicks_store::database::statement::{
-    DATABASE_NOW_SQL, StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+    DATABASE_NOW_SQL, StatementBindings, WriteStatement, json_list_binding, nullable_text_binding,
+    text_binding,
 };
 
 use super::schema::CheckpointVersionLeg;
@@ -209,37 +210,84 @@ pub fn retire_bring_back_statement(
 // Keeping a retired version here would authorize its stale after-image for an earlier Undo.
 const RETIRED_CHECKPOINTS: &str = "SELECT checkpoints.checkpoint_id
     FROM session_restore_cuts AS cut
-    JOIN session_checkpoints AS point ON point.checkpoint_id = json_extract(cut.checkpoint, '$.checkpoint_id')
+    JOIN session_checkpoints AS point ON point.session_id = cut.session_id
+      AND point.checkpoint_id = json_extract(cut.checkpoint, '$.checkpoint_id')
       AND json_extract(cut.checkpoint, '$.boundary') = 'BeforeMessage'
     JOIN session_checkpoints AS checkpoints ON checkpoints.session_id = cut.session_id
     WHERE cut.session_id = @sessionId AND cut.client_idempotency_key = @key
       AND (checkpoints.run_id, checkpoints.epoch, checkpoints.position)
         >= (point.run_id, point.epoch, point.position)
       AND checkpoints.run_id <> checkpoints.checkpoint_id
-      AND checkpoints.message_sequence <= cut.cut_sequence
-      AND NOT EXISTS (SELECT 1 FROM checkpoint_commands AS running
-        WHERE running.checkpoint_id = checkpoints.checkpoint_id AND running.ended_at IS NULL)";
+      AND checkpoints.message_sequence <= cut.cut_sequence";
 
-/// Drops the cut's before-images with its saved result. Prompt rows still identify superseded
-/// targets, and the orphan sweep owns unreferenced files and retired shadows.
-pub fn retire_cut_statements(session_id: SessionId, key: &ClientUuid) -> Vec<WriteStatement> {
-    static RETIRE: LazyLock<[String; 4]> = LazyLock::new(|| {
-        [
-        format!("DELETE FROM checkpoint_versions WHERE checkpoint_id IN ({RETIRED_CHECKPOINTS})"),
-        format!("DELETE FROM checkpoint_commands WHERE checkpoint_id IN ({RETIRED_CHECKPOINTS})"),
-        format!("DELETE FROM checkpoint_uncaptured_turns WHERE checkpoint_id IN ({RETIRED_CHECKPOINTS})"),
-        "DELETE FROM session_restore_cuts WHERE session_id = @sessionId AND client_idempotency_key = @key".to_owned(),
+fn retirement_sql(selection: &str) -> [String; 4] {
+    let closed = format!(
+        "{selection}
+      AND NOT EXISTS (SELECT 1 FROM checkpoint_commands AS running
+        WHERE running.checkpoint_id = checkpoints.checkpoint_id AND running.ended_at IS NULL)"
+    );
+    [
+        format!(
+            "UPDATE session_checkpoints SET transferred_work=NULL WHERE checkpoint_id IN ({closed})"
+        ),
+        format!("DELETE FROM checkpoint_versions WHERE checkpoint_id IN ({closed})"),
+        format!("DELETE FROM checkpoint_commands WHERE checkpoint_id IN ({closed})"),
+        format!("DELETE FROM checkpoint_uncaptured_turns WHERE checkpoint_id IN ({closed})"),
     ]
-    });
-    RETIRE
-        .iter()
-        .map(|sql| WriteStatement {
-            sql: Cow::Borrowed(sql.as_str()),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@sessionId", session_id.text().as_str()),
-                text_binding("@key", key.as_str()),
-            ]),
-            expected_row_count: None,
+}
+
+fn retire(
+    sql: &'static [String; 4],
+    bindings: &StatementBindings,
+    expected_points: Option<usize>,
+) -> Vec<WriteStatement> {
+    sql.iter()
+        .enumerate()
+        .map(|(index, statement)| WriteStatement {
+            sql: Cow::Borrowed(statement.as_str()),
+            bindings: bindings.clone(),
+            expected_row_count: if index == 0 { expected_points } else { None },
         })
         .collect()
+}
+
+/// Drops the cut's before-images and transferred warnings with its saved result. Prompt rows
+/// still identify superseded targets, and the orphan sweep owns unused copies and shadows.
+pub fn retire_cut_statements(session_id: SessionId, key: &ClientUuid) -> Vec<WriteStatement> {
+    static RETIRE: LazyLock<[String; 4]> = LazyLock::new(|| retirement_sql(RETIRED_CHECKPOINTS));
+    let bindings = StatementBindings::Named(vec![
+        text_binding("@sessionId", session_id.text().as_str()),
+        text_binding("@key", key.as_str()),
+    ]);
+    let mut statements = retire(&RETIRE, &bindings, None);
+    statements.push(WriteStatement {
+        sql: Cow::Borrowed(
+            "DELETE FROM session_restore_cuts
+            WHERE session_id = @sessionId AND client_idempotency_key = @key",
+        ),
+        bindings,
+        expected_row_count: None,
+    });
+    statements
+}
+
+/// The returning owner's accepted rollbacks cut these local points while the retained
+/// prefix was frozen. Require every selected point to still belong here and be closed.
+pub(crate) fn retire_returned_points(
+    session: SessionId,
+    points: &[SnapshotId],
+) -> Vec<WriteStatement> {
+    static RETIRE: LazyLock<[String; 4]> = LazyLock::new(|| {
+        retirement_sql(
+            "SELECT checkpoints.checkpoint_id FROM session_checkpoints AS checkpoints
+          WHERE checkpoints.session_id = @sessionId
+            AND checkpoints.run_id <> checkpoints.checkpoint_id
+            AND checkpoints.checkpoint_id IN (SELECT value FROM json_each(@points))",
+        )
+    });
+    let bindings = StatementBindings::Named(vec![
+        text_binding("@sessionId", session.text().as_str()),
+        json_list_binding("@points", &points),
+    ]);
+    retire(&RETIRE, &bindings, Some(points.len()))
 }

@@ -28,7 +28,6 @@ use sidekicks_contracts::run::queued::AgentRunQueuedPayload;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{SessionMessageKind, SessionMessageOrigin};
-use sidekicks_contracts::session::restore::SnapshotId;
 use sidekicks_contracts::session::tool::SessionToolUpdate;
 use sidekicks_contracts::session::transfer::SessionTransferPlan;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -57,9 +56,7 @@ use super::{
     changed, check_cancel, files, helpers,
 };
 use crate::agent_tree::projection::AgentTreeProjection;
-use crate::checkpoints::store::kept::{fork_checkpoints, read_provider_message_id};
-use crate::checkpoints::store::uncovered::transferred::{TransferredWork, WorkReader};
-use crate::checkpoints::store::{Checkpoint, insert_checkpoint_statement};
+use crate::checkpoints::store::kept::read_provider_message_id;
 use crate::create::fork::ForkError;
 use crate::create::fork::history::{
     CopiedRuns, HelperAliases, Requests, inherit_links, rebind_positions, rekey, visit_history,
@@ -68,6 +65,8 @@ use crate::queue_store::{QueueItemBody, QueueItemReader, QueueMessageBody};
 use crate::run::conversation_anchors::ConversationRuns;
 use crate::run::projection::RunsProjection;
 use crate::run::read::RunStateReader;
+
+mod checkpoints;
 
 type Append = (SessionEventDraft, SessionEventLinkage);
 type Records = (AgentSubscribeEntry, Inventory, AttachmentSelection);
@@ -78,7 +77,7 @@ pub(super) struct Inventory {
     pub(super) has_messages: bool,
     pub(super) parent: Option<sidekicks_contracts::session::events::SessionCreatedParent>,
     count: usize,
-    anchors: Vec<(Checkpoint, Option<QueueItemId>, TransferredWork)>,
+    anchors: Vec<checkpoints::Anchor>,
 }
 
 impl Inventory {
@@ -192,17 +191,7 @@ pub(super) fn capture(
         )
     })?;
     check_cancel(cancel)?;
-    let mut work = WorkReader::new(reader)?;
-    let anchors = fork_checkpoints(reader, damaged, session)
-        .map_err(ForkError::from)?
-        .into_iter()
-        .filter(|point| !point.checkpoint.is_bring_back())
-        .map(|point| {
-            check_cancel(cancel)?;
-            let report = work.capture(&point.checkpoint)?;
-            Ok((point.checkpoint, point.turn_opening_id, report))
-        })
-        .collect::<Result<Vec<_>, TransferError>>()?;
+    let anchors = checkpoints::capture(reader, damaged, session, cancel)?;
     Ok((
         lead,
         Inventory {
@@ -433,6 +422,7 @@ pub(super) fn restore(
     let mut helpers = AgentTreeProjection.fold(&session);
     let mut requests = Requests::new(session, attachments);
     let mut runs = CopiedRuns::default();
+    let mut cuts = checkpoints::ReturningCuts::default();
     let mut helpers_returning = HashSet::new();
     let mut carried = HashSet::new();
     let mut appends = Vec::new();
@@ -575,6 +565,12 @@ pub(super) fn restore(
             }
         }
         runs.observe(&event)?;
+        if head.is_some()
+            && inherited.is_none()
+            && let SessionEvent::AgentRunRolledBack(rollback) = &event
+        {
+            cuts.observe(rollback);
+        }
         // Rebuild the fold's state from the retained prefix, but never rewrite its rows.
         let mut ignored = Vec::new();
         let target = if inherited.is_some() {
@@ -636,36 +632,17 @@ pub(super) fn restore(
     if run.is_some_and(|run| !carried.contains(&run)) || run.is_some() != native.is_some() {
         return Err(changed());
     }
-    let mut work = WorkReader::new(reader)?;
-    for (mut point, opening, mut report) in capture.history.anchors {
-        check_cancel(cancel)?;
-        if point.session_id != plan.session_id || point.is_bring_back() {
-            return Err(changed());
-        }
-        let sequence = sequences
-            .get(&i64::from(point.message_sequence))
-            .ok_or_else(changed)?;
-        point.session_id = session;
-        point.message_sequence = *sequence;
-        point.run_id = RunId::new(&ids.map(point.run_id)).map_err(|_| changed())?;
-        if !runs.contains(point.run_id) {
-            return Err(changed());
-        }
-        point.checkpoint_id =
-            SnapshotId::new(ids.map(point.checkpoint_id.as_str())).ok_or_else(changed)?;
-        if copy {
-            report.remap(|run| ids.copied_run(run));
-        }
-        if head.is_some_and(|head| i64::from(*sequence) <= head) {
-            report = work.reconcile(&point, report)?;
-        } else {
-            let opening = opening
-                .map(|item| QueueItemId::new(&ids.map(item)).map_err(|_| changed()))
-                .transpose()?;
-            statements.push(insert_checkpoint_statement(&point, opening));
-        }
-        statements.extend(report.statement(&point));
-    }
+    statements.extend(checkpoints::restore(
+        reader,
+        damaged,
+        &mut ids,
+        &runs,
+        &sequences,
+        head,
+        cuts,
+        capture.history.anchors,
+        cancel,
+    )?);
     capture.state.attachments(&mut files.required);
     statements.extend(capture.state.restore(&mut ids)?);
     if plan.project_id.is_none() != capture.versions.is_some() {
