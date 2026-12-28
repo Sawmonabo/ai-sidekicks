@@ -388,19 +388,22 @@ interface ProviderAccountDeleteResponse {
 // for that session on Claude Code or that service on Codex. No pending switch is written to the
 // agent and the working line shows no waiting message.
 //
-// Each move settles on its own session with `agent.providerBinding.changed`
-// (orchestration-payloads.md §Plan-013), `continuity: "inPlace"`: one faint collapsed row at the
-// point of the move, `Switched all sessions to <name>` (the account as the Providers page lists
-// it), opening to the account it came from, the account it went to and the time. A move that fails
-// settles with `agent.providerBinding.changeFailed`, reason `accountUnavailable`: the session stays
-// on the account it had — where the new login fails at the next request, the daemon hands the
-// previous account back — and the transcript gains one system message naming the switch and the
-// reason.
-// If the new account cannot run `Reviewed`, the session moves with the rest and temporarily
-// uses and displays `Ask`. Keep the saved `Reviewed` choice and restore it when available unless
-// the person chose another level. Retry unknown availability quietly. Switching, starting and
-// restoring a session add no capability warning. Explain a confirmed restriction when the person
-// tries to select the unavailable level.
+// Each move lands in its own session with `agent.providerBinding.changed`
+// (orchestration-payloads.md §Plan-013), `source: "currentAccount"` and `continuity: "inPlace"`.
+// Both bindings still follow the current account. One faint collapsed row reads
+// `Switched all sessions to <name>` using the Providers page name for `landedProviderAccountId`.
+// Open it to see the prior account when known (`previousLandedProviderAccountId`), destination
+// and time. Record a failed move as `agent.providerBinding.changeFailed` with reason
+// `accountUnavailable`. Show one message naming the attempted switch and reason. A failure
+// before landing leaves the previous account active. If the first request reveals a refused
+// login after landing, the daemon hands the previous account back. Keep both events and
+// replace only the earlier landing notice for the same session, agent and switchId.
+//
+// If the new account cannot run `Reviewed`, use and display `Ask` where allowed or `Read-only`
+// otherwise. Keep the saved `Reviewed` choice and restore it when available unless the person
+// chose another level. Retry unknown availability quietly without raising a known `Read-only`
+// limit. Switching, starting and restoring a session add no capability warning. Explain a
+// confirmed restriction when the person tries to select the unavailable level.
 //
 // NO PER-SESSION SWITCH VERB EXISTS. `agent.config.update` carries no account member
 // (orchestration-payloads.md §Plan-013): one control setting one fact is what stops a session

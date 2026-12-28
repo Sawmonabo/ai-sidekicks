@@ -30,7 +30,7 @@ pub(super) struct SwitchText<'read> {
 }
 
 impl SwitchText<'_> {
-    /// A selected change or current-account move. A reroute has its own turn notice.
+    /// Only provider and account switches have a row. A reroute has its own turn notice.
     pub(super) fn changed(
         &self,
         change: &AgentProviderBindingChangedPayload,
@@ -56,27 +56,6 @@ impl SwitchText<'_> {
             || from.provider_account_id != to.provider_account_id
         {
             self.account_change(change)?
-        } else if from.model_id != to.model_id || from.larger_window != to.larger_window {
-            let mut label = format!("{switched} {}", to.model_id.as_str());
-            if to.larger_window.is_some() || from.larger_window != to.larger_window {
-                write!(label, " · {}", self.context_window(to.larger_window))
-                    .expect("a string accepts text");
-            }
-            label
-        } else if from.effort != to.effort {
-            format!(
-                "{} · {}",
-                words::EFFORT_CHANGED_LABEL,
-                effort(to.effort.as_ref())
-            )
-        } else if from.output_speed != to.output_speed {
-            let speed = to
-                .output_speed
-                .as_ref()
-                .map_or("default", ProviderToken::as_str);
-            format!("{} · {speed}", words::OUTPUT_SPEED_CHANGED_LABEL)
-        } else if from.options != to.options {
-            words::MODEL_OPTIONS_CHANGED_LABEL.to_owned()
         } else {
             return Ok(None);
         };
@@ -104,7 +83,7 @@ impl SwitchText<'_> {
         } else if let Some(window) = attempted.larger_window {
             self.context_window(window)
         } else if let Some(level) = &attempted.effort {
-            format!("{} effort", effort(Some(level)))
+            format!("{} effort", effort(level))
         } else if let Some(speed) = &attempted.output_speed {
             format!("{} output speed", speed.as_str())
         } else if attempted.options.is_some() {
@@ -221,10 +200,9 @@ fn account_target(name: Option<&str>) -> String {
     )
 }
 
-fn effort(level: Option<&ProviderToken>) -> &str {
-    match level.map(ProviderToken::as_str) {
-        Some("xhigh") => "extra high",
-        Some(value) => value,
-        None => "default",
+fn effort(level: &ProviderToken) -> &str {
+    match level.as_str() {
+        "xhigh" => "extra high",
+        value => value,
     }
 }

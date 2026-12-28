@@ -127,12 +127,8 @@ ts_constants! {
     pub const SWITCH_TO_LABEL: &str = "Switch to";
     /// The word after a failed switch's destination.
     pub const SWITCH_FAILED_LABEL: &str = "failed";
-    /// A change of effort on the same model.
-    pub const EFFORT_CHANGED_LABEL: &str = "Effort changed";
-    /// A change of output speed on the same model.
+    /// A provider used a different output speed than requested.
     pub const OUTPUT_SPEED_CHANGED_LABEL: &str = "Output speed changed";
-    /// A change of model options, whose contents stay out of the transcript.
-    pub const MODEL_OPTIONS_CHANGED_LABEL: &str = "Model options changed";
     /// The destination of a switch to the model's own context window.
     pub const DEFAULT_CONTEXT_LABEL: &str = "default context";
     /// A switch destination with no account name to show.

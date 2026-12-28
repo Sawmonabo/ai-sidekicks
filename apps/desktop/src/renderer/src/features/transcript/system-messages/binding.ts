@@ -9,9 +9,6 @@ import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings"
 import {
   ACCOUNT_SWITCH_LABEL,
   DEFAULT_CONTEXT_LABEL,
-  EFFORT_CHANGED_LABEL,
-  MODEL_OPTIONS_CHANGED_LABEL,
-  OUTPUT_SPEED_CHANGED_LABEL,
   SWITCH_BRIEF_LABEL,
   SWITCH_FAILED_LABEL,
   SWITCH_FAILURE_WORDS,
@@ -61,7 +58,7 @@ export function namesSwitchedAccount(event: ProjectedSessionEvent): boolean {
   );
 }
 
-/** A settled change names its destination. A rerouted turn already has its own notice. */
+/** Show provider and account switches. Settings settle silently and a reroute has its own notice. */
 export function bindingChanged(
   row: ProjectedTranscriptRow,
   context: BindingMessageContext,
@@ -110,29 +107,6 @@ export function bindingChanged(
         .filter((line) => line !== undefined)
         .join("\n"),
     };
-  }
-  if (from.modelId !== to.modelId || from.largerWindow !== to.largerWindow) {
-    const windowLabel =
-      to.largerWindow !== undefined || from.largerWindow !== to.largerWindow
-        ? ` · ${contextWindow(to.largerWindow, context.locale)}`
-        : "";
-    return { label: `${SWITCHED_TO_LABEL} ${to.modelId}${windowLabel}` };
-  }
-  if (from.effort !== to.effort) {
-    return { label: `${EFFORT_CHANGED_LABEL} · ${effortWord(to.effort ?? "default")}` };
-  }
-  if (from.outputSpeed !== to.outputSpeed) {
-    return { label: `${OUTPUT_SPEED_CHANGED_LABEL} · ${to.outputSpeed ?? "default"}` };
-  }
-  // Pinning the preview can settle a selection without changing any visible setting.
-  if (
-    from.options?.length !== to.options?.length ||
-    from.options?.some(({ id, value }, index) => {
-      const option = to.options?.[index];
-      return option?.id !== id || option.value !== value;
-    })
-  ) {
-    return { label: MODEL_OPTIONS_CHANGED_LABEL };
   }
   return undefined;
 }

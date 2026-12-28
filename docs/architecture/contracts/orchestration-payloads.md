@@ -289,8 +289,8 @@ type SessionAcknowledgment = { sessionId: SessionId };
 // omitted member is UNCHANGED, never reset. Every accepted update is a switch of the agent's
 // provider binding (`AgentProviderBinding`, agent-definition-payloads.md §Plan-024) and settles
 // with `agent.providerBinding.changed` or `agent.providerBinding.changeFailed`; no other event
-// records it. A change of model, effort, speed or a session option alone settles in place and draws
-// no transcript row.
+// records it. Successful changes confined to model, context window, effort, output speed or
+// session options settle in place and draw no transcript row.
 interface AgentConfigUpdateRequest {
   agentId: AgentId;
   modelId?: string;
@@ -552,11 +552,11 @@ type DeclaredLossKind =
   | "providerSkillAndCommandNames" // the old provider's own skills and commands name nothing on the new one
   | "turnContentUnavailable"; // a logged turn's body could not be read when the fold ran; the turn is carried with its structural position and an empty body rather than being dropped, because an empty body alone reads as "the author said nothing" and a dropped turn reads as "the turn never happened" and both are false. Produced by the fold, which is daemon-side and upstream of the driver: it reaches AgentBindingSwitchOutcome.declaredLosses through the canonical projection
 
-// agent.providerBinding.changed — a switch landed (Spec-005 §Agent Lifecycle). A change
-// of model, effort or speed alone settles `inPlace` with no declared losses and draws no transcript
-// row; a provider switch or an account switch draws the switch row: the binding it left and the one
-// it is on, the account the run landed on, how the conversation continued, and what did not carry
-// over.
+// agent.providerBinding.changed — a switch landed (Spec-005 §Agent Lifecycle).
+// Successful changes confined to model, context window, effort, output speed or session options
+// settle in place with no losses and no transcript row. A rerouted turn has its own notice.
+// Draw a provider or account switch, including source "currentAccount" with equal unpinned
+// bindings. An account move names the landed account and, when known, the prior account.
 interface AgentProviderBindingChangedPayload extends AgentBindingSwitchOutcome {
   sessionId: SessionId;
   source: "selection" | "currentAccount" | "modelReroute";
@@ -582,7 +582,8 @@ interface AgentProviderBindingChangedPayload extends AgentBindingSwitchOutcome {
 // immediate selection also settles its held-open request with the `failed` disposition.
 // Exactly one of the binding events terminates every pending switch that is not superseded.
 // A current-account move has no pending slot. A refusal on the first request after a landing
-// appends a failure with the same session, agent and switchId. Show only the failure notice.
+// appends a failure with the same session, agent and switchId. Keep both events and replace only
+// the matching landing notice with the failure.
 interface AgentProviderBindingChangeFailedPayload {
   sessionId: SessionId;
   agentId: AgentId;

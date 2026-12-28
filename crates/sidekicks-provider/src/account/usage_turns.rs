@@ -1,14 +1,15 @@
-//! The per-turn usage rows each `usage.tokenCount.recorded` event projects: one row per event,
-//! keyed by its id, charged to the account and credential generation the event itself names, which
-//! is the account the run's binding held when the turn was metered. A turn that spans a switch
-//! therefore lands as one row per account. A live append's row carries the daemon start that wrote
-//! it, and a rebuilt row none, so the repricing reads only rows no live request still meters. Rows
-//! written for a request no session owns, the observer's window-start turns and the requests a
-//! driver hands the repricing as an account's spend outside any session, carry no session, so a
-//! session's rebuild never clears them, are charged to the generation the account holds at the
-//! write. A plan's readings await a whole-turn charge. Individually priced readings keep their
-//! turn identity too, so a handover cannot hide a second payer. A second sighting can identify
-//! the original row's turn without writing the request twice.
+//! Each `usage.tokenCount.recorded` event projects one row keyed by its event id. The event
+//! names the paying account and credential generation. An explicit payer on the reading takes
+//! precedence over the run binding's account. One turn can have several readings for the same
+//! account or span several accounts.
+//!
+//! Live rows carry the daemon start that wrote them. Rebuilt rows omit it so repricing can
+//! skip requests still being metered. Observer window-start turns and provider spending outside
+//! a session have no session id, so a session rebuild leaves them alone. They keep the request's
+//! credential generation when known and otherwise use the account's generation at write time.
+//! A plan's readings await a whole-turn charge. Individually priced readings keep their turn
+//! identity too, so a handover cannot hide a second payer.
+//! A second sighting can identify the original row's turn without writing the request twice.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
