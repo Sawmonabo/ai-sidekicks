@@ -149,7 +149,7 @@ impl MarkedHome {
             stage.publish(marked.home.path(), &held)?;
             let before = marked.state;
             marked.state = State::Preparing(stage.entry, stage.parent);
-            write_mark(data, &marked, Some(before), descriptor)?;
+            write_mark(data, &marked, Some(&before), descriptor)?;
         }
         Ok((marked, held))
     }
@@ -251,7 +251,7 @@ impl MarkedHome {
             let (stage, held) = StagedFolder::create(&target, Some(root))?;
             let previous = self.state;
             self.state = State::Installing(stage, accounts);
-            write_mark(data, self, Some(previous), descriptor)?;
+            write_mark(data, self, Some(&previous), descriptor)?;
             self.require_mint(data, descriptor)?;
             stage.publish(&target, &held)?;
             self.require_mint(data, descriptor)?;
@@ -268,7 +268,7 @@ impl MarkedHome {
         let previous = self.state;
         self.home.1 = Some(identity);
         self.state = State::Minted(identity, accounts);
-        write_mark(data, self, Some(previous), descriptor)
+        write_mark(data, self, Some(&previous), descriptor)
     }
 
     fn store(&self, descriptor: Option<&ProviderDescriptor>) -> io::Result<std::path::PathBuf> {
@@ -294,7 +294,7 @@ impl MarkedHome {
         if let State::Minted(identity, accounts) = self.state {
             let previous = self.state;
             self.state = State::Cleaning(identity, accounts);
-            write_mark(data, &self, Some(previous), descriptor)?;
+            write_mark(data, &self, Some(&previous), descriptor)?;
         }
         if matches!(self.state, State::Cleaning(..)) {
             self.remove_home(data, descriptor, held)?;
@@ -753,7 +753,7 @@ fn check_marks_folder(data: &Path, name: &str) -> io::Result<bool> {
 fn write_mark(
     data: &Path,
     marked: &MarkedHome,
-    previous: Option<State>,
+    previous: Option<&State>,
     descriptor: Option<&ProviderDescriptor>,
 ) -> io::Result<()> {
     let account = &marked.account_id;
@@ -803,7 +803,7 @@ fn write_mark(
         |file| file.write_all(&bytes),
         || {
             check()?;
-            let Some(state) = previous else {
+            let Some(&state) = previous else {
                 return Ok(RegularFileChange::Create);
             };
             let expected = Record {

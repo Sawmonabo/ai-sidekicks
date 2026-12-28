@@ -477,7 +477,9 @@ impl McpServerDeclaration {
                 revision,
                 ..
             } => *revision,
-            _ => None,
+            McpAccountSignIn::Managed { loaded: false, .. }
+            | McpAccountSignIn::Reported { .. }
+            | McpAccountSignIn::Unread => None,
         }
     }
 

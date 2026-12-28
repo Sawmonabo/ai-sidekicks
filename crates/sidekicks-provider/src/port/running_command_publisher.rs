@@ -20,6 +20,10 @@ use crate::driver::contract::error::PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE;
 
 /// A command the provider reports running, from its start or from a list that names it.
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "providers report execution state, output timing and supported controls independently"
+)]
 pub struct CommandStart {
     /// The provider that started the command, including work outside the lead.
     pub provider: ProviderId,

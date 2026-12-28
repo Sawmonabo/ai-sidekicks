@@ -137,7 +137,7 @@ pub(crate) fn run(run_id: &str, command_id: &str) -> ShellLeaseRun {
     ShellLeaseRun {
         run_id: RunId::new(run_id).expect("a run id"),
         command_id: CommandId::new(command_id.to_owned()).expect("a command id"),
-        output_id: sidekicks_provider::command::running_set::mint_output_id(),
+        occurrence: sidekicks_provider::command::running_set::mint_output_id(),
     }
 }
 

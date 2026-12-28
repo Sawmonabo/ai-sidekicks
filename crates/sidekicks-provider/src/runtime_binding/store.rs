@@ -653,7 +653,7 @@ pub fn compose_relaunch_statements(
                 relaunch
                     .returning_payer
                     .as_ref()
-                    .map(|payer| payer.as_str()),
+                    .map(ProviderAccountId::as_str),
             ),
             nullable_text_binding("@cli_version_raw", cli_version.printed_version()),
             nullable_text_binding("@cli_version_semver", cli_version.parsed_version.as_deref()),

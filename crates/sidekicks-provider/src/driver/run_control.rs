@@ -645,7 +645,7 @@ pub trait DaemonTurnBindingResolver: Send + Sync {
     fn helper_admission(&self) -> Option<&dyn HelperAdmission>;
 
     /// Reserve an idle helper before consuming a one-use approval. Only called by
-    /// override_denial under the session queue hold, never for running injections.
+    /// `override_denial` under the session queue hold, never for running injections.
     fn reserve_approved_helper(&self, start: NativeHelperStart)
     -> BoxFuture<'_, HelperReservation>;
 

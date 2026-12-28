@@ -356,7 +356,7 @@ impl fmt::Debug for McpSignInEntry {
                 "has_owner_client_secret",
                 &self.owner_client_secret.is_some(),
             )
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

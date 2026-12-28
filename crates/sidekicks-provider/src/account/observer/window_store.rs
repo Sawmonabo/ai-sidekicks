@@ -39,7 +39,7 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::number::NonNegativeNumber;
+use sidekicks_contracts::wire::number::{NonNegativeNumber, Number};
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::{
@@ -251,7 +251,7 @@ fn push_window_statements(
             expected_row_count: None,
         });
     }
-    let Some(used_percent) = updated.used_percent.map(|used| used.get()) else {
+    let Some(used_percent) = updated.used_percent.map(Number::get) else {
         return;
     };
     let is_named = match updated.window_mins {

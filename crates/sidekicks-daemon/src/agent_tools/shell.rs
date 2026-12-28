@@ -104,10 +104,9 @@ impl ShellTools {
         }
         let provider = active_provider(pool, session, run).await?;
         access.admit(|| ()).ok_or_else(access_refused)?;
-        let owner = (run, provider.binding_id.clone());
-        let sandbox = access.is_sandboxed().then(|| owner.clone());
         let answer = match access.permission() {
             ShellPermission::Collect(id) if call.tool_name.as_str() == shell::WAIT => {
+                let owner = (run, provider.binding_id);
                 let command =
                     lock(&self.answers)
                         .iter()
@@ -123,12 +122,15 @@ impl ShellTools {
             ShellPermission::Directed { terminal, command } => {
                 match (terminal.action, call.tool_name.as_str()) {
                     (TerminalAction::List, shell::LIST) => {
-                        self.list(pool, session, sandbox, &access).await
+                        let sandbox = access.is_sandboxed().then_some((run, provider.binding_id));
+                        self.list(pool, session, sandbox.as_ref(), &access).await
                     }
-                    (TerminalAction::Read, shell::READ) => self
-                        .shells
-                        .command_output(session, sandbox, &access)
-                        .map_err(command_error),
+                    (TerminalAction::Read, shell::READ) => {
+                        let sandbox = access.is_sandboxed().then_some((run, provider.binding_id));
+                        self.shells
+                            .command_output(session, sandbox.as_ref(), &access)
+                            .map_err(command_error)
+                    }
                     (TerminalAction::Run | TerminalAction::OpenAndRun, shell::RUN) => {
                         self.run(
                             pool,
@@ -152,7 +154,7 @@ impl ShellTools {
         &self,
         pool: &DatabaseReadPool,
         session: SessionId,
-        sandbox: Option<SandboxOwner>,
+        sandbox: Option<&SandboxOwner>,
         access: &SharedShellAccess,
     ) -> Result<String, AgentToolError> {
         let (shell, reports) = self

@@ -49,6 +49,7 @@ impl ResolvedCommand {
 pub struct LaunchSelection {
     /// Compare this target with a later command before attributing its results to the service.
     pub target: Arc<CommandTarget>,
+    /// Native files to recheck at spawn. A guest verifies its selection in the distribution.
     pub(crate) native: Option<Arc<VersionProgram>>,
 }
 
@@ -256,7 +257,7 @@ fn resolve_along_search_path(
     for candidate in scope.candidates(command, &environments.runtime) {
         match scope.select(&candidate, environments, None, native) {
             Ok(Some(build)) => return Ok(build),
-            Ok(None) => continue,
+            Ok(None) => {}
             // Gone between the search and the resolve: the next candidate is tried, never the
             // launcher's own path.
             Err(error) => failure = Some(error),

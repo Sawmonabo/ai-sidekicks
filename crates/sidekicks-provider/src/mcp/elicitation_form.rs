@@ -69,6 +69,7 @@ pub fn read_provider_elicitation(
         // The page itself already binds the answer type and multiplicity.
         fields.push(json!([name, options]));
     });
+    let server = server.map(NonEmptyText::into_string);
     let digest = digest_canonical_json(&json!([provider, server, fields]))
         .expect("a flat list of field and option keys has bounded JSON depth");
     (pages, digest)

@@ -173,7 +173,7 @@ impl CommandReading {
 }
 
 /// Checks only this distribution and separates a command failure from a lost channel.
-/// A stopped distribution or server refuses a passive check with NotConnected.
+/// A stopped distribution or server refuses a passive check with `NotConnected`.
 pub async fn inspect(
     spawner: &Spawner,
     place: &WslPlace,
@@ -188,7 +188,9 @@ pub async fn inspect(
         cloud: cloud.map(Box::new),
         previous: match check {
             CommandCheck::Watch(target) => Some(Box::new(target.clone())),
-            _ => None,
+            CommandCheck::Requested
+            | CommandCheck::RunningDistribution
+            | CommandCheck::RunningServer => None,
         },
     };
     let policy = match check {
@@ -454,21 +456,24 @@ pub async fn run_installer(
     let mut stream = tokio::select! {
         biased;
         () = stop.cancelled() => {
+            if update {
+                return Err(installation::UpdateGuard::withdrawn());
+            }
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Canceled."));
         }
         opened = target.open(spawner, &request) => opened?,
     };
     if update {
-        // The guest asks only after its queued policy read. A closed stream
-        // before the grant proves no updater was dispatched.
-        let ready = stop
-            .run_until_cancelled(tokio::time::timeout(
-                wsl::CALL_DEADLINE,
-                stream.read_reply::<bool>(),
-            ))
-            .await;
-        if !matches!(ready, Some(Ok(Ok(true)))) || !permit() || stop.is_cancelled() {
-            return Err(io::ErrorKind::Interrupted.into());
+        // A false reply confirms withdrawal. A failed check, lost reply or timeout
+        // must reach the job even though the guest has no grant to launch.
+        let check = tokio::time::timeout(wsl::CALL_DEADLINE, stream.read_reply::<bool>());
+        let ready = tokio::select! {
+            biased;
+            () = stop.cancelled() => return Err(installation::UpdateGuard::withdrawn()),
+            reply = check => reply??,
+        };
+        if !ready || !permit() || stop.is_cancelled() {
+            return Err(installation::UpdateGuard::withdrawn());
         }
         stream.write_u8(1).await?;
     }
@@ -507,8 +512,12 @@ pub(super) async fn execute(
             permit: Box::new(move || Arc::ptr_eq(&captured.snapshot(), &checked_login)),
             grant: Some(Box::pin(async move {
                 let (grant, granted) = oneshot::channel();
-                ready.send(grant).map_err(|_| io::ErrorKind::Interrupted)?;
-                granted.await.map_err(|_| io::ErrorKind::Interrupted.into())
+                ready
+                    .send(grant)
+                    .map_err(|_unused_grant| io::ErrorKind::Interrupted)?;
+                granted
+                    .await
+                    .map_err(|closed| io::Error::new(io::ErrorKind::Interrupted, closed))
             })),
         }),
         None => None,
@@ -525,9 +534,17 @@ pub(super) async fn execute(
     );
     tokio::pin!(install);
     if is_update {
+        // A failed policy check can drop the ready sender before the spawner
+        // delivers the result. Only the installer knows why the check ended.
         let grant = tokio::select! {
-            grant = pending => grant.map_err(|_| io::ErrorKind::Interrupted)?,
-            result = &mut install => return result.map(|_| ()),
+            Ok(grant) = pending => grant,
+            result = &mut install => return match result {
+                Err(error) if installation::UpdateGuard::was_withdrawn(&error) => {
+                    stream.reply(&false).await
+                }
+                Err(error) => Err(error),
+                Ok(_) => Err(io::ErrorKind::InvalidData.into()),
+            },
             _ = stream.read_u8() => return Err(io::ErrorKind::Interrupted.into()),
         };
         tokio::time::timeout(wsl::CALL_DEADLINE, async {
@@ -537,10 +554,9 @@ pub(super) async fn execute(
             }
             grant
                 .send(())
-                .map_err(|_| io::Error::from(io::ErrorKind::Interrupted))
+                .map_err(|()| io::Error::from(io::ErrorKind::Interrupted))
         })
-        .await
-        .map_err(|_| io::ErrorKind::TimedOut)??;
+        .await??;
     }
     let result = tokio::select! {
         result = &mut install => result,

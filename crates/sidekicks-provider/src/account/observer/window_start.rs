@@ -263,7 +263,7 @@ impl ObserverShared {
         };
         let windows = AccountWindows::read(self, account).await.inspect_err(|_| {
             self.windows
-                .withdraw_window(id, Some(account.credential_generation))
+                .withdraw_window(id, Some(account.credential_generation));
         })?;
         let now = ladder::timestamp(self.wall_clock.now());
         self.windows.arm(

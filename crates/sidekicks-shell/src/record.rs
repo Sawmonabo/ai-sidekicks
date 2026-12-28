@@ -158,6 +158,7 @@ pub(crate) struct ShellOpenKey {
 }
 
 impl ShellOpenKey {
+    /// Whether this terminal resumes a provider conversation reserved for the person.
     pub(crate) fn is_conversation(&self) -> bool {
         self.resume_binding_id.is_some()
     }

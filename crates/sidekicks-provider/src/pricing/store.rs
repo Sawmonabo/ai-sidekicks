@@ -118,10 +118,21 @@ struct FetchState {
     is_passing: bool,
     // A key found missing after the fetch under way was answered, which its pass's end fetches for.
     is_missed_after_answer: bool,
-    are_requests_held: bool,
-    are_calls_held: bool,
+    holds: PriceHolds,
     last_attempt: Option<SystemTime>,
     next_fetch: Option<SystemTime>,
+}
+
+#[derive(Default)]
+struct PriceHolds {
+    requests: bool,
+    calls: bool,
+}
+
+impl PriceHolds {
+    fn any(&self) -> bool {
+        self.requests || self.calls
+    }
 }
 
 // The held copy's tag exactly as the server sent it, and when the copy was last fetched.
@@ -287,25 +298,26 @@ impl HeldPriceList {
         true
     }
 
-    /// Reports a key in use that the held copy lacks: it wakes the task for one fetch, unless the
-    /// key was already missed under the held tag or a fetch under way covers it; a miss reported
-    /// once that fetch was answered is fetched for when its pass ends. A newly taken copy forgets
-    /// every miss.
+    /// Wake the fetch task once per missing key under the held tag. A fetch in progress
+    /// covers misses until its answer arrives. Later misses wake the task at the end of
+    /// the pass. Repeated copies without a tag share the same set of misses.
     pub fn report_missing(&self, key: &str) {
         let mut fetch_state = lock(&self.fetch_state);
-        if fetch_state.misses.insert(key.to_owned()) {
-            if fetch_state.is_passing {
-                fetch_state.is_missed_after_answer = true;
-            } else {
-                self.wake.notify_one();
-            }
+        if fetch_state.misses.contains(key) {
+            return;
+        }
+        fetch_state.misses.insert(key.to_owned());
+        if fetch_state.is_passing {
+            fetch_state.is_missed_after_answer = true;
+        } else {
+            self.wake.notify_one();
         }
     }
 
     /// Tells whether requests wait on a price, which brings the next fetch to an hour after the
     /// last attempt began, or puts it back at a day.
     pub fn set_requests_held(self: &Arc<Self>, are_held: bool) {
-        self.update_holds(|state| state.are_requests_held = are_held);
+        self.update_holds(|holds| holds.requests = are_held);
     }
 
     /// Wakes the call reader after storing a call with no duration rate.
@@ -320,18 +332,19 @@ impl HeldPriceList {
 
     /// Requests the same hourly fetch for a missing duration price as for a missing token price.
     pub fn set_calls_held(self: &Arc<Self>, are_held: bool) {
-        self.update_holds(|state| state.are_calls_held = are_held);
+        self.update_holds(|holds| holds.calls = are_held);
     }
 
-    fn update_holds(self: &Arc<Self>, change: impl FnOnce(&mut FetchState)) {
+    fn update_holds(self: &Arc<Self>, change: impl FnOnce(&mut PriceHolds)) {
         let mut fetch_state = lock(&self.fetch_state);
-        let was_held = fetch_state.are_requests_held || fetch_state.are_calls_held;
-        change(&mut fetch_state);
-        if was_held == (fetch_state.are_requests_held || fetch_state.are_calls_held) {
+        let was_held = fetch_state.holds.any();
+        change(&mut fetch_state.holds);
+        let held = fetch_state.holds.any();
+        if was_held == held {
             return;
         }
         if let Some(last_attempt) = fetch_state.last_attempt {
-            let next = last_attempt + fetch_delay(!was_held);
+            let next = last_attempt + fetch_delay(held);
             fetch_state.next_fetch = Some(next);
             // Armed under the state's lock, so an arm from an older reading never lands last.
             ArmedInstant::arm(self, Some(next));
@@ -379,8 +392,7 @@ impl HeldPriceList {
             self.wake.notify_one();
         }
         fetch_state.last_attempt = Some(attempt);
-        let next =
-            attempt + fetch_delay(fetch_state.are_requests_held || fetch_state.are_calls_held);
+        let next = attempt + fetch_delay(fetch_state.holds.any());
         fetch_state.next_fetch = Some(next);
         ArmedInstant::arm(self, Some(next));
     }
@@ -440,8 +452,12 @@ impl HeldPriceList {
             log_unsaved_state(&error);
         }
         held_copy.source = HeldSource::File(self.folder.join(COPY_FILE));
-        held_copy.etag = etag;
-        lock(&self.fetch_state).misses.clear();
+        // Readers report still-missing models whenever we publish a table, even if the
+        // server returned a full copy under the same tag.
+        if held_copy.etag != etag {
+            held_copy.etag = etag;
+            lock(&self.fetch_state).misses.clear();
+        }
         log_refused_fields(&decoded.refused_fields);
         self.table.send_replace(Arc::new(decoded.table));
     }
@@ -497,8 +513,8 @@ impl InstantJob for HeldPriceList {
     }
 }
 
-fn fetch_delay(are_requests_held: bool) -> Duration {
-    if are_requests_held {
+fn fetch_delay(held: bool) -> Duration {
+    if held {
         HELD_REQUESTS_FETCH_DELAY
     } else {
         DAILY_FETCH_DELAY

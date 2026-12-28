@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use sidekicks_contracts::run::control::{
     AgentRunRecoveryRequestedPayload, AgentRunRecoveryStepsAddedPayload, RunRecoveryChoice,
     RunRecoveryQuestion, TerminalHistory,
@@ -36,6 +37,16 @@ use super::outcome::{append_unseen, unseen_ranges};
 use super::{
     OpenQuestion, RecoveryDecisionError as Error, RecoveryDecisions, link_import, record_guard,
 };
+
+fn terminal_handle(value: String) -> Result<FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>, Error> {
+    FreeFormText::new(value).map_err(|error| {
+        tracing::debug!(
+            error = &error as &(dyn std::error::Error + 'static),
+            "the terminal history has an invalid tip or revision"
+        );
+        Error::Stale
+    })
+}
 
 struct Desktop {
     session_id: SessionId,
@@ -88,8 +99,8 @@ impl Desktop {
 
     fn question(record: &ReturnedConversation) -> Result<RunRecoveryQuestion, Error> {
         Ok(RunRecoveryQuestion::TerminalChanged {
-            terminal_tip: FreeFormText::new(record.tip.clone()).map_err(|_| Error::Stale)?,
-            revision: FreeFormText::new(record.revision.clone()).map_err(|_| Error::Stale)?,
+            terminal_tip: terminal_handle(record.tip.clone())?,
+            revision: terminal_handle(record.revision.clone())?,
             terminal_turns: SafeInt::new(record.turns.len() as u64).ok_or(Error::Stale)?,
         })
     }
@@ -323,7 +334,7 @@ impl RecoveryDecisions {
                     provider: provider.clone(),
                     count,
                     terminal: Some(TerminalHistory {
-                        tip: FreeFormText::new(record.tip).map_err(|_| Error::Stale)?,
+                        tip: terminal_handle(record.tip)?,
                         input: record.usage.input.and_then(SafeInt::new),
                         cache_read: record.usage.cached_input.and_then(SafeInt::new),
                         cache_write: record.usage.cache_write_input.and_then(SafeInt::new),

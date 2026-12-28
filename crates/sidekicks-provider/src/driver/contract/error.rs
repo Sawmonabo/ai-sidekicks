@@ -172,10 +172,10 @@ impl DriverError {
         let source = error.as_ref() as &(dyn Error + 'static);
         let unanswered =
             std::iter::successors(Some(source), |&cause| cause.source()).find_map(|cause| {
-                match cause.downcast_ref::<Self>()? {
-                    Self::Unanswered(request) => Some(&request.refusal),
-                    _ => None,
-                }
+                let Self::Unanswered(request) = cause.downcast_ref::<Self>()? else {
+                    return None;
+                };
+                Some(&request.refusal)
             });
         let Some(refusal) = unanswered else {
             return Self::Internal(error);

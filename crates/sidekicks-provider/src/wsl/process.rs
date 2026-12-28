@@ -53,6 +53,7 @@ pub struct GuestFile {
 }
 
 /// Evidence retained by the host even if the launch is canceled before the child replies.
+#[derive(Clone, Copy)]
 pub enum GuestDispatch {
     /// The guest can now start the command.
     Sent,
@@ -137,7 +138,7 @@ pub struct GuestVacancy(pub(super) WslStream, pub(super) GuestExecutable);
 pub struct GuestStart(CancellationToken);
 
 enum LaunchTarget<'a> {
-    Provider(GuestExecutable),
+    Provider(&'a GuestExecutable),
     Tool(Option<&'a McpServerOpening>),
 }
 
@@ -219,7 +220,7 @@ impl GuestVacancy {
     ) -> io::Result<(GuestChild, GuestStart)> {
         let child = launch_on_stream(
             self.0,
-            LaunchTarget::Provider(self.1),
+            LaunchTarget::Provider(&self.1),
             command,
             None,
             GuestLaunchCheck {
@@ -274,10 +275,8 @@ pub async fn launch_tool(
     .await
 }
 
-/// Starts a provider after the guest confirms the home and executable and the caller's
-/// final account check succeeds. A pasted token travels on the private channel to an
-/// inherited pipe in the distribution. Cancellation wins until the last frame is sent.
-/// After dispatch, wait for the launch receipt even if cancellation arrives.
+/// Verify the guest home, executable and account before dispatch. Pass tokens privately
+/// to an inherited pipe. Cancellation wins until the last frame, then wait for the receipt.
 pub async fn launch_checked<'a>(
     source: impl Into<GuestLaunchSource<'a>>,
     home: &GuestHome,
@@ -311,6 +310,7 @@ pub async fn launch_checked<'a>(
         () = &mut cancelled => return Err(io::ErrorKind::Interrupted.into()),
         result = source.into().open(home, &request) => result?,
     };
+    tokio::pin!(before_dispatch);
     launch_on_stream(
         stream,
         LaunchTarget::Provider(selected),
@@ -346,7 +346,7 @@ async fn launch_on_stream(
                     if !selected.matches(&command) {
                         return Err(io::ErrorKind::InvalidInput.into());
                     }
-                    stream.reply(&selected).await?;
+                    stream.reply(selected).await?;
                     stream.read_reply::<()>().await?;
                 }
                 if let Some(temporary) = check.temporary {
@@ -369,7 +369,7 @@ async fn launch_on_stream(
             }
             tokio::select! {
                 biased;
-                () = &mut cancelled => return Err(io::ErrorKind::Interrupted.into()),
+                () = &mut cancelled => Err(io::ErrorKind::Interrupted.into()),
                 result = stream.reply(&secret) => result,
             }
         };
@@ -767,7 +767,7 @@ async fn own_child(
                 if let Some(deadline) = kill_at {
                     tokio::time::sleep_until(deadline).await;
                 } else {
-                    std::future::pending().await
+                    std::future::pending::<()>().await;
                 }
             } => ChildEnd::Kill,
         };

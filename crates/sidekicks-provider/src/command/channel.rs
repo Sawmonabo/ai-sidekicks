@@ -235,7 +235,7 @@ pub struct CommandChannel {
 
 #[derive(Default)]
 struct Parties {
-    by_key: HashMap<Vec<u8>, PartyId>,
+    key_owners: HashMap<Vec<u8>, PartyId>,
     // OS ids are local to this channel. Only ancestry and duplicate checks use them.
     by_process: HashMap<u32, PartyId>,
     by_id: HashMap<PartyId, AdmittedParty>,
@@ -507,7 +507,7 @@ impl CommandChannel {
             };
             parties.by_process.remove(&admitted.process.id());
             let key = admitted.inspected.public_key;
-            parties.by_key.remove(&key.to_bytes()[..]);
+            parties.key_owners.remove(&key.to_bytes()[..]);
             key
         };
         let requests = self.folder.join(REQUESTS_FOLDER);
@@ -559,7 +559,7 @@ impl CommandChannel {
         };
         let address = key.to_bytes();
         if sequence == 1 {
-            if lock(&self.parties).by_key.contains_key(&address[..]) {
+            if lock(&self.parties).key_owners.contains_key(&address[..]) {
                 return Ok(None);
             }
             let Ok((claim, record)) =
@@ -582,12 +582,12 @@ impl CommandChannel {
             };
             let mut parties = lock(&self.parties);
             if parties.by_process.contains_key(&admitted.process.id())
-                || parties.by_key.contains_key(&address[..])
+                || parties.key_owners.contains_key(&address[..])
             {
                 return Ok(None);
             }
             parties.by_process.insert(admitted.process.id(), party);
-            parties.by_key.insert(address.to_vec(), party);
+            parties.key_owners.insert(address.to_vec(), party);
             parties.by_id.insert(party, admitted);
             return Ok(Some(first));
         }
@@ -596,7 +596,7 @@ impl CommandChannel {
         };
         let (claim, mut received) = {
             let mut parties = lock(&self.parties);
-            let Some(&party) = parties.by_key.get(&address[..]) else {
+            let Some(&party) = parties.key_owners.get(&address[..]) else {
                 return Ok(None);
             };
             let admitted = parties

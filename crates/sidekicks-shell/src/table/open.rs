@@ -302,7 +302,7 @@ impl TableShared {
             Ok(launch) => self.launch_shell(&record, list, launch, history).await,
             Err(HandlerError::Internal(error)) => record_failure(&record, error.as_ref()),
             Err(error @ (HandlerError::Canceled | HandlerError::Refused(_))) => {
-                record_failure(&record, &error)
+                record_failure(&record, &error);
             }
         }
         self.publish_shell(&record)
@@ -414,7 +414,7 @@ impl TableShared {
                 {
                     HandlerError::Refused(refusal)
                 }
-                _ => handoff_refused(),
+                HandlerError::Refused(_) | HandlerError::Internal(_) => handoff_refused(),
             })?;
         Ok(TerminalOpenResponse { terminal_id })
     }
@@ -547,7 +547,7 @@ impl TableShared {
                 return Err(internal(error));
             }
             origin.folder = working.working_folder.expect("the inspected folder exists");
-            origin.place = working.place.clone();
+            origin.place.clone_from(&working.place);
             break working.place;
         };
         let folder = &mut origin.folder;

@@ -16,6 +16,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, named_bindings, nullable_text_binding, place_value,
@@ -149,8 +150,11 @@ fn claim_bindings(
         text_binding("@native", native),
         (Cow::Borrowed("@place"), place_value(place)),
         nullable_text_binding("@home", home),
-        nullable_text_binding("@home_account", account.as_ref().map(|id| id.as_str())),
-        nullable_text_binding("@excluding", excluding.as_ref().map(|id| id.as_str())),
+        nullable_text_binding(
+            "@home_account",
+            account.as_ref().map(ProviderAccountId::as_str),
+        ),
+        nullable_text_binding("@excluding", excluding.as_ref().map(UuidText::as_str)),
     ]
 }
 

@@ -8,6 +8,7 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_policy::destructive_git::covers_destructive_git;
+use sidekicks_policy::shell_commands::ShellLineReading;
 use sidekicks_provider::port::permission_ask::{McpToolAsk, ProviderAskAction};
 use sidekicks_provider::port::session_rules::{RecordedTool, SessionRuleCheck, SessionRulePort};
 
@@ -55,7 +56,7 @@ impl SessionRulePort for ApprovalRules {
         Box::pin(async move {
             let kind = rule_action(&action);
             let words = read_command_line(&self.shell_lines, &action, |_, reading| {
-                reading.and_then(|line| line.plain_command_words())
+                reading.and_then(ShellLineReading::plain_command_words)
             })
             .await
             .map_err(ApprovalRuleError::from)?;

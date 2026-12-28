@@ -191,7 +191,7 @@ async fn run_command(
     let run = ShellLeaseRun {
         run_id: request.run_id,
         command_id: request.command_id.clone(),
-        output_id: tracking.as_ref().map_or_else(
+        occurrence: tracking.as_ref().map_or_else(
             sidekicks_provider::command::running_set::mint_output_id,
             |command| command.output_id,
         ),
@@ -338,7 +338,7 @@ async fn run_command(
     tokio::pin!(write);
     tokio::select! {
         biased;
-        _ = async {
+        () = async {
             if let Some(ref mut idle) = idle {
                 let _ended = idle.wait_for(|idle| *idle).await;
             } else {

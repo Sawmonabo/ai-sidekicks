@@ -226,11 +226,7 @@ impl WindowSchedule {
         };
         // Startup and every machine switch change reconcile even an empty account set.
         timers.reconcile = self.helper.is_some();
-        if !start {
-            for timer in std::mem::take(&mut timers.accounts).into_values() {
-                timers.withdraw(timer);
-            }
-        } else {
+        if start {
             for timer in timers.accounts.values_mut() {
                 if timer.wake != wake {
                     timer.wake = wake;
@@ -238,6 +234,10 @@ impl WindowSchedule {
                         .pending
                         .extend(timer.wake_resets.iter().copied().map(booking_second));
                 }
+            }
+        } else {
+            for timer in std::mem::take(&mut timers.accounts).into_values() {
+                timers.withdraw(timer);
             }
         }
     }

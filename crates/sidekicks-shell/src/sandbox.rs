@@ -74,7 +74,12 @@ impl From<io::Error> for SandboxStartError {
     fn from(error: io::Error) -> Self {
         match ShellLaunchFailure::from_error(&error).cause {
             TerminalStartFailure::Other {} => Self::Transport(error.kind()),
-            cause => Self::Launch(cause),
+            cause @ (TerminalStartFailure::SystemLimitReached {}
+            | TerminalStartFailure::WorkingFolderGone {}
+            | TerminalStartFailure::ServiceStopping {}
+            | TerminalStartFailure::DiskFull {}
+            | TerminalStartFailure::WorkingFolderAccessDenied {}
+            | TerminalStartFailure::ProgramNotFound { .. }) => Self::Launch(cause),
         }
     }
 }

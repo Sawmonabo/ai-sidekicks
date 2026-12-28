@@ -141,10 +141,9 @@ pub(crate) fn runtime_program() -> io::Result<String> {
             "The terminal's runtime has been replaced.",
         ));
     };
-    let program = program
-        .into_os_string()
-        .into_string()
-        .map_err(|path| io::Error::other(format!("The runtime path is not text: {path:?}")))?;
+    let Ok(program) = program.into_os_string().into_string() else {
+        return Err(io::Error::other("The runtime path is not text."));
+    };
     Ok(program)
 }
 
@@ -214,7 +213,7 @@ pub async fn serve(
                 reader_names,
                 screen_reader,
                 version,
-                crate::resize::ShellSize { rows, columns },
+                crate::resize::ShellSize { columns, rows },
             ),
         };
     let mut marks = None;

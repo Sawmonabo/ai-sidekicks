@@ -132,7 +132,7 @@ pub fn read_protected_git_names(
         let mut writable = Vec::new();
         for folder in names.shared_writable_folders {
             match entry_identity(&folder) {
-                Ok(entry) if !entry.is_folder => continue,
+                Ok(entry) if !entry.is_folder => {}
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                 _ => writable.push(folder),
             }

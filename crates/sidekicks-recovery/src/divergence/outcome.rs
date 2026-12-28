@@ -106,7 +106,10 @@ pub(super) fn append_unseen(
                 session_id,
                 run_id,
                 provider: provider.clone(),
-                from_sequence: SafeInt::new(from as u64).expect("a stored sequence"),
+                from_sequence: u64::try_from(from)
+                    .ok()
+                    .and_then(SafeInt::new)
+                    .expect("the anchor names a stored event sequence"),
             }),
         )?);
     }

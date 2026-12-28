@@ -138,7 +138,7 @@ pub struct StoredPlaceReading {
     pub checked_at: WireInstant,
     /// The marker's last answer; `None` until it answered once.
     pub marker: Option<MarkerAnswer>,
-    /// The release source whose ETag and available version can be reused.
+    /// The release source whose `ETag` and available version can be reused.
     pub marker_source: Option<String>,
 }
 
@@ -382,8 +382,8 @@ pub fn read_place_reading(
         .optional()
 }
 
-// Once a guest has a reading, the provider-wide report may belong to it. Check this
-// again at commit, since command checks run independently of capability refresh.
+/// Once a guest has a reading, the provider-wide report may belong to it. Check this
+/// again at commit, since command checks run independently of capability refresh.
 macro_rules! driver_reports_native {
     () => {
         "NOT EXISTS (SELECT 1 FROM provider_place_readings WHERE provider_name = @provider_name)"

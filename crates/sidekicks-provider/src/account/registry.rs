@@ -53,7 +53,8 @@ use self::record::{
 use self::tokens::SealedTokens;
 use crate::account::credential_home::marks::{ACCOUNT_ID_BYTES, MarkedHome, clear_minted_mark};
 use crate::account::credential_home::{
-    ACCOUNT_SIGN_OUT_BOUND, CredentialHome, create_credential_home, remove_unadmitted_home,
+    ACCOUNT_SIGN_OUT_BOUND, CredentialHome, CredentialHomeIdentity, create_credential_home,
+    remove_unadmitted_home,
 };
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::memory_import::MemoryImportError;
@@ -224,10 +225,6 @@ pub type StoredDisplayLabel = FreeFormText<PROVIDER_ACCOUNT_DISPLAY_LABEL_MAX_LE
 
 /// One registered account as the registry stores it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is one setting or mark the account's row stores"
-)]
 pub struct RegisteredAccount {
     /// The account's id.
     pub account_id: ProviderAccountId,
@@ -378,7 +375,7 @@ impl ProviderAccountRegistry {
         let identity = minted
             .home()
             .identity()
-            .and_then(|identity| identity.to_stored())
+            .and_then(CredentialHomeIdentity::to_stored)
             .map_err(ProviderAccountRegistryError::CredentialHome)?;
         let display_label = admission.display_label.as_ref().map(DisplayLabel::as_str);
         let display_label_folded = display_label.map(fold_name);

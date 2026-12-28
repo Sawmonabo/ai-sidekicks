@@ -20,6 +20,7 @@ use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
 use tokio_util::sync::CancellationToken;
 
 use super::{CheckedCloud, CommandTarget, UpdateReading, UpdateSource};
+use crate::account::read_folder::ReadFolder;
 use crate::cloud::{CloudCommands, CloudHelp};
 use crate::command_search::version::{
     VersionProgram, command_home, runtime_environment, version_arguments,
@@ -291,13 +292,16 @@ pub struct UpdateLaunch<'a> {
 struct Withdrawn;
 
 impl UpdateGuard {
+    /// An installer refused before dispatch can safely relinquish its grant.
     pub(crate) fn withdrawn() -> io::Error {
         io::Error::new(io::ErrorKind::Interrupted, Withdrawn)
     }
 
     /// A normal I/O interruption after dispatch cannot prove the installer stayed idle.
     pub fn was_withdrawn(error: &io::Error) -> bool {
-        error.get_ref().is_some_and(|cause| cause.is::<Withdrawn>())
+        error
+            .get_ref()
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Withdrawn>)
     }
 
     fn prepare(
@@ -494,7 +498,7 @@ pub async fn run_installer(
                     working_folder: None,
                 })?
             };
-            let selected = private_home.as_ref().map(|folder| folder.selection());
+            let selected = private_home.as_ref().map(ReadFolder::selection);
             ChildCleanup::start(
                 command,
                 private_home,

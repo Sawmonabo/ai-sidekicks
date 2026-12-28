@@ -161,6 +161,7 @@ pub struct CallbackToolStanding {
     service_lost: CancellationToken,
     revoked: Shared<BoxFuture<'static, ()>>,
     execution: CallbackExecution,
+    /// The captured permission grant used to recheck this request before execution.
     pub(crate) access: Option<PendingToolAccess>,
 }
 
@@ -192,6 +193,7 @@ impl CallbackToolStanding {
 
     /// Keep the provider service's own disconnect distinct from the request
     /// transport. Either can close first while a call is awaiting approval.
+    #[must_use]
     pub fn on_service(mut self, disconnected: CancellationToken) -> Self {
         self.service_lost = disconnected;
         self
@@ -199,6 +201,7 @@ impl CallbackToolStanding {
 
     /// A caller can withdraw an approval request. Once accepted, only tools
     /// declared cancelable can abandon their in-progress work.
+    #[must_use]
     pub fn with_caller(
         mut self,
         withdrawal: CancellationToken,
@@ -212,6 +215,7 @@ impl CallbackToolStanding {
     }
 
     /// Retain one authority's loss signal alongside its synchronous admission check.
+    #[must_use]
     pub fn until(mut self, revoked: impl Future<Output = ()> + Send + 'static) -> Self {
         self.revoked = select(self.revoked, revoked.boxed())
             .map(drop)
@@ -221,6 +225,7 @@ impl CallbackToolStanding {
     }
 
     /// Hold a card under exactly the grant it was raised against.
+    #[must_use]
     pub fn under(mut self, access: PendingToolAccess) -> Self {
         self.access = Some(access.clone());
         self.until(async move { access.revoked().await })
@@ -278,6 +283,7 @@ impl CallbackToolStanding {
     }
 
     /// Require the original grant as well as the entry that relayed it.
+    #[must_use]
     pub fn requiring(mut self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         let current = self.current;
         self.current = Arc::new(move || check() && current());

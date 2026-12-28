@@ -42,7 +42,7 @@ enum Entry {
 }
 
 struct Task {
-    task: Arc<BackgroundCall>,
+    call: Arc<BackgroundCall>,
     claimed: bool,
     delivered: bool,
 }
@@ -205,7 +205,7 @@ impl BackgroundCalls {
         lock(&self.0).insert(
             task.id.clone(),
             Entry::Task(Task {
-                task: Arc::clone(&task),
+                call: Arc::clone(&task),
                 claimed: task.terminal.is_some() || started.is_none(),
                 delivered: false,
             }),
@@ -218,8 +218,8 @@ impl BackgroundCalls {
         lock(&self.0)
             .get(id)
             .and_then(Entry::task)
-            .filter(|entry| entry.task.session_id == session)
-            .map(|entry| Arc::clone(&entry.task))
+            .filter(|entry| entry.call.session_id == session)
+            .map(|entry| Arc::clone(&entry.call))
     }
 
     /// The background task behind one provider tool result, if the result is a handle.
@@ -228,9 +228,9 @@ impl BackgroundCalls {
         let mut matching = entries.values_mut().filter_map(|entry| match entry {
             Entry::Task(task)
                 if !task.claimed
-                    && task.task.run_id == run
-                    && task.task.tool_call_id.as_str() == call
-                    && task.task.server == server =>
+                    && task.call.run_id == run
+                    && task.call.tool_call_id.as_str() == call
+                    && task.call.server == server =>
             {
                 Some(task)
             }
@@ -241,7 +241,7 @@ impl BackgroundCalls {
             return None;
         }
         only.claimed = true;
-        Some(Arc::clone(&only.task))
+        Some(Arc::clone(&only.call))
     }
 
     /// A child has no session queue to receive a result once it exits. A lead's calls continue.
@@ -256,7 +256,7 @@ impl BackgroundCalls {
                 }
                 return true;
             };
-            let task = &entry.task;
+            let task = &entry.call;
             if task.run_id != run {
                 return true;
             }
@@ -278,10 +278,10 @@ impl BackgroundCalls {
     pub fn finish_reporting(&self, id: &str, recorded: bool) {
         let mut entries = lock(&self.0);
         if let Some(Entry::Task(entry)) = entries.get_mut(id) {
-            if !recorded && entry.task.record_stop.is_some() {
+            if !recorded && entry.call.record_stop.is_some() {
                 return;
             }
-            entry.task.reported.cancel();
+            entry.call.reported.cancel();
             if entry.delivered {
                 entries.remove(id);
             }
@@ -293,7 +293,7 @@ impl BackgroundCalls {
         let mut entries = lock(&self.0);
         if let Some(Entry::Task(entry)) = entries.get_mut(id) {
             entry.delivered = true;
-            if entry.task.reported.is_cancelled() {
+            if entry.call.reported.is_cancelled() {
                 entries.remove(id);
             }
         }
@@ -303,9 +303,9 @@ impl BackgroundCalls {
     pub fn wait_on_child(
         self: &Arc<Self>,
         run: RunId,
-        id: String,
+        mut id: String,
     ) -> Option<ChildWaitRegistration> {
-        let id = format!("wait:{id}");
+        id.insert_str(0, "wait:");
         let wait = Arc::new(ChildWait {
             run,
             ready: watch::Sender::new(None),
@@ -362,7 +362,7 @@ impl BackgroundCalls {
                             return true;
                         }
                     };
-                    let task = &entry.task;
+                    let task = &entry.call;
                     if task.run_id != run || !task.child || entry.delivered {
                         return true;
                     }

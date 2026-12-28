@@ -547,6 +547,7 @@ impl ShellCommandControl for ShellCommand {
     }
 }
 
+/// Return the retained tail of the requested output, noting any lost or truncated text.
 pub(crate) fn answer_text(read: &CommandOutputRead) -> String {
     let text = &read.text[read.offset..];
     let cut = text

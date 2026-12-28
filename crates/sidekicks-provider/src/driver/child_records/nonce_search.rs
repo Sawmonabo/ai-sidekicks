@@ -5,7 +5,9 @@
 //! search, so a shell that took its terminal as the daemon died, never recorded, is invisible to
 //! it; the `shell` mode's check of the daemon that started it keeps such a shell from starting.
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hash};
 use std::io;
 
 use sidekicks_platforms::{
@@ -30,7 +32,9 @@ pub(super) async fn carriers(nonce: String) -> io::Result<Vec<u32>> {
 
 /// Lists candidate ids with their nonces, skipping unreadable processes and unsupported systems.
 /// This blocking read reports listing errors, and [`pin_carrier`] must verify any signal target.
-pub fn find_processes_carrying_nonces(nonces: &HashSet<&str>) -> io::Result<HashMap<u32, String>> {
+pub fn find_processes_carrying_nonces<T: Borrow<str> + Eq + Hash>(
+    nonces: &HashSet<T, impl BuildHasher>,
+) -> io::Result<HashMap<u32, String>> {
     if nonces.is_empty() {
         return Ok(HashMap::new());
     }
@@ -69,9 +73,9 @@ fn read_carried_nonce(process_id: u32) -> io::Result<Option<String>> {
 
 // Which of `nonces` each of `process_ids` carries, as `read` reads it, skipping a process whose
 // read fails, as one that exits mid-read does.
-fn find_carriers_among(
+fn find_carriers_among<T: Borrow<str> + Eq + Hash>(
     process_ids: impl IntoIterator<Item = u32>,
-    nonces: &HashSet<&str>,
+    nonces: &HashSet<T, impl BuildHasher>,
     read: impl Fn(u32) -> io::Result<Option<String>>,
 ) -> HashMap<u32, String> {
     let mut carriers = HashMap::new();

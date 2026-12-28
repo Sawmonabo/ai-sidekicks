@@ -24,7 +24,8 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::id::{ClientUuid, IdError, mint_uuid_v7};
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::contract::ProviderDriver;
@@ -69,7 +70,9 @@ use outcome::Outcome;
 
 /// The shared reader and writer of a resumed run's recovery question.
 pub struct RecoveryDecisions {
+    /// Reads the session log and recorded provider binding for each comparison.
     pub(crate) reads: Arc<DatabaseReadPool>,
+    /// Commits the run transition together with the recovery events.
     pub(crate) engine: Arc<RunEngine>,
     appender: Arc<SessionEventAppender>,
     status: Arc<RecoveryStatusTracker>,
@@ -250,7 +253,7 @@ fn bind_turns(target: &mut HelperRewind, outcome: &Outcome) {
 }
 
 struct OpenQuestion {
-    sequence: i64,
+    sequence: SafeInt<0>,
     id: String,
     comparison: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     payload: AgentRunRecoveryRequestedPayload,
@@ -319,8 +322,8 @@ impl RecoveryDecisions {
                         && payload.run_id == run_id
                     {
                         return Ok(Some(OpenQuestion {
-                            sequence: i64::from(event.sequence),
-                            id: event.id.as_str().to_owned(),
+                            sequence: event.sequence,
+                            id: event.id.into_string(),
                             comparison: event.correlation_id,
                             payload,
                         }));
@@ -336,8 +339,8 @@ impl RecoveryDecisions {
         question: &OpenQuestion,
     ) -> Result<Option<AcceptedRestore>, RecoveryDecisionError> {
         let session = question.payload.session_id;
-        let key = sidekicks_contracts::wire::id::ClientUuid::new(question.id.clone())
-            .map_err(|_| RecoveryDecisionError::Stale)?;
+        let key = ClientUuid::new(question.id.clone())
+            .map_err(|IdError::NotUuid| RecoveryDecisionError::Stale)?;
         self.reads
             .read(ReadLength::Short, move |reader| {
                 Ok(RestoreIdentity::awaiting_helper(reader, session, &key)?)
@@ -609,8 +612,8 @@ impl RecoveryDecisions {
         );
     }
 
-    // A compare and an answer of the same run must see each other's writes. The lock is per
-    // run, so one provider's record read cannot hold up an unrelated session.
+    /// Compare a resumed run under the same lock as its answer. Return whether the run must
+    /// wait for a decision. Fail on stale state or if the comparison or its writes fail.
     pub(crate) async fn reconcile(
         &self,
         driver: &dyn ProviderDriver,

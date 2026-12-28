@@ -264,6 +264,7 @@ impl CallbackToolHost {
 
     /// Shares the daemon's executors and approval checks with a separate conversation. A new
     /// registry here keeps either conversation's installation and rollback local to its process.
+    #[must_use]
     pub fn for_agent(&self) -> Self {
         Self::new(
             Arc::clone(&self.executor),
@@ -526,7 +527,8 @@ impl CallbackToolHost {
                         standing
                             .requiring(move || matches!(original.has_changed(), Ok(false)))
                             .until(async move {
-                                let _ = registration.changed().await;
+                                // Either a changed registration or its closure revokes the grant.
+                                let _change_or_close = registration.changed().await;
                             }),
                     );
                 }
@@ -594,7 +596,10 @@ impl CallbackToolHost {
         } else {
             // A withdrawal during adjudication must reach the card owner. Only
             // after that wait is over may a cancelable executor be dropped.
-            let cancel = invocation.standing.as_mut().and_then(|held| held.accept());
+            let cancel = invocation
+                .standing
+                .as_mut()
+                .and_then(CallbackToolStanding::accept);
             let execution = self.executor.execute(invocation, access.clone());
             let executed = match cancel {
                 Some(cancel) => cancel.run_until_cancelled(execution).await,

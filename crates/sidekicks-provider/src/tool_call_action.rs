@@ -26,7 +26,11 @@ pub fn tool_duration_ms(start: Timestamp, end: Timestamp) -> Option<SafeInt<0>> 
 pub fn compose_tool_call_action(kind: ToolCallActionKind, subject: &str) -> Option<ToolCallAction> {
     let subject = match kind {
         ToolCallActionKind::FileRead | ToolCallActionKind::FileChange => subject,
-        _ => cut_to_code_points(subject, EVENT_FIELD_MAX_LEN),
+        ToolCallActionKind::Command
+        | ToolCallActionKind::CommandInput
+        | ToolCallActionKind::Search
+        | ToolCallActionKind::Network
+        | ToolCallActionKind::Tool => cut_to_code_points(subject, EVENT_FIELD_MAX_LEN),
     };
     FreeFormText::new(subject.to_owned())
         .ok()
@@ -90,7 +94,7 @@ pub fn is_own_tool_name(name: &str) -> bool {
     !name.starts_with(TOOL_SERVER_TOOL_PREFIX) && !name.contains('\0') && !is_blank(name)
 }
 
-/// Keep existing PascalCase, including initialisms. Leave qualified IDs without a word.
+/// Keep existing `PascalCase`, including initialisms. Leave qualified IDs without a word.
 pub fn tool_word(name: &str) -> Option<EventText> {
     if !is_own_tool_name(name) {
         return None;
@@ -114,17 +118,20 @@ pub fn tool_argument_summary(
         match value {
             Value::Null => None,
             Value::String(text) => argument_part(text),
-            other => argument_part(&other.to_string()),
+            Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
+                argument_part(&value.to_string())
+            }
         }
     }
-    let parts = match value {
-        Value::Object(entries) => entries
+    let parts = if let Value::Object(entries) = value {
+        entries
             .iter()
             .flat_map(|(name, value)| [argument_part(name), part(value)])
             .flatten()
             .take(EVENT_FIELD_MAX_LEN)
-            .collect(),
-        other => part(other).into_iter().collect(),
+            .collect()
+    } else {
+        part(value).into_iter().collect()
     };
     BoundedVec::new(parts)
 }

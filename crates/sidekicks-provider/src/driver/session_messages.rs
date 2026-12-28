@@ -105,7 +105,7 @@ pub fn webhook_text(
 ) -> String {
     untrusted_message(
         "External webhook",
-        serde_json::json!({
+        &serde_json::json!({
             "source": source,
             "event": event.event,
             "body": event.body,
@@ -121,7 +121,7 @@ pub fn request_update_text(
 ) -> String {
     untrusted_message(
         "Watched request update",
-        serde_json::json!({ "body": body, "link": request.url }),
+        &serde_json::json!({ "body": body, "link": request.url }),
     )
 }
 
@@ -137,14 +137,14 @@ pub fn workflow_result_text(
         .collect::<Vec<_>>();
     untrusted_message(
         "Workflow result",
-        serde_json::json!({
+        &serde_json::json!({
             "result": result,
             "attachments": attachments,
         }),
     )
 }
 
-fn untrusted_message(source: &str, data: serde_json::Value) -> String {
+fn untrusted_message(source: &str, data: &serde_json::Value) -> String {
     let data = data
         .to_string()
         .replace('&', "\\u0026")

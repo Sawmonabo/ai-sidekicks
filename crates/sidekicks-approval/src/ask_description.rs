@@ -8,6 +8,7 @@ use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::wire::text::{NonEmptyText, is_ecmascript_whitespace};
+use sidekicks_policy::ask_rule::CommandPattern;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_policy::shell_commands::{ShellLineReader, ShellLineReading};
 use sidekicks_provider::port::permission_ask::{
@@ -43,7 +44,7 @@ pub(crate) fn set_tool_target(ask: &mut ProviderPermissionAsk) {
         && let Some(name) = &tool.tool_name
         && let ProviderAskAction::Tool { tool_name } = &mut ask.action
     {
-        *tool_name = name.as_str().to_owned();
+        name.as_str().clone_into(tool_name);
     }
 }
 
@@ -77,7 +78,7 @@ pub(crate) fn describe_provider_ask(
             Some(
                 patterns
                     .iter()
-                    .map(|pattern| pattern.subject())
+                    .map(CommandPattern::subject)
                     .collect::<Vec<_>>()
                     .join(", "),
             )
@@ -143,11 +144,14 @@ pub(crate) fn describe_provider_ask(
 
 /// A search is authorized as a read of its directory or by tool name for the default directory.
 pub(crate) fn rule_action(action: &ProviderAskAction) -> ToolCallActionKind {
-    match action {
-        ProviderAskAction::Search { path: Some(_), .. } => ToolCallActionKind::FileRead,
-        ProviderAskAction::Search { path: None, .. } => ToolCallActionKind::Tool,
-        _ => ToolCallActionKind::from(action),
+    if let ProviderAskAction::Search { path, .. } = action {
+        return if path.is_some() {
+            ToolCallActionKind::FileRead
+        } else {
+            ToolCallActionKind::Tool
+        };
     }
+    ToolCallActionKind::from(action)
 }
 
 /// What a hook can identify from the call itself, before the provider proposes a rule.
@@ -160,7 +164,14 @@ pub(crate) fn action_subject(action: &ProviderAskAction) -> Option<&str> {
         } => None,
         ProviderAskAction::Network { host, .. } => Some(host),
         ProviderAskAction::Tool { tool_name } => Some(tool_name),
-        _ => action.corrected_subject(),
+        ProviderAskAction::Command {
+            syntax: CommandSyntax::Shell,
+            ..
+        }
+        | ProviderAskAction::CommandInput { .. }
+        | ProviderAskAction::FileChange { .. }
+        | ProviderAskAction::FileRead { .. }
+        | ProviderAskAction::Search { .. } => action.corrected_subject(),
     }
 }
 
@@ -172,13 +183,10 @@ pub(crate) async fn read_command_line<T: Send + 'static>(
     action: &ProviderAskAction,
     work: impl FnOnce(&mut ShellLineReader, Option<&ShellLineReading>) -> T + Send + 'static,
 ) -> Result<T, JoinError> {
-    let line = match action {
-        ProviderAskAction::Command {
-            syntax: CommandSyntax::Shell,
-            command,
-        } => Some(command.clone()),
-        _ => None,
-    };
+    let line = action
+        .command_line()
+        .filter(|_| action.command_syntax() == Some(CommandSyntax::Shell))
+        .map(str::to_owned);
     shell_lines
         .read(line.as_ref().map_or(0, String::len), move |reader| {
             let reading = line.map(|line| reader.read(&line));

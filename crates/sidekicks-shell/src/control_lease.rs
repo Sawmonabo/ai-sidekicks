@@ -77,7 +77,7 @@ pub(crate) struct ShellLeaseRun {
     /// The command it holds the shell for.
     pub(crate) command_id: CommandId,
     /// The command occurrence that took the lease.
-    pub(crate) output_id: CommandOutputId,
+    pub(crate) occurrence: CommandOutputId,
 }
 
 /// Who writes one frame to a shell: a device's connection, or an agent's run on this machine.
@@ -89,7 +89,9 @@ pub(crate) enum ShellWriter {
     Run(ShellLeaseRun),
     /// One input from the command row, scoped to the job and the calling connection.
     Command {
+        /// The run and command occurrence authorized to receive input.
         run: ShellLeaseRun,
+        /// The device connection that submitted the input.
         connection: ShellConnection,
     },
 }
@@ -137,7 +139,7 @@ impl RunHold {
     fn matches(&self, run: &ShellLeaseRun) -> bool {
         self.run_id == run.run_id
             && self.command_id == run.command_id
-            && self.output_id == run.output_id
+            && self.output_id == run.occurrence
     }
 }
 
@@ -303,7 +305,7 @@ impl ShellControlLease {
             let run_hold = LeaseHolder::Run(RunHold {
                 run_id: run.run_id,
                 command_id: run.command_id.clone(),
-                output_id: run.output_id,
+                output_id: run.occurrence,
                 kept_aside,
             });
             Step::Join(shared.change_holder(

@@ -229,7 +229,7 @@ impl CallbackToolApprovals {
                 basis,
                 standing: Box::new(standing),
             },
-            denied => Ordinary(denied),
+            denied @ CallbackToolApprovalOutcome::Deny { .. } => Ordinary(denied),
         })
     }
 

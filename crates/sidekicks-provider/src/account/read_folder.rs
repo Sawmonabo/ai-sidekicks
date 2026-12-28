@@ -236,7 +236,7 @@ impl ReadFolderSelection {
     }
 
     /// Revoke new starts on the guest's original private folder without removing it.
-    /// Retry WouldBlock while dispatch or child cleanup is in flight. Native or retained
+    /// Retry `WouldBlock` while dispatch or child cleanup is in flight. Native or retained
     /// folders, a lost channel and an unconfirmed reap cannot give this receipt.
     pub async fn close_launch_admission(&self) -> io::Result<()> {
         match &self.0.entry {
@@ -406,7 +406,7 @@ impl ReadFolderSelection {
             .as_ref()
             .ok_or(io::ErrorKind::InvalidInput)?
             .set(inputs)
-            .map_err(|_| io::ErrorKind::AlreadyExists)?;
+            .map_err(|_duplicate_inputs| io::ErrorKind::AlreadyExists)?;
         self.verify_entry()
     }
 

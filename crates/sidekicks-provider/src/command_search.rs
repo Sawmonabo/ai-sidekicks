@@ -82,7 +82,9 @@ enum SearchPaths {
 /// Admission needs a runnable command. Only a launch or installation read ranks builds.
 #[derive(Clone)]
 pub(crate) enum CommandPurpose {
+    /// Check for an available program with the captured login environment.
     Admission(Arc<[(String, String)]>),
+    /// Select a build for the caller's launch environment.
     Select(Vec<(String, String)>),
 }
 
@@ -433,7 +435,7 @@ impl ProviderCommandSearch {
                 &scope,
                 &owned_command,
                 folders,
-                environments,
+                &environments,
                 native,
                 &arguments,
                 homes,
@@ -624,7 +626,7 @@ fn list_builds(
     scope: &CommandScope,
     command: &str,
     folders: Vec<ProgramFolder>,
-    environments: CommandEnvironments,
+    environments: &CommandEnvironments,
     native: Option<ResolveNativeProgram>,
     arguments: &[String],
     homes: &'static [&'static str],
@@ -635,9 +637,9 @@ fn list_builds(
         match folder.into_os_string().into_string() {
             // A name containing a separator would add unrelated search roots.
             Ok(folder) if !folder.contains(rules.search_path_separator()) => {
-                search_folders.push(folder)
+                search_folders.push(folder);
             }
-            Ok(_) => continue,
+            Ok(_) => {}
             // A child's environment holds text alone, so this folder can be on no search path.
             Err(folder) => tracing::warn!(
                 folder = %folder.to_string_lossy(),
@@ -657,7 +659,7 @@ fn list_builds(
             .parent()
             .and_then(Path::to_str)
             .expect("each folder searched is text, so a candidate's folder is too");
-        let selected = match scope.select(&candidate, &environments, Some(folder), native) {
+        let selected = match scope.select(&candidate, environments, Some(folder), native) {
             Ok(Some(selected)) => selected,
             Ok(None) => continue,
             // A broken installation must not hide a working one later in the search.

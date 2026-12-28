@@ -649,20 +649,19 @@ impl Note<'_> {
             Ok(())
         };
         let mut staged = None;
-        let parents = match FolderChain::open(root, parent, false)? {
-            Some(parents) => parents,
-            None => {
-                // Creating even an empty store can change which notes the provider
-                // selects. Stage the first file without creating a visible directory.
-                let mut temporary = tempfile::tempfile()?;
-                copy_bytes(&file, &mut temporary, size)?;
-                temporary.rewind()?;
-                confirm_source()?;
-                publish()?;
-                confirm_source()?;
-                staged = Some(temporary);
-                FolderChain::open(root, parent, true)?.ok_or(io::ErrorKind::NotFound)?
-            }
+        let parents = if let Some(parents) = FolderChain::open(root, parent, false)? {
+            parents
+        } else {
+            // Creating even an empty store can change which notes the provider
+            // selects. Stage the first file without creating a visible directory.
+            let mut temporary = tempfile::tempfile()?;
+            copy_bytes(&file, &mut temporary, size)?;
+            temporary.rewind()?;
+            confirm_source()?;
+            publish()?;
+            confirm_source()?;
+            staged = Some(temporary);
+            FolderChain::open(root, parent, true)?.ok_or(io::ErrorKind::NotFound)?
         };
         parents.verify()?;
         if present(parent, name)? {
@@ -709,7 +708,9 @@ fn present(parent: &Path, name: &Path) -> io::Result<bool> {
     match open_regular_file(parent, name)? {
         RegularFileOpen::Gone => Ok(false),
         RegularFileOpen::Opened(file) if file_facts_of(&file)?.link_count == 1 => Ok(true),
-        _ => Err(io::ErrorKind::InvalidData.into()),
+        RegularFileOpen::Opened(_) | RegularFileOpen::Link | RegularFileOpen::SpecialFile => {
+            Err(io::ErrorKind::InvalidData.into())
+        }
     }
 }
 

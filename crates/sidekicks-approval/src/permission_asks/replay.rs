@@ -70,19 +70,34 @@ impl HeldAsk {
             && self.is_asked_by_rule == other.is_asked_by_rule
     }
 
+    /// Start delivery and save the optional answer for later replay checks.
+    pub(super) fn record_answer(
+        &mut self,
+        answer: Option<Box<ProviderPermissionAnswer>>,
+        grant: Option<ApprovalRequestId>,
+    ) {
+        self.state = HeldAskState::Answered {
+            answer,
+            grant,
+            delivery: AnswerDelivery::Sending,
+        };
+    }
+
     /// An identical redelivery can take a saved decision, never a second grant.
     /// A fresh check owns automatic rule answers and any changed authorization.
     pub(super) async fn replay(
-        &self,
+        self,
         ask: &ProviderPermissionAsk,
         hold: Option<&RuleWriteHold<'_>>,
-    ) -> Result<Option<(ProviderPermissionAnswer, Option<ApprovalRequestId>)>, PermissionAskError>
-    {
+    ) -> Result<
+        Option<(Box<ProviderPermissionAnswer>, Option<ApprovalRequestId>)>,
+        PermissionAskError,
+    > {
         let HeldAskState::Answered {
             answer: Some(answer),
             grant,
             delivery: AnswerDelivery::Sent,
-        } = &self.state
+        } = self.state
         else {
             return Ok(None);
         };
@@ -90,7 +105,7 @@ impl HeldAsk {
         // unsent correction can reclaim its card through the retry path.
         if !allows_replay(ask)
             || matches!(
-                answer,
+                answer.as_ref(),
                 ProviderPermissionAnswer::Allow {
                     correction: Some(_),
                     ..
@@ -100,7 +115,7 @@ impl HeldAsk {
             return Ok(None);
         }
         if let Some(hold) = hold
-            && matches!(answer, ProviderPermissionAnswer::Allow { .. })
+            && matches!(answer.as_ref(), ProviderPermissionAnswer::Allow { .. })
             && hold.blocks_network(ask.session_id, &ask.action).await?
         {
             // Let the permission check deliver the current policy decision.
@@ -110,11 +125,11 @@ impl HeldAsk {
             let Some(hold) = hold else {
                 return Ok(None);
             };
-            if !hold.permits_replay(ask.session_id, *id).await? {
+            if !hold.permits_replay(ask.session_id, id).await? {
                 return Ok(None);
             }
         }
-        Ok(Some((answer.clone(), *grant)))
+        Ok(Some((answer, grant)))
     }
 }
 

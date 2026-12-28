@@ -164,8 +164,8 @@ impl ShellTable {
         }
         ShellRestart {
             blocked,
-            tabs,
             folder_unavailable,
+            tabs,
         }
     }
 

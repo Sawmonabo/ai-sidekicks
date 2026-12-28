@@ -303,7 +303,7 @@ impl ShellTable {
     pub async fn command_entry(
         &self,
         session: SessionId,
-        sandbox: Option<SandboxOwner>,
+        sandbox: Option<&SandboxOwner>,
         access: &SharedShellAccess,
     ) -> Result<(TerminalListEntry, bool), HandlerError> {
         let shell = self.selected(session, sandbox, access, TerminalAction::List)?;
@@ -323,7 +323,7 @@ impl ShellTable {
     pub fn command_output(
         &self,
         session: SessionId,
-        sandbox: Option<SandboxOwner>,
+        sandbox: Option<&SandboxOwner>,
         access: &SharedShellAccess,
     ) -> Result<String, HandlerError> {
         let shell = self.selected(session, sandbox, access, TerminalAction::Read)?;
@@ -346,7 +346,7 @@ impl ShellTable {
     fn selected(
         &self,
         session: SessionId,
-        sandbox: Option<SandboxOwner>,
+        sandbox: Option<&SandboxOwner>,
         access: &SharedShellAccess,
         action: TerminalAction,
     ) -> Result<Arc<ShellRecord>, HandlerError> {
@@ -361,7 +361,7 @@ impl ShellTable {
         access.admit(|| ()).ok_or(HandlerError::Canceled)?;
         self.shared
             .held_shell(&session, id)
-            .filter(|shell| !shell.key.is_conversation() && shell.key.sandbox == sandbox)
+            .filter(|shell| !shell.key.is_conversation() && shell.key.sandbox.as_ref() == sandbox)
             .ok_or_else(|| terminal_not_found(id).into())
     }
 
@@ -688,8 +688,7 @@ impl TableShared {
             return;
         }
         let uncarried = tokio::task::spawn_blocking(move || {
-            let carried =
-                find_processes_carrying_nonces(&nonces.iter().map(String::as_str).collect())?;
+            let carried = find_processes_carrying_nonces(&nonces)?;
             for nonce in carried.values() {
                 nonces.remove(nonce);
             }

@@ -139,7 +139,16 @@ impl RecoveryDecisions {
                         }
                         None
                     }
-                    _ => return Err(RecoveryDecisionError::Stale),
+                    RunState::Queued
+                    | RunState::Starting
+                    | RunState::Running
+                    | RunState::WaitingForApproval
+                    | RunState::Pausing
+                    | RunState::Paused
+                    | RunState::Completed
+                    | RunState::Interrupted
+                    | RunState::Stopped
+                    | RunState::Failed => return Err(RecoveryDecisionError::Stale),
                 };
                 let previous = reader
                     .prepare_cached(
@@ -219,7 +228,7 @@ impl RunRecoveryAnswer<'_> {
         RecoveryRequest {
             session_id: self.question.payload.session_id,
             run_id: self.question.payload.run_id,
-            sequence: self.question.sequence,
+            sequence: i64::from(self.question.sequence),
             id: ClientUuid::new(self.question.id.clone())
                 .expect("the session appender mints UUIDs"),
         }
@@ -329,8 +338,7 @@ impl RunRecoveryAnswer<'_> {
                 .expect("the question id names the snapshot"),
             session_id: request.session_id,
             run_id: request.run_id,
-            message_sequence: SafeInt::new(request.sequence as u64)
-                .expect("a stored event position"),
+            message_sequence: self.question.sequence,
             turn_number: SafeInt::new(1).expect("the first position"),
             turn: RUN_START_POSITION,
         };
@@ -464,7 +472,9 @@ impl RunRecoveryAnswer<'_> {
                     "The conversation hasn’t changed. Review Undo again or keep its work.",
                 ));
             }
-            _ => {
+            HelperRewindResult::Available(_)
+            | HelperRewindResult::Applied
+            | HelperRewindResult::Unavailable(_) => {
                 return Err(RecoveryDecisionError::HelperUnavailable(
                     "The Sidekick’s history changed. Keep its work to leave files in place.",
                 ));

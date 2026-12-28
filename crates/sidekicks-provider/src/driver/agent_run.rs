@@ -17,13 +17,16 @@ use sidekicks_contracts::session::controls::events::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::callback_tools::tasks;
 use crate::driver::contract::error::{DriverError, read_provider_words};
 use crate::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
-use crate::driver::error_causes::{read_provider_failure_words, session_process_unavailable};
+use crate::driver::error_causes::{
+    failed_resume_error, fallback_action, read_provider_failure_words, session_process_unavailable,
+};
 use crate::driver::run_control::{OverrideDenialParams, ResumeRunParams};
 use crate::driver::session_control::{
     CreateSessionParams, DriverGoalResult, DriverResumeResult, ProviderSessionHandle,
@@ -183,7 +186,7 @@ pub struct BindingAdmission(Arc<OnceLock<Box<dyn Send + Sync>>>);
 impl BindingAdmission {
     /// Keep the driver's original payer admission until the queue finishes publication.
     pub fn hold(&self, lease: impl Send + Sync + 'static) {
-        let _ = self.0.set(Box::new(lease));
+        self.0.get_or_init(|| Box::new(lease));
     }
 }
 
@@ -399,13 +402,9 @@ pub fn resumed_agent_handle(
             failure,
             provider_failure_detail,
             ..
-        } => Err(DriverError::Internal(
-            provider_failure_detail
-                .map_or(
-                    failure,
-                    sidekicks_contracts::wire::text::FreeFormText::into_string,
-                )
-                .into(),
+        } => Err(failed_resume_error(
+            &failure,
+            provider_failure_detail.as_ref(),
         )),
         DriverResumeResult::Deferred { .. } => Err(DriverError::Internal(
             "The provider deferred the agent's conversation.".into(),
@@ -423,7 +422,7 @@ pub fn initial_goal_warning(
         Ok(DriverGoalResult::Applied {}) => return None,
         Ok(DriverGoalResult::Read { .. } | DriverGoalResult::Edit(_)) => (None, None),
         Ok(DriverGoalResult::Degraded { fallback_action }) => {
-            (fallback_action.map(|words| words.into_string()), None)
+            (fallback_action.map(FreeFormText::into_string), None)
         }
         Err(error) => {
             tracing::warn!(
@@ -432,14 +431,8 @@ pub fn initial_goal_warning(
                 "the saved agent's goal failed"
             );
             let details = read_provider_failure_words(&error).cloned();
-            let refusal = match &error {
-                DriverError::Refused(refusal) => Some(refusal.as_ref()),
-                DriverError::Unanswered(error) => Some(&error.refusal),
-                _ => None,
-            };
-            let explanation = refusal.and_then(|refusal| {
-                error
-                    .fallback_action()
+            let explanation = error.request_refusal().and_then(|refusal| {
+                fallback_action(refusal)
                     .map(str::to_owned)
                     .or_else(|| details.is_none().then(|| refusal.message.clone()))
             });

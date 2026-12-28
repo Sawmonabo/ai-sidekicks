@@ -143,13 +143,16 @@ impl TerminalRead {
                 }
                 ImportedRow::Event(event) => {
                     let kind = event.event_type();
-                    match kind {
-                        SessionEventType::AgentMessageSent => {}
-                        SessionEventType::AgentToolCallInvoked if self.tools => {}
-                        SessionEventType::AgentToolCallCompleted
-                        | SessionEventType::AgentToolCallFailed
-                            if self.completions => {}
-                        _ => continue,
+                    let include = kind == SessionEventType::AgentMessageSent
+                        || self.tools && kind == SessionEventType::AgentToolCallInvoked
+                        || self.completions
+                            && matches!(
+                                kind,
+                                SessionEventType::AgentToolCallCompleted
+                                    | SessionEventType::AgentToolCallFailed
+                            );
+                    if !include {
+                        continue;
                     }
                     let (payload, body) = event
                         .into_read_content()

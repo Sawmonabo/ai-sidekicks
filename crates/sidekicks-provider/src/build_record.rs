@@ -183,7 +183,7 @@ pub async fn write_observation(
     if let Some(change) = change {
         match change {
             BuildChange::Record(build) => {
-                statements.extend(record_statements(&build, readers.change_statements()))
+                statements.extend(record_statements(&build, readers.change_statements()));
             }
             BuildChange::Withdraw(provider, place) => {
                 statements.push(withdraw_offer(&provider, place.as_ref()));

@@ -771,9 +771,7 @@ fn provider_rule(
         sense: scope.sense,
         action,
         subject: subject.to_owned(),
-        command_patterns: offer
-            .map(|offer| offer.patterns().to_vec())
-            .unwrap_or_default(),
+        command_patterns: offer.map_or_default(|offer| offer.patterns().to_vec()),
     }
 }
 

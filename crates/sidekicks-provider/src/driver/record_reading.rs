@@ -77,6 +77,7 @@ impl ReorderItemId {
     }
 
     /// Keep the provider id unchanged when distinguishing servers within a run.
+    #[must_use]
     pub fn on_server(mut self, server: Option<&str>) -> Self {
         self.server = server.map(str::to_owned);
         self
@@ -230,7 +231,9 @@ impl<'a> RecordComparison<'a> {
     pub fn expected_opening(&self) -> Option<QueueItemId> {
         match self.anchors.get(self.through)?.anchor {
             RecordAnchor::TurnOpening(id) if !self.diverged => Some(id),
-            _ => None,
+            RecordAnchor::TurnOpening(_)
+            | RecordAnchor::Tool { .. }
+            | RecordAnchor::Step { .. } => None,
         }
     }
 

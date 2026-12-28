@@ -174,6 +174,10 @@ fn same_owners(local: &Connection, staged: &Connection) -> rusqlite::Result<bool
 }
 
 fn keep_local_receipts(local: &Connection, staged: &Connection) -> Result<(), Failure> {
+    const COLUMNS: &str = "accepted,id,session_id,destination_session_id,machine_id,incoming,
+        revision,mode,phase,pin,request_digest,inventory_digest,plan,verified,total,retry,
+        reason,storage,lost_generation,discard_pending";
+
     // A snapshot taken during a transfer is usable once the same operation
     // settled here, provided its owner still agrees. Never requeue that job.
     let mut saved = staged.prepare(
@@ -195,9 +199,6 @@ fn keep_local_receipts(local: &Connection, staged: &Connection) -> Result<(), Fa
         DELETE FROM session_transfer_blocks;
         DELETE FROM session_transfers;",
     )?;
-    const COLUMNS: &str = "accepted,id,session_id,destination_session_id,machine_id,incoming,
-        revision,mode,phase,pin,request_digest,inventory_digest,plan,verified,total,retry,
-        reason,storage,lost_generation,discard_pending";
     let mut receipts = local.prepare(&format!("SELECT {COLUMNS} FROM session_transfers"))?;
     let mut keep = staged.prepare(&format!(
         "INSERT INTO session_transfers({COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"

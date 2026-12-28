@@ -92,7 +92,7 @@ impl PrivateSocket {
     }
 
     /// The owner confirmed there is no child left using the address. The last
-    /// drop hands the held directory to ReadFolder's blocking cleanup worker.
+    /// drop hands the held directory to `ReadFolder`'s blocking cleanup worker.
     pub fn confirm_end(&self) {
         self.pending.store(false, Ordering::Release);
     }

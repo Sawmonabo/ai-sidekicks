@@ -211,7 +211,7 @@ impl ShellInput {
             run: ShellLeaseRun {
                 run_id: command.run_id(),
                 command_id: command.id().clone(),
-                output_id: command.output_id,
+                occurrence: command.output_id,
             },
             connection,
         };
@@ -482,8 +482,8 @@ impl ShellInput {
                 is_bracketed,
                 writer,
                 waiting,
-                command,
                 taken,
+                command,
             });
             if let Some(key) = key {
                 self.check_paste_cut(key);

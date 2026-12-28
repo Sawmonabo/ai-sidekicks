@@ -30,13 +30,15 @@ use crate::driver::install_table::{
 use crate::program_run::{ProgramRunRequest, resolved_command, run_program_to_end};
 use crate::spawn_environment::remove_environment_names;
 
+type PackagePath = fn(&Path) -> io::Result<Option<PathBuf>>;
+
 /// An update read belongs to the driver's descriptor, also available in a guest without sessions.
 #[derive(Clone, Copy)]
 pub struct ReadUpdate {
     /// Read the selected command's installer and update preferences.
     pub policy: for<'a> fn(UpdateSource<'a>) -> BoxFuture<'a, io::Result<UpdatePolicy>>,
     /// The provider's own directory prepended to PATH before invoking a package manager.
-    pub package_path: Option<fn(&Path) -> io::Result<Option<PathBuf>>>,
+    pub package_path: Option<PackagePath>,
 }
 
 /// The person's own login environment, home and resolved command.
@@ -347,6 +349,12 @@ pub struct UpdateReading {
     automatic_environment: Option<Vec<(String, String)>>,
 }
 
+// A driver's error can name private settings files. Only this description crosses
+// the guest channel or appears in the update result.
+#[derive(Debug, thiserror::Error)]
+#[error("Couldn't check update settings")]
+struct PolicyReadError(#[source] io::Error);
+
 impl UpdateReading {
     /// The update and release marker of the kind identified in this place.
     pub fn entry<'a>(&self, lookup: &'a ProviderCommandLookup) -> &'a InstallKindUpdate {
@@ -389,7 +397,9 @@ impl UpdateReading {
         let lookup = descriptor
             .command_lookup(PathRules::NATIVE)
             .expect("a resolved build has a command table");
-        Self::provider_policy(descriptor, lookup, source, Some((target, program))).await
+        Self::provider_policy(descriptor, lookup, source, Some((target, program)))
+            .await
+            .unwrap_or_else(|_reported| Self::unconfirmed())
     }
 
     // Re-read dynamic provider settings after queueing. Ownership of a system
@@ -403,7 +413,7 @@ impl UpdateReading {
         let lookup = descriptor
             .command_lookup(PathRules::NATIVE)
             .ok_or(io::ErrorKind::Unsupported)?;
-        let reading = Self::provider_policy(descriptor, lookup, source, None).await;
+        let reading = Self::provider_policy(descriptor, lookup, source, None).await?;
         if reading != *self
             || !reading.manual
             || (automatic && reading.automatic_environment(lookup, true).is_none())
@@ -413,31 +423,35 @@ impl UpdateReading {
         Ok(())
     }
 
-    async fn provider_policy(
-        descriptor: &ProviderDescriptor,
-        lookup: &ProviderCommandLookup,
-        source: UpdateSource<'_>,
-        ownership_query: Option<(&CommandTarget, &Path)>,
-    ) -> Self {
-        let fallback = Self {
+    fn unconfirmed() -> Self {
+        Self {
             installer: None,
             index: None,
             profile: None,
             channel: "latest".to_owned(),
             manual: false,
             automatic_environment: None,
-        };
+        }
+    }
+
+    async fn provider_policy(
+        descriptor: &ProviderDescriptor,
+        lookup: &ProviderCommandLookup,
+        source: UpdateSource<'_>,
+        ownership_query: Option<(&CommandTarget, &Path)>,
+    ) -> io::Result<Self> {
         let Some(read) = descriptor.command.read_update else {
-            return fallback;
+            return Ok(Self::unconfirmed());
         };
         let mut policy = match (read.policy)(source).await {
             Ok(policy) => policy,
+            Err(error) if super::UpdateGuard::was_withdrawn(&error) => return Err(error),
             Err(error) => {
                 tracing::warn!(
                     error = &error as &dyn std::error::Error,
                     "the provider’s update preference could not be confirmed"
                 );
-                return fallback;
+                return Err(io::Error::other(PolicyReadError(error)));
             }
         };
         if let Some((_, program)) = ownership_query
@@ -450,7 +464,7 @@ impl UpdateReading {
             .await
             .is_err()
             {
-                return fallback;
+                return Ok(Self::unconfirmed());
             }
         }
         for entry in lookup.kinds {
@@ -489,7 +503,7 @@ impl UpdateReading {
         {
             reading.automatic_environment = None;
         }
-        reading
+        Ok(reading)
     }
 }
 

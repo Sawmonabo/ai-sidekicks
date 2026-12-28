@@ -44,7 +44,7 @@ use crate::driver::registry::ProviderRegistry;
 #[error("the provider account sweep did not finish")]
 pub struct ProviderTokenSweepError {
     #[source]
-    cause: ProviderAccountRemovalError,
+    cause: Box<ProviderAccountRemovalError>,
     pending: Vec<ProviderAccountId>,
 }
 
@@ -326,7 +326,10 @@ impl ProviderTokenCustody {
         let mut pending = Vec::new();
         self.sweep_accounts(drivers, &mut pending)
             .await
-            .map_err(|cause| ProviderTokenSweepError { cause, pending })
+            .map_err(|cause| ProviderTokenSweepError {
+                cause: Box::new(cause),
+                pending,
+            })
     }
 
     // Keep only unconfirmed rows in this startup inventory. A later keychain

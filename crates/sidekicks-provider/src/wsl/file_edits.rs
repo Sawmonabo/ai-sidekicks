@@ -113,7 +113,7 @@ pub(super) async fn serve(mut stream: WslStream) -> io::Result<()> {
                     _ = stream.read_reply::<()>() => return Ok(()),
                     result = resolve(&path, follows) => result?,
                 };
-                stream.reply(&result).await?
+                stream.reply(&result).await?;
             }
             Ok(Task::Walk(tree)) => {
                 let mut walk = Some(NativeWalk::new(*tree)?);

@@ -122,13 +122,18 @@ fn private_revision(
     evidence: impl serde::Serialize,
     unavailable: impl FnOnce() -> DriverError,
 ) -> Result<blake3::Hash, DriverError> {
-    static KEY: std::sync::LazyLock<Result<[u8; 32], getrandom::Error>> =
-        std::sync::LazyLock::new(|| {
-            let mut bytes = [0_u8; 32];
-            getrandom::fill(&mut bytes)?;
-            Ok(bytes)
-        });
-    let key = KEY.as_ref().map_err(|_| unavailable())?;
+    static KEY: std::sync::LazyLock<Option<[u8; 32]>> = std::sync::LazyLock::new(|| {
+        let mut bytes = [0_u8; 32];
+        if let Err(error) = getrandom::fill(&mut bytes) {
+            tracing::debug!(
+                error = &error as &(dyn Error + 'static),
+                "the private revision key could not be created"
+            );
+            return None;
+        }
+        Some(bytes)
+    });
+    let key = KEY.as_ref().ok_or_else(unavailable)?;
     let mut hash = blake3::Hasher::new_keyed(key);
     serde_json::to_writer(&mut hash, &evidence)
         .map_err(|error| DriverError::Internal(Box::new(error)))?;

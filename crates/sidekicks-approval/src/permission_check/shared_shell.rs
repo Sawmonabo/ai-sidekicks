@@ -31,11 +31,14 @@ impl PermissionCheck {
                 settings.borrow().command_approvals.shared_shell != SharedShellMode::Disabled
             })
             .until(async move {
-                let _ = updates
-                    .wait_for(|settings| {
-                        settings.command_approvals.shared_shell == SharedShellMode::Disabled
-                    })
-                    .await;
+                // Either a disabled setting or a closed channel ends the wait.
+                drop(
+                    updates
+                        .wait_for(|settings| {
+                            settings.command_approvals.shared_shell == SharedShellMode::Disabled
+                        })
+                        .await,
+                );
             })
     }
 

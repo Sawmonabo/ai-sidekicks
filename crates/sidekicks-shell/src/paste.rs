@@ -180,10 +180,9 @@ impl ShellPastes {
             return false;
         }
         match (&self.open, input) {
-            (_, ShellWriteInput::Interrupt(_)) => false,
+            (_, ShellWriteInput::Interrupt(_)) | (Some(_), ShellWriteInput::Keys(_)) => false,
             (None, _) => true,
             (Some(open), ShellWriteInput::Paste(part)) => open.paste_id == part.paste_id,
-            (Some(_), ShellWriteInput::Keys(_)) => false,
         }
     }
 

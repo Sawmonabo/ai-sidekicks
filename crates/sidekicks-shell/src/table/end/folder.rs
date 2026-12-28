@@ -316,7 +316,13 @@ impl TableShared {
         let folder_key = if running_only {
             live_folder_key_with_spawner(spawner, place, folder)
                 .await
-                .map_err(|_| sidekicks_provider::cloud::terminal::handoff_refused())?
+                .map_err(|error| {
+                    tracing::debug!(
+                        kind = ?error.kind(),
+                        "could not resolve the live terminal folder"
+                    );
+                    sidekicks_provider::cloud::terminal::handoff_refused()
+                })?
                 .ok_or_else(sidekicks_provider::cloud::terminal::handoff_refused)?
         } else {
             folder_key_with_spawner(spawner, place, folder)
@@ -367,8 +373,8 @@ impl FolderProcessOwner for ShellTable {
     }
 }
 
-/// RequireIdle refuses a matching or uncertain process without signaling it.
-/// Close ends matching descendants and returns the shells their owner should close.
+/// `RequireIdle` refuses a matching or uncertain process without signaling it.
+/// `Close` ends matching descendants and returns the shells their owner should close.
 /// Fails on an unreadable process tree or an unsuccessful stop.
 pub(super) async fn end_processes_inside(
     roots: Vec<ShellRoot>,
@@ -478,7 +484,7 @@ fn read_trees(
     roots: Vec<(TerminalId, PinnedProcess, Option<PathBuf>)>,
     nonces: &HashSet<String>,
 ) -> io::Result<(Vec<ProcessTree>, HashSet<String>)> {
-    let carried = find_processes_carrying_nonces(&nonces.iter().map(String::as_str).collect())?;
+    let carried = find_processes_carrying_nonces(nonces)?;
     if roots.is_empty() && carried.is_empty() {
         return Ok((Vec::new(), HashSet::new()));
     }

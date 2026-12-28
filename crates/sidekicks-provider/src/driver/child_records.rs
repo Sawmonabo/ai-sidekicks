@@ -82,7 +82,7 @@ impl ChildIntent {
     pub fn carry_window(&self, receipt: WindowTurnReceipt) -> io::Result<()> {
         self.window
             .set(receipt)
-            .map_err(|_| io::ErrorKind::AlreadyExists.into())
+            .map_err(|_duplicate_receipt| io::ErrorKind::AlreadyExists.into())
     }
 
     /// This child receives a held answer in its launch environment. A cancelled
@@ -90,7 +90,7 @@ impl ChildIntent {
     pub fn carry_continue(&self, dispatch: ContinueDispatch) -> io::Result<()> {
         self.continuation
             .set(dispatch)
-            .map_err(|_| io::ErrorKind::AlreadyExists.into())
+            .map_err(|_duplicate_dispatch| io::ErrorKind::AlreadyExists.into())
     }
 
     /// The nonce the child inherits.

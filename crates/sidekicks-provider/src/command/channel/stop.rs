@@ -19,12 +19,14 @@ use super::{CommandChannel, DaemonRequest, PartyId};
 /// sent its own `Stop`, and on Codex for the command's end after it.
 pub const COMMAND_STOP_WAIT: Duration = Duration::from_secs(5);
 
+type GuestStop = tokio::sync::watch::Receiver<Option<Result<(), Arc<io::Error>>>>;
+
 /// The processes of the parties a command's stop reached, its wrapper and each party under it,
 /// pinned at their admission, so a wait on their ends sees nothing of the command left running.
 #[derive(Clone, Debug, Default)]
 pub struct StoppedCommandParties {
     processes: Vec<PinnedProcess>,
-    guest: Option<tokio::sync::watch::Receiver<Option<Result<(), Arc<io::Error>>>>>,
+    guest: Option<GuestStop>,
 }
 
 /// A command's wrapper and the parties under it, read with their processes pinned, so a party let

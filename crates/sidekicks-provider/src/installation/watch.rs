@@ -24,17 +24,17 @@ pub struct CommandWatch {
 #[derive(Default)]
 struct Chain {
     folders: HashSet<PathBuf>,
-    chain: HashSet<PathBuf>,
+    all_entries: HashSet<PathBuf>,
     names: HashSet<String>,
 }
 
 impl Chain {
-    fn add_folder(&mut self, folder: &Path, chain: bool) -> bool {
+    fn add_folder(&mut self, folder: &Path, watch_all: bool) -> bool {
         // Most PATH candidates are absent, especially with multiple extensions.
         // Their parent is already watched, so do not resolve it for every miss.
         if self.folders.contains(folder) {
-            if chain {
-                self.chain.insert(folder.to_owned());
+            if watch_all {
+                self.all_entries.insert(folder.to_owned());
             }
             return true;
         }
@@ -48,8 +48,8 @@ impl Chain {
             return false;
         }
         self.folders.insert(folder.clone());
-        if chain {
-            self.chain.insert(folder);
+        if watch_all {
+            self.all_entries.insert(folder);
         }
         true
     }
@@ -84,7 +84,7 @@ impl Chain {
                 if self.folders.contains(path)
                     || path
                         .parent()
-                        .is_some_and(|parent| self.chain.contains(parent))
+                        .is_some_and(|parent| self.all_entries.contains(parent))
                 {
                     return true;
                 }

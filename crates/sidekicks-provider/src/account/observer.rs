@@ -375,28 +375,25 @@ impl ProviderAccountObserver {
         change: MachineSettingsChange,
         save: impl AsyncFnOnce(MachineSettingsChange) -> Result<MachineSettings, HandlerError>,
     ) -> Result<MachineSettings, HandlerError> {
+        use MachineSettingsChange::{KeepAccountsFresh, StartUsageWindowsAutomatically};
+
         let publication = self.shared.registry.publication().await;
         let previous = *lock(&self.shared.scheduled);
         // Prepare the staggered list before writing an opt-in. Opting out needs no
         // database read and also cancels jobs for accounts pending publication.
-        let accounts = match &change {
-            MachineSettingsChange::KeepAccountsFresh(true) if !previous.fresh => {
-                Some(self.shared.registry.list(None).await?)
-            }
-            MachineSettingsChange::StartUsageWindowsAutomatically(true)
-                if previous.fresh && !previous.start =>
-            {
-                Some(self.shared.registry.list(None).await?)
-            }
-            MachineSettingsChange::KeepAccountsFresh(false) => {
+        let enable_checks = matches!(change, KeepAccountsFresh(true)) && !previous.fresh;
+        let enable_windows = matches!(change, StartUsageWindowsAutomatically(true))
+            && previous.fresh
+            && !previous.start;
+        let accounts = if enable_checks || enable_windows {
+            Some(self.shared.registry.list(None).await?)
+        } else {
+            if matches!(change, KeepAccountsFresh(false)) {
                 self.shared.windows.opt_out(false);
-                None
-            }
-            MachineSettingsChange::StartUsageWindowsAutomatically(false) => {
+            } else if matches!(change, StartUsageWindowsAutomatically(false)) {
                 self.shared.windows.opt_out(true);
-                None
             }
-            _ => None,
+            None
         };
         let settings = save(change).await?;
         self.sync_maintenance(accounts).await?;

@@ -405,7 +405,12 @@ impl ProviderAskAction {
     pub fn command_syntax(&self) -> Option<CommandSyntax> {
         match self {
             Self::Command { syntax, .. } => Some(*syntax),
-            _ => None,
+            Self::CommandInput { .. }
+            | Self::FileChange { .. }
+            | Self::FileRead { .. }
+            | Self::Search { .. }
+            | Self::Network { .. }
+            | Self::Tool { .. } => None,
         }
     }
 

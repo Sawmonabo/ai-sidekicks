@@ -158,7 +158,7 @@ enum HeldAskState {
     /// is under way or reached the provider, so no second hand goes out blind.
     Answered {
         // Automatic policy decisions must be checked afresh on redelivery.
-        answer: Option<ProviderPermissionAnswer>,
+        answer: Option<Box<ProviderPermissionAnswer>>,
         // Replaying the decision must never recreate the grant.
         grant: Option<ApprovalRequestId>,
         delivery: AnswerDelivery,
@@ -306,8 +306,9 @@ impl PermissionAsks {
             }
             match previous.replay(&ask, hold.as_ref()).await {
                 Ok(Some((answer, grant))) => {
-                    self.keep_answer(&key, &ask_id, Some(&answer), grant);
-                    return self.hand_answer(&key, &ask_id, answer).await;
+                    let delivery = answer.as_ref().clone();
+                    self.keep_answer(&key, &ask_id, Some(answer), grant);
+                    return self.hand_answer(&key, &ask_id, delivery).await;
                 }
                 Ok(None) => {}
                 Err(failure) => return Err(self.refuse_unchecked(&ask, &ask_id, failure).await),
@@ -365,7 +366,12 @@ impl PermissionAsks {
         };
         // The correction's one use was spent by this call. Rechecking the same
         // delivery would spend it twice.
-        self.keep_answer(&key, &ask_id, spent_correction.then_some(&answer), None);
+        self.keep_answer(
+            &key,
+            &ask_id,
+            spent_correction.then(|| Box::new(answer.clone())),
+            None,
+        );
         if withdrawal.is_cancelled() {
             return Ok(());
         }
@@ -578,11 +584,10 @@ impl PermissionAsks {
             .as_ref()
             .expect("a settled ask holds its answer");
         let answer = compose_answer(stored.approval_request_id, resolution);
-        ask.state = HeldAskState::Answered {
-            answer: Some(answer.clone()),
-            grant: stored.asked_scope().map(|_| stored.approval_request_id),
-            delivery: AnswerDelivery::Sending,
-        };
+        ask.record_answer(
+            Some(Box::new(answer.clone())),
+            stored.asked_scope().map(|_| stored.approval_request_id),
+        );
         Some((request_id.clone(), answer))
     }
 
@@ -776,17 +781,13 @@ impl PermissionAsks {
         &self,
         key: &(RunId, String),
         ask_id: &NonEmptyText,
-        answer: Option<&ProviderPermissionAnswer>,
+        answer: Option<Box<ProviderPermissionAnswer>>,
         grant: Option<ApprovalRequestId>,
     ) {
         if let Some(ask) = self.lock_held().get_mut(key)
             && ask.ask_id == *ask_id
         {
-            ask.state = HeldAskState::Answered {
-                answer: answer.cloned(),
-                grant,
-                delivery: AnswerDelivery::Sending,
-            };
+            ask.record_answer(answer, grant);
         }
     }
 

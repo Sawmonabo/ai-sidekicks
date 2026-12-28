@@ -34,8 +34,9 @@ use crate::account::registry::{
     HealthObservation, MintedAccount, ProviderAccountRegistry, RegisteredAccount,
 };
 use crate::driver::contract::account::{
-    ProviderAccountLegs, ProviderSignInEnd, ProviderSignInHandle, ProviderSignInInput,
-    ProviderSignInLegs, ProviderSignInObservation, ProviderSignInStart, SignInProgress,
+    ObservedAccountIdentity, ProviderAccountLegs, ProviderSignInEnd, ProviderSignInHandle,
+    ProviderSignInInput, ProviderSignInLegs, ProviderSignInObservation, ProviderSignInStart,
+    SignInProgress,
 };
 use crate::driver::contract::error::bound_provider_words;
 
@@ -382,12 +383,14 @@ impl Attempt {
         });
         // A provider may finish before cancel arrives. Keep a registered account's
         // actual state, but never admit a new account whose opening reply failed.
-        let end = match end {
-            ProviderSignInEnd::Finished if unheard && self.reservation.minted.is_some() => {
-                self.reservation.discard_result(legs.as_ref()).await;
-                ProviderSignInEnd::Canceled
-            }
-            end => end,
+        let end = if matches!(end, ProviderSignInEnd::Finished)
+            && unheard
+            && self.reservation.minted.is_some()
+        {
+            self.reservation.discard_result(legs.as_ref()).await;
+            ProviderSignInEnd::Canceled
+        } else {
+            end
         };
         let (outcome, failure_reason) = self.settle(legs.as_ref(), end, is_replaced).await;
         let Self { reservation } = self;
@@ -550,7 +553,7 @@ impl Reservation {
                     },
                     is_account_named: false,
                     observed_auth_mode: None,
-                    identity: Default::default(),
+                    identity: ObservedAccountIdentity::default(),
                     sign_in_needed_at_estimate: None,
                 };
                 (

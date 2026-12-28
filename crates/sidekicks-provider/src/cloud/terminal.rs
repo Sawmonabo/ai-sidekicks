@@ -176,8 +176,7 @@ impl ProviderTerminal {
                 let process_id: Option<u32> = stream.read_reply().await?;
                 Ok::<_, io::Error>((stream, process_id))
             })
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+            .await??;
             let terminal = owner
                 .terminals
                 .attach(

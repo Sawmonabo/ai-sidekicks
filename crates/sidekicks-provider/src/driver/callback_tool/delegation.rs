@@ -25,13 +25,15 @@ use crate::driver::native_helpers::{PeerToolCheck, PortableTool};
 use crate::driver::registry::ProviderRegistry;
 use crate::driver::session_control::CreateSessionParams;
 
+type CallbackCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// One call's limits before approval. An absent scope leaves destination policy
 /// intact. A present but empty selection permits no tools.
 #[derive(Clone)]
 pub struct BridgeScope {
     effects: HashSet<&'static str>,
     callbacks: HashSet<String>,
-    callback_check: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    callback_check: Option<CallbackCheck>,
     servers: Vec<McpServerBindingRef>,
     current: Arc<dyn Fn(&McpServerBindingRef) -> bool + Send + Sync>,
 }
@@ -316,7 +318,7 @@ impl BridgeScope {
             .filter(|access| &access.provider_name == provider)
             .zip(driver.native_callback_selector());
         let callbacks = opening.and_then(|params| params.callback_tools.as_ref());
-        let registered = callbacks.map(SessionCallbacks::allowed).unwrap_or_default();
+        let registered = callbacks.map_or(&[][..], SessionCallbacks::allowed);
         let portable = |name: &str| {
             descriptor.portable_tool(
                 name,

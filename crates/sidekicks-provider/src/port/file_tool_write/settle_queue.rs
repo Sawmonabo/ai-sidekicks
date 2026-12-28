@@ -226,7 +226,12 @@ impl FileToolSettleQueue {
             .confirmation
             .filter(|confirmation| match confirmation.outcome {
                 ConfirmedEdit::Staged => matches!(outcome, FileToolWriteOutcome::NotWritten),
-                _ => matches!(outcome, FileToolWriteOutcome::Claimed(_)),
+                ConfirmedEdit::Written { .. }
+                | ConfirmedEdit::Missing
+                | ConfirmedEdit::Copied
+                | ConfirmedEdit::Removed => {
+                    matches!(outcome, FileToolWriteOutcome::Claimed(_))
+                }
             });
         accepted.send(outcome, text, confirmation)
     }

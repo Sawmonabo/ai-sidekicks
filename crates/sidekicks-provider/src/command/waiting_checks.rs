@@ -130,7 +130,7 @@ impl WaitingChecks {
             on_state(WaitingState {
                 is_waiting: is_marked_waiting(reading, tail),
                 is_echo_off: reading.is_echo_off,
-            })
+            });
         })
     }
 
@@ -141,7 +141,7 @@ impl WaitingChecks {
         on_state: impl Fn(InputWaitReading) + Send + 'static,
     ) -> Self {
         Self::spawn(ReadSource::Shell(Box::new(read)), move |reading, _| {
-            on_state(reading)
+            on_state(reading);
         })
     }
 

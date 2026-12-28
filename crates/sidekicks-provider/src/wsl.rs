@@ -259,21 +259,21 @@ pub async fn serve(
         descriptors(provider.as_str())
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown provider"))
     };
-    let (request, socket) = match serde_json::from_value(arguments)? {
-        Request::PrivateSocket { roots } => {
-            let folders = roots.checked(spawner).await?;
-            let socket = PrivateSocket::create(&folders.data).await?;
-            let launch = tokio::time::timeout(wsl::CALL_DEADLINE, async {
-                stream.reply(socket.path()).await?;
-                stream.read_reply::<Request>().await
-            })
-            .await??;
-            if !matches!(launch, Request::Launch { .. }) {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-            (launch, Some(socket))
+    let request = serde_json::from_value(arguments)?;
+    let (request, socket) = if let Request::PrivateSocket { roots } = request {
+        let folders = roots.checked(spawner).await?;
+        let socket = PrivateSocket::create(&folders.data).await?;
+        let launch = tokio::time::timeout(wsl::CALL_DEADLINE, async {
+            stream.reply(socket.path()).await?;
+            stream.read_reply::<Request>().await
+        })
+        .await??;
+        if !matches!(launch, Request::Launch { .. }) {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        request => (request, None),
+        (launch, Some(socket))
+    } else {
+        (request, None)
     };
     match request {
         Request::PrivateSocket { .. } => Err(io::ErrorKind::InvalidInput.into()),
@@ -515,7 +515,7 @@ pub async fn inspect_socket(
     let mut stream = GuestTarget::Selected(guest).open(spawner, &request).await?;
     let listening: bool = stream.read_reply().await?;
     let vacancy = if reserve && !listening {
-        Some(GuestVacancy(stream, guest.selected_program()?))
+        Some(GuestVacancy(stream, guest.selected_program()?.clone()))
     } else {
         None
     };

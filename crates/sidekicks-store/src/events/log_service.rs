@@ -83,6 +83,7 @@ pub(crate) type ProjectionStatements =
 pub type ProjectionError = Box<dyn Error + Send + Sync>;
 
 /// A call resolved to a session before dispatch, or a particular event about to be stored.
+#[derive(Clone, Copy)]
 pub enum SessionWrite<'a> {
     /// A method that can change the session before recording it.
     Call(&'a str),

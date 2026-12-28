@@ -792,8 +792,8 @@ fn read_denied_conversation(
     };
     Ok(DeniedConversation {
         binding,
-        independent,
         helper_parent,
+        independent,
     })
 }
 

@@ -135,10 +135,10 @@ impl PendingToolAccess {
             )
         };
         Some(Self {
+            revoked,
             service,
             run,
             level,
-            revoked,
         })
     }
 
@@ -283,6 +283,7 @@ impl RunDelivery {
     }
 
     /// Keep every scoped grant for this one input through any process replacement.
+    #[must_use]
     pub fn with_grants(mut self, grants: impl IntoIterator<Item = BridgeGrant>) -> Self {
         let mut grants = grants.into_iter().peekable();
         if grants.peek().is_some() {

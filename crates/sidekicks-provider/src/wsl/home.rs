@@ -290,7 +290,7 @@ impl<'a> GuestTarget<'a> {
     pub(crate) fn scope(self) -> GuestScope {
         match self {
             Self::Current(_) | Self::Running(_) => GuestScope::Current,
-            Self::Selected(guest) => GuestScope::Selected(guest.roots()),
+            Self::Selected(guest) => GuestScope::Selected(Box::new(guest.roots())),
         }
     }
 
@@ -361,7 +361,7 @@ pub enum GuestScope {
     /// Use the running service's own paths.
     Current,
     /// Refuse a server whose storage differs from these previously resolved paths.
-    Selected(GuestRoots),
+    Selected(Box<GuestRoots>),
 }
 
 impl GuestScope {
@@ -504,11 +504,11 @@ impl HeldLaunchFolders {
             check_account_home(&self.runtime, provider, account)?;
         }
         if let Some(GuestLaunchFolder::Directory(path)) = &self.temporary
-            && !self
+            && self
                 .roots
                 .retained
                 .as_ref()
-                .is_some_and(|home| home.path == *path)
+                .is_none_or(|home| home.path != *path)
         {
             self.roots.check_folder(path)?;
         }
@@ -635,8 +635,8 @@ impl GuestHome {
     }
 
     /// The program and file this particular launch resolved, independent of later lookups.
-    pub(super) fn selected_program(&self) -> io::Result<GuestExecutable> {
-        self.selected.clone().ok_or_else(|| {
+    pub(super) fn selected_program(&self) -> io::Result<&GuestExecutable> {
+        self.selected.as_ref().ok_or_else(|| {
             io::Error::other("the distribution's provider program has not been selected")
         })
     }

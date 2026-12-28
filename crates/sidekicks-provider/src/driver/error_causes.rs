@@ -298,24 +298,39 @@ pub fn active_goal_refusal(provider: &ProviderDescriptor) -> DriverError {
     .into()
 }
 
+/// A next step the driver names for the person, separate from provider details.
+pub(crate) fn fallback_action(refusal: &DomainError) -> Option<&str> {
+    refusal.detail.as_ref()?.get("fallbackAction")?.as_str()
+}
+
 impl DriverError {
-    /// A next step the driver names for the person, separate from provider details.
-    pub(crate) fn fallback_action(&self) -> Option<&str> {
-        let refusal = match self {
-            Self::Refused(refusal) => refusal.as_ref(),
-            Self::Unanswered(error) => &error.refusal,
-            _ => return None,
-        };
-        refusal.detail.as_ref()?.get("fallbackAction")?.as_str()
+    /// The refusal reported for a confirmed or unanswered provider request.
+    pub(crate) fn request_refusal(&self) -> Option<&DomainError> {
+        match self {
+            Self::Refused(refusal) => Some(refusal),
+            Self::Unanswered(error) => Some(&error.refusal),
+            Self::SteerTurnEnded(_)
+            | Self::RunRefused(_)
+            | Self::CapabilityProbe(_)
+            | Self::ExecutableUnresolvable(_)
+            | Self::ModelCatalogUnreadable(_)
+            | Self::ProviderAxisInvalid(_)
+            | Self::RuleNotKept(_)
+            | Self::SkillNotListed(_)
+            | Self::NoPersonServerEntry(_)
+            | Self::SignInFailed(_)
+            | Self::SessionTurnInFlight { .. }
+            | Self::Internal(_) => None,
+        }
     }
 
     /// Only a confirmed refusal can leave the live conversation untouched.
     /// An unanswered request can already have changed it.
     pub fn recovery_action(&self) -> Option<&str> {
-        match self {
-            Self::Refused(_) => self.fallback_action(),
-            _ => None,
-        }
+        let Self::Refused(refusal) = self else {
+            return None;
+        };
+        fallback_action(refusal)
     }
 
     /// Only a continuation needs a notice for a setup refusal. A new run records its own

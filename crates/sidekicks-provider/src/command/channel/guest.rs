@@ -126,7 +126,13 @@ impl GuestChannel {
                     .await?
                     .ok_or(io::ErrorKind::NotConnected)?
             }
-            _ => wsl::open(&self.spawner, &self.place, &Request::Commands).await?,
+            Operation::Send(..)
+            | Operation::Hold(_)
+            | Operation::LimitMemory(..)
+            | Operation::Tail(_)
+            | Operation::Forget(_) => {
+                wsl::open(&self.spawner, &self.place, &Request::Commands).await?
+            }
         };
         stream
             .reply(&Call::Control {
@@ -164,6 +170,8 @@ impl Drop for Registration {
     }
 }
 
+/// Open a guest command channel or handle one control request. Fail if the channel,
+/// requested party or connection is unavailable.
 pub(crate) async fn serve(spawner: &Spawner, mut stream: WslStream) -> io::Result<()> {
     match stream.read_reply::<Call>().await? {
         Call::Open {
@@ -193,7 +201,11 @@ pub(crate) async fn serve(spawner: &Spawner, mut stream: WslStream) -> io::Resul
                         return stream.reply(&()).await;
                     }
                     Operation::Bind(_) => return stream.reply(&false).await,
-                    _ => {}
+                    Operation::Send(..)
+                    | Operation::Hold(_)
+                    | Operation::LimitMemory(..)
+                    | Operation::Tail(_)
+                    | Operation::Forget(_) => {}
                 }
                 return Err(io::ErrorKind::NotConnected.into());
             };
@@ -203,7 +215,7 @@ pub(crate) async fn serve(spawner: &Spawner, mut stream: WslStream) -> io::Resul
                     return stream.reply(&true).await;
                 }
                 Operation::Send(party, request) => {
-                    entry.channel.send_request(party, &request).await?
+                    entry.channel.send_request(party, &request).await?;
                 }
                 Operation::LimitMemory(party, bytes) => {
                     let wrapper = entry
@@ -328,9 +340,9 @@ async fn open(
     }
     .await;
     let removed = entry.channel.close().await;
-    entry.removed.send_replace(Some(
-        removed.as_ref().map(|()| ()).map_err(ToString::to_string),
-    ));
+    entry
+        .removed
+        .send_replace(Some(removed.as_ref().copied().map_err(ToString::to_string)));
     result.and(removed)
 }
 
@@ -424,7 +436,11 @@ async fn follow(
                     );
                     continue;
                 }
-                _ => {}
+                PartyRecord::Began { .. }
+                | PartyRecord::InputWait { .. }
+                | PartyRecord::Exited { .. }
+                | PartyRecord::Stopped { .. }
+                | PartyRecord::Warning { .. } => {}
             }
             writer.reply(&Event::Record(received)).await?;
         }
