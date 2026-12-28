@@ -583,6 +583,7 @@ pub(crate) async fn is_thread_unloaded(
 
 // The same switches govern the process launch and the record kept for rejoin.
 struct ServiceLaunch {
+    sqlite: crate::service::sqlite::Inputs,
     process: CodexProcessLaunch,
     telemetry: Option<CodexLaunchTelemetry>,
     restrictions: LaunchRestrictions,
@@ -660,8 +661,8 @@ async fn compose_launch(
     ));
     service.check_personal_home()?;
     service.set_native_command(Some(command));
-    service.remember_sqlite(Some(crate::service::sqlite::Launch::of(&launch)));
     Ok(ServiceLaunch {
+        sqlite: crate::service::sqlite::Inputs::of(&launch),
         process: launch,
         telemetry: switches.launch,
         restrictions: settings.restrictions,

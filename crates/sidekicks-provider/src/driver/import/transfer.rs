@@ -24,7 +24,7 @@ use sidekicks_workspace::wsl::{distribution_place, placed_path};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::account::read_folder::ReadFolder;
+use crate::account::read_folder::ReadFolderSelection;
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use crate::output_validation::{CLI_VERSION_SEMVER_MAX_LEN, is_canonical_semver};
@@ -446,8 +446,7 @@ impl PreparedHistory {
 
     /// Let an isolated local provider reader check the exact staged records before
     /// handover. This transient folder belongs to the caller and is never a binding.
-    pub fn preview(&self, root: &NativeStage, folder: &ReadFolder) -> io::Result<()> {
-        let selection = folder.selection();
+    pub fn preview(&self, root: &NativeStage, selection: &ReadFolderSelection) -> io::Result<()> {
         selection.verify_entry()?;
         let home = selection.host_path();
         let directory = DirectoryIdentity::read(home)?;

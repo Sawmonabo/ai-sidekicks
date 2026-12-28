@@ -12,8 +12,6 @@ use sidekicks_provider::driver::import::transfer::{NativeStage, PreparedHistory}
 use super::{Proof, Thread, invalid};
 use crate::service::sqlite;
 
-const DATABASE: &str = "state_5.sqlite";
-
 // Codex retains the creator in the thread index when a revert loses the
 // original header fields. These are immutable, even for shared history.
 #[derive(Default, PartialEq, Eq)]
@@ -94,19 +92,11 @@ fn archive_time(db: &Connection, id: &str) -> io::Result<Option<i64>> {
 
 pub(super) fn read(
     root: &NativeStage,
-    home: &Path,
+    database: &sqlite::Launch,
     files: &mut [(Thread, PathBuf)],
 ) -> io::Result<()> {
     let standalone = files.len() == 1 && !archived(&files[0].1);
-    if standalone
-        && matches!(
-            sidekicks_platforms::entry_identity(&home.join(DATABASE)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound
-        )
-    {
-        return Ok(());
-    }
-    sqlite::access(home, Path::new(DATABASE), false, |db| {
+    database.state(false, |db| {
         let transaction = db.transaction().map_err(io::Error::other)?;
         for (thread, path) in files {
             root.check_cancel()?;
@@ -156,14 +146,14 @@ fn needed(prepared: &PreparedHistory) -> io::Result<bool> {
 // then preserves the captured lifecycle even if activation needs to retry.
 pub(super) fn publish(
     root: &NativeStage,
-    home: &Path,
+    database: &sqlite::Launch,
     prepared: &PreparedHistory,
     activate: bool,
 ) -> io::Result<()> {
     if !needed(prepared)? {
         return Ok(());
     }
-    sqlite::access(home, Path::new(DATABASE), true, |db| {
+    database.state(true, |db| {
         let transaction = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(io::Error::other)?;
@@ -227,11 +217,11 @@ pub(super) fn publish(
 
 // After native projection, the selected path and archive bit must agree. The
 // repair uses file modification time, so restore the original archive clock.
-pub(super) fn verify(home: &Path, prepared: &PreparedHistory) -> io::Result<()> {
+pub(super) fn verify(database: &sqlite::Launch, prepared: &PreparedHistory) -> io::Result<()> {
     if !needed(prepared)? {
         return Ok(());
     }
-    sqlite::access(home, Path::new(DATABASE), true, |db| {
+    database.state(true, |db| {
         let transaction = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(io::Error::other)?;

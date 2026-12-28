@@ -2,14 +2,15 @@
 //! writes alongside a fork. Inspect both under the same database snapshot.
 
 use std::io;
-use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sidekicks_provider::driver::error_causes::active_goal_refusal;
 use sidekicks_std::file::run_on_blocking_thread;
 
-use super::{HeldGoal, files};
+use super::{HeldGoal, ResumeGoals, ThreadGoalStatus, check_goal_before_resume, files};
+use crate::DESCRIPTOR;
 use crate::lifecycle::internal;
 use crate::service::{sqlite, supervisor::CodexService};
 use crate::session::errors::CodexError;
@@ -18,9 +19,6 @@ use crate::transport::connection::CodexAppServerConnection;
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
-
-/// Native goal database under the process's SQLite directory.
-pub(crate) const DATABASE: &str = "goals_1.sqlite";
 
 /// The exact row inherited by a Codex fork, including its millisecond clocks.
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -139,17 +137,44 @@ pub(super) async fn protected(
     connection: &CodexAppServerConnection,
     goal: HeldGoal,
 ) -> Result<bool, CodexError> {
-    let home = sqlite::home(service, connection)
-        .await
-        .map_err(CodexError::Driver)?;
+    verify_resume(service, connection, goal.thread_id.clone(), Some(goal)).await
+}
+
+/// Refuse an unprotected active goal even when the service disables goal
+/// reads. Parent-owned children ignore overrides and inherit their settings.
+pub(crate) async fn check_inherited(
+    service: &CodexService,
+    connection: &CodexAppServerConnection,
+    id: &str,
+) -> Result<(), CodexError> {
+    if let ResumeGoals::Disabled = check_goal_before_resume(service, connection, id).await?
+        && !verify_resume(service, connection, id.to_owned(), None).await?
+    {
+        return Err(CodexError::Driver(active_goal_refusal(&DESCRIPTOR)));
+    }
+    Ok(())
+}
+
+async fn verify_resume(
+    service: &CodexService,
+    connection: &CodexAppServerConnection,
+    id: String,
+    expected: Option<HeldGoal>,
+) -> Result<bool, CodexError> {
+    let launch = sqlite::bound(service, connection).map_err(CodexError::Driver)?;
     let verified = run_on_blocking_thread(move || {
-        sqlite::access(&home, Path::new(DATABASE), false, |db| {
+        launch.goals(false, |db| {
             let transaction = db.transaction().map_err(io::Error::other)?;
-            let id = &goal.thread_id;
-            let stored = Goal::read(&transaction, id)?
-                .map(|current| current.projected(id))
+            let stored = Goal::read(&transaction, &id)?
+                .map(|current| current.projected(&id))
                 .transpose()?;
-            Ok(stored.as_ref() == Some(&goal) && deferred(&transaction, id)?)
+            if expected.is_some() && stored != expected {
+                return Ok(false);
+            }
+            Ok(
+                stored.is_none_or(|goal| goal.status != ThreadGoalStatus::Active)
+                    || deferred(&transaction, &id)?,
+            )
         })
     })
     .await

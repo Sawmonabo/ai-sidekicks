@@ -98,7 +98,6 @@ pub(super) async fn launch_lasting_service(
     );
     launched.personal_home_key = Some(provider_home_key(&service.launch_personal_home()));
     launched.restrictions = process_launch.restrictions;
-    launched.sqlite = service.sqlite_launch();
     let answered = launched.clone();
     if let Err(error) = on_record(locked, move |locked| locked.write(&launched)).await {
         return Err(StartFailure {
@@ -127,9 +126,12 @@ pub(super) async fn launch_lasting_service(
     };
     let kept = async {
         let (connection, report) = opened?;
+        let sqlite = process_launch.sqlite.bind(service, &connection).await;
+        service.remember_sqlite(sqlite.clone());
         let physical_socket = read_physical_socket(launch_socket).await?;
         // Kept under the same hold, so a later daemon finds the socket the service really holds.
         let answered = LastingServiceRecord {
+            sqlite,
             physical_socket: Some(physical_socket.clone()),
             ..answered
         };

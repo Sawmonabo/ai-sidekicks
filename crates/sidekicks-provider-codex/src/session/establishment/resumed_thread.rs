@@ -410,6 +410,14 @@ impl CodexSessionRecord {
                                 .await?,
                         )
                     } else {
+                        // Even an attach through the parent emits the idle
+                        // event that can continue this child's own goal.
+                        crate::goals::storage::check_inherited(
+                            call.service,
+                            call.connection,
+                            thread_id,
+                        )
+                        .await?;
                         None
                     };
                     call.check()?;

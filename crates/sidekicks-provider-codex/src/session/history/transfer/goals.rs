@@ -18,7 +18,7 @@ use uuid::Uuid;
 use super::{Proof, Thread, invalid};
 use crate::app_server_protocol::THREAD_GOAL_GET_METHOD;
 pub(super) use crate::goals::storage::Goal;
-use crate::goals::storage::{DATABASE, deferred};
+use crate::goals::storage::deferred;
 use crate::goals::{StoredGoal, files, stored_goal};
 use crate::lifecycle::internal;
 use crate::service::sqlite;
@@ -75,16 +75,10 @@ fn rules(home: &PlacedPath) -> PathRules {
 
 pub(super) fn read(
     root: &NativeStage,
-    home: &Path,
+    database: &sqlite::Launch,
     files: &mut [(Thread, PathBuf)],
 ) -> io::Result<()> {
-    let relative = Path::new(DATABASE);
-    match sidekicks_platforms::entry_identity(&home.join(relative)) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    }
-    sqlite::access(home, relative, false, |db| {
+    database.goals(false, |db| {
         let transaction = db.transaction().map_err(io::Error::other)?;
         for (thread, _) in files {
             root.check_cancel()?;
@@ -155,7 +149,7 @@ pub(super) fn prepare(
 // never overwrites a conflicting goal, including on a retry after a lost receipt.
 pub(super) fn publish(
     root: &NativeStage,
-    home: &Path,
+    database: &sqlite::Launch,
     prepared: &PreparedHistory,
     activate: bool,
 ) -> io::Result<()> {
@@ -168,7 +162,7 @@ pub(super) fn publish(
     if goals.is_empty() {
         return Ok(());
     }
-    sqlite::access(home, Path::new(DATABASE), true, |db| {
+    database.goals(true, |db| {
         let transaction = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(io::Error::other)?;

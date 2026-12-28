@@ -77,9 +77,8 @@ pub(super) fn restore(
     mut remaining: usize,
 ) -> io::Result<()> {
     let images = serde_json::from_str::<Vec<Image<'_>>>(images.get())?;
-    let path = Path::new("rollout-images").join("images_1.sqlite");
     let mut seen = HashSet::new();
-    sqlite::access(home, &path, false, |connection| {
+    sqlite::images(home, |connection| {
         let mut read = connection
             .prepare(
                 "SELECT CASE WHEN length(bytes) <= ? THEN bytes END

@@ -130,7 +130,7 @@ impl ConversationTransfer for CodexDriver {
             let payer = call.hold()?;
             let build = build(&service)?;
             let scope = history_scope(&connection).await?;
-            let database = sqlite::home(&service, &connection).await?;
+            let database = sqlite::bound(&service, &connection)?;
             let files = threads(
                 &connection,
                 original,
@@ -200,35 +200,39 @@ impl ConversationTransfer for CodexDriver {
             let scope = history_scope(&connection).await?;
             let home = service.home().codex_home.clone();
             let guest = &service.dependencies().guest;
-            let database = sqlite::home(&service, &connection).await?;
-            let folder = self.registry.capability_folder(guest.as_deref()).await?;
-            let (prepared, folder, root) = run_on_blocking_thread(move || {
+            let database = sqlite::bound(&service, &connection)?;
+            let (prepared, root) = run_on_blocking_thread(move || {
                 let prepared =
                     transform(&root, &history, target, &home, build, conversation, &scope)?;
                 goals::publish(&root, &database, &prepared, false)?;
                 graph::publish(&root, &database, &prepared, false)?;
-                prepared.preview(&root, &folder)?;
-                Ok((prepared, folder, root))
+                Ok((prepared, root))
             })
             .await
             .map_err(internal)?;
-            folder.verify().await?;
-            // Read through the destination binary before cutover, with its own
-            // private index and no copied login, project configuration or turn.
+            // Start empty. Codex indexes rollouts on startup even before thread/read.
+            let folder = self.registry.capability_folder(guest.as_deref()).await?;
+            let selection = folder.selection();
             let held = self
                 .registry
                 .hold_read_service(folder, guest.as_ref(), CodexHomeKind::CapabilityRead)
                 .await?;
-            let preview = &prepared;
-            let stage = &root;
             let result = held
                 .access(|service| async move {
                     let connection = service.connection()?;
-                    verify_replay(&service, &connection, preview, stage, false).await
+                    sqlite::check_preview(&service, &connection, selection.host_path()).await?;
+                    let (prepared, root) = run_on_blocking_thread(move || {
+                        prepared.preview(&root, &selection)?;
+                        Ok((prepared, root))
+                    })
+                    .await
+                    .map_err(internal)?;
+                    verify_replay(&service, &connection, &prepared, &root, false).await?;
+                    Ok::<_, DriverError>((prepared, root))
                 })
                 .await;
             let released = held.release().await;
-            result?;
+            let (prepared, root) = result?;
             released?;
             for id in prepared.replay.keys() {
                 root.check_cancel().map_err(internal)?;
@@ -260,7 +264,7 @@ impl ConversationTransfer for CodexDriver {
             let build = build(&service)?;
             let scope = history_scope(&connection).await?;
             let home = service.home().codex_home.clone();
-            let database = sqlite::home(&service, &connection).await?;
+            let database = sqlite::bound(&service, &connection)?;
             let (prepared, root, database, _locks) = run_on_blocking_thread(move || {
                 let ids = prepared
                     .replay
@@ -394,7 +398,7 @@ async fn threads(
     lead: Uuid,
     place: Option<&Place>,
     root: &NativeStage,
-    database: PathBuf,
+    database: sqlite::Launch,
 ) -> Result<Vec<(Thread, PathBuf)>, DriverError> {
     let mut parents = BTreeMap::from([(lead, None)]);
     let mut archived_children = HashSet::new();

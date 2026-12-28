@@ -232,6 +232,7 @@ pub(super) async fn start_own_child_service(
     let process = Some(CodexServiceProcess::Managed(managed));
     let started = async {
         let (connection, report) = opening.await?;
+        service.remember_sqlite(command.sqlite.bind(service, &connection).await);
         let version =
             SpawnedProviderVersionReading::new(&executable.resolved_executable_path, report);
         let verification = match hooks {

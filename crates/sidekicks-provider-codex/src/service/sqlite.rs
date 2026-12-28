@@ -10,36 +10,85 @@ use sidekicks_platforms::{
     EntryIdentity, HeldFolder, PathRules, entry_identity, file_facts, resolve_path_against,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_std::file::run_on_blocking_thread;
 
+use super::home::{CodexHomeKind, CodexServiceKind};
 use super::process::CodexProcessLaunch;
 use super::supervisor::CodexService;
 use crate::config_read::{read_codex_config, read_codex_requirements};
 use crate::lifecycle::internal;
 use crate::transport::connection::CodexAppServerConnection;
 
-fn invalid() -> io::Error {
-    io::ErrorKind::InvalidData.into()
-}
+const STATE: &str = "state_5.sqlite";
+const GOALS: &str = "goals_1.sqlite";
 
-/// Only the process input relevant to Codex's database selection. A daemon
-/// rejoining a running service cannot use the next launch's login environment.
+/// The databases this process opened. A reconnect or config reload cannot
+/// retarget the process's thread store, including when the login changes.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Launch {
-    cwd: PathBuf,
-    override_path: Option<String>,
+    home: PathBuf,
+    state: EntryIdentity,
+    goals: EntryIdentity,
 }
 
 impl std::fmt::Debug for Launch {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Launch")
-            .field("has_override", &self.override_path.is_some())
+            .field("state", &self.state)
+            .field("goals", &self.goals)
             .finish_non_exhaustive()
     }
 }
 
 impl Launch {
+    fn read(home: PathBuf) -> io::Result<Self> {
+        let held = HeldFolder::open_stored(&home, &home)?;
+        let state = regular_file(&home.join(STATE))?;
+        let goals = regular_file(&home.join(GOALS))?;
+        held.require_named_entry(&home)?;
+        Ok(Self { home, state, goals })
+    }
+
+    /// Open the process's original thread index, refusing a replacement.
+    pub(crate) fn state<T>(
+        &self,
+        write: bool,
+        operation: impl FnOnce(&mut Connection) -> io::Result<T>,
+    ) -> io::Result<T> {
+        access(
+            &self.home,
+            Path::new(STATE),
+            Some(self.state),
+            write,
+            operation,
+        )
+    }
+
+    /// Open the process's original goals database, refusing a replacement.
+    pub(crate) fn goals<T>(
+        &self,
+        write: bool,
+        operation: impl FnOnce(&mut Connection) -> io::Result<T>,
+    ) -> io::Result<T> {
+        access(
+            &self.home,
+            Path::new(GOALS),
+            Some(self.goals),
+            write,
+            operation,
+        )
+    }
+}
+
+/// Only the effective environment of a newly launched account process.
+pub(super) struct Inputs {
+    cwd: PathBuf,
+    override_path: Option<String>,
+}
+
+impl Inputs {
     /// Capture the effective environment after composing the actual child.
     pub(super) fn of(process: &CodexProcessLaunch) -> Self {
         let rules = if process.distribution.is_some() {
@@ -68,14 +117,83 @@ impl Launch {
         }
         Ok(PathBuf::from(resolve_path_against(cwd, path)?))
     }
+
+    /// Resolve during the initial handshake, before handing over an account.
+    /// Failure leaves database operations unavailable for this process. Ordinary
+    /// service requests can still run without direct local database access.
+    pub(super) async fn bind(
+        self,
+        service: &CodexService,
+        connection: &CodexAppServerConnection,
+    ) -> Option<Launch> {
+        if service.kind() != CodexServiceKind::Account {
+            return None;
+        }
+        let selected = async {
+            let home = match configured_home(service, connection).await? {
+                Some(path) => path,
+                None => self.environment_home(service).map_err(internal)?,
+            };
+            run_on_blocking_thread(move || Launch::read(home))
+                .await
+                .map_err(internal)
+        };
+        match selected.await {
+            Ok(launch) => Some(launch),
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "Codex did not confirm its launch databases"
+                );
+                None
+            }
+        }
+    }
 }
 
-/// Resolve the selected process's state and goal databases. Rollout image
-/// storage always lives directly under the conversation home.
-pub(crate) async fn home(
+/// Refuse an unconfirmed launch or a replaced connection. Never reread
+/// mutable configuration to locate a running account's databases.
+pub(crate) fn bound(
     service: &CodexService,
     connection: &CodexAppServerConnection,
-) -> Result<PathBuf, DriverError> {
+) -> Result<Launch, DriverError> {
+    let selected = service.sqlite_launch().ok_or_else(|| internal(invalid()))?;
+    if !service.is_current_connection(connection) {
+        return Err(internal(invalid()));
+    }
+    Ok(selected)
+}
+
+/// The preview starts on a new empty folder with CODEX_SQLITE_HOME withheld.
+/// Require both files created by that startup under the held private home.
+/// A system setting or managed requirement can redirect even an empty home.
+pub(crate) async fn check_preview(
+    service: &CodexService,
+    connection: &CodexAppServerConnection,
+    expected: &Path,
+) -> Result<(), DriverError> {
+    if service.home().kind != CodexHomeKind::CapabilityRead
+        || service.home().codex_home != expected
+        || configured_home(service, connection)
+            .await?
+            .is_some_and(|path| path != expected)
+    {
+        return Err(internal(invalid()));
+    }
+    let home = expected.to_owned();
+    run_on_blocking_thread(move || Launch::read(home))
+        .await
+        .map_err(internal)?;
+    if !service.is_current_connection(connection) {
+        return Err(internal(invalid()));
+    }
+    Ok(())
+}
+
+async fn configured_home(
+    service: &CodexService,
+    connection: &CodexAppServerConnection,
+) -> Result<Option<PathBuf>, DriverError> {
     #[derive(Deserialize)]
     struct Config {
         #[serde(alias = "sqliteHome")]
@@ -89,12 +207,8 @@ pub(crate) async fn home(
         .config
         .sqlite_home;
     let guest = service.dependencies().guest.as_ref();
-    let launch = service.sqlite_launch().ok_or_else(|| internal(invalid()))?;
-    if !service.has_primary(connection) {
-        return Err(internal(invalid()));
-    }
     let Some(selected) = managed.or(configured) else {
-        return launch.environment_home(service).map_err(internal);
+        return Ok(None);
     };
     let path = if selected.starts_with("file:") {
         let uri = url::Url::parse(&selected).map_err(internal)?;
@@ -122,10 +236,10 @@ pub(crate) async fn home(
     if !path.to_str().is_some_and(|text| rules.is_absolute(text)) {
         return Err(internal(invalid()));
     }
-    Ok(match guest {
+    Ok(Some(match guest {
         Some(guest) => guest.host_path(&path),
         None => path,
-    })
+    }))
 }
 
 // Closing another handle can release SQLite's process-wide locks.
@@ -141,10 +255,19 @@ fn regular_file(path: &Path) -> io::Result<EntryIdentity> {
     Ok(entry.identity)
 }
 
-/// Hold the selected parent and recheck its single-link database before and after use.
-pub(crate) fn access<T>(
+/// Read images from CODEX_HOME, refusing a missing or replaced image database.
+pub(crate) fn images<T>(
+    home: &Path,
+    operation: impl FnOnce(&mut Connection) -> io::Result<T>,
+) -> io::Result<T> {
+    let path = Path::new("rollout-images").join("images_1.sqlite");
+    access(home, &path, None, false, operation)
+}
+
+fn access<T>(
     home: &Path,
     relative: &Path,
+    expected: Option<EntryIdentity>,
     write: bool,
     operation: impl FnOnce(&mut Connection) -> io::Result<T>,
 ) -> io::Result<T> {
@@ -165,6 +288,9 @@ pub(crate) fn access<T>(
         regular_file(&path)
     };
     let identity = identify()?;
+    if expected.is_some_and(|bound| bound != identity) {
+        return Err(invalid());
+    }
     let access = if write {
         OpenFlags::SQLITE_OPEN_READ_WRITE
     } else {
@@ -189,4 +315,8 @@ pub(crate) fn access<T>(
         return Err(invalid());
     }
     Ok(result)
+}
+
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidData.into()
 }
