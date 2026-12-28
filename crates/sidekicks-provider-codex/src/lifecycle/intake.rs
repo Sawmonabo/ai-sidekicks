@@ -500,10 +500,11 @@ impl CodexSessionIntake {
         )
         .await;
         if method == TURN_STARTED_METHOD
-            && read_codex_object::<TurnFrame>(params.get())
-                .and_then(|frame| frame.thread_id)
-                .is_some_and(|thread_id| thread_id == record.thread_id)
+            && let Some(start) = read_codex_object::<TurnFrame>(params.get())
+            && start.thread_id.as_deref() == Some(record.thread_id.as_str())
+            && let Some(turn) = start.turn
             && let Some(turn_id) = self.thread_turns.live_turn(&record.thread_id)
+            && turn.id.as_deref() == Some(turn_id)
         {
             let binding_id = record
                 .active_turn_run(turn_id)
@@ -517,7 +518,9 @@ impl CodexSessionIntake {
                     thread_id: record.thread_id.clone(),
                     turn_id: turn_id.to_owned(),
                     binding_id,
-                    account: record.provider_account_id.clone(),
+                    native_started_at_ms: turn
+                        .started_at
+                        .and_then(|seconds| seconds.checked_mul(1_000)),
                     started_at_ms: read_unix_time_ms(),
                     ended_at_ms: None,
                     memory: record.thread_settings.effective_auto_memory(),

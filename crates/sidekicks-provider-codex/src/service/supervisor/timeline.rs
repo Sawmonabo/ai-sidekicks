@@ -49,18 +49,27 @@ impl CodexAccountTimeline {
     /// The account proven for this event in Unix milliseconds. Zero means no date,
     /// so only a fixed account or a service with one known payer can identify it.
     pub(crate) fn account_at(&self, at_ms: u64) -> Option<ProviderAccountId> {
+        self.account_during(at_ms, at_ms)
+    }
+
+    /// One payer for the entire possible request interval, inclusive in Unix milliseconds.
+    /// An inverted interval gives no more evidence than an undated event.
+    pub(crate) fn account_during(&self, start_ms: u64, end_ms: u64) -> Option<ProviderAccountId> {
+        let start_ms = if start_ms <= end_ms { start_ms } else { 0 };
         match self {
             Self::Fixed(provider_account_id) => provider_account_id.clone(),
             Self::ApiKey(account) => Some(account.clone()),
             Self::Switching(timeline) => {
                 if let Some(login) = &timeline.joined_login
-                    && at_ms <= *login.get()?
+                    && start_ms <= *login.get()?
                 {
                     return None;
                 }
-                timeline
-                    .switching
-                    .carried_account_at(at_ms, timeline.joined_login.is_none())
+                timeline.switching.carried_account_during(
+                    start_ms,
+                    end_ms,
+                    timeline.joined_login.is_none(),
+                )
             }
         }
     }

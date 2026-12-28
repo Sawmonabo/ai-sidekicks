@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::bounded_queue::remember;
@@ -25,8 +24,8 @@ pub(crate) struct CodexSessionTurn {
     pub(crate) turn_id: String,
     /// The run binding or the session binding observed at the start, if available.
     pub(crate) binding_id: Option<RuntimeBindingId>,
-    /// The account attached to the session when the turn started.
-    pub(crate) account: ProviderAccountId,
+    /// Earliest possible start from Codex's whole Unix seconds, converted to milliseconds.
+    pub(crate) native_started_at_ms: Option<u64>,
     /// When the start was observed, in Unix milliseconds.
     pub(crate) started_at_ms: u64,
     /// When the turn ended or the next one began, in Unix milliseconds.

@@ -154,10 +154,16 @@ fn read_request(
     } = &request.charge
     {
         let turn = retained?;
+        // Codex forwards the review asynchronously. The parent turn's start and
+        // the file write bound the request, but neither identifies its payer alone.
+        let payer = charge
+            .accounts()
+            .account_during(turn.native_started_at_ms.unwrap_or(0), request.at_ms);
         if !*incomplete
+            && let Some(account) = &payer
             && !charge
                 .rollouts()
-                .review_seen(&turn, response_id, &request.model, counts)
+                .review_seen(thread, account, response_id, &request.model, counts)
         {
             return None;
         }
@@ -166,12 +172,7 @@ fn read_request(
             binding_id: turn.binding_id,
             is_fileless: true,
         };
-        return CodexExportedResponse::from_rollout(
-            thread,
-            request,
-            Some(placement),
-            Some(turn.account),
-        );
+        return CodexExportedResponse::from_rollout(thread, request, Some(placement), payer);
     }
     if parent_only && retained.is_none() {
         return None;

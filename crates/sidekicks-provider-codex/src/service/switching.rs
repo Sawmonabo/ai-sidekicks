@@ -338,13 +338,14 @@ impl CodexSwitchingAccount {
     }
 
     /// Read the current login and its changes together, in the same order as a hand.
-    pub(super) fn carried_account_at(
+    pub(super) fn carried_account_during(
         &self,
-        at_ms: u64,
+        start_ms: u64,
+        end_ms: u64,
         known_origin: bool,
     ) -> Option<ProviderAccountId> {
         let carried = lock(&self.carried);
-        lock(&self.switches).carried_at(at_ms, carried.as_ref(), known_origin)
+        lock(&self.switches).carried_during(start_ms, end_ms, carried.as_ref(), known_origin)
     }
 
     /// Whether the service was handed a plan login for this account, including a recent switch.
@@ -677,13 +678,14 @@ impl AccountSwitches {
 
     // Walk back to the request's interval. Earlier events need the same proof
     // as undated records, unavailable for a launch another daemon started.
-    fn carried_at(
+    fn carried_during(
         &self,
-        at_ms: u64,
+        start_ms: u64,
+        end_ms: u64,
         current: Option<&CarriedAccount>,
         known_origin: bool,
     ) -> Option<ProviderAccountId> {
-        if at_ms <= self.retained_since_ms {
+        if start_ms <= self.retained_since_ms {
             return if known_origin {
                 self.only_account.clone()
             } else {
@@ -691,13 +693,22 @@ impl AccountSwitches {
             };
         }
         let mut account = current.map(|login| &login.provider_account_id);
-        for (at, before) in self.changes.iter().rev() {
-            if *at < at_ms {
+        for (index, (at, before)) in self.changes.iter().enumerate().rev() {
+            if *at < start_ms {
                 break;
             }
             let prior = before.as_ref().map(|login| &login.account);
-            if *at > at_ms {
+            if *at > end_ms {
                 account = prior;
+            } else if start_ms != end_ms {
+                // Codex rounds the turn start down to whole seconds. On a fresh
+                // launch that span can include the first login, before which no
+                // request could run. A later missing login can be an unanswered hand.
+                if known_origin && self.retained_since_ms == 0 && index == 0 && prior.is_none() {
+                    break;
+                }
+                // Even a hand back leaves another payer or a gap in the window.
+                return None;
             } else if let Some(prior) = prior {
                 // An event and several changes can share one millisecond. Every
                 // possible paying account in that interval must agree.

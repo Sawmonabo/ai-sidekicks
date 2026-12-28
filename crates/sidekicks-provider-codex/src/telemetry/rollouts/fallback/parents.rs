@@ -18,7 +18,6 @@ use super::{
 use crate::telemetry::completed_response::CodexCompletedResponse;
 use crate::telemetry::exports::CODEX_EXPORT_INTERVAL;
 use crate::telemetry::placement::KEPT_RESPONSES;
-use crate::telemetry::placement::join::CodexSessionTurn;
 use crate::telemetry::rollouts::file::CodexRolloutFile;
 use crate::telemetry::sessionless_spend::CodexLaunchCharge;
 use crate::telemetry::sighting::sighting_counts;
@@ -166,7 +165,8 @@ impl CodexLaunchRollouts {
     /// Count each distinct completed review once against exports of this launch.
     pub(crate) fn review_seen(
         &self,
-        turn: &CodexSessionTurn,
+        parent: &str,
+        payer: &ProviderAccountId,
         id: &str,
         model: &str,
         counts: &UsageAxisCounts,
@@ -177,8 +177,8 @@ impl CodexLaunchRollouts {
         }
         let mut review = Review {
             id: id.to_owned(),
-            parent: turn.thread_id.clone(),
-            account: turn.account.clone(),
+            parent: parent.to_owned(),
+            account: payer.clone(),
             model: model.to_owned(),
             counts: sighting_counts(counts),
             consumed: false,
@@ -200,7 +200,7 @@ impl CodexLaunchRollouts {
             review.already_paid = true;
             review.consumed = true;
             tracing::warn!(
-                thread_id = turn.thread_id.as_str(),
+                thread_id = parent,
                 "a late Codex review may already be in lifetime spend and cannot be billed again"
             );
         }
@@ -248,10 +248,11 @@ impl CodexLaunchRollouts {
             let applies = match &origin {
                 AnonymousOrigin::Reviewer(thread) => thread == &parent.thread,
                 AnonymousOrigin::Shared => parent.thread == response.conversation_id,
-                AnonymousOrigin::Hidden => joins.turns().any(|turn| {
-                    turn.thread_id == parent.thread
-                        && Some(&turn.account) == response.provider_account_id.as_ref()
-                }),
+                // A switch can land while a tool is pending. Read every possible
+                // parent, then check the review's own payer before pairing.
+                AnonymousOrigin::Hidden => {
+                    joins.turns().any(|turn| turn.thread_id == parent.thread)
+                }
             };
             if applies {
                 found = true;

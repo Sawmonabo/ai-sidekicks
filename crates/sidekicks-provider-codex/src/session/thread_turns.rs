@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use sidekicks_provider::lenient_json::read_lenient;
 use tokio::time::Instant;
 
 use crate::app_server_protocol::{TURN_COMPLETED_METHOD, TURN_STARTED_METHOD};
@@ -31,6 +32,9 @@ pub(crate) struct TurnFrame {
 pub(crate) struct FrameTurn {
     /// The turn's id.
     pub(crate) id: Option<String>,
+    /// The native start in Unix seconds. A missing or invalid time leaves the turn usable.
+    #[serde(default, rename = "startedAt", deserialize_with = "read_lenient")]
+    pub(crate) started_at: Option<u64>,
 }
 
 /// The live turn of each thread a session's stream carries, and the turn each settled last.
