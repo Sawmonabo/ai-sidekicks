@@ -25,6 +25,10 @@ export interface SettingsControl {
   readonly hint?: string;
 }
 
+/** Controls whose rows always draw the named details. */
+export type SettingsControlWith<Details extends keyof SettingsControl> = SettingsControl &
+  Required<Pick<SettingsControl, Details>>;
+
 /**
  * Everything a settings page is handed.
  *

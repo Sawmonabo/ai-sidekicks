@@ -8,6 +8,7 @@ import type {
 import { canAddPasskey } from "../controls.js";
 import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import {
   callDaemon,
   unwrapDaemonReply,
@@ -24,7 +25,7 @@ export function usePasskeys(
   account: AccountSelection,
   head: string | null | undefined,
   changed: (() => void) | undefined,
-) {
+): PasskeyChanges {
   const selected = usePlatformBridge();
   const bridge = selected.desktop?.local ?? selected;
   const clock = useClock();
@@ -65,7 +66,7 @@ export function usePasskeys(
 }
 
 /** The browser has already verified every passkey addition on its device feed. */
-export function useWebPasskeys(settings: BrowserSettings, changed: () => void) {
+export function useWebPasskeys(settings: BrowserSettings, changed: () => void): PasskeyChanges {
   const value = settings.passkeys();
   return useChanges(
     value ? { kind: "loaded", value } : { kind: "not-loaded" },
@@ -79,12 +80,28 @@ export function useWebPasskeys(settings: BrowserSettings, changed: () => void) {
   );
 }
 
+interface PasskeyChanges {
+  readonly state: PushDrivenReadState<AccountPasskeyListResponse>;
+  readonly selected: Selection | undefined;
+  readonly removed: AccountPasskey | undefined;
+  readonly pending: boolean;
+  readonly canAdd: boolean;
+  readonly adding: boolean;
+  readonly addRefusal: ExtendedRefusal | undefined;
+  readonly refusal: ExtendedRefusal | undefined;
+  refresh(): void;
+  add(): void;
+  ask(key: AccountPasskey): void;
+  cancel(): void;
+  remove(): void;
+}
+
 function useChanges(
   state: PushDrivenReadState<AccountPasskeyListResponse>,
   refresh: () => void,
   remove: (selection: Selection) => Promise<DaemonReply<unknown>>,
   settings?: BrowserSettings,
-) {
+): PasskeyChanges {
   const [selected, select] = useState<Selection>();
   const [removed, report] = useState<AccountPasskey>();
   const edit = useRowEdit();

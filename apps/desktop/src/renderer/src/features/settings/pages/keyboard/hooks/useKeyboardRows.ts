@@ -3,10 +3,13 @@ import { useMemo } from "react";
 import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import { useKeybindingSnapshot } from "#renderer/registries/keybindings/hooks/useKeybindingSnapshot.js";
 import { keybindingOverrides } from "#renderer/registries/keybindings/overrides/store.js";
-import { composeKeybindingRows } from "../keybinding-map.js";
+import { composeKeybindingRows, type KeybindingRow } from "../keybinding-map.js";
 
 /** The effective shortcuts and the overrides shown by the Keyboard page and its reset action. */
-export function useKeyboardRows(enabled: boolean) {
+export function useKeyboardRows(enabled: boolean): {
+  readonly rows: readonly KeybindingRow[];
+  readonly changedRows: readonly KeybindingRow[];
+} {
   const snapshot = useKeybindingSnapshot(keybindingOverrides);
   const { overrides } = keybindingOverrides;
   return useMemo(() => {

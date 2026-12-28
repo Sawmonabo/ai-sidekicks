@@ -1,9 +1,17 @@
-import type { SettingsControl } from "../../types.js";
+import type { SettingsControl, SettingsControlWith } from "../../types.js";
 
 const SAVED_SITES = "Sites with saved data";
 
 /** The Browser page's search targets in display order. */
-export const BROWSER_CONTROLS = {
+export const BROWSER_CONTROLS: Readonly<{
+  rememberSiteData: SettingsControlWith<"hint">;
+  sites: SettingsControl;
+  clear: SettingsControlWith<"heading">;
+  browserToolsForAgents: SettingsControlWith<"hint">;
+  sandboxBackgroundBrowser: SettingsControlWith<"hint">;
+  fetch: SettingsControlWith<"heading">;
+  host: Required<SettingsControl>;
+}> = {
   rememberSiteData: {
     id: "remember-site-data",
     label: "Remember site data",
@@ -28,4 +36,4 @@ export const BROWSER_CONTROLS = {
     heading: "Self-hosted git hosts",
     hint: "Enables pull requests in Review for this host",
   },
-} as const satisfies Record<string, SettingsControl>;
+};

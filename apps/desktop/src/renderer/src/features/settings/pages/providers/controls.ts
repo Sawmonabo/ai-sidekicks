@@ -2,7 +2,7 @@ import type {
   CommandApprovalSettings,
   GitApprovalSettings,
 } from "@ai-sidekicks/contracts/machine/settings";
-import type { SettingsControl } from "../../types.js";
+import type { SettingsControl, SettingsControlWith } from "../../types.js";
 
 type YoloApproval = Exclude<keyof CommandApprovalSettings, "git" | "sharedShell">;
 
@@ -11,7 +11,9 @@ interface ApprovalSwitch<Member extends string> extends SettingsControl {
 }
 
 /** These machine settings appear once even when there are no saved accounts. */
-export const ACCOUNT_MAINTENANCE = {
+export const ACCOUNT_MAINTENANCE: Readonly<
+  Record<"fresh" | "start" | "wake", SettingsControlWith<"hint">>
+> = {
   fresh: {
     id: "keep-accounts-fresh",
     label: "Keep accounts fresh",
@@ -27,7 +29,7 @@ export const ACCOUNT_MAINTENANCE = {
     label: "Wake this computer for it",
     hint: "If a window resets while this computer sleeps, it starts at the reset instead of waiting until the next wake.",
   },
-} satisfies Record<string, SettingsControl>;
+};
 
 /** The controls apply to every provider on this machine. */
 export const COMMAND_APPROVALS: SettingsControl = {

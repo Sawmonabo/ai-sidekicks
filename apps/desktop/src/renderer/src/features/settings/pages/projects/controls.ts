@@ -1,12 +1,24 @@
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
+import type { DistroName } from "@ai-sidekicks/contracts/place";
 import { lastProjectListing, type ProjectListState } from "#renderer/store/projects/list.js";
-import type { SettingsControl } from "../../types.js";
+import type { SettingsControl, SettingsControlWith } from "../../types.js";
+
+const DELETE_LABEL = "Delete";
+const REMOVE_LABEL = "Remove";
 
 /** The controls inside an attached project's disclosure. */
-export type ActiveProjectControls = Extract<
-  ReturnType<typeof projectControls>,
-  { kind: "active" }
->["controls"];
+export type ActiveProjectControls = Readonly<{
+  setup: Required<SettingsControl> & { readonly id: ProjectListEntry["projectId"] };
+  files: SettingsControlWith<"heading">;
+  commands: SettingsControlWith<"heading">;
+  timeout: SettingsControlWith<"heading">;
+  environment: Required<SettingsControl>;
+  branch: SettingsControlWith<"heading">;
+  rename: SettingsControlWith<"heading">;
+  editor: SettingsControlWith<"heading">;
+  archive: SettingsControlWith<"heading">;
+  remove: RemovalControl<typeof DELETE_LABEL>;
+}>;
 
 /** The findable rows above the projects attached to this computer. */
 export const PROJECT_CONTROLS: Readonly<
@@ -35,7 +47,11 @@ export const PROJECT_CONTROLS: Readonly<
 };
 
 /** Projects and search use the same attachments and section order. */
-export function settingsProjectRows(state: ProjectListState) {
+export function settingsProjectRows(state: ProjectListState): {
+  readonly entries: readonly ProjectListEntry[];
+  readonly active: readonly ProjectListEntry[];
+  readonly archived: readonly ProjectListEntry[];
+} {
   const entries =
     lastProjectListing(state)?.filter((project) => project.repoMountId !== null) ?? [];
   return {
@@ -46,20 +62,27 @@ export function settingsProjectRows(state: ProjectListState) {
 }
 
 /** Only the project name appears in search. Its stable id addresses each field. */
-export function projectControls(project: ProjectListEntry) {
+export function projectControls(project: ProjectListEntry):
+  | {
+      readonly kind: "removed";
+      readonly distro: DistroName;
+      readonly controls: { readonly remove: RemovalControl<typeof REMOVE_LABEL> };
+    }
+  | { readonly kind: "archived"; readonly controls: Pick<ActiveProjectControls, "archive"> }
+  | { readonly kind: "active"; readonly controls: ActiveProjectControls } {
   const { projectId, name: heading, place } = project;
   if (project.isDistributionRemoved && typeof place === "object") {
     return {
       kind: "removed",
       distro: place.distro,
-      controls: { remove: { id: `remove-${projectId}`, label: "Remove", heading } },
-    } as const;
+      controls: { remove: { id: `remove-${projectId}`, label: REMOVE_LABEL, heading } },
+    };
   }
   if (project.state === "archived") {
     return {
       kind: "archived",
       controls: { archive: { id: `unarchive-${projectId}`, label: "Unarchive", heading } },
-    } as const;
+    };
   }
   const setup = {
     id: projectId,
@@ -89,9 +112,9 @@ export function projectControls(project: ProjectListEntry) {
       rename: { id: `rename-${projectId}`, label: "Rename", heading },
       editor: { id: `editor-${projectId}`, label: "Open in editor", heading },
       archive: { id: `archive-${projectId}`, label: "Archive", heading },
-      remove: { id: `delete-${projectId}`, label: "Delete", heading },
+      remove: { id: `delete-${projectId}`, label: DELETE_LABEL, heading },
     },
-  } as const;
+  };
 }
 
 /** Include only actions that an attached row can draw in its current state. */
@@ -108,3 +131,7 @@ export function projectControlList(
     );
   });
 }
+
+type RemovalControl<Label extends string> = SettingsControlWith<"heading"> & {
+  readonly label: Label;
+};

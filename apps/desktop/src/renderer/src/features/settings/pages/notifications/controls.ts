@@ -1,9 +1,10 @@
 import {
   NOTIFICATION_KINDS,
+  type NotificationKind,
   type NotificationKindSwitches,
 } from "@ai-sidekicks/contracts/machine/settings";
 import { WAITING_ON_YOU_WORDS } from "#renderer/lib/conversation-status.js";
-import type { SettingsControl } from "../../types.js";
+import type { SettingsControl, SettingsControlWith } from "../../types.js";
 
 const WEB_HEADING = "Send to a web address";
 const EMAIL_HEADING = "Email me what I have not seen";
@@ -87,7 +88,7 @@ export const NOTIFICATION_CONTROLS: Readonly<
   emailDigest: {
     id: "email-digest",
     label: EMAIL_HEADING,
-    hint: deliveryHint("At most one email per period for unseen alerts"),
+    hint: deliveryHint("At most one email per period for pending requests and unseen alerts"),
   },
   sendTo: { id: "send-to", label: "Send to", heading: EMAIL_HEADING },
   mailServer: { id: "mail-server", label: "Mail server", heading: EMAIL_HEADING },
@@ -115,13 +116,17 @@ export const DEVICE_NOTIFICATION_KEYWORDS: readonly string[] = [
   "do not disturb",
 ];
 
+/** The local switches in a browser belong to this device. */
 export const DEVICE_HEADING = "On this device";
+/** Only the device's own switches appear in browser search. */
 export const WEB_NOTIFICATION_CONTROLS: readonly SettingsControl[] = (
   ["appIconCount", "notifyOutsideApp", ...NOTIFICATION_KINDS] as const
 ).map((field) => ({ ...NOTIFICATION_CONTROLS[field], heading: DEVICE_HEADING }));
 
 /** The web address has a second set of delivery switches with the same visible names. */
-export const WEB_MOMENTS = NOTIFICATION_KINDS.map((kind) => {
+export const WEB_MOMENTS: readonly (SettingsControlWith<"heading"> & {
+  readonly kind: NotificationKind;
+})[] = NOTIFICATION_KINDS.map((kind) => {
   const { id, label } = NOTIFICATION_CONTROLS[kind];
   return { kind, id: `web-${id}`, label, heading: WEB_HEADING };
 });

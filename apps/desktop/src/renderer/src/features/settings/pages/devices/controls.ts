@@ -3,10 +3,17 @@ import type { MachineEntry } from "@ai-sidekicks/contracts/device";
 import { formatWireString } from "#renderer/lib/wire/figures.js";
 import { machineName } from "#renderer/services/platform/hooks/useMachineName.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import type { SettingsControl } from "../../types.js";
+import type { SettingsControl, SettingsControlWith } from "../../types.js";
 
 /** Search targets for the hosted account on this computer. */
-export const DEVICES_CONTROLS = {
+export const DEVICES_CONTROLS: Readonly<{
+  relay: SettingsControl;
+  signIn: SettingsControlWith<"hint">;
+  remote: SettingsControlWith<"hint">;
+  link: SettingsControl;
+  passkeys: SettingsControlWith<"hint">;
+  ports: SettingsControl;
+}> = {
   relay: { id: "relay-address", label: "Relay address" },
   signIn: { id: "sign-in", label: "Sign in", hint: "Sign in to see the account's devices" },
   remote: {
@@ -17,10 +24,12 @@ export const DEVICES_CONTROLS = {
   link: { id: "link", label: "Link a device" },
   passkeys: { id: "passkeys", label: "Passkeys", hint: "Remove a passkey" },
   ports: { id: "shared-ports", label: "Share a port" },
-} satisfies Record<string, SettingsControl>;
+};
 
-export const ADD_PASSKEY = { id: "add-passkey", label: "Add a passkey" } satisfies SettingsControl;
+/** The browser's passkey registration action. */
+export const ADD_PASSKEY: SettingsControl = { id: "add-passkey", label: "Add a passkey" };
 
+/** Search exposes the controls available on the selected device. */
 export function deviceControlList(bridge: PlatformBridge): readonly SettingsControl[] {
   const awake = deviceAwakeControl(bridge);
   if (!bridge.web) return [...Object.values(DEVICES_CONTROLS), awake];
@@ -35,6 +44,7 @@ export function deviceControlList(bridge: PlatformBridge): readonly SettingsCont
   ];
 }
 
+/** Registration needs the browser's credential creation parser. */
 export function canAddPasskey(): boolean {
   return (
     typeof PublicKeyCredential !== "undefined" &&
@@ -43,7 +53,7 @@ export function canAddPasskey(): boolean {
 }
 
 /** Search and the row name the same computer, even on a phone. */
-export function deviceAwakeControl(bridge: PlatformBridge) {
+export function deviceAwakeControl(bridge: PlatformBridge): SettingsControlWith<"hint"> {
   const target = bridge.web
     ? machineName(bridge.web, bridge.web.machine.machineId, "the selected computer")
     : `this ${bridge.app.hostWords.device}`;
@@ -51,11 +61,15 @@ export function deviceAwakeControl(bridge: PlatformBridge) {
 }
 
 /** A linked computer's own name distinguishes its switch from every other card's. */
-export function linkedAwakeControl(machine: MachineEntry) {
+export function linkedAwakeControl(machine: MachineEntry): SettingsControlWith<"hint"> {
   return awakeControl(formatWireString(machine.name), machine.machineId);
 }
 
-export function remoteOffControl(account: WebAccount | undefined, id: string) {
+/** A link addresses the access switch for one computer. */
+export function remoteOffControl(
+  account: WebAccount | undefined,
+  id: string,
+): SettingsControlWith<"hint"> {
   const { remote } = DEVICES_CONTROLS;
   return {
     ...remote,
@@ -66,10 +80,10 @@ export function remoteOffControl(account: WebAccount | undefined, id: string) {
   };
 }
 
-function awakeControl(target: string, id?: string) {
+function awakeControl(target: string, id?: string): SettingsControlWith<"hint"> {
   return {
     id: id === undefined ? "keep-awake-for-devices" : `keep-awake-for-devices-${id}`,
     label: `Keep ${target} awake for other devices`,
     hint: "Only while it is plugged in. Closing the lid still puts it to sleep.",
-  } satisfies SettingsControl;
+  };
 }

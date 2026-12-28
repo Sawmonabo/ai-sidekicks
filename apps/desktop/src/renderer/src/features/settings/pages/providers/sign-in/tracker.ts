@@ -3,7 +3,7 @@ import type { ProviderAccountSignInRequest } from "@ai-sidekicks/contracts/provi
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { Emitter } from "#renderer/lib/emitter.js";
-import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
+import { refuse, type NarrowedRefusal, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type {
   ProviderSignInCodeRequest,
   ProviderSignInCompletion,
@@ -19,10 +19,12 @@ import {
   type ProviderSignInStartOutcome,
 } from "./flow.js";
 
+const START_LIMIT_CODE = "sign-in-start-limit";
+
 /** A new start needs room to correlate its reply and any earlier notifications. */
-export const SIGN_IN_START_LIMIT = refuse(
+export const SIGN_IN_START_LIMIT: NarrowedRefusal<typeof START_LIMIT_CODE> = refuse(
   "provider-account-sign-in",
-  "sign-in-start-limit",
+  START_LIMIT_CODE,
   "Wait for a sign-in request to finish",
 );
 

@@ -1,13 +1,24 @@
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { readPort } from "#renderer/lib/port.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { useState } from "react";
 
 import { useWorkflowListener } from "#renderer/services/daemon/hooks/useWorkflowListener.js";
 import { useRuntimeSetting, type RuntimeConfig } from "./useRuntimeResource.js";
 
 /** Keep the field's draft and refusal local. Read the actual bind after a successful save. */
-export function useWorkflowPort(config: RuntimeConfig) {
+export function useWorkflowPort(config: RuntimeConfig): {
+  readonly status: ReturnType<typeof useWorkflowListener>;
+  readonly disabled: boolean;
+  readonly failure: Refusal | undefined;
+  readonly retrySave: (() => void) | undefined;
+  readonly isInvalid: boolean;
+  readonly draft: string | undefined;
+  readonly value: string | number;
+  edit(value?: string): void;
+  commit(field: HTMLInputElement): void;
+} {
   const owner = useOwnerWindow();
   const [revision, setRevision] = useState(0);
   const [draft, setDraft] = useState<string>();

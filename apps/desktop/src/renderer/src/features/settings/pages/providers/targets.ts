@@ -6,12 +6,15 @@ import type {
   ProviderAccountId,
   ProviderAccount,
 } from "@ai-sidekicks/contracts/provider/account/record";
-import type { ProviderRow } from "@ai-sidekicks/contracts/provider/declaration";
+import type {
+  ProviderRow,
+  ProviderSettingControl,
+} from "@ai-sidekicks/contracts/provider/declaration";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import { listedAccountRegistry } from "#renderer/store/provider-accounts/fold.js";
 import { commandControlId, renewalControlId, voiceControlId } from "#renderer/routing/readers.js";
-import type { SettingsControl } from "../../types.js";
+import type { SettingsControl, SettingsControlWith } from "../../types.js";
 import { hasPastedCredential } from "./account-readout.js";
 import { placeName } from "#renderer/lib/place.js";
 import { installationState, installationWords } from "./command/place.js";
@@ -19,7 +22,16 @@ import type { VoiceKind } from "@ai-sidekicks/contracts/voice";
 import { readinessForProvider } from "./quota-rows.js";
 
 /** Settings shared by the section's controls and the search index. */
-export function sectionControls(section: ProviderSection) {
+export function sectionControls(section: ProviderSection): Readonly<{
+  available: SettingsControlWith<"heading">;
+  settings: SettingsControlWith<"heading">;
+  parallel: Required<SettingsControl>;
+  depth: Required<SettingsControl>;
+  compact: Required<SettingsControl>;
+  rules: SettingsControlWith<"heading">;
+  standing: SettingsControlWith<"heading">;
+  protected: Required<SettingsControl>;
+}> {
   const { provider, name, autoCompactPercent } = section;
   const state = installationState(section);
   const reason =
@@ -89,7 +101,12 @@ export function commandControl(
 }
 
 /** The installation-specific rows have one destination for each switch. */
-export function declaredPlaces(row: ProviderRow) {
+export function declaredPlaces(
+  row: ProviderRow,
+):
+  | Extract<ProviderRow, { kind: "action" }>["places"]
+  | Extract<ProviderSettingControl, { control: "switch" }>["places"]
+  | undefined {
   if (row.kind === "action") return row.places;
   if (row.kind === "setting" && row.control.control === "switch") return row.control.places;
   return undefined;
@@ -110,7 +127,7 @@ export function declaredControl(
 }
 
 /** The language and voice choices explain which provider uses each setting. */
-export function voiceControl(section: ProviderSection, kind: VoiceKind) {
+export function voiceControl(section: ProviderSection, kind: VoiceKind): Required<SettingsControl> {
   return {
     id: voiceControlId(kind, section.provider),
     label: kind === "call" ? "Speaking voice" : "Dictation language",
@@ -123,7 +140,7 @@ export function voiceControl(section: ProviderSection, kind: VoiceKind) {
 }
 
 /** The initial action opens the import preview. */
-export function importControl(provider: ProviderId, heading: string) {
+export function importControl(provider: ProviderId, heading: string): Required<SettingsControl> {
   return {
     id: `import-${provider}`,
     heading,
@@ -146,7 +163,10 @@ export function renewalControl(
   account: ProviderAccount,
   readiness: ProviderReadiness | undefined,
   refused?: ProviderCredentialRemedy,
-) {
+): SettingsControl & {
+  readonly kind: ProviderCredentialRemedy["kind"];
+  readonly offered: boolean;
+} {
   const providerRemedy =
     readiness?.resolvedAccountId === account.accountId && readiness.state !== "authenticated"
       ? readiness.remedy.kind
@@ -191,7 +211,14 @@ export function tokenControl(provider: ProviderId, heading: string): SettingsCon
 }
 
 /** The account's id remains stable when its displayed name changes. */
-export function accountControls(id: ProviderAccountId) {
+export function accountControls(
+  id: ProviderAccountId,
+): Readonly<
+  Record<
+    "settings" | "check" | "makeDefault" | "billing" | "rename" | "signOut" | "remove",
+    SettingsControl
+  >
+> {
   return {
     settings: { id: `account-settings-${id}`, label: "Account settings" },
     check: { id: `check-${id}`, label: "Check now" },
@@ -204,7 +231,10 @@ export function accountControls(id: ProviderAccountId) {
 }
 
 /** A memory import names the provider whose terminal memories are available. */
-export function memoryControl(account: ProviderAccount, providerName: string) {
+export function memoryControl(
+  account: ProviderAccount,
+  providerName: string,
+): SettingsControl | undefined {
   if (account.memoryImport !== null && account.memoryImport.outcome !== "unassigned")
     return undefined;
   const label =
@@ -215,7 +245,10 @@ export function memoryControl(account: ProviderAccount, providerName: string) {
 }
 
 /** A provider offers redemption only on the kind of login it supports. */
-export function resetControl(section: ProviderSection, account: ProviderAccount) {
+export function resetControl(
+  section: ProviderSection,
+  account: ProviderAccount,
+): SettingsControl | undefined {
   if (
     section.resetAuthMode === undefined ||
     account.healthState !== "authenticated" ||

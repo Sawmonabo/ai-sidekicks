@@ -12,9 +12,16 @@ export const SETTINGS_CONTROL_ATTRIBUTE = "data-settings-control";
 export const SETTINGS_FOCUS_SELF_ATTRIBUTE = "data-settings-focus-self";
 
 /** The attribute to spread on the element a page draws for a search or link destination. */
-export function settingsControlAnchor(control: SettingsControl, focus?: "self") {
+export function settingsControlAnchor(
+  control: SettingsControl,
+  focus?: "self",
+): {
+  readonly [SETTINGS_CONTROL_ATTRIBUTE]: SettingsControl["id"];
+  readonly [SETTINGS_FOCUS_SELF_ATTRIBUTE]?: "";
+  readonly tabIndex?: -1;
+} {
   return {
     [SETTINGS_CONTROL_ATTRIBUTE]: control.id,
-    ...(focus === "self" ? { [SETTINGS_FOCUS_SELF_ATTRIBUTE]: "", tabIndex: -1 } : {}),
+    ...(focus === "self" ? ({ [SETTINGS_FOCUS_SELF_ATTRIBUTE]: "", tabIndex: -1 } as const) : {}),
   };
 }

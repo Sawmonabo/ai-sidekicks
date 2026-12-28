@@ -1,5 +1,6 @@
 import { useState } from "react";
 
+import type { InlineRefusalProps } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useGenerationLatch } from "#renderer/hooks/useGenerationLatch.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
@@ -40,18 +41,18 @@ export function useRuntimeConfig(): RuntimeConfig {
 export function useRuntimeSetting<Field extends keyof DaemonConfig>(
   config: RuntimeConfig,
   field: Field,
-) {
-  type Change = Extract<DaemonConfigUpdateRequest, Record<Field, unknown>>;
+): {
+  readonly save: (change: SettingChange<Field>) => Promise<boolean>;
+  readonly failure: SettingFailure<Field> | undefined;
+  readonly discardRefusal: (() => void) | undefined;
+  readonly refusal: InlineRefusalProps | undefined;
+} {
   const saved = config.value?.[field];
-  const [failure, setFailure] = useState<{
-    saved: typeof saved;
-    change: Change;
-    refusal: Refusal;
-  }>();
+  const [failure, setFailure] = useState<SettingFailure<Field>>();
   // Another control's save returns the full config, possibly with a newer value here.
   if (failure && failure.saved !== saved) setFailure(undefined);
 
-  async function save(change: Change): Promise<boolean> {
+  async function save(change: SettingChange<Field>): Promise<boolean> {
     const accepted = await config.save(change, (refusal) => {
       setFailure({ saved, change, refusal });
     });
@@ -83,6 +84,17 @@ export function usePackageCache(): RuntimeResource<
     (signal) => callDaemon(bridge, "daemon.packageCache.list", {}, { signal }),
     (cache) => callDaemon(bridge, "daemon.packageCache.clear", { cache }),
   );
+}
+
+type SettingChange<Field extends keyof DaemonConfig> = Extract<
+  DaemonConfigUpdateRequest,
+  Record<Field, unknown>
+>;
+
+interface SettingFailure<Field extends keyof DaemonConfig> {
+  readonly saved: DaemonConfig[Field] | undefined;
+  readonly change: SettingChange<Field>;
+  readonly refusal: Refusal;
 }
 
 function useRuntimeResource<Reading, Change>(

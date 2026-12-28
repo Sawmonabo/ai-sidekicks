@@ -1,6 +1,7 @@
 import type { PackageCacheClearTarget } from "@ai-sidekicks/contracts/daemon/config";
+import type { DaemonWire } from "#shared/preload-api.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import type { SettingsControl } from "../../types.js";
+import type { SettingsControl, SettingsControlWith } from "../../types.js";
 
 const CACHE_HEADING = "Package cache";
 const OPERATIONS_HEADING = "Restart or stop it";
@@ -9,7 +10,10 @@ const OPERATIONS_HEADING = "Restart or stop it";
 export const RUNNING_WORK_STOPS = "Running work stops";
 
 /** Each cache has its own confirmation and an address for the initial button only. */
-export const CACHE_CHOICES = [
+export const CACHE_CHOICES: readonly (SettingsControlWith<"heading"> & {
+  readonly cache: PackageCacheClearTarget;
+  readonly question: string;
+})[] = [
   {
     cache: "bun",
     id: "clear-bun-cache",
@@ -31,10 +35,7 @@ export const CACHE_CHOICES = [
     label: "Clear all caches",
     question: "Clear both package caches?",
   },
-] as const satisfies readonly (SettingsControl & {
-  cache: PackageCacheClearTarget;
-  question: string;
-})[];
+];
 
 /** Searchable Runtime controls in page order. */
 export const RUNTIME_CONTROLS: Readonly<
@@ -124,14 +125,24 @@ export const RUNTIME_CONTROLS: Readonly<
 };
 
 /** A link can read service status even without that computer's supervisor. */
-export function supervisorControls(daemon: PlatformBridge["daemon"]) {
+export function supervisorControls(daemon: PlatformBridge["daemon"]):
+  | {
+      readonly stop: DaemonWire["requestStop"];
+      readonly restart: DaemonWire["requestRestart"];
+    }
+  | undefined {
   return daemon.requestStop && daemon.requestRestart
     ? { stop: daemon.requestStop, restart: daemon.requestRestart }
     : undefined;
 }
 
 /** Restore stops the service, so it requires the install's offline backup reader too. */
-export function backupRecovery(daemon: PlatformBridge["daemon"]) {
+export function backupRecovery(daemon: PlatformBridge["daemon"]):
+  | {
+      readonly restore: DaemonWire["requestRestore"];
+      readonly read: DaemonWire["readBackups"];
+    }
+  | undefined {
   return daemon.requestRestore && daemon.readBackups
     ? { restore: daemon.requestRestore, read: daemon.readBackups }
     : undefined;
