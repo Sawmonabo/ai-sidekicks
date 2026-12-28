@@ -2,14 +2,14 @@
 
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import {
+  CYCLE_SCHEME,
   THEME_GROUNDS,
-  type AppearanceChoice,
+  type AppearanceChange,
   type AppearanceState,
   type PaintedAppearance,
 } from "#shared/appearance.js";
 import type { SchemePreference } from "#shared/color-scheme.js";
 import type { PreloadApi, Unsubscribe } from "#shared/preload-api.js";
-import { nextSchemePreference } from "#renderer/styles/tokens.js";
 
 /** The `window` members the client speaks. */
 export type AppearanceMembers = Pick<PreloadApi["window"], "setAppearance" | "subscribeAppearance">;
@@ -24,7 +24,6 @@ export class AppearanceClient {
   /** Keep main's actual deliveries separate from the width shown during a drag. */
   #painted: PaintedAppearance | undefined;
   #preview: { transcriptWidth: number } | undefined;
-  #pendingScheme: { scheme: SchemePreference } | undefined;
   #isClosed = false;
 
   /** Starts hearing what main paints; `close` stops it. */
@@ -32,7 +31,6 @@ export class AppearanceClient {
     this.#members = members;
     this.#stopHearing = members.subscribeAppearance((painted) => {
       this.#painted = painted;
-      this.#pendingScheme = undefined;
       for (const waiting of this.#waitingForFirstDelivery) {
         waiting.resolve(painted);
       }
@@ -73,19 +71,11 @@ export class AppearanceClient {
     };
   }
 
-  /** Only explicit edits travel to the writer. A failed save rejects the call. */
-  public async choose(change: Partial<AppearanceChoice>): Promise<void> {
+  /** Only the requested edit travels to the writer. A failed save rejects the call. */
+  public async choose(change: AppearanceChange): Promise<void> {
     const painted = this.#painted ?? (await this.#current());
-    const pending = change.scheme === undefined ? undefined : { scheme: change.scheme };
-    if (pending) this.#pendingScheme = pending;
-    try {
-      await this.#members.setAppearance(
-        change,
-        THEME_GROUNDS[change.theme ?? painted.record.theme],
-      );
-    } finally {
-      if (this.#pendingScheme === pending) this.#pendingScheme = undefined;
-    }
+    const theme = change === CYCLE_SCHEME ? undefined : change.theme;
+    await this.#members.setAppearance(change, THEME_GROUNDS[theme ?? painted.record.theme]);
   }
 
   /** Main publishes a failed scheme save on the applied record, even for the View menu. */
@@ -93,17 +83,9 @@ export class AppearanceClient {
     this.choose({ scheme }).catch(recordRejectedScheme);
   }
 
-  /** Asks main for the scheme after the one in force, in the cycle a person steps through. */
+  /** The writer knows which scheme is active even if a previous push is still on its way. */
   public chooseNextScheme(): void {
-    if (!this.#painted) {
-      this.#current()
-        .then(() => this.chooseNextScheme())
-        .catch(recordRejectedScheme);
-      return;
-    }
-    // A second press can precede main's first push. A View menu push takes precedence.
-    const scheme = this.#pendingScheme?.scheme ?? this.#painted.record.scheme;
-    this.chooseScheme(nextSchemePreference(scheme));
+    this.choose(CYCLE_SCHEME).catch(recordRejectedScheme);
   }
 
   /** Whether `close` has run; a closed client hears nothing more and is not reopened. */

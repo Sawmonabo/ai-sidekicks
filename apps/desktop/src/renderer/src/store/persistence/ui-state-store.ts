@@ -58,9 +58,7 @@ import {
 } from "./value-classes.js";
 
 /** The outcome of a write. A refusal is a value, not an exception. */
-export type PersistenceWriteResult =
-  | { readonly outcome: "written" }
-  | { readonly outcome: "refused"; readonly refusal: PersistenceRefusal };
+export type PersistenceWriteResult = { readonly outcome: "written" } | RefusedWrite;
 
 /** Options for a `UiStateStore`; `adapter` is the only required member. */
 export interface UiStateStoreOptions {
@@ -185,6 +183,11 @@ export class UiStateStore {
     }
   }
 
+  /** Whether this store can save across launches, without requesting a quota estimate. */
+  public async isDurable(): Promise<boolean> {
+    return (await this.#adapterReady).durable;
+  }
+
   /** What the store reports about itself. Refreshes the quota gauge. */
   public async health(): Promise<PersistenceHealth> {
     const adapter = await this.#adapterReady;
@@ -288,10 +291,8 @@ export class UiStateStore {
     try {
       await this.#trimIfOverCap();
     } catch (trimFailure) {
-      // The record may already be durable, and this arm says "refused" anyway: a store that
-      // could not finish validate, persist, trim reports a refusal the person can count rather
-      // than a success that hides a failing store.
-      return this.#refuseAdapterFailure(trimFailure, site);
+      // Preserve the store refusal and its health count without losing the write outcome.
+      return { ...this.#refuseAdapterFailure(trimFailure, site), wasWritten: true };
     }
     return { outcome: "written" };
   }
@@ -308,7 +309,7 @@ export class UiStateStore {
     });
   }
 
-  #refuse(refusal: PersistenceRefusal, site: string): PersistenceWriteResult {
+  #refuse(refusal: PersistenceRefusal, site: string): RefusedWrite {
     this.#health.recordRefusal(refusal, site);
     return { outcome: "refused", refusal };
   }
@@ -322,7 +323,7 @@ export class UiStateStore {
    * message as the detail. Rethrowing it would reject a promise callers handle only on its
    * fulfilled arm, and a shipped window reports no unhandled rejection.
    */
-  #refuseAdapterFailure(error: unknown, site: string): PersistenceWriteResult {
+  #refuseAdapterFailure(error: unknown, site: string): RefusedWrite {
     if (error instanceof PersistenceAdapterError) {
       return this.#refuse(error.refusal, site);
     }
@@ -349,6 +350,13 @@ export class UiStateStore {
     const summaries = await (await this.#adapterReady).summarizePartitions();
     return summaries.filter((summary) => summary.partition !== PERSISTENCE_GLOBAL_PARTITION).length;
   }
+}
+
+interface RefusedWrite {
+  readonly outcome: "refused";
+  readonly refusal: PersistenceRefusal;
+  /** Only the trim after the adapter accepted the record failed. */
+  readonly wasWritten?: true;
 }
 
 function describeThrownValue(error: unknown): string {

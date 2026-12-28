@@ -6,7 +6,12 @@ import {
   type MachineSettings,
   type MachineSettingsReading,
 } from "@ai-sidekicks/contracts/machine/settings";
-import { AppearanceState, DEFAULT_APPEARANCE_RECORD, THEME_GROUNDS } from "#shared/appearance.js";
+import {
+  AppearanceState,
+  DEFAULT_APPEARANCE_RECORD,
+  THEME_GROUNDS,
+  type AppearanceRecord,
+} from "#shared/appearance.js";
 import { isAppearanceChoice, isKeyboardMap } from "#shared/device-preferences.js";
 import type { PreloadApi } from "#shared/preload-api.js";
 import { isWireRecord } from "#renderer/lib/wire/record.js";
@@ -57,23 +62,23 @@ export class DevicePreferences {
 
   /** Read the device before the first frame. The verified machine list checks any saved id. */
   async load(): Promise<string | undefined> {
-    const [last, appearance, reader, crashes] = await Promise.all(
-      [this.#lastKey, "appearance", "screenReaderMode", "keepCrashReports"].map((key) =>
-        this.#store.readGlobal(key),
-      ),
-    );
-    const choice = appearance?.value;
-    const record = isAppearanceChoice(choice)
-      ? { ...choice, grounds: THEME_GROUNDS[choice.theme] }
-      : DEFAULT_APPEARANCE_RECORD;
+    const [last, record, reader, crashes] = await Promise.all([
+      this.#store.readGlobal(this.#lastKey),
+      this.#readAppearance(),
+      this.#store.readGlobal("screenReaderMode"),
+      this.#store.readGlobal("keepCrashReports"),
+    ]);
     this.#appearance = localAppearanceMembers(
-      new AppearanceState(
-        { record },
-        {
-          write: ({ grounds: _grounds, ...saved }) =>
-            this.#write("appearance", "appearance", saved),
-        },
-      ),
+      new AppearanceState(record && { record }, {
+        // Every tab uses the same device record, including after a machine handover.
+        withLatest: (save) =>
+          navigator.locks.request("sidekicks-device-appearance", async () => {
+            const current = await this.#readAppearance();
+            if (!current) throw new Error("This browser could not read the saved appearance.");
+            return save(current);
+          }),
+        write: ({ grounds: _grounds, ...saved }) => this.#write("appearance", "appearance", saved),
+      }),
     );
     const mode = reader?.value;
     if (isWireRecord(mode) && typeof mode["enabled"] === "boolean")
@@ -154,9 +159,20 @@ export class DevicePreferences {
     void this.#store.close();
   }
 
+  async #readAppearance(): Promise<AppearanceRecord | undefined> {
+    if (!(await this.#store.isDurable())) return undefined;
+    const reply = await this.#store.readGlobalOutcome("appearance");
+    if (reply.outcome === "failed") return undefined;
+    if (reply.outcome === "absent") return DEFAULT_APPEARANCE_RECORD;
+    const choice = reply.record.value;
+    return isAppearanceChoice(choice)
+      ? { ...choice, grounds: THEME_GROUNDS[choice.theme] }
+      : undefined;
+  }
+
   async #write(key: string, kind: PersistedValueClass, value: PersistableValue): Promise<void> {
     const result = await this.#store.writeGlobal(key, kind, value);
-    if (result.outcome === "refused")
+    if (result.outcome === "refused" && !(kind === "appearance" && result.wasWritten))
       throw new Error("This browser could not save the preference.");
   }
 }

@@ -91,8 +91,24 @@ export type AppearanceChoice = Pick<
   "theme" | "scheme" | "textSize" | "transcriptWidth"
 >;
 
+/** Advance from the owner's active scheme even when a window has not heard the last press. */
+export const CYCLE_SCHEME = "cycleScheme";
+
+/** A choice changes specific fields or advances the active scheme by one step. */
+export type AppearanceChange = Partial<AppearanceChoice> | typeof CYCLE_SCHEME;
+
+const NEXT_SCHEME_PREFERENCE: Readonly<Record<SchemePreference, SchemePreference>> = {
+  [SYSTEM_SCHEME_PREFERENCE]: "dark",
+  dark: "light",
+  light: SYSTEM_SCHEME_PREFERENCE,
+};
+
 interface AppearanceStorage {
   readonly write: (record: AppearanceRecord) => Promise<void>;
+  /** When several writers share the record, hold exclusive access from read through save. */
+  readonly withLatest?: (
+    save: (current: AppearanceRecord) => Promise<AppearanceRecord>,
+  ) => Promise<AppearanceRecord>;
   readonly applyScheme?: () => void;
   readonly schemeFailure?: (failure: unknown) => SchemeSaveFailure;
 }
@@ -110,17 +126,21 @@ export class AppearanceState {
   readonly #storage: AppearanceStorage;
   readonly #listeners = new Set<() => void>();
   #painted: PaintedAppearance;
-  #savedScheme: SchemePreference;
+  #savedScheme: SchemePreference | undefined;
   #queued: QueuedAppearance | undefined;
   #isWriting = false;
 
   public constructor(
-    initial: Pick<PaintedAppearance, "record" | "repair">,
+    initial: Pick<PaintedAppearance, "record" | "repair"> | undefined,
     storage: AppearanceStorage,
   ) {
     this.#storage = storage;
-    this.#savedScheme = initial.record.scheme;
-    this.#painted = { ...initial, schemeSaveFailure: null };
+    // Defaults can be painted after a failed read but cannot stand in for a saved record.
+    this.#savedScheme = initial?.record.scheme;
+    this.#painted = {
+      ...(initial ?? { record: DEFAULT_APPEARANCE_RECORD }),
+      schemeSaveFailure: null,
+    };
   }
 
   /** The record in force, excluding any temporary width preview. */
@@ -139,7 +159,8 @@ export class AppearanceState {
   }
 
   /** Rejects when saving the edit fails. Only a theme change replaces its grounds. */
-  public choose(change: Partial<AppearanceChoice>, grounds: AppearanceGrounds): Promise<void> {
+  public choose(change: AppearanceChange, grounds: AppearanceGrounds): Promise<void> {
+    if (change === CYCLE_SCHEME) return this.chooseScheme(NEXT_SCHEME_PREFERENCE[this.scheme]);
     return this.#keep(change.theme === undefined ? change : { ...change, grounds });
   }
 
@@ -190,29 +211,52 @@ export class AppearanceState {
     this.#isWriting = true;
     for (let next = this.#queued; next !== undefined; next = this.#queued) {
       this.#queued = undefined;
-      // Build on the last successful write so a failed edit cannot ride on a later press.
-      const record = { ...this.record, ...next.change };
-      try {
+      const { change } = next;
+      // Carry a failed scheme into the next save. Otherwise an unrelated edit keeps the
+      // scheme another tab saved. A later press has its own place in the queue.
+      const scheme = change.scheme ?? (this.#painted.schemeSaveFailure ? this.scheme : undefined);
+      // If a shared read fails, a stale tab cannot vouch for its cached scheme.
+      let previousScheme = this.#storage.withLatest ? undefined : this.#savedScheme;
+      const save = async (latest?: AppearanceRecord): Promise<AppearanceRecord> => {
+        if (latest) previousScheme = latest.scheme;
+        const base = latest ?? this.record;
+        const record = { ...base, ...change, scheme: scheme ?? base.scheme };
         await this.#storage.write(record);
+        return record;
+      };
+      let saved: AppearanceRecord;
+      try {
+        saved = await (this.#storage.withLatest?.(save) ?? save());
       } catch (failure) {
-        // A newer press has its own pending write. Its outcome is still unknown.
-        if (record.scheme !== this.#savedScheme && this.scheme === record.scheme) {
-          this.#painted = {
-            ...this.#painted,
-            schemeSaveFailure: this.#storage.schemeFailure?.(failure) ?? "unexplained",
-          };
-          this.notify();
-        }
+        this.#savedScheme = previousScheme;
+        if (scheme !== undefined) this.#reportSchemeFailure(scheme, failure);
         next.completion.reject(failure);
         continue;
       }
-      // A successful write replaces any repair. A newer scheme stays in force.
-      this.#savedScheme = record.scheme;
-      this.#painted = { record: { ...record, scheme: this.scheme }, schemeSaveFailure: null };
+      this.#accept(saved);
       next.completion.resolve();
       this.notify();
     }
     this.#isWriting = false;
+  }
+
+  #reportSchemeFailure(scheme: SchemePreference, failure: unknown): void {
+    // A later press owns its own outcome, even if it picked the same scheme again.
+    if (this.#queued?.change.scheme !== undefined) return;
+    const schemeSaveFailure =
+      scheme === this.#savedScheme
+        ? null
+        : (this.#storage.schemeFailure?.(failure) ?? "unexplained");
+    if (schemeSaveFailure === this.#painted.schemeSaveFailure) return;
+    this.#painted = { ...this.#painted, schemeSaveFailure };
+    this.notify();
+  }
+
+  #accept(saved: AppearanceRecord): void {
+    // A successful write replaces any repair. A newer scheme stays in force.
+    this.#savedScheme = saved.scheme;
+    const scheme = this.#queued?.change.scheme ?? saved.scheme;
+    this.#painted = { record: { ...saved, scheme }, schemeSaveFailure: null };
   }
 }
 

@@ -47,7 +47,7 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { DaemonWorkInFlight } from "@ai-sidekicks/contracts/daemon/idle-restart";
 
 import type { AppFacts, MachineClock } from "./app-facts.js";
-import type { AppearanceChoice, AppearanceGrounds, PaintedAppearance } from "./appearance.js";
+import type { AppearanceChange, AppearanceGrounds, PaintedAppearance } from "./appearance.js";
 import type { DaemonSubscriptionEnd } from "./daemon/forwarding.js";
 import type {
   DaemonParams,
@@ -699,11 +699,11 @@ export interface PreloadApi {
      */
     readonly lastUsedWindowId: string;
     /**
-     * Send only the chosen fields. Main applies a scheme immediately and uses the supplied
-     * grounds only with a theme change. A failed save rejects the call and leaves the scheme
-     * in force.
+     * Send only the chosen fields or cycle the active scheme. Main applies a scheme immediately
+     * and uses the supplied grounds only with a theme change. A failed save rejects the call
+     * and leaves the scheme in force.
      */
-    setAppearance(choice: Partial<AppearanceChoice>, grounds: AppearanceGrounds): Promise<void>;
+    setAppearance(choice: AppearanceChange, grounds: AppearanceGrounds): Promise<void>;
     /**
      * The appearance painted, with why its scheme was not saved, on every change; the first
      * delivery the one painted now.
