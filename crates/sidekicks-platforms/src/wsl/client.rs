@@ -248,7 +248,7 @@ impl Host {
             if error.kind() != io::ErrorKind::TimedOut
                 || error
                     .get_ref()
-                    .is_some_and(|cause| cause.is::<NotAnswering>())
+                    .is_some_and(<dyn std::error::Error + Send + Sync>::is::<NotAnswering>)
             {
                 return result;
             }

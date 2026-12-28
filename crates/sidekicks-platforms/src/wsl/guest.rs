@@ -128,7 +128,7 @@ impl GuestFolders {
             let local = self.local_root.mount_id()?;
             let mounted = self.mounted_root.mount_id()?;
             let table = checked_mount_table()?;
-            if !mount_holding(&table, &self.data).is_some_and(|entry| entry.id == local)
+            if mount_holding(&table, &self.data).is_none_or(|entry| entry.id != local)
                 || !mount_holding(&table, &self.mounted_data).is_some_and(|entry| {
                     entry.id == mounted
                         && entry.mount_point == self.mounted_data

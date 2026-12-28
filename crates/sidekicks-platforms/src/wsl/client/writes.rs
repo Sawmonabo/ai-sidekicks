@@ -29,7 +29,7 @@ pub enum WritePolicy {
     Prepare,
     /// A foreground publisher holds its checkout until this exact operation
     /// finishes or its server retires. The guest reads the proposal with
-    /// [WslStream::read_publication]. Each admission check has its own bound.
+    /// [`WslStream::read_publication`]. Each admission check has its own bound.
     Publish,
     /// Maintenance uses only the current live channel.
     RunningOnly,
@@ -78,7 +78,7 @@ pub fn check_writes(spawner: &Spawner, owner: Option<&Path>) -> io::Result<()> {
     Ok(())
 }
 
-/// Like [check_writes], but tries to confirm retirement of a disconnected
+/// Like [`check_writes`], but tries to confirm retirement of a disconnected
 /// server. Fails while a response is pending or retirement cannot be proved.
 /// Never opens a distribution or touches a live replacement.
 pub async fn confirm_writes(spawner: &Spawner, owner: Option<&Path>) -> io::Result<()> {
@@ -377,7 +377,11 @@ where
     let deadline = Instant::now()
         + match policy {
             WritePolicy::Retire(bound) => bound,
-            _ => CALL_DEADLINE,
+            WritePolicy::AllowBoot
+            | WritePolicy::Prepare
+            | WritePolicy::Publish
+            | WritePolicy::RunningOnly
+            | WritePolicy::Relocate => CALL_DEADLINE,
         };
     let mut stream = channel.open(operation, kind).await?;
     if let Some((control, body)) = payload {

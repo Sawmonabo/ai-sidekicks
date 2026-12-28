@@ -10,15 +10,14 @@ use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::wire::text::{FreeFormText, is_blank};
 use tokio::sync::OwnedMutexGuard;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until};
 
 use super::{
     Availability, Channel, Distribution, DistributionStopped, Host, LaunchPolicy, NotAnswering,
     Session, distribution_changed, host, lock, running, stopping, within_budget,
 };
 use crate::Spawner;
-use crate::wsl::channel::{PendingSetup, handshake};
-use crate::wsl::{READY_DEADLINE, RuntimeConfig};
+use crate::wsl::channel::PendingSetup;
 
 const BACKOFF_MS: [u64; 5] = [100, 300, 1000, 3000, 10_000];
 
@@ -56,8 +55,33 @@ pub(super) async fn attempt(
     // Keep the setup pipes outside both cancellation selects. A timed-out
     // caller never owns this attempt after its first poll.
     let mut setup = PendingSetup::default();
-    let start = launch(&spawner, &distribution, &host.storage, policy, &mut setup);
-    let result = tokio::select! {
+    #[cfg(windows)]
+    let start = {
+        let ready = |child, executable, version, marker| async move {
+            tokio::time::timeout(
+                crate::wsl::READY_DEADLINE,
+                crate::wsl::channel::handshake(child, executable, version, marker),
+            )
+            .await?
+        };
+        crate::wsl::windows::launch(
+            &spawner,
+            &distribution,
+            &host.storage,
+            policy,
+            &mut setup,
+            ready,
+        )
+    };
+    #[cfg(not(windows))]
+    let start = {
+        let _ = policy;
+        std::future::ready(Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "WSL requires Windows",
+        )))
+    };
+    let result: io::Result<(Channel, Option<DaemonWslRollback>)> = tokio::select! {
         biased;
         () = session.removed.cancelled() => Err(distribution_changed()),
         result = host.attempt(&spawner, start) => result,
@@ -225,31 +249,5 @@ impl Restarts {
             }
         }
         io::Error::other(message)
-    }
-}
-
-async fn launch(
-    spawner: &Spawner,
-    distribution: &Distribution,
-    storage: &RuntimeConfig,
-    policy: LaunchPolicy,
-    setup: &mut PendingSetup,
-) -> io::Result<(Channel, Option<DaemonWslRollback>)> {
-    let ready = |child, executable, version, marker| async move {
-        timeout(
-            READY_DEADLINE,
-            handshake(child, executable, version, marker),
-        )
-        .await?
-    };
-    #[cfg(windows)]
-    return crate::wsl::windows::launch(spawner, distribution, storage, policy, setup, ready).await;
-    #[cfg(not(windows))]
-    {
-        let _ = (spawner, distribution, storage, policy, setup, ready);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "WSL requires Windows",
-        ))
     }
 }

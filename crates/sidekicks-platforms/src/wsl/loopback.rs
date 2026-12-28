@@ -139,20 +139,18 @@ impl Endpoint {
         rechecking_direct: bool,
     ) -> io::Result<Option<tokio::net::TcpListener>> {
         #[cfg(windows)]
-        {
-            crate::windows::loopback_listener::reserve_forward(
-                self.loopback(),
-                occupied,
-                mode.filter(|_| self.address.ip().is_loopback()),
-                rechecking_direct,
-            )
-            .await
-        }
+        let reservation = crate::windows::loopback_listener::reserve_forward(
+            self.loopback(),
+            occupied,
+            mode.filter(|_| self.address.ip().is_loopback()),
+            rechecking_direct,
+        );
         #[cfg(not(windows))]
-        {
+        let reservation = {
             let _ = (occupied, mode, rechecking_direct);
-            Err(io::ErrorKind::Unsupported.into())
-        }
+            std::future::ready(Err(io::ErrorKind::Unsupported.into()))
+        };
+        reservation.await
     }
 
     /// Do not boot a distribution. An active connection keeps it running.
@@ -186,7 +184,7 @@ impl Endpoint {
             Ok::<_, io::Error>(stream)
         })
         .await??;
-        stream.read(&mut [0]).await?;
+        wait_for_release(&mut stream).await?;
         Err(io::ErrorKind::NotConnected.into())
     }
 
@@ -280,6 +278,14 @@ async fn connected(mut stream: WslStream) -> io::Result<WslStream> {
     Ok(stream)
 }
 
+// A hold carries no payload in either direction after its acknowledgment.
+async fn wait_for_release(stream: &mut WslStream) -> io::Result<()> {
+    if stream.read(&mut [0]).await? != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
 /// Relays bytes only after a local connection succeeded. A stream reset closes the socket.
 pub async fn serve(arguments: serde_json::Value, mut stream: WslStream) -> io::Result<()> {
     let Request(target) = serde_json::from_value(arguments)?;
@@ -297,8 +303,7 @@ pub async fn serve(arguments: serde_json::Value, mut stream: WslStream) -> io::R
                 // This observer counts only after verifying the selected listener.
                 let _hold = super::hold_guest_request();
                 stream.reply(&()).await?;
-                stream.read(&mut [0]).await?;
-                return Ok(());
+                return wait_for_release(&mut stream).await;
             }
         }
         Target::Loopback {

@@ -21,7 +21,9 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
-use sidekicks_contracts::daemon::lifecycle::{DAEMON_KILL_GRACE_MS, DAEMON_STOP_DRAIN_BOUND_MS};
+#[cfg(windows)]
+use sidekicks_contracts::daemon::lifecycle::DAEMON_KILL_GRACE_MS;
+use sidekicks_contracts::daemon::lifecycle::DAEMON_STOP_DRAIN_BOUND_MS;
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::release_manifest::{ReleaseVersion, Sha256Hex};
@@ -231,16 +233,17 @@ pub async fn remove_storage(
     action: StorageRemoval<'_>,
 ) -> io::Result<()> {
     #[cfg(windows)]
-    {
+    let removal = {
         held.require_named_entry(data)?;
         client::check_storage_removal(spawner, data, is_isolated)?;
-        windows::remove_storage(spawner, place, home, data, held, is_isolated, action).await
-    }
+        windows::remove_storage(spawner, place, home, data, held, is_isolated, action)
+    };
     #[cfg(not(windows))]
-    {
+    let removal = {
         let _ = (spawner, place, home, data, held, is_isolated, action);
-        Err(io::ErrorKind::Unsupported.into())
-    }
+        std::future::ready(Err(io::ErrorKind::Unsupported.into()))
+    };
+    removal.await
 }
 
 /// The C library found in a guest, independent of the Windows host.
@@ -330,6 +333,7 @@ const ISOLATED_ID_LENGTH: usize = 32;
 /// Time allowed for a guest request, including any publication handshake.
 pub const CALL_DEADLINE: Duration = Duration::from_secs(30);
 const DRAIN: Duration = Duration::from_millis(DAEMON_STOP_DRAIN_BOUND_MS);
+#[cfg(windows)]
 const STOP_SERVER_BOUND: Duration = Duration::from_millis(DAEMON_KILL_GRACE_MS)
     .saturating_add(crate::pinned_process::KILL_WAIT_BOUND)
     .saturating_add(Duration::from_secs(2));
@@ -346,13 +350,14 @@ type MountProof = [u8; 32];
 
 // Only the name travels to the guest. The final owner, including a write
 // outliving its cancelled handshake, removes the original file by handle.
+#[cfg(windows)]
 struct MountChallenge {
     file: Option<std::fs::File>,
     path: PathBuf,
-    #[cfg(windows)]
     parent: crate::HeldFolder,
 }
 
+#[cfg(windows)]
 impl MountChallenge {
     fn name(&self) -> io::Result<&str> {
         self.path

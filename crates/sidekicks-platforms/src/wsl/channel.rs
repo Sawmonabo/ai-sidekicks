@@ -1,31 +1,31 @@
 //! One HTTP/2 connection and the distinct lifetime of the relay process that carries it.
 
-use std::io::{self, Seek as _, Write as _};
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
-use h2::client::{Builder, SendRequest};
+use h2::client::SendRequest;
 use h2::{Ping, PingPong};
 use http::Request;
-use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use sidekicks_contracts::place::WslPlace;
+#[cfg(windows)]
 use sidekicks_contracts::release_manifest::ReleaseVersion;
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, join};
+use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{Mutex as AsyncMutex, watch};
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
+#[cfg(windows)]
+use super::MountChallenge;
 use super::stream::{PUBLISHER, PUBLISHER_VERSION};
-use super::{
-    CALL_DEADLINE, CONNECTION_WINDOW, CONTROL, Control, DRAIN, FRAME_BUDGET, MountChallenge,
-    MountProof, OBSERVE, Operation, READY_PREFIX, Ready, STREAM_WINDOW, WslStream, invalid_data,
-};
-use crate::{PipeChild, ProcessRecord, Spawner};
+use super::{CALL_DEADLINE, Control, OBSERVE, Operation, WslStream, invalid_data};
+use crate::Spawner;
+#[cfg(windows)]
+use crate::{PipeChild, ProcessRecord};
 
-const READY_LIMIT: u64 = 64 * 1024;
 const PING_DEADLINE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,14 +89,26 @@ impl Drop for Running {
     }
 }
 
+#[cfg(windows)]
 pub(super) async fn handshake(
     child: PipeChild,
     executable: String,
     version: ReleaseVersion,
     marker: Arc<MountChallenge>,
 ) -> io::Result<Channel> {
-    #[cfg(not(windows))]
-    let _ = executable;
+    use std::io::{Seek as _, Write as _};
+
+    use h2::client::Builder;
+    use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader, join};
+    use tokio::time::timeout;
+
+    use super::{
+        CONNECTION_WINDOW, CONTROL, DRAIN, FRAME_BUDGET, MountProof, READY_PREFIX, Ready,
+        STREAM_WINDOW,
+    };
+
+    const READY_LIMIT: u64 = 64 * 1024;
     let PipeChild {
         mut process,
         reader,
@@ -115,11 +127,7 @@ pub(super) async fn handshake(
         // wsl.exe writes launch failures to stdout. Read the whole bounded diagnostic.
         let room = READY_LIMIT - line.len() as u64;
         reader.take(room).read_to_end(&mut line).await?;
-        #[cfg(windows)]
-        let message = super::windows::decode(&line);
-        #[cfg(not(windows))]
-        let message = String::from_utf8_lossy(&line).into_owned();
-        return Err(invalid_data(message));
+        return Err(invalid_data(super::windows::decode(&line)));
     };
     let ready: Ready = serde_json::from_slice(payload).map_err(invalid_data)?;
     if ready.protocol_version != CURRENT_PROTOCOL_VERSION
@@ -237,9 +245,7 @@ pub(super) async fn handshake(
         disconnected,
         exited,
         retired,
-        #[cfg(windows)]
         process,
-        #[cfg(windows)]
         executable,
     })
 }
