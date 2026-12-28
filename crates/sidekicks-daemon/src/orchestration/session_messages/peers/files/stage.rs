@@ -3,38 +3,60 @@
 
 use std::io::{self, SeekFrom};
 use std::path::Path;
+use std::sync::Weak;
 
 use sidekicks_artifact::payload_store::{ContentHash, VerifiedChunks};
 use sidekicks_artifact::validation::normalize_file_name;
 use sidekicks_client::error::ClientError;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::peer::SessionPeerFileWrite;
 use sidekicks_contracts::wire::attachment::Bytes;
+use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_session::messaging::peers::snapshots::Snapshot;
+use sidekicks_store::database::statement::WriteStatement;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
 use super::{
     AppendCancellation, ArtifactIngestWriteRequest, CHUNK, CancellationToken, Delivery, Endpoint,
-    FilesystemPath, Folder, HeldFolder, NonEmptyText, PeerFile, PeerFileWrite, RemoteGrant,
-    SessionId, SessionMessageService, SessionSendError, TemporaryName, Uploads, first_unreadable,
-    internal, new_key, outbox, require_authorization,
+    FilesystemPath, NonEmptyText, PeerFile, PeerFileWrite, RemoteGrant, SessionId,
+    SessionMessageService, SessionSendError, TemporaryName, TemporaryUploads, Uploads,
+    first_unreadable, internal, new_key, outbox_path, require_authorization,
 };
 use crate::remote::relay::client::RemoteClient;
 
-const PAYLOAD: &str = "payload";
+use super::outbox::{PENDING, open_payload, publish};
 
 /// Before the receipt commits, a failed submission drops every snapshot together.
 pub(in super::super) struct OutgoingFiles {
     /// These immutable descriptions travel with the accepted message.
     pub(in super::super) files: Vec<PeerFile>,
-    folders: Vec<Folder>,
+    /// Final file identities to install with the delivery receipt.
+    pub(in super::super) publication: Vec<WriteStatement>,
+    pending: Vec<ClientUuid>,
+    service: Weak<SessionMessageService>,
 }
 
 impl OutgoingFiles {
-    /// The saved route now owns cleanup, even after restarting the service.
-    pub(in super::super) fn commit(self) {
-        for folder in self.folders {
-            folder.keep();
+    /// The receipt transaction has claimed the snapshots.
+    pub(in super::super) fn commit(mut self) {
+        self.pending.clear();
+    }
+}
+
+impl Drop for OutgoingFiles {
+    fn drop(&mut self) {
+        if !self.pending.is_empty()
+            && let Some(service) = self.service.upgrade()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let pending = std::mem::take(&mut self.pending);
+            runtime.spawn(async move {
+                for key in pending {
+                    service.retire_snapshot(key).await;
+                }
+            });
         }
     }
 }
@@ -62,6 +84,7 @@ impl SessionMessageService {
     pub(in super::super) async fn stage_outbound_files(
         &self,
         owner: SessionId,
+        message: QueueItemId,
         files: Vec<FilesystemPath>,
         cancel: &AppendCancellation,
     ) -> Result<OutgoingFiles, SessionSendError> {
@@ -73,7 +96,9 @@ impl SessionMessageService {
         }
         let mut staged = OutgoingFiles {
             files: Vec::with_capacity(files.len()),
-            folders: Vec::with_capacity(files.len()),
+            publication: Vec::with_capacity(files.len()),
+            pending: Vec::with_capacity(files.len()),
+            service: self.own.clone(),
         };
         for file in files {
             require_authorization(Some(cancel))?;
@@ -93,17 +118,47 @@ impl SessionMessageService {
                 .file_name()
                 .ok_or(SessionSendError::Denied)?;
             let name = normalize_file_name(&leaf.to_string_lossy().replace(':', "_"));
-            let mut uploads =
-                Uploads::new(self.paths.1.clone(), outbox(&self.paths.1, owner, &key)).await?;
+            let mut uploads = Uploads::new(
+                self.paths.1.clone(),
+                outbox_path(&self.paths.1, owner, &key),
+            )
+            .await?;
             let mut progress = uploads
                 .start(
                     &self.pipeline,
                     key.clone(),
-                    TemporaryName::Fixed(PAYLOAD),
+                    TemporaryName::Fixed(PENDING),
                     name.as_str(),
                     size.get(),
                 )
                 .await?;
+            let entry = uploads
+                .writer
+                .writer_identity(progress.ingest_id.as_str())
+                .map_err(internal)?;
+            let tree = uploads.folder.selection().clone();
+            let folder = tokio::task::spawn_blocking(move || tree.run_identity())
+                .await
+                .map_err(internal)?
+                .map_err(internal)?;
+            let snapshot = Snapshot {
+                key: key.clone(),
+                owner,
+                message,
+                entry,
+                folder,
+                published: None,
+                retiring: false,
+            };
+            staged.pending.push(key.clone());
+            self.write_private(vec![snapshot.reserve().map_err(internal)?])
+                .await?;
+            // From here even a dropped admission must reconcile the journal.
+            let tree = uploads
+                .folder
+                .tree
+                .take()
+                .expect("the outbox holds its private folder");
             while progress.received_bytes < size {
                 require_authorization(Some(cancel))?;
                 let part = read_part(
@@ -124,53 +179,25 @@ impl SessionMessageService {
                     file.as_str()
                 )));
             }
-            let content_hash = uploads.finish(&progress, cancel).await?;
+            let selected = uploads.finish(&progress, cancel).await?;
+            let content_hash =
+                NonEmptyText::new(selected.hash().as_str().to_owned()).expect("a digest has text");
+            let facts =
+                TemporaryUploads::after_writer(selected.path(), move || publish(&tree, &selected))
+                    .await
+                    .map_err(internal)?;
+            staged
+                .publication
+                .push(snapshot.publish(facts).map_err(internal)?);
             staged.files.push(PeerFile {
                 key,
                 file_name: name,
                 size,
                 content_hash,
             });
-            staged.folders.push(uploads.folder);
         }
         require_authorization(Some(cancel))?;
         Ok(staged)
-    }
-
-    /// Finished or withdrawn sends can no longer send parts. A previous receipt or a
-    /// concurrent purge may already have removed the snapshot.
-    pub(in super::super) async fn retire_outbound_files(&self, row: &Delivery) {
-        if !row.binding.outgoing || row.binding.files.is_empty() {
-            return;
-        }
-        let root = self.paths.1.clone();
-        let paths: Vec<_> = row
-            .binding
-            .files
-            .iter()
-            .map(|file| outbox(&root, row.owner, &file.key))
-            .collect();
-        if let Err(error) = tokio::task::spawn_blocking(move || {
-            for path in paths {
-                match super::RemovalRoot::open(&root).and_then(|root| root.select(&path)) {
-                    Ok(tree) => super::remove(tree),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        tracing::warn!(
-                            error = &error as &(dyn std::error::Error + 'static),
-                            "could not open a sent attachment for cleanup"
-                        )
-                    }
-                }
-            }
-        })
-        .await
-        {
-            tracing::warn!(
-                error = &error as &(dyn std::error::Error + 'static),
-                "could not finish attachment cleanup"
-            );
-        }
     }
 
     /// Each link may release only parts from the exact original, still-pending route.
@@ -186,17 +213,25 @@ impl SessionMessageService {
         let route = binding.route;
         for file in &binding.files {
             let root = self.paths.1.clone();
-            let path = outbox(&root, row.owner, &file.key);
+            let snapshot = self
+                .outbound_snapshot(file.key.clone())
+                .await
+                .map_err(canceled)?
+                .filter(|snapshot| {
+                    snapshot.owner == row.owner
+                        && snapshot.message == route.message_id
+                        && !snapshot.retiring
+                })
+                .ok_or(ClientError::Canceled)?;
             let hash = ContentHash::from_stored(file.content_hash.as_str().to_owned())
                 .map_err(canceled)?;
             let size = file.size.get();
             let stop = cancel.clone();
             let (input, chunks) = tokio::task::spawn_blocking(move || {
-                let folder = HeldFolder::open_stored(&root, &path)?;
-                let (payload, _) = folder
-                    .open_isolated_file(&path, Path::new(PAYLOAD))?
-                    .ok_or(io::ErrorKind::NotFound)?;
-                hash.verified_chunks(payload, size, || stop.is_cancelled())
+                let (tree, payload) = open_payload(&root, &snapshot)?;
+                let checked = hash.verified_chunks(payload, size, || stop.is_cancelled())?;
+                tree.verify()?;
+                Ok::<_, io::Error>(checked)
             })
             .await
             .map_err(canceled)?

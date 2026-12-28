@@ -361,8 +361,8 @@ impl SessionMessageService {
         if cancel.is_canceled() {
             return Err(SessionSendError::Denied);
         }
-        let staged = self
-            .stage_outbound_files(alias.unwrap_or(local), files, &cancel)
+        let mut staged = self
+            .stage_outbound_files(alias.unwrap_or(local), route.message_id, files, &cancel)
             .await?;
         message.files.clone_from(&staged.files);
         let binding = Binding {
@@ -391,6 +391,7 @@ impl SessionMessageService {
             return Err(SessionSendError::Denied);
         }
         let mut writes = vec![row.reserve().map_err(encode)?];
+        writes.append(&mut staged.publication);
         writes.extend(wait);
         if run.is_none() {
             self.write_private(writes).await?;

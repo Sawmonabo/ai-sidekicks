@@ -533,7 +533,7 @@ pub(crate) fn pin_for_removal(path: &Path, file: &File) -> io::Result<File> {
     let target = OpenOptions::new()
         .access_mode(DELETE | FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
         .open(path)?;
     if crate::open_file_identity(&target)? != crate::open_file_identity(file)? {
         return Err(io::ErrorKind::InvalidData.into());

@@ -14,13 +14,15 @@ use sidekicks_contracts::artifacts::ingest::{
 };
 use sidekicks_contracts::artifacts::operations::IngestStreamInvalidReason;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
-use sidekicks_platforms::{DirectoryIdentity, FileFacts, HeldFolder, file_facts_of};
+use sidekicks_platforms::{
+    EntryIdentity, FileFacts, HeldFolder, file_facts_of, open_file_identity,
+};
 use sidekicks_provider::driver::attachments::ResolvedAttachment;
 use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 
 use super::{MAX_INGEST_STREAM_LIFETIME, StreamProgress, ingest_id_text, write_chunk};
 use crate::id::mint_artifact_id;
-use crate::payload_store::{ContentHash, PayloadStore, changed_payload};
+use crate::payload_store::{ContentHash, OBJECTS, PayloadStore, changed_payload};
 use crate::refusals::{ingest_start_idempotency_conflict, ingest_stream_invalid};
 use crate::spool::Spool;
 use crate::validation::ArtifactPipeline;
@@ -30,12 +32,13 @@ pub use crate::refusals::ArtifactError;
 struct File {
     name: String,
     declared: u64,
+    entry: EntryIdentity,
     opened: Instant,
     state: State,
 }
 
 enum State {
-    Writing(Box<StreamProgress>, DirectoryIdentity),
+    Writing(Box<StreamProgress>, StoredTree),
     Dropped,
     Complete(ArtifactId, SelectedAttachment),
 }
@@ -72,6 +75,12 @@ impl TemporaryUploads {
         if folder.held()?.identity()? != held.identity()? {
             return Err(changed_payload());
         }
+        Self::from_tree(folder)
+    }
+
+    /// Start a batch under an existing selection, retaining its complete ancestry.
+    pub fn from_tree(folder: StoredTree) -> io::Result<Self> {
+        folder.held()?;
         Ok(Self {
             folder,
             files: HashMap::new(),
@@ -120,7 +129,7 @@ impl TemporaryUploads {
         let folder = self.folder.clone();
         let child =
             matches!(destination, TemporaryName::NamedChild).then(|| PathBuf::from(id.as_str()));
-        let (spool, writer, directory) = tokio::task::spawn_blocking(move || {
+        let (spool, writer, directory, entry) = tokio::task::spawn_blocking(move || {
             let folder = if let Some(child) = child {
                 let held = folder
                     .held()?
@@ -133,10 +142,9 @@ impl TemporaryUploads {
             } else {
                 folder
             };
-            let directory = DirectoryIdentity::read(folder.path())?;
-            folder.held()?.require_identity(folder.path(), directory)?;
-            let (spool, writer) = Spool::temporary(folder, leaf)?;
-            Ok((spool, writer, directory))
+            let (spool, writer) = Spool::temporary(folder.clone(), leaf)?;
+            let entry = open_file_identity(&writer)?;
+            Ok((spool, writer, folder, entry))
         })
         .await??;
         self.starts.insert(key, id.clone());
@@ -145,6 +153,7 @@ impl TemporaryUploads {
             File {
                 name: name.to_owned(),
                 declared,
+                entry,
                 opened: Instant::now(),
                 state: State::Writing(
                     Box::new(StreamProgress::new(writer, spool, upload)),
@@ -155,6 +164,36 @@ impl TemporaryUploads {
         Ok(ArtifactIngestStartResponse {
             ingest_id: ingest_id_text(&id),
         })
+    }
+
+    /// Record the creating handle's identity before accepting bytes into a
+    /// durable outbox. Fail if the upload is no longer in progress.
+    pub fn writer_identity(&self, id: &str) -> io::Result<EntryIdentity> {
+        let Some(File {
+            state: State::Writing(..),
+            entry,
+            ..
+        }) = self.files.get(id)
+        else {
+            return Err(changed_payload());
+        };
+        Ok(*entry)
+    }
+
+    /// Publish or inspect an abandoned upload only after its last writer has
+    /// closed. The blocking task retains the selection even on cancellation.
+    /// Returns the file operation's result or an interrupted task error.
+    pub async fn after_writer<T: Send + 'static>(
+        path: PathBuf,
+        operation: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let claim = OBJECTS.acquire(path).await;
+        tokio::task::spawn_blocking(move || {
+            let _claim = claim;
+            operation()
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     /// True for a stream in this one selection, including its completed handles.
@@ -218,7 +257,6 @@ impl TemporaryUploads {
     /// retains its shared directory handle without a reader per completed file.
     /// Fail on an incomplete or replaced upload or a failed disk operation.
     pub async fn complete(&mut self, id: &str) -> Result<ArtifactId, ArtifactError> {
-        let folder = self.folder.clone();
         let file = self.stream(id)?;
         match &file.state {
             State::Complete(artifact, _) => return Ok(*artifact),
@@ -240,13 +278,12 @@ impl TemporaryUploads {
             let reader = progress.spool.read(size)?;
             let facts = file_facts_of(&reader)?;
             let path = progress.spool.path().to_owned();
-            folder.verify()?;
+            directory.verify()?;
             let hash = ContentHash::of_sha256(&progress.content_hash.finalize());
             Ok::<_, io::Error>((
                 hash,
                 TemporaryFile {
-                    folder,
-                    directory,
+                    folder: directory,
                     path,
                     facts,
                 },
@@ -295,7 +332,6 @@ enum Source {
 
 struct TemporaryFile {
     folder: StoredTree,
-    directory: DirectoryIdentity,
     path: PathBuf,
     facts: FileFacts,
 }
@@ -337,21 +373,39 @@ impl SelectedAttachment {
         self.size
     }
 
+    /// Flush the exact verified file, its own directory and each directory
+    /// naming it. A named-child upload retains the child, not just its batch.
+    pub fn flush_temporary(&self, verified: &std::fs::File) -> io::Result<()> {
+        let Source::Temporary(selected) = &self.source else {
+            return Err(changed_payload());
+        };
+        let folder = &selected.folder;
+        let name = selected.path.file_name().ok_or_else(changed_payload)?;
+        if file_facts_of(verified)? != selected.facts {
+            return Err(changed_payload());
+        }
+        folder.held()?.flush_regular_file(
+            folder.path(),
+            Path::new(name),
+            selected.facts.identity,
+        )?;
+        folder.flush_ancestry()?;
+        self.open()?;
+        Ok(())
+    }
+
     /// Open the isolated source for a copy that checks the resulting digest.
     /// Blocks on disk and fails if the original selection cannot be established.
     pub fn open(&self) -> io::Result<std::fs::File> {
         match &self.source {
             Source::Temporary(selected) => {
                 let name = selected.path.file_name().ok_or_else(changed_payload)?;
-                let parent = selected.path.parent().ok_or_else(changed_payload)?;
-                selected.folder.verify()?;
-                let held = HeldFolder::open_stored(selected.folder.path(), parent)?;
-                held.require_identity(parent, selected.directory)?;
+                let parent = selected.folder.path();
+                let held = selected.folder.held()?;
                 let (file, facts) = held
                     .open_isolated_file(parent, Path::new(name))?
                     .ok_or_else(changed_payload)?;
                 selected.folder.verify()?;
-                held.require_identity(parent, selected.directory)?;
                 if facts != selected.facts || facts.size != self.size {
                     return Err(changed_payload());
                 }

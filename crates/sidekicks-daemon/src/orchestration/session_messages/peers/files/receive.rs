@@ -238,7 +238,8 @@ impl SessionMessageService {
         }
         let ack = progress.clone();
         if ack.received_bytes == file.size
-            && batch.uploads.finish(&ack, &cancel).await? != file.content_hash
+            && batch.uploads.finish(&ack, &cancel).await?.hash().as_str()
+                != file.content_hash.as_str()
         {
             return Err(SessionSendError::Denied);
         }

@@ -90,6 +90,7 @@ impl SessionMessageService {
     pub(crate) async fn prepare_recovery(
         &self,
     ) -> Result<MessageRecovery, Box<dyn Error + Send + Sync>> {
+        self.recover_outbox_files().await?;
         self.recover_notes().await?;
         let waits = self.reserve_waits().await?;
         let mut tasks = Vec::new();

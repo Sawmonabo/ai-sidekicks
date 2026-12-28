@@ -17,7 +17,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::peer::files::{PeerFile, PeerFileWrite};
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_platforms::HeldFolder;
 use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
@@ -26,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use super::super::send::{file_path, first_unreadable, require_authorization};
 use super::{Delivery, Endpoint, PeerRoute, RemoteGrant, SessionMessageService, SessionSendError};
 
+mod outbox;
 mod receive;
 mod stage;
 
@@ -45,7 +45,7 @@ fn new_key() -> ClientUuid {
     ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted UUID is a client UUID")
 }
 
-fn outbox(data: &Path, owner: SessionId, key: &ClientUuid) -> PathBuf {
+fn outbox_path(data: &Path, owner: SessionId, key: &ClientUuid) -> PathBuf {
     session_storage_folder(data, &owner)
         .join("peer-outbox")
         .join(key.as_str())
@@ -120,7 +120,7 @@ impl Uploads {
         tokio::task::spawn_blocking(move || {
             let folder = Folder::create(&data, path)?;
             let tree = folder.selection();
-            let writer = TemporaryUploads::new(tree.path(), tree.held()?)?;
+            let writer = TemporaryUploads::from_tree(tree.clone())?;
             Ok::<_, io::Error>(Self { folder, writer })
         })
         .await
@@ -172,31 +172,18 @@ impl Uploads {
         &mut self,
         progress: &ArtifactIngestWriteResponse,
         cancel: &AppendCancellation,
-    ) -> Result<NonEmptyText, SessionSendError> {
+    ) -> Result<SelectedAttachment, SessionSendError> {
         let source = self.selection(progress).await?;
         let verified = verify(&source, cancel).await?;
-        let tree = self.folder.selection().clone();
-        let selected = source.clone();
-        tokio::task::spawn_blocking(move || {
-            let path = selected.path();
-            let name = path.strip_prefix(tree.path()).map_err(io::Error::other)?;
-            tree.held()?.flush_regular_file(
-                tree.path(),
-                name,
-                sidekicks_platforms::open_file_identity(&verified)?,
-            )?;
-            tree.flush_ancestry()?;
-            selected.open()?;
-            tree.verify()
+        let source = tokio::task::spawn_blocking(move || {
+            source.flush_temporary(&verified)?;
+            Ok::<_, io::Error>(source)
         })
         .await
         .map_err(internal)?
         .map_err(internal)?;
         require_authorization(Some(cancel))?;
-        Ok(
-            NonEmptyText::new(source.hash().as_str().to_owned())
-                .expect("a SHA-256 digest has text"),
-        )
+        Ok(source)
     }
 }
 

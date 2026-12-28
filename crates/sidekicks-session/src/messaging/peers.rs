@@ -14,8 +14,10 @@ use sidekicks_store::database::statement::{
 use sidekicks_store::database::stored_column::text_column;
 use std::borrow::Cow;
 
-/// One receipt by id, ordered pending ids and unsent ids for one session.
-pub const READS: usize = 3;
+pub mod snapshots;
+
+/// Receipt, pending ids, unsent ids for one session, snapshot and cleanup page.
+pub const READS: usize = 5;
 /// The private route belongs to the session on this computer.
 pub const PURGE: &str = "DELETE FROM session_peer_deliveries WHERE session_id = @sessionId";
 

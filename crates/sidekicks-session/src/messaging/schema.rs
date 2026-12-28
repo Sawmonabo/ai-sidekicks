@@ -111,6 +111,19 @@ CREATE TABLE session_peer_deliveries (
 CREATE INDEX idx_peer_deliveries_open ON session_peer_deliveries(sequence) WHERE finished = 0;
 CREATE INDEX idx_peer_deliveries_session ON session_peer_deliveries(session_id);
 
+-- A private outbox selection precedes the first payload byte. Its complete
+-- file facts commit with the route. Cleanup evidence survives receipt purge.
+CREATE TABLE session_peer_snapshots (
+  sequence    INTEGER PRIMARY KEY,
+  file_key    TEXT NOT NULL UNIQUE,
+  message_id  TEXT NOT NULL,
+  owner       TEXT NOT NULL,
+  folder      TEXT NOT NULL CHECK (json_valid(folder)),
+  entry       TEXT NOT NULL CHECK (json_valid(entry)),
+  published   TEXT CHECK (published IS NULL OR json_valid(published)),
+  retiring    INTEGER NOT NULL DEFAULT 0 CHECK (retiring IN (0,1))
+) STRICT;
+
 -- A native tool call or addressed draft keeps its original request digest.
 -- An unfinished start already owns its creation key. The original checkout
 -- is needed only until the first prompt commits.
