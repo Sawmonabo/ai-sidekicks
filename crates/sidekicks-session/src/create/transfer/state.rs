@@ -294,7 +294,10 @@ impl SessionStateCapture {
 }
 
 impl TransferIds {
-    pub(super) fn child(&mut self, original: ChildHandle) -> Result<ChildHandle, TransferError> {
+    pub(in crate::create) fn child(
+        &mut self,
+        original: ChildHandle,
+    ) -> Result<ChildHandle, TransferError> {
         if !self.copying() {
             return Ok(original);
         }

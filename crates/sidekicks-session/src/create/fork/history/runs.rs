@@ -16,6 +16,7 @@ use sidekicks_contracts::run::queued::{
     AgentRunQueuedPayload, ChildRunProvenance, ProviderChildStart,
 };
 use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 
@@ -28,14 +29,15 @@ use crate::run::projection::{retry_advance_of, state_change_swap_of, swap_run_st
 #[derive(Default)]
 pub(in crate::create) struct CopiedRuns {
     entries: BTreeMap<RunId, CopiedRun>,
-    lead: Option<AgentId>,
-    agents: HashSet<AgentId>,
-    children: HashMap<ChildHandle, (ProviderId, String)>,
-    identities: HashSet<(ProviderId, String)>,
-    carried: HashSet<(RunId, ChildHandle)>,
+    // Agent ancestry is fixed at birth. A later run may target an existing
+    // agent from another branch without changing that ancestry.
+    agent_parents: HashMap<AgentId, Option<AgentId>>,
+    children: HashMap<ChildHandle, (ProviderId, SubagentId)>,
+    identities: HashSet<(ProviderId, SubagentId)>,
 }
 
 struct CopiedRun {
+    agent: AgentId,
     parent: Option<RunId>,
     corrected: bool,
     child: Option<ChildHandle>,
@@ -44,7 +46,7 @@ struct CopiedRun {
     turn: Option<SafeInt<1>>,
 }
 
-fn invalid_tree() -> ForkError {
+pub(super) fn invalid_tree() -> ForkError {
     refused("The session’s Sidekick history is incomplete or inconsistent")
 }
 
@@ -53,34 +55,59 @@ impl CopiedRuns {
         &mut self,
         agent: &AgentSubscribeEntry,
     ) -> Result<(), ForkError> {
-        if !agent.ancestry.is_empty() || self.lead.replace(agent.agent_id).is_some() {
+        if !agent.ancestry.is_empty() || !self.agent_parents.is_empty() {
             return Err(invalid_tree());
         }
-        self.agents.insert(agent.agent_id);
+        self.agent_parents.insert(agent.agent_id, None);
         Ok(())
     }
 
     pub(in crate::create) fn has_agent(&self, agent: AgentId) -> bool {
-        self.agents.contains(&agent)
+        self.agent_parents.contains_key(&agent)
     }
 
     pub(in crate::create) fn has_child(&self, handle: &ChildHandle) -> bool {
         self.children.contains_key(handle)
     }
 
-    fn record_child(&mut self, child: &ProviderChildStart, parent: RunId) -> Result<(), ForkError> {
+    // A newly resolved bridge agent inherits its parent's full agent chain. Walk it
+    // backwards to check the supplied ancestry without keeping a copy per agent.
+    fn record_bridge(
+        &mut self,
+        agent: &AgentSubscribeEntry,
+        parent: AgentId,
+    ) -> Result<(), ForkError> {
+        let mut expected = Some(parent);
+        for member in agent.ancestry.iter().rev() {
+            let AgentTreeMember::Agent { agent_id } = member else {
+                return Err(invalid_tree());
+            };
+            if expected != Some(*agent_id) {
+                return Err(invalid_tree());
+            }
+            expected = *self.agent_parents.get(agent_id).ok_or_else(invalid_tree)?;
+        }
+        if expected.is_some() {
+            return Err(invalid_tree());
+        }
+        let original = self
+            .agent_parents
+            .entry(agent.agent_id)
+            .or_insert(Some(parent));
+        if *original != Some(parent) {
+            return Err(invalid_tree());
+        }
+        Ok(())
+    }
+
+    fn record_child(&mut self, child: &ProviderChildStart) -> Result<(), ForkError> {
         if child_queue_agent(&child.child_handle).is_some() {
             return Err(invalid_tree());
         }
-        let identity = (
-            child.provider.clone(),
-            child.subagent_id.as_str().to_owned(),
-        );
+        let identity = (child.provider.clone(), child.subagent_id.clone());
         if let Some(handle) = &child.parent_child_handle {
             let (provider, id) = self.children.get(handle).ok_or_else(invalid_tree)?;
-            if provider != &child.provider
-                || child.parent_subagent_id.as_ref().map(|id| id.as_str()) != Some(id.as_str())
-            {
+            if provider != &child.provider || child.parent_subagent_id.as_ref() != Some(id) {
                 return Err(invalid_tree());
             }
         }
@@ -94,54 +121,60 @@ impl CopiedRuns {
             }
             self.children.insert(child.child_handle.clone(), identity);
         }
-        self.carried.insert((parent, child.child_handle.clone()));
         Ok(())
     }
 
     fn queue(&mut self, queued: &AgentRunQueuedPayload) -> Result<(), ForkError> {
         let parent = queued.parent_run_id();
-        if parent.is_some_and(|id| !self.contains(id)) || self.contains(queued.run_id()) {
+        if self.contains(queued.run_id()) {
             return Err(invalid_tree());
         }
-        let child = match queued {
+        let parent_agent = parent
+            .map(|id| {
+                self.entries
+                    .get(&id)
+                    .map(|run| run.agent)
+                    .ok_or_else(invalid_tree)
+            })
+            .transpose()?;
+        let (agent, child) = match queued {
             AgentRunQueuedPayload::SessionAgent(start) => {
-                if !self.has_agent(start.agent_id) {
-                    return Err(invalid_tree());
-                }
-                match (parent, start.reached_by, start.provider_child.as_deref()) {
-                    (None, None, None) if self.lead == Some(start.agent_id) => None,
+                let owner = *self
+                    .agent_parents
+                    .get(&start.agent_id)
+                    .ok_or_else(invalid_tree)?;
+                let child = match (
+                    parent_agent,
+                    start.reached_by,
+                    start.provider_child.as_deref(),
+                ) {
+                    (None, None, None) if owner.is_none() => None,
                     (Some(_), Some(ChildRunProvenance::BridgeRun), None) => None,
-                    (Some(parent), Some(ChildRunProvenance::ProviderSubagent), Some(child)) => {
-                        self.record_child(child, parent)?;
+                    (Some(agent), Some(ChildRunProvenance::ProviderSubagent), Some(child))
+                        if agent == start.agent_id =>
+                    {
+                        self.record_child(child)?;
                         Some(child.child_handle.clone())
                     }
                     _ => return Err(invalid_tree()),
-                }
+                };
+                (start.agent_id, child)
             }
             AgentRunQueuedPayload::ResolvedAgent(start) => {
-                let agent = &start.resolved_agent;
-                if parent.is_none()
-                    || start.reached_by != Some(ChildRunProvenance::BridgeRun)
-                    || self.lead == Some(agent.agent_id)
-                    || agent.ancestry.iter().any(|member| match member {
-                        AgentTreeMember::Agent { agent_id } => {
-                            *agent_id == agent.agent_id || !self.has_agent(*agent_id)
-                        }
-                        AgentTreeMember::ProviderChild {
-                            run_id,
-                            child_handle,
-                        } => !self.carried.contains(&(*run_id, child_handle.clone())),
-                    })
-                {
+                if start.reached_by != Some(ChildRunProvenance::BridgeRun) {
                     return Err(invalid_tree());
                 }
-                self.agents.insert(agent.agent_id);
-                None
+                self.record_bridge(
+                    &start.resolved_agent,
+                    parent_agent.ok_or_else(invalid_tree)?,
+                )?;
+                (start.resolved_agent.agent_id, None)
             }
         };
         self.entries.insert(
             queued.run_id(),
             CopiedRun {
+                agent,
                 parent,
                 corrected: false,
                 child,
@@ -169,9 +202,6 @@ impl CopiedRuns {
         }
         run.parent = Some(parent);
         run.corrected = true;
-        if let Some(handle) = &run.child {
-            self.carried.insert((parent, handle.clone()));
-        }
         Ok(())
     }
 
@@ -187,6 +217,23 @@ impl CopiedRuns {
         let gap = || refused("The session has a gap in its run history");
         if let SessionEvent::AgentRunQueued(queued) = event {
             self.queue(queued)?;
+        } else if let SessionEvent::AgentSubagentStarted(start) = event
+            && let Some(child) = start.child_run_id
+        {
+            // The start can precede a parent correction or resume a previous
+            // invocation. Its child run must still belong to this provider helper.
+            let (provider, id) = self
+                .entries
+                .get(&child)
+                .and_then(|run| run.child.as_ref())
+                .and_then(|handle| self.children.get(handle))
+                .ok_or_else(invalid_tree)?;
+            if !self.contains(start.run_id)
+                || provider != &start.provider
+                || id != &start.subagent_id
+            {
+                return Err(invalid_tree());
+            }
         } else if let SessionEvent::AgentRunParentCorrected(change) = event {
             self.correct_parent(change.run_id, change.parent_run_id)?;
         } else if let Some((_, id)) = retry_advance_of(event) {

@@ -321,7 +321,7 @@ impl Prefix {
         };
         self.files.include(&original);
         self.aliases.translate(&original, &mut envelope.payload);
-        rekey(self.session_id, &mut self.ids.mapped, &mut envelope.payload);
+        rekey(&mut self.ids, &mut envelope.payload)?;
         remove_content_description(&mut envelope.payload);
         let parent = envelope.session_id;
         envelope.session_id = self.session_id;
@@ -591,14 +591,13 @@ pub(in crate::create) fn inherit_links(
 /// Re-key only fields owned by the session. Tool input, provider metadata and message
 /// strings are opaque even when they contain an identifier from the parent.
 pub(in crate::create) fn rekey(
-    session: SessionId,
-    ids: &mut HashMap<String, String>,
+    ids: &mut TransferIds,
     payload: &mut Map<String, Value>,
-) {
+) -> Result<(), ForkError> {
     for (name, value) in payload {
         if let Value::String(id) = value {
             match name.as_str() {
-                "sessionId" => *id = session.to_string(),
+                "sessionId" => *id = ids.destination.to_string(),
                 "runId"
                 | "targetRunId"
                 | "parentRunId"
@@ -619,17 +618,24 @@ pub(in crate::create) fn rekey(
                 | "queueItemId"
                 | "replacedByQueueItemId"
                 | "turnOpeningId"
-                | "messageId" => {
-                    let mapped = ids
-                        .entry(id.clone())
-                        .or_insert_with(|| mint_uuid_v7().to_string());
-                    id.clone_from(mapped);
-                }
+                | "messageId" => *id = ids.map(id.as_str()),
                 "childHandle" | "parentChildHandle" => {
-                    let mapped = ids
-                        .entry(id.clone())
-                        .or_insert_with(|| mint_child_handle().as_str().to_owned());
-                    id.clone_from(mapped);
+                    let handle = ChildHandle::new(id.clone()).ok_or_else(runs::invalid_tree)?;
+                    // A standalone queue is named by its agent. Preserve its namespace
+                    // so a provider start cannot turn it into a valid native handle.
+                    if child_queue_agent(&handle).is_some() {
+                        *id = ids
+                            .child(handle)
+                            .map_err(attachment_error)?
+                            .as_str()
+                            .to_owned();
+                    } else {
+                        let mapped = ids
+                            .mapped
+                            .entry(id.clone())
+                            .or_insert_with(|| mint_child_handle().as_str().to_owned());
+                        id.clone_from(mapped);
+                    }
                 }
                 _ => {}
             }
@@ -644,17 +650,18 @@ pub(in crate::create) fn rekey(
                     | "planMessage"
             )
         {
-            rekey(session, ids, members);
+            rekey(ids, members)?;
         } else if matches!(name.as_str(), "attachments" | "ancestry")
             && let Value::Array(entries) = value
         {
             for entry in entries {
                 if let Value::Object(members) = entry {
-                    rekey(session, ids, members);
+                    rekey(ids, members)?;
                 }
             }
         }
     }
+    Ok(())
 }
 
 /// Cursors describe a boundary, which may be a row we deliberately left behind.

@@ -505,7 +505,7 @@ pub(super) fn restore(
             return Err(changed());
         }
         if copy {
-            rekey(session, &mut ids.mapped, &mut envelope.payload);
+            rekey(&mut ids, &mut envelope.payload)?;
         }
         if let Some(native) = native {
             translate_helper_ids(&mut envelope.payload, |provider, id| {
