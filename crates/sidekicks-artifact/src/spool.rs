@@ -312,19 +312,20 @@ impl crate::payload_store::PayloadStore {
         hash: &crate::payload_store::ContentHash,
         record: impl Future<Output = Result<T, ArtifactError>>,
     ) -> Result<T, ArtifactError> {
-        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let folder = RemovalRoot::open(parent.parent().ok_or(io::ErrorKind::InvalidInput)?)?
-            .select(parent)?;
+        let invalid_path = || io::Error::from(io::ErrorKind::InvalidInput);
+        let parent = path.parent().ok_or_else(invalid_path)?;
+        let folder =
+            RemovalRoot::open(parent.parent().ok_or_else(invalid_path)?)?.select(parent)?;
         let claim = OBJECTS
             .try_acquire(path.clone())
-            .map_err(|_| io::ErrorKind::AlreadyExists)?;
+            .map_err(|_wait| io::Error::from(io::ErrorKind::AlreadyExists))?;
         let (original, facts) = folder
             .held()?
             .open_isolated_file(
                 parent,
-                Path::new(path.file_name().ok_or(io::ErrorKind::InvalidInput)?),
+                Path::new(path.file_name().ok_or_else(invalid_path)?),
             )?
-            .ok_or(io::ErrorKind::NotFound)?;
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         let spool = Arc::new(Spool {
             folder,
             path,
