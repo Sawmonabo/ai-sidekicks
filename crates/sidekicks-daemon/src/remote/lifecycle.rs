@@ -493,7 +493,7 @@ impl RemoteControl {
         let Some(_hold) = grant.hold() else {
             return Ok(());
         };
-        let end = async {
+        let end = async move {
             tokio::select! {
                 () = stop.cancelled() => {}
                 () = grant.stop.cancelled() => {}
@@ -544,7 +544,7 @@ impl RemoteControl {
         follower: &DeviceFollower,
         watch: &NetworkWatch,
         services: &Arc<GatewayServices>,
-        mut end: Pin<&mut impl Future<Output = ()>>,
+        mut end: Pin<&mut (dyn Future<Output = ()> + Send)>,
     ) -> Result<(), HandlerError> {
         // An offline start needs the same immediate retry as a lost relay.
         // Subscribe before checking permission, so a change during the call counts.
@@ -572,21 +572,24 @@ impl RemoteControl {
             }
         };
         let (connected, connections) = watch::channel(0);
-        let devices = self
+        // Keep the independent workers out of the session's future layout. They still
+        // drop with this scope, and only the dial is replaced on reconnect.
+        let mut devices = self
             .account
-            .follow_devices(grant, watch.receiver(), connections, follower);
-        tokio::pin!(devices);
+            .follow_devices(grant, watch.receiver(), connections, follower)
+            .boxed();
         let transfers = self.transfers.get().and_then(Weak::upgrade);
-        let messages = follower.follow_messages(grant, &self.messages, transfers.as_deref());
-        tokio::pin!(messages);
-        let delivery = async {
+        let mut messages = follower
+            .follow_messages(grant, &self.messages, transfers.as_deref())
+            .boxed();
+        let mut delivery = async {
             if let Some(service) = &transfers {
                 service.follow(grant).await;
             } else {
                 std::future::pending::<()>().await;
             }
-        };
-        tokio::pin!(delivery);
+        }
+        .boxed();
         let mut changes = self.changed.subscribe();
         let mut registered = true;
         let mut displaced = self
@@ -610,16 +613,17 @@ impl RemoteControl {
             grant.set_displaced(displaced.is_some());
             let direct = Mutex::new(DirectPeers::new(watch.receiver()));
             let result = async {
-                let dial = self.available(
-                    grant,
-                    watch.receiver(),
-                    &connected,
-                    services,
-                    registered,
-                    &direct,
-                );
+                let mut dial = self
+                    .available(
+                        grant,
+                        watch.receiver(),
+                        &connected,
+                        services,
+                        registered,
+                        &direct,
+                    )
+                    .boxed();
                 registered = false;
-                tokio::pin!(dial);
                 loop {
                     tokio::select! {
                         biased;
@@ -711,8 +715,8 @@ impl RemoteControl {
         let certificates =
             self.account
                 .serve_certificates(grant, self.shared_ports.listed(), zone, publisher);
-        let pushes = self.attention.follow_push(&grant.identity, async |push| {
-            self.account.send_push(grant, push).await
+        let pushes = self.attention.follow_push(&grant.identity, move |push| {
+            self.account.send_push(grant, push)
         });
         let connections = relay::Connections {
             grant,

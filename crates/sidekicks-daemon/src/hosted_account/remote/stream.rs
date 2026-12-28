@@ -260,33 +260,38 @@ impl HostedSignIn {
         if !self.confirm_head(grant, head.clone()).await {
             return Ok(false);
         }
-        let machine = &grant.identity.machine_id;
-        let mut matches = list
-            .machines
-            .iter()
-            .filter(|entry| &entry.machine_id == machine);
-        let Some(entry) = matches.next() else {
-            return Ok(false);
+        let needs_acknowledgment = {
+            let machine = &grant.identity.machine_id;
+            let mut matches = list
+                .machines
+                .iter()
+                .filter(|entry| &entry.machine_id == machine);
+            let Some(entry) = matches.next() else {
+                return Ok(false);
+            };
+            if matches.next().is_some() {
+                return Ok(false);
+            }
+            if !entry.remote_control {
+                return Err(call_failure(RelayOAuthError::Procedure(
+                    RefusalCode::MachineRemoteControlOff,
+                )));
+            }
+            list.devices.iter().any(|device| {
+                device.revoked_at.is_some()
+                    && device.revoke_pending_on_machine_ids.contains(machine)
+            })
         };
-        if matches.next().is_some() {
-            return Ok(false);
-        }
-        if !entry.remote_control {
-            return Err(call_failure(RelayOAuthError::Procedure(
-                RefusalCode::MachineRemoteControlOff,
-            )));
-        }
-        if list.devices.iter().any(|device| {
-            device.revoked_at.is_some() && device.revoke_pending_on_machine_ids.contains(machine)
-        }) && self
-            .signed_call::<MachineStatementAcknowledge>(
-                grant,
-                MachineStatementAcknowledgeRequest {
-                    statement_head: head.clone(),
-                },
-            )
-            .await
-            .is_err()
+        if needs_acknowledgment
+            && self
+                .signed_call::<MachineStatementAcknowledge>(
+                    grant,
+                    MachineStatementAcknowledgeRequest {
+                        statement_head: head.clone(),
+                    },
+                )
+                .await
+                .is_err()
         {
             return Ok(false);
         }
