@@ -524,7 +524,7 @@ export class ComposerStaging {
     this.#publish({
       pending: prepend ? [...picks, ...pending] : [...pending, ...picks],
       refusals,
-      pickCount: pickCountOf(files.length, offered),
+      pickCount: picks.length === 0 ? pickCountOf(0, offered) : undefined,
       pickerRefusal: undefined,
     });
     if (picks.length === 0) {
@@ -547,24 +547,31 @@ export class ComposerStaging {
       const done = new Set<PendingCopy>();
       const failed: StagingRefusalLine[] = [];
       const added: SessionAttachmentSummary[] = [];
+      let prepared = 0;
       picks.forEach((pick, index) => {
+        if (!active.has(pick)) return;
         const result = results[index];
-        if (active.has(pick) && result !== undefined) {
-          done.add(pick);
-          for (const part of result) {
-            if (part.status === "failed") failed.push(part.line);
-            else added.push(part.file);
-          }
+        if (result === undefined) {
+          // Before the first send a prepared chip stays pending until it has a session.
+          prepared++;
+          return;
+        }
+        done.add(pick);
+        for (const part of result) {
+          if (part.status === "failed") failed.push(part.line);
+          else added.push(part.file);
         }
       });
-      if (done.size === 0) {
+      const attached = prepared + added.length;
+      const count = pickCountOf(attached, offered - files.length + attached + failed.length);
+      if (done.size === 0 && (prepared === 0 || !count)) {
         return;
       }
       this.#publish({
         ...this.#snapshot,
         pending: this.#snapshot.pending.filter((pick) => !done.has(pick)),
         refusals: [...this.#snapshot.refusals, ...failed],
-        pickCount: pickCountOf(added.length, offered - files.length + added.length + failed.length),
+        pickCount: count,
       });
       this.#heldDraft.addFiles(
         added,
