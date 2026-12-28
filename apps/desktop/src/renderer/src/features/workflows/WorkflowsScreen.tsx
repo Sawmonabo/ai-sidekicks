@@ -1,4 +1,12 @@
-import { Activity, lazy, Suspense, useCallback, useContext, useState } from "react";
+import {
+  Activity,
+  lazy,
+  Suspense,
+  useCallback,
+  useContext,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Menu } from "@base-ui/react/menu";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
@@ -7,7 +15,8 @@ import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenu
 import { RouteLink } from "#renderer/components/RouteLink/RouteLink.js";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 import { SessionDestinationsContext } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
-import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+import { useReadScope } from "#renderer/hooks/useReadScope.js";
+import { RunStartsContext, useRunStarts } from "./hooks/useRunStarts.js";
 import { readConflictingWorkflowRun } from "#renderer/services/daemon/wire/identifiers.js";
 import { HeldStartContext, type FollowHeldStart } from "./start/held.js";
 import { ActionButton } from "./components/ActionButton.js";
@@ -50,6 +59,7 @@ export function WorkflowsScreen(props: {
   readonly commandTargets: WorkflowCommandTargets;
 }): React.JSX.Element {
   const { bridge, route, hasServiceAnswered } = props.context;
+  const starts = useRunStarts(bridge);
   const subject =
     route.kind === "workflows" && route.tab === "builder"
       ? route.definitionId === undefined
@@ -59,7 +69,9 @@ export function WorkflowsScreen(props: {
   const builderKey = useCatalogEditor(bridge, subject, hasServiceAnswered);
   return hasServiceAnswered || builderKey !== undefined ? (
     <WorkflowServiceReadyContext value={hasServiceAnswered}>
-      <AnsweredWorkflowsScreen {...props} builderKey={builderKey} />
+      <RunStartsContext value={starts}>
+        <AnsweredWorkflowsScreen {...props} builderKey={builderKey} />
+      </RunStartsContext>
     </WorkflowServiceReadyContext>
   ) : (
     <WorkflowsDestination
@@ -111,28 +123,27 @@ function AnsweredWorkflowsScreen(props: {
     versionFilter,
     clearFilter,
   );
-  const [heldFailure, setHeldFailure] = useState<{
-    readonly name: string;
-    readonly refusal: ExtendedRefusal;
-  }>();
+  const starts = useRunStarts(bridge);
+  const heldFailures = useSyncExternalStore(starts.subscribe, starts.failures);
   const { backToList, openRun } = screen;
+  const isPaused = screen.feedState.kind === "open" && screen.feedState.pause.held;
+  const destination = useReadScope(bridge, props.context.hasServiceAnswered ? "runs" : undefined);
   const followHeldStart = useCallback<FollowHeldStart>(
-    (name, reply) => {
-      backToList();
+    (reply) => {
+      if (isPaused) backToList();
       const owner = frameStore.getState().route;
       void reply.then((answer) => {
-        if (answer.status !== "refused") return;
-        const existing = readConflictingWorkflowRun(answer.refusal);
-        if (existing === undefined) {
-          setHeldFailure({ name, refusal: answer.refusal });
-        } else if (frameStore.getState().route === owner) {
-          openRun(existing);
+        if (destination.isAbandoned || frameStore.getState().route !== owner) return;
+        if (answer.status === "served") {
+          if (!isPaused) openRun(answer.value.workflowRunId);
+          return;
         }
+        const existing = readConflictingWorkflowRun(answer.refusal);
+        if (existing !== undefined) openRun(existing);
       });
     },
-    [backToList, frameStore, openRun],
+    [backToList, destination, frameStore, isPaused, openRun],
   );
-  const isPaused = screen.feedState.kind === "open" && screen.feedState.pause.held;
   function edit(
     definitionId?: string,
     selected?: WorkflowVersionsHandoff,
@@ -201,19 +212,24 @@ function AnsweredWorkflowsScreen(props: {
         {files.failure !== undefined && (
           <AnnouncedLine element="p" words={files.failure} politeness="assertive" />
         )}
-        {heldFailure !== undefined && (
-          <div className="meridian-workflow-line">
-            <strong>{heldFailure.name}</strong>
-            <WorkflowRefusal action="start this run" refusal={heldFailure.refusal} />
-            <ActionButton
-              onClick={() => {
-                setHeldFailure(undefined);
-              }}
-            >
-              Dismiss
-            </ActionButton>
+        {heldFailures.map((failure) => (
+          <div key={failure.key} className="meridian-workflow-line">
+            <strong>{failure.name}</strong>
+            <WorkflowRefusal
+              action="start this run"
+              refusal={failure.refusal}
+              onTryAgain={
+                failure.intent !== undefined && props.context.hasServiceAnswered
+                  ? () => {
+                      const reply = starts.retry(failure);
+                      if (reply !== undefined) followHeldStart(reply);
+                    }
+                  : undefined
+              }
+            />
+            <ActionButton onClick={() => starts.dismiss(failure)}>Dismiss</ActionButton>
           </div>
-        )}
+        ))}
         <Activity
           mode={route.kind === "workflows" && route.tab === undefined ? "visible" : "hidden"}
         >

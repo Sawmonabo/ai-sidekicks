@@ -10,7 +10,7 @@ import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { WorkflowVersionsHandoff } from "#renderer/features/workflows/handoffs.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { useRunStarts } from "#renderer/features/workflows/hooks/useRunStarts.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
@@ -75,13 +75,13 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
   const clockLocale = useClockLocale();
   const workflowRunId = run.workflowRunId;
   const { review, startedBy, fixSessionId } = run;
-  // The daemon starts the new run from this run's own version, input and mode; each press is a
-  // new re-run, so each carries a key of its own.
+  const starts = useRunStarts(bridge);
   const rerun = useWorkflowCall(
     () =>
-      callDaemon(bridge, "workflow.run.rerun", {
-        workflowRunId,
-        clientIdempotencyKey: crypto.randomUUID(),
+      starts.send({
+        method: "workflow.run.rerun",
+        params: { workflowRunId },
+        version: run.workflowVersionId,
       }),
     (started) => {
       props.onOpenRun(started.workflowRunId);

@@ -215,6 +215,7 @@ function RunForm(props: RunFormProps): React.JSX.Element {
     start.take({
       definition,
       execution,
+      reuseRun,
       ...(asksRepository && repository !== "" ? { projectId: repository as ProjectId } : {}),
       ...(reuseInput || fields.length === 0 ? {} : { input: [{ json: values }] }),
     });
@@ -318,7 +319,9 @@ function RunForm(props: RunFormProps): React.JSX.Element {
         />
       )}
       <div className="meridian-workflow-line">
-        <Popover.Close disabled={!ready || start.state.kind === "sending"}>Cancel</Popover.Close>
+        <Popover.Close disabled={!ready || start.state.kind === "sending"} onClick={start.reset}>
+          Cancel
+        </Popover.Close>
         <ActionButton tone="primary" type="submit" disabled={submitDisabled}>
           {props.label}
         </ActionButton>

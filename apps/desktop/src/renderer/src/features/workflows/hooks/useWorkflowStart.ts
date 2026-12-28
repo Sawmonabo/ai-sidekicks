@@ -6,7 +6,7 @@ import type {
   WorkflowRunStartRequest,
 } from "@ai-sidekicks/contracts/workflow/run/control";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { useRunStarts } from "./useRunStarts.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { HeldStartContext } from "../start/held.js";
 import { useWorkflowCall, type WorkflowCall } from "./useWorkflowCall.js";
@@ -33,31 +33,38 @@ export function useWorkflowStart(
   openExisting = onStarted,
 ): WorkflowStart {
   const [panel, show] = useState<"manual" | PartialExecution>();
+  const starts = useRunStarts(bridge);
   const followHeldStart = useContext(HeldStartContext);
   const call = useWorkflowCall<StartRequest, { workflowRunId: WorkflowRunId }>(
-    ({ definition, execution, projectId, input }: StartRequest) => {
+    ({ definition, execution, projectId, input, reuseRun }: StartRequest) => {
       const request = {
-        clientIdempotencyKey: crypto.randomUUID(),
         workflowVersionId: definition.workflowVersionId,
         ...(projectId === undefined ? {} : { projectId }),
         ...(input === undefined ? {} : { input }),
       };
-      const reply =
+      const reply = starts.send(
         execution === undefined
-          ? callDaemon(bridge, "workflow.run.start", { ...request, mode: "manual" })
-          : callDaemon(bridge, "workflow.node.execute", { ...request, ...execution });
-      followHeldStart?.(definition.name, reply);
-      return reply;
+          ? { method: "workflow.run.start", params: { ...request, mode: "manual" } }
+          : { method: "workflow.node.execute", params: { ...request, ...execution }, reuseRun },
+        followHeldStart === undefined ? undefined : definition.name,
+      );
+      if (followHeldStart === undefined) return reply;
+      show(undefined);
+      followHeldStart(reply);
+      return "handedOff";
     },
     ({ workflowRunId }) => {
       show(undefined);
       onStarted(workflowRunId);
     },
-    // A held start leaves this form. Its answer belongs to the Runs tab instead.
-    followHeldStart === undefined ? openExisting : undefined,
+    openExisting,
   );
   return {
     ...call,
+    reset: () => {
+      if (call.state.kind === "refused") starts.discard(call.state.refusal);
+      call.reset();
+    },
     panel,
     setPanel: (next) => {
       if (call.state.kind === "sending") return;
@@ -70,6 +77,7 @@ export function useWorkflowStart(
 interface StartRequest {
   readonly definition: Pick<WorkflowDefinitionReadResponse, "name" | "workflowVersionId">;
   readonly execution?: PartialExecution | undefined;
+  readonly reuseRun?: WorkflowRunId | undefined;
   readonly projectId?: ProjectId;
   readonly input?: WorkflowRunStartRequest["input"];
 }

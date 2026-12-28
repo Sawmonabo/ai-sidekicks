@@ -27,10 +27,11 @@ export interface WorkflowCall<TRequest, TResult> {
  * Hold one daemon call a person's press sends on the workflows screen, and how it settled. A
  * settlement after the view is gone sets nothing. `onDone` runs once per served answer, after the
  * state is set. A start may instead follow the run named by a key conflict, without
- * reporting that this request succeeded.
+ * reporting that this request succeeded. A held start hands its promise to Runs before leaving
+ * the control. The control then owns no pending answer, even if it stays mounted in a hidden tab.
  */
 export function useWorkflowCall<TRequest, TResult>(
-  send: (request: TRequest) => Promise<DaemonReply<TResult>>,
+  send: (request: TRequest) => Promise<DaemonReply<TResult>> | "handedOff",
   onDone?: (result: TResult, request: TRequest) => void,
   onExistingRun?: (id: WorkflowRunId) => void,
 ): WorkflowCall<TRequest, TResult> {
@@ -52,9 +53,15 @@ export function useWorkflowCall<TRequest, TResult>(
         return;
       }
       isSending.current = true;
-      setState({ kind: "sending" });
       const call = latestSend.current;
-      void call.send(request).then((reply) => {
+      const answer = call.send(request);
+      if (answer === "handedOff") {
+        isSending.current = false;
+        setState({ kind: "idle" });
+        return;
+      }
+      setState({ kind: "sending" });
+      void answer.then((reply) => {
         isSending.current = false;
         if (!isMounted.current) {
           return;
