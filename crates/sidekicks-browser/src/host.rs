@@ -190,10 +190,8 @@ impl<L: PageLink + 'static> Browser<L> {
         if self.inner.relay.link.transport_id() != Some(owner) {
             return Ok(());
         }
-        let mut frame = session.list();
-        let at = pages::index(&frame, page_id)?;
-        let page = self
-            .ensure(&session, &mut live, &frame.pages[at], None, false, None)
+        let (page, mut frame, at) = self
+            .restore_for_update(&session, &mut live, page_id, None)
             .await?;
         self.selection_changed(session.id);
         page.commands(None)
@@ -345,18 +343,14 @@ impl<L: PageLink + 'static> Browser<L> {
             return Err(error);
         }
         self.selection_changed(session.id);
-        let view = prepared
-            .as_ref()
-            .map(|prepared| &prepared.view)
-            .or_else(|| live.get(&id))
-            .ok_or(Refusal::NoPage)?;
+        let page = targets::opening_page(live, &id, prepared.as_ref())?;
         let result = async {
             let _action = if matches!(source, OpenPage::Preview(_)) {
                 None
             } else {
-                Some(view.page.begin_action(None).await?)
+                Some(page.begin_action(None).await?)
             };
-            let commands = view.page.commands(None);
+            let commands = page.commands(None);
             let navigation = destination.navigate(&commands, wait).await;
             commands
                 .finish_navigation(&mut frame.pages[at], navigation, None)
@@ -396,10 +390,8 @@ impl<L: PageLink + 'static> Browser<L> {
         request: PreviewPageRequest,
         admission: Option<&Admission<'_>>,
     ) -> Result<PreviewPageActivateResponse> {
-        let mut frame = session.list();
-        let at = pages::index(&frame, &request.page_id)?;
-        let page = self
-            .ensure(session, live, &frame.pages[at], None, false, admission)
+        let (page, mut frame, at) = self
+            .restore_for_update(session, live, &request.page_id, admission)
             .await?;
         page.commands(admission)
             .send("Page.bringToFront", json!({}))
@@ -547,55 +539,69 @@ impl<L: PageLink + 'static> Browser<L> {
         request: PreviewPageNavigateRequest,
         admission: Option<&Admission<'_>>,
     ) -> Result<PreviewPageNavigateResponse> {
+        let id = &request.page_id;
         let mut frame = session.list();
-        let at = pages::index(&frame, &request.page_id)?;
+        let at = pages::index(&frame, id)?;
         let current = &frame.pages[at];
-        let mut history = None;
-        let requested = match &request.to {
+        let (url, port, history) = match &request.to {
             PreviewNavigationTarget::Address { address } => {
-                Some(pages::location(current, address.as_str())?)
+                let (url, port) = pages::location(current, address.as_str())?;
+                (url, port, None)
             }
-            PreviewNavigationTarget::Reload {} if current.address.as_str() != "about:blank" => {
-                Some((
-                    pages::address(current.address.as_str())?,
-                    current.dev_server_port,
-                ))
-            }
+            PreviewNavigationTarget::Reload {} if current.address.as_str() != "about:blank" => (
+                pages::address(current.address.as_str())?,
+                current.dev_server_port,
+                None,
+            ),
             PreviewNavigationTarget::Back {}
             | PreviewNavigationTarget::Forward {}
-            | PreviewNavigationTarget::Reload {} => None,
-        };
-        let page = self
-            .ensure(session, live, current, None, requested.is_some(), admission)
-            .await?;
-        let target = match &request.to {
-            PreviewNavigationTarget::Back {} | PreviewNavigationTarget::Forward {} => {
+            | PreviewNavigationTarget::Reload {} => {
+                let page = self
+                    .ensure(session, live, current, None, false, admission)
+                    .await?;
+                frame = session.list();
+                if matches!(request.to, PreviewNavigationTarget::Reload {}) {
+                    page.commands(None)
+                        .refresh(&mut frame.pages[at], None)
+                        .await?;
+                    self.inner.pages.save(session, frame, None).await?;
+                    return Ok(navigation_response(&session.list().pages[at]));
+                }
                 if let Some(admission) = admission {
-                    admission.check_document(page, current)?;
+                    admission.check_document(page, &frame.pages[at])?;
                 }
                 let offset = if matches!(request.to, PreviewNavigationTarget::Back {}) {
                     -1
                 } else {
                     1
                 };
-                let (id, url, port) = page.commands(admission).history(offset).await?;
-                history = Some(id);
-                Some((url, port))
-            }
-            PreviewNavigationTarget::Address { .. } | PreviewNavigationTarget::Reload {} => {
-                requested
+                let (entry, url, port) = page.commands(admission).history(offset).await?;
+                (url, port, Some(entry))
             }
         };
-        if let Some((url, port)) = target {
-            let destination = self.destination(session, url.clone(), port, false).await?;
+        let destination = self.destination(session, url.clone(), port, false).await?;
+        // History already has its restored document. A typed address or reload
+        // must not first navigate a released tab to its old address.
+        let prepared = if history.is_none() {
             if let Some(admission) = admission {
                 admission.check()?;
             }
-            let _action = if admission.is_some() {
-                Some(page.begin_action(admission).await?)
+            self.prepare(session, live, &frame.pages[at], None, true, admission)
+                .await?
+        } else {
+            None
+        };
+        let mut committed = false;
+        let result: Result<()> = async {
+            let page = targets::opening_page(live, id, prepared.as_ref())?;
+            let _action = if let Some(admission) = admission {
+                admission.check()?;
+                Some(page.begin_action(Some(admission)).await?)
             } else {
                 None
             };
+            let current = &frame.pages[at];
+            let replacement = Some((id, &destination, &self.inner.discovery));
             if matches!(request.to, PreviewNavigationTarget::Reload {})
                 && !current.released
                 && destination.reaches(&url)
@@ -607,59 +613,44 @@ impl<L: PageLink + 'static> Browser<L> {
                     .send("Page.reload", json!({}))
                     .await?;
                 if destination.routed() {
-                    self.inner
-                        .pages
-                        .save(
-                            session,
-                            frame,
-                            Some((&request.page_id, &destination, &self.inner.discovery)),
-                        )
-                        .await?;
+                    self.inner.pages.save(session, frame, replacement).await?;
                 }
-            } else {
-                pages::replace(
-                    &mut frame.pages[at],
-                    destination.opening(request.page_id.clone())?,
-                );
-                self.inner
-                    .pages
-                    .save(
-                        session,
-                        frame.clone(),
-                        Some((&request.page_id, &destination, &self.inner.discovery)),
-                    )
-                    .await?;
-                self.selection_changed(session.id);
-                let page = page.commands(None);
-                let expected = history.filter(|_| destination.reaches(&url));
-                let navigation = if let Some(id) = expected {
-                    page.send("Page.navigateToHistoryEntry", json!({"entryId":id}))
-                        .await
-                        .map(|_| ())
-                } else {
-                    destination.navigate(&page, "load").await
-                };
-                let result = page
-                    .finish_navigation(&mut frame.pages[at], navigation, expected)
-                    .await;
-                self.inner.pages.save(session, frame, None).await?;
-                result?;
+                return Ok(());
             }
-        } else {
-            page.commands(None)
-                .refresh(&mut frame.pages[at], None)
+            pages::replace(&mut frame.pages[at], destination.opening(id.clone())?);
+            if let Some(admission) = admission {
+                admission.check()?;
+            }
+            self.inner
+                .pages
+                .save(session, frame.clone(), replacement)
                 .await?;
+            committed = true;
+            self.selection_changed(session.id);
+            let page = page.commands(None);
+            let expected = history.filter(|_| destination.reaches(&url));
+            let navigation = if let Some(entry) = expected {
+                page.send("Page.navigateToHistoryEntry", json!({"entryId":entry}))
+                    .await
+                    .map(|_| ())
+            } else {
+                destination.navigate(&page, "load").await
+            };
+            let result = page
+                .finish_navigation(&mut frame.pages[at], navigation, expected)
+                .await;
             self.inner.pages.save(session, frame, None).await?;
+            result
         }
-        let tab = &session.list().pages[at];
-        let answer = PreviewPageNavigateResponse {
-            page_id: request.page_id,
-            address: tab.address.clone(),
-            moved_from: moved_from(tab),
-            back_depth: tab.back_depth,
-            forward_depth: tab.forward_depth,
-        };
-        Ok(answer)
+        .await;
+        // A failed load after the first save belongs to the committed tab and can be retried.
+        if committed || result.is_ok() {
+            self.publish(session, live, id, prepared)?;
+        } else {
+            self.discard(session, id, prepared).await;
+        }
+        result?;
+        Ok(navigation_response(&session.list().pages[at]))
     }
 
     /// Updates the tab's zoom. Main applies the value from the committed frame.
@@ -778,6 +769,16 @@ impl<L: PageLink + 'static> Browser<L> {
                 }
             }
         });
+    }
+}
+
+fn navigation_response(tab: &PreviewPage) -> PreviewPageNavigateResponse {
+    PreviewPageNavigateResponse {
+        page_id: tab.page_id.clone(),
+        address: tab.address.clone(),
+        moved_from: moved_from(tab),
+        back_depth: tab.back_depth,
+        forward_depth: tab.forward_depth,
     }
 }
 

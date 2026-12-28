@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use sidekicks_contracts::preview::page::{PreviewPage, PreviewPageId, PreviewPageRequest};
+use sidekicks_contracts::preview::page::{
+    PreviewPage, PreviewPageId, PreviewPageListFrame, PreviewPageRequest,
+};
 use sidekicks_std::mutex_lock::lock;
 use tokio::time::Instant;
 use url::Url;
@@ -16,13 +18,44 @@ use crate::tools::{Admission, Expired};
 
 /// Only a newly created target belongs to this operation on failure.
 pub(super) struct Prepared {
-    /// Also used by navigation while this target is still private.
-    pub(super) view: LivePage,
+    view: LivePage,
     changes: tokio::sync::watch::Receiver<u64>,
     rejoined: bool,
 }
 
+/// Use a private target when opening a page, or the existing live tab when reusing one.
+pub(super) fn opening_page<'a>(
+    live: &'a LivePages,
+    id: &PreviewPageId,
+    prepared: Option<&'a Prepared>,
+) -> Result<&'a Page> {
+    let view = prepared
+        .map(|prepared| &prepared.view)
+        .or_else(|| live.get(id))
+        .ok_or(Refusal::NoPage)?;
+    Ok(&view.page)
+}
+
 impl<L: PageLink + 'static> Browser<L> {
+    /// Restoration can commit a new address and load state before the caller updates selection.
+    pub(super) async fn restore_for_update<'a>(
+        &self,
+        session: &Arc<Session>,
+        live: &'a mut LivePages,
+        id: &PreviewPageId,
+        admission: Option<&Admission<'_>>,
+    ) -> Result<(&'a Page, PreviewPageListFrame, usize)> {
+        let (tab, at) = {
+            let frame = session.updates.borrow();
+            let at = pages::index(&frame, id)?;
+            (frame.pages[at].clone(), at)
+        };
+        let page = self
+            .ensure(session, live, &tab, None, false, admission)
+            .await?;
+        Ok((page, session.list(), at))
+    }
+
     /// Restore a released tab while holding the calling session's command lock.
     pub(crate) async fn ensure<'a>(
         &self,
