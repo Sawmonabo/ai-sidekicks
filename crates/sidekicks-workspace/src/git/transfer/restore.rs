@@ -694,9 +694,6 @@ impl InstallationFiles {
         let path = self.target.join(relative);
         let folder = path.parent().ok_or(TransferError::Invalid)?;
         let held = self.ensure_directory(folder)?;
-        if *permissions > 0o777 || *permissions & 0o400 == 0 {
-            return Err(TransferError::Invalid);
-        }
         let mut mode = held
             .creation_mode(*permissions)?
             .ok_or(TransferError::Unsupported)?;

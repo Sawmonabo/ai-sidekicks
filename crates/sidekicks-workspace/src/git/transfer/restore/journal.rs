@@ -61,7 +61,10 @@ pub(super) fn preflight(
     };
     for entry in &inventory.files {
         super::super::payload::canceled(&payload.cancel)?;
-        if matches!(entry.content, Content::File { .. }) {
+        if let Content::File { permissions, .. } = &entry.content {
+            if *permissions > 0o777 || *permissions & 0o400 == 0 {
+                return Err(TransferError::Invalid);
+            }
             reserve(files::relative(&entry.path)?, true)?;
         }
     }
