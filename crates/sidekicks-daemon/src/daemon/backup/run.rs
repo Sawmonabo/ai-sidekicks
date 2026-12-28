@@ -224,6 +224,8 @@ pub(crate) enum BackupLastRunError {
     Pool(#[from] DatabaseReadError),
 }
 
+type MirrorInputs = (Arc<CheckedCopy>, Arc<MirrorSources>, Arc<MirrorFolder>);
+
 // One written backup, and the writer thread's count of writes at the last step of the copy.
 struct WrittenBackup {
     backup_id: BackupId,
@@ -707,6 +709,7 @@ pub(super) fn read_backups(
 
 // Browsing accepts imported copies without a marker. Retention must scan only our own
 // generations, independently of how much can be sent to the window.
+#[derive(Clone, Copy)]
 enum BackupScan<'a> {
     Browse(Option<&'a CancellationToken>),
     Retention,
@@ -740,10 +743,12 @@ fn visit_backups(
             continue;
         }
         let path = entry.path();
-        match scan {
-            BackupScan::Retention if !publication::is_backup_folder(&path)? => continue,
-            BackupScan::Browse(_) if !entry_identity(&path)?.is_folder => continue,
-            _ => {}
+        let selected = match scan {
+            BackupScan::Retention => publication::is_backup_folder(&path)?,
+            BackupScan::Browse(_) => entry_identity(&path)?.is_folder,
+        };
+        if !selected {
+            continue;
         }
         let manifest = read_backup_manifest(&path, manifest_reader(Some(&mut remaining)));
         // Only retention considers a marked folder whose manifest was never published.
@@ -779,7 +784,7 @@ fn check_and_place(
     home: &Path,
     staged: &Path,
     held: Arc<File>,
-) -> Result<(Arc<CheckedCopy>, Arc<MirrorSources>, Arc<MirrorFolder>), BackupRunError> {
+) -> Result<MirrorInputs, BackupRunError> {
     let folder = &active.folder;
     active.verify_stage().map_err(at(folder))?;
     let staging_name = staged

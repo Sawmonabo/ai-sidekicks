@@ -1,6 +1,7 @@
 //! A local update owns one wait. No work is refused until the final idle decision.
 //! The feed stays on the gateway's lane until its last frame is written or the peer goes away.
 
+use std::error::Error;
 use std::sync::{Arc, Weak};
 
 use futures::FutureExt as _;
@@ -78,7 +79,7 @@ pub(super) fn register(
             async move {
                 let feed: Box<dyn Feed<Emission = DaemonIdleRestartNotification>> =
                     Box::new(RestartWait {
-                        permit: Some(permit.map_err(|_| HandlerError::Canceled)?),
+                        permit: Some(permit.map_err(canceled)?),
                         mode: request.mode,
                         commits: sources.writer.follow_commits(),
                         starting: sources.admission.starting(),
@@ -133,9 +134,7 @@ impl RestartWait {
     }
 
     fn terminals_changed(&self) -> Result<bool, HandlerError> {
-        self.terminal_changes
-            .has_changed()
-            .map_err(|_| HandlerError::Canceled)
+        self.terminal_changes.has_changed().map_err(canceled)
     }
 
     async fn wait_for_change(&mut self) -> Result<(), HandlerError> {
@@ -144,10 +143,10 @@ impl RestartWait {
             .as_mut()
             .expect("the reading armed its watch");
         tokio::select! {
-            result = self.commits.changed() => result.map_err(|_| HandlerError::Canceled)?,
-            result = self.starting.changed() => result.map_err(|_| HandlerError::Canceled)?,
+            result = self.commits.changed() => result.map_err(canceled)?,
+            result = self.starting.changed() => result.map_err(canceled)?,
             result = self.terminal_changes.changed() => {
-                result.map_err(|_| HandlerError::Canceled)?;
+                result.map_err(canceled)?;
                 self.shells = None;
             }
             () = provider => self.provider_change = None,
@@ -195,7 +194,7 @@ impl RestartWait {
                 continue;
             }
             // Refresh the lane after the reads and before the irreversible decision.
-            gate.ready().await.map_err(|_| HandlerError::Canceled)?;
+            gate.ready().await.map_err(canceled)?;
             // Check a driver notification that raced the read without consuming a later one.
             if self
                 .provider_change
@@ -279,4 +278,12 @@ impl Drop for RestartWait {
             (self.sources.accept_stop)(DaemonStopReason::Restart);
         }
     }
+}
+
+fn canceled(error: impl Error + 'static) -> HandlerError {
+    tracing::debug!(
+        error = &error as &(dyn Error + 'static),
+        "the idle restart wait was canceled"
+    );
+    HandlerError::Canceled
 }

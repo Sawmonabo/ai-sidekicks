@@ -234,7 +234,9 @@ fn keep_unavailable(
     let file = match open_regular_file(mirror, Path::new(MIRROR_ROOTS_FILE_NAME))? {
         RegularFileOpen::Opened(file) if file_facts_of(&file)?.link_count == 1 => file,
         RegularFileOpen::Gone => return Ok(()),
-        _ => return Err(io::ErrorKind::InvalidData.into()),
+        RegularFileOpen::Opened(_) | RegularFileOpen::Link | RegularFileOpen::SpecialFile => {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
     };
     let data = data_folder(home);
     let previous: Vec<MirrorRoot> = serde_json::from_reader(io::BufReader::new(file))?;

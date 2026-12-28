@@ -46,6 +46,13 @@ use crate::run::start_request::RunTurnStart;
 /// The machine's device a test engine records as the actor of what the machine itself does.
 pub const TEST_MACHINE_DEVICE: &str = "machine-device";
 
+impl RunEngine {
+    /// Share the engine's setup gate with provider sessions that deliver its runs.
+    pub fn test_execution_postures(&self) -> Arc<ExecutionPostureService> {
+        Arc::clone(&self.execution_postures)
+    }
+}
+
 /// An engine on `database`, appending through `event_log`, with no registered driver, no
 /// interventions service, no plan holds and its posture files under `home`; a test makes the
 /// tables its runs need.

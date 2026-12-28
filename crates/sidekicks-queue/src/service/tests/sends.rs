@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use futures::FutureExt as _;
 use rstest::rstest;
 use serde_json::json;
 use sidekicks_contracts::artifacts::id::ArtifactId;
@@ -37,7 +38,10 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::MockProviderDriver;
-use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
+use sidekicks_provider::driver::contract::params_and_results::{
+    RunOpeningItem, SessionProcessState,
+};
+use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use sidekicks_session::queue_store::plan_message::{PlanPrompt, SeedMarkdown};
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord, RecordedQueueItemState};
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
@@ -236,7 +240,17 @@ async fn a_new_lead_run_is_admitted_with_the_configured_token_limit() {
 // (the repeat is refused `provider.account.notRegistered`).
 #[tokio::test]
 async fn a_send_repeated_after_its_account_was_removed_answers_the_saved_one() {
-    let fixture = fixture(MockProviderDriver::new()).await;
+    let mut original = MockProviderDriver::new();
+    original
+        .expect_session_process_state()
+        .times(1)
+        .return_const(SessionProcessState::Down);
+    original
+        .expect_check_session_start()
+        .withf(|launch| launch.provider_account_id == test_provider_account_id())
+        .times(1)
+        .returning(|_| async { Ok(None) }.boxed());
+    let fixture = fixture(original).await;
     fixture.insert_run("queued").await;
     let item_id = fixture.send().await.expect("the original send was saved");
     let key = fixture

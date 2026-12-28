@@ -35,6 +35,7 @@ use sidekicks_provider::process_identity::{
 use sidekicks_session::agents::schema::{
     insert_test_agent_row, schema_parts as agents_schema_parts,
 };
+use sidekicks_session::checkpoints::schema::schema_parts as checkpoint_schema_parts;
 use sidekicks_session::questions::schema::schema_parts;
 use sidekicks_session::queue_store::test_items::{self, words};
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemReader, QueueItemRecord};
@@ -51,7 +52,7 @@ use super::test_fixture::test_delivery_deps;
 use super::{OpeningMessages, QueueDelivery, QueueDeliveryDeps};
 use crate::provider_session::ProviderSessions;
 use crate::provider_session::test_opening::{
-    OrphanedAnswersStandIn, RecordedResumedRuns, test_provider_sessions,
+    OrphanedAnswersStandIn, RecordedResumedRuns, test_execution_postures, test_provider_sessions,
 };
 use crate::session_lock::QueueSessionLock;
 
@@ -112,7 +113,11 @@ struct Fixture {
 }
 
 async fn fixture(driver: MockProviderDriver) -> Fixture {
-    let database = TestDatabase::new(schema_parts().with_parts(agents_schema_parts()));
+    let database = TestDatabase::new(
+        schema_parts()
+            .with_parts(checkpoint_schema_parts())
+            .with_parts(agents_schema_parts()),
+    );
     let log = open_log(&database, None).await;
     let session_id = test_session_id();
     insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
@@ -142,9 +147,9 @@ async fn fixture(driver: MockProviderDriver) -> Fixture {
     let provider_sessions = test_provider_sessions(
         database.path().parent().expect("the database has a folder"),
         Arc::clone(&pool),
-        Arc::clone(&log.service),
-        Arc::clone(&log.writer),
+        (&log.service, &log.writer),
         Arc::clone(&providers),
+        test_execution_postures(),
         Arc::new(RecordedResumedRuns::default()).registered(),
         Arc::new(OrphanedAnswersStandIn::<ApprovalRequestId>::default()),
     );

@@ -116,10 +116,11 @@ impl DiagnosticFile {
 
     /// Reject oversized inputs before allocation. Read only the selected bytes.
     pub(crate) fn read(&self, limit: usize) -> io::Result<Vec<u8>> {
-        if self.facts.size > limit as u64 {
+        let len = usize::try_from(self.facts.size)
+            .map_err(|error| io::Error::new(io::ErrorKind::FileTooLarge, error))?;
+        if len > limit {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
-        let len = usize::try_from(self.facts.size).map_err(|_| io::ErrorKind::FileTooLarge)?;
         let mut data = Vec::new();
         data.try_reserve_exact(len).map_err(io::Error::other)?;
         data.resize(len, 0);

@@ -71,7 +71,7 @@ pub(crate) async fn serve(
                             else {
                                 return stream.reply(&BackupSource::Missing).await;
                             };
-                            source = selection.path().to_owned();
+                            selection.path().clone_into(&mut source);
                             Some(selection)
                         }
                         (Root::Conversations { account, .. }, None) => {

@@ -232,8 +232,11 @@ impl Event<'_> {
     }
 
     fn read_row(&self, handler: &JsonRecord) -> Result<(Row, Instant), Failure> {
-        let row: Row = serde_json::from_value(serde_json::to_value(handler)?)
-            .map_err(|_| "The saved agent hook could not be read.")?;
+        let row: Row = serde_json::from_value(serde_json::to_value(handler)?).map_err(|error| {
+            // A deserialization error can quote a command, prompt or header.
+            tracing::debug!(category = ?error.classify(), "invalid saved agent hook");
+            "The saved agent hook could not be read."
+        })?;
         let timeout = match (row.timeout, self.name, &row.handler) {
             (Some(seconds), "SessionEnd", _) => Duration::from_secs(seconds.min(60)),
             (Some(seconds), _, _) => Duration::from_secs(seconds),

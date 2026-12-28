@@ -154,9 +154,9 @@ pub(super) fn prepare(
                     provider: row.provider.clone(),
                     source: row.distribution_homes.clone(),
                     // Even an exact native identity says nothing about any guest.
-                    local: current
-                        .map(|row| row.distribution_homes.clone())
-                        .unwrap_or_default(),
+                    local: current.map_or_else(HomePlacements::default, |row| {
+                        row.distribution_homes.clone()
+                    }),
                     removed,
                 },
             );

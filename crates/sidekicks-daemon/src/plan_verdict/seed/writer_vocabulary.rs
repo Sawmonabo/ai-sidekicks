@@ -12,6 +12,7 @@ use sidekicks_contracts::provider::driver::commands::{
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
@@ -140,7 +141,7 @@ fn compose_writer_vocabulary(
             .into_iter()
             .map(|tool| WriterName {
                 name: tool.name,
-                description: tool.description.map(|text| text.into_string()),
+                description: tool.description.map(FreeFormText::into_string),
             })
             .collect(),
         bare_names: entries.chain(agents).collect(),

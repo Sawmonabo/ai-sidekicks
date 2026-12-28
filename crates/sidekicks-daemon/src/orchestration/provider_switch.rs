@@ -382,7 +382,8 @@ mod tests {
         TestProviderAccounts, bind_run_to_first_provider, registry_of_first_provider,
     };
     use sidekicks_queue::provider_session::test_opening::{
-        OrphanedAnswersStandIn, RecordedResumedRuns, test_provider_sessions,
+        OrphanedAnswersStandIn, RecordedResumedRuns, test_execution_postures,
+        test_provider_sessions,
     };
     use sidekicks_session::agents::projection::test_fixture::{
         binding, binding_changed, project, session_created, write_log_row,
@@ -519,9 +520,9 @@ mod tests {
                 sessions: test_provider_sessions(
                     settings_folder.path(),
                     Arc::clone(&pool),
-                    Arc::clone(&event_log),
-                    Arc::clone(&writer),
+                    (&event_log, &writer),
                     Arc::clone(&providers),
+                    test_execution_postures(),
                     Arc::new(RecordedResumedRuns::new(Box::new(|_| {}))).registered(),
                     Arc::new(OrphanedAnswersStandIn::default()),
                 ),

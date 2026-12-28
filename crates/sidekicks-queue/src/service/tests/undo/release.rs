@@ -526,7 +526,7 @@ pub(super) fn accepted_edit(identity: &RestoreIdentity, point: &Checkpoint) -> R
         "plan": {
             "session_id": point.session_id, "sources": [], "origins": {}, "versions": [],
             "incomplete_anchor": false, "anchor_paths": [], "after_images": {}, "shadows": {},
-            "volumes": [], "is_git": false, "bring_back": false, "head_moves": [],
+            "links": {}, "volumes": [], "is_git": false, "bring_back": false, "head_moves": [],
             "unmerged": [], "branch_moved": [], "also_changed_by": [],
             "commands_ran_after_point": false, "ignored_folders": [], "uncovered": []
         }

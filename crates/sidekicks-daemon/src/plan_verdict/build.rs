@@ -35,7 +35,7 @@ use crate::plan_verdict::resolve::PlanResolveError;
 /// The checked session transition or the independent owner of a held request.
 pub(super) enum HeldBuild<'a> {
     /// The lead's checked transition stays locked through its mode write.
-    Lead(BuildPermission<'a>),
+    Lead(Box<BuildPermission<'a>>),
     /// A held request on this agent's own process.
     Agent(AgentId),
 }
@@ -211,9 +211,12 @@ impl PlanBuild<'_, '_> {
         permission
             .answer_plan(self.driver, *self.hold.key(), self.plan.holds_request)
             .await
-            .map_err(|error| match error {
-                ProviderSessionError::Driver(driver) => PlanResolveError::Driver(driver),
-                other => PlanResolveError::ProviderSession(other),
+            .map_err(|error| {
+                if let ProviderSessionError::Driver(driver) = error {
+                    PlanResolveError::Driver(driver)
+                } else {
+                    PlanResolveError::ProviderSession(error)
+                }
             })
     }
 
@@ -277,7 +280,8 @@ mod tests {
     use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
     use sidekicks_provider::driver::test_registry::registry_of_first_provider;
     use sidekicks_queue::provider_session::test_opening::{
-        OrphanedAnswersStandIn, RecordedResumedRuns, test_provider_sessions,
+        OrphanedAnswersStandIn, RecordedResumedRuns, test_execution_postures,
+        test_provider_sessions,
     };
     use sidekicks_session::console_state::{read_session_mode, session_mode_change_statement};
 
@@ -341,9 +345,9 @@ mod tests {
                 .parent()
                 .expect("the database has a folder"),
             Arc::clone(&fixture.store.reads),
-            Arc::clone(&fixture.store.event_log),
-            Arc::clone(&fixture.store.writer),
+            (&fixture.store.event_log, &fixture.store.writer),
             providers,
+            test_execution_postures(),
             Arc::new(RecordedResumedRuns::default()).registered(),
             Arc::new(OrphanedAnswersStandIn::<ApprovalRequestId>::default()) as Arc<_>,
         );
@@ -368,12 +372,12 @@ mod tests {
             plan: &plan,
             device_id: device("device-a"),
         }
-        .build_held(HeldBuild::Lead(
+        .build_held(HeldBuild::Lead(Box::new(
             sessions
                 .hold_build(session_id)
                 .await
                 .expect("the session allows a build"),
-        ))
+        )))
         .await
         .expect("the held build settles");
 

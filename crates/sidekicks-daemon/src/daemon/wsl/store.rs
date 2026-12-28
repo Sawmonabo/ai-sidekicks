@@ -11,6 +11,7 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::wsl::{Availability, InstalledRuntime, RuntimeStore};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -118,7 +119,7 @@ impl RuntimeStore for Runtimes {
                     // when launches stopped. Both instants use stored UTC milliseconds.
                     let outage = match &change {
                         Availability::NotAnswering { since } => Some(since),
-                        _ => None,
+                        Availability::Inventory(_) | Availability::RestartFailed { .. } => None,
                     };
                     let mut sessions = reader.prepare(
                         "SELECT id, place FROM sessions WHERE place IS NOT NULL
@@ -130,7 +131,7 @@ impl RuntimeStore for Runtimes {
                          AND type='session.notice.posted' AND CASE WHEN json_valid(payload)
                          THEN json_extract(payload,'$.kind')='distributionRemoved' END)",
                     )?;
-                    let mut rows = sessions.query([outage.map(|since| since.as_str())])?;
+                    let mut rows = sessions.query([outage.map(WireInstant::as_str)])?;
                     let mut notices = Vec::new();
                     while let Some(row) = rows.next()? {
                         let Some(Place::Wsl(place)) = place_column(row, 1)? else {

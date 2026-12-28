@@ -31,8 +31,11 @@ pub(crate) type UpdateMaintenance = Arc<
 /// administer the machine helper even on behalf of its registered user.
 #[derive(Clone)]
 pub(crate) enum WakeAccess {
+    /// The platform schedules wakes without installing a helper.
     Direct,
+    /// This profile cannot install or administer the machine's helper.
     Isolated,
+    /// Wake settings and bookings share this helper's registration.
     Helper(Arc<dyn MachineWakeHelper>),
 }
 

@@ -77,7 +77,5 @@ pub(in crate::daemon::process) async fn save(
         })
         .await?
     };
-    timeout_at(deadline, save)
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+    timeout_at(deadline, save).await?
 }

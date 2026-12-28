@@ -10,7 +10,7 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use sidekicks_platforms::{EntryIdentity, PathRules, Spawner};
+use sidekicks_platforms::{EntryIdentity, HeldFolder, PathRules, Spawner};
 use sidekicks_std::helper_mode::child::start_helper_mode_child;
 use sidekicks_store::data_folder::removal::RemovalRoot;
 use tokio::process::{Child, Command};
@@ -225,7 +225,7 @@ impl MonitorStart {
         let (identity, socket, socket_folder) = tokio::task::spawn_blocking(move || {
             let identity = data
                 .held()
-                .and_then(|root| root.identity())
+                .and_then(HeldFolder::identity)
                 .map_err(|source| CrashMonitorError::Folder {
                     path: data.path().to_owned(),
                     source,

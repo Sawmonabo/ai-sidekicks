@@ -212,8 +212,10 @@ impl MachineSettingsFile {
             let file = FileSnapshot::read(path, MAX_MESSAGE_BYTES, |_| Ok(())).none_if_missing()?;
             match file {
                 None => Ok(MachineSettings::default()),
-                Some(file) => parse_settings_file(&file.bytes)
-                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidData)),
+                Some(file) => parse_settings_file(&file.bytes).map_err(|cause| {
+                    tracing::debug!(?cause, "the machine settings snapshot was invalid");
+                    io::Error::from(io::ErrorKind::InvalidData)
+                }),
             }
         })
         .await
@@ -736,22 +738,22 @@ fn apply_change(
             let preferences = &mut settings.notifications;
             match change {
                 NotificationSettingsChange::AppIconCount { value } => {
-                    preferences.app_icon_count = value
+                    preferences.app_icon_count = value;
                 }
                 NotificationSettingsChange::NotifyOutsideApp { value } => {
-                    preferences.notify_outside_app = value
+                    preferences.notify_outside_app = value;
                 }
                 NotificationSettingsChange::Banner { kind, value } => {
-                    preferences.kinds.set(kind, value)
+                    preferences.kinds.set(kind, value);
                 }
                 NotificationSettingsChange::WebAddress { value } => {
-                    preferences.web_address.enabled = value
+                    preferences.web_address.enabled = value;
                 }
                 NotificationSettingsChange::WebKind { kind, value } => {
-                    preferences.web_address.kinds.set(kind, value)
+                    preferences.web_address.kinds.set(kind, value);
                 }
                 NotificationSettingsChange::After { value } => {
-                    preferences.email_digest.after = value
+                    preferences.email_digest.after = value;
                 }
                 NotificationSettingsChange::Mailbox { expected, change } => {
                     let digest = &mut preferences.email_digest;
@@ -785,7 +787,7 @@ fn apply_change(
         MachineSettingsChange::Voice(change) => match change {
             VoiceSettingsChange::Mode(mode) => settings.voice.mode = mode,
             VoiceSettingsChange::DictationLanguage(language) => {
-                settings.voice.dictation_language = language
+                settings.voice.dictation_language = language;
             }
         },
     }

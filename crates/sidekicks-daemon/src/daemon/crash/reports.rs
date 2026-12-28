@@ -502,7 +502,7 @@ fn read_key(data_folder: &RemovalRoot) -> io::Result<Option<[u8; REPORT_KEY_LENG
     data_folder.verify()?;
     snapshot
         .map(|snapshot| {
-            snapshot.bytes.try_into().map_err(|_| {
+            snapshot.bytes.try_into().map_err(|_damaged_key| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     "the crash report key is damaged",

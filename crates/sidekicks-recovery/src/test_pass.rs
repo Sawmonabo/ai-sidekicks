@@ -275,6 +275,7 @@ impl PassFixture {
             sidekicks_approval::schema::schema_parts()
                 .with_parts(sidekicks_artifact::plans::schema::schema_parts())
                 .with_parts(sidekicks_workflow::schema::schema_parts())
+                .with_parts(sidekicks_session::checkpoints::schema::schema_parts())
                 .with_parts(sidekicks_session::agents::schema::schema_parts())
                 .with_parts(sidekicks_session::agent_tree::schema::schema_parts()),
         );
@@ -793,9 +794,9 @@ fn resuming_provider_sessions(
             .parent()
             .expect("the database has a folder"),
         Arc::clone(&store.reads),
-        Arc::clone(&store.event_log),
-        Arc::clone(&store.writer),
+        (&store.event_log, &store.writer),
         Arc::clone(providers),
+        engine.test_execution_postures(),
         Arc::clone(&resumed_runs),
         Arc::new(OrphanedAnswersStandIn::<ApprovalRequestId>::default()),
     );

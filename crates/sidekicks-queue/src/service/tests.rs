@@ -37,7 +37,7 @@ use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
-    RunOpeningItem, SessionProcessState, StartRunParams,
+    ObservedBinding, RunOpeningItem, SessionProcessState, StartRunParams,
 };
 use sidekicks_provider::driver::error_causes::{
     provider_failure_refusal, session_process_unavailable,
@@ -258,6 +258,10 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
         }
         .boxed()
     });
+    driver
+        .expect_observed_binding_for()
+        .withf(|_, model| model == "test-model")
+        .returning(|_, _| ObservedBinding::default());
     let settling = Arc::clone(calls);
     driver
         .expect_settle_session()
@@ -533,9 +537,9 @@ fn queue_over(
     let provider_sessions = test_provider_sessions(
         home.path(),
         Arc::clone(&pool),
-        Arc::clone(&log.service),
-        Arc::clone(&log.writer),
+        (&log.service, &log.writer),
         Arc::clone(&providers),
+        engine.test_execution_postures(),
         resumed_runs.registered(),
         Arc::clone(orphaned_approvals) as Arc<_>,
     );

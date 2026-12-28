@@ -211,21 +211,35 @@ impl PlanResolution {
             HeldPlan::Settled(answer) => return Ok(answer),
             HeldPlan::Waiting { hold, plan } => (hold, plan),
         };
-        let read_owner = || {
-            PlanningDriver::read(
-                &plan,
-                &self.reads,
-                &self.providers,
-                self.read_damaged_from_sequence.as_ref(),
-            )
+        // Resolve an unheld plan's lead under the transition lock. A held request
+        // can belong to an independent agent, which never moves the session's mode.
+        let unheld = if plan.holds_request {
+            None
+        } else {
+            Some(sessions.hold_build(session_id).await?)
         };
-        // Only a lead build moves the session's mode. Resolve an unheld plan's lead
-        // under the transition, and verify a held lead still uses its original driver.
-        let (owner, permission) = if plan.holds_request {
-            let owner = read_owner().await?;
+        let owner = PlanningDriver::read(
+            &plan,
+            &self.reads,
+            &self.providers,
+            self.read_damaged_from_sequence.as_ref(),
+        )
+        .await?;
+        let build = PlanBuild {
+            verdicts: &self.verdicts,
+            sessions,
+            driver: owner.driver.as_ref(),
+            hold: &hold,
+            plan: &plan,
+            device_id,
+        };
+        let outcome = if let Some(permission) = unheld {
+            build.build_holding_no_request(permission, queue).await?
+        } else {
             let permission = if let Some(agent) = owner.independent {
                 HeldBuild::Agent(agent)
             } else {
+                // Verify a held lead still uses its original driver under the lock.
                 let permission = sessions.hold_build(session_id).await?;
                 let current = read_session_provider::<PlanResolveError>(
                     &self.reads,
@@ -236,26 +250,9 @@ impl PlanResolution {
                 if current.is_none_or(|(provider, _)| provider != owner.provider) {
                     return Err(session_process_unavailable(session_id).into());
                 }
-                HeldBuild::Lead(permission)
+                HeldBuild::Lead(Box::new(permission))
             };
-            (owner, permission)
-        } else {
-            let permission = sessions.hold_build(session_id).await?;
-            (read_owner().await?, HeldBuild::Lead(permission))
-        };
-        let build = PlanBuild {
-            verdicts: &self.verdicts,
-            sessions,
-            driver: owner.driver.as_ref(),
-            hold: &hold,
-            plan: &plan,
-            device_id,
-        };
-        let outcome = match permission {
-            HeldBuild::Lead(permission) if !plan.holds_request => {
-                build.build_holding_no_request(permission, queue).await?
-            }
-            held => build.build_held(held).await?,
+            build.build_held(permission).await?
         };
         answer_settle(plan_id, outcome, PlanResolveResponse::Accepted { plan_id })
     }

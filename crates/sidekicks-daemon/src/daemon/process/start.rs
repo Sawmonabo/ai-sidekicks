@@ -21,6 +21,7 @@ use sidekicks_session::directory::list_feed::SessionListFeed;
 use sidekicks_session::search::index::live::{LiveIndex, LiveIndexOptions};
 use sidekicks_session::waiting_changes::clear_waiting_changes;
 use sidekicks_shell::orphan::guard::open_orphan_guard;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::data_folder::program_link_folder;
 use sidekicks_store::database::connection::writer_open::{
@@ -29,6 +30,9 @@ use sidekicks_store::database::connection::writer_open::{
 use sidekicks_store::machine::identity_key::MachineIdentity;
 use sidekicks_store::machine::local::read_or_mint_local_machine;
 use sidekicks_workspace::git::process::{GitLimits, GitRunner};
+use sidekicks_workspace::managed::watermark::{
+    managed_writes_watermark_path, read_managed_writes_watermark,
+};
 use tokio::{runtime::Handle, sync::Notify};
 use tokio_util::sync::CancellationToken;
 
@@ -79,9 +83,6 @@ use crate::observability::diagnostic_buckets::expiry::{
     DiagnosticExpiryDeps, live_diagnostic_files,
 };
 use crate::orchestration::session_directory::SessionDirectory;
-use sidekicks_workspace::managed::watermark::{
-    managed_writes_watermark_path, read_managed_writes_watermark,
-};
 
 mod environment;
 pub(crate) mod error;
@@ -573,7 +574,7 @@ impl DaemonProcess {
                 log: event_log,
                 damage: Arc::clone(&session_directory.read_damaged_from_sequence),
                 stop: self.work_stop.clone(),
-                operations: Default::default(),
+                operations: KeyedLock::default(),
             }),
             ports: &providers.ports,
             providers: Arc::clone(&providers.registry),

@@ -368,6 +368,7 @@ mod tests {
     use sidekicks_session::agents::schema::{
         insert_test_agent_row, schema_parts as agents_schema_parts,
     };
+    use sidekicks_session::checkpoints::schema::schema_parts as checkpoint_schema_parts;
     use sidekicks_session::interventions::service::INTERVENTION_SERVICE_STATEMENT_CAPACITY;
     use sidekicks_session::interventions::service::test_fixture::test_intervention_service;
     use sidekicks_session::questions::schema::schema_parts;
@@ -430,7 +431,12 @@ mod tests {
 
     async fn fixture(mut driver: MockProviderDriver) -> Fixture {
         crate::test_pass::expect_agreement(&mut driver);
-        let database = TestDatabase::new(schema_parts().with_parts(agents_schema_parts()));
+        let database = TestDatabase::new(
+            schema_parts()
+                .with_parts(checkpoint_schema_parts())
+                .with_parts(agents_schema_parts())
+                .with_parts(sidekicks_session::agent_tree::schema::schema_parts()),
+        );
         let log = open_log(&database, None).await;
         let home = tempfile::tempdir().expect("the test makes a home folder");
         let engine = test_engine(&database, Arc::clone(&log.service), home.path());
@@ -454,9 +460,9 @@ mod tests {
         let provider_sessions = test_provider_sessions(
             home.path(),
             Arc::clone(&delivery_reads),
-            Arc::clone(&log.service),
-            Arc::clone(&log.writer),
+            (&log.service, &log.writer),
             Arc::clone(&providers),
+            engine.test_execution_postures(),
             Arc::new(PortRegistration::new("resumed runs")),
             Arc::new(OrphanedAnswersStandIn::<ApprovalRequestId>::default()),
         );

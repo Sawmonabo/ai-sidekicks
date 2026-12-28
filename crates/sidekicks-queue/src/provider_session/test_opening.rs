@@ -7,7 +7,7 @@ use std::error::Error;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -365,42 +365,40 @@ pub(crate) fn record_first_provider_capabilities(
         .expect("the first provider is registered");
 }
 
-/// Provider sessions sharing `data_folder`, reading through `pool` and appending to `event_log`
-/// while recording bindings
-/// through `writer`, that open on `providers` with the stand-ins above, each resume's runs settled
-/// by the ingress `resumed_runs` holds and the cards' orphaned answers read from
-/// `orphaned_approvals`.
+/// Provider sessions using the event log and its writer. Pass the run engine's
+/// posture service when the fixture delivers runs through that engine.
 pub fn test_provider_sessions(
     data_folder: &Path,
     pool: Arc<DatabaseReadPool>,
-    event_log: Arc<EventLogService>,
-    writer: Arc<DatabaseWriter>,
+    log: (&Arc<EventLogService>, &Arc<DatabaseWriter>),
     providers: Arc<ProviderRegistry>,
+    execution_postures: Arc<ExecutionPostureService>,
     resumed_runs: Arc<PortRegistration<Arc<dyn ResumedRunsIngress>>>,
     orphaned_approvals: Arc<dyn OrphanedAnswerSource<ApprovalRequestId>>,
 ) -> Arc<ProviderSessions> {
+    let (event_log, writer) = log;
     let binding_cursors = Arc::new(RunBindingCursors::new(
         Arc::clone(&pool),
         Arc::new(|_: &SessionId| None),
         Arc::new(RuntimeBindingStore::new(
             Arc::clone(&pool),
-            Arc::clone(&writer),
+            Arc::clone(writer),
         )),
         Arc::new(Mutex::new(ExecutionEpochs::new(
             NonZeroUsize::new(8).expect("the cap is not zero"),
         ))),
     ));
-    Arc::new(ProviderSessions::new(ProviderSessionsDeps {
+    let sessions = Arc::new(ProviderSessions::new(ProviderSessionsDeps {
         keep_resolved_effort: Arc::new(|_, _| async {}.boxed()),
         machine_device_id: DeviceId::new("machine-device".to_owned())
             .expect("the test names a device"),
-        writer,
+        writer: Arc::clone(writer),
         data_folder: RemovalRoot::open(data_folder).expect("the test data folder opens"),
         spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
             .expect("the test spawner starts"),
         pool: Arc::clone(&pool),
         appender: Arc::new(SessionEventAppender::new(
-            event_log,
+            Arc::clone(event_log),
             SESSION_EVENT_VERSION.clone(),
         )),
         binding_cursors,
@@ -409,14 +407,20 @@ pub fn test_provider_sessions(
         read_git_folder: test_git_folder_reader(),
         transition_lock: Arc::new(KeyedLock::new()),
         process_follower: Arc::new(RecordedProcessFollowing::default()),
-        execution_postures: test_execution_postures(),
+        execution_postures,
         resumed_runs,
         orphaned_approvals,
         orphaned_questions: Arc::new(OrphanedAnswersStandIn::<QuestionId>::default()),
         helper_sweep: Arc::new(PortRegistration::new("helper sweep")),
         read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
         stop: CancellationToken::new(),
-    }))
+    }));
+    sessions
+        .deps
+        .execution_postures
+        .set_stored_postures(Arc::downgrade(&sessions) as Weak<_>)
+        .expect("a new posture service reads no stored level yet");
+    sessions
 }
 
 /// Orphaned answers standing in for the provider sessions' tests: they owe each answer a test gives

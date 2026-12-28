@@ -178,7 +178,13 @@ impl Tools {
             .next()
             .filter(|_| matches.next().is_none())
             .ok_or_else(Failure::forbidden)?;
-        let native = SessionId::new(&session.id).map_err(|_| Failure::forbidden())?;
+        let native = SessionId::new(&session.id).map_err(|error| {
+            tracing::debug!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "the terminal owner has an invalid session id"
+            );
+            Failure::forbidden()
+        })?;
         Ok((native, session.reference))
     }
 

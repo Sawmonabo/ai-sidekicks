@@ -25,7 +25,9 @@ use crate::observability::diagnostic_buckets::files::{DiagnosticFile, Diagnostic
 /// Monitor names come from the daemon's v7 minter. Crashpad uses random UUIDs.
 #[derive(Clone, Copy)]
 pub(crate) enum DumpWriter {
+    /// The daemon's crash monitor can leave a panic record beside the dump.
     Monitor,
+    /// Crashpad stores finished dumps in its own report directories.
     Crashpad,
 }
 
