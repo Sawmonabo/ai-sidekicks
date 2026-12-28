@@ -45,16 +45,25 @@ impl ChatFolder {
     }
 
     fn relative_path(&self, path: &Path) -> Option<ComposedText> {
-        if distribution_place(self.place.as_ref()).is_some() {
-            // Linux treats a backslash as a filename character, even on a Windows connection.
-            let relative = path
-                .to_str()?
-                .strip_prefix(self.root.to_str()?)?
-                .strip_prefix('/')?;
-            return managed_name(relative.to_owned());
-        }
-        native_path_name(path.strip_prefix(&self.root).ok()?)
+        relative_path(self.place.as_ref(), &self.root, path)
     }
+}
+
+/// The mount-relative spelling shared by live writes and transferred versions.
+pub(crate) fn relative_path(
+    place: Option<&Place>,
+    root: &Path,
+    path: &Path,
+) -> Option<ComposedText> {
+    if distribution_place(place).is_some() {
+        // Linux treats a backslash as a filename character, even on a Windows connection.
+        let relative = path
+            .to_str()?
+            .strip_prefix(root.to_str()?)?
+            .strip_prefix('/')?;
+        return managed_name(relative.to_owned());
+    }
+    native_path_name(path.strip_prefix(root).ok()?)
 }
 
 // Tool paths and watch paths use the same spelling as Markdown and the file pane.
@@ -72,7 +81,7 @@ fn native_path_name(relative: &Path) -> Option<ComposedText> {
 }
 
 // Validate both files and folder-only reports, including those received from a distribution.
-fn managed_name(path: String) -> Option<ComposedText> {
+pub(crate) fn managed_name(path: String) -> Option<ComposedText> {
     if path.contains('\0')
         || path.split('/').any(|part| {
             matches!(part, "" | "." | "..") || part.eq_ignore_ascii_case(GIT_ENTRY_NAME)

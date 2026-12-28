@@ -32,6 +32,7 @@ mod files;
 mod objects;
 mod payload;
 mod restore;
+pub use files::relative;
 pub use payload::WorkspacePayload;
 
 const INVENTORY: &str = "inventory";
@@ -280,6 +281,11 @@ pub async fn fingerprint(
     }
 }
 
+/// The one local subdirectory that receives a folder transfer and its version history.
+pub fn folder_name(transfer_id: SessionTransferId) -> String {
+    format!("session-{transfer_id}")
+}
+
 /// Install or release a single operation's child of the selected project or chat.
 /// Never overlay files belonging to a previous arrival. A retry must match its receipt.
 pub async fn folder_files(
@@ -290,7 +296,7 @@ pub async fn folder_files(
     transfer_id: SessionTransferId,
     abort: bool,
 ) -> Result<PathBuf, TransferError> {
-    let target = crate::wsl::join(place, parent, &format!("session-{transfer_id}"));
+    let target = crate::wsl::join(place, parent, &folder_name(transfer_id));
     install(git, place, payload, &target, Installation::Folder, abort).await?;
     Ok(target)
 }

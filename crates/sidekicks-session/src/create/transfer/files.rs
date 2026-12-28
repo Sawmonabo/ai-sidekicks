@@ -22,7 +22,9 @@ pub(super) fn open(root: &StoredTree, name: &str) -> io::Result<BufReader<File>>
     Ok(BufReader::new(file))
 }
 
-pub(super) fn read<T: DeserializeOwned>(root: &StoredTree, name: &str) -> Result<T, TransferError> {
+/// Decode a metadata record directly from the selected operation. Refuse a changed
+/// directory or a record larger than the history metadata budget.
+pub fn read<T: DeserializeOwned>(root: &StoredTree, name: &str) -> Result<T, TransferError> {
     let input = open(root, name)?;
     let limit = METADATA_BYTES as u64;
     if input.get_ref().metadata()?.len() > limit {
@@ -33,6 +35,7 @@ pub(super) fn read<T: DeserializeOwned>(root: &StoredTree, name: &str) -> Result
     if bounded.limit() == 0 {
         return Err(too_large());
     }
+    root.verify()?;
     Ok(decoded)
 }
 

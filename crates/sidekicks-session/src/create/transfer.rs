@@ -1,22 +1,25 @@
 //! A transfer freezes the readable session on its current owner. The receiver prepares local
 //! files and an inert provider history before committing the new binding and ownership together.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSummary;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::artifacts::manifest::ArtifactManifest;
 use sidekicks_contracts::artifacts::operations::ArtifactPictureSize;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::plan::PlanId;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::draft::SessionAttachmentSummary;
 use sidekicks_contracts::session::events::SessionCreatedParent;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{SessionShape, SessionState};
@@ -51,7 +54,7 @@ mod history;
 mod state;
 mod workspace;
 
-pub use files::write_transfer_file;
+pub use files::{read as read_transfer_file, write_transfer_file};
 
 /// A refused operation leaves ownership with the source until cutover. A failure after
 /// cutover must retry the same operation on the destination.
@@ -98,6 +101,23 @@ pub enum TransferError {
     Append(#[from] SessionEventAppendError),
 }
 
+/// The receiver's own managed folder. The mount root needs no extra path.
+pub struct ChatDestination {
+    /// The receiving managed mount.
+    pub mount: RepoMountId,
+    /// The working directory under the mount when the transfer targets a child.
+    pub prefix: Option<String>,
+}
+
+/// A version of the selected chat directory or one of its descendants.
+#[derive(Serialize, Deserialize)]
+pub enum ChatEntry {
+    /// The directory selected for transfer.
+    Root,
+    /// A file or directory under the selection.
+    Relative(FilesystemPath),
+}
+
 /// The transferable subset of an artifact. A receiving store always chooses its own paths.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +130,8 @@ pub struct TransferAttachment {
     pub size: Option<ArtifactPictureSize>,
     /// The plan whose text this artifact holds.
     pub plan: Option<PlanId>,
+    /// The version group relative to the selected chat working folder.
+    pub workspace_path: Option<ChatEntry>,
     /// Original PDF and page count for a generated preview.
     pub preview_of: Option<(ArtifactId, u32)>,
 }
@@ -137,6 +159,7 @@ pub trait TransferAttachments: Send + Sync + 'static {
         reader: &Connection,
         root: &StoredTree,
         session: SessionId,
+        folder: &SessionWorkingFolder,
         files: &AttachmentSelection,
         cancel: &CancellationToken,
     ) -> Result<Vec<PathBuf>, TransferError>;
@@ -148,7 +171,7 @@ pub trait TransferAttachments: Send + Sync + 'static {
         ids: &mut TransferIds,
         files: &AttachmentSelection,
         activate: bool,
-        mount: RepoMountId,
+        chat: Option<ChatDestination>,
         cancel: &CancellationToken,
     ) -> Result<TransferFiles, TransferError>;
     /// Reuse the artifact owner's plan fold for historical proposals and decisions.
@@ -163,6 +186,12 @@ pub struct AttachmentSelection {
     pub required: HashSet<ArtifactId>,
     /// Other publications, restricted to the session's surviving manifests.
     pub published: HashSet<ArtifactId>,
+    /// Publications belonging to a workflow cannot be promoted into user publications.
+    pub workflow: HashSet<ArtifactId>,
+    /// File facts already displayed on sent messages.
+    pub sent: HashMap<ArtifactId, SessionAttachmentSummary>,
+    /// Plan, proposing run and digest of the text recorded in the conversation.
+    pub plans: HashMap<ArtifactId, (PlanId, RunId, [u8; 32])>,
 }
 
 impl AttachmentSelection {
@@ -172,6 +201,7 @@ impl AttachmentSelection {
                 for item in &sent.attachments {
                     if let MessageAttachmentSummary::Stored(file) = item {
                         self.required.insert(file.artifact_id);
+                        self.sent.insert(file.artifact_id, file.clone());
                     }
                 }
                 if let Some(plan) = &sent.plan_message {
@@ -180,10 +210,23 @@ impl AttachmentSelection {
             }
             SessionEvent::PlanProposed(row) => {
                 self.required.insert(row.artifact_id);
+                self.plans.insert(
+                    row.artifact_id,
+                    (
+                        row.plan_id,
+                        row.run_id,
+                        Sha256::digest(row.text.as_bytes()).into(),
+                    ),
+                );
             }
-            SessionEvent::ArtifactPublished(row) if row.workflow_run_id.is_none() => {
-                self.published.extend(row.artifact_id);
-                self.published.extend(row.diff_artifact_id);
+            SessionEvent::ArtifactPublished(row) => {
+                let publications = if row.workflow_run_id.is_some() {
+                    &mut self.workflow
+                } else {
+                    &mut self.published
+                };
+                publications.extend(row.artifact_id);
+                publications.extend(row.diff_artifact_id);
             }
             _ => {}
         }
@@ -355,7 +398,8 @@ impl SessionForks {
                         anchor_cursor,
                     });
                 }
-                let files = store.capture(&snapshot, &attachments, session, &ids, &stop)?;
+                let files =
+                    store.capture(&snapshot, &attachments, session, &folder, &ids, &stop)?;
                 Ok(Source {
                     capture: Capture {
                         plan: selected,

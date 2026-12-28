@@ -16,7 +16,9 @@ use super::{INVENTORY, Inventory, TransferError, WorkspacePayload};
 use crate::git::is_checkout_path;
 use crate::git::process::GIT_OUTPUT_MAX_BYTES;
 
-pub(super) fn relative(path: &FilesystemPath) -> Result<&Path, TransferError> {
+/// Accept only a portable checkout entry. Reject paths that could resolve to
+/// a different file or reserved Git name on the receiving system.
+pub fn relative(path: &FilesystemPath) -> Result<&Path, TransferError> {
     let name = path.as_str();
     let relative = Path::new(name);
     if !is_checkout_path(relative)

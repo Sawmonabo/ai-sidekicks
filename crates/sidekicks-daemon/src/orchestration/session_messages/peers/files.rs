@@ -18,6 +18,7 @@ use sidekicks_contracts::session::peer::files::{PeerFile, PeerFileWrite};
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_platforms::HeldFolder;
+use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use tokio_util::sync::CancellationToken;
@@ -53,53 +54,37 @@ fn outbox(data: &Path, owner: SessionId, key: &ClientUuid) -> PathBuf {
 // Hold one private folder per incoming message or outgoing snapshot so cleanup
 // cannot remove a replacement, even during session purge.
 struct Folder {
-    path: PathBuf,
-    held: Option<HeldFolder>,
+    tree: Option<StoredTree>,
 }
 
 impl Folder {
     fn create(data: &Path, path: PathBuf) -> io::Result<Self> {
-        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let mut current = data.to_path_buf();
-        let mut held = HeldFolder::open(data)?;
-        for name in parent.strip_prefix(data).map_err(io::Error::other)?.iter() {
-            let child = current.join(name);
-            held = match HeldFolder::open_stored(data, &child) {
-                Ok(opened) => opened,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    match held.create_held_private_child(&current, name) {
-                        Ok(created) => created,
-                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                            HeldFolder::open_stored(data, &child)?
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                Err(error) => return Err(error),
-            };
-            current = child;
+        let target = RemovalRoot::open(data)?.select(&path)?;
+        if target.is_present() {
+            return Err(io::ErrorKind::AlreadyExists.into());
         }
-        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-        let held = held.create_held_private_child(parent, name)?;
         Ok(Self {
-            path,
-            held: Some(held),
+            tree: Some(target.recreate()?),
         })
     }
 
+    fn selection(&self) -> &StoredTree {
+        self.tree.as_ref().expect("a live upload holds its folder")
+    }
+
     fn keep(mut self) {
-        self.held = None;
+        self.tree = None;
     }
 
     fn erase(mut self) {
-        if let Some(held) = self.held.take() {
-            remove(&held, &self.path);
+        if let Some(tree) = self.tree.take() {
+            remove(tree);
         }
     }
 }
 
-fn remove(held: &HeldFolder, path: &Path) {
-    if let Err(error) = held.remove_tree(path, None)
+fn remove(tree: StoredTree) {
+    if let Err(error) = tree.remove()
         && error.kind() != io::ErrorKind::NotFound
     {
         tracing::warn!(
@@ -111,12 +96,11 @@ fn remove(held: &HeldFolder, path: &Path) {
 
 impl Drop for Folder {
     fn drop(&mut self) {
-        if let Some(held) = self.held.take() {
-            let path = std::mem::take(&mut self.path);
+        if let Some(tree) = self.tree.take() {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn_blocking(move || remove(&held, &path));
+                runtime.spawn_blocking(move || remove(tree));
             } else {
-                remove(&held, &path);
+                remove(tree);
             }
         }
     }
@@ -135,13 +119,8 @@ impl Uploads {
     async fn new(data: PathBuf, path: PathBuf) -> Result<Self, SessionSendError> {
         tokio::task::spawn_blocking(move || {
             let folder = Folder::create(&data, path)?;
-            let writer = TemporaryUploads::new(
-                &folder.path,
-                folder
-                    .held
-                    .as_ref()
-                    .expect("a newly created folder is held"),
-            )?;
+            let tree = folder.selection();
+            let writer = TemporaryUploads::new(tree.path(), tree.held()?)?;
             Ok::<_, io::Error>(Self { folder, writer })
         })
         .await
@@ -195,7 +174,25 @@ impl Uploads {
         cancel: &AppendCancellation,
     ) -> Result<NonEmptyText, SessionSendError> {
         let source = self.selection(progress).await?;
-        verify(&source, cancel).await?;
+        let verified = verify(&source, cancel).await?;
+        let tree = self.folder.selection().clone();
+        let selected = source.clone();
+        tokio::task::spawn_blocking(move || {
+            let path = selected.path();
+            let name = path.strip_prefix(tree.path()).map_err(io::Error::other)?;
+            tree.held()?.flush_regular_file(
+                tree.path(),
+                name,
+                sidekicks_platforms::open_file_identity(&verified)?,
+            )?;
+            tree.flush_ancestry()?;
+            selected.open()?;
+            tree.verify()
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+        require_authorization(Some(cancel))?;
         Ok(
             NonEmptyText::new(source.hash().as_str().to_owned())
                 .expect("a SHA-256 digest has text"),

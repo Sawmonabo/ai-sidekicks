@@ -65,7 +65,7 @@ macro_rules! marks_member {
 }
 
 // The structured annotation part stored beside the frozen image.
-const MARKS_MEMBER: &str = marks_member!();
+pub(crate) const MARKS_MEMBER: &str = marks_member!();
 
 /// Only the in-process ingest of a user's file can supply marks. Other manifests may keep
 /// arbitrary producer metadata, which must never inject a text block into a message.
@@ -309,7 +309,7 @@ pub(crate) fn keep_leading_bytes(leading_bytes: &mut Vec<u8>, chunk: &[u8]) {
 
 // The media type recorded for a payload whose leading bytes name `format`, or none: that format's,
 // else the declared text type or plain text for UTF-8 bytes, else an unknown binary.
-fn media_type_of(
+pub(crate) fn media_type_of(
     format: Option<FileFormat>,
     is_utf8: bool,
     declared_media_type: Option<&str>,

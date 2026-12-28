@@ -21,7 +21,7 @@ use sidekicks_store::data_folder::removal::StoredTree;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::admission::UploadAdmission;
-use crate::payload_store::{OBJECTS, changed_payload};
+use crate::payload_store::{ContentHash, OBJECTS, changed_payload, copy_checked};
 use crate::refusals::ArtifactError;
 
 /// A single-name spool, held from creation through handoff or verified removal.
@@ -74,6 +74,52 @@ impl Spool {
     /// A chooser or peer transfer already owns this private directory and its cleanup.
     pub(crate) fn temporary(folder: StoredTree, name: PathBuf) -> io::Result<(Arc<Self>, File)> {
         Self::create_named(folder, name, None)
+    }
+
+    /// One receiver-owned name per digest in a private transfer directory. A restart
+    /// can verify a complete copy or overwrite a torn prefix without allocating a second
+    /// copy. The operation owns cleanup, including after an interrupted handoff.
+    pub(crate) fn prepare_transfer(
+        folder: &StoredTree,
+        name: PathBuf,
+        hash: &ContentHash,
+        size: u64,
+        input: File,
+        canceled: impl Fn() -> bool,
+    ) -> io::Result<Self> {
+        let path = folder.path().join(&name);
+        let claim = OBJECTS
+            .try_acquire(path.clone())
+            .map_err(|_| io::ErrorKind::AlreadyExists)?;
+        let parent = folder.held()?;
+        let mut file = parent
+            .open_log_file(folder.path(), &name, true)?
+            .ok_or(io::ErrorKind::NotFound)?;
+        let length = file.metadata()?.len();
+        if length > size {
+            return Err(changed_payload());
+        }
+        if length < size {
+            parent.verify_log_file(folder.path(), &name, &file)?;
+            copy_checked(input, hash, size, &mut file, &canceled)?;
+        }
+        file.sync_all()?;
+        parent.verify_log_file(folder.path(), &name, &file)?;
+        let (original, facts) = parent
+            .open_isolated_file(folder.path(), &name)?
+            .ok_or(io::ErrorKind::NotFound)?;
+        if open_file_identity(&file)? != facts.identity {
+            return Err(changed_payload());
+        }
+        let original = hash.verified(original, size, canceled)?;
+        folder.flush_ancestry()?;
+        Ok(Self {
+            folder: folder.clone(),
+            path,
+            cleanup: AtomicBool::new(false),
+            selected: Some(Selection { original, claim }),
+            work: None,
+        })
     }
 
     /// Create an exclusive child. Unlock only after the independent reader selects

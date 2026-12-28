@@ -76,7 +76,7 @@ use self::folder::ChatFolder;
 use self::reports::CaptureProgress;
 use self::tool_claims::{ClaimReader, ClaimedVersion, claimed_version, compare_only};
 
-mod folder;
+pub(crate) mod folder;
 mod reports;
 mod tool_claims;
 

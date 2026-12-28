@@ -152,8 +152,8 @@ impl SessionMessageService {
             .collect();
         if let Err(error) = tokio::task::spawn_blocking(move || {
             for path in paths {
-                match HeldFolder::open_stored(&root, &path) {
-                    Ok(held) => super::remove(&held, &path),
+                match super::RemovalRoot::open(&root).and_then(|root| root.select(&path)) {
+                    Ok(tree) => super::remove(tree),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => {
                         tracing::warn!(

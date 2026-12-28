@@ -605,13 +605,19 @@ pub(super) fn restore(
     }
     capture.state.attachments(&mut files.required);
     statements.extend(capture.state.restore(&mut ids)?);
+    let chat = plan.project_id.is_none().then(|| super::ChatDestination {
+        mount,
+        prefix: Some(sidekicks_workspace::git::transfer::folder_name(
+            plan.transfer_id,
+        )),
+    });
     let files = attachments.restore(
         reader,
         &root.descendant(&root.path().join("attachments"))?,
         &mut ids,
         &files,
         activate,
-        mount,
+        chat,
         cancel,
     )?;
     Ok(Incoming {
