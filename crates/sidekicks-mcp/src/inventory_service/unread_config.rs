@@ -173,6 +173,10 @@ impl McpInventoryService {
         if driver.session_mcp_servers().is_none()
             || matches!(binding, McpServerBindingRef::Connector { .. })
         {
+            let working = working.filter(|path| Some(*path) != root);
+            if let Some(path) = working {
+                read.check_call(Some(path), account)?;
+            }
             if !table.permits_call(declaration, root, account, working) {
                 return Err(refused());
             }

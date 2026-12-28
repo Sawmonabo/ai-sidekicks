@@ -395,22 +395,23 @@ fn mark_reports(
             continue;
         }
         let rejected = matches!(binding, McpServerBindingRef::Project { .. })
-            && winner.is_none()
             && report.restrictions.rejected.contains(&name);
         if let Some(root) = &report.root
             && (account.is_some() || report.account.is_none())
         {
             let origin = McpOverrideOrigin::Placed(root.clone());
-            if winner.is_some_and(|winner| winner != binding) {
-                if !declaration.superseded_in.contains(&origin) {
-                    declaration.superseded_in.push(origin);
-                }
-            } else if (rejected || report.disabled.contains(&name))
+            let superseded = winner.is_some_and(|winner| winner != binding);
+            if superseded && !declaration.superseded_in.contains(&origin) {
+                declaration.superseded_in.push(origin.clone());
+            }
+            // Rejection belongs to the project copy even if a different scope won.
+            // A status switch belongs only to the server the provider reported.
+            if (rejected || (!superseded && report.disabled.contains(&name)))
                 && !declaration.disabled_in.contains(&origin)
             {
                 declaration.disabled_in.push(origin);
             }
-            admitted_in_folder |= winner == Some(binding);
+            admitted_in_folder |= !rejected && winner == Some(binding);
         }
         if has_managed_mcp_file || winner.is_some() || rejected {
             continue;

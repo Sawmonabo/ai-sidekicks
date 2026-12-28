@@ -10,6 +10,7 @@ use sidekicks_contracts::mcp::server::inventory::{
 use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerBindingRef, McpToolName};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::mcp_server::read::{McpAccountSignIn, McpServerToolDefaults};
+use sidekicks_provider::driver::mcp_server::resources::McpToolTimeout;
 use sidekicks_provider::driver::mcp_server::status::{McpBindingLifetime, McpListedTool};
 use sidekicks_provider::tool_call_action::tool_word;
 use sidekicks_provider::wsl::GuestHome;
@@ -54,6 +55,8 @@ pub(crate) struct WorkflowGrant {
     pub(crate) server: Arc<WorkflowServer>,
     /// Refresh an unversioned declaration on the host that opened this transport.
     pub(crate) guest: Option<Arc<GuestHome>>,
+    /// Private comparison of the effective launch when the driver has no entry revision.
+    pub(crate) transport_revision: Option<blake3::Hash>,
     inventory: Weak<McpInventoryService>,
     config_revision: AtomicU64,
 }
@@ -64,10 +67,12 @@ impl WorkflowGrant {
         inventory: &Arc<McpInventoryService>,
         approval: &WorkflowToolApproval,
         guest: Option<Arc<GuestHome>>,
+        transport_revision: Option<blake3::Hash>,
     ) -> Self {
         Self {
             server: Arc::clone(&approval.server),
             guest: guest.filter(|_| approval.server.entry_revision.is_none()),
+            transport_revision,
             inventory: Arc::downgrade(inventory),
             config_revision: AtomicU64::new(approval.config_revision),
         }
@@ -135,9 +140,8 @@ impl McpInventoryService {
             .transpose()?;
         let root = project.as_ref();
         let is_plugin = matches!(binding, McpServerBindingRef::Plugin { .. });
-        let execution = ((matches!(binding, McpServerBindingRef::Managed { .. })
-            || driver.session_mcp_servers().is_some())
-            && !matches!(binding, McpServerBindingRef::Connector { .. }))
+        let execution = (!matches!(binding, McpServerBindingRef::Connector { .. })
+            && (!is_plugin || driver.session_mcp_servers().is_some()))
         .then(|| placed_root_path(target.working_folder, target.place))
         .transpose()?;
         if let Some(working) = &execution {
@@ -183,28 +187,17 @@ impl McpInventoryService {
             .ok_or("The binding store is unavailable.")?;
         let declaration = &row.declaration;
         let managed = declaration.managed_account().is_some();
-        let working = if let Some(path) = execution.as_ref().filter(|path| root != Some(*path)) {
-            if let Some(principal) = &selected {
-                self.checkout_selection(
-                    &read,
-                    driver.as_ref(),
-                    principal,
-                    path,
-                    account.as_ref(),
-                    true,
-                )?
-            } else if managed {
-                self.selected_server(
-                    &read,
-                    driver.as_ref(),
-                    Some(path),
-                    account.as_ref(),
-                    None,
-                    true,
-                )?
-            } else {
-                None
-            }
+        let working = if let Some((principal, path)) = selected.as_ref().zip(execution.as_ref())
+            && root != Some(path)
+        {
+            self.checkout_selection(
+                &read,
+                driver.as_ref(),
+                principal,
+                path,
+                account.as_ref(),
+                true,
+            )?
         } else {
             None
         };
@@ -362,26 +355,35 @@ impl McpInventoryService {
         Err("The tool’s configuration changed. Check the current settings.".into())
     }
 
-    /// Checks the approval again and orders its receipt against edits. Returns `None` when
-    /// the step needs fresh approval, and fails when the binding no longer allows this call.
-    pub(crate) async fn hold_workflow_tool(
+    /// Check the approval and its effective transport before ordering the receipt against edits.
+    /// Return the transport's current limits, or `None` to reapprove. Fail on a denied binding.
+    pub(crate) async fn hold_workflow_tool<F>(
         &self,
         target: StepToolTarget<'_>,
         approval: &mut WorkflowToolApproval,
-    ) -> Result<Option<KeyHold<'_, McpBindingKey>>, PortError> {
+        check_transport: impl Fn() -> F,
+    ) -> Result<Option<(KeyHold<'_, McpBindingKey>, McpToolTimeout)>, PortError>
+    where
+        F: Future<Output = Result<Option<McpToolTimeout>, PortError>>,
+    {
         for _ in 0..AUTHORIZATION_ATTEMPTS {
             let current = self.workflow_tool_approval(target, &approval.name).await?;
+            let timeout = if current.server == approval.server && current.mode == approval.mode {
+                check_transport().await
+            } else {
+                Ok(None)
+            };
             // Never block edits on a driver read. If an edit landed during it, read again.
             let hold = self
                 .binding_locks
                 .acquire(McpBindingKey::of(target.binding))
                 .await;
             if self.selection_is_current(target, &current).await? {
-                if current.server != approval.server || current.mode != approval.mode {
+                let Some(timeout) = timeout? else {
                     return Ok(None);
-                }
+                };
                 *approval = current;
-                return Ok(Some(hold));
+                return Ok(Some((hold, timeout)));
             }
         }
         Err("The tool’s configuration changed. Check the current settings.".into())

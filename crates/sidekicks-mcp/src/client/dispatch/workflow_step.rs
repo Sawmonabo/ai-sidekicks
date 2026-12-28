@@ -22,6 +22,7 @@ use sidekicks_provider::spawn_environment::{
     ProviderEnvironmentRequest, ReservedEnvironmentNames, SessionEnvironment,
     build_conversation_command_environment,
 };
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_workflow::engine::ports::PortError;
@@ -45,7 +46,7 @@ use crate::client::tasks::{McpTaskContact, McpTaskDispatchIdentity, McpToolCall,
 use crate::client::{ConnectionOwner, McpClient, StandingKey};
 use crate::command_receipts::{CommandOutcome, CommandReceiptError, read_step_receipt};
 use crate::inventory_service::McpInventoryService;
-use crate::inventory_service::tool::{WorkflowGrant, WorkflowToolApproval};
+use crate::inventory_service::tool::{WorkflowGrant, WorkflowServer, WorkflowToolApproval};
 use crate::sign_in::service::SignInService;
 
 /// Calls the tools workflow steps call: each over its session's standing connection to the
@@ -221,6 +222,85 @@ struct WorkflowTools {
     openings: KeyedLock<StandingKey>,
 }
 
+struct WorkflowLaunch {
+    reach: McpServerReach,
+    sandbox: Option<McpServerSandbox>,
+    transport_revision: Option<blake3::Hash>,
+}
+
+impl WorkflowLaunch {
+    fn timeout_for(&self, grant: &WorkflowGrant) -> Option<McpToolTimeout> {
+        (self.transport_revision == grant.transport_revision).then(|| self.reach.tool_timeout())
+    }
+}
+
+// The inventory hides values such as query parameters and environment variables.
+// Compare the actual launch without saving those values or tying the peer to a call's clock.
+fn transport_revision(
+    reach: &McpServerReach,
+    sandbox: Option<&McpServerSandbox>,
+) -> Result<blake3::Hash, PortError> {
+    fn ordered(pairs: &[(String, String)]) -> Vec<(&str, &str)> {
+        let mut entries: Vec<_> = pairs
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        entries.sort_by_key(|(name, _)| *name);
+        entries
+    }
+
+    let mut digest = blake3::Hasher::new();
+    match reach {
+        McpServerReach::Address {
+            address,
+            distribution,
+            requires_sign_in,
+            headers,
+            startup_timeout: _,
+            tool_timeout: _,
+        } => serde_json::to_writer(
+            &mut digest,
+            &(
+                "address",
+                distribution,
+                address.as_str(),
+                requires_sign_in,
+                ordered(headers),
+            ),
+        )?,
+        McpServerReach::Stdio {
+            program,
+            arguments,
+            working_folder,
+            distribution,
+            process_environment,
+            server_environment,
+            sandbox_profiles,
+            startup_timeout: _,
+            tool_timeout: _,
+        } => {
+            let sandbox = sandbox.map(|sandbox| (&sandbox.provider, &sandbox.policy.command));
+            serde_json::to_writer(
+                &mut digest,
+                &(
+                    "stdio",
+                    distribution,
+                    program,
+                    arguments,
+                    working_folder
+                        .as_ref()
+                        .map(|path| path.as_os_str().as_encoded_bytes()),
+                    ordered(process_environment),
+                    ordered(server_environment),
+                    sandbox,
+                    sandbox_profiles,
+                ),
+            )?;
+        }
+    }
+    Ok(digest.finalize())
+}
+
 fn workflow_key(call: &StepToolCall, target: StepToolTarget<'_>) -> StandingKey {
     let owner = ConnectionOwner::Workflow {
         binding: Box::new(McpBindingKey::of(target.binding)),
@@ -251,23 +331,22 @@ impl WorkflowTools {
         let reusable = if let Some(connection) = standing.current()
             && !connection.service.is_closed()
             && let Some(grant) = &connection.scope.workflow
-            && grant.renew(approval)
-            && connection.has_current_sign_in().await?
+            && grant.server == server
         {
-            // Accepted tasks no longer use a call deadline. A complete revision
-            // includes it. Otherwise read the omitted limit for each new call.
-            if !new_call || server.entry_revision.is_some() {
+            // Keep the original peer for an accepted task. A new call needs
+            // fresh evidence of any values the inventory omitted.
+            if new_call && server.entry_revision.is_none() {
+                Some((grant.guest.clone(), connection))
+            } else if grant.renew(approval) && connection.has_current_sign_in().await? {
                 let timeout = connection.requests.tool_timeout;
                 return Ok((connection, timeout));
+            } else {
+                None
             }
-            Some((grant.guest.clone(), connection))
         } else {
             None
         };
         let binding = target.binding;
-        let providers = &services.inventory.sources.providers;
-        let driver = providers.lookup(binding.provider())?;
-        let descriptor = providers.descriptor(binding.provider())?;
         let guest = match (
             &reusable,
             sidekicks_workspace::wsl::distribution_place(target.place),
@@ -277,7 +356,11 @@ impl WorkflowTools {
                 let mut home = sidekicks_provider::wsl::prepare_home(
                     &services.spawner,
                     place,
-                    descriptor,
+                    services
+                        .inventory
+                        .sources
+                        .providers
+                        .descriptor(binding.provider())?,
                     None,
                 )
                 .await?;
@@ -292,12 +375,102 @@ impl WorkflowTools {
             }
             (None, None) => None,
         };
+        let launch = self.read_launch(target, &server, guest.as_ref()).await?;
+        services
+            .inventory
+            .check_workflow_selection(target, approval)
+            .await?;
+        if let Some((_, connection)) = reusable
+            && let Some(grant) = &connection.scope.workflow
+            && let Some(timeout) = launch.timeout_for(grant)
+            && grant.renew(approval)
+            && connection.has_current_sign_in().await?
+        {
+            // Existing calls retain their clocks when only the deadline changed.
+            return Ok((connection, timeout));
+        }
+        let WorkflowLaunch {
+            reach,
+            sandbox,
+            transport_revision,
+        } = launch;
+        let timeout = reach.tool_timeout();
+        let client = &self.caller.client;
+        let mut scope = client.connection_scope(key.0, binding.server_name().clone());
+        scope.binding = Some(binding.clone());
+        scope.sandbox = sandbox;
+        if !server.lifetime.is_current() {
+            return Err("The MCP server was removed.".into());
+        }
+        let grant = Arc::new(WorkflowGrant::new(
+            &services.inventory,
+            approval,
+            guest,
+            transport_revision,
+        ));
+        scope.workflow = Some(Arc::clone(&grant));
+        if let Some(caller) = target.caller {
+            caller.check()?;
+        }
+        let connection =
+            McpServerConnection::reach(scope, reach, &services.spawner, Some(&services.sign_ins))
+                .await?;
+        // Initialization can outlast a project, account or tool setting change. Check
+        // fresh provider evidence before publishing, then check any wait on the old peer.
+        let authorized = services
+            .inventory
+            .hold_workflow_tool(target, approval, || {
+                self.check_transport(target, &grant, timeout)
+            })
+            .await;
+        let timeout = match authorized {
+            Ok(Some((_hold, timeout))) if grant.renew(approval) => timeout,
+            Ok(hold) => {
+                drop(hold);
+                connection.close().await;
+                return Err("The tool’s settings changed during startup.".into());
+            }
+            Err(error) => {
+                connection.close().await;
+                return Err(error);
+            }
+        };
+        let opened = client.publish_connection(key.clone(), connection).await;
+        if let Err(error) = services
+            .inventory
+            .check_workflow_selection(target, approval)
+            .await
+        {
+            client.withdraw(&key, &opened);
+            return Err(error);
+        }
+        if !grant.renew(approval)
+            || !standing
+                .current()
+                .is_some_and(|live| Arc::ptr_eq(&live, &opened))
+        {
+            return Err("The workflow’s tool connection changed during startup.".into());
+        }
+        Ok((opened, timeout))
+    }
+
+    async fn read_launch(
+        &self,
+        target: StepToolTarget<'_>,
+        server: &WorkflowServer,
+        guest: Option<&Arc<GuestHome>>,
+    ) -> Result<WorkflowLaunch, PortError> {
+        let services = &self.services;
+        let binding = target.binding;
+        let providers = &services.inventory.sources.providers;
+        let driver = providers.lookup(binding.provider())?;
+        let descriptor = providers.descriptor(binding.provider())?;
         let policy = services
             .execution_postures
             .resolve_credential_policy(CURATED_CREDENTIAL_POLICY_REF)
             .await?;
         let native;
-        let (base, rules) = match &guest {
+        let (base, rules) = match guest {
             Some(guest) => (guest.environment.as_slice(), PathRules::Posix),
             None => {
                 native = services.environment.snapshot();
@@ -323,28 +496,15 @@ impl WorkflowTools {
                 provider_account_id: server.account.clone(),
                 root_folder: server.root_folder.clone(),
                 entry_revision: server.entry_revision,
-                guest: guest.clone(),
+                guest: guest.cloned(),
                 working_folder: target.working_folder.to_owned(),
                 environment,
             })
             .await?;
-        services
-            .inventory
-            .check_workflow_selection(target, approval)
-            .await?;
-        let timeout = reach.tool_timeout();
-        if let Some((_, connection)) = reusable {
-            // Never publish a replacement just to change a deadline. Other calls
-            // on this peer retain the clocks they started with.
-            return Ok((connection, timeout));
-        }
-        let client = &self.caller.client;
-        let mut scope = client.connection_scope(key.0, binding.server_name().clone());
-        scope.binding = Some(binding.clone());
-        if target.permission_level == PermissionLevel::Sandboxed
+        let sandbox = if target.permission_level == PermissionLevel::Sandboxed
             && matches!(reach, McpServerReach::Stdio { .. })
         {
-            scope.sandbox = Some(McpServerSandbox {
+            Some(McpServerSandbox {
                 driver,
                 provider: binding.provider().clone(),
                 policy: McpProgramSandbox {
@@ -352,61 +512,40 @@ impl WorkflowTools {
                     command: StdioSandbox {
                         helper: StdioHelper::Server,
                         working_folder: target.working_folder.to_owned(),
-                        guest_command: guest.as_ref().and_then(|home| home.command.clone()),
-                        deny_paths: guest
-                            .as_ref()
-                            .map_or(policy.deny_paths, |home| home.deny_paths.clone()),
+                        guest_command: guest.and_then(|home| home.command.clone()),
+                        deny_paths: guest.map_or(policy.deny_paths, |home| home.deny_paths.clone()),
                         profiles: Vec::new(),
                     },
                 },
-            });
+            })
+        } else {
+            None
+        };
+        let transport_revision = server
+            .entry_revision
+            .is_none()
+            .then(|| transport_revision(&reach, sandbox.as_ref()))
+            .transpose()?;
+        Ok(WorkflowLaunch {
+            reach,
+            sandbox,
+            transport_revision,
+        })
+    }
+
+    async fn check_transport(
+        &self,
+        target: StepToolTarget<'_>,
+        grant: &WorkflowGrant,
+        timeout: McpToolTimeout,
+    ) -> Result<Option<McpToolTimeout>, PortError> {
+        if grant.server.entry_revision.is_some() {
+            return Ok(Some(timeout));
         }
-        if !server.lifetime.is_current() {
-            return Err("The MCP server was removed.".into());
-        }
-        let grant = Arc::new(WorkflowGrant::new(&services.inventory, approval, guest));
-        scope.workflow = Some(Arc::clone(&grant));
-        if let Some(caller) = target.caller {
-            caller.check()?;
-        }
-        let connection =
-            McpServerConnection::reach(scope, reach, &services.spawner, Some(&services.sign_ins))
-                .await?;
-        // Initialization can outlast a project, account or tool setting change. Check
-        // fresh provider evidence before publishing, then check any wait on the old peer.
-        let authorized = services
-            .inventory
-            .hold_workflow_tool(target, approval)
-            .await;
-        match authorized {
-            Ok(Some(hold)) if grant.renew(approval) => drop(hold),
-            Ok(hold) => {
-                drop(hold);
-                connection.close().await;
-                return Err("The tool’s settings changed during startup.".into());
-            }
-            Err(error) => {
-                connection.close().await;
-                return Err(error);
-            }
-        }
-        let opened = client.publish_connection(key.clone(), connection).await;
-        if let Err(error) = services
-            .inventory
-            .check_workflow_selection(target, approval)
-            .await
-        {
-            client.withdraw(&key, &opened);
-            return Err(error);
-        }
-        if !grant.renew(approval)
-            || !standing
-                .current()
-                .is_some_and(|live| Arc::ptr_eq(&live, &opened))
-        {
-            return Err("The workflow’s tool connection changed during startup.".into());
-        }
-        Ok((opened, timeout))
+        let launch = self
+            .read_launch(target, &grant.server, grant.guest.as_ref())
+            .await?;
+        Ok(launch.timeout_for(grant))
     }
 
     // Before a claim, a cancellation can drop the entire read, including a partial tool listing.
@@ -469,21 +608,24 @@ impl StepToolCaller for WorkflowTools {
             };
             let dispatch = async move {
                 let _tracked = standing.track();
-                let check = inventory.hold_workflow_tool(target, &mut approval);
-                let grant = tool.connection.scope.workflow.as_ref();
-                let hold = match self
+                let Some(grant) = tool.connection.scope.workflow.as_ref() else {
+                    return Ok(None);
+                };
+                let check = inventory.hold_workflow_tool(target, &mut approval, || {
+                    self.check_transport(target, grant, timeout)
+                });
+                let (hold, timeout) = match self
                     .before_dispatch(&standing, call, target.caller, check)
                     .await?
                 {
                     Break(end) => return Ok(Some(end)),
                     // An unrelated edit can advance the revision while approval waits.
-                    Continue(Some(hold))
-                        if tool.is_current(&standing)
-                            && grant.is_some_and(|grant| grant.renew(&approval)) =>
+                    Continue(Some(checked))
+                        if tool.is_current(&standing) && grant.renew(&approval) =>
                     {
-                        hold
+                        checked
                     }
-                    // Only this path can ask the step to prepare again. No receipt exists yet.
+                    // Ask the step to prepare again before admission or any receipt.
                     Continue(_) => return Ok(None),
                 };
                 if let Some(caller) = target.caller {
