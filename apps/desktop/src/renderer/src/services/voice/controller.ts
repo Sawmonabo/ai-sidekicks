@@ -44,7 +44,9 @@ export interface SpeechPress {
 }
 
 /** The line only shows a refusal in the session that made the request. */
-export type VoiceNotice = VoiceFailure | { readonly reason: "notice"; readonly words: string };
+export type VoiceNotice =
+  | (VoiceFailure & { readonly binding?: WireVoiceBinding })
+  | { readonly reason: "notice"; readonly words: string };
 
 /** Calls, settling words and the visible microphone belong to the active session alone. */
 export interface VoiceReading {
@@ -175,7 +177,7 @@ export class VoiceController {
       const failure = startFailure(answer.refusal, kind);
       this.report(
         sessionId,
-        failure.reason === "notSent"
+        failure.reason === "notSent" || failure.reason === "signInRefused"
           ? {
               reason: "notice",
               words: refusedActWords(off ? "turn off voice" : "prepare voice", answer.refusal),
@@ -432,7 +434,7 @@ export class VoiceController {
         if (current()) this.#publish({ committed, interim });
       },
       onFailure: (failure) => {
-        if (current()) this.report(sessionId, failure);
+        if (current()) this.report(sessionId, recordingNotice(failure, binding));
       },
     };
   }
@@ -454,7 +456,7 @@ export class VoiceController {
       this.#publish({ interim: "", press: undefined, listening: undefined, call: undefined });
       if (failure?.reason === "callFailed") {
         this.report(sessionId, failure, () => this.#conversation(press, requests)?.connect());
-      } else if (failure) this.report(sessionId, failure);
+      } else if (failure) this.report(sessionId, recordingNotice(failure, binding));
     };
     let call: Conversation;
     const current = () => this.#call === call;
@@ -498,4 +500,9 @@ export function sameBinding(
     left.provider === right.provider &&
     left.pinned === right.pinned
   );
+}
+
+// A sign-in refusal can arrive after capture ended. Name the account that started it.
+function recordingNotice(failure: VoiceFailure, binding: VoiceBinding): VoiceNotice {
+  return failure.reason === "signInRefused" ? { reason: failure.reason, binding } : failure;
 }

@@ -31,25 +31,24 @@ export function VoiceStrip({
     state,
     active,
     provider,
-    accountId,
+    account,
     kind,
     mode,
     ready,
     binding,
-    registry,
+    registryFailure,
     resolving,
   } = useVoice(bridge, sessionId);
   const notice = state?.notice?.sessionId === sessionId ? state.notice : undefined;
   const stale =
-    notice?.value.reason === "notEntitled" && !sameBinding(notice.value.binding, binding);
+    (notice?.value.reason === "notEntitled" || notice?.value.reason === "signInRefused") &&
+    !sameBinding(notice.value.binding, binding);
   useEffect(() => {
     if (stale && !resolving && value && value.snapshot().notice === notice)
       value.dismiss(sessionId);
   }, [stale, resolving, value, notice, sessionId]);
   const issue = stale ? undefined : notice?.value;
   if (!state || !value || (!active && !issue)) return null;
-  const accounts = registry.state.kind === "loaded" ? registry.state.value : undefined;
-  const account = accounts?.accounts.find((entry) => entry.accountId === accountId);
   const name = account && provider ? listedAccount(account, provider)?.label : undefined;
   const settings = bridge.app.microphoneSettings;
   const draining = active && state.listening === "draining";
@@ -137,7 +136,7 @@ export function VoiceStrip({
           onPress={() => signInRequests.open(frameStore, account.accountId)}
         />
       ) : null}
-      {registry.failure && <InlineRefusal {...registry.failure} />}
+      {registryFailure && <InlineRefusal {...registryFailure} />}
     </AnnouncedLine>
   );
 }

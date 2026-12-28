@@ -1,8 +1,11 @@
-// Account and usage frames wait across a registry read so its snapshot cannot overwrite them.
+// Replay account and usage frames across a registry read so its snapshot cannot overwrite them.
+// Account changes also invalidate active selections immediately.
 // Sign-in events go straight to the attempt tracker, even during a read. No registry snapshot
 // carries them, and several attempts can finish before React next renders.
 
 import type {
+  ProviderAccount,
+  ProviderAccountId,
   ProviderAccountListResponse,
   ProviderAccountNotification,
   ProviderAccountUsageWindow,
@@ -40,6 +43,9 @@ export type ProviderSignInEvents = Emitter<
 
 /** An account change needs fresh readiness. Quota figures can stand alone. */
 export type AccountChange = "accounts" | "usage";
+
+/** Bindings still confirmed by the notification stream while a fresh list is pending. */
+export type ContinuingAccounts = ReadonlyMap<ProviderAccountId, ContinuingSelection>;
 
 /** What the reading hands over so a frame can reach a view without this module publishing. */
 export interface ProviderAccountDeliverySink {
@@ -98,13 +104,36 @@ export class ProviderAccountDeliveries {
       accounts.every((account, index) => {
         const held = previous.accounts[index];
         return (
-          held?.accountId === account.accountId &&
-          held.isDefault === account.isDefault &&
-          held.credentialGeneration === account.credentialGeneration &&
-          held.healthState === account.healthState
+          held !== undefined && sameSignIn(held, account) && held.isDefault === account.isDefault
         );
       })
     );
+  }
+
+  /** A pin survives a default change. A follower needs the same unambiguous default too.
+   * Each change can only remove proof until the next complete list. */
+  public continuingAccounts(
+    previous: ProviderAccountListResponse,
+    prior: ContinuingAccounts | undefined,
+    moved?: ProviderAccount,
+  ): ContinuingAccounts {
+    const current = new Map(this.#fold.accounts().map((row) => [row.accountId, row]));
+    if (moved) current.set(moved.accountId, moved);
+    const defaults = Array.from(current.values()).filter((row) => row.isDefault);
+    const retained = new Map<ProviderAccountId, ContinuingSelection>();
+    for (const held of previous.accounts) {
+      const row = current.get(held.accountId);
+      if (!row || (prior && !prior.has(held.accountId)) || !sameSignIn(held, row)) continue;
+      const follows =
+        held.isDefault &&
+        row.isDefault &&
+        prior?.get(row.accountId) !== "pinned" &&
+        !defaults.some(
+          (other) => other.provider === row.provider && other.accountId !== row.accountId,
+        );
+      retained.set(row.accountId, follows ? "default" : "pinned");
+    }
+    return retained;
   }
 
   /** Begin holding, for a registry read that is about to go out. */
@@ -163,6 +192,12 @@ export class ProviderAccountDeliveries {
   /** Holds one notification across the opening read, or takes the overflow's way out. */
   #holdAcrossSeedRead(notification: ProviderAccountNotification): void {
     if (this.#hold.hold(notification) === "held") {
+      // Reapply the full row over the reply later. Invalidate a changed sign-in now,
+      // even if a slow or superseded list read is still holding this frame.
+      if (notification.kind === "accountChanged" || notification.kind === "accountRemoved") {
+        this.#applyNotification(notification);
+        this.#sink.onChanged("accounts");
+      }
       return;
     }
     // Overflowed: apply what is held plus the overflowing frame, then ask for a read that
@@ -193,4 +228,15 @@ export class ProviderAccountDeliveries {
         return undefined;
     }
   }
+}
+
+type ContinuingSelection = "pinned" | "default";
+
+function sameSignIn(before: ProviderAccount, now: ProviderAccount): boolean {
+  return (
+    before.accountId === now.accountId &&
+    before.provider === now.provider &&
+    before.credentialGeneration === now.credentialGeneration &&
+    before.healthState === now.healthState
+  );
 }

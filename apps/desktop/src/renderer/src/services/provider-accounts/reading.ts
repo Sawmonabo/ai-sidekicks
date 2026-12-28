@@ -3,6 +3,7 @@
 
 import type { ProviderAccountCurrentUpdateResponse } from "@ai-sidekicks/contracts/provider/account/methods";
 import type {
+  ProviderAccount,
   ProviderAccountId,
   ProviderAccountListResponse,
   ProviderAccountNotification,
@@ -26,12 +27,14 @@ import { openReopeningSubscription } from "../transport/reopening-subscription.j
 import {
   ProviderAccountDeliveries,
   type AccountChange,
+  type ContinuingAccounts,
   type ProviderSignInEvents,
 } from "./deliveries.js";
 
 /** The last registry keeps a sign-in mounted during a failed background refresh. */
 export type ProviderAccountState = PushDrivenReadState<Registry> & {
   readonly lastRegistry?: Registry;
+  readonly continuingAccounts?: ContinuingAccounts;
 };
 
 /** All readers and default moves on this bridge follow the same registry. */
@@ -105,7 +108,7 @@ export class ProviderAccountRead {
 
   async #move(accountId: ProviderAccountId): Promise<MoveReply> {
     const reply = await callDaemon(this.#bridge, "provider.account.current.update", { accountId });
-    if (reply.status === "served") this.#active?.requestFresh("moved");
+    if (reply.status === "served") this.#active?.requestFresh(reply.value.account);
     return reply;
   }
 
@@ -132,15 +135,26 @@ export class ProviderAccountRead {
         supersede("gap-repull");
       },
     });
-    const publishChanges = (change: AccountChange | "gap"): void => {
+    const publishChanges = (change: AccountChange | "gap", moved?: ProviderAccount): void => {
       const state = this.feed.state;
-      if (state.kind !== "loaded") return;
+      const previous = state.kind === "loaded" ? state.value : state.lastRegistry;
+      if (!previous || (state.kind !== "loaded" && !state.continuingAccounts)) return;
       // A switch can arrive as two changes, first clearing the old default. Never pair
       // intermediate account rows with the preceding readiness or give them to a shortcut.
       if (change === "usage") {
-        publish({ ...state, value: deliveries.withUsage(state.value) });
-      } else if (change === "gap" || !deliveries.identitiesMatch(state.value)) {
-        publish({ kind: "not-loaded", lastRegistry: state.value });
+        if (state.kind === "loaded") publish({ ...state, value: deliveries.withUsage(previous) });
+      } else if (change === "gap") {
+        publish({ kind: "not-loaded", lastRegistry: previous });
+      } else if (moved || state.continuingAccounts || !deliveries.identitiesMatch(previous)) {
+        publish({
+          kind: "not-loaded",
+          lastRegistry: previous,
+          continuingAccounts: deliveries.continuingAccounts(
+            previous,
+            state.continuingAccounts,
+            moved,
+          ),
+        });
       }
     };
     const fail = (
@@ -271,8 +285,8 @@ export class ProviderAccountRead {
     const stopReconnect = bridge.transportReconnect.subscribe(() => scheduler.request("reconnect"));
     return {
       refresh: (reason) => scheduler.request(reason),
-      requestFresh: (cause) => {
-        if (cause === "moved") publishChanges("gap");
+      requestFresh: (moved) => {
+        if (moved) publishChanges("accounts", moved);
         supersede("user-request");
       },
       close: () => {
@@ -300,7 +314,7 @@ type ChooseAccount = (reply: DaemonReply<Registry>) => Promise<ProviderAccountId
 
 interface ActiveRead {
   readonly refresh: (reason: RefreshReason) => void;
-  readonly requestFresh: (cause?: "moved") => void;
+  readonly requestFresh: (moved?: ProviderAccount) => void;
   readonly close: () => void;
 }
 

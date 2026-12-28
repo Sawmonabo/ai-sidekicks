@@ -1,5 +1,5 @@
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
-import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
+import type { ProviderAccount } from "@ai-sidekicks/contracts/provider/account/record";
 import type { VoiceMode } from "@ai-sidekicks/contracts/machine/settings";
 import type { VoiceBinding, VoiceKind } from "@ai-sidekicks/contracts/voice";
 import { useMemo, useSyncExternalStore } from "react";
@@ -30,8 +30,8 @@ export function useVoice(
   mode: VoiceMode;
   kind: VoiceKind | undefined;
   provider: ProviderSection | undefined;
-  accountId: ProviderAccountId | undefined;
-  registry: ProviderAccountReadHold;
+  account: ProviderAccount | undefined;
+  registryFailure: ProviderAccountReadHold["failure"];
   binding: VoiceBinding | undefined;
   resolving: boolean;
   active: boolean;
@@ -50,15 +50,23 @@ export function useVoice(
     useClock(),
     kind !== undefined || reason === "notEntitled" || reason === "signInRefused",
   );
+  const accounts =
+    registry.state.kind === "loaded" ? registry.state.value : registry.state.lastRegistry;
   const identity =
-    lead && registry.state.kind === "loaded"
-      ? accountIdentity(registry.state.value, lead).find(
-          (row) => row.provider === lead.providerName,
-        )
+    lead && accounts
+      ? accountIdentity(accounts, lead).find((row) => row.provider === lead.providerName)
       : undefined;
   const { provider: providerId, accountId, credentialGeneration } = identity ?? {};
   const pinned = typeof lead?.providerAccountId === "string";
-  const needsBinding = offered !== undefined || reason === "notEntitled";
+  // Only a continuously confirmed sign-in may carry an operation through a list refresh.
+  const continuing =
+    accountId === undefined ? undefined : registry.state.continuingAccounts?.get(accountId);
+  const confirmed =
+    registry.state.kind === "loaded" ||
+    continuing === "default" ||
+    (pinned && continuing === "pinned");
+  const needsBinding =
+    confirmed && (offered !== undefined || reason === "notEntitled" || reason === "signInRefused");
   const binding = useMemo<VoiceBinding | undefined>(
     () =>
       needsBinding &&
@@ -75,11 +83,13 @@ export function useVoice(
     ready: offered !== undefined && snapshot.reading !== undefined && binding !== undefined,
     mode: settings.voice.mode,
     kind: offered,
-    resolving: agents.status === "reading" || registry.state.kind === "not-loaded",
+    resolving: agents.status === "reading" || (registry.state.kind === "not-loaded" && !confirmed),
     provider,
-    accountId: identity?.accountId ?? lead?.providerAccountId ?? undefined,
+    account: binding
+      ? accounts?.accounts.find((entry) => entry.accountId === binding.accountId)
+      : undefined,
     binding,
-    registry,
+    registryFailure: registry.failure,
     active: kind !== undefined,
   };
 }
