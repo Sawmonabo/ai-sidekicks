@@ -73,8 +73,11 @@ pub(in crate::git) fn scratch_index_call(root: &Path, args: &[&str]) -> GitCall 
 /// Read exact index entries including skip-worktree and assume-unchanged. No optional
 /// index write or network fetch is permitted even when Git expands a sparse index.
 pub(in crate::git) fn flagged_entries(root: &Path) -> GitCall {
-    GitCall::read(background_read(root, &["ls-files", "--stage", "-v", "-z"]))
-        .with_environment("GIT_ALLOW_PROTOCOL", "")
+    GitCall::read(frozen_object_read(
+        root,
+        &["ls-files", "--stage", "-v", "-z"],
+    ))
+    .with_environment("GIT_ALLOW_PROTOCOL", "")
 }
 
 /// The flags and plain stage entry from a flagged listing.

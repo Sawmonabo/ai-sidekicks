@@ -12,7 +12,7 @@ use sidekicks_contracts::session::transfer::{
 };
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_ipc::registry::HandlerError;
+use sidekicks_ipc::registry::{CallOrigin, HandlerError};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
@@ -31,13 +31,13 @@ const BY_ID: &str = "SELECT plan, destination_session_id, incoming, revision, ph
     request_digest, inventory_digest, total, retry, reason, storage, discard_pending
     FROM session_transfers WHERE id=?";
 
-const LATEST: &str = "SELECT t.id, t.session_id, t.machine_id, t.destination_session_id,
-    t.mode, t.phase, t.verified, t.total, t.retry, t.reason
+const STATUS: &str = "SELECT t.id, t.session_id, t.machine_id, t.destination_session_id,
+    t.mode, t.phase, t.verified, t.total, t.retry, t.reason, json_extract(t.plan, '$.deviceId')
     FROM session_transfers t LEFT JOIN session_owners o ON o.session_id=t.session_id
     WHERE t.incoming=0 AND t.session_id=?1
-    AND (o.transfer_id IS NULL OR (o.machine_id IS NOT NULL AND o.transfer_id=t.id)
+    AND (t.id=?2 OR (?2 IS NULL AND (o.transfer_id IS NULL OR o.transfer_id=t.id
       OR (o.machine_id IS NULL AND t.accepted >
-          (SELECT accepted FROM session_transfers WHERE id=o.transfer_id)))
+          (SELECT accepted FROM session_transfers WHERE id=o.transfer_id)))))
     ORDER BY t.accepted DESC LIMIT 1";
 
 #[derive(Debug, thiserror::Error)]
@@ -213,6 +213,34 @@ impl Operation {
         writes
     }
 
+    // Only a terminal nonactivation receipt can undo a committed handover.
+    // Preserve the revision so earlier forwarding records remain superseded.
+    pub(super) fn hand_back(&self) -> Vec<WriteStatement> {
+        let mut changes = vec![statement(
+            "UPDATE session_transfers SET phase='failed', retry=0, reason=?
+             WHERE id=? AND phase='opening' AND incoming=0",
+            vec![
+                "Destination changed · Review the transfer again"
+                    .to_owned()
+                    .into(),
+                self.plan.transfer_id.to_string().into(),
+            ],
+        )];
+        if self.plan.mode == Mode::Move {
+            changes.push(statement(
+                "UPDATE session_owners SET machine_id=NULL
+                 WHERE session_id=? AND transfer_id=? AND revision=? AND machine_id=?",
+                vec![
+                    self.plan.session_id.to_string().into(),
+                    self.plan.transfer_id.to_string().into(),
+                    i64::from(self.revision).into(),
+                    self.plan.machine_id.as_str().to_owned().into(),
+                ],
+            ));
+        }
+        changes
+    }
+
     pub(super) fn cancel(&self, reason: Option<&str>) -> WriteStatement {
         let next = if reason.is_some() {
             Phase::Failed
@@ -260,12 +288,8 @@ impl SessionTransfers {
         self.read(|db| {
             Ok(db
                 .prepare_cached(
-                    "SELECT id FROM session_transfers WHERE retry=0 AND
-                    ((incoming=0 AND phase NOT IN ('complete','canceled','failed'))
-                     OR discard_pending=1 OR
-                     (storage IS NOT NULL AND phase IN ('complete','canceled','failed')))
-                 ORDER BY (phase IN ('complete','canceled','failed')), storage IS NULL,
-                          accepted LIMIT 64",
+                    "SELECT id FROM session_transfers WHERE incoming=0 AND retry=0
+                     AND phase NOT IN ('complete','canceled','failed') ORDER BY accepted",
                 )?
                 .query_map([], |row| {
                     text_column(row, 0, |s| SessionTransferId::new(&s))
@@ -293,7 +317,7 @@ impl SessionTransfers {
                     }
                     list.refresh([session]);
                     wake.notify_one();
-                    schedule.notify_one();
+                    schedule.send_replace(());
                 }),
             )
             .await
@@ -353,11 +377,14 @@ impl SessionTransfers {
     pub(super) async fn status(
         &self,
         id: SessionId,
+        transfer: Option<SessionTransferId>,
+        origin: CallOrigin,
     ) -> Result<SessionTransferStatus, HandlerError> {
         self.read(move |db| {
             let operation = db
-                .prepare_cached(LATEST)?
-                .query_row([id.to_string()], |row| {
+                .prepare_cached(STATUS)?
+                .query_row((id.to_string(), transfer.map(|id| id.to_string())), |row| {
+                    let allowed = controls(&origin, &row.get::<_, String>(10)?);
                     let phase: Phase = text_column(row, 5, closed_word)?;
                     Ok(SessionTransferProgress {
                         transfer_id: text_column(row, 0, |s| SessionTransferId::new(&s))?,
@@ -372,11 +399,15 @@ impl SessionTransfers {
                         phase,
                         verified_bytes: safe_int_column(row, 6)?,
                         total_bytes: safe_int_column(row, 7)?,
-                        can_cancel: matches!(
-                            phase,
-                            Phase::Waiting | Phase::Preparing | Phase::Sending | Phase::Checking
-                        ),
-                        can_retry: row.get(8)?,
+                        can_cancel: allowed
+                            && matches!(
+                                phase,
+                                Phase::Waiting
+                                    | Phase::Preparing
+                                    | Phase::Sending
+                                    | Phase::Checking
+                            ),
+                        can_retry: allowed && row.get(8)?,
                         reason: optional_text_column(row, 9, FreeFormText::new)?,
                     })
                 })
@@ -398,4 +429,8 @@ pub(super) fn statement(sql: &'static str, values: Vec<Value>) -> WriteStatement
 pub(super) fn phase(value: Phase) -> Value {
     let text: &str = value.into();
     text.to_owned().into()
+}
+
+pub(super) fn controls(origin: &CallOrigin, device: &str) -> bool {
+    origin.local_device().is_some() || origin.device_id().is_some_and(|id| id.as_str() == device)
 }

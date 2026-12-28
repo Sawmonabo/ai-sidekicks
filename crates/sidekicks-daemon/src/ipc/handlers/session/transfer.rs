@@ -18,7 +18,7 @@ use sidekicks_contracts::session::transfer::{
     SessionTransferActivate, SessionTransferCancel, SessionTransferDestination,
     SessionTransferDiscard, SessionTransferId, SessionTransferPrepare, SessionTransferPreview,
     SessionTransferReceipt, SessionTransferRetry, SessionTransferStart, SessionTransferStatusRead,
-    SessionTransferSubscribe, SessionTransferVerify,
+    SessionTransferStatusRequest, SessionTransferSubscribe, SessionTransferVerify,
 };
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{
@@ -47,6 +47,7 @@ mod blocks;
 mod incoming;
 mod outgoing;
 mod preview;
+mod recovery;
 mod storage;
 mod store;
 
@@ -109,7 +110,7 @@ pub(crate) struct SessionTransfers {
     // Serialize each operation's disk and receipt writes, including late block calls.
     operations: Arc<KeyedLock<SessionTransferId>>,
     readers: Arc<Mutex<BTreeMap<SessionId, watch::Sender<()>>>>,
-    wake: Arc<Notify>,
+    wake: watch::Sender<()>,
     running: Mutex<BTreeMap<SessionTransferId, CancellationToken>>,
 }
 
@@ -138,10 +139,11 @@ pub(crate) fn register(
         acceptance: Arc::new(KeyedLock::new()),
         operations: Arc::new(KeyedLock::new()),
         readers: Arc::default(),
-        wake: Arc::default(),
+        wake: watch::Sender::new(()),
         running: Mutex::default(),
     });
     transfers.control.bind_transfers(&transfers);
+    transfers.start_cleanup();
     macro_rules! register {
         ($method:ident, $run:ident $(, $action:expr)?) => {{
             let service = Arc::clone(&transfers);
@@ -158,20 +160,45 @@ pub(crate) fn register(
     register!(SessionTransferCancel, cancel);
     register!(SessionTransferRetry, retry);
     register!(SessionTransferDestination, destination);
-    register!(SessionTransferPrepare, prepare);
+    // Join the operation queue at dispatch. A discard on the same channel must
+    // not overtake a prepare whose handler has yet to be polled.
+    let service = Arc::clone(&transfers);
+    builder.register_ordered::<SessionTransferPrepare, _, _, _>(
+        move |context, request| {
+            let service = Arc::clone(&service);
+            let context = context.clone();
+            let request = request.clone();
+            let mut ordered = async move {
+                let _operation = service.operations.acquire(request.plan.transfer_id).await;
+                tokio::task::yield_now().await;
+                service.prepare(request, context).await
+            }
+            .boxed();
+            let started = tokio::task::unconstrained(ordered.as_mut()).now_or_never();
+            Ok(started.map_or(ordered, |answer| futures::future::ready(answer).boxed()))
+        },
+        |ordered| async move { tokio::spawn(ordered).await.map_err(internal)? }.boxed(),
+    )?;
     register!(SessionTransferReceipt, receipt);
     register!(SessionTransferVerify, apply, incoming::Action::Verify);
     register!(SessionTransferActivate, apply, incoming::Action::Activate);
     register!(SessionTransferDiscard, apply, incoming::Action::Discard);
     blocks::register(builder, Arc::clone(&transfers))?;
     let status = Arc::clone(&transfers);
-    builder.register::<SessionTransferStatusRead, _>(move |request: SessionTargetRequest, _| {
-        let service = Arc::clone(&status);
-        async move { service.status(request.session_id).await }.boxed()
-    })?;
+    builder.register::<SessionTransferStatusRead, _>(
+        move |request: SessionTransferStatusRequest, context: HandlerContext| {
+            let service = Arc::clone(&status);
+            async move {
+                service
+                    .status(request.session_id, request.transfer_id, context.origin)
+                    .await
+            }
+            .boxed()
+        },
+    )?;
     builder.register_subscription::<SessionTransferSubscribe, _>(
         move |request: SessionTargetRequest,
-              _context: HandlerContext,
+              context: HandlerContext,
               subscription_id: SubscriptionId| {
             let service = Arc::clone(&transfers);
             async move {
@@ -180,7 +207,8 @@ pub(crate) fn register(
                 changes.mark_changed();
                 let feed = watch_changes(changes, move |()| {
                     let service = Arc::clone(&service);
-                    async move { service.status(id).await.map(Some) }
+                    let origin = context.origin.clone();
+                    async move { service.status(id, None, origin).await.map(Some) }
                 });
                 Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
             }
@@ -192,7 +220,7 @@ pub(crate) fn register(
 impl SessionTransfers {
     /// A new signed device reading or listener may release a pending transfer.
     pub(crate) fn wake(&self) {
-        self.wake.notify_one();
+        self.wake.send_replace(());
     }
 }
 
@@ -212,11 +240,22 @@ fn transfer_error(error: TransferError) -> HandlerError {
     match error {
         TransferError::Domain(reason) => reason.into(),
         TransferError::Refused(words) => refuse(words),
+        TransferError::File(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+            HandlerError::Canceled
+        }
+        // Preserve the same verified inventory for retryable storage and service failures.
+        cause @ (TransferError::File(_)
+        | TransferError::Pool(_)
+        | TransferError::Database(_)
+        | TransferError::Workspace(
+            sidekicks_workspace::git::transfer::TransferError::File(_)
+            | sidekicks_workspace::git::transfer::TransferError::Interrupted(_)
+            | sidekicks_workspace::git::transfer::TransferError::Git(_),
+        )) => internal(cause),
         cause => {
             let message = match &cause {
                 TransferError::Driver(_) => "Check the provider version and conversation history",
                 TransferError::Workspace(_) => "Check the workspace and available disk space",
-                TransferError::File(_) => "Check file access and available disk space",
                 _ => "Couldn’t verify the session · Review the transfer again",
             };
             DomainError::new(message, RefusalCode::SessionChangeRefused)

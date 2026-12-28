@@ -3,10 +3,8 @@
 //! already-owned prefix must agree before any suffix is admitted.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufWriter, Write as _};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufRead as _, Read as _, Write as _};
 
 use garde::Validate as _;
 use rusqlite::Connection;
@@ -21,15 +19,16 @@ use sidekicks_contracts::event::envelope::{
     EventCategory, EventEnvelope, HydratedSessionEvent, HydratedSessionEventContent,
 };
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::run::queued::AgentRunQueuedPayload;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
-use sidekicks_contracts::session::event_cursor::{decode_event_cursor, encode_event_cursor};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{SessionMessageKind, SessionMessageOrigin};
-use sidekicks_contracts::session::restore::{SessionRestoreTarget, SnapshotId};
+use sidekicks_contracts::session::restore::SnapshotId;
 use sidekicks_contracts::session::tool::SessionToolUpdate;
 use sidekicks_contracts::session::transfer::SessionTransferPlan;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -38,9 +37,11 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::import::transfer::PreparedHistory;
+use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
+use sidekicks_store::database::writer::history::{HISTORY_BYTES, METADATA_BYTES};
 use sidekicks_store::events::content::append::remove_content_description;
 use sidekicks_store::events::projection::SessionProjection;
 use sidekicks_store::events::session::appender::{
@@ -49,15 +50,19 @@ use sidekicks_store::events::session::appender::{
 use sidekicks_store::events::session::ownership::forwarded;
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionEventReads};
 
+use tokio_util::sync::CancellationToken;
+
 use super::{
     AttachmentSelection, Capture, TransferAttachments, TransferError, TransferFiles, TransferIds,
-    changed, files, helpers,
+    changed, check_cancel, files, helpers,
 };
 use crate::agent_tree::projection::AgentTreeProjection;
 use crate::checkpoints::store::kept::{fork_checkpoints, read_provider_message_id};
 use crate::checkpoints::store::{Checkpoint, insert_checkpoint_statement};
 use crate::create::fork::ForkError;
-use crate::create::fork::history::{inherit_links, rekey, visit_history};
+use crate::create::fork::history::{
+    Requests, inherit_links, rebind_positions, rekey, visit_history,
+};
 use crate::queue_store::{QueueItemBody, QueueItemReader, QueueMessageBody};
 use crate::run::conversation_anchors::ConversationRuns;
 use crate::run::projection::RunsProjection;
@@ -79,6 +84,7 @@ pub(super) struct Inventory {
 #[serde(deny_unknown_fields)]
 struct Row {
     envelope: EventEnvelope,
+    #[serde(skip)]
     body: Option<String>,
     width: usize,
     carried: bool,
@@ -109,8 +115,9 @@ pub(super) fn capture(
     reader: &Connection,
     damaged: &DamagedFromSequenceReader,
     plan: &SessionTransferPlan,
-    root: &Path,
+    root: &StoredTree,
     owners: Option<&ConversationRuns>,
+    cancel: &CancellationToken,
 ) -> Result<Records, TransferError> {
     let session = plan.session_id;
     if !RunStateReader::new(reader)
@@ -121,52 +128,61 @@ pub(super) fn capture(
             "Wait for the current work to finish",
         ));
     }
-    let mut stream = BufWriter::new(File::create_new(root.join("history"))?);
     let mut files = AttachmentSelection::default();
     let mut count = 0;
     let mut has_messages = false;
-    let (lead, parent) = walk(
-        reader,
-        damaged,
-        plan,
-        i64::from(plan.revision),
-        |mut row, event| {
-            row.carried = matches!(
-                event,
-                SessionEvent::AgentRunQueued(queued)
-                    if queued.parent_run_id().is_none()
-                        && owners.is_some_and(|owners| owners.contains(queued.run_id()))
-            );
-            files.include(event);
-            if let SessionEvent::UserMessageSent(sent) = event {
-                has_messages = true;
-                if let Some(item) = sent.queue_item_id {
-                    let record = QueueItemReader::new(reader)
-                        .get(&item)?
-                        .filter(|item| item.session_id == session)
-                        .ok_or_else(changed)?;
-                    let mut body = record.body;
-                    if let QueueItemBody::Message(message) = &mut body {
-                        clean_message(message);
+    let (lead, parent) = files::write_transfer_file(root, "history", |stream| {
+        walk(
+            reader,
+            damaged,
+            plan,
+            i64::from(plan.revision),
+            |mut row, event| {
+                check_cancel(cancel)?;
+                row.carried = matches!(
+                    event,
+                    SessionEvent::AgentRunQueued(queued)
+                        if queued.parent_run_id().is_none()
+                            && owners.is_some_and(|owners| owners.contains(queued.run_id()))
+                );
+                files.include(event);
+                if let SessionEvent::UserMessageSent(sent) = event {
+                    has_messages = true;
+                    if let Some(item) = sent.queue_item_id {
+                        let record = QueueItemReader::new(reader)
+                            .get(&item)?
+                            .filter(|item| item.session_id == session)
+                            .ok_or_else(changed)?;
+                        let mut body = record.body;
+                        if let QueueItemBody::Message(message) = &mut body {
+                            clean_message(message);
+                        }
+                        row.message = Some(Message {
+                            body,
+                            target: record.target_run_id,
+                            device: record.device_id,
+                            child: record.child_handle,
+                            position: record.position,
+                            provider: read_provider_message_id(reader, item)?,
+                        });
                     }
-                    row.message = Some(Message {
-                        body,
-                        target: record.target_run_id,
-                        device: record.device_id,
-                        child: record.child_handle,
-                        position: record.position,
-                        provider: read_provider_message_id(reader, item)?,
-                    });
                 }
-            }
-            serde_json::to_writer(&mut stream, &row)?;
-            stream.write_all(b"\n")?;
-            count += 1;
-            Ok(())
-        },
-    )?;
-    stream.flush()?;
-    stream.get_ref().sync_all()?;
+                // Keep the detached UTF-8 body out of the JSON decoder. Large
+                // tool results may span many pages, including arbitrary newlines.
+                serde_json::to_writer(&mut *stream, &(row.body.as_ref().map(String::len), &row))?;
+                stream.write_all(b"\n")?;
+                if let Some(body) = row.body {
+                    for chunk in body.as_bytes().chunks(PAGE_MAX_BYTES) {
+                        check_cancel(cancel)?;
+                        stream.write_all(chunk)?;
+                    }
+                }
+                count += 1;
+                Ok(())
+            },
+        )
+    })?;
+    check_cancel(cancel)?;
     let anchors = fork_checkpoints(reader, damaged, session)
         .map_err(ForkError::from)?
         .into_iter()
@@ -341,12 +357,14 @@ fn portable(event: &mut SessionEvent, session: SessionId) -> Result<bool, Transf
 pub(super) fn restore(
     reader: &Connection,
     damaged: &DamagedFromSequenceReader,
-    root: &Path,
+    root: &StoredTree,
     mut capture: Capture,
     binding: &RuntimeBindingId,
     native: Option<&PreparedHistory>,
     attachments: &dyn TransferAttachments,
     activate: bool,
+    mount: RepoMountId,
+    cancel: &CancellationToken,
 ) -> Result<Incoming, TransferError> {
     let session = capture.destination;
     let plan = &capture.plan;
@@ -356,6 +374,7 @@ pub(super) fn restore(
         mapped: HashMap::new(),
     };
     let copy = ids.copying();
+    let mut remaining = HISTORY_BYTES;
     let mut retained = Vec::new();
     let head = SessionEventReads::new(reader, damaged)
         .read_head(&session)
@@ -365,8 +384,17 @@ pub(super) fn restore(
         if copy || !forwarded(reader, session)? {
             return Err(conflict());
         }
-        let (lead, _) = walk(reader, damaged, plan, head, |row, _| {
-            retained.push((row.fingerprint()?, row.envelope.sequence));
+        let mut positions = BTreeMap::from([(0, SafeInt::from_usize(0))]);
+        let (lead, _) = walk(reader, damaged, plan, head, |row, event| {
+            check_cancel(cancel)?;
+            remaining = remaining
+                .checked_sub(std::mem::size_of::<([u8; 32], SafeInt<0>)>())
+                .ok_or_else(files::too_large)?;
+            positions.insert(i64::from(row.envelope.sequence), row.envelope.sequence);
+            retained.push((
+                row.fingerprint(event, &mut ids, &positions)?,
+                row.envelope.sequence,
+            ));
             Ok(())
         })?;
         if lead.agent_id != capture.lead.agent_id {
@@ -383,24 +411,33 @@ pub(super) fn restore(
     });
     clean_agent(&mut capture.lead);
     capture.lead.agent_id = AgentId::new(&ids.map(capture.lead.agent_id)).map_err(|_| changed())?;
-    capture.lead.binding.provider_account_id = Some(plan.account_id.clone());
+    capture.lead.binding.provider_account_id =
+        (!plan.follow_current).then(|| plan.account_id.clone());
     let mut run_rows = RunsProjection.fold(&session);
     let mut helpers = AgentTreeProjection.fold(&session);
-    let mut plans = attachments.plans(session);
+    let mut requests = Requests::new(session, attachments);
     let mut open = HashSet::new();
-    let mut held_plans = HashSet::new();
     let mut helpers_returning = HashSet::new();
     let mut carried = HashSet::new();
     let mut appends = Vec::new();
     let mut files = AttachmentSelection::default();
-    let mut sequences = HashMap::new();
+    let mut sequences = BTreeMap::from([(0, SafeInt::from_usize(0))]);
     let mut next = head.map_or(1, |head| head + 1);
     let mut count = 0;
     let mut previous = None;
-    let stream = serde_json::Deserializer::from_reader(files::open(&root.join("history"))?)
-        .into_iter::<Row>();
-    for record in stream {
-        let mut row = record?;
+    let mut input = files::open(root, "history")?;
+    while !input.fill_buf()?.is_empty() {
+        check_cancel(cancel)?;
+        let before = statements.len();
+        let mut row = Row::read(
+            &mut input,
+            cancel,
+            if count < retained.len() {
+                HISTORY_BYTES
+            } else {
+                remaining
+            },
+        )?;
         let original = row.envelope.sequence;
         if row.envelope.session_id != plan.session_id
             || original > plan.revision
@@ -421,10 +458,7 @@ pub(super) fn restore(
         files.include(&original_event);
         let inherited = retained.get(count);
         count += 1;
-        let sequence = if let Some((expected, sequence)) = inherited {
-            if &row.fingerprint()? != expected {
-                return Err(conflict());
-            }
+        let sequence = if let Some((_, sequence)) = inherited {
             *sequence
         } else {
             let value =
@@ -435,6 +469,11 @@ pub(super) fn restore(
             value
         };
         sequences.insert(i64::from(original), sequence);
+        if let Some((expected, _)) = inherited
+            && &row.fingerprint(&original_event, &mut ids, &sequences)? != expected
+        {
+            return Err(conflict());
+        }
         let envelope = &mut row.envelope;
         envelope.sequence = sequence;
         envelope.session_id = session;
@@ -447,44 +486,10 @@ pub(super) fn restore(
         if copy {
             rekey(session, &mut ids.mapped, &mut envelope.payload);
         }
-        remap(&mut envelope.payload, &mut ids, native)?;
+        remap(&mut envelope.payload, native);
         let mut event = SessionEvent::from_envelope(envelope).map_err(ForkError::from)?;
         inherit_links(plan.session_id, envelope, &mut event, &mut ids.mapped)?;
-        if let SessionEvent::SessionRestoreCompleted(restore) = &mut event {
-            match &mut restore.target {
-                SessionRestoreTarget::Message { anchor_cursor }
-                | SessionRestoreTarget::AfterTurn { anchor_cursor } => {
-                    let old = decode_event_cursor(anchor_cursor).map_err(|_| changed())?;
-                    let sequence = sequences.get(&old).ok_or_else(changed)?;
-                    *anchor_cursor =
-                        encode_event_cursor(i64::from(*sequence)).map_err(|_| changed())?;
-                }
-                SessionRestoreTarget::Snapshot { snapshot_id }
-                | SessionRestoreTarget::BringBack { snapshot_id } => {
-                    *snapshot_id =
-                        SnapshotId::new(ids.map(snapshot_id.as_str())).ok_or_else(changed)?;
-                }
-            }
-        }
-        // A past hold and its settlement must replay together. A live request cannot move.
-        match &event {
-            SessionEvent::PlanProposed(plan) if plan.holds_request => {
-                held_plans.insert(plan.plan_id);
-            }
-            SessionEvent::PlanAccepted(plan) => {
-                held_plans.remove(&plan.plan_id);
-            }
-            SessionEvent::PlanKept(plan) => {
-                held_plans.remove(&plan.plan_id);
-            }
-            SessionEvent::PlanHandedOff(plan) => {
-                held_plans.remove(&plan.plan_id);
-            }
-            SessionEvent::PlanHoldEnded(plan) => {
-                held_plans.remove(&plan.plan_id);
-            }
-            _ => {}
-        }
+        rebind_positions(&mut event, &mut ids, &sequences)?;
         if let SessionEvent::AgentRunQueued(queued) = &event {
             if inherited.is_some()
                 && let AgentRunQueuedPayload::SessionAgent(start) = queued
@@ -532,9 +537,7 @@ pub(super) fn restore(
         helpers
             .apply(envelope, &event, target)
             .map_err(ForkError::from)?;
-        plans
-            .apply(envelope, &event, target)
-            .map_err(ForkError::from)?;
+        requests.apply(envelope, &event, target)?;
         if inherited.is_some() {
             continue;
         }
@@ -553,21 +556,22 @@ pub(super) fn restore(
         if !copy {
             draft = draft.moved(envelope.id.clone());
         }
-        appends.push((
-            draft,
-            SessionEventLinkage {
-                occurred_at: Some(at),
-                content_body: row.body,
-                correlation_id: envelope.correlation_id.take(),
-                causation_id: envelope.causation_id.take(),
-                ..SessionEventLinkage::default()
-            },
-        ));
+        let linkage = SessionEventLinkage {
+            occurred_at: Some(at),
+            content_body: row.body,
+            correlation_id: envelope.correlation_id.take(),
+            causation_id: envelope.causation_id.take(),
+            ..SessionEventLinkage::default()
+        };
+        remaining = remaining
+            .checked_sub(draft.history_bytes(&linkage, &statements[before..]))
+            .ok_or_else(files::too_large)?;
+        appends.push((draft, linkage));
     }
     if count != capture.history.count
         || count < retained.len()
         || !open.is_empty()
-        || !held_plans.is_empty()
+        || requests.has_holds()
     {
         return Err(conflict());
     }
@@ -579,6 +583,7 @@ pub(super) fn restore(
         return Err(changed());
     }
     for (mut point, opening) in capture.history.anchors {
+        check_cancel(cancel)?;
         if point.session_id != plan.session_id || point.is_bring_back() {
             return Err(changed());
         }
@@ -602,10 +607,12 @@ pub(super) fn restore(
     statements.extend(capture.state.restore(&mut ids)?);
     let files = attachments.restore(
         reader,
-        &root.join("attachments"),
+        &root.descendant(&root.path().join("attachments"))?,
         &mut ids,
         &files,
         activate,
+        mount,
+        cancel,
     )?;
     Ok(Incoming {
         lead: capture.lead,
@@ -618,17 +625,68 @@ pub(super) fn restore(
 }
 
 impl Row {
-    fn fingerprint(&self) -> Result<[u8; 32], TransferError> {
+    fn read(
+        input: &mut impl std::io::BufRead,
+        cancel: &CancellationToken,
+        remaining: usize,
+    ) -> Result<Self, TransferError> {
+        let (length, mut row): (Option<usize>, Self) = {
+            let mut line = Vec::new();
+            (&mut *input)
+                .take(METADATA_BYTES as u64)
+                .read_until(b'\n', &mut line)?;
+            if !line.ends_with(b"\n") {
+                return Err(if line.len() == METADATA_BYTES {
+                    files::too_large()
+                } else {
+                    changed()
+                });
+            }
+            serde_json::from_slice(&line)?
+        };
+        if let Some(length) = length {
+            if length > remaining {
+                return Err(files::too_large());
+            }
+            let mut body = Vec::new();
+            body.try_reserve_exact(length)
+                .map_err(|_| files::too_large())?;
+            while body.len() < length {
+                check_cancel(cancel)?;
+                let page = input.fill_buf()?;
+                if page.is_empty() {
+                    return Err(changed());
+                }
+                let size = page.len().min(length - body.len());
+                body.extend_from_slice(&page[..size]);
+                input.consume(size);
+            }
+            row.body = Some(String::from_utf8(body).map_err(|_| changed())?);
+        }
+        Ok(row)
+    }
+
+    fn fingerprint(
+        &self,
+        typed: &SessionEvent,
+        ids: &mut TransferIds,
+        positions: &BTreeMap<i64, SafeInt<0>>,
+    ) -> Result<[u8; 32], TransferError> {
         let event = &self.envelope;
-        let mut payload = event.payload.clone();
-        // Only provider-local helper names and host-specific cursors may differ on return.
+        // Compare both sets of cursors at the same visible boundaries. Only
+        // provider-local helper names may differ after a new native installation.
+        let mut payload = if matches!(
+            typed,
+            SessionEvent::SessionRestoreCompleted(_) | SessionEvent::AgentRunRecoveryStepsUnseen(_)
+        ) {
+            let mut normalized = typed.clone();
+            rebind_positions(&mut normalized, ids, positions)?;
+            payload_members(&normalized)?
+        } else {
+            event.payload.clone()
+        };
         fn canonical(payload: &mut Map<String, Value>) {
-            for key in [
-                "subagentId",
-                "parentSubagentId",
-                "providerSubagentId",
-                "anchorCursor",
-            ] {
+            for key in ["subagentId", "parentSubagentId", "providerSubagentId"] {
                 payload.remove(key);
             }
             for key in ["providerChild", "target"] {
@@ -645,17 +703,16 @@ impl Row {
             &event.occurred_at,
             event.actor.as_ref().and_then(Option::as_ref),
             payload,
-            &self.body,
+            self.body.as_ref().map(String::len),
         ))?);
+        if let Some(body) = &self.body {
+            hash.update(body.as_bytes());
+        }
         Ok(hash.finalize().into())
     }
 }
 
-fn remap(
-    payload: &mut Map<String, Value>,
-    ids: &mut TransferIds,
-    native: Option<&PreparedHistory>,
-) -> Result<(), TransferError> {
+fn remap(payload: &mut Map<String, Value>, native: Option<&PreparedHistory>) {
     for (key, value) in payload {
         match (key.as_str(), value) {
             ("subagentId" | "parentSubagentId" | "providerSubagentId", Value::String(id)) => {
@@ -663,27 +720,17 @@ fn remap(
                     *id = mapped.to_owned();
                 }
             }
-            ("providerChild" | "resolvedAgent", Value::Object(nested)) => {
-                remap(nested, ids, native)?
-            }
+            ("providerChild" | "resolvedAgent", Value::Object(nested)) => remap(nested, native),
             ("ancestry", Value::Array(entries)) => {
                 for value in entries {
                     if let Value::Object(nested) = value {
-                        if ids.copying() {
-                            for field in ["agentId", "runId", "childHandle"] {
-                                if let Some(Value::String(id)) = nested.get_mut(field) {
-                                    *id = ids.mapped.get(id).cloned().ok_or_else(changed)?;
-                                }
-                            }
-                        }
-                        remap(nested, ids, native)?;
+                        remap(nested, native);
                     }
                 }
             }
             _ => {}
         }
     }
-    Ok(())
 }
 
 impl Message {

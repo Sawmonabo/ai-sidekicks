@@ -10,6 +10,7 @@ use sidekicks_contracts::session::transfer::{
     SessionTransferRequest,
 };
 use sidekicks_ipc::registry::{HandlerContext, HandlerError};
+use sidekicks_session::create::fork::SessionForks;
 use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::database::stored_column::text_column;
 
@@ -28,53 +29,51 @@ pub(super) enum Action {
 
 impl SessionTransfers {
     pub(super) async fn prepare(
-        self: Arc<Self>,
+        &self,
         request: SessionTransferPrepareRequest,
         context: HandlerContext,
     ) -> Result<Receipt, HandlerError> {
         let (grant, endpoint) = Endpoint::authenticate(&self.hosted, &context).await?;
         let id = request.plan.transfer_id;
-        let lock = self.operations.clone();
-        lock.run_held(
-            id,
-            async move {
-                let plan = &request.plan;
-                if plan.source_machine_id != endpoint.machine
-                    || plan.machine_id != grant.identity.machine_id
-                    || !plan.matches_destination(request.destination_session_id)
-                    || (plan.mode == Mode::Copy && request.ownership_revision.get() != 1)
-                    || !endpoint.current(&grant)
-                {
-                    return Err(denied());
-                }
-                let key = digest(&request)?;
-                let mut op = if let Some(known) = self.operation(id).await? {
-                    check(&grant, &endpoint, &known)?;
-                    if key != known.request {
-                        return Err(denied());
-                    }
-                    known
-                } else {
-                    self.validate_target(plan).await?;
-                    let op = Operation {
-                        plan: request.plan,
-                        destination: request.destination_session_id,
-                        incoming: true,
-                        revision: request.ownership_revision,
-                        phase: Phase::Sending,
-                        pin: endpoint.pin.clone(),
-                        request: key,
-                        inventory: Some(request.inventory_digest),
-                        total: request.total_bytes,
-                        retry: false,
-                        reason: None,
-                        storage: None,
-                        discard_pending: false,
-                    };
-                    // A prior local conversation may only be replaced by a later move in the
-                    // same chain. Never overwrite an unrelated session, even for a Copy.
-                    let guard = statement(
-                        "SELECT 1 WHERE
+        let plan = &request.plan;
+        if plan.source_machine_id != endpoint.machine
+            || plan.machine_id != grant.identity.machine_id
+            || !plan.matches_destination(request.destination_session_id)
+            || (plan.mode == Mode::Copy && request.ownership_revision.get() != 1)
+            || !endpoint.current(&grant)
+        {
+            return Err(denied());
+        }
+        let key = digest(&request)?;
+        let mut op = if let Some(known) = self.operation(id).await? {
+            check(&grant, &endpoint, &known)?;
+            if key != known.request {
+                return Err(denied());
+            }
+            known
+        } else {
+            if !self.target_matches(plan).await? {
+                return Err(changed());
+            }
+            let op = Operation {
+                plan: request.plan,
+                destination: request.destination_session_id,
+                incoming: true,
+                revision: request.ownership_revision,
+                phase: Phase::Sending,
+                pin: endpoint.pin.clone(),
+                request: key,
+                inventory: Some(request.inventory_digest),
+                total: request.total_bytes,
+                retry: false,
+                reason: None,
+                storage: None,
+                discard_pending: false,
+            };
+            // A prior local conversation may only be replaced by a later move in the
+            // same chain. Never overwrite an unrelated session, even for a Copy.
+            let guard = statement(
+                "SELECT 1 WHERE
                      (NOT EXISTS (SELECT 1 FROM session_owners WHERE session_id=?1)
                         AND NOT EXISTS (SELECT 1 FROM sessions WHERE id=?1)
                       OR (?2=1 AND EXISTS(SELECT 1 FROM session_owners WHERE session_id=?1
@@ -85,34 +84,32 @@ impl SessionTransfers {
                        AND phase NOT IN ('complete','canceled','failed'))
                      AND (SELECT count(*) FROM session_transfers WHERE incoming=1
                        AND phase NOT IN ('complete','canceled','failed'))<16",
-                        vec![
-                            op.destination.to_string().into(),
-                            i64::from(op.plan.mode == Mode::Move).into(),
-                            i64::from(op.revision).into(),
-                            endpoint.machine.as_str().to_owned().into(),
-                        ],
-                    );
-                    if !endpoint.current(&grant) {
-                        return Err(denied());
-                    }
-                    self.hosted
-                        .with_grant(
-                            &grant,
-                            self.write(op.destination, vec![guard, op.insert()?]),
-                        )
-                        .await?;
-                    op
-                };
-                if op.phase == Phase::Sending {
-                    self.allocate(&mut op).await?;
-                }
-                check(&grant, &endpoint, &op)?;
-                Ok(receipt(op.phase))
-            },
-            |_| {},
-        )
-        .await
-        .map_err(internal)?
+                vec![
+                    op.destination.to_string().into(),
+                    i64::from(op.plan.mode == Mode::Move).into(),
+                    i64::from(op.revision).into(),
+                    endpoint.machine.as_str().to_owned().into(),
+                ],
+            );
+            if context.cancellation.is_cancelled() {
+                return Err(HandlerError::Canceled);
+            }
+            if !endpoint.current(&grant) {
+                return Err(denied());
+            }
+            self.hosted
+                .with_grant(
+                    &grant,
+                    self.write(op.destination, vec![guard, op.insert()?]),
+                )
+                .await?;
+            op
+        };
+        if op.phase == Phase::Sending {
+            self.allocate(&mut op).await?;
+        }
+        check(&grant, &endpoint, &op)?;
+        Ok(receipt(op.phase))
     }
 
     pub(super) async fn receive_blocks(
@@ -178,18 +175,9 @@ impl SessionTransfers {
                 if matches!(op.phase, Phase::Complete | Phase::Canceled | Phase::Failed) {
                     return Ok(receipt(op.phase));
                 }
-                if matches!(action, Action::Discard) {
-                    if !matches!(op.phase, Phase::Sending | Phase::Checking) {
-                        return Err(denied());
-                    }
-                    if op.storage.is_some() {
-                        let root = self.storage(&op).await?;
-                        self.forks
-                            .abort_transfer(root.path(), &op.plan, op.destination)
-                            .await
-                            .map_err(transfer_error)?;
-                    }
-                    self.write(op.destination, vec![op.cancel(None)]).await?;
+                if matches!(action, Action::Discard) || !self.target_matches(&op.plan).await? {
+                    check(&grant, &endpoint, &op)?;
+                    self.retire_preparation(&op).await?;
                     return Ok(receipt(Phase::Canceled));
                 }
                 let root = self.storage(&op).await?;
@@ -201,23 +189,39 @@ impl SessionTransfers {
                         "Check the received files before opening the session",
                     ));
                 }
-                if let Err(error) = blocks::verify(&self, &id, &root).await {
-                    if op.phase == Phase::Checking {
+                if let Err(error) = blocks::verify(&self, &id, &root, &context.cancellation).await {
+                    // An interrupted installation must reuse its original activation
+                    // receipt. It cannot accept another upload or preparation.
+                    if op.phase == Phase::Checking
+                        && !SessionForks::activation_started(&root)
+                            .await
+                            .map_err(transfer_error)?
+                    {
                         self.write(op.destination, vec![op.advance(Phase::Sending)])
                             .await?;
                     }
                     return Err(error);
                 }
-                self.validate_target(&op.plan).await?;
+
                 check(&grant, &endpoint, &op)?;
                 if matches!(action, Action::Verify) {
+                    // Budget the exact publication receipt for the checked phase.
+                    // The only write here advances the original operation after verification.
+                    let checked = op.advance(Phase::Checking);
+                    let mut op = op;
+                    op.phase = Phase::Checking;
                     self.forks
-                        .prepare_transfer(root.path(), &op.plan, op.destination)
+                        .prepare_transfer(
+                            &root,
+                            &op.plan,
+                            op.destination,
+                            op.activate(),
+                            &context.cancellation,
+                        )
                         .await
                         .map_err(transfer_error)?;
                     check(&grant, &endpoint, &op)?;
-                    self.write(op.destination, vec![op.advance(Phase::Checking)])
-                        .await?;
+                    self.write(op.destination, vec![checked]).await?;
                     return Ok(receipt(Phase::Checking));
                 }
                 // A lost reply cannot split the receipt from publication. A second call
@@ -227,7 +231,7 @@ impl SessionTransfers {
                 self.hosted
                     .with_grant(&grant, async {
                         self.forks
-                            .activate_transfer(root.path(), &op.plan, op.destination, op.activate())
+                            .activate_transfer(&root, &op.plan, op.destination, op.activate())
                             .await
                             .map_err(transfer_error)
                     })

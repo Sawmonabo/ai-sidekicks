@@ -5,25 +5,34 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::transfer::{WorkspaceTransferPreview, WorkspaceTransferSelection};
+use sidekicks_contracts::session::methods::SessionShape;
+use sidekicks_contracts::session::transfer::SessionTransferId;
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use tokio_util::sync::CancellationToken;
 
 use super::process::{GitError, GitRunner};
+use super::turn_snapshot::source::CheckoutSource;
 use super::worktree::creation::WorktreeCreationError;
 use super::worktree::creation::fork::ForkWorktree;
 use super::worktree::kept_copy::saved_state::read_tree_head_commit;
 use super::worktree::service::WorktreeServiceError;
 use super::worktree::tree_records::ownership::RegisteredWorktree;
+use crate::working_folder::SessionWorkingFolder;
 use crate::wsl::distribution_place;
 
 mod capture;
 pub(crate) mod distribution;
 mod files;
 mod objects;
+mod payload;
 mod restore;
+pub use payload::WorkspacePayload;
 
 const INVENTORY: &str = "inventory";
 const INDEX: &str = "index";
@@ -91,6 +100,8 @@ impl From<WorktreeServiceError> for TransferError {
 struct Inventory {
     head: Option<GitObjectId>,
     pack: Option<GitObjectId>,
+    excluded: Option<GitObjectId>,
+    execution: Option<FilesystemPath>,
     files: Vec<WorkingFile>,
     lfs: Vec<Sha256Hex>,
 }
@@ -118,8 +129,34 @@ pub(crate) enum Installation {
     Checkout(Box<RegisteredWorktree>),
     /// Create a fresh folder in a plain project.
     Folder,
-    /// Add files to a managed chat without replacing its own files.
-    Chat,
+}
+
+/// Verify the recorded checkout, common Git folder and execution subfolder on their
+/// owning disk. A changed root or a replaced registration invalidates this offer.
+pub async fn checkout_identity(
+    git: &GitRunner,
+    reads: &DatabaseReadPool,
+    folder: &SessionWorkingFolder,
+) -> Result<Sha256Hex, TransferError> {
+    let repo = folder.repository.as_ref().ok_or(TransferError::Changed)?;
+    let source = CheckoutSource::project(git, reads, folder)
+        .await?
+        .ok_or(TransferError::Changed)?;
+    if source.is_ambiguous() || repo.project_id.is_none() {
+        return Err(TransferError::Changed);
+    }
+    let proof = source
+        .identity_binding(repo.lineage_id, &source.execution_root)
+        .ok_or(TransferError::Changed)?;
+    let bytes = serde_json::to_vec(&(
+        repo.repo_mount_id,
+        repo.workspace_id,
+        &folder.place,
+        &source.checkout_root,
+        source.common(),
+        proof,
+    ))?;
+    Ok(files::hex(&Sha256::digest(bytes)))
 }
 
 /// List the changes and excluded names in an admitted checkout. Fail on an incomplete scan.
@@ -132,7 +169,9 @@ pub async fn preview(
     if let Some(guest) = distribution_place(place) {
         return distribution::preview(git, guest, root, is_git).await;
     }
-    Ok(capture::scan(git, root, is_git).await?.preview)
+    Ok(capture::scan(git, root, is_git, &CancellationToken::new())
+        .await?
+        .preview)
 }
 
 /// Read the exact commit available at the chosen destination. Fail on a missing HEAD.
@@ -146,18 +185,39 @@ pub async fn destination_head(
         .map_err(io::Error::other)?)
 }
 
-/// Freeze the approved files into an empty private host folder. Refuse later changes.
-/// A retry after delivery starts uses these same files, never the live checkout.
+/// Freeze the approved files into an empty private host folder. Return a fingerprint
+/// of the actual selected working bytes to verify again before handing off ownership.
 pub async fn capture(
     git: &GitRunner,
-    place: Option<&Place>,
-    root: &Path,
-    is_git: bool,
-    selection: &WorkspaceTransferSelection,
-    destination_head: Option<&GitObjectId>,
-    payload: &Path,
-) -> Result<(), TransferError> {
-    if tokio::fs::read_dir(payload)
+    folder: &SessionWorkingFolder,
+    selection: Option<&WorkspaceTransferSelection>,
+    destination: Option<&GitObjectId>,
+    payload: &WorkspacePayload,
+) -> Result<Sha256Hex, TransferError> {
+    if selection.is_some() != (folder.shape == SessionShape::Project) {
+        return Err(TransferError::Changed);
+    }
+    let (root, is_git) = source(folder)?;
+    let place = folder.place.as_ref();
+    let execution = folder
+        .working_folder
+        .as_deref()
+        .ok_or(TransferError::Changed)?;
+    let nested = if is_git && execution != root {
+        let name = ForkWorktree::git_name(
+            place,
+            root,
+            execution.to_str().ok_or(TransferError::Unsupported)?,
+        )
+        .ok_or(TransferError::Changed)?;
+        let path = FilesystemPath::new(name).map_err(io::Error::other)?;
+        files::relative(&path)?;
+        Some(path)
+    } else {
+        None
+    };
+    payload.check()?;
+    if tokio::fs::read_dir(payload.path())
         .await?
         .next_entry()
         .await?
@@ -165,58 +225,103 @@ pub async fn capture(
     {
         return Err(TransferError::Conflict);
     }
-    if let Some(guest) = distribution_place(place) {
-        distribution::capture(
-            git,
-            guest,
-            root,
-            is_git,
-            selection,
-            destination_head,
-            payload,
-        )
-        .await
+    let input = capture::Input {
+        is_git,
+        destination: destination.cloned(),
+        execution: nested,
+    };
+    let digest = if let Some(guest) = distribution_place(place) {
+        distribution::capture(git, guest, root, input, selection, payload).await?
     } else {
-        capture::freeze(git, root, is_git, selection, destination_head, payload).await
+        capture::freeze(git, root, input, selection, payload).await?
+    };
+    payload.check()?;
+    Ok(digest)
+}
+
+/// The root containing the files in this transfer. Managed chats carry their own
+/// working directory, independent of any Git project surrounding the chat.
+pub fn source(folder: &SessionWorkingFolder) -> Result<(&Path, bool), TransferError> {
+    let repository = folder.repository.as_ref().ok_or(TransferError::Changed)?;
+    let working = folder
+        .working_folder
+        .as_deref()
+        .ok_or(TransferError::Changed)?;
+    if repository.is_project() != (folder.shape == SessionShape::Project)
+        || !crate::trust_envelope::is_contained_at(
+            folder.place.as_ref(),
+            working,
+            repository.checkout(),
+        )
+    {
+        return Err(TransferError::Changed);
+    }
+    let git = repository.is_project()
+        && repository.vcs_type == sidekicks_contracts::repo::mount::VcsType::Git;
+    Ok((if git { repository.checkout() } else { working }, git))
+}
+
+/// Read the same selection as capture, ignoring unrelated unselected files. A chat
+/// selects every non-ignored file, including newly appearing files.
+pub async fn fingerprint(
+    git: &GitRunner,
+    folder: &SessionWorkingFolder,
+    selection: Option<&WorkspaceTransferSelection>,
+    cancel: &CancellationToken,
+) -> Result<Sha256Hex, TransferError> {
+    if selection.is_some() != (folder.shape == SessionShape::Project) {
+        return Err(TransferError::Changed);
+    }
+    let (root, is_git) = source(folder)?;
+    if let Some(guest) = distribution_place(folder.place.as_ref()) {
+        distribution::fingerprint(git, guest, root, is_git, selection, cancel).await
+    } else {
+        capture::fingerprint(git, root, is_git, selection, cancel).await
     }
 }
 
-/// Install a managed chat's files in its locally created workspace. Refuse an occupied name.
-pub async fn prepare_chat(
+/// Install or release a single operation's child of the selected project or chat.
+/// Never overlay files belonging to a previous arrival. A retry must match its receipt.
+pub async fn folder_files(
     git: &GitRunner,
     place: Option<&Place>,
-    payload: &Path,
-    target: &Path,
-) -> Result<(), TransferError> {
-    install(git, place, payload, target, Installation::Chat, false).await
+    payload: &WorkspacePayload,
+    parent: &Path,
+    transfer_id: SessionTransferId,
+    abort: bool,
+) -> Result<PathBuf, TransferError> {
+    let target = crate::wsl::join(place, parent, &format!("session-{transfer_id}"));
+    install(git, place, payload, &target, Installation::Folder, abort).await?;
+    Ok(target)
 }
 
-/// Undo only files proven to belong to this chat preparation. Refuse subsequent edits.
-pub async fn abort_chat(
-    git: &GitRunner,
-    place: Option<&Place>,
-    payload: &Path,
-    target: &Path,
-) -> Result<(), TransferError> {
-    install(git, place, payload, target, Installation::Chat, true).await
-}
-
-/// Verify the captured base before authorizing creation of a new branch.
-pub(crate) async fn base(payload: &Path) -> Result<Option<GitObjectId>, TransferError> {
-    Ok(files::inventory(payload).await?.head)
+/// Read the base commit and original execution path relative to the new worktree.
+pub(crate) async fn base(
+    payload: &WorkspacePayload,
+) -> Result<(Option<GitObjectId>, Option<FilesystemPath>), TransferError> {
+    payload.check()?;
+    let inventory = files::inventory(payload).await?;
+    if let Some(path) = &inventory.execution {
+        files::relative(path)?;
+    }
+    Ok((inventory.head, inventory.execution))
 }
 
 /// Restore or release the operation's own files on the project disk, refusing conflicts.
 pub(crate) async fn install(
     git: &GitRunner,
     place: Option<&Place>,
-    payload: &Path,
+    payload: &WorkspacePayload,
     target: &Path,
     action: Installation,
     abort: bool,
 ) -> Result<(), TransferError> {
+    payload.check()?;
     if let Some(guest) = distribution_place(place) {
-        return distribution::install(git, guest, payload, target, action, abort).await;
+        distribution::install(git, guest, payload, target, action, abort).await?;
+    } else {
+        restore::apply(git, payload, target, action, abort).await?;
     }
-    restore::apply(git, payload, target, action, abort).await
+    payload.check()?;
+    Ok(())
 }

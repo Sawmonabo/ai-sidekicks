@@ -227,11 +227,25 @@ impl SessionEventAppender {
         &self,
         appends: Vec<(SessionEventDraft, SessionEventLinkage)>,
     ) -> Result<Vec<EventLogAppendReceipt>, SessionEventAppendError> {
+        self.prepare_together(appends)?.await
+    }
+
+    /// Validate the exact atomic write, including projection statements and the
+    /// writer's admission budget. Only awaiting the result queues the write.
+    /// Fails with the same drafting or admission errors as [`Self::append_together`].
+    pub fn prepare_together(
+        &self,
+        appends: Vec<(SessionEventDraft, SessionEventLinkage)>,
+    ) -> Result<
+        impl Future<Output = Result<Vec<EventLogAppendReceipt>, SessionEventAppendError>> + '_,
+        SessionEventAppendError,
+    > {
         let envelopes = appends
             .into_iter()
             .map(|(draft, linkage)| self.envelope_of(draft, linkage))
             .collect::<Result<_, _>>()?;
-        Ok(self.event_log.append_together(envelopes).await?)
+        let pending = self.event_log.prepare_together(envelopes)?;
+        Ok(async move { Ok(pending.await?) })
     }
 
     /// Prepares an append whose transactional statements refer to its new event id. Fails when
@@ -306,6 +320,22 @@ impl SessionEventDraft {
         event: &SessionEvent,
     ) -> Result<Self, SessionEventDraftError> {
         Self::checked(session_id, None, event)
+    }
+
+    /// Account for a draft and its projected statements during a paged history
+    /// read. The writer checks the final, partitioned write again before admission.
+    pub fn history_bytes(
+        &self,
+        linkage: &SessionEventLinkage,
+        statements: &[WriteStatement],
+    ) -> usize {
+        use crate::database::writer::history::{object_bytes, statement_bytes};
+        std::mem::size_of_val(self)
+            + std::mem::size_of_val(linkage)
+            + object_bytes(&self.payload)
+            + self.content_body.as_ref().map_or(0, String::capacity)
+            + linkage.content_body.as_ref().map_or(0, String::capacity)
+            + statements.iter().map(statement_bytes).sum::<usize>()
     }
 
     /// Copies a prior event with its author, without making it a fresh occurrence.

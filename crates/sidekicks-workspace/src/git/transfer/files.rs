@@ -10,8 +10,9 @@ use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_platforms::{FileFacts, HeldFolder, create_new_file, file_facts_of};
 use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot};
 use sidekicks_std::file::hashing_copy::copy_with_sha256;
+use tokio_util::sync::CancellationToken;
 
-use super::{INVENTORY, Inventory, TransferError};
+use super::{INVENTORY, Inventory, TransferError, WorkspacePayload};
 use crate::git::is_checkout_path;
 use crate::git::process::GIT_OUTPUT_MAX_BYTES;
 
@@ -43,7 +44,26 @@ pub(super) fn hex(digest: &[u8]) -> Sha256Hex {
 }
 
 pub(super) fn digest(file: File, facts: FileFacts) -> io::Result<Sha256Hex> {
-    let mut limited = (&file).take(facts.size);
+    digest_cancelable(file, facts, &CancellationToken::new())
+}
+
+pub(super) struct CheckedReader<'a, R>(pub(super) R, pub(super) &'a CancellationToken);
+impl<R: io::Read> io::Read for CheckedReader<'_, R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        // Interrupted reads are retried by the hashing reader.
+        if self.1.is_cancelled() {
+            return Err(io::Error::other("workspace transfer canceled"));
+        }
+        self.0.read(bytes)
+    }
+}
+
+pub(super) fn digest_cancelable(
+    file: File,
+    facts: FileFacts,
+    cancel: &CancellationToken,
+) -> io::Result<Sha256Hex> {
+    let mut limited = CheckedReader(&file, cancel).take(facts.size);
     let digest = copy_with_sha256(&mut limited, &mut io::sink(), |_| {})?;
     if limited.limit() != 0 || file_facts_of(&file)? != facts {
         return Err(io::ErrorKind::InvalidData.into());
@@ -55,58 +75,77 @@ pub(super) fn keep(
     from: &CopyRoot,
     source: &Path,
     to: &CopyRoot,
-    payload: &Path,
+    payload: &WorkspacePayload,
     digest: &Sha256Hex,
 ) -> Result<(), TransferError> {
+    payload.check()?;
     let name = Path::new(digest.as_str());
-    if open(payload, name)?.is_none() {
-        from.source(source)?
-            .clone_or_copy(to, &payload.join(name), CopyPolicy::Private, || Ok(()))?;
+    if open(payload.path(), name)?.is_none() {
+        from.source(source)?.clone_or_copy(
+            to,
+            &payload.path().join(name),
+            CopyPolicy::Private,
+            || payload.check(),
+        )?;
     }
-    let (file, facts) = open(payload, name)?.ok_or(TransferError::Invalid)?;
-    if self::digest(file, facts)? != *digest {
+    let (file, facts) = open(payload.path(), name)?.ok_or(TransferError::Invalid)?;
+    if digest_cancelable(file, facts, &payload.cancel)? != *digest {
         return Err(TransferError::Changed);
     }
     Ok(())
 }
 
-pub(super) async fn inventory(payload: &Path) -> Result<Inventory, TransferError> {
+pub(super) async fn inventory(payload: &WorkspacePayload) -> Result<Inventory, TransferError> {
     let bytes = read(payload, INVENTORY).await?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-pub(super) async fn read(root: &Path, name: &'static str) -> Result<Vec<u8>, TransferError> {
-    let root = root.to_owned();
+pub(super) async fn read(
+    owner: &WorkspacePayload,
+    name: &'static str,
+) -> Result<Vec<u8>, TransferError> {
+    let owner = owner.clone();
     tokio::task::spawn_blocking(move || {
-        let (file, facts) = open(&root, Path::new(name))?.ok_or(TransferError::Invalid)?;
+        owner.check()?;
+        let root = owner.path();
+        let (file, facts) = open(root, Path::new(name))?.ok_or(TransferError::Invalid)?;
         if facts.size > GIT_OUTPUT_MAX_BYTES as u64 {
             return Err(TransferError::Unsupported);
         }
         let mut bytes = Vec::new();
-        (&file).take(facts.size).read_to_end(&mut bytes)?;
+        CheckedReader(&file, &owner.cancel)
+            .take(facts.size)
+            .read_to_end(&mut bytes)?;
         if bytes.len() as u64 != facts.size || file_facts_of(&file)? != facts {
             return Err(TransferError::Invalid);
         }
+        owner.check()?;
         Ok(bytes)
     })
     .await?
 }
 
 pub(super) async fn write(
-    root: &Path,
+    owner: &WorkspacePayload,
     name: &'static str,
     bytes: Vec<u8>,
 ) -> Result<(), TransferError> {
     if bytes.len() > GIT_OUTPUT_MAX_BYTES {
         return Err(TransferError::Unsupported);
     }
-    let root = root.to_owned();
+    let owner = owner.clone();
     tokio::task::spawn_blocking(move || {
-        let held = HeldFolder::open(&root)?;
+        owner.check()?;
+        let root = owner.path();
+        let held = HeldFolder::open(root)?;
         let mut file = create_new_file(&root.join(name), 0o600)?;
-        file.write_all(&bytes)?;
+        for chunk in bytes.chunks(1024 * 1024) {
+            super::payload::canceled(&owner.cancel)?;
+            file.write_all(chunk)?;
+        }
         file.sync_all()?;
-        held.flush(&root)
+        owner.check()?;
+        held.flush(root)
     })
     .await??;
     Ok(())

@@ -205,11 +205,20 @@ impl WorkspaceEventEmitter {
     }
 }
 
-/// The preparing event for an import that writes the workspace with its new session.
-pub(crate) fn preparing_draft(
+/// The initial event for a binding written in the same transaction as its session.
+/// A transfer has already completed its preparation.
+pub(crate) fn binding_draft(
+    prepared: bool,
     input: EmitWorkspaceEventInput,
 ) -> Result<SessionEventDraft, SessionEventEmitError> {
-    workspace_draft(WorkspaceTransition::Preparing, input)
+    workspace_draft(
+        if prepared {
+            WorkspaceTransition::Prepared(None)
+        } else {
+            WorkspaceTransition::Preparing
+        },
+        input,
+    )
 }
 
 fn workspace_draft(

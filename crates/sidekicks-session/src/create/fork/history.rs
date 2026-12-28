@@ -12,7 +12,7 @@ use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::cloud::CloudTaskLink;
 use sidekicks_contracts::event::envelope::{
-    EventEnvelope, HydratedSessionEvent, HydratedSessionEventContent,
+    EventCategory, EventEnvelope, HydratedSessionEvent, HydratedSessionEventContent,
 };
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
@@ -24,11 +24,12 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
+use sidekicks_contracts::session::event_cursor::{
+    START_OF_LOG_POSITION, decode_event_cursor, encode_event_cursor,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::SessionMessageOrigin;
-use sidekicks_contracts::session::restore::{
-    SessionRestoreCompletedPayload, SessionRestoreTarget, SnapshotId,
-};
+use sidekicks_contracts::session::restore::{SessionRestoreTarget, SnapshotId};
 use sidekicks_contracts::session::tool::SessionToolUpdate;
 use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -63,6 +64,9 @@ use crate::run::conversation_anchors::ConversationRuns;
 use crate::run::projection::{
     RunsProjection, retry_advance_of, state_change_swap_of, swap_run_state_statement,
 };
+
+mod requests;
+pub(in crate::create) use requests::Requests;
 
 /// The rows that will be appended with the fork's birth, or none of them.
 pub(super) struct History {
@@ -120,11 +124,13 @@ struct Prefix {
     owners: Arc<ConversationRuns>,
     ids: TransferIds,
     files: AttachmentSelection,
-    sequences: HashMap<i64, SafeInt<0>>,
+    sequences: BTreeMap<i64, SafeInt<0>>,
     next_sequence: usize,
+    remaining: usize,
     runs: BTreeMap<RunId, CopiedRun>,
     run_rows: Box<dyn SessionProjectionFold>,
     helpers: Box<dyn SessionProjectionFold>,
+    requests: Requests,
     appends: Vec<(SessionEventDraft, SessionEventLinkage)>,
     statements: Vec<WriteStatement>,
 }
@@ -153,12 +159,14 @@ fn read_history(
             mapped: HashMap::from([(parent.to_string(), fork.to_string())]),
         },
         files: AttachmentSelection::default(),
-        sequences: HashMap::new(),
+        sequences: BTreeMap::from([(0, SafeInt::from_usize(0))]),
         // The fork's own session.created occupies sequence zero.
         next_sequence: 1,
+        remaining: sidekicks_store::database::writer::history::HISTORY_BYTES,
         runs: BTreeMap::new(),
         run_rows: RunsProjection.fold(&fork),
         helpers: AgentTreeProjection.fold(&fork),
+        requests: Requests::new(fork, attachments),
         appends: Vec::new(),
         statements: Vec::new(),
     };
@@ -205,8 +213,8 @@ fn read_history(
         point.run_id = RunId::new(id).expect("a minted run id");
         point.session_id = fork;
         point.message_sequence = *sequence;
-        point.checkpoint_id =
-            SnapshotId::new(mint_uuid_v7().to_string()).expect("a minted snapshot id");
+        point.checkpoint_id = SnapshotId::new(prefix.ids.map(point.checkpoint_id.as_str()))
+            .expect("a minted snapshot id");
         let opening = stored
             .turn_opening_id
             .and_then(|item| prefix.ids.mapped.get(&item.to_string()))
@@ -219,12 +227,12 @@ fn read_history(
             copy: point,
         });
     }
+    prefix.end_holds()?;
     prefix.settle()?;
-    prefix.statements.extend(
-        attachments
-            .inherit(reader, &mut prefix.ids, &prefix.files)
-            .map_err(attachment_error)?,
-    );
+    let mut statements = attachments
+        .inherit(reader, &mut prefix.ids, &prefix.files)
+        .map_err(attachment_error)?;
+    statements.append(&mut prefix.statements);
     Ok(History {
         points,
         binding_id: prefix.binding_id,
@@ -233,7 +241,7 @@ fn read_history(
             .ok_or_else(|| refused("The session has no lead"))?,
         lead_run,
         appends: prefix.appends,
-        statements: prefix.statements,
+        statements,
     })
 }
 
@@ -253,6 +261,7 @@ impl Prefix {
         row: HydratedSessionEvent,
         append_width: usize,
     ) -> Result<(), ForkError> {
+        let before = self.statements.len();
         let mut envelope = row.event;
         let original = SessionEvent::from_envelope(&envelope)?;
         // The new session owns its name, workspace and lifecycle. Replaying the parent's moves
@@ -276,11 +285,8 @@ impl Prefix {
                 | SessionEvent::SessionDamagedEventsSkipped(_)
                 | SessionEvent::CloudTaskCheckpointed(_)
                 | SessionEvent::CloudTaskUpdated(_)
-                | SessionEvent::SessionRestoreCompleted(SessionRestoreCompletedPayload {
-                    target: SessionRestoreTarget::BringBack { .. },
-                    ..
-                })
-        ) {
+        ) || original.event_type().category() == EventCategory::UsageTelemetry
+        {
             return Ok(());
         }
         let sequence = i64::from(envelope.sequence);
@@ -369,9 +375,12 @@ impl Prefix {
         self.next_sequence += append_width;
         self.sequences.insert(sequence, current);
         envelope.sequence = current;
+        rebind_positions(&mut event, &mut self.ids, &self.sequences)?;
         self.run_rows
             .apply(&envelope, &event, &mut self.statements)?;
         self.helpers
+            .apply(&envelope, &event, &mut self.statements)?;
+        self.requests
             .apply(&envelope, &event, &mut self.statements)?;
         self.observe(&event)?;
         let mut linkage = SessionEventLinkage {
@@ -436,10 +445,12 @@ impl Prefix {
         if let HydratedSessionEventContent::Available { body, .. } = row.content {
             linkage.content_body = Some(body);
         }
-        self.appends.push((
-            SessionEventDraft::copied(self.session_id, envelope.actor.flatten(), &event)?,
-            linkage,
-        ));
+        let draft = SessionEventDraft::copied(self.session_id, envelope.actor.flatten(), &event)?;
+        self.remaining = self
+            .remaining
+            .checked_sub(draft.history_bytes(&linkage, &self.statements[before..]))
+            .ok_or_else(|| refused("The session history is too large to save in one operation"))?;
+        self.appends.push((draft, linkage));
         Ok(())
     }
 
@@ -683,6 +694,13 @@ pub(in crate::create) fn rekey(
                 | "artifactId"
                 | "diffArtifactId"
                 | "seedArtifactId"
+                | "questionId"
+                | "answersQuestionId"
+                | "approvalRequestId"
+                | "ruleId"
+                | "denialId"
+                | "clientResolutionId"
+                | "waitId"
                 | "planId"
                 | "agentId"
                 | "queueItemId"
@@ -714,7 +732,7 @@ pub(in crate::create) fn rekey(
             )
         {
             rekey(session, ids, members);
-        } else if name == "attachments"
+        } else if matches!(name.as_str(), "attachments" | "ancestry")
             && let Value::Array(entries) = value
         {
             for entry in entries {
@@ -724,4 +742,41 @@ pub(in crate::create) fn rekey(
             }
         }
     }
+}
+
+/// Cursors describe a boundary, which may be a row we deliberately left behind.
+/// Translate the inclusive start or end in the same direction as the original read.
+pub(in crate::create) fn rebind_positions(
+    event: &mut SessionEvent,
+    ids: &mut TransferIds,
+    sequences: &BTreeMap<i64, SafeInt<0>>,
+) -> Result<(), ForkError> {
+    let invalid = || refused("The session recovery point is unavailable");
+    match event {
+        SessionEvent::AgentRunRecoveryStepsUnseen(unseen) => {
+            unseen.from_sequence = *sequences
+                .range(i64::from(unseen.from_sequence)..)
+                .next()
+                .ok_or_else(invalid)?
+                .1;
+        }
+        SessionEvent::SessionRestoreCompleted(restore) => match &mut restore.target {
+            SessionRestoreTarget::Message { anchor_cursor }
+            | SessionRestoreTarget::AfterTurn { anchor_cursor } => {
+                let old = decode_event_cursor(anchor_cursor).map_err(|_| invalid())?;
+                if old != START_OF_LOG_POSITION {
+                    let (_, sequence) = sequences.range(..=old).next_back().ok_or_else(invalid)?;
+                    *anchor_cursor =
+                        encode_event_cursor(i64::from(*sequence)).map_err(|_| invalid())?;
+                }
+            }
+            SessionRestoreTarget::Snapshot { snapshot_id }
+            | SessionRestoreTarget::BringBack { snapshot_id } => {
+                *snapshot_id =
+                    SnapshotId::new(ids.map(snapshot_id.as_str())).ok_or_else(invalid)?;
+            }
+        },
+        _ => {}
+    }
+    Ok(())
 }

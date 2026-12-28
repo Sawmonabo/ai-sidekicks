@@ -230,7 +230,7 @@ impl RemoteControl {
                 }
                 if !enabled && result.is_ok() {
                     drop(remote.connected.lock().await);
-                    remote.messages.end_machine_deliveries().await;
+                    remote.end_deliveries().await;
                 }
                 result
             }
@@ -257,7 +257,7 @@ impl RemoteControl {
             );
             let disabled = !settings.borrow().remote_control;
             if !stop.is_cancelled() && (signed_out || disabled) {
-                self.messages.end_machine_deliveries().await;
+                self.end_deliveries().await;
             }
             while !stop.is_cancelled() {
                 state.mark_unchanged();
@@ -269,7 +269,7 @@ impl RemoteControl {
                     self.follow(&grant, &mut settings, &mut changes, &services, &stop)
                         .await;
                     if grant.stop.is_cancelled() && !stop.is_cancelled() {
-                        self.messages.end_machine_deliveries().await;
+                        self.end_deliveries().await;
                     }
                 } else if !matches!(
                     stop.run_until_cancelled(state.changed()).await,
@@ -410,7 +410,7 @@ impl RemoteControl {
                     if changes.has_changed().unwrap_or(true) {
                         continue;
                     }
-                    self.messages.end_machine_deliveries().await;
+                    self.end_deliveries().await;
                     self.forget(&grant.identity).await
                 } else if outcome.is_ok() {
                     continue;
@@ -455,7 +455,7 @@ impl RemoteControl {
             self.file
                 .change_remote(RemoteControlApprovals::disable)
                 .await?;
-            self.messages.end_machine_deliveries().await;
+            self.end_deliveries().await;
         }
         // Keep both local decisions while the issuer is unreachable. Only an
         // explicit key replacement can release the connection or send a pending off.

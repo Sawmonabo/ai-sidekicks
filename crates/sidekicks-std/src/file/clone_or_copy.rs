@@ -32,6 +32,7 @@ pub struct CopySource<'a> {
     mode: u32,
     times: Option<FileTimes>,
     progress: Option<&'a (dyn Fn(&File) -> io::Result<()> + Sync)>,
+    check_stream: Option<&'a (dyn Fn() -> io::Result<()> + Sync)>,
 }
 
 /// A completed copy, held through its caller's decision to keep or remove it.
@@ -128,6 +129,7 @@ impl CopyRoot {
             mode,
             times: None,
             progress: None,
+            check_stream: None,
         }))
     }
 
@@ -178,6 +180,7 @@ impl CopyRoot {
             mode,
             times,
             progress,
+            check_stream: None,
         })
     }
 }
@@ -193,7 +196,15 @@ fn name(path: &Path) -> io::Result<&Path> {
     ))
 }
 
-impl CopySource<'_> {
+impl<'a> CopySource<'a> {
+    /// Check cancellation during a streaming fallback without changing the
+    /// final ownership check or making ordinary copies give up kernel copying.
+    #[must_use]
+    pub fn check_stream(mut self, check: &'a (dyn Fn() -> io::Result<()> + Sync)) -> Self {
+        self.check_stream = Some(check);
+        self
+    }
+
     /// Facts read from the selected file that this copy will use.
     pub fn facts(&self) -> FileFacts {
         self.facts
@@ -277,7 +288,12 @@ impl CopySource<'_> {
                         let mut source = &self.file;
                         source.rewind()?;
                         let mut reader = source.take(self.facts.size);
-                        if io::copy(&mut reader, file)? != self.facts.size {
+                        let copied = if let Some(check) = self.check_stream {
+                            io::copy(&mut reader, &mut super::write_while(&mut *file, check))?
+                        } else {
+                            io::copy(&mut reader, file)?
+                        };
+                        if copied != self.facts.size {
                             return Err(io::ErrorKind::UnexpectedEof.into());
                         }
                     }

@@ -5,7 +5,7 @@
 //! run off the runtime's threads.
 
 use std::fs::File;
-use std::io::{self, BufRead as _, BufReader, Read as _};
+use std::io::{self, BufRead as _, BufReader, Read as _, Write};
 use std::path::Path;
 
 use sidekicks_platforms::{FileFacts, file_facts_of, file_mode_of};
@@ -41,16 +41,43 @@ pub enum BlockingStepError {
 /// Hash a freshly opened file whose size is within the caller's limit. Return no
 /// digest if the read is short or its size, identity, timestamps or mode changed.
 pub fn checked_file_digest(file: &File, facts: FileFacts, mode: u32) -> io::Result<Option<String>> {
+    checked_file_digest_while(file, facts, mode, || Ok(()))
+}
+
+/// Hash the same checked file, stopping at a chunk boundary if the caller cancels.
+pub fn checked_file_digest_while(
+    file: &File,
+    facts: FileFacts,
+    mode: u32,
+    check: impl FnMut() -> io::Result<()>,
+) -> io::Result<Option<String>> {
     let mut read = 0;
     let digest = hashing_copy::copy_with_sha256(
         &mut file.take(facts.size.saturating_add(1)),
-        &mut io::sink(),
+        &mut write_while(io::sink(), check),
         |bytes| read += bytes.len() as u64,
     )?;
     if read != facts.size || file_facts_of(file)? != facts || file_mode_of(file)? != mode {
         return Ok(None);
     }
     Ok(Some(base16ct::lower::encode_string(&digest)))
+}
+
+/// Stop a streaming copy or transformation before its next write if `check` fails.
+/// Return a non-interrupted error to avoid a transparent retry by `io::copy`.
+pub fn write_while(writer: impl Write, check: impl FnMut() -> io::Result<()>) -> impl Write {
+    struct Checked<W, F>(W, F);
+    impl<W: Write, F: FnMut() -> io::Result<()>> Write for Checked<W, F> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            (self.1)()?;
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+    Checked(writer, check)
 }
 
 /// Compare two freshly opened regular files from their current positions.

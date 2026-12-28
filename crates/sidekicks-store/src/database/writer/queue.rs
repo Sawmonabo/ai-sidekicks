@@ -36,7 +36,7 @@ use crate::database::writer::{
 mod maintenance;
 
 /// The most entries a batch holds; a larger write goes whole and alone.
-const BATCH_ENTRY_LIMIT: usize = 50;
+pub(super) const BATCH_ENTRY_LIMIT: usize = 50;
 
 const CLOSE_OPERATION: &str = "closing the database writer";
 

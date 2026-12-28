@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use serde_json::{Map, Value, json, value::RawValue};
+use serde_json::{Value, json, value::RawValue};
 use sidekicks_contracts::place::{Place, PlacedPath};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::subagent::SubagentId;
@@ -18,14 +18,17 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use sidekicks_provider::driver::import::transfer::{
     ConversationTransfer, MAX_NATIVE_BYTES, MAX_NATIVE_FILES, NativeCapture, NativeFile,
-    NativeHistory, NativeSource, NativeTarget, PreparedHistory, visit_records,
+    NativeGuard, NativeHistory, NativeSource, NativeStage, NativeTarget, PreparedHistory,
+    visit_records,
 };
 use sidekicks_provider::installation::{installation_environment, read_build};
 use sidekicks_provider::spawned_version::resolve_provider_executable;
 use sidekicks_provider::wsl::{CommandCheck, GuestHome, account_guest, inspect};
 use sidekicks_std::file::clone_or_copy::CopyRoot;
 use sidekicks_std::file::run_on_blocking_thread;
+use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_workspace::wsl::distribution_place;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::chain::active_chain;
@@ -38,6 +41,8 @@ use crate::session::conversation_home::{
 use crate::session::process::CLAUDE_OUTPUT_LINE_MAX_BYTES;
 use crate::spawn::own_setup::ClaudeConfigAccount;
 
+mod lineage;
+
 const PRIMARY: &str = "conversation";
 
 struct Selected {
@@ -49,6 +54,8 @@ struct Selected {
 }
 
 struct Transcript<'a> {
+    root: &'a NativeStage,
+    lineage: lineage::Lineage,
     source: &'a str,
     destination: &'a str,
     working: Option<&'a str>,
@@ -59,7 +66,7 @@ struct Transcript<'a> {
 enum Record {
     Lead,
     Helper(SubagentId),
-    Metadata,
+    Metadata(SubagentId),
     Result,
 }
 
@@ -67,9 +74,12 @@ impl ConversationTransfer for ClaudeDriver {
     fn capture(
         &self,
         source: NativeSource,
-        root: PathBuf,
-    ) -> BoxFuture<'_, Result<NativeHistory, DriverError>> {
+        root: StoredTree,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<(NativeHistory, NativeGuard), DriverError>> {
         Box::pin(async move {
+            let root = NativeStage::new(root, cancel);
+            root.check_cancel().map_err(internal)?;
             let original = Uuid::try_parse(&source.native).map_err(internal)?;
             let home = read_claude_conversation_home(&source.runtime_metadata).map_err(internal)?;
             let selected = self
@@ -85,8 +95,10 @@ impl ConversationTransfer for ClaudeDriver {
             let build = selected.build.clone();
             let history = run_on_blocking_thread(move || {
                 let sidecars = file.with_extension("");
-                let mut records = inventory(&home, &sidecars)?;
+                let mut records = inventory(&home, &sidecars, &root)?;
                 let mut transcript = Transcript {
+                    root: &root,
+                    lineage: lineage::Lineage::default(),
                     source: &native,
                     destination: &native,
                     working: None,
@@ -102,14 +114,14 @@ impl ConversationTransfer for ClaudeDriver {
                     };
                     let input = capture.open(&path)?;
                     NativeHistory::capture_file(&root, index, |writer| {
-                        transcript.copy(&input, writer, &record(key)?)?;
+                        transcript.copy(&input, writer, key, &record(key)?)?;
                         input.verify()
                     })
                 };
                 for (index, key) in records.iter().enumerate() {
                     save(&mut transcript, index, key)?;
                 }
-                if inventory(&home, &sidecars)? != records
+                if inventory(&home, &sidecars, &root)? != records
                     || records.len() + transcript.referenced.len() > MAX_NATIVE_FILES
                 {
                     return Err(invalid());
@@ -120,13 +132,15 @@ impl ConversationTransfer for ClaudeDriver {
                     save(&mut transcript, records.len(), &key)?;
                     records.push(key);
                 }
+                transcript.lineage.verify()?;
                 capture.verify()?;
+                root.path()?;
                 NativeHistory::new(DESCRIPTOR.provider_id(), &build, original, records)
             })
             .await
             .map_err(internal)?;
             selected.require_idle(self, &source.native).await?;
-            Ok(history)
+            Ok((history, NativeGuard::new(selected)))
         })
     }
 
@@ -134,9 +148,12 @@ impl ConversationTransfer for ClaudeDriver {
         &self,
         history: NativeHistory,
         target: NativeTarget,
-        root: PathBuf,
+        root: StoredTree,
+        cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<PreparedHistory, DriverError>> {
         Box::pin(async move {
+            let root = NativeStage::new(root, cancel.clone());
+            root.check_cancel().map_err(internal)?;
             let selected = self
                 .transfer_home(&target.account, target.place.as_ref(), None)
                 .await?;
@@ -174,6 +191,8 @@ impl ConversationTransfer for ClaudeDriver {
                     .references
                     .insert(history.original.to_string(), native.clone());
                 let mut transcript = Transcript {
+                    root: &root,
+                    lineage: lineage::Lineage::default(),
                     source: &history.original.to_string(),
                     destination: &native,
                     working: Some(&working),
@@ -182,7 +201,7 @@ impl ConversationTransfer for ClaudeDriver {
                 };
                 let mut files = Vec::new();
                 let mut paths = HashSet::new();
-                let incoming = history.files(&root);
+                let incoming = history.files(root.path()?);
                 for (index, key) in history.records.iter().enumerate() {
                     if !paths.insert(key.to_ascii_lowercase()) {
                         return Err(invalid());
@@ -197,7 +216,7 @@ impl ConversationTransfer for ClaudeDriver {
                     };
                     let input = NativeHistory::read_file(&root, index)?;
                     let output = prepared.stage(&root, path, |writer| {
-                        transcript.copy(&input, writer, &kind)?;
+                        transcript.copy(&input, writer, key, &kind)?;
                         input.verify()
                     })?;
                     match kind {
@@ -205,23 +224,29 @@ impl ConversationTransfer for ClaudeDriver {
                         Record::Helper(agent) => {
                             files.push((incoming[index].clone(), output, Some(agent)))
                         }
-                        Record::Metadata | Record::Result => {}
+                        Record::Metadata(_) | Record::Result => {}
                     }
                 }
                 if !transcript.referenced.is_empty() {
                     return Err(invalid());
                 }
+                transcript.lineage.verify()?;
+                root.path()?;
                 Ok((prepared, files))
             })
             .await
             .map_err(internal)?;
             for (original, file, helper) in files {
-                let before = active_chain(&original, helper.as_ref())
-                    .await
-                    .map_err(internal)?;
-                let chain = active_chain(&file, helper.as_ref())
-                    .await
-                    .map_err(internal)?;
+                let (before, chain) = tokio::select! {
+                    () = cancel.cancelled() => {
+                        return Err(internal(io::Error::from(io::ErrorKind::ConnectionAborted)));
+                    }
+                    result = async {
+                        let before = active_chain(&original, helper.as_ref()).await?;
+                        let chain = active_chain(&file, helper.as_ref()).await?;
+                        Ok::<_, io::Error>((before, chain))
+                    } => result.map_err(internal)?,
+                };
                 if chain.rows.is_empty()
                     || before.rows.len() != chain.rows.len()
                     || before
@@ -248,9 +273,11 @@ impl ConversationTransfer for ClaudeDriver {
     fn activate(
         &self,
         prepared: PreparedHistory,
-        root: PathBuf,
+        root: StoredTree,
+        _payer: ProviderAccountId,
     ) -> BoxFuture<'_, Result<PlacedPath, DriverError>> {
         Box::pin(async move {
+            let root = NativeStage::new(root, CancellationToken::new());
             let target = &prepared.target;
             let selected = self
                 .transfer_home(&target.account, target.place.as_ref(), None)
@@ -414,15 +441,17 @@ fn project_key(directory: &str) -> String {
     slug
 }
 
-fn inventory(home: &Path, sidecars: &Path) -> io::Result<Vec<String>> {
+fn inventory(home: &Path, sidecars: &Path, stage: &NativeStage) -> io::Result<Vec<String>> {
     let mut keys = vec![PRIMARY.to_owned()];
     let root = CopyRoot::open(home)?;
     let mut pending = vec!["subagents".to_owned()];
     while let Some(key) = pending.pop() {
+        stage.check_cancel()?;
         let Some(folder) = root.folder_if_present(&sidecars.join(&key))? else {
             continue;
         };
         for name in folder.entry_names()? {
+            stage.check_cancel()?;
             let name = name?;
             let name = name.to_str().ok_or_else(invalid)?;
             let key = format!("{key}/{name}");
@@ -467,14 +496,17 @@ fn record(key: &str) -> io::Result<Record> {
     match directory {
         "subagents" => {
             let agent = name.strip_prefix("agent-").ok_or_else(invalid)?;
-            if let Some(id) = agent.strip_suffix(".jsonl").filter(|id| safe(id)) {
-                return Ok(Record::Helper(
-                    SubagentId::new(id.to_owned()).map_err(io::Error::other)?,
-                ));
-            }
-            if agent.strip_suffix(".meta.json").is_some_and(safe) {
-                return Ok(Record::Metadata);
-            }
+            let id = agent
+                .strip_suffix(".jsonl")
+                .or_else(|| agent.strip_suffix(".meta.json"))
+                .filter(|id| safe(id) && id.len() <= 128 && !id.eq_ignore_ascii_case("model-calls"))
+                .ok_or_else(invalid)?;
+            let id = SubagentId::new(id.to_owned()).map_err(io::Error::other)?;
+            return Ok(if agent.ends_with(".jsonl") {
+                Record::Helper(id)
+            } else {
+                Record::Metadata(id)
+            });
         }
         "tool-results"
             if name.rsplit_once('.').is_some_and(|(id, extension)| {
@@ -489,7 +521,13 @@ fn record(key: &str) -> io::Result<Record> {
 }
 
 impl Transcript<'_> {
-    fn copy(&mut self, file: &NativeFile, writer: &mut dyn Write, kind: &Record) -> io::Result<()> {
+    fn copy(
+        &mut self,
+        file: &NativeFile,
+        writer: &mut dyn Write,
+        key: &str,
+        kind: &Record,
+    ) -> io::Result<()> {
         match kind {
             Record::Result => {
                 let mut input = file.reader().take(MAX_NATIVE_BYTES + 1);
@@ -498,7 +536,7 @@ impl Transcript<'_> {
                 }
                 return Ok(());
             }
-            Record::Metadata => {
+            Record::Metadata(agent) => {
                 let mut bytes = Vec::new();
                 file.reader()
                     .take(1024 * 1024 + 1)
@@ -506,7 +544,10 @@ impl Transcript<'_> {
                 if bytes.len() > 1024 * 1024 {
                     return Err(invalid());
                 }
-                let mut meta: Map<String, Value> = serde_json::from_slice(&bytes)?;
+                let mut meta: Value = serde_json::from_slice(&bytes)?;
+                self.lineage
+                    .metadata(key, agent.as_str(), self.source, &meta)?;
+                let meta = meta.as_object_mut().ok_or_else(invalid)?;
                 meta.retain(|key, _| {
                     matches!(
                         key.as_str(),
@@ -518,12 +559,14 @@ impl Transcript<'_> {
                             | "name"
                     )
                 });
-                serde_json::to_writer(writer, &meta)?;
+                serde_json::to_writer(writer, meta)?;
                 return Ok(());
             }
-            Record::Lead | Record::Helper(_) => {}
+            Record::Helper(agent) => self.lineage.transcript(key, agent.as_str())?,
+            Record::Lead => {}
         }
         visit_records(file.reader(), CLAUDE_OUTPUT_LINE_MAX_BYTES, |bytes, _| {
+            self.root.check_cancel()?;
             let mut row: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(bytes)?;
             let text = |key: &str| -> io::Result<Option<String>> {
                 row.get(key)
@@ -531,14 +574,32 @@ impl Transcript<'_> {
                     .transpose()
                     .map_err(io::Error::other)
             };
-            let kind = text("type")?.ok_or_else(invalid)?;
-            if text("sessionId")?
-                .as_deref()
-                .is_some_and(|id| id != self.source)
+            let row_type = text("type")?.ok_or_else(invalid)?;
+            let native = text("sessionId")?;
+            if native.as_deref().is_some_and(|id| id != self.source) {
+                return Err(invalid());
+            }
+            if let Record::Helper(agent) = kind
+                && text("agentId")?
+                    .as_deref()
+                    .is_some_and(|id| id != agent.as_str())
             {
                 return Err(invalid());
             }
-            match kind.as_str() {
+            if row
+                .get("parentUuid")
+                .is_some_and(|value| value.get() != "null")
+                && text("parentUuid")?.as_deref().is_none_or(str::is_empty)
+            {
+                return Err(invalid());
+            }
+            if row_type == "system" && text("subtype")?.as_deref() == Some("compact_boundary") {
+                self.lineage.boundary(kind);
+                if let Some(metadata) = row.get("compactMetadata").filter(|v| v.get() != "null") {
+                    check_boundary(metadata)?;
+                }
+            }
+            match row_type.as_str() {
                 "session-owner"
                     if row
                         .get("restricted")
@@ -546,9 +607,13 @@ impl Transcript<'_> {
                 {
                     return Err(io::ErrorKind::PermissionDenied.into());
                 }
-                "user"
-                | "assistant"
-                | "attachment"
+                "user" | "assistant" => {
+                    if native.is_none() || text("uuid")?.as_deref().is_none_or(str::is_empty) {
+                        return Err(invalid());
+                    }
+                    self.lineage.message(kind, &row_type, &row)?;
+                }
+                "attachment"
                 | "system"
                 | "progress"
                 | "summary"
@@ -631,6 +696,30 @@ impl Transcript<'_> {
         }
         Ok(())
     }
+}
+
+// The ordinary chain reader tolerates damaged optional fields. A transfer may
+// not turn a boundary preserving messages into a plain cut by ignoring them.
+fn check_boundary(raw: &RawValue) -> io::Result<()> {
+    let metadata: Value = serde_json::from_str(raw.get())?;
+    let object = metadata.as_object().ok_or_else(invalid)?;
+    let valid = |id: &Value| id.as_str().is_some_and(|id| !id.is_empty());
+    if let Some(messages) = object.get("preservedMessages").filter(|v| !v.is_null())
+        && (!valid(&messages["anchorUuid"])
+            || !messages["uuids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().all(valid)))
+    {
+        return Err(invalid());
+    }
+    if let Some(segment) = object.get("preservedSegment").filter(|v| !v.is_null())
+        && !["anchorUuid", "headUuid", "tailUuid"]
+            .iter()
+            .all(|key| valid(&segment[*key]))
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 fn rebase_results(

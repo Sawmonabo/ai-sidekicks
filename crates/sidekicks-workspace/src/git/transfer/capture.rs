@@ -10,6 +10,7 @@ use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::transfer::{
     WorkspaceTransferFile, WorkspaceTransferPreview, WorkspaceTransferSelection,
@@ -17,15 +18,16 @@ use sidekicks_contracts::repo::transfer::{
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::{HeldFolder, PathRules, entry_identity};
 use sidekicks_std::file::clone_or_copy::CopyRoot;
+use tokio_util::sync::CancellationToken;
 
 use super::{
-    Content, INDEX, INVENTORY, Inventory, TransferError, WorkingFile, destination_head, files,
-    objects,
+    Content, INDEX, INVENTORY, Inventory, TransferError, WorkingFile, WorkspacePayload,
+    destination_head, files, objects, payload::canceled,
 };
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::{GitError, GitRunner};
 use crate::git::worktree::risks::{hidden_changes, read_unpushed_commit_count};
-use crate::git::worktree::uncommitted::{Change, IgnoredFiles, visit_changes};
+use crate::git::worktree::uncommitted::{Change, IgnoredFiles, changes};
 
 pub(super) struct Scan {
     pub(super) preview: WorkspaceTransferPreview,
@@ -45,6 +47,7 @@ pub(super) async fn scan(
     git: &GitRunner,
     root: &Path,
     is_git: bool,
+    cancel: &CancellationToken,
 ) -> Result<Scan, TransferError> {
     let mut can_capture = true;
     let (head, index, local_commits, mut entries) = if is_git {
@@ -54,46 +57,45 @@ pub(super) async fn scan(
             .await
             .map_err(io::Error::other)?;
         let mut names = BTreeMap::new();
-        visit_changes(
-            git,
-            None,
-            root,
-            IgnoredFiles::Listed,
-            |name, original, row| {
-                let key = path_of(name)?;
-                if original
-                    && matches!(
-                        row,
-                        Change::Tracked { index: b'C', .. } | Change::Tracked { working: b'C', .. }
-                    )
-                {
-                    return Ok(());
+        let status = git
+            .run(None, objects::command(root, &IgnoredFiles::Listed.status()))
+            .await?;
+        if !status.stderr.is_empty() {
+            return Err(TransferError::Invalid);
+        }
+        changes(&status.stdout, |name, original, row| {
+            let key = path_of(name)?;
+            if original
+                && matches!(
+                    row,
+                    Change::Tracked { index: b'C', .. } | Change::Tracked { working: b'C', .. }
+                )
+            {
+                return Ok(());
+            }
+            let entry = names.entry(key.clone()).or_insert_with(|| new_entry(key));
+            match row {
+                Change::Ignored | Change::Untracked => {
+                    entry.ignored =
+                        matches!(row, Change::Ignored) || entry.path.as_str().ends_with('/');
+                    entry.untracked = !entry.ignored;
                 }
-                let entry = names.entry(key.clone()).or_insert_with(|| new_entry(key));
-                match row {
-                    Change::Ignored | Change::Untracked => {
-                        entry.ignored =
-                            matches!(row, Change::Ignored) || entry.path.as_str().ends_with('/');
-                        entry.untracked = !entry.ignored;
-                    }
-                    Change::Tracked { index, working } => {
-                        // Intent-to-add has no staged blob to restore. Never turn it into
-                        // a staged empty file on the receiving computer.
-                        can_capture &= !(index == b'.' && working == b'A');
-                        entry.staged |= index != b'.';
-                        entry.unstaged |= working != b'.';
-                        entry.deleted |= original || index == b'D' || working == b'D';
-                    }
-                    Change::Unmerged => {
-                        can_capture = false;
-                        entry.staged = true;
-                        entry.unstaged = true;
-                    }
+                Change::Tracked { index, working } => {
+                    // Intent-to-add has no staged blob to restore. Never turn it into
+                    // a staged empty file on the receiving computer.
+                    can_capture &= !(index == b'.' && working == b'A');
+                    entry.staged |= index != b'.';
+                    entry.unstaged |= working != b'.';
+                    entry.deleted |= original || index == b'D' || working == b'D';
                 }
-                Ok(())
-            },
-        )
-        .await?;
+                Change::Unmerged => {
+                    can_capture = false;
+                    entry.staged = true;
+                    entry.unstaged = true;
+                }
+            }
+            Ok(())
+        })?;
         if can_capture {
             hidden_changes(git, root, &index, |name, deleted| {
                 let key = path_of(name)?;
@@ -112,7 +114,8 @@ pub(super) async fn scan(
         )
     } else {
         let path = root.to_owned();
-        let names = tokio::task::spawn_blocking(move || plain(&path)).await??;
+        let stop = cancel.clone();
+        let names = tokio::task::spawn_blocking(move || plain(&path, &stop)).await??;
         (None, Vec::new(), SafeInt::ZERO, names)
     };
     entries.sort_unstable_by(|a, b| {
@@ -127,10 +130,12 @@ pub(super) async fn scan(
         hash.update(head.as_str());
     }
     hash.update(Sha256::digest(&index));
+    let stop = cancel.clone();
     let preview = tokio::task::spawn_blocking(move || {
         let held = HeldFolder::open(&root)?;
         hash.update(held.identity()?.to_string());
         for entry in &mut entries {
+            canceled(&stop)?;
             if entry.untracked
                 && !entry_identity(&root.join(files::relative(&entry.path)?))?
                     .metadata
@@ -138,6 +143,11 @@ pub(super) async fn scan(
             {
                 entry.untracked = false;
                 entry.ignored = true;
+            }
+            // The offer records the eligible new names separately. Unselected files
+            // cannot invalidate the mandatory Git state or reveal their contents.
+            if entry.ignored || (entry.untracked && !entry.staged && !entry.unstaged) {
+                continue;
             }
             for flag in [
                 entry.staged,
@@ -150,16 +160,14 @@ pub(super) async fn scan(
             }
             hash.update(entry.path.as_str());
             hash.update([0]);
-            if !entry.ignored {
+            if !entry.untracked {
                 let relative = files::relative(&entry.path)?;
                 if let Some((file, facts)) = files::open(&root, relative)? {
                     hash.update(facts.identity.to_string());
                     hash.update(facts.size.to_le_bytes());
                     hash.update(facts.changed.to_le_bytes());
                     hash.update(facts.modified.to_le_bytes());
-                    if !entry.untracked {
-                        hash.update(files::digest(file, facts)?.as_str());
-                    }
+                    hash.update(files::digest_cancelable(file, facts, &stop)?.as_str());
                 }
             }
         }
@@ -194,7 +202,10 @@ fn new_entry(path: FilesystemPath) -> WorkspaceTransferFile {
     }
 }
 
-fn plain(root: &Path) -> Result<Vec<WorkspaceTransferFile>, TransferError> {
+fn plain(
+    root: &Path,
+    cancel: &CancellationToken,
+) -> Result<Vec<WorkspaceTransferFile>, TransferError> {
     let mut entries = Vec::new();
     let mut excluded = BTreeSet::new();
     let git_name = std::ffi::OsStr::new(GIT_ENTRY_NAME);
@@ -215,6 +226,7 @@ fn plain(root: &Path) -> Result<Vec<WorkspaceTransferFile>, TransferError> {
         Ok(FilesystemPath::new(PathRules::NATIVE.posix_form(name)).map_err(io::Error::other)?)
     };
     for entry in walk {
+        canceled(cancel)?;
         let entry = entry.map_err(io::Error::other)?;
         if let Some(error) = entry.error() {
             return Err(io::Error::other(error.to_string()).into());
@@ -224,6 +236,7 @@ fn plain(root: &Path) -> Result<Vec<WorkspaceTransferFile>, TransferError> {
             // Only enumerate the entries of a folder the ignore walker admitted. A name that
             // the walker skips remains excluded, without opening it or descending inside.
             for child in std::fs::read_dir(entry.path())? {
+                canceled(cancel)?;
                 let child = child?;
                 if !child.file_name().eq_ignore_ascii_case(git_name) {
                     excluded.insert(child.path());
@@ -243,33 +256,34 @@ fn plain(root: &Path) -> Result<Vec<WorkspaceTransferFile>, TransferError> {
     Ok(entries)
 }
 
-pub(super) async fn freeze(
-    git: &GitRunner,
-    root: &Path,
-    is_git: bool,
-    selection: &WorkspaceTransferSelection,
-    destination: Option<&GitObjectId>,
-    payload: &Path,
-) -> Result<(), TransferError> {
-    let Scan {
-        preview,
-        head,
-        index,
-        can_capture,
-    } = scan(git, root, is_git).await?;
-    if !can_capture {
+/// The Git base and checkout-relative execution path for a single capture.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Input {
+    pub(super) is_git: bool,
+    pub(super) destination: Option<GitObjectId>,
+    pub(super) execution: Option<FilesystemPath>,
+}
+
+fn selected_paths(
+    scan: &Scan,
+    selection: Option<&WorkspaceTransferSelection>,
+) -> Result<(objects::Index, BTreeSet<GitObjectId>), TransferError> {
+    if !scan.can_capture {
         return Err(TransferError::Unsupported);
     }
-    if preview.revision != selection.revision {
-        return Err(TransferError::Changed);
-    }
-    let mut selected: BTreeSet<_> = selection.files.iter().cloned().collect();
-    if selected.len() != selection.files.len() {
-        return Err(TransferError::Invalid);
+    let mut selected = BTreeSet::new();
+    if let Some(selection) = selection {
+        if scan.preview.revision != selection.revision {
+            return Err(TransferError::Changed);
+        }
+        selected.extend(selection.files.iter().cloned());
+        if selected.len() != selection.files.len() {
+            return Err(TransferError::Invalid);
+        }
     }
     let mut staged = BTreeSet::new();
-    let mut paths = objects::parse_index(&index)?;
-    for entry in preview.files {
+    let mut paths = objects::parse_index(&scan.index)?;
+    for entry in &scan.preview.files {
         if entry.ignored {
             continue;
         }
@@ -278,26 +292,131 @@ pub(super) async fn freeze(
         {
             staged.insert(object.clone());
         }
-        if entry.untracked && selected.remove(&entry.path) {
-            paths.insert(entry.path, None);
+        if entry.untracked && (selection.is_none() || selected.remove(&entry.path)) {
+            paths.entry(entry.path.clone()).or_insert(None);
         }
     }
     if !selected.is_empty() {
         return Err(TransferError::Changed);
     }
+    Ok((paths, staged))
+}
+
+fn working_files(
+    source: &Path,
+    paths: objects::Index,
+    cancel: &CancellationToken,
+    mut save: impl FnMut(&Path, &Sha256Hex, Option<&GitObjectId>) -> Result<(), TransferError>,
+) -> Result<Vec<WorkingFile>, TransferError> {
+    let mode_supported = crate::git::worktree::creation::fork::root_creation_mode(source)
+        .is_some_and(|mode| mode & 0o111 != 0);
+    let mut entries = Vec::new();
+    for (path, object) in paths {
+        canceled(cancel)?;
+        let name = files::relative(&path)?;
+        let content = match files::open(source, name)? {
+            Some((file, facts)) => {
+                let mut permissions = sidekicks_platforms::file_mode_of(&file)? & 0o777;
+                let digest = files::digest_cancelable(file, facts, cancel)?;
+                save(name, &digest, object.as_ref().map(|(id, _)| id))?;
+                if !mode_supported && object.is_some_and(|(_, executable)| executable) {
+                    permissions |= 0o111;
+                }
+                if permissions & 0o400 == 0 {
+                    return Err(TransferError::Unsupported);
+                }
+                Content::File {
+                    digest,
+                    permissions,
+                }
+            }
+            None if object.is_some() => Content::Deleted,
+            None => return Err(TransferError::Changed),
+        };
+        entries.push(WorkingFile { path, content });
+    }
+    Ok(entries)
+}
+
+fn selected_digest(
+    revision: &Sha256Hex,
+    files: &[WorkingFile],
+) -> Result<Sha256Hex, TransferError> {
+    let mut hash = Sha256::new();
+    hash.update(revision.as_str());
+    for file in files {
+        hash.update(serde_json::to_vec(file)?);
+    }
+    Ok(files::hex(&hash.finalize()))
+}
+
+pub(super) async fn fingerprint(
+    git: &GitRunner,
+    root: &Path,
+    is_git: bool,
+    selection: Option<&WorkspaceTransferSelection>,
+    cancel: &CancellationToken,
+) -> Result<Sha256Hex, TransferError> {
+    canceled(cancel)?;
+    let scan = scan(git, root, is_git, cancel).await?;
+    let (paths, _) = selected_paths(&scan, selection)?;
+    let cancel = cancel.clone();
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let held = HeldFolder::open(&root)?;
+        let entries = working_files(&root, paths, &cancel, |_, _, _| Ok(()))?;
+        held.require_named_entry(&root)?;
+        selected_digest(&scan.preview.revision, &entries)
+    })
+    .await?
+}
+
+pub(super) async fn freeze(
+    git: &GitRunner,
+    root: &Path,
+    input: Input,
+    selection: Option<&WorkspaceTransferSelection>,
+    payload: &WorkspacePayload,
+) -> Result<Sha256Hex, TransferError> {
+    let scan = scan(git, root, input.is_git, &payload.cancel).await?;
+    let (paths, staged) = selected_paths(&scan, selection)?;
+    let Scan {
+        head,
+        index,
+        preview,
+        ..
+    } = scan;
     let mut inventory = Inventory {
         head,
         pack: None,
+        excluded: None,
+        execution: input.execution,
         files: Vec::new(),
         lfs: Vec::new(),
     };
+    payload.check()?;
     if let Some(head) = &inventory.head {
-        inventory.pack = objects::pack(git, root, payload, head, destination, staged).await?;
+        (inventory.pack, inventory.excluded) =
+            objects::pack(git, root, payload, head, input.destination.as_ref(), staged).await?;
+        payload.check()?;
         files::write(payload, INDEX, index).await?;
     }
-    let blobs = objects::blobs(git, root, &paths).await?;
+    let mut blobs = objects::blobs(git, root, &paths).await?;
+    if let Some(head) = &inventory.head {
+        blobs.lfs.extend(
+            objects::history_lfs(
+                git,
+                root,
+                head,
+                inventory.excluded.as_ref(),
+                &payload.cancel,
+            )
+            .await?,
+        );
+    }
     let source = root.to_owned();
-    let destination = payload.to_owned();
+    let owner = payload.clone();
+    let destination = payload.path().to_owned();
     let lfs = if blobs.lfs.is_empty() {
         None
     } else {
@@ -310,36 +429,16 @@ pub(super) async fn freeze(
     let inventory = tokio::task::spawn_blocking(move || {
         let to = CopyRoot::open(&destination)?;
         let from = CopyRoot::open(&source)?;
-        let mode_supported = crate::git::worktree::creation::fork::root_creation_mode(&source)
-            .is_some_and(|mode| mode & 0o111 != 0);
-        for (path, object) in paths {
-            let name = files::relative(&path)?;
-            let content = match files::open(&source, name)? {
-                Some((file, facts)) => {
-                    let mode = sidekicks_platforms::file_mode_of(&file)?;
-                    let digest = files::digest(file, facts)?;
-                    if object.as_ref().and_then(|(id, _)| blobs.digests.get(id)) != Some(&digest) {
-                        files::keep(&from, &source.join(name), &to, &destination, &digest)?;
-                    }
-                    let mut permissions = mode & 0o777;
-                    if !mode_supported && object.is_some_and(|(_, executable)| executable) {
-                        permissions |= 0o111;
-                    }
-                    if permissions & 0o400 == 0 {
-                        return Err(TransferError::Unsupported);
-                    }
-                    Content::File {
-                        digest,
-                        permissions,
-                    }
-                }
-                None if object.is_some() => Content::Deleted,
-                None => return Err(TransferError::Changed),
-            };
-            inventory.files.push(WorkingFile { path, content });
-        }
+        inventory.files = working_files(&source, paths, &owner.cancel, |name, digest, object| {
+            if object.and_then(|id| blobs.digests.get(id)) != Some(digest) {
+                owner.check()?;
+                files::keep(&from, &source.join(name), &to, &owner, digest)?;
+            }
+            Ok(())
+        })?;
         if let Some(store) = lfs {
             for digest in blobs.lfs {
+                owner.check()?;
                 if files::open(&destination, Path::new(digest.as_str()))?.is_some() {
                     inventory.lfs.push(digest);
                     continue;
@@ -349,7 +448,7 @@ pub(super) async fn freeze(
                     &store,
                     digest.as_str(),
                 );
-                files::keep(&retained, &path, &to, &destination, &digest)?;
+                files::keep(&retained, &path, &to, &owner, &digest)?;
                 inventory.lfs.push(digest);
             }
         }
@@ -357,8 +456,8 @@ pub(super) async fn freeze(
         Ok::<_, TransferError>(inventory)
     })
     .await??;
-    if scan(git, root, is_git).await?.preview.revision != selection.revision {
-        return Err(TransferError::Changed);
-    }
-    files::write(payload, INVENTORY, serde_json::to_vec(&inventory)?).await
+    payload.check()?;
+    let digest = selected_digest(&preview.revision, &inventory.files)?;
+    files::write(payload, INVENTORY, serde_json::to_vec(&inventory)?).await?;
+    Ok(digest)
 }

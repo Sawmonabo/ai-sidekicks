@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use rusqlite::Connection;
@@ -15,6 +15,7 @@ use sidekicks_contracts::artifacts::manifest::ArtifactManifest;
 use sidekicks_contracts::artifacts::operations::ArtifactPictureSize;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::plan::PlanId;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::events::SessionCreatedParent;
 use sidekicks_contracts::session::id::SessionId;
@@ -22,8 +23,10 @@ use sidekicks_contracts::session::methods::{SessionShape, SessionState};
 use sidekicks_contracts::session::transfer::{SessionTransferMode, SessionTransferPlan};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::import::transfer::{NativeHistory, NativeSource};
+use sidekicks_provider::driver::import::transfer::{NativeGuard, NativeHistory, NativeSource};
+use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStoreError;
+use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::projection::SessionProjectionFold;
@@ -31,6 +34,7 @@ use sidekicks_store::events::session::appender::SessionEventAppendError;
 use sidekicks_store::events::session::read::SessionEventReads;
 use sidekicks_workspace::git::{links, transfer};
 use sidekicks_workspace::working_folder::{SessionWorkingFolder, read_working_folder};
+use tokio_util::sync::CancellationToken;
 
 use self::state::SessionStateCapture;
 use super::SessionCreateError;
@@ -46,6 +50,8 @@ mod helpers;
 mod history;
 mod state;
 mod workspace;
+
+pub use files::write_transfer_file;
 
 /// A refused operation leaves ownership with the source until cutover. A failure after
 /// cutover must retry the same operation on the destination.
@@ -129,18 +135,21 @@ pub trait TransferAttachments: Send + Sync + 'static {
     fn capture(
         &self,
         reader: &Connection,
-        root: &Path,
+        root: &StoredTree,
         session: SessionId,
         files: &AttachmentSelection,
+        cancel: &CancellationToken,
     ) -> Result<Vec<PathBuf>, TransferError>;
     /// Verify the selected files. Only activation may publish them in the local store.
     fn restore(
         &self,
         reader: &Connection,
-        root: &Path,
+        root: &StoredTree,
         ids: &mut TransferIds,
         files: &AttachmentSelection,
         activate: bool,
+        mount: RepoMountId,
+        cancel: &CancellationToken,
     ) -> Result<TransferFiles, TransferError>;
     /// Reuse the artifact owner's plan fold for historical proposals and decisions.
     fn plans(&self, session: SessionId) -> Box<dyn SessionProjectionFold>;
@@ -192,11 +201,15 @@ pub struct TransferIds {
 
 impl TransferIds {
     pub(super) fn message(&mut self, body: &mut QueueItemBody) -> Result<(), TransferError> {
-        if let QueueItemBody::Message(message) = body
-            && let Some(attachments) = &mut message.attachments
-        {
-            for id in &mut attachments.0 {
-                *id = self.artifact(*id)?;
+        if let QueueItemBody::Message(message) = body {
+            if let Some(id) = &mut message.answers_question_id {
+                *id = sidekicks_contracts::question::QuestionId::new(&self.map(*id))
+                    .map_err(|_| changed())?;
+            }
+            if let Some(attachments) = &mut message.attachments {
+                for id in &mut attachments.0 {
+                    *id = self.artifact(*id)?;
+                }
             }
         }
         if let QueueItemBody::PlanMessage { plan_message, .. } = body {
@@ -252,14 +265,18 @@ impl SessionForks {
     /// Freeze a single readable prefix and all selected files. A changed head refuses capture.
     pub async fn capture_transfer(
         &self,
-        root: &Path,
+        root: &StoredTree,
         plan: &SessionTransferPlan,
         destination: SessionId,
+        cancel: &CancellationToken,
     ) -> Result<Vec<PathBuf>, TransferError> {
         if !plan.matches_destination(destination) {
             return Err(changed());
         }
-        let staged = root.to_owned();
+        check_cancel(cancel)?;
+        let attachments = files::private_folder(root, "attachments").await?;
+        let staged = root.clone();
+        let stop = cancel.clone();
         let selected = plan.clone();
         let damaged = Arc::clone(&self.read_damaged_from_sequence);
         let store = Arc::clone(&self.attachments);
@@ -289,7 +306,9 @@ impl SessionForks {
                     true,
                 )?
                 .ok_or_else(changed)?;
-                if leg.lead.binding.provider_name != selected.provider {
+                if leg.lead.binding.provider_name != selected.provider
+                    || (selected.follow_current && leg.lead.binding.provider_account_id.is_some())
+                {
                     return Err(changed());
                 }
                 let owners = leg
@@ -298,21 +317,17 @@ impl SessionForks {
                     .map(|binding| ConversationRuns::lead(&snapshot, session, &binding.id, head))
                     .transpose()?;
                 let run = leg.binding.as_ref().map(|binding| binding.run_id);
-                let native = leg
-                    .binding
-                    .map(|binding| {
-                        Ok::<_, TransferError>(NativeSource {
-                            account: binding.spawn_config.provider_account_id,
-                            place: record.place.clone(),
-                            runtime_metadata: binding.runtime_metadata,
-                            native: binding.resume_handle.ok_or_else(changed)?,
-                        })
-                    })
-                    .transpose()?;
+                let native = native_source(leg.binding, record.place)?;
                 let folder = read_working_folder(&snapshot, &session).map_err(ForkError::from)?;
                 let state = SessionStateCapture::read(&snapshot, session, &*damaged)?;
-                let (mut lead, mut history, mut ids) =
-                    history::capture(&snapshot, &*damaged, &selected, &staged, owners.as_ref())?;
+                let (mut lead, mut history, mut ids) = history::capture(
+                    &snapshot,
+                    &*damaged,
+                    &selected,
+                    &staged,
+                    owners.as_ref(),
+                    &stop,
+                )?;
                 if lead.agent_id != leg.lead.agent_id || (native.is_none() && history.has_messages)
                 {
                     return Err(TransferError::Refused(
@@ -340,7 +355,7 @@ impl SessionForks {
                         anchor_cursor,
                     });
                 }
-                let files = store.capture(&snapshot, &staged.join("attachments"), session, &ids)?;
+                let files = store.capture(&snapshot, &attachments, session, &ids, &stop)?;
                 Ok(Source {
                     capture: Capture {
                         plan: selected,
@@ -361,89 +376,169 @@ impl SessionForks {
             .await?;
         let mut files = source.files;
         let mut capture = source.capture;
-        files.push(root.join("history"));
-        let (working_files, workspace) = self.capture_workspace(root, plan, &source.folder).await?;
+        files.push(root.path().join("history"));
+        check_cancel(cancel)?;
+        let (working_files, workspace) = self
+            .capture_workspace(root, plan, &source.folder, cancel)
+            .await?;
         capture.workspace = workspace;
         files.extend(working_files);
-        if let Some(source) = source.native {
+        let guard = if let Some(source) = source.native {
             let driver = self.creation.providers.lookup(&plan.provider)?;
             let reader = driver.conversation_reader().ok_or_else(no_store)?;
-            let directory = files::private_folder(root.join("native")).await?;
-            let history = reader.capture(source, directory.clone()).await?;
-            files.extend(history.files(&directory));
+            let directory = files::private_folder(root, "native").await?;
+            let (history, guard) = reader
+                .capture(source, directory.clone(), cancel.clone())
+                .await?;
+            files.extend(history.files(directory.path()));
             capture.native = Some(history);
-        }
-        let path = root.join("session");
-        let output = path.clone();
-        tokio::task::spawn_blocking(move || files::write(&output, &capture))
+            Some(guard)
+        } else {
+            None
+        };
+        check_cancel(cancel)?;
+        let output = root.clone();
+        tokio::task::spawn_blocking(move || files::write(&output, "session", &capture))
             .await
             .map_err(io::Error::other)??;
-        files.push(path);
-        self.verify_transfer(root, plan).await?;
+        files.push(root.path().join("session"));
+        self.verify_snapshot(root, plan, cancel).await?;
+        drop(guard);
         Ok(files)
     }
 
-    /// Recheck state that can change independently of the log before relinquishing a move.
+    /// Hold the verified native writer exclusion through durable relinquishment.
     pub async fn verify_transfer(
         &self,
-        root: &Path,
+        root: &StoredTree,
         plan: &SessionTransferPlan,
-    ) -> Result<(), TransferError> {
+        cancel: &CancellationToken,
+    ) -> Result<Option<NativeGuard>, TransferError> {
+        let (source, expected) = self.verify_snapshot(root, plan, cancel).await?;
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        let driver = self.creation.providers.lookup(&plan.provider)?;
+        let reader = driver.conversation_reader().ok_or_else(no_store)?;
+        let directory = root.descendant(&root.path().join("native"))?;
+        let (actual, guard) = reader.capture(source, directory, cancel.clone()).await?;
+        if Some(actual) != expected {
+            return Err(changed());
+        }
+        root.verify()?;
+        check_cancel(cancel)?;
+        Ok(Some(guard))
+    }
+
+    async fn verify_snapshot(
+        &self,
+        root: &StoredTree,
+        plan: &SessionTransferPlan,
+        cancel: &CancellationToken,
+    ) -> Result<(Option<NativeSource>, Option<NativeHistory>), TransferError> {
+        check_cancel(cancel)?;
         let session = plan.session_id;
-        let path = root.join("session");
-        let plan = plan.clone();
+        let path = root.clone();
+        let selected = plan.clone();
         let damaged = Arc::clone(&self.read_damaged_from_sequence);
-        let check = self
+        let (folder, revision, source, history) = self
             .creation
             .reads
             .read(ReadLength::Long, move |reader| {
-                let capture: Capture = files::read(&path)?;
+                let capture: Capture = files::read(&path, "session")?;
                 let snapshot = reader.unchecked_transaction()?;
-                let head: Option<i64> = snapshot.query_row(
-                    "SELECT MAX(sequence) FROM session_events WHERE session_id=?",
-                    [session.to_string()],
-                    |row| row.get(0),
-                )?;
-                if head != Some(i64::from(plan.revision))
+                let events = SessionEventReads::new(&snapshot, &*damaged);
+                if events.read_head(&session).map_err(ForkError::from)?
+                    != Some(i64::from(selected.revision))
                     || capture.state != SessionStateCapture::read(&snapshot, session, &*damaged)?
-                    || capture.plan != plan
+                    || capture.plan != selected
+                {
+                    return Err(changed());
+                }
+                let leg = read_lead_binding_on(
+                    &snapshot,
+                    &session,
+                    events.read_bound(&session, None),
+                    None,
+                    true,
+                )?
+                .ok_or_else(changed)?;
+                if leg.lead.binding.provider_name != selected.provider
+                    || leg.binding.as_ref().map(|binding| binding.run_id) != capture.run
                 {
                     return Err(changed());
                 }
                 let folder = read_working_folder(&snapshot, &session).map_err(ForkError::from)?;
-                Ok((folder, capture.workspace))
+                let source = native_source(leg.binding, folder.place.clone())?;
+                if source.is_some() != capture.native.is_some() {
+                    return Err(changed());
+                }
+                Ok((folder, capture.workspace, source, capture.native))
             })
             .await?;
-        if let (folder, Some(revision)) = check {
-            self.verify_workspace(&folder, &revision).await?;
+        if let Some(revision) = revision {
+            self.verify_workspace(&folder, &revision, plan, cancel)
+                .await?;
         }
-        Ok(())
+        root.verify()?;
+        check_cancel(cancel)?;
+        Ok((source, history))
     }
 
     /// Verify the full destination while the transfer can still be canceled safely.
     pub async fn prepare_transfer(
         &self,
-        root: &Path,
+        root: &StoredTree,
         plan: &SessionTransferPlan,
         destination: SessionId,
+        receipt: Vec<WriteStatement>,
+        cancel: &CancellationToken,
     ) -> Result<(), TransferError> {
-        self.install_transfer(root, plan, destination, None).await
+        self.install_transfer(root, plan, destination, receipt, false, cancel)
+            .await
     }
 
     /// Append the history, native binding, workspace and durable receipt in one transaction.
     pub async fn activate_transfer(
         &self,
-        root: &Path,
+        root: &StoredTree,
         plan: &SessionTransferPlan,
         destination: SessionId,
         receipt: Vec<WriteStatement>,
     ) -> Result<(), TransferError> {
-        if receipt.is_empty() {
-            return Err(changed());
-        }
-        self.install_transfer(root, plan, destination, Some(receipt))
-            .await
+        self.install_transfer(
+            root,
+            plan,
+            destination,
+            receipt,
+            true,
+            &CancellationToken::new(),
+        )
+        .await
     }
+}
+
+fn native_source(
+    binding: Option<RuntimeBinding>,
+    place: Option<sidekicks_contracts::place::Place>,
+) -> Result<Option<NativeSource>, TransferError> {
+    binding
+        .map(|binding| {
+            Ok(NativeSource {
+                account: binding.spawn_config.provider_account_id,
+                place,
+                runtime_metadata: binding.runtime_metadata,
+                native: binding.resume_handle.ok_or_else(changed)?,
+            })
+        })
+        .transpose()
+}
+
+fn check_cancel(cancel: &CancellationToken) -> Result<(), TransferError> {
+    if cancel.is_cancelled() {
+        return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+    }
+    Ok(())
 }
 
 fn no_store() -> TransferError {

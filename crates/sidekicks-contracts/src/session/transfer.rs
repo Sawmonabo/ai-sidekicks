@@ -107,10 +107,10 @@ pub struct SessionTransferPreviewRequest {
 pub struct SessionTransferAccount {
     /// Registered at the destination.
     pub account_id: ProviderAccountId,
+    /// This provider’s current account at the destination.
+    pub is_current: bool,
     /// Provider-reported or user-assigned name.
     pub label: FreeFormText<1024>,
-    /// The credential revision that was offered.
-    pub generation: SafeInt<1>,
 }
 
 /// One attached checkout. The receiver looks up its own root again at use.
@@ -158,6 +158,8 @@ pub struct SessionTransferPreviewResponse {
     pub revision: SafeInt<0>,
     /// Native conversation provider.
     pub provider: ProviderId,
+    /// True when the lead uses a fixed account on the source.
+    pub source_pinned: bool,
     /// Eligible accounts at the receiving installation.
     pub accounts: BoundedVec<SessionTransferAccount, 0, 1024>,
     /// Attached choices. Managed chats use their own private folder.
@@ -179,6 +181,14 @@ pub struct SessionTransferPreviewResponse {
     #[schemars(with = "WorkspaceTransferPreview")]
     #[garde(dive)]
     pub workspace: Option<WorkspaceTransferPreview>,
+    /// A project whose changes cannot be read can still use an existing checkout.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<1024>")]
+    pub files_unavailable: Option<FreeFormText<1024>>,
     /// The action still occupying the original.
     #[serde(
         default,
@@ -222,6 +232,8 @@ macro_rules! selection {
             pub repo_mount_id: Option<RepoMountId>,
             /// Destination provider account.
             pub account_id: ProviderAccountId,
+            /// Follow the destination provider’s current account instead of fixing an account.
+            pub follow_current: bool,
             /// Identity and ownership policy.
             pub mode: SessionTransferMode,
             /// Selected project files, absent to use the destination checkout.
@@ -253,8 +265,14 @@ selection! {
         pub source_machine_id: MachineId,
         /// Device that confirmed the account choice at the source.
         pub device_id: DeviceId,
-        /// Credential generation of the accepted account.
-        pub account_generation: SafeInt<1>,
+        /// Verified source checkout and working folder for a project file selection.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Sha256Hex")]
+        pub source_checkout: Option<Sha256Hex>,
         /// The source provider. Only this provider can continue its native history.
         pub provider: ProviderId,
         /// The receiving computer's confirmed execution environment for a managed chat.
@@ -284,6 +302,7 @@ impl SessionTransferPlan {
         (self.mode == SessionTransferMode::Move) == (self.session_id == destination)
             && self.project_id.is_some() == self.repo_mount_id.is_some()
             && (self.project_id.is_some() || self.files.is_none())
+            && self.source_checkout.is_some() == self.files.is_some()
     }
 }
 
@@ -294,6 +313,23 @@ impl SessionTransferPlan {
 pub struct SessionTransferRequest {
     /// Source-minted key.
     pub transfer_id: SessionTransferId,
+}
+
+/// Resolve a lost reply by operation, or read the current transfer for a session.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct SessionTransferStatusRequest {
+    /// The original session.
+    pub session_id: SessionId,
+    /// When supplied, only this operation may answer.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionTransferId")]
+    pub transfer_id: Option<SessionTransferId>,
 }
 
 /// Whole progress reading. The receiver counts each verified block once.
@@ -444,7 +480,7 @@ methods! {
         },
         /// Read a durable step without opening a subscription.
         SessionTransferStatusRead = query "session.transfer.status" {
-            mutating: false, params: SessionTargetRequest, result: SessionTransferStatus,
+            mutating: false, params: SessionTransferStatusRequest, result: SessionTransferStatus,
             refusals: [],
         },
         /// Follow one session's most recent operation.
@@ -518,6 +554,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionTransferStartRequest>(),
         Definition::read::<SessionTransferPlan>(),
         Definition::read::<SessionTransferRequest>(),
+        Definition::read::<SessionTransferStatusRequest>(),
         Definition::read::<SessionTransferProgress>(),
         Definition::read::<SessionTransferStatus>(),
         Definition::read::<SessionTransferDestinationRequest>(),

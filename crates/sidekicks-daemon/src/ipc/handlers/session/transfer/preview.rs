@@ -1,5 +1,5 @@
 //! Offer only choices actually attached to this installation. Confirmation rechecks
-//! the peer identity, source revision, credential generation and selected checkout.
+//! the peer identity, source revision, selected account and destination checkout.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use sidekicks_contracts::provider::account::label::account_label;
 use sidekicks_contracts::provider::account::record::ProviderAccountHealthState;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
-use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::session::ownership::ConversationWriter;
@@ -55,6 +55,8 @@ pub(super) struct Offer {
     query: SessionTransferDestinationRequest,
     choices: SessionTransferDestinationResponse,
     files: Option<Sha256Hex>,
+    source_checkout: Option<Sha256Hex>,
+    selectable: std::collections::HashSet<String>,
     deferrable: bool,
 }
 
@@ -84,6 +86,7 @@ impl Busy {
 }
 
 pub(super) struct Source {
+    pinned: bool,
     pub(super) provider: ProviderId,
     pub(super) revision: SafeInt<0>,
     pub(super) ownership: SafeInt<1>,
@@ -106,36 +109,37 @@ impl SessionTransfers {
         }
         let source = self.source(id, true).await?;
         let project = source.folder.shape == SessionShape::Project;
-        let (workspace, repository) = if project {
-            let repo = source.folder.repository.as_ref().ok_or_else(changed)?;
-            let place = source.folder.place.as_ref();
+        let mut workspace = None;
+        let mut repository = None;
+        let mut source_checkout = None;
+        if project {
             let git = &self.forks.git;
-            let is_git = repo.vcs_type == VcsType::Git;
-            let path = if is_git {
-                repo.checkout()
-            } else {
-                source
-                    .folder
-                    .working_folder
-                    .as_deref()
-                    .ok_or_else(changed)?
-            };
-            let preview = transfer::preview(git, place, path, is_git)
-                .await
-                .map_err(|error| super::transfer_error(error.into()))?;
-            let repository = if preview.git {
-                repository_key(git, place, repo.checkout())
-                    .await
-                    .map_err(internal)?
-                    .map(|key| digest(&key))
-                    .transpose()?
-            } else {
-                None
-            };
-            (Some(preview), repository)
-        } else {
-            (None, None)
-        };
+            let folder = &source.folder;
+            let place = folder.place.as_ref();
+            if let Ok((path, is_git)) = transfer::source(folder) {
+                if is_git {
+                    repository = repository_key(git, place, path)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|key| digest(&key))
+                        .transpose()?;
+                }
+                // A failed scan cannot authorize files. It still leaves the user
+                // free to continue on a destination checkout without any files.
+                if let Ok(before) = transfer::checkout_identity(git, &self.reads, folder).await
+                    && let Ok(files) = transfer::preview(git, place, path, is_git).await
+                    && transfer::checkout_identity(git, &self.reads, folder)
+                        .await
+                        .ok()
+                        .as_ref()
+                        == Some(&before)
+                {
+                    source_checkout = Some(before);
+                    workspace = Some(files);
+                }
+            }
+        }
         let query = SessionTransferDestinationRequest {
             session_id: id,
             mode: request.mode,
@@ -153,11 +157,12 @@ impl SessionTransfers {
             .call_until::<SessionTransferDestination>(&query, &context.cancellation)
             .await
             .map_err(remote_error)?;
+        super::outgoing::require_writable(&client)?;
         if !endpoint.current(&grant) {
             return Err(denied());
         }
         let transfer_id = SessionTransferId::try_from(mint_uuid_v7()).expect("a minted UUID");
-        let offer = Offer {
+        let mut offer = Offer {
             machine: request.machine_id,
             device,
             pin: endpoint.pin,
@@ -167,8 +172,17 @@ impl SessionTransfers {
             choices: choices.clone(),
             deferrable: source.waiting.is_some(),
             files: workspace.as_ref().map(|w| w.revision.clone()),
+            source_checkout,
+            selectable: workspace
+                .iter()
+                .flat_map(|view| &view.files)
+                .filter(|file| file.untracked && !file.ignored)
+                .map(|file| file.path.as_str().to_owned())
+                .collect(),
         };
-        let response = SessionTransferPreviewResponse {
+        let mut response = SessionTransferPreviewResponse {
+            source_pinned: source.pinned,
+            files_unavailable: None,
             transfer_id,
             revision: source.revision,
             provider: source.provider,
@@ -178,8 +192,15 @@ impl SessionTransfers {
             workspace,
             waiting: source.waiting.map(|busy| words(busy.reason())),
         };
+        if project && (response.workspace.is_none() || !fits_response(&response, 0)) {
+            response.workspace = None;
+            response.files_unavailable = Some(words("Can’t list changes · Continue without files"));
+            offer.files = None;
+            offer.source_checkout = None;
+            offer.selectable.clear();
+        }
         if !fits_response(&response, 0) {
-            return Err(refuse("Too many files · Reduce the workspace selection"));
+            return Err(refuse("Too many projects on the receiving computer"));
         }
         let mut offers = lock(&self.previews);
         while offers.len() >= 32 {
@@ -202,7 +223,9 @@ impl SessionTransfers {
             if op.incoming || op.request != request_digest || op.plan.device_id != device {
                 return Err(denied());
             }
-            return self.status(op.plan.session_id).await;
+            return self
+                .status(op.plan.session_id, Some(id), context.origin)
+                .await;
         }
         let offer = lock(&self.previews).get(&id).cloned().ok_or_else(changed)?;
         let session = request.session_id;
@@ -212,10 +235,13 @@ impl SessionTransfers {
             || offer.machine != request.machine_id
             || offer.revision != request.revision
             || (request.after_work && !offer.deferrable)
-            || request
-                .files
-                .as_ref()
-                .is_some_and(|files| Some(&files.revision) != offer.files.as_ref())
+            || request.files.as_ref().is_some_and(|files| {
+                Some(&files.revision) != offer.files.as_ref()
+                    || files
+                        .files
+                        .iter()
+                        .any(|path| !offer.selectable.contains(path.as_str()))
+            })
             || offer.query.project != request.project_id.is_some()
             || request.project_id.is_some() != request.repo_mount_id.is_some()
         {
@@ -239,19 +265,22 @@ impl SessionTransfers {
             .call_until::<SessionTransferDestination>(&query, &context.cancellation)
             .await
             .map_err(remote_error)?;
-        let selected = selection(
-            &current,
-            &request.account_id,
-            request.repo_mount_id,
-            request.project_id,
-        )?;
-        let offered = selection(
-            &offer.choices,
-            &request.account_id,
-            request.repo_mount_id,
-            request.project_id,
-        )?;
-        if offered != selected {
+        super::outgoing::require_writable(&client)?;
+        if !offer.choices.accounts.as_slice().iter().any(|account| {
+            account.account_id == request.account_id
+                && (!request.follow_current || account.is_current)
+        }) || !current.accounts.as_slice().iter().any(|account| {
+            if request.follow_current {
+                account.is_current
+            } else {
+                account.account_id == request.account_id
+            }
+        }) {
+            return Err(changed());
+        }
+        let selected = selection(&current, request.repo_mount_id, request.project_id)?;
+        let offered = selection(&offer.choices, request.repo_mount_id, request.project_id)?;
+        if offered.0 != selected.0 || (request.files.is_some() && offered.1 != selected.1) {
             return Err(changed());
         }
         let _transition = self.transition_lock.acquire(session).await;
@@ -272,8 +301,7 @@ impl SessionTransfers {
         } else {
             self.provider_sessions
                 .require_writer(session, WriterRead::Current)
-                .await
-                .map_err(|_| refuse("Check the conversation history before moving it"))?;
+                .await?;
         }
         let destination = if request.mode == Mode::Move {
             session
@@ -289,12 +317,13 @@ impl SessionTransfers {
             repo_mount_id: request.repo_mount_id,
             account_id: request.account_id,
             mode: request.mode,
+            source_checkout: request.files.as_ref().and(offer.source_checkout),
             files: request.files,
+            follow_current: request.follow_current,
             provider: source.provider,
             chat_place: current.chat_place,
-            destination_head: selected.2,
+            destination_head: selected.1,
             destination_digest: selected.0,
-            account_generation: selected.1,
             source_machine_id: grant.identity.machine_id.clone(),
             device_id: device,
         };
@@ -331,7 +360,11 @@ impl SessionTransfers {
             vec![session.to_string().into()],
         ));
         writes.push(op.insert()?);
-        if !endpoint.current(&grant) || context.cancellation.is_cancelled() {
+        super::outgoing::require_writable(&client)?;
+        if context.cancellation.is_cancelled() {
+            return Err(HandlerError::Canceled);
+        }
+        if !endpoint.current(&grant) {
             return Err(denied());
         }
         self.hosted
@@ -339,7 +372,7 @@ impl SessionTransfers {
             .await?;
         drop(admission);
         lock(&self.previews).remove(&id);
-        self.status(session).await
+        self.status(session, Some(id), context.origin).await
     }
 
     // The transition is already held. Leave admission open for work that still needs
@@ -430,6 +463,7 @@ impl SessionTransfers {
                     pending_messages(&reader, id)?
                 };
                 Ok(Some(Source {
+                    pinned: lead.binding.provider_account_id.is_some(),
                     provider: lead.binding.provider_name,
                     revision,
                     ownership,
@@ -476,33 +510,70 @@ impl SessionTransfers {
         Ok(result)
     }
 
-    pub(super) async fn validate_target(
+    // Only a confirmed change to a registered binding proves that this
+    // destination no longer exists. A Git read or credential failure does not.
+    pub(super) async fn target_matches(
         &self,
         plan: &SessionTransferPlan,
-    ) -> Result<(), HandlerError> {
-        let request = SessionTransferDestinationRequest {
-            session_id: plan.session_id,
-            mode: plan.mode,
-            provider: plan.provider.clone(),
-            project: plan.project_id.is_some(),
-            repository: None,
-            selected: plan.repo_mount_id,
-        };
-        let choices = self.choices(&request).await?;
-        let (current, generation, head) = selection(
-            &choices,
-            &plan.account_id,
-            plan.repo_mount_id,
-            plan.project_id,
-        )?;
-        if current != plan.destination_digest
-            || choices.chat_place != plan.chat_place
-            || generation != plan.account_generation
-            || head != plan.destination_head
+    ) -> Result<bool, HandlerError> {
+        if !plan.follow_current
+            && !self
+                .accounts
+                .list(Some(plan.provider.clone()))
+                .await
+                .map_err(internal)?
+                .iter()
+                .any(|account| account.account_id == plan.account_id)
         {
-            return Err(changed());
+            return Ok(false);
         }
-        Ok(())
+        let Some(mount) = plan.repo_mount_id else {
+            let place = self
+                .forks
+                .transfer_chat_place(plan.session_id, plan.mode, &plan.provider)
+                .await
+                .map_err(super::transfer_error)?;
+            return Ok(place == plan.chat_place
+                && project_digest(None, &place)? == plan.destination_digest);
+        };
+        let mut projects = self.projects(Some(mount)).await?;
+        let Some(project) = projects.pop() else {
+            return Ok(false);
+        };
+        Ok(
+            project_digest(Some(&project), &None)? == plan.destination_digest
+                && plan.project_id == Some(project.project_id),
+        )
+    }
+
+    async fn projects(
+        &self,
+        selected: Option<RepoMountId>,
+    ) -> Result<Vec<SessionTransferProject>, HandlerError> {
+        self.read(move |db| {
+            let mut query = db.prepare_cached(
+                "SELECT p.id,m.id,p.name,m.canonical_root,m.place,m.vcs_type='git'
+                     FROM repo_mounts m JOIN projects p ON p.id=m.project_id
+                     WHERE p.state='active' AND m.state='attached' AND m.place IS p.place
+                       AND (?1 IS NULL OR m.id=?1)
+                     ORDER BY p.name, m.id LIMIT 4097",
+            )?;
+            Ok(query
+                .query_map([selected.map(|id| id.to_string())], |row| {
+                    Ok(SessionTransferProject {
+                        project_id: text_column(row, 0, |s| ProjectId::new(&s))?,
+                        repo_mount_id: text_column(row, 1, |s| RepoMountId::new(&s))?,
+                        label: text_column(row, 2, FreeFormText::new)?,
+                        path: text_column(row, 3, FilesystemPath::new)?,
+                        place: place_column(row, 4)?,
+                        matches: false,
+                        git: row.get(5)?,
+                        head: None,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
     }
 
     async fn choices(
@@ -536,37 +607,13 @@ impl SessionTransfers {
             .unwrap_or_else(|| descriptor.name.to_owned());
             accounts.push(SessionTransferAccount {
                 account_id: account.account_id,
-                generation: SafeInt::new(account.credential_generation.get())
-                    .ok_or_else(changed)?,
+                is_current: account.is_default,
                 label: FreeFormText::new(label).map_err(internal)?,
             });
         }
         let selected = request.selected;
         let mut projects = if request.project {
-            self.read(move |db| {
-                let mut query = db.prepare_cached(
-                    "SELECT p.id,m.id,p.name,m.canonical_root,m.place,m.vcs_type='git'
-                     FROM repo_mounts m JOIN projects p ON p.id=m.project_id
-                     WHERE p.state='active' AND m.state='attached' AND m.place IS p.place
-                       AND (?1 IS NULL OR m.id=?1)
-                     ORDER BY p.name, m.id LIMIT 4097",
-                )?;
-                Ok(query
-                    .query_map([selected.map(|id| id.to_string())], |row| {
-                        Ok(SessionTransferProject {
-                            project_id: text_column(row, 0, |s| ProjectId::new(&s))?,
-                            repo_mount_id: text_column(row, 1, |s| RepoMountId::new(&s))?,
-                            label: text_column(row, 2, FreeFormText::new)?,
-                            path: text_column(row, 3, FilesystemPath::new)?,
-                            place: place_column(row, 4)?,
-                            matches: false,
-                            git: row.get(5)?,
-                            head: None,
-                        })
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?)
-            })
-            .await?
+            self.projects(selected).await?
         } else {
             Vec::new()
         };
@@ -579,9 +626,6 @@ impl SessionTransfers {
             let path = Path::new(project.path.as_str());
             match transfer::destination_head(&self.forks.git, place, path).await {
                 Ok(head) => project.head = Some(head),
-                Err(error) if selected.is_some() => {
-                    return Err(super::transfer_error(error.into()));
-                }
                 Err(_) => continue,
             }
             if let Some(expected) = &request.repository {
@@ -596,7 +640,6 @@ impl SessionTransfers {
                 }
             }
         }
-        projects.retain(|project| !project.git || project.head.is_some());
         let chat_place = if request.project {
             None
         } else {
@@ -652,43 +695,48 @@ fn pending_messages(
 
 fn selection(
     choices: &SessionTransferDestinationResponse,
-    account: &sidekicks_contracts::provider::account::record::ProviderAccountId,
     mount: Option<RepoMountId>,
     project: Option<ProjectId>,
 ) -> Result<
     (
         Sha256Hex,
-        SafeInt<1>,
         Option<sidekicks_contracts::repo::git_reads::GitObjectId>,
     ),
     HandlerError,
 > {
-    let account = choices
-        .accounts
-        .as_slice()
-        .iter()
-        .find(|entry| entry.account_id == *account)
-        .ok_or_else(changed)?;
     let project = match (mount, project) {
-        (Some(mount), Some(id)) => {
-            let mut selected = choices
+        (Some(mount), Some(id)) => Some(
+            choices
                 .projects
                 .as_slice()
                 .iter()
                 .find(|entry| entry.repo_mount_id == mount && entry.project_id == id)
-                .cloned()
-                .ok_or_else(changed)?;
-            selected.matches = false;
-            Some(selected)
-        }
+                .ok_or_else(changed)?,
+        ),
         (None, None) => None,
         _ => return Err(changed()),
     };
-    let head = project.as_ref().and_then(|entry| entry.head.clone());
     Ok((
-        digest(&(account, project, &choices.chat_place))?,
-        account.generation,
-        head,
+        project_digest(project, &choices.chat_place)?,
+        project.and_then(|entry| entry.head.clone()),
+    ))
+}
+
+fn project_digest(
+    project: Option<&SessionTransferProject>,
+    chat: &Option<sidekicks_contracts::place::Place>,
+) -> Result<Sha256Hex, HandlerError> {
+    digest(&(
+        project.map(|entry| {
+            (
+                entry.project_id,
+                entry.repo_mount_id,
+                &entry.path,
+                &entry.place,
+                entry.git,
+            )
+        }),
+        chat,
     ))
 }
 

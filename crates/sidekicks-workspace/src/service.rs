@@ -7,8 +7,8 @@
 //! - Every transition writes its row in its event's prelude, so the row and the event commit
 //!   together; each is a compare-and-swap expecting one row, so a row that moved refuses the write,
 //!   event and all.
-//! - `fs_root` is an approval's scope: a bind and a preparation's begin write `NULL`, and only a
-//!   completed preparation writes a path.
+//! - `fs_root` is an approval's scope: only a completed preparation writes a path. A transfer
+//!   has already prepared and verified its folder at bind time.
 //! - A bind records the folder it admitted (`boundRoot`, never cleared, rewritten by a move into
 //!   another tree) and that folder's checkout (`checkoutRoot`, rewritten by every completed
 //!   preparation).
@@ -112,15 +112,16 @@ static SELECT_LIVE_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| {
 
 // `SELECT … FROM repo_mounts` rather than `VALUES` re-tests inside the write that the mount is
 // still attached, that the session still exists and that no other bind gave it a live workspace of
-// its own on the mount since the reads: zero rows refuses the write and takes `workspace.preparing`
-// with it. A run-owned workspace stands beside the session's own.
+// its own on the mount since the reads: zero rows refuses the write and its initial workspace event.
+// A run-owned workspace stands beside the session's own.
 static BIND_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO workspaces (
     id, session_id, repo_mount_id, execution_mode, fs_root, state, metadata, workflow_run_id,
     created_at, updated_at
   )
-  SELECT @id, @session_id, @repo_mount_id, @execution_mode, NULL, '{preparing}',
+  SELECT @id, @session_id, @repo_mount_id, @execution_mode, CASE WHEN @prepared THEN @bound_root END,
+         CASE WHEN @prepared THEN '{ready}' ELSE '{preparing}' END,
          json_patch(json_object('{bound}', @bound_root, '{checkout}', @checkout_root),
                     json_object('{owner}', @bound_tree)),
          @workflow_run_id, @now, @now
@@ -128,10 +129,13 @@ static BIND_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| {
    WHERE id = @repo_mount_id AND state = '{attached}'
      AND canonical_root = @mount_root AND local_path = @local_path AND place IS @place
      AND json_extract(metadata, '{COMMON_DIR_METADATA_PATH}') IS @common
+     AND (managed_session_id IS NULL OR EXISTS (SELECT 1 FROM managed_folder_holds
+         WHERE repo_mount_id = @repo_mount_id AND session_id = @session_id))
      AND {admitted} AND {verified}
      AND EXISTS (SELECT 1 FROM sessions WHERE id = @session_id)
      AND (@workflow_run_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM workspaces WHERE {live}))",
         preparing = <&'static str>::from(WorkspaceState::Preparing),
+        ready = <&'static str>::from(WorkspaceState::Ready),
         attached = <&'static str>::from(RepoMountState::Attached),
         live = *LIVE_WORKSPACE_OF_SESSION_ON_MOUNT,
         admitted = outside_reserved_trees("@bound_root"),
@@ -450,7 +454,9 @@ impl WorkspaceService {
             workspace_id,
             insert,
             hold: _hold,
-        } = self.prepare_binding(&mount, &target, None).await?;
+        } = self
+            .prepare_binding(&mount, &target, binding::Arrival::Pending)
+            .await?;
         // A session's own workspace's birth event names the mount, the one place a transcript
         // reader learns which mount the workspace is on; a run-owned one writes no event.
         let appended = self
@@ -508,7 +514,7 @@ impl WorkspaceService {
     ) -> Result<AdmittedExecutionRoot, WorkspaceServiceError> {
         let row = self.require_workspace_row(workspace_id).await?;
         let mount = self.require_attached_mount(row.repo_mount_id).await?;
-        self.admit_on_healthy_mount(&mount, folder, Some(workspace_id))
+        self.admit_on_healthy_mount(&mount, folder, Some(&row), false)
             .await
     }
 
@@ -533,10 +539,20 @@ impl WorkspaceService {
         &self,
         mount: &AttachedMount,
         folder: &Path,
-        workspace_id: Option<WorkspaceId>,
+        row: Option<&WorkspaceRow>,
+        prepared: bool,
     ) -> Result<AdmittedExecutionRoot, WorkspaceServiceError> {
-        self.refuse_unhealthy_mount(mount, workspace_id).await?;
+        self.refuse_unhealthy_mount(mount, row.map(|row| row.id))
+            .await?;
         let (attached_mount_roots, provenance_roots) = self.read_envelope_roots(mount).await?;
+        let admitted_child = [folder.to_owned()];
+        let anchor = if attached_mount_roots.contains(&mount.canonical_root)
+            && binding::received_folder(mount, folder, row, prepared)
+        {
+            folder
+        } else {
+            &mount.canonical_root
+        };
         if let Some(Place::Wsl(place)) = &mount.place {
             if !attached_mount_roots
                 .iter()
@@ -545,7 +561,7 @@ impl WorkspaceService {
                 return Err(root_mismatch().into());
             }
             let check = crate::wsl::Work::Admit {
-                anchor: mount.canonical_root.clone(),
+                anchor: anchor.to_owned(),
                 vcs_type: mount.vcs_type,
                 directory: Some(folder.to_owned()),
                 provenance_roots,
@@ -556,9 +572,13 @@ impl WorkspaceService {
             &self.resolver,
             WorkspaceExecutionRootCandidate {
                 vcs_type: mount.vcs_type,
-                mount_canonical_root: &mount.canonical_root,
+                mount_canonical_root: anchor,
                 directory: Some(folder),
-                attached_mount_roots: &attached_mount_roots,
+                attached_mount_roots: if anchor == mount.canonical_root {
+                    &attached_mount_roots
+                } else {
+                    &admitted_child
+                },
                 provenance_roots: &provenance_roots,
             },
         )

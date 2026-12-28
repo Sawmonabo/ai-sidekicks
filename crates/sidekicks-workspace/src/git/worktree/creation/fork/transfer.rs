@@ -19,7 +19,9 @@ use super::{
     WorktreeNameRequest,
 };
 use crate::git::process::GitRunner;
-use crate::git::transfer::{self, Installation, PreparedWorkspace, TransferError};
+use crate::git::transfer::{
+    self, Installation, PreparedWorkspace, TransferError, WorkspacePayload,
+};
 use crate::git::worktree::creation::disk::ClaimedCheckout;
 use crate::git::worktree::creation::ownership::require_repository;
 use crate::git::worktree::errors::WorktreeRefusal;
@@ -33,7 +35,7 @@ impl ForkWorktree {
     async fn transfer_files(
         &self,
         git: &GitRunner,
-        payload: &Path,
+        payload: &WorkspacePayload,
         abort: bool,
     ) -> Result<(), TransferError> {
         self.require_current(git).await?;
@@ -85,28 +87,21 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         session_id: SessionId,
         project_id: ProjectId,
         repo_mount_id: RepoMountId,
-        payload: &Path,
+        payload: &WorkspacePayload,
         transfer_id: SessionTransferId,
     ) -> Result<PreparedWorkspace, TransferError> {
         let mount = self.transfer_mount(project_id, repo_mount_id).await?;
         let place = mount.place.clone();
         let root = Path::new(mount.canonical_root.as_str());
         let git = &self.deps.git;
-        let head = transfer::base(payload).await?;
+        let (head, execution) = transfer::base(payload).await?;
         if head.is_some() != mount.common.is_some() {
             return Err(TransferError::Conflict);
         }
         let Some(head) = head else {
-            let folder = crate::wsl::join(place.as_ref(), root, &format!("session-{transfer_id}"));
-            transfer::install(
-                git,
-                place.as_ref(),
-                payload,
-                &folder,
-                Installation::Folder,
-                false,
-            )
-            .await?;
+            let folder =
+                transfer::folder_files(git, place.as_ref(), payload, root, transfer_id, false)
+                    .await?;
             return Ok(PreparedWorkspace {
                 folder,
                 place,
@@ -124,12 +119,16 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         )
         .await?;
         require_repository(git, &mount).await?;
+        payload.check()?;
         let pending = self
             .transfer_tree(mount, session_id, transfer_id, head, false)
             .await?
             .ok_or(TransferError::Conflict)?;
         pending.transfer_files(git, payload, false).await?;
-        let folder = pending.folder().to_owned();
+        let folder = match execution {
+            Some(relative) => crate::wsl::join(place.as_ref(), pending.folder(), relative.as_str()),
+            None => pending.folder().to_owned(),
+        };
         Ok(PreparedWorkspace {
             folder,
             place,
@@ -144,27 +143,19 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         session_id: SessionId,
         project_id: ProjectId,
         repo_mount_id: RepoMountId,
-        payload: &Path,
+        payload: &WorkspacePayload,
         transfer_id: SessionTransferId,
     ) -> Result<(), TransferError> {
         let mount = self.transfer_mount(project_id, repo_mount_id).await?;
         let place = mount.place.clone();
         let git = &self.deps.git;
-        let Some(head) = transfer::base(payload).await? else {
+        let Some(head) = transfer::base(payload).await?.0 else {
             if mount.common.is_some() {
                 return Err(TransferError::Conflict);
             }
             let root = Path::new(mount.canonical_root.as_str());
-            let folder = crate::wsl::join(place.as_ref(), root, &format!("session-{transfer_id}"));
-            return transfer::install(
-                git,
-                place.as_ref(),
-                payload,
-                &folder,
-                Installation::Folder,
-                true,
-            )
-            .await;
+            transfer::folder_files(git, place.as_ref(), payload, root, transfer_id, true).await?;
+            return Ok(());
         };
         let Some(pending) = self
             .transfer_tree(mount, session_id, transfer_id, head, true)

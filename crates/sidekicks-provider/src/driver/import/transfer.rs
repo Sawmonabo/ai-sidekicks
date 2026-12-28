@@ -17,9 +17,11 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{
     DirectoryIdentity, FileFacts, HeldFolder, HeldTemporary, file_facts_of, file_mode_of,
 };
-use sidekicks_std::file::checked_file_digest;
 use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot};
+use sidekicks_std::file::{checked_file_digest_while, write_while};
+use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_workspace::wsl::{distribution_place, placed_path};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::account::read_folder::ReadFolder;
@@ -50,6 +52,8 @@ pub struct NativeSource {
 pub struct NativeTarget {
     /// Account selected on the receiving machine.
     pub account: ProviderAccountId,
+    /// Follow the destination's current payer across account changes.
+    pub follow_current: bool,
     /// Execution environment for the new owner.
     pub place: Option<Place>,
     /// Working folder in daemon spelling.
@@ -59,7 +63,7 @@ pub struct NativeTarget {
 }
 
 /// Driver-local record names are identifiers only. The transfer uses numbered files.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct NativeHistory {
     provider: ProviderId,
@@ -106,23 +110,71 @@ pub trait ConversationTransfer: Send + Sync {
     fn capture(
         &self,
         source: NativeSource,
-        root: PathBuf,
-    ) -> BoxFuture<'_, Result<NativeHistory, DriverError>>;
+        root: StoredTree,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<(NativeHistory, NativeGuard), DriverError>>;
 
     /// Verify and rebind received records in private staging. Refuse incompatible histories.
     fn prepare(
         &self,
         history: NativeHistory,
         target: NativeTarget,
-        root: PathBuf,
+        root: StoredTree,
+        cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<PreparedHistory, DriverError>>;
 
-    /// Publish only after durable cutover. On retry, accept only the exact prepared bytes.
+    /// Publish only after durable cutover. The current payer can change on retry,
+    /// but publication must still use the exact prepared bytes and home.
     fn activate(
         &self,
         prepared: PreparedHistory,
-        root: PathBuf,
+        root: StoredTree,
+        payer: ProviderAccountId,
     ) -> BoxFuture<'_, Result<PlacedPath, DriverError>>;
+}
+
+/// Retain the driver's source ownership evidence through the final ownership write.
+#[must_use]
+pub struct NativeGuard {
+    _held: Box<dyn Send + Sync>,
+}
+
+impl NativeGuard {
+    /// The held objects are local only. Their drop releases the operation's claims.
+    pub fn new(held: impl Send + Sync + 'static) -> Self {
+        Self {
+            _held: Box::new(held),
+        }
+    }
+}
+
+/// A selected operation directory, held across transformations and publication.
+#[derive(Clone)]
+pub struct NativeStage {
+    tree: StoredTree,
+    cancel: CancellationToken,
+}
+
+impl NativeStage {
+    /// Bind a driver operation to its verified store selection and caller cancellation.
+    pub fn new(tree: StoredTree, cancel: CancellationToken) -> Self {
+        Self { tree, cancel }
+    }
+
+    /// Check cancellation without walking the filesystem on each record.
+    pub fn check_cancel(&self) -> io::Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(())
+    }
+
+    /// Require the original directory and ancestry before accessing their contents.
+    pub fn path(&self) -> io::Result<&Path> {
+        self.check_cancel()?;
+        self.tree.held()?;
+        Ok(self.tree.path())
+    }
 }
 
 /// Isolated input, held through the transformation and checked again before publication.
@@ -190,7 +242,7 @@ impl NativeHistory {
 
     /// Capture one provider file. Repeating a capture must yield the exact same bytes.
     pub fn capture_file(
-        root: &Path,
+        root: &NativeStage,
         index: usize,
         write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     ) -> io::Result<()> {
@@ -198,8 +250,9 @@ impl NativeHistory {
     }
 
     /// Reopen one file from the operation's isolated inventory.
-    pub fn read_file(root: &Path, index: usize) -> io::Result<NativeFile> {
-        NativeFile::open(root, &root.join(record_name(index)))
+    pub fn read_file(root: &NativeStage, index: usize) -> io::Result<NativeFile> {
+        let path = root.path()?;
+        NativeFile::open(path, &path.join(record_name(index)))
     }
 }
 
@@ -216,13 +269,13 @@ impl NativeTarget {
     }
 
     /// Mint identities on the destination. Keep them stable across interrupted preparations.
-    pub fn identities(root: &Path, count: usize) -> io::Result<Vec<Uuid>> {
+    pub fn identities(root: &NativeStage, count: usize) -> io::Result<Vec<Uuid>> {
         if !(1..=MAX_NATIVE_FILES).contains(&count) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let name = Path::new("native-identities");
-        let folder = HeldFolder::open_stored(root, root)?;
-        if folder.open_isolated_file(root, name)?.is_none() {
+        let folder = root.tree.held()?;
+        if folder.open_isolated_file(root.path()?, name)?.is_none() {
             write_once(root, name, |writer| {
                 for _ in 0..count {
                     writer.write_all(mint_uuid_v7().as_bytes())?;
@@ -230,7 +283,8 @@ impl NativeTarget {
                 Ok(())
             })?;
         }
-        let input = NativeFile::open(root, &root.join(name))?;
+        let path = root.path()?;
+        let input = NativeFile::open(path, &path.join(name))?;
         if input.facts.size != (count * 16) as u64 {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -284,11 +338,18 @@ impl PreparedHistory {
         self.references.get(source).map(String::as_str)
     }
 
+    // The selected account can change before cutover. Retain the same operation IDs
+    // and captured bytes, but never reuse a transformation for a different home.
+    fn prepared_name(&self, index: usize) -> PathBuf {
+        let account = blake3::hash(self.target.account.as_str().as_bytes());
+        PathBuf::from(format!("native-ready-{account}-{index}"))
+    }
+
     /// Write a local transformation and remember its complete digest. Return the path
     /// for the driver's ordinary history reader. The first entry is published last.
     pub fn stage(
         &mut self,
-        root: &Path,
+        root: &NativeStage,
         relative: PathBuf,
         write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     ) -> io::Result<PathBuf> {
@@ -310,25 +371,26 @@ impl PreparedHistory {
         if target.source_if_present(&home.join(&relative))?.is_some() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        let name = prepared_name(self.files.len());
+        let name = self.prepared_name(self.files.len());
         write_once(root, &name, write)?;
-        let path = root.join(name);
-        let digest = NativeFile::open(root, &path)?.digest()?;
+        let path = root.path()?.join(name);
+        let digest = NativeFile::open(root.path()?, &path)?.digest(root)?;
         self.files.push(Publication { relative, digest });
         Ok(path)
     }
 
     /// Check a local staged record again before activating it.
-    pub fn staged_file(&self, root: &Path, index: usize) -> io::Result<NativeFile> {
+    pub fn staged_file(&self, root: &NativeStage, index: usize) -> io::Result<NativeFile> {
         if index >= self.files.len() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        NativeFile::open(root, &root.join(prepared_name(index)))
+        let path = root.path()?;
+        NativeFile::open(path, &path.join(self.prepared_name(index)))
     }
 
     /// Let an isolated local provider reader check the exact staged records before
     /// handover. This transient folder belongs to the caller and is never a binding.
-    pub fn preview(&self, root: &Path, folder: &ReadFolder) -> io::Result<()> {
+    pub fn preview(&self, root: &NativeStage, folder: &ReadFolder) -> io::Result<()> {
         let selection = folder.selection();
         selection.verify_entry()?;
         let home = selection.host_path();
@@ -342,7 +404,7 @@ impl PreparedHistory {
     /// entry. Every retry rechecks already published files, including the primary transcript.
     pub fn publish(
         &self,
-        root: &Path,
+        root: &NativeStage,
         home: &Path,
         build: &SpawnedVersionBindingCarriers,
     ) -> io::Result<()> {
@@ -355,13 +417,18 @@ impl PreparedHistory {
         self.copy_files(root, home, self.directory)
     }
 
-    fn copy_files(&self, root: &Path, home: &Path, owner: DirectoryIdentity) -> io::Result<()> {
+    fn copy_files(
+        &self,
+        root: &NativeStage,
+        home: &Path,
+        owner: DirectoryIdentity,
+    ) -> io::Result<()> {
         let selected = HeldFolder::open_stored(home, home)?;
         selected.require_identity(home, owner)?;
-        let source = CopyRoot::open(root)?;
+        let source = CopyRoot::open(root.path()?)?;
         let target = CopyRoot::open(home)?;
         for (index, file) in self.files.iter().enumerate().rev() {
-            let input = root.join(prepared_name(index));
+            let input = root.path()?.join(self.prepared_name(index));
             let output = home.join(&file.relative);
             let directory = output.parent().ok_or(io::ErrorKind::InvalidData)?;
             let mut path = home.to_owned();
@@ -383,16 +450,22 @@ impl PreparedHistory {
             }
             if target.source_if_present(&output)?.is_none() {
                 let held = source.source(&input)?;
-                let staged = NativeFile::open(root, &input)?;
-                if staged.facts != held.facts() || staged.digest()? != file.digest {
+                let staged = NativeFile::open(root.path()?, &input)?;
+                if staged.facts != held.facts() || staged.digest(root)? != file.digest {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
-                held.clone_or_copy(&target, &output, CopyPolicy::Private, || {
-                    selected.require_identity(home, owner)?;
-                    staged.verify()
-                })?;
+                held.check_stream(&|| root.check_cancel()).clone_or_copy(
+                    &target,
+                    &output,
+                    CopyPolicy::Private,
+                    || {
+                        selected.require_identity(home, owner)?;
+                        root.path()?;
+                        staged.verify()
+                    },
+                )?;
             }
-            if NativeFile::open(home, &output)?.digest()? != file.digest {
+            if NativeFile::open(home, &output)?.digest(root)? != file.digest {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             target.folder(directory)?.flush(directory)?;
@@ -479,8 +552,11 @@ impl NativeFile {
         Ok(())
     }
 
-    fn digest(&self) -> io::Result<String> {
-        let digest = checked_file_digest(&self.input, self.facts, file_mode_of(&self.input)?)?
+    fn digest(&self, root: &NativeStage) -> io::Result<String> {
+        let digest =
+            checked_file_digest_while(&self.input, self.facts, file_mode_of(&self.input)?, || {
+                root.check_cancel()
+            })?
             .ok_or(io::ErrorKind::InvalidData)?;
         self.verify()?;
         Ok(digest)
@@ -520,38 +596,37 @@ fn record_name(index: usize) -> PathBuf {
     PathBuf::from(format!("native-{index}"))
 }
 
-fn prepared_name(index: usize) -> PathBuf {
-    PathBuf::from(format!("native-ready-{index}"))
-}
-
 fn write_once(
-    root: &Path,
+    stage_root: &NativeStage,
     name: &Path,
     write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<()> {
-    let parent = HeldFolder::open_stored(root, root)?;
+    let root = stage_root.path()?;
+    let parent = stage_root.tree.held()?;
+    let check = || stage_root.check_cancel();
     // A private temporary is write-only. On retry produce a digest directly and
     // compare it with the checked original without republishing or replacing it.
     if parent.open_isolated_file(root, name)?.is_some() {
         let current = NativeFile::open(root, &root.join(name))?;
         let mut existing = blake3::Hasher::new();
         let mut regenerated = blake3::Hasher::new();
-        write(&mut regenerated)?;
+        write(&mut write_while(&mut regenerated, check))?;
         let count = io::copy(
             &mut current.reader().take(current.facts.size + 1),
-            &mut existing,
+            &mut write_while(&mut existing, check),
         )?;
         if count != current.facts.size || existing.finalize() != regenerated.finalize() {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        stage_root.path()?;
         return current.verify();
     }
-    let mut stage = HeldTemporary::create_private(&parent, root, || {
+    let mut stage = HeldTemporary::create_private(parent, root, || {
         PathBuf::from(format!(".native-{}", mint_uuid_v7()))
     })
     .map_err(io::Error::other)?;
     let mut output = BufWriter::new(stage.file());
-    write(&mut output)?;
+    write(&mut write_while(&mut output, check))?;
     output.flush()?;
     drop(output);
     stage.file().sync_all()?;
@@ -559,7 +634,7 @@ fn write_once(
     if file_facts_of(stage.file())?.size > MAX_NATIVE_BYTES {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    stage.publish_new_while(name, || parent.require_named_entry(root))?;
+    stage.publish_new_while(name, || stage_root.path().map(|_| ()))?;
     parent.flush(root)?;
     stage.keep();
     Ok(())

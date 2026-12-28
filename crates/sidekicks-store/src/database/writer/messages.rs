@@ -11,10 +11,7 @@ use sidekicks_std::scheduler::budget::ProcessorMeter;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    CommitHook, DatabaseWriter, PendingWrite, QueueMessage, WRITE_QUEUE_CAPACITY, WriteError,
-    WriteRequest,
-};
+use super::{CommitHook, DatabaseWriter, PendingWrite, QueueMessage, WriteError, WriteRequest};
 use crate::database::checkpoint::{CheckpointMode, CheckpointResult};
 use crate::database::statement::{StatementResult, WriteStatement};
 use crate::database::writer::backup::{BackupAnswer, BackupDestination};
@@ -303,10 +300,7 @@ impl DatabaseWriter {
         if let Some(reason) = self.shared.end_reason() {
             return Err(WriteError::Ended(reason));
         }
-        let size = job.events.len().max(1);
-        if size > WRITE_QUEUE_CAPACITY {
-            return Err(WriteError::TooLarge { size });
-        }
+        let size = job.queue_size()?;
         let (reply, answer) = oneshot::channel();
         self.messages
             .send(QueueMessage::Write(WriteRequest {

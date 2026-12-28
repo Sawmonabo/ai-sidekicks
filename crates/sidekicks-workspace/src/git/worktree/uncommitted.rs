@@ -30,7 +30,7 @@ pub(in crate::git) enum Change {
 
 impl IgnoredFiles {
     /// Read each name separately, including both ends of a rename.
-    pub(super) const fn status(self) -> [&'static str; 5] {
+    pub(in crate::git) const fn status(self) -> [&'static str; 5] {
         [
             "status",
             "--porcelain=v2",
@@ -101,7 +101,7 @@ pub(in crate::git) async fn visit_changes(
 }
 
 /// Parse a complete status listing. The last field may contain spaces or newlines.
-pub(super) fn changes<'a>(
+pub(in crate::git) fn changes<'a>(
     listing: &'a [u8],
     mut visit: impl FnMut(&'a [u8], bool, Change) -> Result<(), GitError>,
 ) -> Result<(), GitError> {

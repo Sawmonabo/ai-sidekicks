@@ -318,7 +318,7 @@ impl WorkspaceService {
             .await
             .map_err(WorkspaceServiceError::Folder)?;
         let admitted = self
-            .admit_on_healthy_mount(mount, &completed.execution_root, Some(workspace_id))
+            .admit_on_healthy_mount(mount, &completed.execution_root, Some(&row), false)
             .await?;
         if !same_location(place, &admitted.execution_root, &completed.execution_root)
             || !same_location(place, &admitted.checkout_root, &completed.checkout_root)

@@ -10,8 +10,9 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot};
+use tokio_util::sync::CancellationToken;
 
-use super::{PACK, TransferError, files};
+use super::{PACK, TransferError, WorkspacePayload, files};
 use crate::git::cat_file::object_lines;
 use crate::git::index_objects::{
     flagged_entries, flagged_entry, frozen_object_read, read_stage_entry, scratch_index_call,
@@ -19,7 +20,9 @@ use crate::git::index_objects::{
 use crate::git::process::{GitCall, GitRunner, read_git_common_folder};
 use crate::git::turn_snapshot::capture::split_nul_terminated_listing_bytes;
 use crate::git::turn_snapshot::command_capture::before_images::{BeforeImage, BeforeImages};
-use crate::git::worktree::kept_copy::saved_state::pointed_lfs_object;
+use crate::git::worktree::kept_copy::saved_state::{
+    LFS_POINTER_MAX_BYTES, lfs_objects, pointed_lfs_object,
+};
 
 pub(super) type Index = BTreeMap<FilesystemPath, Option<(GitObjectId, bool)>>;
 
@@ -159,14 +162,67 @@ pub(super) async fn blobs(
     Ok(blobs)
 }
 
+// Include pointers introduced anywhere in the transferred history, even if later
+// commits or a staged deletion removed them from the current index.
+pub(super) async fn history_lfs(
+    git: &GitRunner,
+    root: &Path,
+    head: &GitObjectId,
+    excluded: Option<&GitObjectId>,
+    cancel: &CancellationToken,
+) -> Result<BTreeSet<Sha256Hex>, TransferError> {
+    let mut result = BTreeSet::new();
+    if excluded == Some(head) {
+        return Ok(result);
+    }
+    let mut revisions = object_lines([head]);
+    if let Some(base) = excluded {
+        revisions.extend_from_slice(format!("^{}\n", base.as_str()).as_bytes());
+    }
+    let listing = git
+        .run(
+            None,
+            command(
+                root,
+                &[
+                    "rev-list",
+                    "--objects",
+                    "--no-object-names",
+                    &format!("--filter=blob:limit={}", LFS_POINTER_MAX_BYTES + 1),
+                    "--stdin",
+                ],
+            )
+            .with_input(revisions),
+        )
+        .await?;
+    let text = std::str::from_utf8(&listing.stdout).map_err(io::Error::other)?;
+    let mut lines = text.lines().peekable();
+    while lines.peek().is_some() {
+        super::payload::canceled(cancel)?;
+        let ids = lines
+            .by_ref()
+            .take(8192)
+            .map(|id| GitObjectId::new(id.to_owned()).ok_or(TransferError::Invalid))
+            .collect::<Result<Vec<_>, _>>()?;
+        for digest in lfs_objects(git, None, root, &ids)
+            .await
+            .map_err(io::Error::other)?
+        {
+            result.insert(Sha256Hex::new(digest).ok_or(TransferError::Invalid)?);
+        }
+    }
+    Ok(result)
+}
+
 pub(super) async fn pack(
     git: &GitRunner,
     root: &Path,
-    payload: &Path,
+    owner: &WorkspacePayload,
     head: &GitObjectId,
     destination: Option<&GitObjectId>,
     staged: BTreeSet<GitObjectId>,
-) -> Result<Option<GitObjectId>, TransferError> {
+) -> Result<(Option<GitObjectId>, Option<GitObjectId>), TransferError> {
+    let mut excluded = None;
     let mut input = object_lines(std::iter::once(head).chain(&staged));
     if let Some(base) = destination {
         if base.as_str().len() != head.as_str().len() {
@@ -176,6 +232,7 @@ pub(super) async fn pack(
             .with_input(object_lines([base]));
         let result = git.run(None, exists).await?;
         if result.stdout == b"commit\n" {
+            excluded = Some(base.clone());
             input.extend_from_slice(format!("^{}\n", base.as_str()).as_bytes());
         }
     }
@@ -192,7 +249,9 @@ pub(super) async fn pack(
             "-q",
         ],
     );
-    let scratch = tempfile::tempdir_in(payload)?;
+    owner.check()?;
+    let payload = owner.path();
+    let scratch = tempfile::tempdir_in(payload.parent().ok_or(TransferError::Invalid)?)?;
     args.push(scratch.path().join("pack").into_os_string());
     let result = git
         .run(
@@ -203,7 +262,7 @@ pub(super) async fn pack(
         )
         .await?;
     if result.stdout.is_empty() {
-        return Ok(None);
+        return Ok((None, excluded));
     }
     let id = GitObjectId::new(
         String::from_utf8(result.stdout)
@@ -213,19 +272,22 @@ pub(super) async fn pack(
     )
     .ok_or(TransferError::Invalid)?;
     let pack = scratch.path().join(format!("pack-{}.pack", id.as_str()));
-    tokio::fs::rename(pack, payload.join(PACK)).await?;
+    owner.check()?;
+    sidekicks_platforms::rename_without_replacing(&pack, &payload.join(PACK))?;
     scratch.close()?;
-    Ok(Some(id))
+    Ok((Some(id), excluded))
 }
 
 pub(super) async fn import(
     git: &GitRunner,
     target: &Path,
-    payload: &Path,
+    owner: &WorkspacePayload,
     expected: &GitObjectId,
 ) -> Result<(), TransferError> {
     let common = read_git_common_folder(git, None, target, None).await?;
-    let scratch = tempfile::tempdir_in(payload)?;
+    owner.check()?;
+    let payload = owner.path();
+    let scratch = tempfile::tempdir_in(payload.parent().ok_or(TransferError::Invalid)?)?;
     let index = scratch.path().join("history.idx");
     let (_, facts) = files::open(payload, Path::new(PACK))?.ok_or(TransferError::Invalid)?;
     let mut args = frozen_object_read(target, &["index-pack", "--strict", "--no-rev-index", "-o"]);
@@ -242,9 +304,12 @@ pub(super) async fn import(
     {
         return Err(TransferError::Invalid);
     }
+    owner.check()?;
+    let owner = owner.clone();
     let id = expected.clone();
     let payload = payload.to_owned();
     tokio::task::spawn_blocking(move || {
+        owner.check()?;
         let to = CopyRoot::open(&common)?;
         let folder = common.join("objects/pack");
         to.folder(&folder)?;
@@ -257,7 +322,7 @@ pub(super) async fn import(
                     &to,
                     &destination,
                     CopyPolicy::Create,
-                    || Ok(()),
+                    || owner.check(),
                 )?;
             }
         }

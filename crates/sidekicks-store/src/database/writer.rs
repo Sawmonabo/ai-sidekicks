@@ -36,6 +36,7 @@ use crate::events::session::insert::SessionEventRow;
 
 mod backpressure;
 pub mod backup;
+pub mod history;
 pub mod jobs;
 pub mod messages;
 mod queue;
@@ -44,7 +45,7 @@ pub mod repack;
 pub mod test_file;
 mod thread;
 
-/// The most entries the write queue holds; each event is one entry, and a write with none is one.
+/// Ordinary events take one entry each. A larger atomic history reserves the queue alone.
 pub(crate) const WRITE_QUEUE_CAPACITY: usize = 10_000;
 
 /// The writer thread's name, as a debugger or a crash report shows it.
@@ -130,6 +131,9 @@ pub enum WriteError {
         /// The entries the write counts for.
         size: usize,
     },
+    /// An atomic history with its projected rows would exceed the batch memory budget.
+    #[error("The session history is too large to save in one operation")]
+    HistoryTooLarge,
     /// The writer was ended before the write committed.
     #[error("the database writer was ended; this write was not committed")]
     Ended(#[source] EndReason),
@@ -694,6 +698,7 @@ impl WriteError {
             } => Some(*statement_index),
             Self::Failed(_)
             | Self::BatchFailed(_)
+            | Self::HistoryTooLarge
             | Self::TooLarge { .. }
             | Self::Ended(_)
             | Self::ClosedWhileHeld
@@ -717,6 +722,7 @@ impl WriteError {
             )
             | Self::Refused { .. }
             | Self::BatchFailed(_)
+            | Self::HistoryTooLarge
             | Self::TooLarge { .. }
             | Self::Ended(_)
             | Self::ClosedWhileHeld

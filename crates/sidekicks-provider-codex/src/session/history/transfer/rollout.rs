@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest as _, Sha256};
 use sidekicks_provider::driver::import::transfer::{
-    MAX_NATIVE_BYTES, NativeCapture, NativeFile, NativeHistory, PreparedHistory, visit_records,
+    MAX_NATIVE_BYTES, NativeCapture, NativeFile, NativeHistory, NativeStage, PreparedHistory,
+    visit_records,
 };
 use sidekicks_std::file::clone_or_copy::CopyRoot;
 use uuid::Uuid;
@@ -117,7 +118,7 @@ impl Segment {
 
 pub(super) fn capture(
     home: &Path,
-    root: &Path,
+    root: &NativeStage,
     files: &[(Thread, PathBuf)],
     scope: &AccountScope,
 ) -> io::Result<()> {
@@ -131,6 +132,7 @@ pub(super) fn capture(
         let mut restricted = false;
         let mut primary = None;
         loop {
+            root.check_cancel()?;
             let (owner, rollout, compressed) = identity(home, &current)?;
             if end.map_or(thread.id != owner, |cut| cut.thread_id != rollout)
                 || !seen.insert(rollout)
@@ -193,6 +195,7 @@ pub(super) fn capture(
                     break;
                 }
                 segment.visit(|line| {
+                    root.check_cancel()?;
                     let ordinal = line.ordinal.ok_or_else(invalid)?;
                     if ordinal >= start {
                         return Ok(false);
@@ -238,7 +241,7 @@ pub(super) fn capture(
 }
 
 pub(super) fn prepare(
-    root: &Path,
+    root: &NativeStage,
     files: &[Thread],
     ids: &[Uuid],
     scope: &AccountScope,
@@ -322,7 +325,7 @@ pub(super) fn prepare(
 }
 
 pub(super) fn check_owner(
-    root: &Path,
+    root: &NativeStage,
     prepared: &PreparedHistory,
     scope: &AccountScope,
 ) -> io::Result<()> {

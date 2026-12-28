@@ -1,7 +1,4 @@
-//! Account-pinned capture and re-open of the provider's complete native thread tree.
-
-mod references;
-mod rollout;
+//! Capture and reopen the native thread tree on the selected conversation home.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io;
@@ -18,12 +15,16 @@ use sidekicks_platforms::wsl::host_path;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use sidekicks_provider::driver::import::transfer::{
-    ConversationTransfer, MAX_NATIVE_FILES, NativeHistory, NativeSource, NativeTarget,
-    PreparedHistory,
+    ConversationTransfer, MAX_NATIVE_FILES, NativeGuard, NativeHistory, NativeSource, NativeStage,
+    NativeTarget, PreparedHistory,
 };
+use sidekicks_provider::driver::read_current_account;
+use sidekicks_provider::driver::session_control::SessionAccountPin;
 use sidekicks_provider::spawned_version::to_binding_version_carriers;
 use sidekicks_std::file::run_on_blocking_thread;
+use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_workspace::wsl::distribution_place;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::record::{RecordedItems, visit_turns};
@@ -40,6 +41,10 @@ use crate::thread::view::{
     CodexThreadFile, CodexThreadStatus, read_thread, read_thread_file, request_thread_file,
 };
 use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors};
+
+mod references;
+mod rollout;
+mod writers;
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -58,8 +63,6 @@ struct Child {
 }
 
 impl CodexDriver {
-    // Capture reopens the source's recorded home. A new binding always uses its
-    // selected account's own home, including in a distribution.
     async fn history_service(
         &self,
         account: &ProviderAccountId,
@@ -79,23 +82,40 @@ impl ConversationTransfer for CodexDriver {
     fn capture(
         &self,
         source: NativeSource,
-        root: PathBuf,
-    ) -> BoxFuture<'_, Result<NativeHistory, DriverError>> {
+        root: StoredTree,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<(NativeHistory, NativeGuard), DriverError>> {
         Box::pin(async move {
+            let root = NativeStage::new(root, cancel);
+            root.check_cancel().map_err(internal)?;
             let original = Uuid::try_parse(&source.native).map_err(internal)?;
             let home = CodexConversationHome::checked(&source.runtime_metadata)?;
+            // A sleeping thread's last charge can predate a switch. Select the shared
+            // home through today's registration, then hold the login it actually serves.
+            let account = match home {
+                CodexConversationHome::Account => source.account,
+                CodexConversationHome::Switching => {
+                    read_current_account(&self.ports.provider_accounts, DESCRIPTOR.provider_id())
+                        .await?
+                }
+            };
             let service = self
-                .history_service(&source.account, source.place.as_ref(), home)
+                .history_service(&account, source.place.as_ref(), home)
                 .await?;
             let connection = service.connection()?;
-            let call = CodexCall::new(&service, &source.account, &connection)?;
-            let _payer = call.hold()?;
+            let served = service
+                .provider_account_id()
+                .ok_or_else(|| internal(invalid()))?;
+            let call = CodexCall::new(&service, &served, &connection)?;
+            let payer = call.hold()?;
             let build = build(&service)?;
             let scope = history_scope(&connection).await?;
-            let files = threads(&connection, original, source.place.as_ref()).await?;
+            let files = threads(&connection, original, source.place.as_ref(), &root).await?;
             let home = service.home().codex_home.clone();
             let initial_scope = scope.clone();
-            let (files, history) = run_on_blocking_thread(move || {
+            let held = root.clone();
+            let (files, history, locks) = run_on_blocking_thread(move || {
+                let locks = writers::acquire(&home, files.iter().map(|(thread, _)| thread.id))?;
                 let records = files
                     .iter()
                     .map(|(thread, _)| serde_json::to_string(thread))
@@ -103,17 +123,17 @@ impl ConversationTransfer for CodexDriver {
                 let history =
                     NativeHistory::new(DESCRIPTOR.provider_id(), &build, original, records)?;
                 rollout::capture(&home, &root, &files, &initial_scope)?;
-                Ok((files, history))
+                Ok((files, history, locks))
             })
             .await
             .map_err(internal)?;
-            if threads(&connection, original, source.place.as_ref()).await? != files
+            if threads(&connection, original, source.place.as_ref(), &held).await? != files
                 || history_scope(&connection).await? != scope
             {
                 return Err(internal(invalid()));
             }
             call.check()?;
-            Ok(history)
+            Ok((history, NativeGuard::new((locks, held, payer))))
         })
     }
 
@@ -121,16 +141,18 @@ impl ConversationTransfer for CodexDriver {
         &self,
         history: NativeHistory,
         target: NativeTarget,
-        root: PathBuf,
+        root: StoredTree,
+        cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<PreparedHistory, DriverError>> {
         Box::pin(async move {
+            let root = NativeStage::new(root, cancel);
+            root.check_cancel().map_err(internal)?;
             let account = target.account.clone();
+            let conversation = CodexConversationHome::for_pin(SessionAccountPin::for_binding(
+                (!target.follow_current).then_some(&account),
+            ));
             let service = self
-                .history_service(
-                    &account,
-                    target.place.as_ref(),
-                    CodexConversationHome::Account,
-                )
+                .history_service(&account, target.place.as_ref(), conversation)
                 .await?;
             let connection = service.connection()?;
             let call = CodexCall::new(&service, &account, &connection)?;
@@ -143,7 +165,7 @@ impl ConversationTransfer for CodexDriver {
             let home = service.home().codex_home.clone();
             let guest = &service.dependencies().guest;
             let folder = self.registry.capability_folder(guest.as_deref()).await?;
-            let (prepared, folder) = run_on_blocking_thread(move || {
+            let (prepared, folder, root) = run_on_blocking_thread(move || {
                 let files = history
                     .records
                     .iter()
@@ -158,7 +180,9 @@ impl ConversationTransfer for CodexDriver {
                 }
                 check_tree(history.original, &tree)?;
                 let ids = NativeTarget::identities(&root, files.len())?;
-                let mut prepared = PreparedHistory::new(target, &home, ids[0], build, Map::new())?;
+                let mut metadata = Map::new();
+                conversation.keep_in(&mut metadata);
+                let mut prepared = PreparedHistory::new(target, &home, ids[0], build, metadata)?;
                 for (thread, id) in files.iter().zip(&ids) {
                     if thread.replay.len() != 64
                         || !thread.replay.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -175,7 +199,7 @@ impl ConversationTransfer for CodexDriver {
                 }
                 rollout::prepare(&root, &files, &ids, &scope, &mut prepared)?;
                 prepared.preview(&root, &folder)?;
-                Ok((prepared, folder))
+                Ok((prepared, folder, root))
             })
             .await
             .map_err(internal)?;
@@ -187,16 +211,18 @@ impl ConversationTransfer for CodexDriver {
                 .hold_read_service(folder, guest.as_ref(), CodexHomeKind::CapabilityRead)
                 .await?;
             let preview = &prepared;
+            let stage = &root;
             let result = held
                 .access(|service| async move {
                     let connection = service.connection()?;
-                    verify_replay(&service, &connection, preview).await
+                    verify_replay(&service, &connection, preview, stage).await
                 })
                 .await;
             let released = held.release().await;
             result?;
             released?;
             for id in prepared.replay.keys() {
+                root.check_cancel().map_err(internal)?;
                 if request_thread_file(&connection, id).await? != CodexThreadFile::Never {
                     return Err(internal(io::Error::from(io::ErrorKind::AlreadyExists)));
                 }
@@ -209,31 +235,35 @@ impl ConversationTransfer for CodexDriver {
     fn activate(
         &self,
         prepared: PreparedHistory,
-        root: PathBuf,
+        root: StoredTree,
+        payer: ProviderAccountId,
     ) -> BoxFuture<'_, Result<PlacedPath, DriverError>> {
         Box::pin(async move {
-            let account = prepared.target.account.clone();
+            let root = NativeStage::new(root, CancellationToken::new());
+            let conversation = CodexConversationHome::checked(&prepared.runtime_metadata)?;
             let service = self
-                .history_service(
-                    &account,
-                    prepared.target.place.as_ref(),
-                    CodexConversationHome::Account,
-                )
+                .history_service(&payer, prepared.target.place.as_ref(), conversation)
                 .await?;
             let connection = service.connection()?;
-            let call = CodexCall::new(&service, &account, &connection)?;
+            let call = CodexCall::new(&service, &payer, &connection)?;
             let _payer = call.hold()?;
             let build = build(&service)?;
             let scope = history_scope(&connection).await?;
             let home = service.home().codex_home.clone();
-            let prepared = run_on_blocking_thread(move || {
+            let (prepared, root, _locks) = run_on_blocking_thread(move || {
+                let ids = prepared
+                    .replay
+                    .keys()
+                    .map(|id| Uuid::try_parse(id).map_err(io::Error::other))
+                    .collect::<io::Result<Vec<_>>>()?;
+                let locks = writers::acquire(&home, ids)?;
                 rollout::check_owner(&root, &prepared, &scope)?;
                 prepared.publish(&root, &home, &build)?;
-                Ok(prepared)
+                Ok((prepared, root, locks))
             })
             .await
             .map_err(internal)?;
-            verify_replay(&service, &connection, &prepared).await?;
+            verify_replay(&service, &connection, &prepared, &root).await?;
             call.check()?;
             Ok(prepared.home)
         })
@@ -244,11 +274,13 @@ async fn verify_replay(
     service: &CodexService,
     connection: &CodexAppServerConnection,
     prepared: &PreparedHistory,
+    root: &NativeStage,
 ) -> Result<(), DriverError> {
     if build(service)? != prepared.spawned_version {
         return Err(internal(invalid()));
     }
     for (id, proof) in &prepared.replay {
+        root.check_cancel().map_err(internal)?;
         let path = thread_path(
             connection,
             id,
@@ -262,7 +294,7 @@ async fn verify_replay(
                 .home()
                 .codex_home
                 .join(rollout::relative(key).map_err(internal)?)
-            || *proof != replay(connection, id).await?
+            || *proof != replay(connection, id, root).await?
         {
             return Err(internal(invalid()));
         }
@@ -281,6 +313,7 @@ async fn threads(
     connection: &CodexAppServerConnection,
     lead: Uuid,
     place: Option<&Place>,
+    root: &NativeStage,
 ) -> Result<Vec<(Thread, PathBuf)>, DriverError> {
     let mut parents = BTreeMap::from([(lead, None)]);
     let id = lead.to_string();
@@ -288,6 +321,7 @@ async fn threads(
         let mut cursor = None;
         let mut cursors = CodexPageCursors::default();
         loop {
+            root.check_cancel().map_err(internal)?;
             let page = read_thread_list_page(
                 connection,
                 cursor,
@@ -322,9 +356,10 @@ async fn threads(
     let mut files = Vec::with_capacity(parents.len());
     parents.remove(&lead);
     for (id, parent) in std::iter::once((lead, None)).chain(parents) {
+        root.check_cancel().map_err(internal)?;
         let native = id.to_string();
         let path = thread_path(connection, &native, place, None).await?;
-        let replay = replay(connection, &native).await?;
+        let replay = replay(connection, &native, root).await?;
         files.push((Thread { id, parent, replay }, path));
     }
     Ok(files)
@@ -376,13 +411,18 @@ async fn thread_path(
 
 // New native thread IDs can change derived item IDs. Compare every turn ID and
 // the complete sequence of projected item kinds in addition to the file digests.
-async fn replay(connection: &CodexAppServerConnection, id: &str) -> Result<String, DriverError> {
+async fn replay(
+    connection: &CodexAppServerConnection,
+    id: &str,
+    root: &NativeStage,
+) -> Result<String, DriverError> {
     fn append(hash: &mut Sha256, text: &str) {
         hash.update((text.len() as u64).to_le_bytes());
         hash.update(text.as_bytes());
     }
     let mut hash = Sha256::new();
     visit_turns(connection, id, async |turn: RecordedItems| {
+        root.check_cancel().map_err(internal)?;
         append(&mut hash, &turn.id);
         hash.update((turn.items.len() as u64).to_le_bytes());
         for item in &turn.items {

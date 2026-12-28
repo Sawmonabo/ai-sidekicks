@@ -1,37 +1,27 @@
 //! Project histories land in a new tree when files were selected. A chat keeps its files
 //! in a managed mount. Neither path accepts a target directory from the sender.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
-use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
-use sidekicks_contracts::repo::transfer::WorkspaceTransferSelection;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::session::transfer::{SessionTransferMode, SessionTransferPlan};
+use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::session_place::read_session_place;
-use sidekicks_workspace::git::transfer::{self, PreparedWorkspace};
+use sidekicks_workspace::git::transfer::{self, PreparedWorkspace, WorkspacePayload};
 use sidekicks_workspace::working_folder::SessionWorkingFolder;
+use tokio_util::sync::CancellationToken;
 
 use super::{SessionCreateError, SessionForks, TransferError, changed, files};
 
 // A partial delivery can already contain an incomplete inventory. Only the receiver
 // records this marker, after verification and before the first workspace reservation.
 const PREPARING: &str = "preparing-workspace";
-
-fn source(folder: &SessionWorkingFolder) -> Result<(&Path, bool), TransferError> {
-    let repository = folder.repository.as_ref().ok_or_else(changed)?;
-    let git = folder.shape == SessionShape::Project && repository.vcs_type == VcsType::Git;
-    let path = if git {
-        repository.checkout()
-    } else {
-        folder.working_folder.as_deref().ok_or_else(changed)?
-    };
-    Ok((path, git))
-}
 
 impl SessionForks {
     /// A returning chat keeps its place. A new chat uses the installed provider's preference.
@@ -58,43 +48,27 @@ impl SessionForks {
 
     pub(super) async fn capture_workspace(
         &self,
-        root: &Path,
+        root: &StoredTree,
         plan: &SessionTransferPlan,
         folder: &SessionWorkingFolder,
+        cancel: &CancellationToken,
     ) -> Result<(Vec<PathBuf>, Option<Sha256Hex>), TransferError> {
         if plan.files.is_none() && folder.shape == SessionShape::Project {
             return Ok((Vec::new(), None));
         }
-        let (path, git) = source(folder)?;
-        let place = folder.place.as_ref();
-        let chat;
-        let selection = if let Some(files) = &plan.files {
-            files
-        } else {
-            let preview = transfer::preview(&self.git, place, path, git).await?;
-            chat = WorkspaceTransferSelection {
-                revision: preview.revision,
-                files: preview
-                    .files
-                    .into_iter()
-                    .filter(|file| !file.ignored)
-                    .map(|file| file.path)
-                    .collect(),
-            };
-            &chat
-        };
-        let payload = files::private_folder(root.join("workspace")).await?;
-        transfer::capture(
+        super::check_cancel(cancel)?;
+        self.verify_checkout(folder, plan).await?;
+        let payload = files::private_folder(root, "workspace").await?;
+        let digest = transfer::capture(
             &self.git,
-            place,
-            path,
-            git,
-            selection,
+            folder,
+            plan.files.as_ref(),
             plan.destination_head.as_ref(),
-            &payload,
+            &WorkspacePayload::new(payload.clone(), cancel),
         )
         .await?;
-        let mut entries = tokio::fs::read_dir(&payload).await?;
+        payload.verify()?;
+        let mut entries = tokio::fs::read_dir(payload.path()).await?;
         let mut paths = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
             if !entry.file_type().await?.is_file() {
@@ -102,47 +76,69 @@ impl SessionForks {
             }
             paths.push(entry.path());
         }
+        payload.verify()?;
         paths.sort();
-        Ok((paths, Some(selection.revision.clone())))
+        Ok((paths, Some(digest)))
+    }
+
+    async fn verify_checkout(
+        &self,
+        folder: &SessionWorkingFolder,
+        plan: &SessionTransferPlan,
+    ) -> Result<(), TransferError> {
+        if folder.shape == SessionShape::Project {
+            let identity =
+                transfer::checkout_identity(&self.git, &self.creation.reads, folder).await?;
+            if plan.source_checkout.as_ref() != Some(&identity) {
+                return Err(changed());
+            }
+        } else if plan.project_id.is_some() || plan.files.is_some() {
+            return Err(changed());
+        }
+        Ok(())
     }
 
     pub(super) async fn verify_workspace(
         &self,
         folder: &SessionWorkingFolder,
         revision: &Sha256Hex,
+        plan: &SessionTransferPlan,
+        cancel: &CancellationToken,
     ) -> Result<(), TransferError> {
-        let (path, git) = source(folder)?;
-        let preview = transfer::preview(&self.git, folder.place.as_ref(), path, git).await?;
-        if preview.revision != *revision {
+        super::check_cancel(cancel)?;
+        self.verify_checkout(folder, plan).await?;
+        let current = transfer::fingerprint(&self.git, folder, plan.files.as_ref(), cancel).await?;
+        if current != *revision {
             return Err(changed());
         }
-        Ok(())
+        self.verify_checkout(folder, plan).await
     }
 
     pub(super) async fn destination_workspace(
         &self,
-        root: &Path,
+        root: &StoredTree,
         plan: &SessionTransferPlan,
         session: SessionId,
+        cancel: &CancellationToken,
     ) -> Result<(RepoMountId, PreparedWorkspace), TransferError> {
-        let payload = root.join("workspace");
+        super::check_cancel(cancel)?;
+        root.verify()?;
         let existing = self
             .creation
             .read_session_mount(session, plan.project_id)
             .await?;
-        if plan.project_id.is_none() || plan.files.is_some() {
-            let marker = root.join(PREPARING);
-            if !tokio::fs::try_exists(&marker).await? {
-                tokio::task::spawn_blocking(move || files::write(&marker, &session))
-                    .await
-                    .map_err(std::io::Error::other)??;
-            }
-        }
+        let prepare = async || {
+            let selected = root.descendant(&root.path().join("workspace"))?;
+            selected.held()?;
+            files::mark(root, PREPARING, session).await?;
+            Ok::<_, TransferError>(WorkspacePayload::new(selected, cancel))
+        };
         if let (Some(project), Some(mount)) = (plan.project_id, plan.repo_mount_id) {
             let selected = existing
                 .filter(|selected| selected.id == mount)
                 .ok_or_else(changed)?;
             let workspace = if plan.files.is_some() {
+                let payload = prepare().await?;
                 self.creator
                     .prepare_transfer(session, project, mount, &payload, plan.transfer_id)
                     .await?
@@ -161,6 +157,7 @@ impl SessionForks {
             };
             return Ok((mount, workspace));
         }
+        let payload = prepare().await?;
         let (mount, folder, place) = if let Some(chat) = existing {
             (chat.id, chat.root, chat.place)
         } else {
@@ -175,7 +172,15 @@ impl SessionForks {
         if place != plan.chat_place {
             return Err(changed());
         }
-        transfer::prepare_chat(&self.git, place.as_ref(), &payload, &folder).await?;
+        let folder = transfer::folder_files(
+            &self.git,
+            place.as_ref(),
+            &payload,
+            &folder,
+            plan.transfer_id,
+            false,
+        )
+        .await?;
         Ok((
             mount,
             PreparedWorkspace {
@@ -189,17 +194,20 @@ impl SessionForks {
     /// Roll back only the working files installed by the still-uncommitted operation.
     pub async fn abort_transfer(
         &self,
-        root: &Path,
+        root: &StoredTree,
         plan: &SessionTransferPlan,
         session: SessionId,
     ) -> Result<(), TransferError> {
         if !plan.matches_destination(session) {
             return Err(changed());
         }
-        if !tokio::fs::try_exists(root.join(PREPARING)).await? {
+        if !files::marked(root, PREPARING).await? {
             return Ok(());
         }
-        let payload = root.join("workspace");
+        let payload = WorkspacePayload::new(
+            root.descendant(&root.path().join("workspace"))?,
+            &CancellationToken::new(),
+        );
         if let (Some(project), Some(mount)) = (plan.project_id, plan.repo_mount_id) {
             if plan.files.is_some() {
                 self.creator
@@ -207,7 +215,15 @@ impl SessionForks {
                     .await?;
             }
         } else if let Some(chat) = self.creation.read_session_mount(session, None).await? {
-            transfer::abort_chat(&self.git, chat.place.as_ref(), &payload, &chat.root).await?;
+            transfer::folder_files(
+                &self.git,
+                chat.place.as_ref(),
+                &payload,
+                &chat.root,
+                plan.transfer_id,
+                true,
+            )
+            .await?;
         }
         Ok(())
     }

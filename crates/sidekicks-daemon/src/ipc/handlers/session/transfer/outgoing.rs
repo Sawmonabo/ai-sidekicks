@@ -10,10 +10,9 @@ use sidekicks_client::error::ClientError;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::ownership::ConversationWriter;
 use sidekicks_contracts::session::transfer::{
-    SessionTransferActivate, SessionTransferDiscard, SessionTransferId,
-    SessionTransferMode as Mode, SessionTransferPhase as Phase, SessionTransferPrepare,
-    SessionTransferPrepareRequest, SessionTransferReceipt, SessionTransferRequest,
-    SessionTransferStatus, SessionTransferVerify,
+    SessionTransferActivate, SessionTransferId, SessionTransferMode as Mode,
+    SessionTransferPhase as Phase, SessionTransferPrepare, SessionTransferPrepareRequest,
+    SessionTransferReceipt, SessionTransferRequest, SessionTransferStatus, SessionTransferVerify,
 };
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::redaction::RedactedError;
@@ -29,7 +28,7 @@ use super::{
     Endpoint, RemoteGrant, SessionTransfers, blocks, changed, denied, internal, refuse,
     remote_error, transfer_error,
 };
-use crate::remote::relay::client::RemoteClient;
+use crate::remote::relay::client::{RemoteClient, State};
 
 struct Running<'scope> {
     service: &'scope SessionTransfers,
@@ -54,7 +53,7 @@ impl SessionTransfers {
             .operation(request.transfer_id)
             .await?
             .ok_or_else(changed)?;
-        if op.incoming || context.origin.device_id() != Some(&op.plan.device_id) {
+        if op.incoming || !super::store::controls(&context.origin, op.plan.device_id.as_str()) {
             return Err(denied());
         }
         Ok(op)
@@ -82,7 +81,8 @@ impl SessionTransfers {
                             token.cancel();
                         }
                     }
-                    self.status(session).await
+                    self.status(session, Some(request.transfer_id), context.origin)
+                        .await
                 },
                 |_| {},
             )
@@ -109,24 +109,33 @@ impl SessionTransfers {
                 .with_grant(&grant, self.write(session, vec![resume]))
                 .await?;
         }
-        self.status(session).await
+        self.status(session, Some(request.transfer_id), context.origin)
+            .await
     }
 
     /// The enabled registration owns this future. Dropping it cancels the network
     /// waits. A local disk or database effect keeps its operation hold until settled.
     pub(crate) async fn follow(self: &Arc<Self>, grant: &RemoteGrant) {
+        tokio::select! {
+            () = self.follow_outgoing(grant) => {},
+            () = self.follow_discards(grant) => {},
+        }
+    }
+
+    async fn follow_outgoing(self: &Arc<Self>, grant: &RemoteGrant) {
         let mut active = FuturesUnordered::new();
-        self.wake();
+        let mut changes = self.wake.subscribe();
+        changes.mark_changed();
         loop {
             tokio::select! {
                 biased;
                 () = grant.stop.cancelled() => return,
                 () = self.stop.cancelled() => return,
                 Some(rescan) = active.next(), if !active.is_empty() => {
-                    if rescan { self.wake(); }
+                    if rescan { changes.mark_changed(); }
                     continue;
                 },
-                () = self.wake.notified() => {}
+                _ = changes.changed() => {}
             }
             if grant.active_machines().is_none() {
                 continue;
@@ -183,43 +192,10 @@ impl SessionTransfers {
         let Some(mut op) = self.operation(id).await? else {
             return Ok(false);
         };
-        if matches!(op.phase, Phase::Complete | Phase::Canceled | Phase::Failed) {
-            let removed = op.storage.is_some();
-            self.clear(&op).await?;
-            if op.discard_pending {
-                let endpoint = original_endpoint(grant, &op)?;
-                if !endpoint.reachable {
-                    return Ok(removed);
-                }
-                let client = self
-                    .control
-                    .machine_client(grant, &op.plan.machine_id, cancel)
-                    .await?;
-                check_live(grant, &endpoint, cancel)?;
-                let answer = client
-                    .rpc
-                    .call_until::<SessionTransferDiscard>(
-                        &SessionTransferRequest { transfer_id: id },
-                        cancel,
-                    )
-                    .await
-                    .map_err(remote_error)?;
-                if !matches!(answer.phase, None | Some(Phase::Canceled)) {
-                    return Err(changed());
-                }
-                self.writer
-                    .write(vec![statement(
-                        "UPDATE session_transfers SET discard_pending=0
-                     WHERE id=? AND discard_pending=1",
-                        vec![id.to_string().into()],
-                    )])
-                    .await
-                    .map_err(internal)?;
-                return Ok(true);
-            }
-            return Ok(removed);
-        }
-        if op.incoming || op.retry {
+        if op.incoming
+            || op.retry
+            || matches!(op.phase, Phase::Complete | Phase::Canceled | Phase::Failed)
+        {
             return Ok(false);
         }
         let Err(error) = self.run(&mut op, grant, cancel).await else {
@@ -276,13 +252,6 @@ impl SessionTransfers {
         cancel: &CancellationToken,
     ) -> Result<(), HandlerError> {
         let endpoint = original_endpoint(grant, op)?;
-        if op.phase == Phase::Waiting {
-            self.wait_for_idle(op, grant, &endpoint, cancel).await?;
-        }
-        check_live(grant, &endpoint, cancel)?;
-        if op.phase == Phase::Preparing {
-            self.capture(op, cancel).await?;
-        }
         check_live(grant, &endpoint, cancel)?;
         let client = self
             .control
@@ -298,7 +267,21 @@ impl SessionTransfers {
                     ready.map_err(internal)?.map_err(internal)?.ok_or_else(denied)?
                 }
             };
-            let result = self.deliver(op, grant, &endpoint, &client, cancel).await;
+            let result = async {
+                require_writable(&client)?;
+                if op.phase == Phase::Waiting {
+                    self.wait_for_idle(op, grant, &endpoint, &client, cancel)
+                        .await?;
+                }
+                check_live(grant, &endpoint, cancel)?;
+                if op.phase == Phase::Preparing {
+                    self.capture(op, cancel).await?;
+                }
+                check_live(grant, &endpoint, cancel)?;
+                require_writable(&client)?;
+                self.deliver(op, grant, &endpoint, &client, cancel).await
+            }
+            .await;
             match result {
                 Err(error) if disconnected(&error) => failed = Some(generation),
                 outcome => return outcome,
@@ -311,6 +294,7 @@ impl SessionTransfers {
         op: &mut Operation,
         grant: &RemoteGrant,
         endpoint: &Endpoint,
+        client: &RemoteClient,
         cancel: &CancellationToken,
     ) -> Result<(), HandlerError> {
         let session = op.plan.session_id;
@@ -345,8 +329,7 @@ impl SessionTransfers {
                 };
                 self.provider_sessions
                     .require_writer(session, WriterRead::Current)
-                    .await
-                    .map_err(|_| refuse("Check the conversation history before moving it"))?;
+                    .await?;
                 op.plan.revision = source.revision;
                 let mut writes = op.admission();
                 writes.push(statement(
@@ -358,6 +341,7 @@ impl SessionTransfers {
                     ],
                 ));
                 check_live(grant, endpoint, cancel)?;
+                require_writable(client)?;
                 self.hosted
                     .with_grant(grant, self.write(session, writes))
                     .await?;
@@ -438,7 +422,7 @@ impl SessionTransfers {
         let root = self.allocate(op).await?;
         let files = self
             .forks
-            .capture_transfer(root.path(), &op.plan, op.destination)
+            .capture_transfer(&root, &op.plan, op.destination, cancel)
             .await
             .map_err(transfer_error)?;
         let (total, inventory) = blocks::capture(self, &id, &root, files, cancel).await?;
@@ -543,18 +527,19 @@ impl SessionTransfers {
             if received != Some(Phase::Checking) {
                 return Err(changed());
             }
-            if op.plan.mode == Mode::Move {
+            let _transition = self.transition_lock.acquire(session).await;
+            let _native = if op.plan.mode == Mode::Move {
+                self.frozen(op).await?;
                 let root = self.storage(op).await?;
                 self.forks
-                    .verify_transfer(root.path(), &op.plan)
+                    .verify_transfer(&root, &op.plan, cancel)
                     .await
-                    .map_err(transfer_error)?;
-            }
-            let _transition = self.transition_lock.acquire(session).await;
-            if op.plan.mode == Mode::Move {
-                self.frozen(op).await?;
-            }
+                    .map_err(transfer_error)?
+            } else {
+                None
+            };
             check_live(grant, endpoint, cancel)?;
+            require_writable(client)?;
             self.hosted
                 .with_grant(grant, self.write(session, op.relinquish()))
                 .await?;
@@ -569,6 +554,14 @@ impl SessionTransfers {
                 .map_err(remote_error)?
                 .phase;
         }
+        if op.phase == Phase::Opening && received == Some(Phase::Canceled) {
+            check_live(grant, endpoint, cancel)?;
+            let _transition = self.transition_lock.acquire(session).await;
+            return self
+                .hosted
+                .with_grant(grant, self.write(session, op.hand_back()))
+                .await;
+        }
         if received != Some(Phase::Complete) {
             return Err(changed());
         }
@@ -576,7 +569,21 @@ impl SessionTransfers {
     }
 }
 
-fn original_endpoint(grant: &RemoteGrant, op: &Operation) -> Result<Endpoint, HandlerError> {
+pub(super) fn require_writable(client: &RemoteClient) -> Result<(), HandlerError> {
+    match &client.status.borrow().state {
+        State::Connected(connection) if connection.compatible => Ok(()),
+        State::Connected(_) => Err(refuse("Update the receiving computer before transferring")),
+        State::Connecting(_) => Err(internal(ClientError::not_connected(
+            sidekicks_client::error::LinkFault::Closed,
+        ))),
+        State::Refused(_) => Err(denied()),
+    }
+}
+
+pub(super) fn original_endpoint(
+    grant: &RemoteGrant,
+    op: &Operation,
+) -> Result<Endpoint, HandlerError> {
     if op.incoming || grant.identity.machine_id != op.plan.source_machine_id {
         return Err(denied());
     }
@@ -604,7 +611,7 @@ fn disconnected(error: &HandlerError) -> bool {
         source.downcast_ref::<ClientError>(),Some(ClientError::Unavailable{..})))
 }
 
-fn log_error(error: &HandlerError) {
+pub(super) fn log_error(error: &HandlerError) {
     tracing::warn!(
         error = &RedactedError::new(error) as &(dyn std::error::Error + 'static),
         "could not finish a session transfer"

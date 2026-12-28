@@ -11,6 +11,7 @@ use sidekicks_contracts::repo::mount::{
 };
 use sidekicks_contracts::session::directory::SessionRequestHead;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::transfer::SessionTransferId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
@@ -24,7 +25,7 @@ use super::{
     AttachedMount, BIND_WORKSPACE_SQL, WorkspaceBindTarget, WorkspaceService,
     WorkspaceServiceError, new_workspace_id, prelude, root_mismatch,
 };
-use crate::event_emitter::{EmitWorkspaceEventInput, preparing_draft};
+use crate::event_emitter::{EmitWorkspaceEventInput, binding_draft};
 use crate::git::diff::checkout_head;
 use crate::git::process::GitRunner;
 use crate::git::process::hosting::{GitHosting, HostingError};
@@ -41,6 +42,12 @@ pub struct ImportBinding {
     /// The workspace's event and the insert that must precede it.
     pub append: (SessionEventDraft, SessionEventLinkage),
     _hold: FolderWriteHold,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Arrival<'a> {
+    Pending,
+    Prepared(Option<&'a ForkWorktree>),
 }
 
 pub(super) struct PendingBinding {
@@ -135,7 +142,7 @@ impl WorkspaceService {
         expected: &SessionRequestHead,
     ) -> Result<(), WorkspaceServiceError> {
         let mount = self.require_attached_mount(repo_mount_id).await?;
-        let (_, folder) = self.resolve_binding(&mount, None).await?;
+        let (_, folder) = self.resolve_binding(&mount, None, false).await?;
         self.request_host(&mount, &folder, expected).await?;
         if mode == ExecutionMode::BoundRoot {
             verify_reviewed_checkout(
@@ -158,7 +165,7 @@ impl WorkspaceService {
         expected: &SessionRequestHead,
     ) -> Result<(), WorkspaceServiceError> {
         let mount = self.require_attached_mount(repo_mount_id).await?;
-        let (_, folder) = self.resolve_binding(&mount, None).await?;
+        let (_, folder) = self.resolve_binding(&mount, None, false).await?;
         self.request_host(&mount, &folder, expected)
             .await?
             .ensure_objects(&[&expected.head_commit_id])
@@ -175,7 +182,7 @@ impl WorkspaceService {
         directory: Option<&Path>,
     ) -> Result<PathBuf, WorkspaceServiceError> {
         let mount = self.require_attached_mount(repo_mount_id).await?;
-        let (_, path) = self.resolve_binding(&mount, directory).await?;
+        let (_, path) = self.resolve_binding(&mount, directory, false).await?;
         Ok(path)
     }
 
@@ -208,9 +215,12 @@ impl WorkspaceService {
         &self,
         mount: &AttachedMount,
         directory: Option<&Path>,
+        prepared: bool,
     ) -> Result<(AdmittedExecutionRoot, PathBuf), WorkspaceServiceError> {
         let picked = directory.unwrap_or(&mount.local_path);
-        let admitted = self.admit_on_healthy_mount(mount, picked, None).await?;
+        let admitted = self
+            .admit_on_healthy_mount(mount, picked, None, prepared)
+            .await?;
         let root = if directory.is_some() {
             admitted.execution_root.clone()
         } else {
@@ -231,12 +241,13 @@ impl WorkspaceService {
         if mount.managed_session_id.is_some() {
             return Err(RepoRefusal::MountManaged { repo_mount_id }.into());
         }
-        self.incoming(&mount, session_id, directory, None).await
+        self.incoming(&mount, session_id, directory, Arrival::Pending)
+            .await
     }
 
     /// Admit a transferred session. Publish an incoming checkout before this binding in
     /// the same transaction. A returning session leaves its previous workspace as history.
-    /// Refuse a managed folder owned by another session or a changed reservation.
+    /// Refuse a managed folder the session does not hold or a changed reservation.
     pub async fn bind_transfer(
         &self,
         session_id: SessionId,
@@ -245,13 +256,14 @@ impl WorkspaceService {
         tree: Option<&ForkWorktree>,
     ) -> Result<ImportBinding, WorkspaceServiceError> {
         let mount = self.require_attached_mount(repo_mount_id).await?;
-        if mount
-            .managed_session_id
-            .is_some_and(|owner| owner != session_id)
+        if mount.managed_session_id.is_some()
+            && !self.holds_managed_mount(session_id, repo_mount_id).await?
         {
             return Err(RepoRefusal::MountManaged { repo_mount_id }.into());
         }
-        let mut binding = self.incoming(&mount, session_id, directory, tree).await?;
+        let mut binding = self
+            .incoming(&mount, session_id, directory, Arrival::Prepared(tree))
+            .await?;
         binding.append.1.transactional_prelude.insert(
             0,
             WriteStatement {
@@ -275,7 +287,7 @@ impl WorkspaceService {
         mount: &AttachedMount,
         session_id: SessionId,
         directory: &Path,
-        tree: Option<&ForkWorktree>,
+        arrival: Arrival<'_>,
     ) -> Result<ImportBinding, WorkspaceServiceError> {
         let repo_mount_id = mount.id;
         let target = WorkspaceBindTarget {
@@ -285,13 +297,16 @@ impl WorkspaceService {
             named_folder: Some(directory),
             workflow_run_id: None,
         };
-        let binding = self.prepare_binding(mount, &target, tree).await?;
-        let event = preparing_draft(EmitWorkspaceEventInput {
-            session_id,
-            workspace_id: binding.workspace_id,
-            repo_mount_id: Some(repo_mount_id),
-            actor: None,
-        })
+        let binding = self.prepare_binding(mount, &target, arrival).await?;
+        let event = binding_draft(
+            matches!(arrival, Arrival::Prepared(_)),
+            EmitWorkspaceEventInput {
+                session_id,
+                workspace_id: binding.workspace_id,
+                repo_mount_id: Some(repo_mount_id),
+                actor: None,
+            },
+        )
         .map_err(WorkspaceServiceError::Append)?;
         Ok(ImportBinding {
             append: (event, prelude(binding.insert)),
@@ -303,7 +318,7 @@ impl WorkspaceService {
         &self,
         mount: &AttachedMount,
         target: &WorkspaceBindTarget<'_>,
-        tree: Option<&ForkWorktree>,
+        arrival: Arrival<'_>,
     ) -> Result<PendingBinding, WorkspaceServiceError> {
         let WorkspaceBindTarget {
             session_id,
@@ -312,7 +327,8 @@ impl WorkspaceService {
             named_folder,
             workflow_run_id,
         } = *target;
-        let (admitted, bound_root) = self.resolve_binding(mount, named_folder).await?;
+        let prepared = matches!(arrival, Arrival::Prepared(_));
+        let (admitted, bound_root) = self.resolve_binding(mount, named_folder, prepared).await?;
         let place = mount.place.as_ref();
         let owner = self
             .bound_checkout(mount.id, place, &admitted.checkout_root, None)
@@ -324,7 +340,7 @@ impl WorkspaceService {
             .hold_folder_for_write(&self.resolver.git, place, &admitted.checkout_root)
             .await
             .map_err(WorkspaceServiceError::Folder)?;
-        let (current, _) = self.resolve_binding(mount, named_folder).await?;
+        let (current, _) = self.resolve_binding(mount, named_folder, prepared).await?;
         if !same_location(place, &current.checkout_root, &admitted.checkout_root)
             || !same_location(place, &current.execution_root, &admitted.execution_root)
         {
@@ -343,7 +359,7 @@ impl WorkspaceService {
         {
             return Err(super::root_mismatch().into());
         }
-        let owner = if let Some(tree) = tree {
+        let owner = if let Arrival::Prepared(Some(tree)) = arrival {
             if owner.is_some() {
                 return Err(root_mismatch().into());
             }
@@ -361,6 +377,7 @@ impl WorkspaceService {
         let workflow_run_text = workflow_run_id.map(|workflow_run_id| workflow_run_id.text());
         let mut bindings = Vec::from(owner_bindings(owner.as_ref()));
         bindings.extend([
+            (Cow::Borrowed("@prepared"), i64::from(prepared).into()),
             text_binding("@mount_root", &mount.canonical_root.to_string_lossy()),
             text_binding("@local_path", &mount.local_path.to_string_lossy()),
             (Cow::Borrowed("@place"), place_value(place)),
@@ -395,4 +412,37 @@ impl WorkspaceService {
             hold: written,
         })
     }
+}
+
+// A plain project normally admits only its root. A received workspace owns a direct
+// child selected by the receiver. Later preparations require that same stored binding.
+// The caller still resolves the child on its own disk to reject redirection.
+pub(super) fn received_folder(
+    mount: &AttachedMount,
+    folder: &Path,
+    row: Option<&super::WorkspaceRow>,
+    prepared: bool,
+) -> bool {
+    if mount.vcs_type != VcsType::None || folder.parent() != Some(mount.canonical_root.as_path()) {
+        return false;
+    }
+    let Some(name) = folder.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if !name
+        .strip_prefix("session-")
+        .is_some_and(|id| SessionTransferId::new(id).is_ok())
+    {
+        return false;
+    }
+    prepared
+        || row.is_some_and(|row| {
+            let Ok(metadata) = serde_json::from_str::<serde_json::Value>(&row.metadata) else {
+                return false;
+            };
+            metadata[super::BOUND_ROOT_METADATA_PATH.split_at(2).1]
+                .as_str()
+                .map(Path::new)
+                == Some(folder)
+        })
 }

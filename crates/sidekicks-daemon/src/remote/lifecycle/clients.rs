@@ -30,17 +30,29 @@ pub(super) struct Requests(Mutex<Option<mpsc::Sender<Request>>>);
 struct Request {
     grant: RemoteGrant,
     peer: Peer,
-    answer: oneshot::Sender<Result<Arc<RemoteClient>, HandlerError>>,
+    answer: oneshot::Sender<Result<ClientAccess, HandlerError>>,
+}
+
+enum ClientAccess {
+    Ready(Arc<RemoteClient>),
+    Draining(watch::Receiver<()>),
 }
 
 struct Visiting {
     peer: Peer,
     client: Weak<RemoteClient>,
-    // The old connection was draining when the outbox tried to take a handle.
-    recheck: bool,
+    // Closing this channel wakes callers waiting for the same authenticated key.
+    drained: watch::Sender<()>,
 }
 
 impl RemoteControl {
+    pub(super) async fn end_deliveries(&self) {
+        self.messages.end_machine_deliveries().await;
+        if let Some(transfers) = self.transfers.get().and_then(Weak::upgrade) {
+            transfers.retire_incoming().await;
+        }
+    }
+
     /// Share a client for a local view's selected, verified computer. Reject
     /// forwarding, this machine, a changed sign-in, an inactive switch or a
     /// removed key. The view drops its handle when it no longer needs the client.
@@ -76,20 +88,30 @@ impl RemoteControl {
             .cloned()
             .ok_or_else(denied)?;
         let sender = lock(&self.clients.0).clone().ok_or_else(remote_off)?;
-        let (answer, reply) = oneshot::channel();
-        let request = Request {
-            grant: grant.clone(),
-            peer,
-            answer,
-        };
-        tokio::select! {
-            biased;
-            () = cancellation.cancelled() => Err(HandlerError::Canceled),
-            () = grant.stop.cancelled() => Err(denied()),
-            result = async {
-                sender.send(request).await.map_err(|_| remote_off())?;
-                reply.await.map_err(|_| remote_off())?
-            } => result,
+        // Never switch to a replacement key while waiting for a previous
+        // handle to drain. The listener rechecks the grant on every attempt.
+        loop {
+            let (answer, reply) = oneshot::channel();
+            let request = Request {
+                grant: grant.clone(),
+                peer: peer.clone(),
+                answer,
+            };
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Err(HandlerError::Canceled),
+                () = grant.stop.cancelled() => return Err(denied()),
+                result = async {
+                    sender.send(request).await.map_err(|_|remote_off())?;
+                    match reply.await.map_err(|_|remote_off())?? {
+                        ClientAccess::Ready(client) => Ok(Some(client)),
+                        ClientAccess::Draining(mut drained) => {
+                            let _closed = drained.changed().await;
+                            Ok::<_,HandlerError>(None)
+                        }
+                    }
+                } => if let Some(client)=result? {return Ok(client)}
+            }
         }
     }
 
@@ -104,24 +126,19 @@ impl RemoteControl {
         let (sender, mut requests) = mpsc::channel(1);
         *lock(&self.clients.0) = Some(sender);
         // The device list may already have arrived during registration.
-        let ready = || {
-            if let Some(transfers) = self.transfers.get().and_then(Weak::upgrade) {
-                transfers.wake();
-            }
-            if let Some(peers) = self.messages.peers.get() {
-                peers.outbox.send_replace(());
-            }
-        };
-        ready();
+        if let Some(transfers) = self.transfers.get().and_then(Weak::upgrade) {
+            transfers.wake();
+        }
+        if let Some(peers) = self.messages.peers.get() {
+            peers.outbox.send_replace(());
+        }
         let mut clients = HashMap::<PeerId, Visiting>::new();
         let mut connections = FuturesUnordered::new();
         loop {
             tokio::select! {
                 biased;
                 Some((id, displaced)) = connections.next(), if !connections.is_empty() => {
-                    if clients.remove(&id).is_some_and(|entry| entry.recheck) && !displaced {
-                        ready();
-                    }
+                    clients.remove(&id);
                     if displaced {
                         return;
                     }
@@ -136,11 +153,15 @@ impl RemoteControl {
                         continue;
                     }
                     let id = request.peer.id().clone();
-                    if let Some(entry) = clients.get_mut(&id) {
-                        let current = entry.client.upgrade()
-                            .filter(|_| entry.peer.channel_key() == request.peer.channel_key());
-                        entry.recheck |= current.is_none();
-                        let _left = request.answer.send(current.ok_or_else(denied));
+                    if let Some(entry) = clients.get(&id) {
+                        let access = if entry.peer.channel_key() != request.peer.channel_key() {
+                            Err(denied())
+                        } else if let Some(client) = entry.client.upgrade() {
+                            Ok(ClientAccess::Ready(client))
+                        } else {
+                            Ok(ClientAccess::Draining(entry.drained.subscribe()))
+                        };
+                        let _left = request.answer.send(access);
                         continue;
                     }
                     let (send, legs) = mpsc::channel(1);
@@ -148,9 +169,9 @@ impl RemoteControl {
                     clients.insert(id, Visiting {
                         peer: destination.peer.clone(),
                         client: Arc::downgrade(&handle),
-                        recheck: false,
+                        drained: watch::Sender::new(()),
                     });
-                    let _left = request.answer.send(Ok(handle));
+                    let _left = request.answer.send(Ok(ClientAccess::Ready(handle)));
                     connections.push(self.visit(transport, destination, network.clone(), legs));
                 }
             }

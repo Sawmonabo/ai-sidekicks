@@ -1,0 +1,229 @@
+//! Record the exact entry before publishing its name. A completed checkpoint
+//! supersedes this log. A torn final line never authorized a publication.
+
+use std::fs::File;
+use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_platforms::{
+    DirectoryIdentity, EntryIdentity, HeldFolder, create_new_file, file_facts_of, file_mode_of,
+    rename_without_replacing,
+};
+use sidekicks_std::file::clone_or_copy::CopyRoot;
+
+use super::{GIT_OUTPUT_MAX_BYTES, InstallationFiles, TransferError, files};
+
+const LOG: &str = "workspace-progress";
+
+#[derive(Serialize, Deserialize)]
+enum Publication {
+    File(FilesystemPath, EntryIdentity, u32),
+    Folder(PathBuf, StagedFolder),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct StagedFolder {
+    path: PathBuf,
+    pub(super) identity: DirectoryIdentity,
+}
+
+impl StagedFolder {
+    pub(super) fn create(target: &Path, private: bool) -> io::Result<Self> {
+        let parent = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let held = HeldFolder::open(parent)?;
+        let name = format!(".incoming-{}", mint_uuid_v7());
+        let path = parent.join(&name);
+        let child = if private {
+            held.create_held_private_child(parent, name.as_ref())?
+        } else {
+            held.create_held_child(parent, name.as_ref())?
+        };
+        let identity = DirectoryIdentity::read(&path)?;
+        child.require_identity(&path, identity)?;
+        held.flush(parent)?;
+        Ok(Self { path, identity })
+    }
+
+    // The name in the receipt can point to either side of the atomic rename.
+    // Remove a canceled stage only when it is still our original empty directory.
+    pub(super) fn finish(&self, target: &Path, abort: bool) -> Result<bool, TransferError> {
+        let parent = target.parent().ok_or(TransferError::Invalid)?;
+        if self.path.parent() != Some(parent) {
+            return Err(TransferError::Conflict);
+        }
+        let root = CopyRoot::open(parent)?;
+        if let Some(held) = root.folder_if_present(&self.path)? {
+            held.require_identity(&self.path, self.identity)?;
+            if abort {
+                held.remove_empty(&self.path)?;
+                return Ok(false);
+            }
+            if held.entry_names()?.next().transpose()?.is_some() {
+                return Err(TransferError::Conflict);
+            }
+            root.folder(&self.path)?
+                .require_identity(&self.path, self.identity)?;
+            rename_without_replacing(&self.path, target)?;
+            root.folder(parent)?.flush(parent)?;
+        }
+        let Some(held) = root.folder_if_present(target)? else {
+            if abort {
+                return Ok(false);
+            }
+            return Err(TransferError::Conflict);
+        };
+        held.require_identity(target, self.identity)?;
+        Ok(true)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Journal {
+    file: Option<File>,
+    length: usize,
+}
+
+impl Journal {
+    fn append(&mut self, local: &Path, change: &Publication) -> io::Result<()> {
+        let bytes = serde_json::to_vec(change)?;
+        self.length += bytes.len() + 1;
+        if self.length > GIT_OUTPUT_MAX_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if self.file.is_none() {
+            let held = HeldFolder::open(local)?;
+            self.file = Some(create_new_file(&local.join(LOG), 0o600)?);
+            held.flush(local)?;
+        }
+        let file = self.file.as_mut().ok_or(io::ErrorKind::NotFound)?;
+        file.write_all(&bytes)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        let (_, saved) = files::open(local, Path::new(LOG))?.ok_or(io::ErrorKind::NotFound)?;
+        if saved.identity != file_facts_of(file)?.identity || saved.size != self.length as u64 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn file(
+        &mut self,
+        local: &Path,
+        path: &FilesystemPath,
+        identity: EntryIdentity,
+        mode: u32,
+    ) -> io::Result<()> {
+        self.append(local, &Publication::File(path.clone(), identity, mode))
+    }
+}
+
+impl InstallationFiles {
+    pub(super) fn ensure_directory(&mut self, folder: &Path) -> Result<HeldFolder, TransferError> {
+        let local = self.receipt_path.parent().ok_or(TransferError::Invalid)?;
+        let mut missing = Vec::new();
+        let mut path = folder;
+        while path != self.target {
+            if !path.starts_with(&self.target) {
+                return Err(TransferError::Invalid);
+            }
+            if let Some(identity) = self.receipt.directories.get(path) {
+                self.root.folder(path)?.require_identity(path, *identity)?;
+                break;
+            }
+            missing.push(path);
+            path = path.parent().ok_or(TransferError::Invalid)?;
+        }
+        self.root
+            .folder(&self.target)?
+            .require_identity(&self.target, self.receipt.root)?;
+        for directory in missing.into_iter().rev() {
+            self.payload.check()?;
+            self.root
+                .folder(directory.parent().ok_or(TransferError::Invalid)?)?;
+            let stage = StagedFolder::create(directory, false)?;
+            self.journal.append(
+                local,
+                &Publication::Folder(directory.to_owned(), stage.clone()),
+            )?;
+            self.payload.check()?;
+            stage.finish(directory, false)?;
+            self.receipt
+                .directories
+                .insert(directory.to_owned(), stage.identity);
+        }
+        Ok(self.root.folder(folder)?)
+    }
+
+    pub(super) fn recover(&mut self, abort: bool) -> Result<(), TransferError> {
+        let local = self.receipt_path.parent().ok_or(TransferError::Invalid)?;
+        let Some((file, facts)) = files::open(local, Path::new(LOG))? else {
+            return Ok(());
+        };
+        if facts.size > GIT_OUTPUT_MAX_BYTES as u64 {
+            return Err(TransferError::Invalid);
+        }
+        let mut bytes = Vec::new();
+        (&file).take(facts.size).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != facts.size || file_facts_of(&file)? != facts {
+            return Err(TransferError::Conflict);
+        }
+        for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+            if !line.ends_with(b"\n") {
+                break;
+            }
+            self.payload.check()?;
+            match serde_json::from_slice::<Publication>(line)? {
+                Publication::Folder(path, stage) => {
+                    let parent = path.parent().ok_or(TransferError::Invalid)?;
+                    self.root.folder(parent)?;
+                    if stage.finish(&path, abort)? {
+                        self.receipt.directories.insert(path, stage.identity);
+                    }
+                }
+                Publication::File(path, id, mode) => {
+                    let Some((file, current)) = files::open(&self.target, files::relative(&path)?)?
+                    else {
+                        continue;
+                    };
+                    if current.identity != id
+                        || file_mode_of(&file)? != mode
+                        || self
+                            .receipt
+                            .files
+                            .get(&path)
+                            .is_some_and(|saved| *saved != current)
+                    {
+                        return Err(TransferError::Conflict);
+                    }
+                    // The normal restore and undo paths also compare the inventory digest.
+                    self.receipt.files.insert(path, current);
+                }
+            }
+        }
+        drop(file);
+        self.payload.check()?;
+        self.receipt.write(&self.receipt_path, &self.payload)?;
+        CopyRoot::open(local)?.remove_copy(&local.join(LOG), facts)?;
+        Ok(())
+    }
+
+    pub(super) fn commit(&mut self) -> Result<(), TransferError> {
+        self.payload.check()?;
+        self.receipt.write(&self.receipt_path, &self.payload)?;
+        let journal = std::mem::take(&mut self.journal);
+        if let Some(file) = journal.file {
+            let id = file_facts_of(&file)?.identity;
+            drop(file);
+            let local = self.receipt_path.parent().ok_or(TransferError::Invalid)?;
+            let (_, facts) = files::open(local, Path::new(LOG))?.ok_or(TransferError::Conflict)?;
+            if facts.identity != id {
+                return Err(TransferError::Conflict);
+            }
+            CopyRoot::open(local)?.remove_copy(&local.join(LOG), facts)?;
+        }
+        Ok(())
+    }
+}

@@ -45,7 +45,7 @@ pub(in super::super) mod settings;
 pub(in super::super) use settings::{RefStore, RefStorePayload, RepositoryStoreSettings};
 
 // A git LFS pointer is a small text blob; anything larger is never one.
-const LFS_POINTER_MAX_BYTES: usize = 1024;
+pub(in crate::git) const LFS_POINTER_MAX_BYTES: usize = 1024;
 // Even a batch of the largest possible pointers has to fit in one Git reply.
 const LFS_POINTERS_PER_BATCH: usize =
     GIT_OUTPUT_MAX_BYTES / (LFS_POINTER_MAX_BYTES + LONGEST_BLOB_FRAME_BYTES);
@@ -405,24 +405,21 @@ pub(crate) async fn lfs_store(git: &GitRunner, tree: &Path) -> Result<PathBuf, S
     )
 }
 
-/// Keeps in `kept_folder` the LFS object each staged pointer among `objects` names, from the
-/// repository of `tree_folder`, whose store is `lfs_store`; an object the store lacks is an
-/// alternate's to keep. Fails on a Git or copy error, an invalid reply or a blob lost after sizing.
-pub(crate) async fn keep_lfs_objects(
+/// Inspect only pointer-sized blobs in a batch of original Git objects.
+pub(in crate::git) async fn lfs_objects(
     git: &GitRunner,
     place: Option<&Place>,
     tree_folder: &Path,
-    lfs_store: &Path,
-    kept_folder: &Path,
     objects: &[GitObjectId],
-) -> Result<(), SavedStateError> {
+) -> Result<BTreeSet<String>, SavedStateError> {
     if objects.is_empty() {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
     let check = GitCall::read(frozen_object_read(
         tree_folder,
         &["cat-file", "--batch-check"],
     ))
+    .with_environment("GIT_ALLOW_PROTOCOL", "")
     .with_input(object_lines(objects));
     let checked = git.run(place, check).await?;
     let ids: Vec<_> = objects.iter().collect();
@@ -442,6 +439,7 @@ pub(crate) async fn keep_lfs_objects(
     let mut lfs_object_ids = BTreeSet::new();
     for batch in small_blobs.chunks(LFS_POINTERS_PER_BATCH) {
         let read = GitCall::read(frozen_object_read(tree_folder, &["cat-file", "--batch"]))
+            .with_environment("GIT_ALLOW_PROTOCOL", "")
             .with_input(object_lines(batch.iter().map(|blob| blob.id)));
         let blobs = git.run(place, read).await?;
         for contents in read_blob_batch(&blobs.stdout, batch)? {
@@ -453,6 +451,21 @@ pub(crate) async fn keep_lfs_objects(
             }
         }
     }
+    Ok(lfs_object_ids)
+}
+
+/// Keeps in `kept_folder` the LFS object each staged pointer among `objects` names, from the
+/// repository of `tree_folder`, whose store is `lfs_store`; an object the store lacks is an
+/// alternate's to keep. Fails on a Git or copy error, an invalid reply or a blob lost after sizing.
+pub(crate) async fn keep_lfs_objects(
+    git: &GitRunner,
+    place: Option<&Place>,
+    tree_folder: &Path,
+    lfs_store: &Path,
+    kept_folder: &Path,
+    objects: &[GitObjectId],
+) -> Result<(), SavedStateError> {
+    let lfs_object_ids = lfs_objects(git, place, tree_folder, objects).await?;
     if lfs_object_ids.is_empty() {
         return Ok(());
     }

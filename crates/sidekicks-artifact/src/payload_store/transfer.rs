@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write as _};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -11,17 +11,19 @@ use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::artifacts::manifest::{ArtifactType, Extensible};
 use sidekicks_contracts::artifacts::operations::ArtifactPictureSize;
 use sidekicks_contracts::plan::PlanId;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_platforms::{HeldFolder, create_new_private_folder};
 use sidekicks_session::create::transfer::{
     AttachmentSelection, TransferAttachment as Attachment, TransferAttachments, TransferError,
-    TransferFiles, TransferIds,
+    TransferFiles, TransferIds, write_transfer_file,
 };
+use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::database::stored_column::{optional_text_column, safe_int_column};
 use sidekicks_store::events::projection::{SessionProjection, SessionProjectionFold};
+use tokio_util::sync::CancellationToken;
 
 use super::{ContentHash, OBJECTS, PayloadStore, copy_checked};
 use crate::manifest_write::{
@@ -172,31 +174,33 @@ impl TransferAttachments for PayloadStore {
     fn capture(
         &self,
         reader: &Connection,
-        root: &Path,
+        root: &StoredTree,
         session: SessionId,
         files: &AttachmentSelection,
+        cancel: &CancellationToken,
     ) -> Result<Vec<PathBuf>, TransferError> {
         let rows = read(reader, session, files)?;
-        create_new_private_folder(root)?;
-        let index = root.join("inventory");
-        let mut writer = BufWriter::new(File::create_new(&index)?);
-        serde_json::to_writer(&mut writer, &rows)?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
-        let mut paths = vec![index];
+        write_transfer_file(root, "inventory", |file| {
+            serde_json::to_writer(file, &rows)?;
+            Ok(())
+        })?;
+        let mut paths = vec![root.path().join("inventory")];
         let mut copied = HashSet::new();
         for row in rows {
             let hash = hash(&row)?;
             if !copied.insert(hash.clone()) {
                 continue;
             }
-            let path = root.join(hash.hex());
-            let mut file = File::create_new(&path)?;
-            if !self.copy_verified(&hash, row.manifest.size.get(), &mut file, || false)? {
-                return Err(changed());
-            }
-            file.sync_all()?;
-            paths.push(path);
+            let name = hash.hex();
+            write_transfer_file(root, name, |file| {
+                if !self.copy_verified(&hash, row.manifest.size.get(), file, || {
+                    cancel.is_cancelled()
+                })? {
+                    return Err(changed());
+                }
+                Ok(())
+            })?;
+            paths.push(root.path().join(name));
         }
         Ok(paths)
     }
@@ -204,16 +208,18 @@ impl TransferAttachments for PayloadStore {
     fn restore(
         &self,
         reader: &Connection,
-        root: &Path,
+        root: &StoredTree,
         ids: &mut TransferIds,
         files: &AttachmentSelection,
         activate: bool,
+        _mount: RepoMountId,
+        cancel: &CancellationToken,
     ) -> Result<TransferFiles, TransferError> {
-        let folder = self.data.select(root)?;
-        let held = HeldFolder::open_stored(self.data.path(), root)?;
+        let folder = root.clone();
         let open = |name: &str| -> Result<File, TransferError> {
-            Ok(held
-                .open_isolated_file(root, Path::new(name))?
+            Ok(root
+                .held()?
+                .open_isolated_file(root.path(), Path::new(name))?
                 .ok_or_else(changed)?
                 .0)
         };
@@ -245,11 +251,11 @@ impl TransferAttachments for PayloadStore {
                         folder.clone(),
                         PathBuf::from(mint_uuid_v7().to_string()),
                     )?;
-                    copy_checked(input, &hash, size, &mut file, || false)?;
+                    copy_checked(input, &hash, size, &mut file, || cancel.is_cancelled())?;
                     drop(file);
                     self.move_into_store(&spool, &hash, size)?;
                 } else {
-                    hash.verified(input, size, || false)?;
+                    hash.verified(input, size, || cancel.is_cancelled())?;
                 }
             }
             let id = ArtifactId::new(&ids.map(manifest.id)).map_err(|_| changed())?;

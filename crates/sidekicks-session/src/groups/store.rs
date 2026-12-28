@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
+use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::session::groups::SessionGroupId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
@@ -212,6 +213,29 @@ pub(crate) fn remove_member_statement(
         ]),
         expected_row_count: Some(1),
     }
+}
+
+/// Release membership before a returning session changes projects. The old project
+/// still supplies the cleanup scope until the location changes in this same transaction.
+pub(crate) fn release_incompatible_group(
+    session: &SessionId,
+    project: Option<ProjectId>,
+) -> [WriteStatement; 2] {
+    let release = WriteStatement {
+        sql: Cow::Borrowed(
+            "UPDATE sessions SET group_id=NULL WHERE id=@sessionId AND group_id IN
+          (SELECT id FROM session_groups WHERE project_id IS NOT @project)",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@sessionId", session.text().as_str()),
+            nullable_text_binding("@project", project.map(|id| id.to_string()).as_deref()),
+        ]),
+        expected_row_count: None,
+    };
+    [
+        release,
+        remove_empty_groups_of_session_project_statement(session),
+    ]
 }
 
 /// Removes every group of the session's project that no session sits in, so a move that empties a
