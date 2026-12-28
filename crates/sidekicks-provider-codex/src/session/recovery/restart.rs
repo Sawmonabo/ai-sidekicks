@@ -187,7 +187,7 @@ impl CodexServiceRecovery {
         {
             let call = CodexCall::new(&service, &params.provider_account_id, &dial)?;
             let _payer = call.hold()?;
-            check_goal_before_resume(&dial, &current.thread_id).await?;
+            check_goal_before_resume(&service, &dial, &current.thread_id).await?;
             call.check()?;
         }
         let held = held_answers(params);

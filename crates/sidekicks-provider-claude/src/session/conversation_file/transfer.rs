@@ -70,6 +70,86 @@ enum Record {
     Result,
 }
 
+type TranscriptFiles = Vec<(PathBuf, PathBuf, Option<SubagentId>)>;
+
+fn transform(
+    root: &NativeStage,
+    history: &NativeHistory,
+    target: NativeTarget,
+    host: &Path,
+    local: &Path,
+    build: SpawnedVersionBindingCarriers,
+) -> io::Result<(PreparedHistory, TranscriptFiles)> {
+    history.check(&DESCRIPTOR.provider_id(), &build)?;
+    if history.records[0] != PRIMARY || !history.records[1..].is_sorted() {
+        return Err(invalid());
+    }
+    let working = target.working_folder()?;
+    let id = NativeTarget::identities(root, 1)?[0];
+    let project = Path::new("projects").join(project_key(&working));
+    let results = local
+        .join(&project)
+        .join(id.to_string())
+        .join("tool-results");
+    let results = if distribution_place(target.place.as_ref()).is_some() {
+        PathRules::NATIVE.posix_form(&results)
+    } else {
+        results.to_string_lossy().into_owned()
+    };
+    let mut prepared = PreparedHistory::new(
+        target,
+        host,
+        vec![id],
+        build,
+        claude_conversation_home_metadata(local),
+    )?;
+    let native = id.to_string();
+    prepared
+        .references
+        .insert(history.original.to_string(), native.clone());
+    let mut transcript = Transcript {
+        root,
+        lineage: lineage::Lineage::default(),
+        source: &history.original.to_string(),
+        destination: &native,
+        working: Some(&working),
+        results: Some(&results),
+        referenced: BTreeSet::new(),
+    };
+    let mut files = Vec::new();
+    let mut paths = HashSet::new();
+    let incoming = history.files(root.path()?);
+    for (index, key) in history.records.iter().enumerate() {
+        if !paths.insert(key.to_ascii_lowercase()) {
+            return Err(invalid());
+        }
+        let kind = record(key)?;
+        if matches!(kind, Record::Result) && !transcript.referenced.remove(key) {
+            return Err(invalid());
+        }
+        let path = match &kind {
+            Record::Lead => project.join(format!("{native}.jsonl")),
+            _ => project.join(&native).join(key),
+        };
+        let input = NativeHistory::read_file(root, index)?;
+        let output = prepared.stage(root, path, |writer| {
+            transcript.copy(&input, writer, key, &kind)?;
+            input.verify()
+        })?;
+        match kind {
+            Record::Lead => files.push((incoming[index].clone(), output, None)),
+            Record::Helper(agent) => files.push((incoming[index].clone(), output, Some(agent))),
+            Record::Metadata(_) | Record::Result => {}
+        }
+    }
+    if !transcript.referenced.is_empty() {
+        return Err(invalid());
+    }
+    transcript.lineage.verify()?;
+    root.path()?;
+    Ok((prepared, files))
+}
+
 impl ConversationTransfer for ClaudeDriver {
     fn capture(
         &self,
@@ -164,75 +244,7 @@ impl ConversationTransfer for ClaudeDriver {
             let local = selected.local.clone();
             let build = selected.build.clone();
             let (prepared, files) = run_on_blocking_thread(move || {
-                if history.records[0] != PRIMARY || !history.records[1..].is_sorted() {
-                    return Err(invalid());
-                }
-                let working = target.working_folder()?;
-                let id = NativeTarget::identities(&root, 1)?[0];
-                let project = Path::new("projects").join(project_key(&working));
-                let results = local
-                    .join(&project)
-                    .join(id.to_string())
-                    .join("tool-results");
-                let results = if distribution_place(target.place.as_ref()).is_some() {
-                    PathRules::NATIVE.posix_form(&results)
-                } else {
-                    results.to_string_lossy().into_owned()
-                };
-                let mut prepared = PreparedHistory::new(
-                    target,
-                    &host,
-                    id,
-                    build,
-                    claude_conversation_home_metadata(&local),
-                )?;
-                let native = id.to_string();
-                prepared
-                    .references
-                    .insert(history.original.to_string(), native.clone());
-                let mut transcript = Transcript {
-                    root: &root,
-                    lineage: lineage::Lineage::default(),
-                    source: &history.original.to_string(),
-                    destination: &native,
-                    working: Some(&working),
-                    results: Some(&results),
-                    referenced: BTreeSet::new(),
-                };
-                let mut files = Vec::new();
-                let mut paths = HashSet::new();
-                let incoming = history.files(root.path()?);
-                for (index, key) in history.records.iter().enumerate() {
-                    if !paths.insert(key.to_ascii_lowercase()) {
-                        return Err(invalid());
-                    }
-                    let kind = record(key)?;
-                    if matches!(kind, Record::Result) && !transcript.referenced.remove(key) {
-                        return Err(invalid());
-                    }
-                    let path = match &kind {
-                        Record::Lead => project.join(format!("{native}.jsonl")),
-                        _ => project.join(&native).join(key),
-                    };
-                    let input = NativeHistory::read_file(&root, index)?;
-                    let output = prepared.stage(&root, path, |writer| {
-                        transcript.copy(&input, writer, key, &kind)?;
-                        input.verify()
-                    })?;
-                    match kind {
-                        Record::Lead => files.push((incoming[index].clone(), output, None)),
-                        Record::Helper(agent) => {
-                            files.push((incoming[index].clone(), output, Some(agent)))
-                        }
-                        Record::Metadata(_) | Record::Result => {}
-                    }
-                }
-                if !transcript.referenced.is_empty() {
-                    return Err(invalid());
-                }
-                transcript.lineage.verify()?;
-                root.path()?;
-                Ok((prepared, files))
+                transform(&root, &history, target, &host, &local, build)
             })
             .await
             .map_err(internal)?;
@@ -275,9 +287,10 @@ impl ConversationTransfer for ClaudeDriver {
         prepared: PreparedHistory,
         root: StoredTree,
         _payer: ProviderAccountId,
+        repair: Option<NativeHistory>,
     ) -> BoxFuture<'_, Result<PlacedPath, DriverError>> {
         Box::pin(async move {
-            let root = NativeStage::new(root, CancellationToken::new());
+            let mut root = NativeStage::new(root, CancellationToken::new());
             let target = &prepared.target;
             let selected = self
                 .transfer_home(&target.account, target.place.as_ref(), None)
@@ -286,7 +299,23 @@ impl ConversationTransfer for ClaudeDriver {
             let host = selected.host.clone();
             let build = selected.build.clone();
             let native = prepared.native.clone();
+            let local = selected.local.clone();
             let home = run_on_blocking_thread(move || {
+                if let Some(history) = repair {
+                    root.repair(&prepared);
+                    if transform(
+                        &root,
+                        &history,
+                        prepared.target.clone(),
+                        &host,
+                        &local,
+                        build.clone(),
+                    )?
+                    .0 != prepared
+                    {
+                        return Err(invalid());
+                    }
+                }
                 prepared.publish(&root, &host, &build)?;
                 Ok(prepared.home)
             })

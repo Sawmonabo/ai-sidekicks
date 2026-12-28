@@ -193,13 +193,11 @@ impl SessionTransfers {
         }
         let id = op.plan.transfer_id;
         if matches!(reason, Retirement::Discard)
-            && op.phase == Phase::Checking
             && self
                 .forks
-                .activation_account(id)
+                .activation_started(id)
                 .await
                 .map_err(transfer_error)?
-                .is_some()
             && self.target_matches(&op.plan).await?
         {
             // A timeout, grant loss or discard cannot undo an installation in progress.

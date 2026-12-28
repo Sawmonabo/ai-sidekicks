@@ -58,6 +58,7 @@ use crate::transport::connection::CodexAppServerConnection;
 mod controls;
 mod edit;
 pub(crate) mod files;
+pub(crate) mod storage;
 
 /// Reads and changes each session's goal on its conversation.
 #[derive(Clone)]
@@ -769,8 +770,8 @@ fn new_goal_params(thread_id: String, goal_text: String) -> ThreadGoalSetParams 
 
 /// Goal state that permits a managed resume without a spontaneous turn.
 pub(crate) enum ResumeGoals {
-    /// The service can read goals and confirmed no active goal.
-    Inactive,
+    /// No active goal can start a turn through this resume.
+    Safe,
     /// This service cannot read goals. Keep them disabled on this request as well.
     Disabled,
 }
@@ -779,14 +780,19 @@ pub(crate) enum ResumeGoals {
 /// continue its active goal before a settings update could select this session's relay.
 /// Check while holding the conversation and payer. Only the person may pause a goal.
 pub(crate) async fn check_goal_before_resume(
+    service: &crate::service::supervisor::CodexService,
     connection: &CodexAppServerConnection,
     thread_id: &str,
 ) -> Result<ResumeGoals, CodexError> {
     match stored_goal(connection, thread_id).await? {
         StoredGoal::Enabled(Some(goal)) if goal.status == ThreadGoalStatus::Active => {
-            Err(CodexError::Driver(active_goal_refusal(&DESCRIPTOR)))
+            if storage::protected(service, connection, goal).await? {
+                Ok(ResumeGoals::Safe)
+            } else {
+                Err(CodexError::Driver(active_goal_refusal(&DESCRIPTOR)))
+            }
         }
-        StoredGoal::Enabled(_) => Ok(ResumeGoals::Inactive),
+        StoredGoal::Enabled(_) => Ok(ResumeGoals::Safe),
         StoredGoal::Disabled => Ok(ResumeGoals::Disabled),
     }
 }

@@ -1,7 +1,9 @@
 //! Project histories land in a new tree when files were selected. A chat keeps its files
 //! in a managed mount. Neither path accepts a target directory from the sender.
 
-use std::io;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::io::{self, Read as _, Write as _};
 use std::path::PathBuf;
 
 use sidekicks_contracts::place::Place;
@@ -14,6 +16,8 @@ use sidekicks_contracts::session::transfer::{SessionTransferMode, SessionTransfe
 use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::session_place::read_session_place;
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
+use sidekicks_workspace::git::process::GIT_OUTPUT_MAX_BYTES;
 use sidekicks_workspace::git::transfer::{self, PreparedWorkspace, WorkspacePayload};
 use sidekicks_workspace::repo::mount::service::new_repo_mount_id;
 use sidekicks_workspace::working_folder::SessionWorkingFolder;
@@ -25,7 +29,115 @@ use super::{SessionCreateError, SessionForks, TransferError, changed, files};
 // records this marker, after verification and before the first workspace reservation.
 const PREPARING: &str = "preparing-workspace";
 
+// Preserve the exact private installation receipts independently of the payload
+// generation. A peer may supply neither a checkpoint nor any of its filenames.
+type Checkpoint = BTreeMap<String, String>;
+
+fn checkpoint(root: &StoredTree, saved: Option<&Checkpoint>) -> Result<Checkpoint, TransferError> {
+    let mut current = Checkpoint::new();
+    for name in [
+        PREPARING,
+        transfer::WORKSPACE_RECEIPT,
+        transfer::LFS_RECEIPT,
+    ] {
+        match files::open(root, name) {
+            Ok(input) => {
+                let mut text = String::new();
+                input
+                    .take(GIT_OUTPUT_MAX_BYTES as u64 + 1)
+                    .read_to_string(&mut text)?;
+                if text.len() > GIT_OUTPUT_MAX_BYTES {
+                    return Err(files::too_large());
+                }
+                current.insert(name.to_owned(), text);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if let Some(text) = saved.and_then(|records| records.get(name)) {
+                    files::write_transfer_file(root, name, |file| {
+                        file.write_all(text.as_bytes())?;
+                        Ok(())
+                    })?;
+                    current.insert(name.to_owned(), text.clone());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    root.verify()?;
+    if saved.is_some_and(|expected| *expected != current) {
+        return Err(changed());
+    }
+    Ok(current)
+}
+
 impl SessionForks {
+    pub(super) async fn restore_checkpoint(
+        &self,
+        root: &StoredTree,
+        plan: &SessionTransferPlan,
+    ) -> Result<bool, TransferError> {
+        let id = plan.transfer_id;
+        let saved: Option<String> = self
+            .creation
+            .reads
+            .read(ReadLength::Long, move |db| {
+                Ok::<_, TransferError>(db.query_row(
+                    "SELECT workspace_receipt FROM session_transfer_blocks
+                 WHERE transfer_id=? AND number=0",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )?)
+            })
+            .await?;
+        let Some(saved) = saved else { return Ok(false) };
+        let owner = root.clone();
+        tokio::task::spawn_blocking(move || {
+            checkpoint(&owner, Some(&serde_json::from_str(&saved)?))?;
+            Ok(true)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    pub(super) async fn save_checkpoint(
+        &self,
+        root: &StoredTree,
+        plan: &SessionTransferPlan,
+    ) -> Result<(), TransferError> {
+        let owner = root.clone();
+        let files_selected = plan.project_id.is_none() || plan.files.is_some();
+        let encoded = tokio::task::spawn_blocking(move || {
+            let records = checkpoint(&owner, None)?;
+            if records.contains_key(PREPARING) != files_selected
+                || records.contains_key(transfer::WORKSPACE_RECEIPT) != files_selected
+                || (!files_selected && !records.is_empty())
+            {
+                return Err(changed());
+            }
+            Ok::<_, TransferError>(serde_json::to_string(&records)?)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        self.creation
+            .writer
+            .write(vec![WriteStatement {
+                sql: Cow::Borrowed(
+                    "UPDATE session_transfer_blocks SET workspace_receipt=?1
+                 WHERE transfer_id=?2 AND number=0 AND workspace_receipt IS NULL
+                   AND EXISTS (SELECT 1 FROM session_transfers WHERE id=?2
+                       AND incoming=1 AND phase IN ('sending','checking'))",
+                ),
+                bindings: StatementBindings::Positional(vec![
+                    encoded.into(),
+                    plan.transfer_id.to_string().into(),
+                ]),
+                expected_row_count: Some(1),
+            }])
+            .await
+            .map_err(SessionCreateError::from)?;
+        Ok(())
+    }
+
     /// A returning chat keeps its place. A new chat uses the installed provider's preference.
     /// A failed lookup leaves the choice unconfirmed.
     pub async fn transfer_chat_place(

@@ -83,7 +83,9 @@ pub(super) fn keep(
     payload.check()?;
     let name = Path::new(digest.as_str());
     if open(payload.path(), name)?.is_none() {
-        from.source(source)?.clone_or_copy(
+        let input = from.source(source)?;
+        let _pending = payload.reserve(input.facts().size.saturating_add(4096))?;
+        input.check_stream(&|| payload.check()).clone_or_copy(
             to,
             &payload.path().join(name),
             CopyPolicy::Private,
@@ -140,6 +142,7 @@ pub(super) async fn write(
         owner.check()?;
         let root = owner.path();
         let held = HeldFolder::open(root)?;
+        let _pending = owner.reserve(bytes.len() as u64 + 4096)?;
         let mut file = create_new_file(&root.join(name), 0o600)?;
         for chunk in bytes.chunks(1024 * 1024) {
             super::payload::canceled(&owner.cancel)?;

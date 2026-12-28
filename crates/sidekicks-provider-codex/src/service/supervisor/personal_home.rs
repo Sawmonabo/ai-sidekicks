@@ -26,6 +26,7 @@ pub(super) struct PersonalSettings {
     folder: Option<PathBuf>,
     files: Option<Arc<FileGeneration>>,
     restrictions: LaunchRestrictions,
+    sqlite: Option<crate::service::sqlite::Launch>,
     destination: Option<sidekicks_platforms::DirectoryIdentity>,
     launch: Option<u64>,
     login: LoginPrivacy,
@@ -145,6 +146,16 @@ impl CodexService {
         launch.launch = Some(ticket);
         launch.restrictions = settings.restrictions;
         launch.destination = settings.destination;
+    }
+
+    /// A start selects exactly one child or one retained process for this ticket.
+    pub(super) fn remember_sqlite(&self, selected: Option<crate::service::sqlite::Launch>) {
+        lock(&self.launch_personal_home).sqlite = selected;
+    }
+
+    /// Database selection of the serving process, fixed across redials.
+    pub(crate) fn sqlite_launch(&self) -> Option<crate::service::sqlite::Launch> {
+        lock(&self.launch_personal_home).sqlite.clone()
     }
 
     /// The guest login and managed directory selected together for this launch.

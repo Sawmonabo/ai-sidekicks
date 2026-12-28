@@ -85,6 +85,7 @@ pub struct PreparedHistory {
     /// The destination used to recheck placement on activation.
     pub target: NativeTarget,
     directory: DirectoryIdentity,
+    identities: Vec<Uuid>,
     files: Vec<Publication>,
     /// The local version reading to persist with the new leg.
     pub spawned_version: SpawnedVersionBindingCarriers,
@@ -130,6 +131,7 @@ pub trait ConversationTransfer: Send + Sync {
         prepared: PreparedHistory,
         root: StoredTree,
         payer: ProviderAccountId,
+        repair: Option<NativeHistory>,
     ) -> BoxFuture<'_, Result<PlacedPath, DriverError>>;
 }
 
@@ -153,12 +155,23 @@ impl NativeGuard {
 pub struct NativeStage {
     tree: StoredTree,
     cancel: CancellationToken,
+    repair: Option<PreparedHistory>,
 }
 
 impl NativeStage {
     /// Bind a driver operation to its verified store selection and caller cancellation.
     pub fn new(tree: StoredTree, cancel: CancellationToken) -> Self {
-        Self { tree, cancel }
+        Self {
+            tree,
+            cancel,
+            repair: None,
+        }
+    }
+
+    /// Reconstruct only an interrupted installation selected by a durable local receipt.
+    /// Every regenerated publication must match its original relative path and digest.
+    pub fn repair(&mut self, expected: &PreparedHistory) {
+        self.repair = Some(expected.clone());
     }
 
     /// Check cancellation without walking the filesystem on each record.
@@ -275,7 +288,17 @@ impl NativeTarget {
         }
         let name = Path::new("native-identities");
         let folder = root.tree.held()?;
-        if folder.open_isolated_file(root.path()?, name)?.is_none() {
+        if let Some(expected) = &root.repair {
+            if expected.identities.len() != count {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            write_once(root, name, |writer| {
+                for id in &expected.identities {
+                    writer.write_all(id.as_bytes())?;
+                }
+                Ok(())
+            })?;
+        } else if folder.open_isolated_file(root.path()?, name)?.is_none() {
             write_once(root, name, |writer| {
                 for _ in 0..count {
                     writer.write_all(mint_uuid_v7().as_bytes())?;
@@ -310,7 +333,7 @@ impl PreparedHistory {
     pub fn new(
         target: NativeTarget,
         home: &Path,
-        native: Uuid,
+        identities: Vec<Uuid>,
         build: SpawnedVersionBindingCarriers,
         metadata: Map<String, Value>,
     ) -> io::Result<Self> {
@@ -324,7 +347,11 @@ impl PreparedHistory {
             spawned_version: build,
             target,
             home,
-            native: native.to_string(),
+            native: identities
+                .first()
+                .ok_or(io::ErrorKind::InvalidInput)?
+                .to_string(),
+            identities,
             runtime_metadata: metadata,
             directory,
             files: Vec::new(),
@@ -368,14 +395,43 @@ impl PreparedHistory {
         target
             .folder(&home)?
             .require_identity(&home, self.directory)?;
-        if target.source_if_present(&home.join(&relative))?.is_some() {
-            return Err(io::ErrorKind::AlreadyExists.into());
+        let expected = root
+            .repair
+            .as_ref()
+            .map(|receipt| {
+                receipt
+                    .files
+                    .get(self.files.len())
+                    .ok_or(io::ErrorKind::InvalidData)
+            })
+            .transpose()?;
+        let output = home.join(&relative);
+        if let Some(receipt) = &root.repair
+            && (self.target != receipt.target
+                || self.directory != receipt.directory
+                || self.home != receipt.home
+                || self.spawned_version != receipt.spawned_version)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if expected.is_some_and(|file| file.relative != relative) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if target.source_if_present(&output)?.is_some() {
+            let installed = expected.ok_or(io::ErrorKind::AlreadyExists)?;
+            if NativeFile::open(&home, &output)?.digest(root)? != installed.digest {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
         }
         let name = self.prepared_name(self.files.len());
         write_once(root, &name, write)?;
         let path = root.path()?.join(name);
         let digest = NativeFile::open(root.path()?, &path)?.digest(root)?;
-        self.files.push(Publication { relative, digest });
+        let publication = Publication { relative, digest };
+        if expected.is_some_and(|expected| *expected != publication) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.files.push(publication);
         Ok(path)
     }
 
@@ -621,11 +677,12 @@ fn write_once(
         stage_root.path()?;
         return current.verify();
     }
+    let _entry = stage_root.tree.reserve_capture(4096)?;
     let mut stage = HeldTemporary::create_private(parent, root, || {
         PathBuf::from(format!(".native-{}", mint_uuid_v7()))
     })
     .map_err(io::Error::other)?;
-    let mut output = BufWriter::new(stage.file());
+    let mut output = BufWriter::new(stage_root.tree.capture_writer(stage.file()));
     write(&mut write_while(&mut output, check))?;
     output.flush()?;
     drop(output);

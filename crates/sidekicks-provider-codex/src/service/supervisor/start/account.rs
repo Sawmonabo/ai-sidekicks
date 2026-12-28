@@ -376,6 +376,9 @@ async fn settle_account_records(
         .filter(|prior| prior.record.personal_home_key.as_ref() != Some(&personal))
         .map(|prior| prior.record.process.clone())
         .collect();
+    if let Some((index, _)) = &joined {
+        service.remember_sqlite(running[*index].record.sqlite.clone());
+    }
     let (join, drained) = join_one_drain_others(service, running, joined).await?;
     let mut holds_own_socket = false;
     for prior in drained {

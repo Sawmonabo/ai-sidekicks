@@ -19,6 +19,11 @@ pub(super) struct Restrictions {
 
 impl Restrictions {
     pub(super) fn include(&mut self, meta: &Value, scope: &AccountScope) -> io::Result<()> {
+        for field in ["creator_user_id", "creator_account_id"] {
+            if !meta[field].is_null() && meta[field].as_str().is_none_or(str::is_empty) {
+                return Err(denied());
+            }
+        }
         if meta["account_scoped"].is_null() || meta["account_scoped"] == false {
             return Ok(());
         }
@@ -54,12 +59,16 @@ impl Restrictions {
         ] {
             if let Some(saved) = saved {
                 let value = current.as_deref().ok_or_else(denied)?;
-                if !self.scoped || digest(value) != *saved {
+                if !self.scoped
+                    || digest(value) != *saved
+                    || !meta[field].is_null() && meta[field] != value
+                {
                     return Err(denied());
                 }
                 meta[field] = json!(value);
             }
         }
+        Restrictions::default().include(meta, scope)?;
         Ok(())
     }
 }

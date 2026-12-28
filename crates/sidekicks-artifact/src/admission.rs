@@ -12,7 +12,7 @@ use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 #[cfg(test)]
 use sidekicks_std::pause_point::PausePoint;
-use sidekicks_store::data_folder::removal::StoredTree;
+use sidekicks_store::data_folder::removal::{CaptureSpace, StoredTree};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::writer::repack::VolumeFreeBytesReader;
 use tokio::io::AsyncWriteExt as _;
@@ -24,6 +24,27 @@ use crate::refusals::{ArtifactError, artifact_too_large_for_volume, ingest_capac
 // Each open upload's room yet to write, shared with the guard that releases it.
 type OpenUploads = Arc<Mutex<Vec<Arc<AtomicU64>>>>;
 
+// Capture runs on blocking workers, including within the source's read snapshot.
+// Give those workers the remaining headroom of the most recent admission. A new
+// volume reading must also deduct every write that could have raced that reading.
+#[derive(Default)]
+struct Captures {
+    available: u64,
+    pending: u64,
+    since_read: u64,
+}
+
+struct CaptureWrite {
+    ledger: Arc<Mutex<Captures>>,
+    bytes: u64,
+}
+
+impl Drop for CaptureWrite {
+    fn drop(&mut self) {
+        lock(&self.ledger).pending -= self.bytes;
+    }
+}
+
 /// The admission ledger over every open upload a client sent.
 pub struct UploadAdmission {
     pub(crate) spool: StoredTree,
@@ -31,6 +52,7 @@ pub struct UploadAdmission {
     pub(crate) spool_work: TaskTracker,
     read_volume_free_bytes: VolumeFreeBytesReader,
     ledger: KeyedLock<()>,
+    captures: Arc<Mutex<Captures>>,
     open_uploads: OpenUploads,
     transfers: Option<Arc<DatabaseReadPool>>,
     /// Where a test holds an admission between reading the open uploads and installing its own.
@@ -54,6 +76,7 @@ impl UploadAdmission {
             spool_work: TaskTracker::new(),
             read_volume_free_bytes,
             ledger: KeyedLock::new(),
+            captures: Arc::default(),
             open_uploads: Arc::default(),
             transfers: None,
             #[cfg(test)]
@@ -73,6 +96,25 @@ impl UploadAdmission {
         let hold = self.ledger.acquire(()).await;
         self.check_room(bytes, None, false).await?;
         Ok(hold)
+    }
+
+    /// Charge actual source bytes against unpromised room, without keeping the
+    /// admission lock across a Git call, a provider read or an attachment copy.
+    pub fn capture_space(&self) -> CaptureSpace {
+        let ledger = Arc::clone(&self.captures);
+        Arc::new(move |bytes| {
+            let mut space = lock(&ledger);
+            space.available = space
+                .available
+                .checked_sub(bytes)
+                .ok_or(std::io::ErrorKind::StorageFull)?;
+            space.pending += bytes;
+            space.since_read += bytes;
+            Ok(Box::new(CaptureWrite {
+                ledger: Arc::clone(&ledger),
+                bytes,
+            }))
+        })
     }
 
     async fn transfer_reservations(&self) -> Result<u64, ArtifactError> {
@@ -168,6 +210,11 @@ impl UploadAdmission {
             (open_uploads.len(), reserved_bytes)
         };
         let reserved_bytes = reserved_bytes.saturating_add(self.transfer_reservations().await?);
+        let pending = {
+            let mut space = lock(&self.captures);
+            space.since_read = 0;
+            space.pending
+        };
         let spool = self.spool.clone();
         let read_volume_free_bytes = self.read_volume_free_bytes;
         let available_bytes = tokio::task::spawn_blocking(move || {
@@ -175,17 +222,24 @@ impl UploadAdmission {
             read_volume_free_bytes(spool.path())
         })
         .await??;
+        #[cfg(test)]
+        self.pause.pass().await;
+        let mut space = lock(&self.captures);
+        let room = available_bytes.checked_sub(
+            reserved_bytes
+                .saturating_add(pending)
+                .saturating_add(space.since_read),
+        );
+        space.available = room.unwrap_or_default();
         if declared_size_bytes > available_bytes {
             return Err(artifact_too_large_for_volume(file_name, available_bytes).into());
         }
-        #[cfg(test)]
-        self.pause.pass().await;
-        let has_room = available_bytes
-            .checked_sub(reserved_bytes)
-            .is_some_and(|room| declared_size_bytes <= room);
-        if (is_new && open_count >= MAX_ACTIVE_INGEST_STREAMS) || !has_room {
+        if (is_new && open_count >= MAX_ACTIVE_INGEST_STREAMS)
+            || room.is_none_or(|room| declared_size_bytes > room)
+        {
             return Err(ingest_capacity_exhausted().into());
         }
+        space.available -= declared_size_bytes;
         Ok(())
     }
 

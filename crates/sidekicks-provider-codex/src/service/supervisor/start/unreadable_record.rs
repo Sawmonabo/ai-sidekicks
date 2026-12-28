@@ -65,6 +65,7 @@ pub(super) async fn settle_unreadable_record(
         process,
         personal_home_key: None,
         restrictions: Default::default(),
+        sqlite: None,
         home_socket: remnant
             .home_socket
             .unwrap_or_else(|| home_socket.to_owned()),

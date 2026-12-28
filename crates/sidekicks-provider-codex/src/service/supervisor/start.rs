@@ -660,6 +660,7 @@ async fn compose_launch(
     ));
     service.check_personal_home()?;
     service.set_native_command(Some(command));
+    service.remember_sqlite(Some(crate::service::sqlite::Launch::of(&launch)));
     Ok(ServiceLaunch {
         process: launch,
         telemetry: switches.launch,

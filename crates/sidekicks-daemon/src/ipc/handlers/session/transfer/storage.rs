@@ -3,6 +3,7 @@
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use sidekicks_artifact::admission::transfer_space;
 use sidekicks_contracts::release_manifest::Sha256Hex;
@@ -112,16 +113,6 @@ impl SessionTransfers {
                 absence = Some(missing);
                 // The durable reservation still includes publication, inventory and missing
                 // bytes. Only the previously verified bytes need to be reclaimed.
-                if op.phase == Phase::Checking
-                    && self
-                        .forks
-                        .activation_account(id)
-                        .await
-                        .map_err(super::transfer_error)?
-                        .is_some()
-                {
-                    return Err(changed());
-                }
                 let mut reset = statement(
                     "UPDATE session_transfer_blocks SET verified=0,verified_bytes=0
                  WHERE transfer_id=?",
@@ -148,9 +139,38 @@ impl SessionTransfers {
             .await
             .map_err(internal)?;
         let folder = self.data_folder.clone();
+        // A single parent entry can be lost for many operations. Preserve that proof
+        // for every existing generation before any sibling recreates the parent.
+        // The admission ledger serializes this check with all run allocations.
+        let owner = folder.clone();
+        let parent = tokio::task::spawn_blocking(move || {
+            owner.select(&owner.path().join(TRANSFERS_FOLDER_NAME))
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+        if !parent.is_present() {
+            let mut record = statement(
+                "UPDATE session_transfers SET lost_generation=json_extract(storage,'$.generation')
+                 WHERE storage IS NOT NULL AND lost_generation IS NULL",
+                vec![],
+            );
+            record.expected_row_count = None;
+            self.writer.write(vec![record]).await.map_err(internal)?;
+        }
         let generation = UuidTextForm::from(mint_uuid_v7());
         let path = attempt(folder.path(), id, generation);
-        let tree = folder.create_run(path).await.map_err(internal)?;
+        let tree = tokio::task::spawn_blocking(move || {
+            let parent = if parent.is_present() {
+                parent
+            } else {
+                parent.recreate()?
+            };
+            parent.create_private_child(path.file_name().ok_or(io::ErrorKind::InvalidInput)?)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
         let selected = tree.clone();
         let save = async {
             let identity = tokio::task::spawn_blocking(move || {
@@ -170,7 +190,7 @@ impl SessionTransfers {
             };
             let encoded = serde_json::to_string(&storage).map_err(internal)?;
             writes.push(statement(
-                "UPDATE session_transfers SET storage=?, verified=0,
+                "UPDATE session_transfers SET storage=?, lost_generation=NULL, verified=0,
                     phase=CASE WHEN incoming=1 THEN 'sending' ELSE 'preparing' END
                  WHERE id=? AND storage IS ? AND
                     ((incoming=0 AND phase='preparing') OR
@@ -195,7 +215,11 @@ impl SessionTransfers {
                 .map_err(internal)?;
             return Err(error);
         }
-        Ok(tree)
+        if op.incoming {
+            Ok(tree)
+        } else {
+            Ok(tree.with_capture_space(self.admission.capture_space()))
+        }
     }
 
     pub(super) async fn selected(
@@ -204,9 +228,36 @@ impl SessionTransfers {
         storage: TransferStorage,
     ) -> Result<StoredTree, HandlerError> {
         let folder = self.data_folder.clone();
+        let generation = storage.generation;
+        let (selected, identity) = tokio::task::spawn_blocking(move || {
+            let selected = folder.select(&attempt(folder.path(), id, generation))?;
+            if selected.is_present() {
+                selected.require_recorded_tree(&storage.identity)?;
+            }
+            Ok::<_, io::Error>((selected, storage.identity))
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+        if selected.is_present() {
+            return Ok(selected);
+        }
+        let lost = self
+            .read(move |db| {
+                Ok(db.query_row(
+                    "SELECT lost_generation IS ? FROM session_transfers WHERE id=?",
+                    [generation.text().as_str(), &id.to_string()],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .await?;
         tokio::task::spawn_blocking(move || {
-            let selected = folder.select(&attempt(folder.path(), id, storage.generation))?;
-            selected.require_recorded_tree(&storage.identity)?;
+            if lost {
+                // Still require the original data root. Never accept a divergent occupant.
+                selected.require_run(&identity)?;
+            } else {
+                selected.require_recorded_tree(&identity)?;
+            }
             Ok::<_, io::Error>(selected)
         })
         .await
@@ -225,7 +276,13 @@ impl SessionTransfers {
             // Never silently recapture a source after its immutable selection was sent.
             return Err(changed());
         }
-        Ok(root)
+        if op.incoming {
+            Ok(root)
+        } else {
+            // Replaying a frozen source is a comparison only. A missing record
+            // may not be replaced with a fresh, unverified capture.
+            Ok(root.with_capture_space(Arc::new(|_| Err(io::ErrorKind::NotFound.into()))))
+        }
     }
 
     pub(super) async fn clear(&self, op: &Operation) -> Result<(), HandlerError> {

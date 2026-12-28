@@ -68,25 +68,35 @@ enum Installation {
 }
 
 impl SessionForks {
-    /// Read the account whose native installation may already have started. Fail if the
-    /// accepted inventory is missing or its activation receipt cannot be checked.
-    pub async fn activation_account(
-        &self,
-        id: SessionTransferId,
-    ) -> Result<Option<ProviderAccountId>, TransferError> {
+    /// A partial inventory may lack page zero. Once checking, the accepted first
+    /// page must exist even if an interruption lost the private storage directory.
+    pub async fn activation_started(&self, id: SessionTransferId) -> Result<bool, TransferError> {
         self.creation
             .reads
             .read(ReadLength::Short, move |db| {
                 Ok(db.query_row(
-                    "SELECT activation_account FROM session_transfer_blocks
+                    "SELECT b.activation_receipt IS NOT NULL FROM session_transfers t
+                 LEFT JOIN session_transfer_blocks b ON b.transfer_id=t.id AND b.number=0
+                 WHERE t.id=? AND t.incoming=1 AND (b.number=0 OR t.phase='sending')",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+    }
+
+    async fn activation_receipt(
+        &self,
+        id: SessionTransferId,
+    ) -> Result<Option<PreparedHistory>, TransferError> {
+        self.creation
+            .reads
+            .read(ReadLength::Long, move |db| {
+                Ok(db.query_row(
+                    "SELECT activation_receipt FROM session_transfer_blocks
                  WHERE transfer_id=? AND number=0",
                     [id.to_string()],
-                    |row| {
-                        optional_text_column(row, 0, |text| {
-                            ProviderAccountId::new(text)
-                                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
-                        })
-                    },
+                    |row| optional_text_column(row, 0, |text| serde_json::from_str(&text)),
                 )?)
             })
             .await
@@ -98,11 +108,15 @@ impl SessionForks {
         capture: &mut Capture,
         workspace: &PreparedWorkspace,
         account: &ProviderAccountId,
-        started: bool,
+        installing: Option<PreparedHistory>,
         cancel: &CancellationToken,
     ) -> Result<Option<PreparedHistory>, TransferError> {
         let Some(history) = capture.native.take() else {
-            return Ok(None);
+            return if installing.is_some() {
+                Err(changed())
+            } else {
+                Ok(None)
+            };
         };
         let target = NativeTarget {
             account: account.clone(),
@@ -132,8 +146,11 @@ impl SessionForks {
         {
             return Err(changed());
         }
-        if started {
-            return previous.map(Some).ok_or_else(changed);
+        if let Some(saved) = installing {
+            if saved.target != target || previous.is_some_and(|local| local != saved) {
+                return Err(changed());
+            }
+            return Ok(Some(saved));
         }
         let driver = self.creation.providers.lookup(&capture.plan.provider)?;
         let reader = driver.conversation_reader().ok_or_else(no_store)?;
@@ -191,7 +208,10 @@ impl SessionForks {
         cancel: &CancellationToken,
     ) -> Result<Installation, TransferError> {
         check_cancel(cancel)?;
-        let installing = self.activation_account(plan.transfer_id).await?;
+        let installing = self.activation_receipt(plan.transfer_id).await?;
+        let installed_account = installing
+            .as_ref()
+            .map(|receipt| receipt.target.account.clone());
         let started = installing.is_some();
         if started && !activate {
             return Err(changed());
@@ -249,7 +269,7 @@ impl SessionForks {
                 };
                 // Retry any native effect on the home that received it. The next
                 // live turn still follows the account selected at publication.
-                let native_account = if let Some(account) = installing {
+                let native_account = if let Some(account) = installed_account {
                     if !selected.follow_current && account != selected.account_id {
                         return Err(changed());
                     }
@@ -266,9 +286,13 @@ impl SessionForks {
             .await?;
         let _chat = (capture.shape == SessionShape::Chat)
             .then(|| ChatBeingCreated::enter(&self.creation.chats_being_created, session));
+        let checked = self.restore_checkpoint(root, plan).await?;
         let (mount, workspace) = self
             .destination_workspace(root, plan, session, cancel)
             .await?;
+        if !checked {
+            self.save_checkpoint(root, plan).await?;
+        }
         if previous
             .as_ref()
             .is_some_and(|(place, _)| place != &workspace.place)
@@ -301,13 +325,18 @@ impl SessionForks {
             .is_some_and(|health| health.state == ProviderAccountHealthState::Authenticated);
         let permission =
             SessionPermission::starting(starting.requested_level, starting.level, authenticated);
+        let repair = if started {
+            capture.native.clone()
+        } else {
+            None
+        };
         let prepared = self
             .native_destination(
                 root,
                 &mut capture,
                 &workspace,
                 &native_account,
-                started,
+                installing,
                 cancel,
             )
             .await?;
@@ -529,17 +558,21 @@ impl SessionForks {
             if !started {
                 // Intent must survive loss of the entire staging directory. Only the
                 // publication transaction below can establish session ownership.
+                let encoded = serde_json::to_string(&native)?;
+                if encoded.len() > sidekicks_store::database::writer::history::METADATA_BYTES {
+                    return Err(files::too_large());
+                }
                 self.creation
                     .writer
                     .write(vec![WriteStatement {
                         sql: Cow::Borrowed(
-                            "UPDATE session_transfer_blocks SET activation_account=?1
-                         WHERE transfer_id=?2 AND number=0 AND activation_account IS NULL
+                            "UPDATE session_transfer_blocks SET activation_receipt=?1
+                         WHERE transfer_id=?2 AND number=0 AND activation_receipt IS NULL
                            AND EXISTS (SELECT 1 FROM session_transfers WHERE id=?2
                               AND incoming=1 AND phase='checking')",
                         ),
                         bindings: StatementBindings::Positional(vec![
-                            native_account.as_str().to_owned().into(),
+                            encoded.into(),
                             plan.transfer_id.to_string().into(),
                         ]),
                         expected_row_count: Some(1),
@@ -548,7 +581,7 @@ impl SessionForks {
                     .map_err(SessionCreateError::from)?;
             }
             if reader
-                .activate(native, directory, payer.account_id.clone())
+                .activate(native, directory, payer.account_id.clone(), repair)
                 .await?
                 != home
             {

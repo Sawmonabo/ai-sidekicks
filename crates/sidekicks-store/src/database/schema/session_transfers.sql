@@ -19,6 +19,8 @@ CREATE TABLE session_transfers (
   retry                   INTEGER NOT NULL DEFAULT 0 CHECK(retry IN (0, 1)),
   reason                  TEXT,
   storage                 TEXT CHECK(storage IS NULL OR json_valid(storage)),
+  -- Existing run whose shared parent was proved absent before sibling allocation.
+  lost_generation         TEXT,
   discard_pending         INTEGER NOT NULL DEFAULT 0 CHECK(discard_pending IN (0, 1)),
   CHECK((session_id = destination_session_id) = (mode = 'move'))
 ) STRICT;

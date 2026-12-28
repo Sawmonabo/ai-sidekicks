@@ -251,7 +251,7 @@ impl CodexSessionRecord {
         // Leave an active goal loaded so the person can still pause it. The
         // resume checks again once Codex has actually released the conversation.
         let _payer = call.hold()?;
-        crate::goals::check_goal_before_resume(&connection, &self.thread_id).await?;
+        crate::goals::check_goal_before_resume(&self.service, &connection, &self.thread_id).await?;
         call.check()?;
         check_owner(&self.service, &self.inbound, &self.thread_id, &settings)?;
         let started = tokio::time::Instant::now();

@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::HeldTemporary;
-use sidekicks_store::data_folder::removal::StoredTree;
+use sidekicks_store::data_folder::removal::{CaptureWriter, StoredTree};
 use sidekicks_store::database::writer::history::METADATA_BYTES;
 
 use super::TransferError;
@@ -45,7 +45,11 @@ pub(super) fn write(
     value: &impl Serialize,
 ) -> Result<(), TransferError> {
     write_transfer_file(root, name, |file| {
-        serde_json::to_writer(file, value)?;
+        serde_json::to_writer(&mut *file, value)?;
+        file.flush()?;
+        if file.get_ref().metadata()?.len() > METADATA_BYTES as u64 {
+            return Err(too_large());
+        }
         Ok(())
     })
 }
@@ -55,13 +59,14 @@ pub(super) fn write(
 pub fn write_transfer_file<T>(
     root: &StoredTree,
     name: &str,
-    write: impl FnOnce(&mut BufWriter<&File>) -> Result<T, TransferError>,
+    write: impl FnOnce(&mut BufWriter<CaptureWriter<'_>>) -> Result<T, TransferError>,
 ) -> Result<T, TransferError> {
     let held = root.held()?;
+    let _entry = root.reserve_capture(4096)?;
     let mut stage =
         HeldTemporary::create_private(held, root.path(), || mint_uuid_v7().to_string().into())
             .map_err(io::Error::other)?;
-    let mut file = BufWriter::new(stage.file());
+    let mut file = BufWriter::new(root.capture_writer(stage.file()));
     let result = write(&mut file)?;
     file.flush()?;
     drop(file);
@@ -77,18 +82,9 @@ pub(super) async fn private_folder(
     name: &'static str,
 ) -> io::Result<StoredTree> {
     let owner = root.clone();
-    tokio::task::spawn_blocking(move || {
-        let path = owner.path().join(name);
-        let folder = owner
-            .held()?
-            .create_held_private_child(owner.path(), name.as_ref())?;
-        let selected = owner.descendant(&path)?;
-        folder.require_named_entry(&path)?;
-        owner.held()?.flush(owner.path())?;
-        Ok(selected)
-    })
-    .await
-    .map_err(io::Error::other)?
+    tokio::task::spawn_blocking(move || owner.create_private_child(name.as_ref()))
+        .await
+        .map_err(io::Error::other)?
 }
 
 pub(super) async fn marked(root: &StoredTree, name: &'static str) -> Result<bool, TransferError> {

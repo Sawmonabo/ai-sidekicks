@@ -30,10 +30,11 @@ use uuid::Uuid;
 use super::record::{RecordedItems, visit_turns};
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{THREAD_LIST_METHOD, THREAD_READ_METHOD, ThreadReadParams};
-use crate::auth_status::history_scope;
+use crate::auth_status::{AccountScope, history_scope};
 use crate::delivery::rows::item_type;
 use crate::lifecycle::{CodexDriver, internal};
 use crate::service::home::{CodexConversationHome, CodexHomeKind};
+use crate::service::sqlite;
 use crate::service::supervisor::CodexService;
 use crate::session::establishment::mcp_read::CodexCall;
 use crate::thread::ancestry::{CodexInternalThread, ThreadListing, read_thread_list_page};
@@ -42,8 +43,8 @@ use crate::thread::view::{
 };
 use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors};
 
-mod database;
 mod goals;
+mod graph;
 mod images;
 mod references;
 mod rollout;
@@ -55,9 +56,22 @@ mod writers;
 struct Thread {
     id: Uuid,
     parent: Option<Uuid>,
+    status: Option<graph::Status>,
+    archived_at: Option<i64>,
     replay: String,
     #[serde(skip)]
+    creator: graph::Creator,
+    #[serde(skip)]
     goal: Option<goals::Goal>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Proof {
+    turns: String,
+    goal: Option<goals::Goal>,
+    parent: Option<String>,
+    status: Option<graph::Status>,
+    archived_at: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -116,7 +130,7 @@ impl ConversationTransfer for CodexDriver {
             let payer = call.hold()?;
             let build = build(&service)?;
             let scope = history_scope(&connection).await?;
-            let database = goals::home(self, &service, &connection).await?;
+            let database = sqlite::home(&service, &connection).await?;
             let files = threads(
                 &connection,
                 original,
@@ -186,39 +200,13 @@ impl ConversationTransfer for CodexDriver {
             let scope = history_scope(&connection).await?;
             let home = service.home().codex_home.clone();
             let guest = &service.dependencies().guest;
-            let database = goals::home(self, &service, &connection).await?;
+            let database = sqlite::home(&service, &connection).await?;
             let folder = self.registry.capability_folder(guest.as_deref()).await?;
             let (prepared, folder, root) = run_on_blocking_thread(move || {
-                let files = history
-                    .records
-                    .iter()
-                    .map(|record| serde_json::from_str::<Thread>(record))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let tree: BTreeMap<_, _> = files
-                    .iter()
-                    .map(|thread| (thread.id, thread.parent))
-                    .collect();
-                if tree.len() != files.len() || files[0].id != history.original {
-                    return Err(invalid());
-                }
-                check_tree(history.original, &tree)?;
-                let branches = rollout::branch_count(&root, files.len())?;
-                let ids = NativeTarget::identities(&root, files.len() + branches)?;
-                let mut metadata = Map::new();
-                conversation.keep_in(&mut metadata);
-                let mut prepared = PreparedHistory::new(target, &home, ids[0], build, metadata)?;
-                for (thread, id) in files.iter().zip(&ids) {
-                    if thread.replay.len() != 64
-                        || !thread.replay.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    {
-                        return Err(invalid());
-                    }
-                    prepared
-                        .references
-                        .insert(thread.id.to_string(), id.to_string());
-                }
-                rollout::prepare(&root, &files, &ids, &scope, &mut prepared)?;
+                let prepared =
+                    transform(&root, &history, target, &home, build, conversation, &scope)?;
                 goals::publish(&root, &database, &prepared, false)?;
+                graph::publish(&root, &database, &prepared, false)?;
                 prepared.preview(&root, &folder)?;
                 Ok((prepared, folder, root))
             })
@@ -258,9 +246,10 @@ impl ConversationTransfer for CodexDriver {
         prepared: PreparedHistory,
         root: StoredTree,
         payer: ProviderAccountId,
+        repair: Option<NativeHistory>,
     ) -> BoxFuture<'_, Result<PlacedPath, DriverError>> {
         Box::pin(async move {
-            let root = NativeStage::new(root, CancellationToken::new());
+            let mut root = NativeStage::new(root, CancellationToken::new());
             let conversation = CodexConversationHome::checked(&prepared.runtime_metadata)?;
             let service = self
                 .history_service(&payer, prepared.target.place.as_ref(), conversation)
@@ -271,26 +260,89 @@ impl ConversationTransfer for CodexDriver {
             let build = build(&service)?;
             let scope = history_scope(&connection).await?;
             let home = service.home().codex_home.clone();
-            let database = goals::home(self, &service, &connection).await?;
-            let (prepared, root, _locks) = run_on_blocking_thread(move || {
+            let database = sqlite::home(&service, &connection).await?;
+            let (prepared, root, database, _locks) = run_on_blocking_thread(move || {
                 let ids = prepared
                     .replay
                     .keys()
                     .map(|id| Uuid::try_parse(id).map_err(io::Error::other))
                     .collect::<io::Result<Vec<_>>>()?;
                 let locks = writers::acquire(&home, ids)?;
+                if let Some(history) = repair {
+                    root.repair(&prepared);
+                    if transform(
+                        &root,
+                        &history,
+                        prepared.target.clone(),
+                        &home,
+                        build.clone(),
+                        conversation,
+                        &scope,
+                    )? != prepared
+                    {
+                        return Err(invalid());
+                    }
+                }
                 rollout::check_owner(&root, &prepared, &scope)?;
                 prepared.publish(&root, &home, &build)?;
+                graph::publish(&root, &database, &prepared, true)?;
                 goals::publish(&root, &database, &prepared, true)?;
-                Ok((prepared, root, locks))
+                Ok((prepared, root, database, locks))
             })
             .await
             .map_err(internal)?;
             verify_replay(&service, &connection, &prepared, &root, true).await?;
+            let home = run_on_blocking_thread(move || {
+                graph::verify(&database, &prepared)?;
+                Ok(prepared.home)
+            })
+            .await
+            .map_err(internal)?;
             call.check()?;
-            Ok(prepared.home)
+            Ok(home)
         })
     }
+}
+
+fn transform(
+    root: &NativeStage,
+    history: &NativeHistory,
+    target: NativeTarget,
+    home: &std::path::Path,
+    build: SpawnedVersionBindingCarriers,
+    conversation: CodexConversationHome,
+    scope: &AccountScope,
+) -> io::Result<PreparedHistory> {
+    history.check(&DESCRIPTOR.provider_id(), &build)?;
+    let files = history
+        .records
+        .iter()
+        .map(|record| serde_json::from_str::<Thread>(record))
+        .collect::<Result<Vec<_>, _>>()?;
+    let tree: BTreeMap<_, _> = files
+        .iter()
+        .map(|thread| (thread.id, thread.parent))
+        .collect();
+    if tree.len() != files.len() || files[0].id != history.original {
+        return Err(invalid());
+    }
+    check_tree(history.original, &tree)?;
+    let branches = rollout::branch_count(root, files.len())?;
+    let ids = NativeTarget::identities(root, files.len() + branches)?;
+    let mut metadata = Map::new();
+    conversation.keep_in(&mut metadata);
+    let mut prepared = PreparedHistory::new(target, home, ids.clone(), build, metadata)?;
+    for (thread, id) in files.iter().zip(&ids) {
+        if thread.replay.len() != 64 || !thread.replay.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(invalid());
+        }
+        prepared
+            .references
+            .insert(thread.id.to_string(), id.to_string());
+    }
+    rollout::prepare(root, &files, &ids, scope, &mut prepared)?;
+    Ok(prepared)
 }
 
 async fn verify_replay(
@@ -313,17 +365,17 @@ async fn verify_replay(
         )
         .await?;
         let key = Uuid::try_parse(id).map_err(internal)?;
-        let proof: goals::Proof = serde_json::from_str(proof).map_err(internal)?;
+        let proof: Proof = serde_json::from_str(proof).map_err(internal)?;
         if path
             != service
                 .home()
                 .codex_home
-                .join(rollout::relative(key).map_err(internal)?)
+                .join(rollout::relative(key, proof.archived_at.is_some()).map_err(internal)?)
             || proof.turns != replay(connection, id, root).await?
         {
             return Err(internal(invalid()));
         }
-        if activated && proof.goal.is_some() {
+        if activated && proof.goal.is_some() && proof.archived_at.is_none() {
             goals::check(connection, id, proof.goal.as_ref()).await?;
         }
     }
@@ -345,6 +397,7 @@ async fn threads(
     database: PathBuf,
 ) -> Result<Vec<(Thread, PathBuf)>, DriverError> {
     let mut parents = BTreeMap::from([(lead, None)]);
+    let mut archived_children = HashSet::new();
     let id = lead.to_string();
     for archived in [false, true] {
         let mut cursor = None;
@@ -369,6 +422,9 @@ async fn threads(
                 }
                 let parent = child.parent_thread_id.ok_or_else(|| internal(invalid()))?;
                 let parent = Uuid::try_parse(&parent).map_err(internal)?;
+                if archived {
+                    archived_children.insert(child.id);
+                }
                 if parents.insert(child.id, Some(parent)).is_some()
                     || parents.len() > MAX_NATIVE_FILES
                 {
@@ -399,30 +455,35 @@ async fn threads(
         root.check_cancel().map_err(internal)?;
         let native = id.to_string();
         let path = thread_path(connection, &native, place, None).await?;
+        if parent.is_some() && graph::archived(&path) != archived_children.contains(&id) {
+            return Err(internal(invalid()));
+        }
         let replay = replay(connection, &native, root).await?;
         files.push((
             Thread {
                 id,
                 parent,
+                status: None,
+                archived_at: None,
                 replay,
+                creator: graph::Creator::default(),
                 goal: None,
             },
             path,
         ));
     }
+    let stage = root.clone();
     let files = run_on_blocking_thread(move || {
-        goals::read(&database, &mut files)?;
+        graph::read(&stage, &database, &mut files)?;
+        goals::read(&stage, &database, &mut files)?;
         Ok(files)
     })
     .await
     .map_err(internal)?;
-    for (thread, path) in &files {
+    for (thread, _) in &files {
         root.check_cancel().map_err(internal)?;
         // The native goal endpoint looks up only active rollout paths.
-        if !path
-            .parent()
-            .is_some_and(|parent| parent.ends_with("archived_sessions"))
-        {
+        if thread.archived_at.is_none() {
             goals::check(connection, &thread.id.to_string(), thread.goal.as_ref()).await?;
         }
     }

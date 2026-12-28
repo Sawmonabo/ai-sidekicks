@@ -12,7 +12,8 @@ use serde_json::{Value, value::RawValue};
 use sidekicks_provider::driver::import::transfer::NativeStage;
 use uuid::Uuid;
 
-use super::{database, invalid};
+use super::invalid;
+use crate::service::sqlite;
 
 // Codex's on-disk "Image unavailable" placeholder marks the slots eligible for
 // hydration. A pointer must never replace an existing inline image.
@@ -78,7 +79,7 @@ pub(super) fn restore(
     let images = serde_json::from_str::<Vec<Image<'_>>>(images.get())?;
     let path = Path::new("rollout-images").join("images_1.sqlite");
     let mut seen = HashSet::new();
-    database::access(home, &path, false, |connection| {
+    sqlite::access(home, &path, false, |connection| {
         let mut read = connection
             .prepare(
                 "SELECT CASE WHEN length(bytes) <= ? THEN bytes END

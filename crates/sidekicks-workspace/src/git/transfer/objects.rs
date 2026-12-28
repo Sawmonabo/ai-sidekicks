@@ -2,14 +2,16 @@
 //! the sender has that actual commit. Neither end fetches history or runs a checkout filter.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::io::{self, Read as _, Write as _};
 use std::path::Path;
 
 use sha2::{Digest as _, Sha256};
+use sidekicks_contracts::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot};
+use tokio_util::io::SyncIoBridge;
 use tokio_util::sync::CancellationToken;
 
 use super::{PACK, TransferError, WorkspacePayload, files};
@@ -17,7 +19,7 @@ use crate::git::cat_file::object_lines;
 use crate::git::index_objects::{
     flagged_entries, flagged_entry, frozen_object_read, read_stage_entry, scratch_index_call,
 };
-use crate::git::process::{GitCall, GitRunner, read_git_common_folder};
+use crate::git::process::{GitCall, GitRead, GitRunner, read_git_common_folder};
 use crate::git::turn_snapshot::capture::split_nul_terminated_listing_bytes;
 use crate::git::turn_snapshot::command_capture::before_images::{BeforeImage, BeforeImages};
 use crate::git::worktree::kept_copy::saved_state::{
@@ -236,46 +238,72 @@ pub(super) async fn pack(
             input.extend_from_slice(format!("^{}\n", base.as_str()).as_bytes());
         }
     }
-    let mut args = frozen_object_read(
+    // Admit each chunk before writing it. The receiver runs strict index-pack and
+    // checks its answer against the trailer for this repository's object format.
+    let call = command(
         root,
-        &[
-            "-c",
-            "pack.writeReverseIndex=false",
-            "-c",
-            "pack.packSizeLimit=0",
-            "pack-objects",
-            "--revs",
-            "--non-empty",
-            "-q",
-        ],
-    );
-    owner.check()?;
-    let payload = owner.path();
-    let scratch = tempfile::tempdir_in(payload.parent().ok_or(TransferError::Invalid)?)?;
-    args.push(scratch.path().join("pack").into_os_string());
-    let result = git
-        .run(
-            None,
-            GitCall::read(args)
-                .with_environment("GIT_ALLOW_PROTOCOL", "")
-                .with_input(input),
-        )
-        .await?;
-    if result.stdout.is_empty() {
-        return Ok((None, excluded));
-    }
-    let id = GitObjectId::new(
-        String::from_utf8(result.stdout)
-            .map_err(io::Error::other)?
-            .trim()
-            .to_owned(),
+        &["pack-objects", "--stdout", "--revs", "--non-empty", "-q"],
     )
-    .ok_or(TransferError::Invalid)?;
-    let pack = scratch.path().join(format!("pack-{}.pack", id.as_str()));
+    .with_input(input);
     owner.check()?;
-    sidekicks_platforms::rename_without_replacing(&pack, &payload.join(PACK))?;
-    scratch.close()?;
-    Ok((Some(id), excluded))
+    let (reader, sink) = tokio::io::duplex(ARTIFACT_CHUNK_MAX_BYTES);
+    let source = owner.clone();
+    let width = head.as_str().len() / 2;
+    let capture = tokio::task::spawn_blocking(move || {
+        let mut input = SyncIoBridge::new(reader);
+        let mut output = None;
+        let mut buffer = vec![0u8; ARTIFACT_CHUNK_MAX_BYTES];
+        let mut trailer = Vec::with_capacity(width);
+        loop {
+            source.check()?;
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            let bytes = &buffer[..count];
+            let overhead = if output.is_none() { 4096 } else { 0 };
+            let _pending = source.reserve(count as u64 + overhead)?;
+            let file = match &mut output {
+                Some(file) => file,
+                None => output.insert(sidekicks_platforms::create_new_file(
+                    &source.path().join(PACK),
+                    0o600,
+                )?),
+            };
+            file.write_all(bytes)?;
+            let retain = width.saturating_sub(count).min(trailer.len());
+            trailer.drain(..trailer.len() - retain);
+            trailer.extend_from_slice(&bytes[count.saturating_sub(width)..]);
+        }
+        let Some(file) = output else {
+            return Ok::<_, TransferError>(None);
+        };
+        file.sync_all()?;
+        source.check()?;
+        sidekicks_platforms::HeldFolder::open(source.path())?.flush(source.path())?;
+        let id = GitObjectId::new(base16ct::lower::encode_string(&trailer))
+            .filter(|id| id.as_str().len() == width * 2)
+            .ok_or(TransferError::Invalid)?;
+        Ok(Some(id))
+    });
+    let git_read = async {
+        let (_, sink) = git
+            .run_checked_read(
+                call,
+                (),
+                async { Ok(()) },
+                drop,
+                sink,
+                GitRead::Write(|sink| sink),
+            )
+            .await?;
+        drop(sink);
+        Ok::<_, TransferError>(())
+    };
+    let (result, captured) = tokio::join!(git_read, capture);
+    let id = captured??;
+    result?;
+    Ok((id, excluded))
 }
 
 pub(super) async fn import(

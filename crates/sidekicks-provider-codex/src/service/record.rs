@@ -57,6 +57,8 @@ pub(crate) struct LastingServiceRecord {
     pub(crate) personal_home_key: Option<String>,
     /// Negative switches applied before initialization. Rejoining cannot change them.
     pub(crate) restrictions: LaunchRestrictions,
+    /// Database selection made on this process's launch, retained on rejoin.
+    pub(crate) sqlite: Option<super::sqlite::Launch>,
     /// Where the service's socket really is, which the home's link names while the service holds
     /// it; `None` from the launch until the service answers on it.
     pub(crate) physical_socket: Option<PathBuf>,
@@ -140,6 +142,7 @@ impl LastingServiceRecord {
             home_socket,
             personal_home_key: None,
             restrictions: LaunchRestrictions::default(),
+            sqlite: None,
             physical_socket: None,
             is_draining: false,
             is_replaced: false,

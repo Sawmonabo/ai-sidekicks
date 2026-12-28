@@ -4,7 +4,7 @@ The session tables of the daemon's one SQLite schema: the session directory, one
 
 ## Session transfers
 
-For [Move or copy](../../specs/027-remote-control.md#moving-or-copying-a-session), `session_transfers` keeps the operation, phase and receipt. `session_transfer_blocks` tracks durable block progress. `session_owners` records the ownership revision and where a moved session belongs. `session_frozen` covers a nonlocal owner and the capture or handover phases that block writes. `session_transfer_runs` identifies imported runs on return. These records stay on the endpoints.
+For [Move or copy](../../specs/027-remote-control.md#moving-or-copying-a-session), `session_transfers` keeps the operation, phase and receipt. It records a lost staging generation when a sibling must recreate the shared parent. `session_transfer_blocks` tracks durable block progress. Page zero also holds the receiving computer’s workspace checkpoint and exact native activation receipt, including the local conversation identities needed to repair a lost stage. `session_owners` records the ownership revision and where a moved session belongs. `session_frozen` covers a nonlocal owner and the capture or handover phases that block writes. `session_transfer_runs` identifies imported runs on return. These records stay on the endpoints.
 
 ## Session Directory (Plan-001)
 

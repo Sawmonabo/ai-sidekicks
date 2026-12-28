@@ -52,7 +52,7 @@ pub(super) fn length(root: &NativeStage, segments: &[Segment]) -> io::Result<u64
 }
 
 pub(super) struct Prefix<'a> {
-    pub parent: (usize, Uuid),
+    pub parent: (usize, Uuid, bool),
     pub rollout: Uuid,
     pub segment: &'a Segment,
     pub scope: &'a AccountScope,
@@ -66,7 +66,7 @@ impl Prefix<'_> {
         prepared: &mut PreparedHistory,
         references: &mut References<'_>,
     ) -> io::Result<Cut> {
-        let (index, owner) = self.parent;
+        let (index, owner, archived) = self.parent;
         let selected = Segment::new(prepared.staged_file(root, index)?, false, None);
         let mut header = selected.header()?;
         let mut meta: Value = serde_json::from_str(header.payload.get())?;
@@ -89,34 +89,38 @@ impl Prefix<'_> {
         header.payload = serde_json::value::to_raw_value(&meta)?;
         header.ordinal = Some(0);
         let mut bytes = 0;
-        prepared.stage(root, rollout_path(owner, Some(self.rollout))?, |writer| {
-            let mut output = Output {
-                writer,
-                bytes: 0,
-                ordinal: 0,
-            };
-            output.append(header)?;
-            self.segment.visit(|mut line| {
-                root.check_cancel()?;
-                let ordinal = line.ordinal.ok_or_else(invalid)?;
-                if ordinal >= end {
-                    return Ok(false);
-                }
-                if ordinal != 0 {
-                    if line.images.is_some() || !keep(&line)? {
-                        return Err(invalid());
+        prepared.stage(
+            root,
+            rollout_path(owner, Some(self.rollout), archived)?,
+            |writer| {
+                let mut output = Output {
+                    writer,
+                    bytes: 0,
+                    ordinal: 0,
+                };
+                output.append(header)?;
+                self.segment.visit(|mut line| {
+                    root.check_cancel()?;
+                    let ordinal = line.ordinal.ok_or_else(invalid)?;
+                    if ordinal >= end {
+                        return Ok(false);
                     }
-                    line.clean(Some(self.working), references)?;
-                    output.append(line)?;
+                    if ordinal != 0 {
+                        if line.images.is_some() || !keep(&line)? {
+                            return Err(invalid());
+                        }
+                        line.clean(Some(self.working), references)?;
+                        output.append(line)?;
+                    }
+                    Ok(true)
+                })?;
+                if output.ordinal != end {
+                    return Err(invalid());
                 }
-                Ok(true)
-            })?;
-            if output.ordinal != end {
-                return Err(invalid());
-            }
-            bytes = output.bytes;
-            Ok(())
-        })?;
+                bytes = output.bytes;
+                Ok(())
+            },
+        )?;
         Ok(Cut {
             thread_id: self.rollout,
             end_ordinal_exclusive: end,

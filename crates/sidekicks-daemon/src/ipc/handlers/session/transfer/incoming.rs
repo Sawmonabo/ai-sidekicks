@@ -114,7 +114,7 @@ impl SessionTransfers {
     }
 
     // A filesystem can lose a directory entry even after its contents were flushed.
-    // Under the operation lock, recover only a proven absence before activation.
+    // Under the operation lock, recover only a proven absence.
     async fn receiving_root(
         &self,
         op: &mut Operation,
@@ -231,16 +231,9 @@ impl SessionTransfers {
                     return Ok(receipt(Phase::Sending));
                 }
                 if let Err(error) = blocks::verify(&self, &id, &root, &context.cancellation).await {
-                    // An interrupted installation must reuse its original activation
-                    // receipt. It cannot accept another upload or preparation.
-                    if op.phase == Phase::Checking
-                        && self
-                            .forks
-                            .activation_account(id)
-                            .await
-                            .map_err(transfer_error)?
-                            .is_none()
-                    {
+                    // Retransmission can repair only the original verified inventory.
+                    // The local activation receipt survives the phase change.
+                    if op.phase == Phase::Checking {
                         self.write(op.destination, vec![op.advance(Phase::Sending)])
                             .await?;
                     }
@@ -250,22 +243,28 @@ impl SessionTransfers {
                 check(&grant, &endpoint, &op)?;
                 if matches!(action, Action::Verify) {
                     // Budget the exact publication receipt for the checked phase.
-                    // The only write here advances the original operation after verification.
+                    // A prior intent has its own durable checkpoint. Verify the
+                    // original inventory but never select another native installation.
                     let checked = op.advance(Phase::Checking);
                     let phase = op.phase;
                     op.phase = Phase::Checking;
                     let publication = op.activate();
                     op.phase = phase;
-                    if let Err(error) = self
+                    if !self
                         .forks
-                        .prepare_transfer(
-                            &root,
-                            &op.plan,
-                            op.destination,
-                            publication,
-                            &context.cancellation,
-                        )
+                        .activation_started(id)
                         .await
+                        .map_err(transfer_error)?
+                        && let Err(error) = self
+                            .forks
+                            .prepare_transfer(
+                                &root,
+                                &op.plan,
+                                op.destination,
+                                publication,
+                                &context.cancellation,
+                            )
+                            .await
                     {
                         check(&grant, &endpoint, &op)?;
                         return self.installation_error(&op, error).await;

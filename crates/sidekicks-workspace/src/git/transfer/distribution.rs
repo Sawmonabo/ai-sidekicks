@@ -3,12 +3,14 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::transfer::{WorkspaceTransferPreview, WorkspaceTransferSelection};
 use sidekicks_platforms::wsl::{self, WslStream};
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::{Installation, TransferError, WorkspacePayload, capture, restore};
@@ -40,6 +42,12 @@ pub(super) async fn preview(
         .await?)
 }
 
+#[derive(Serialize, Deserialize)]
+enum CaptureStep {
+    Reserve(u64),
+    Captured(Sha256Hex),
+}
+
 pub(super) async fn capture(
     git: &GitRunner,
     guest: &WslPlace,
@@ -57,7 +65,39 @@ pub(super) async fn capture(
         .guest_stream(guest, &Request(Work::Transfer(task)))
         .await?;
     stream.reply(&selection).await?;
-    finish(stream, &payload.cancel).await
+    // The guest writes serially. Keep its current allowance pending until the
+    // next request or final response proves that write has settled.
+    let mut pending = None;
+    let mut stopped = false;
+    loop {
+        let step = tokio::select! {
+            step = stream.read_reply::<CaptureStep>() => step?,
+            () = payload.cancel.cancelled(), if !stopped => {
+                stream.reply(&false).await?;
+                stopped = true;
+                continue;
+            }
+        };
+        drop(pending.take());
+        match step {
+            CaptureStep::Captured(digest) => {
+                payload.check()?;
+                return Ok(digest);
+            }
+            CaptureStep::Reserve(bytes) if !stopped => match payload.reserve(bytes) {
+                Ok(hold) => {
+                    pending = Some(hold);
+                    stream.reply(&true).await?;
+                }
+                Err(error) => {
+                    stream.reply(&false).await?;
+                    let _settled = stream.read_reply::<CaptureStep>().await;
+                    return Err(error.into());
+                }
+            },
+            CaptureStep::Reserve(_) => {}
+        }
+    }
 }
 
 pub(super) async fn fingerprint(
@@ -128,6 +168,40 @@ async fn complete<T: Serialize>(
     stream.reply(&result).await
 }
 
+// A capture worker waits for the host's admission before each copy or pack
+// chunk. A cancellation or lost peer also releases a blocked allowance request.
+async fn serve_capture(
+    mut stream: WslStream,
+    cancel: &CancellationToken,
+    mut requests: mpsc::Receiver<(u64, oneshot::Sender<()>)>,
+    work: impl Future<Output = Result<Sha256Hex, TransferError>>,
+) -> io::Result<()> {
+    tokio::pin!(work);
+    loop {
+        let request = tokio::select! {
+            result = &mut work => {
+                let digest = result.map_err(io::Error::other)?;
+                return stream.reply(&CaptureStep::Captured(digest)).await;
+            }
+            _ = stream.read_reply::<bool>() => break,
+            request = requests.recv() => request,
+        };
+        let Some((bytes, response)) = request else {
+            break;
+        };
+        if stream.reply(&CaptureStep::Reserve(bytes)).await.is_err()
+            || !matches!(stream.read_reply::<bool>().await, Ok(true))
+            || response.send(()).is_err()
+        {
+            break;
+        }
+    }
+    cancel.cancel();
+    drop(requests);
+    let _settled = work.await;
+    Err(io::ErrorKind::ConnectionAborted.into())
+}
+
 /// Resolve private storage on this guest before opening any working file.
 pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) -> io::Result<()> {
     let data = &wsl::guest_folders(git.spawner())?.mounted_data;
@@ -143,10 +217,20 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
         Task::Capture(root, input, path) => {
             require_absolute(&root)?;
             let selection: Option<WorkspaceTransferSelection> = stream.read_reply().await?;
-            let owner = WorkspacePayload::mounted(mounted(data, &path)?, cancel.clone())?;
-            complete(
+            let mut owner = WorkspacePayload::mounted(mounted(data, &path)?, cancel.clone())?;
+            let (send, requests) = mpsc::channel(1);
+            owner.guest_admission = Some(Arc::new(move |bytes| {
+                let (tx, rx) = oneshot::channel();
+                send.blocking_send((bytes, tx))
+                    .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+                rx.blocking_recv()
+                    .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+                Ok(Box::new(()))
+            }));
+            serve_capture(
                 stream,
                 &cancel,
+                requests,
                 capture::freeze(git, &root, input, selection.as_ref(), &owner),
             )
             .await

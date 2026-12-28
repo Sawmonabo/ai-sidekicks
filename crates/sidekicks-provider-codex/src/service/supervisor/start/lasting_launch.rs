@@ -98,6 +98,7 @@ pub(super) async fn launch_lasting_service(
     );
     launched.personal_home_key = Some(provider_home_key(&service.launch_personal_home()));
     launched.restrictions = process_launch.restrictions;
+    launched.sqlite = service.sqlite_launch();
     let answered = launched.clone();
     if let Err(error) = on_record(locked, move |locked| locked.write(&launched)).await {
         return Err(StartFailure {

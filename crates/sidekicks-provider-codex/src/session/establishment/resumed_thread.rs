@@ -329,7 +329,7 @@ impl CodexSessionRecord {
         )
         .await?;
         if let ResumeGoals::Disabled =
-            check_goal_before_resume(call.connection, &params.thread_id).await?
+            check_goal_before_resume(call.service, call.connection, &params.thread_id).await?
         {
             params
                 .config

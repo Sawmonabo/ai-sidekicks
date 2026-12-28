@@ -26,6 +26,7 @@ pub(super) mod program;
 pub(super) mod record;
 pub(super) mod registry;
 pub(super) mod socket_link;
+pub(super) mod sqlite;
 mod start_lock;
 pub(super) mod supervisor;
 pub(super) mod switching;

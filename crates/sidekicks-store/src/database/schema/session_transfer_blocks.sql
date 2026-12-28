@@ -7,8 +7,11 @@ CREATE TABLE session_transfer_blocks (
   inventory   TEXT NOT NULL CHECK(json_valid(inventory)),
   verified    INTEGER NOT NULL DEFAULT 0 CHECK(verified >= 0),
   verified_bytes INTEGER NOT NULL DEFAULT 0 CHECK(verified_bytes >= 0),
-  -- Page zero proves that the full inventory was accepted. Keep the account selected
-  -- immediately before native installation even if the staging directory is lost.
-  activation_account TEXT CHECK(activation_account IS NULL OR number=0),
+  -- Only the receiver checkpoints local preparation. An installation can resume
+  -- from these exact receipts even after loss of its whole staging generation.
+  workspace_receipt TEXT CHECK(workspace_receipt IS NULL OR
+      (number=0 AND json_valid(workspace_receipt))),
+  activation_receipt TEXT CHECK(activation_receipt IS NULL OR
+      (workspace_receipt IS NOT NULL AND json_valid(activation_receipt))),
   PRIMARY KEY (transfer_id, number)
 ) STRICT, WITHOUT ROWID;

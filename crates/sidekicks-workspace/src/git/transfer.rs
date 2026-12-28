@@ -35,9 +35,11 @@ mod restore;
 pub use files::relative;
 pub use payload::WorkspacePayload;
 
-/// Receiver-only records that can survive completed preparation. Files-off
-/// transfers and repositories without LFS need only the applicable subset.
-pub const WORKSPACE_RECEIPTS: &[&str] = &[restore::RECEIPT, restore::LFS_ROOT];
+/// The receiver's original installation proof for a prepared folder or checkout.
+pub const WORKSPACE_RECEIPT: &str = restore::RECEIPT;
+
+/// Additional local ancestry proof for a workspace installing LFS objects.
+pub const LFS_RECEIPT: &str = restore::LFS_ROOT;
 
 const INVENTORY: &str = "inventory";
 const INDEX: &str = "index";

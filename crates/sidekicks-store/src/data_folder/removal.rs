@@ -1,7 +1,8 @@
 //! Keep the data folder and the selected tree open through waits for
 //! capture folders, guest cleanup and the last local removal.
 
-use std::io;
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
@@ -31,6 +32,35 @@ pub struct RemovalRoot {
     held: Arc<HeldFolder>,
 }
 
+/// Admit a capture write before touching the volume. The returned guard holds
+/// the pending bytes until the write finishes, even on another worker.
+pub type CaptureSpace = Arc<dyn Fn(u64) -> io::Result<Box<dyn Send>> + Send + Sync>;
+
+/// A private file whose buffered writes must first fit the shared volume.
+pub struct CaptureWriter<'a> {
+    file: &'a File,
+    owner: &'a StoredTree,
+}
+
+impl CaptureWriter<'_> {
+    /// Size and identity of the open temporary, for bounded metadata checks.
+    pub fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        self.owner.verify()?;
+        self.file.metadata()
+    }
+}
+
+impl Write for CaptureWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let _pending = self.owner.reserve_capture(bytes.len() as u64)?;
+        self.file.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
 /// A session or run tree, including the case where it was never made.
 #[derive(Clone)]
 pub struct StoredTree {
@@ -38,6 +68,7 @@ pub struct StoredTree {
     parents: Vec<(PathBuf, Arc<HeldFolder>)>,
     path: PathBuf,
     selected: Option<Arc<HeldFolder>>,
+    capture: Option<CaptureSpace>,
 }
 
 /// The directories selected before a run was deleted, with no paths to replay.
@@ -155,12 +186,33 @@ impl RemovalRoot {
             parents: Vec::new(),
             path: path.to_owned(),
             selected: None,
+            capture: None,
         };
         tree.finish_binding(selection)
     }
 }
 
 impl StoredTree {
+    /// Bind this source and every selected descendant to the same capture ledger.
+    pub fn with_capture_space(mut self, space: CaptureSpace) -> Self {
+        self.capture = Some(space);
+        self
+    }
+
+    /// Reserve one write on a capture worker. Other operations already own
+    /// their destination reservation or do not participate in a source capture.
+    pub fn reserve_capture(&self, bytes: u64) -> io::Result<Box<dyn Send>> {
+        match &self.capture {
+            Some(reserve) => reserve(bytes),
+            None => Ok(Box::new(())),
+        }
+    }
+
+    /// Wrap a temporary before writing a record of initially unknown length.
+    pub fn capture_writer<'a>(&'a self, file: &'a File) -> CaptureWriter<'a> {
+        CaptureWriter { file, owner: self }
+    }
+
     // Resume at the last held ancestor. A replacement must not silently adopt
     // another parent when it creates its new directory.
     fn finish_binding(mut self, selection: Selection) -> io::Result<Self> {
@@ -220,6 +272,17 @@ impl StoredTree {
     /// Whether an existing folder was selected.
     pub fn is_present(&self) -> bool {
         self.selected.is_some()
+    }
+
+    /// Create one private child of this selected directory. Do not recreate
+    /// an ancestor if its entry disappeared since selection.
+    pub fn create_private_child(&self, name: &std::ffi::OsStr) -> io::Result<Self> {
+        let path = self.path.join(name);
+        let created = self.held()?.create_held_private_child(&self.path, name)?;
+        let selected = self.descendant(&path)?;
+        created.require_named_entry(&path)?;
+        self.held()?.flush(&self.path)?;
+        Ok(selected)
     }
 
     /// Bind an existing descendant under this same owner. Fail for absent or
