@@ -55,7 +55,8 @@ pub fn device_links<'a>(statements: impl IntoIterator<Item = &'a TrustStatement>
                         TrustStatementSignature::Device { device_id, .. } => {
                             current.get(device_id).map(|source| source.position)
                         }
-                        _ => None,
+                        TrustStatementSignature::Machine { .. }
+                        | TrustStatementSignature::Passkey { .. } => None,
                     })
                     .collect();
                 current.insert(
@@ -83,7 +84,11 @@ pub fn device_links<'a>(statements: impl IntoIterator<Item = &'a TrustStatement>
                     revoked.insert(link.position, link.name);
                 }
             }
-            _ => {}
+            TrustStatement::AccountPasskeyAdded { .. }
+            | TrustStatement::AccountPasskeyRemoved { .. }
+            | TrustStatement::MachineAdded { .. }
+            | TrustStatement::MachineRenamed { .. }
+            | TrustStatement::MachineRemoved { .. } => {}
         }
     }
     current
