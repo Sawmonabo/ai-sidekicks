@@ -700,6 +700,7 @@ methods! {
             result: AgentRunControlResponse,
             refusals: [
                 AgentRunNotFound,
+                SessionChangeRefused,
                 AgentRunVersionStale,
                 AgentRunInvalidTransition,
                 ProviderNotFound,

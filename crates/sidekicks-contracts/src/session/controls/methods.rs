@@ -820,14 +820,14 @@ methods! {
             mutating: true,
             params: SessionSpendLimitUpdateRequest,
             result: SessionBudgetState,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound, SessionChangeRefused],
         },
         /// Sets or clears the session's `Tokens per run`.
         SessionTokensPerRunUpdate = mutation "session.tokensPerRun.update" {
             mutating: true,
             params: SessionTokensPerRunUpdateRequest,
             result: SessionBudgetState,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound, SessionChangeRefused],
         },
         /// Lists the provider sessions typed in a terminal.
         ProviderTerminalSessionList = query "provider.terminalSession.list" {

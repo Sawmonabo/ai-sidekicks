@@ -13,8 +13,10 @@ use sidekicks_contracts::session::groups::{
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
 use sidekicks_session::groups::service::SessionGroupService;
 
-/// Registers the four group verbs. A verb refused `session.notFound`, `session.group.refused` or
-/// `session.group.nameTaken` keeps nothing. Fails the start when a verb is already registered.
+/// Registers all four group verbs. A refusal keeps nothing. Missing sessions, invalid groups
+/// and duplicate names use `session.notFound`, `session.group.refused` and `session.group.nameTaken`.
+/// A read-only session returns `session.changeRefused`, including any member of a group being
+/// renamed or removed. Registration fails if a verb is already registered.
 pub(crate) fn register_session_groups(
     registry: &mut MethodRegistryBuilder,
     groups: Arc<SessionGroupService>,

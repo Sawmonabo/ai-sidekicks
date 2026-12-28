@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
+use futures::FutureExt as _;
 use futures::future::{BoxFuture, join_all};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
@@ -228,16 +229,17 @@ impl LimitChanges {
             owed.interrupted |= reports.interrupted;
             owed.stopped |= reports.stopped;
         } else {
+            // Join the FIFO before the writer can answer a flush, even if an earlier
+            // capture is still waiting. Only the detached task waits for its turn.
+            let mut admission = ownership::SESSION_WRITES.read(session_id).boxed();
+            let started = tokio::task::unconstrained(admission.as_mut()).now_or_never();
             pending.insert(session_id, reports);
             drop(pending);
-            // Reserve the committed report before returning to the writer. Only the
-            // detached task can wait for an earlier capture to finish.
-            let admission = ownership::SESSION_WRITES.try_read(session_id);
             let service = Arc::clone(self);
             runtime.spawn(async move {
-                let hold = match admission {
+                let hold = match started {
                     Some(hold) => hold,
-                    None => ownership::SESSION_WRITES.read(session_id).await,
+                    None => admission.await,
                 };
                 service.drain(session_id, Arc::new(hold)).await;
             });

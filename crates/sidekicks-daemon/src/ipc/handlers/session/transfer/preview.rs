@@ -399,11 +399,15 @@ impl SessionTransfers {
         if source.waiting.is_some() {
             return Ok((source, None));
         }
+        // A limit stop can be visible in SQLite before its commit hook has reserved
+        // the continuation. Let every hook for this snapshot run with admission open.
+        self.writer.flush().await;
         let Some(admission) = SESSION_WRITES.try_write(session) else {
             return Ok((source, None));
         };
         let current = self.source(session, true).await?;
-        if current.waiting.is_some() {
+        // A newer end needs its own publication barrier before it can count as idle.
+        if current.waiting.is_some() || current.revision != source.revision {
             drop(admission);
             // A watch dispatch that yielded to our hold still owns its queue entry.
             self.watch_wake.notify_one();
