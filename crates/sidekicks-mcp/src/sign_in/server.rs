@@ -592,6 +592,7 @@ impl SignInTargetReads {
         );
         let driver = self.providers.lookup(provider)?;
         let mut marks = HashMap::new();
+        let mut addresses = HashMap::new();
         servers.retain(|server| {
             let declaration = server.declaration;
             let binding = &declaration.binding;
@@ -599,6 +600,10 @@ impl SignInTargetReads {
             let reachable = native.is_none()
                 || authority::native_flow(&driver, binding, accounts, selected).is_ok();
             let permitted = reachable && server.account.is_ok();
+            if !permitted {
+                // An unreadable declaration can still name a previous grant.
+                addresses.insert(McpBindingKey::of(binding), None);
+            }
             marks.insert(
                 McpBindingKey::of(binding),
                 InventorySignIn {
@@ -616,7 +621,6 @@ impl SignInTargetReads {
         if signed.borrow().is_empty() {
             return Ok(marks);
         }
-        let mut addresses = HashMap::new();
         if !servers.is_empty() {
             let mut rows = EnvironmentRowReads::read(self).await?;
             for (binding, address) in self
@@ -641,7 +645,7 @@ impl SignInTargetReads {
                 continue;
             };
             let address = addresses.get(id);
-            if mark.permitted && address.is_none() {
+            if address.is_none() {
                 // The provider no longer lists this entry.
                 mark.permitted = false;
                 mark.can_sign_out = false;

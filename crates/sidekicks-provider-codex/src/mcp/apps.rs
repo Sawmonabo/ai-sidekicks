@@ -230,6 +230,7 @@ async fn account_apps(
         });
         result.reports.push(McpProbeReading {
             binding,
+            managed_account: None,
             reading: if app.enabled {
                 state
             } else {

@@ -23,6 +23,7 @@ use crate::DESCRIPTOR;
 use crate::mcp::config::{ClaudeMcpConfigReading, ClaudeMcpServer};
 use crate::mcp::loads::{ClaudeMcpLoad, ClaudeMcpRestrictions};
 use crate::mcp::machine_probe::SERVER_NOT_REPORTED_TEXT;
+use crate::mcp::organization::ClaudeOrganizationServers;
 
 /// The approval mode a server's tools read with no override: Claude Code asks before a tool call
 /// none of its permission rules allows, and has no per-server or per-tool approval setting.
@@ -36,10 +37,8 @@ const CLAUDE_TOOL_APPROVAL_MODE: McpApprovalMode = McpApprovalMode::Prompt;
 pub(crate) struct ClaudeMcpAccountServers {
     /// The account.
     pub(crate) provider_account_id: ProviderAccountId,
-    /// Its organization's servers.
-    pub(crate) organization_servers: Vec<ClaudeMcpServer>,
-    /// The names the account's own process loaded under organization control.
-    pub(crate) loaded_organization_servers: Vec<McpServerName>,
+    /// Its organization's servers, including the source of each loaded entry.
+    pub(crate) organization: ClaudeOrganizationServers,
     /// Whether that same process reports a list that can keep servers out.
     pub(crate) restrictions: ClaudeMcpRestrictions,
     /// Its connectors.
@@ -48,9 +47,6 @@ pub(crate) struct ClaudeMcpAccountServers {
     pub(crate) connector_readings: Vec<McpProbeReading>,
     /// The account's own report for each organization server.
     pub(crate) organization_readings: Vec<McpProbeReading>,
-    /// Each organization server's entry as written in the account's managed settings, by its
-    /// name, kept only where the account's process reports it loaded that entry.
-    pub(crate) organization_entries: BTreeMap<McpServerName, Map<String, Value>>,
 }
 
 /// The read's declarations, its roots and each account's servers, after Claude Code's precedence.
@@ -97,10 +93,11 @@ fn plugin_label(server: &ClaudeMcpServer) -> Option<String> {
 pub(crate) fn rank_claude_mcp_servers(
     reading: &ClaudeMcpConfigReading,
     accounts: &[ClaudeMcpAccountServers],
-    has_managed_mcp_file: bool,
+    managed_file: Option<&Map<String, Value>>,
     plugin_verdicts: &BTreeMap<String, McpPluginVerdict>,
     reports: &[Arc<ClaudeMcpLoad>],
 ) -> ClaudeMcpRanking {
+    let has_managed_mcp_file = managed_file.is_some();
     let mut server_policy = McpServerPolicy::default();
     if has_managed_mcp_file {
         server_policy.provider_policies.push(McpProviderPolicy {
@@ -228,18 +225,22 @@ pub(crate) fn rank_claude_mcp_servers(
         .iter()
         .map(|account| {
             let declarations = account
-                .organization_servers
+                .organization
+                .servers
                 .iter()
                 .chain(&account.connectors)
                 .map(|server| {
                     let mut declaration = declare(server);
                     if matches!(server.binding, McpServerBindingRef::Managed { .. }) {
-                        let loaded = account
-                            .loaded_organization_servers
-                            .contains(server.binding.server_name());
+                        let entry = account
+                            .organization
+                            .loaded_entry(server.binding.server_name(), managed_file);
+                        let loaded = entry.is_some();
                         declaration.account_sign_in = Some(McpAccountSignIn::Managed {
                             account: account.provider_account_id.clone(),
                             loaded,
+                            revision: entry.and_then(|entry| entry.revision()),
+                            verified_guest_roots: Vec::new(),
                         });
                         if !loaded && account.restrictions.has_list {
                             declaration.kept_out_by.push(exclusion(
@@ -271,6 +272,36 @@ pub(crate) fn rank_claude_mcp_servers(
         roots,
         account_servers,
         server_policy,
+    }
+}
+
+/// A managed binding has one inventory identity. A distribution can use it only
+/// where the same account's effective load confirms the complete declaration.
+pub(super) fn verify_guest_roots(
+    accounts: &mut [McpAccountServers],
+    reports: &[Arc<ClaudeMcpLoad>],
+    file: Option<&Map<String, Value>>,
+) {
+    for servers in accounts {
+        for declaration in servers.declarations.iter_mut().flatten() {
+            let Some(McpAccountSignIn::Managed {
+                account,
+                revision: Some(revision),
+                verified_guest_roots,
+                ..
+            }) = &mut declaration.account_sign_in
+            else {
+                continue;
+            };
+            for report in reports {
+                if report.account.as_ref() == Some(&*account)
+                    && let Some(root) = &report.root
+                    && report.managed_revision(&declaration.binding, file) == Some(*revision)
+                {
+                    verified_guest_roots.push(root.clone());
+                }
+            }
+        }
     }
 }
 
@@ -322,6 +353,19 @@ fn mark_reports(
             continue;
         }
         let winner = report.bindings.get(&name);
+        if matches!(binding, McpServerBindingRef::Managed { .. })
+            && account.is_some()
+            && report.root.is_some()
+            && winner.is_none()
+            && report.restrictions.has_list
+        {
+            declaration.kept_out_by.push(exclusion(
+                report.root.clone(),
+                report.account.clone(),
+                &report.restrictions,
+            ));
+            continue;
+        }
         let rejected = matches!(binding, McpServerBindingRef::Project { .. })
             && winner.is_none()
             && report.restrictions.rejected.contains(&name);

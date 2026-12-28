@@ -254,6 +254,7 @@ fn reading_of(provider: &ProviderId, request: &McpServersReadRequest) -> Provide
     let probe_readings = if request.probe == McpProbeScope::EveryBinding {
         vec![McpProbeReading {
             binding: binding.clone(),
+            managed_account: None,
             reading: McpServerReading::Observed(McpServerStatus::Connected),
             failure_text: None,
             tools: vec![

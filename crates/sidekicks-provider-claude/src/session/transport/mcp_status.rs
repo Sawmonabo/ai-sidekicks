@@ -351,6 +351,7 @@ impl ClaudeMcpServerStatusConfig {
     ) -> Option<McpServerReach> {
         let (address, headers) = self.http_endpoint()?;
         Some(McpServerReach::Address {
+            requires_sign_in: false,
             startup_timeout: timeouts.startup,
             tool_timeout: timeouts.http(self.timeout.or(declared_timeout)),
             distribution,

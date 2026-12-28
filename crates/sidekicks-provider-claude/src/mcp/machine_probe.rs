@@ -124,6 +124,7 @@ pub(super) async fn loaded_statuses(
                 row.server_name,
                 McpProbeReading {
                     binding: binding.clone(),
+                    managed_account: None,
                     reading: row.reading,
                     failure_text: row.failure_text,
                     tools: row.tools.unwrap_or_default(),

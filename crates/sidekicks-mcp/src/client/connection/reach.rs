@@ -21,6 +21,7 @@ use sidekicks_std::output_tail::NO_OUTPUT;
 use super::{McpConnectionError, McpConnectionScope, McpConnectionStart, McpServerConnection};
 use crate::client::http::{McpRequestAuthorizer, NoAuthorization};
 use crate::client::stdio::{McpStdioServer, process_output};
+use crate::sign_in::authorizer::SignInAuthorizationError;
 use crate::sign_in::service::SignInService;
 
 impl McpServerConnection {
@@ -73,6 +74,7 @@ impl McpServerConnection {
                     tool_timeout,
                     distribution,
                     address,
+                    requires_sign_in,
                     headers,
                 } => {
                     scope.distribution = distribution.map(|place| (place, spawner.clone()));
@@ -98,6 +100,14 @@ impl McpServerConnection {
                         }
                         None => (start, Arc::new(NoAuthorization)),
                     };
+                    if requires_sign_in
+                        && scope
+                            .sign_in
+                            .as_ref()
+                            .is_none_or(|identity| identity.grant.is_none())
+                    {
+                        return Err(SignInAuthorizationError::SignInRequired.into());
+                    }
                     if let Some(opening) = scope.launch_grant() {
                         // Resolving the server's credentials can outlive the caller.
                         start.wait_for(opening.verify()).await??;

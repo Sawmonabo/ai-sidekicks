@@ -320,6 +320,7 @@ impl WorkflowTools {
             .read_mcp_server_reach(McpServerLaunch {
                 sandboxed: target.permission_level == PermissionLevel::Sandboxed,
                 binding: binding.clone(),
+                provider_account_id: server.account.clone(),
                 root_folder: server.root_folder.clone(),
                 entry_revision: server.entry_revision,
                 guest: guest.clone(),

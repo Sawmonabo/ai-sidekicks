@@ -59,6 +59,7 @@ use crate::mcp::ClaudeMcpProcess;
 use crate::mcp::config::{
     ClaudeDeclaredEntry, ClaudePersonConfigFiles, ClaudeServerEntryReader, URL_MEMBER,
 };
+use crate::mcp::organization::ManagedSource;
 use crate::session::account_servers::ClaudeAccountReadAsk;
 use crate::session::process::ClaudeStreamFrame;
 use crate::session::transport::channel::ClaudeProcessChannel;
@@ -544,17 +545,20 @@ fn sign_in_parent(data_folder: &Path) -> PathBuf {
         .fold(data_folder.to_path_buf(), |folder, part| folder.join(part))
 }
 
-// Re-read a user, local, project or plugin entry as written, including its plugin folders.
-// For an organization server, Claude Code takes the administrator's MCP file entry
-// first, then the account's managed settings entry if its process loaded it.
+// A listed server can still name an existing grant even when the provider
+// withheld its entry. Only a full declaration can start a sign-in.
+enum SignInEntry {
+    Declared(ClaudeDeclaredEntry),
+    ListedOnly,
+}
+
 // Missing entries and connectors managed by the account return NoPersonServerEntry.
 async fn read_sign_in_entry(
     sources: &ClaudeMcpSignInSources<'_>,
     entries: &mut ClaudeServerEntryReader<'_>,
     binding: &McpServerBindingRef,
     account: Option<&ProviderAccountId>,
-) -> Result<ClaudeDeclaredEntry, DriverError> {
-    let internal = |error: Box<dyn Error + Send + Sync>| DriverError::Internal(error);
+) -> Result<SignInEntry, DriverError> {
     let no_entry = || {
         DriverError::from(NoPersonServerEntry {
             binding: binding.clone(),
@@ -563,37 +567,23 @@ async fn read_sign_in_entry(
     let entry = match binding {
         McpServerBindingRef::Connector { .. } => return Err(no_entry()),
         McpServerBindingRef::Managed { server_name, .. } => {
-            let file_entry = || {
-                sources
-                    .managed_mcp_servers
-                    .as_ref()?
-                    .get(server_name.as_str())
-                    .cloned()
-            };
-            let declared = if let Some(account) = account {
+            let file = sources.managed_mcp_servers.as_ref();
+            if let Some(account) = account {
                 let report = sources
                     .driver
                     .account_servers
                     .read(account, ClaudeAccountReadAsk::List)
                     .await
-                    .map_err(|error| internal(Box::new(error)))?;
-                if !report.loaded_organization_servers.contains(server_name) {
-                    return Err(no_entry());
-                }
-                file_entry().or_else(|| {
-                    report
-                        .organization_entries
-                        .get(server_name)
-                        .cloned()
-                        .map(Value::Object)
-                })
-            } else {
-                file_entry()
-            };
-            declared.map(|entry| ClaudeDeclaredEntry {
-                entry,
-                plugin_folders: None,
-            })
+                    .map_err(|error| DriverError::shared(&error))?;
+                let loaded = report
+                    .organization
+                    .loaded_entry(server_name, file)
+                    .ok_or_else(no_entry)?;
+                return Ok(loaded
+                    .declaration()
+                    .map_or(SignInEntry::ListedOnly, SignInEntry::Declared));
+            }
+            ManagedSource::file_entry(server_name, file).declaration()
         }
         McpServerBindingRef::User { .. }
         | McpServerBindingRef::Local { .. }
@@ -601,9 +591,9 @@ async fn read_sign_in_entry(
         | McpServerBindingRef::Plugin { .. } => entries
             .read(binding)
             .await
-            .map_err(|error| internal(Box::new(error)))?,
+            .map_err(|error| DriverError::Internal(Box::new(error)))?,
     };
-    entry.ok_or_else(no_entry)
+    entry.map(SignInEntry::Declared).ok_or_else(no_entry)
 }
 
 impl Drop for KeychainItemRemoval {

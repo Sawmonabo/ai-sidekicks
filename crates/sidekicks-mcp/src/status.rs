@@ -2,7 +2,6 @@
 //! machine probe's newest reading, the live notice each change sends on `mcp.subscribe`, and each
 //! binding's first observation in this process, handed on to be recorded.
 
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
@@ -12,12 +11,14 @@ use sidekicks_contracts::mcp::governance::{
 };
 use sidekicks_contracts::mcp::server::inventory::McpServerLegStatus;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::redaction::sanitize_failure_reason;
 use sidekicks_ipc::stream::latest_value::KeyedLatestValueOutlet;
+use sidekicks_provider::driver::mcp_server::read::McpProbeReading;
 use sidekicks_provider::driver::mcp_server::status::{
     McpListedTool, McpServerReading, McpServerStatusEmission, McpServerStatusUpdate,
 };
@@ -177,33 +178,57 @@ impl McpServerStatusTracker {
         }
     }
 
-    /// Stores the machine probe's newest reading of `binding` with its server's `tools`; its
-    /// status stands for the binding while no live leg holds one, a `machineProbe` notice goes
-    /// out when the probe's status or the current list changed, and the binding goes to the drain as a leg's
-    /// reading does.
-    pub(crate) fn record_probe(
+    /// Store and prune one provider's observations together so an older read
+    /// cannot bring back a removed source. Switch-off keeps the last report.
+    pub(crate) fn record_probes(
         &self,
-        binding: &McpServerBindingRef,
-        status: McpServerStatus,
-        failure_text: Option<String>,
-        tools: Vec<McpListedTool>,
+        provider: &ProviderId,
+        readings: impl Iterator<Item = McpProbeReading>,
+        current: impl FnOnce() -> bool,
+        retain: impl Fn(&McpBindingKey, Option<&ProviderAccountId>) -> bool,
     ) {
         let observed_at = WireInstant::now();
         let mut legs = lock(&self.legs);
-        let outcome = legs.record_probe(binding, status, failure_text, tools, observed_at);
-        self.apply(outcome);
+        if !current() {
+            return;
+        }
+        for reading in readings {
+            if let McpServerReading::Observed(status) = reading.reading {
+                let outcome = legs.record_probe(
+                    &reading.binding,
+                    reading.managed_account,
+                    status,
+                    reading.failure_text,
+                    reading.tools,
+                    observed_at.clone(),
+                );
+                self.apply(outcome);
+            }
+        }
+        legs.forget_probes_of(provider, retain);
     }
 
-    /// Drops the machine probe's reading of every binding of `provider` that `except` does not
-    /// hold, the bindings its newest read declares, so a binding gone from its config is not kept;
-    /// a binding a live leg holds keeps its legs, and nothing is sent.
-    pub(crate) fn forget_probes_of(&self, provider: &ProviderId, except: &HashSet<McpBindingKey>) {
-        lock(&self.legs).forget_probes_of(provider, except);
-    }
-
-    /// The status of the binding `binding` keys.
+    /// The live observations for reconnect, independent of the selected account.
     pub(crate) fn reading(&self, binding: &McpBindingKey) -> McpBindingStatusReading {
-        lock(&self.legs).reading(binding)
+        lock(&self.legs).reading(binding, None)
+    }
+
+    /// Read the selected declaration's fallback even on a superseded page read.
+    /// Only the current inventory can change what retiring live legs fall back to.
+    pub(crate) fn inventory_reading(
+        &self,
+        key: &McpBindingKey,
+        account: Option<&ProviderAccountId>,
+        current: impl FnOnce() -> bool,
+    ) -> McpBindingStatusReading {
+        let mut legs = lock(&self.legs);
+        if let Some(account) = account
+            && current()
+            && let Some(change) = legs.select_probe(key, account)
+        {
+            self.send(change);
+        }
+        legs.reading(key, account)
     }
 
     /// What each live leg of `session_id` last read of each server it reports, by the server's

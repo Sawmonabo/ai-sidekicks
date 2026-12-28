@@ -14,9 +14,10 @@ use sidekicks_provider::driver::mcp_server::address::{ServerAddressReading, read
 use url::{Position, Url};
 
 use crate::DESCRIPTOR;
+use crate::mcp::config::publication::digest;
 use crate::mcp::config::{
-    ClaudeMcpServer, ClaudeOAuthMember, MCP_SERVERS_MEMBER, normalize_transport_type,
-    read_json_file,
+    ClaudeDeclaredEntry, ClaudeMcpServer, ClaudeOAuthMember, MCP_SERVERS_MEMBER,
+    normalize_transport_type, read_json_file,
 };
 use crate::session::transport::mcp_status::ClaudeMcpServerStatusRow;
 
@@ -38,11 +39,131 @@ const MANAGED_MCP_FILE_SOURCE: &str = "enterprise";
 /// An organization's servers as one account's process reports them: each one's declaration, and
 /// each `managedMcpServers` entry the process loaded, as written, its whole address, headers and
 /// `oauth` included. It derives no `Debug`, so no entry's values print.
+#[derive(Clone)]
 pub(crate) struct ClaudeOrganizationServers {
     /// The servers, a remote one served with its address's host only.
     pub(crate) servers: Vec<ClaudeMcpServer>,
     /// Each `managedMcpServers` entry the process loaded, as written, by its server's name.
     pub(crate) entries: BTreeMap<McpServerName, Map<String, Value>>,
+    // A status row identifies the source Claude loaded, even when it masks the entry.
+    loaded: BTreeMap<McpServerName, ManagedSource>,
+}
+
+/// Which organization source actually supplied the loaded row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ManagedSource {
+    /// Administrator's file on the executing host.
+    File,
+    /// Effective settings from the account's process.
+    Settings,
+}
+
+impl ManagedSource {
+    /// Source reported by the process, including a scope-only status row.
+    pub(super) fn of(row: &ClaudeMcpServerStatusRow) -> Option<Self> {
+        match row.origin()? {
+            MANAGED_MCP_FILE_SOURCE => Some(Self::File),
+            MANAGED_SETTINGS_SOURCE => Some(Self::Settings),
+            _ => None,
+        }
+    }
+
+    /// The administrator file wins a duplicate name in either reply order.
+    pub(super) fn record(self, loaded: &mut BTreeMap<McpServerName, Self>, name: McpServerName) {
+        match self {
+            Self::File => {
+                loaded.insert(name, self);
+            }
+            Self::Settings => {
+                loaded.entry(name).or_insert(self);
+            }
+        }
+    }
+
+    /// Select the complete entry from the actual administrator file at this location.
+    pub(super) fn file_entry<'a>(
+        name: &McpServerName,
+        file: Option<&'a Map<String, Value>>,
+    ) -> LoadedEntry<'a> {
+        LoadedEntry {
+            source: Self::File,
+            entry: file
+                .and_then(|file| file.get(name.as_str()))
+                .and_then(Value::as_object),
+        }
+    }
+}
+
+/// Only compare a distribution's effective settings with the approved source.
+/// No settings or credentials are kept in a session's load report.
+pub(super) fn settings_revisions(settings: &Value) -> BTreeMap<McpServerName, blake3::Hash> {
+    settings
+        .get(MANAGED_MCP_SERVERS_SETTING)
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, raw)| {
+            let entry = LoadedEntry {
+                source: ManagedSource::Settings,
+                entry: raw.as_object(),
+            };
+            Some((McpServerName::new(name.clone()).ok()?, entry.revision()?))
+        })
+        .collect()
+}
+
+impl ClaudeOrganizationServers {
+    /// A probe can describe only the entry selected for this account.
+    pub(super) fn loaded_row(&self, name: &McpServerName, row: &ClaudeMcpServerStatusRow) -> bool {
+        row.name.as_deref() == Some(name.as_str())
+            && self
+                .loaded
+                .get(name)
+                .is_some_and(|source| ManagedSource::of(row) == Some(*source))
+    }
+
+    /// A loaded row can authorize only the source named by Claude. Never fall back
+    /// to a same-name server from another source or use the status row as an entry.
+    pub(super) fn loaded_entry<'a>(
+        &'a self,
+        name: &McpServerName,
+        file: Option<&'a Map<String, Value>>,
+    ) -> Option<LoadedEntry<'a>> {
+        Some(match self.loaded.get(name)? {
+            ManagedSource::File => ManagedSource::file_entry(name, file),
+            ManagedSource::Settings => LoadedEntry {
+                source: ManagedSource::Settings,
+                entry: self.entries.get(name),
+            },
+        })
+    }
+}
+
+/// The entry can be unavailable even though the account reported this server.
+pub(super) struct LoadedEntry<'a> {
+    source: ManagedSource,
+    entry: Option<&'a Map<String, Value>>,
+}
+
+impl LoadedEntry<'_> {
+    /// Copy only the selected entry, never a provider's masked status or another account's config.
+    pub(super) fn declaration(&self) -> Option<ClaudeDeclaredEntry> {
+        Some(ClaudeDeclaredEntry {
+            entry: Value::Object(self.entry?.clone()),
+            plugin_folders: None,
+        })
+    }
+
+    /// Bind a launch to the whole declaration, including headers and program environment.
+    pub(super) fn revision(&self) -> Option<blake3::Hash> {
+        let mut hash = blake3::Hasher::new();
+        hash.update(match self.source {
+            ManagedSource::File => MANAGED_MCP_FILE_SOURCE.as_bytes(),
+            ManagedSource::Settings => MANAGED_SETTINGS_SOURCE.as_bytes(),
+        });
+        hash.update(&digest(self.entry)?);
+        Some(hash.finalize())
+    }
 }
 
 // The server declarations an administrator's file or managed settings can carry.
@@ -160,21 +281,21 @@ pub(crate) fn add_file_declarations(
             address,
             program,
             entry.url.as_deref().map(|url| (&entry.oauth, url)),
-        ) && !account
-            .organization_entries
-            .contains_key(server.binding.server_name())
+        ) && account
+            .organization
+            .loaded
+            .get(server.binding.server_name())
+            != Some(&ManagedSource::Settings)
         {
             if let Some(existing) = account
-                .organization_servers
+                .organization
+                .servers
                 .iter_mut()
                 .find(|item| item.binding == server.binding)
             {
-                if matches!(existing.config, McpServerConfigView::Unknown { .. }) {
-                    existing.config = server.config;
-                }
-                existing.sign_in_settings = server.sign_in_settings;
+                *existing = server;
             } else {
-                account.organization_servers.push(server);
+                account.organization.servers.push(server);
             }
         }
     }
@@ -193,12 +314,21 @@ pub(crate) fn read_claude_organization_servers(
 ) -> ClaudeOrganizationServers {
     let mut servers: Vec<ClaudeMcpServer> = Vec::new();
     let mut entries = BTreeMap::new();
-    for (name, written, entry) in read_managed_server_entries(effective_settings) {
-        if rows.iter().any(|row| {
-            row.origin() == Some(MANAGED_MCP_FILE_SOURCE) && row.name.as_ref() == Some(name)
-        }) {
+    let mut loaded = BTreeMap::new();
+    for row in rows {
+        let Some(source) = ManagedSource::of(row) else {
             continue;
-        }
+        };
+        let Some(name) = row
+            .name
+            .as_ref()
+            .and_then(|name| McpServerName::new(name.clone()).ok())
+        else {
+            continue;
+        };
+        source.record(&mut loaded, name);
+    }
+    for (name, written, entry) in read_managed_server_entries(effective_settings) {
         let address = entry.url.as_deref().map(read_server_address);
         if let Some(server) = managed_server(
             name,
@@ -209,22 +339,35 @@ pub(crate) fn read_claude_organization_servers(
                 .map(|command| (command, entry.args.unwrap_or_default())),
             entry.url.as_deref().map(|url| (&entry.oauth, url)),
         ) {
-            if let (McpServerBindingRef::Managed { server_name, .. }, Some(written)) =
-                (&server.binding, written.as_object())
-                && is_loaded_from_managed_settings(rows, name)
-            {
-                entries.insert(server_name.clone(), written.clone());
+            let server_name = server.binding.server_name();
+            match loaded.get(server_name) {
+                Some(ManagedSource::File) => continue,
+                Some(ManagedSource::Settings) => {
+                    if let Some(written) = written.as_object() {
+                        entries.insert(server_name.clone(), written.clone());
+                    }
+                }
+                None => {}
             }
             push_unlisted(&mut servers, server);
         }
     }
+    let mut organization = ClaudeOrganizationServers {
+        servers,
+        entries,
+        loaded,
+    };
     for row in rows {
-        if !is_organization_row(row) {
-            continue;
-        }
-        let Some(name) = row.name.as_deref() else {
+        let Some(name) = row
+            .name
+            .as_ref()
+            .and_then(|name| McpServerName::new(name.clone()).ok())
+        else {
             continue;
         };
+        if !organization.loaded_row(&name, row) {
+            continue;
+        }
         let config = row.config.as_ref();
         let program = config.and_then(|config| {
             config
@@ -237,7 +380,7 @@ pub(crate) fn read_claude_organization_servers(
             .map(copy_address);
         // A row reports no `oauth`, so it names no sign-in settings of its own.
         if let Some(server) = managed_server(
-            name,
+            name.as_str(),
             config
                 .and_then(|config| config.transport.as_deref())
                 .or(row.transport.as_deref()),
@@ -245,28 +388,16 @@ pub(crate) fn read_claude_organization_servers(
             program,
             None,
         ) {
-            push_unlisted(&mut servers, server);
+            push_unlisted(&mut organization.servers, server);
         }
     }
-    ClaudeOrganizationServers { servers, entries }
+    organization
 }
 
 /// Whether `row`, an `mcp_status` row, reports one of the organization's servers: a `managed` or
 /// an `enterprise` one.
 pub(crate) fn is_organization_row(row: &ClaudeMcpServerStatusRow) -> bool {
-    matches!(
-        row.origin(),
-        Some(MANAGED_SETTINGS_SOURCE | MANAGED_MCP_FILE_SOURCE)
-    )
-}
-
-// Whether `rows` report the server `name` loaded from `managedMcpServers`: a row of that name
-// whose source is `managed`. A row of the administrator's MCP file, whose entry wins a shared
-// name, or of any other scope, means the settings' entry did not load.
-fn is_loaded_from_managed_settings(rows: &[ClaudeMcpServerStatusRow], name: &str) -> bool {
-    rows.iter().any(|row| {
-        row.name.as_deref() == Some(name) && row.origin() == Some(MANAGED_SETTINGS_SOURCE)
-    })
+    ManagedSource::of(row).is_some()
 }
 
 // Each `managedMcpServers` entry in `effective_settings` that reads as a server entry, by name,

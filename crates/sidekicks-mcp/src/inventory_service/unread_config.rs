@@ -173,7 +173,7 @@ impl McpInventoryService {
             || matches!(binding, McpServerBindingRef::Connector { .. })
         {
             if table
-                .resolve(provider, root, binding.server_name())
+                .resolve_for_call(binding, root, account)
                 .is_some_and(|winner| &winner != binding)
             {
                 return Err(refused());

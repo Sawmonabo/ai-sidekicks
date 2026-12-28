@@ -1,11 +1,14 @@
 //! Joins driver observations and stored governance without exposing an old argument list
 //! under a replacement binding's privacy settings.
 
+use std::collections::HashSet;
+use std::error::Error;
 use std::mem;
 
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::mcp_server::read::McpServersReadRequest;
 
@@ -71,7 +74,10 @@ impl McpInventoryService {
         let before = match self.sources.store.read_provider_bindings(provider).await {
             Ok(stored) => Some(stored),
             Err(error) if asks_plugin_verdicts => {
-                tracing::warn!(%error, "could not read MCP argument masks before the provider read");
+                tracing::warn!(
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                    "could not read MCP argument masks before the provider read"
+                );
                 None
             }
             Err(error) => {
@@ -86,7 +92,10 @@ impl McpInventoryService {
             match self.private_bindings(provider, &attached_roots).await {
                 Ok(bindings) => Some(bindings),
                 Err(error) if asks_plugin_verdicts => {
-                    tracing::warn!(%error, "serving observable MCP servers without private bindings");
+                    tracing::warn!(
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                        "serving observable MCP servers without private bindings"
+                    );
                     None
                 }
                 Err(error) => return Err(error.into()),
@@ -126,7 +135,10 @@ impl McpInventoryService {
                     Some(stored)
                 }
                 Err(error) if asks_plugin_verdicts => {
-                    tracing::warn!(%error, "could not read MCP governance after the provider read");
+                    tracing::warn!(
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                        "could not read MCP governance after the provider read"
+                    );
                     None
                 }
                 Err(error) => {
@@ -147,9 +159,6 @@ impl McpInventoryService {
                 McpAccountsAsked::Asked,
                 stamp,
             );
-        if is_refresh {
-            driver.reread_live_mcp_statuses().await;
-        }
         let rows: Vec<(McpBindingKey, McpBindingRow)> =
             resolve_binding_rows(&reading, stored.as_ref())
                 .into_iter()
@@ -172,9 +181,6 @@ impl McpInventoryService {
                     (key, row)
                 })
                 .collect();
-        if stored.is_some() {
-            self.keep_probe_readings(probes);
-        }
         let connectors: Vec<_> = reading
             .account_servers
             .iter()
@@ -187,14 +193,45 @@ impl McpInventoryService {
             })
             .map(|entry| entry.provider_account_id.clone())
             .collect();
-        if is_newest
-            && connectors.is_empty()
-            && reading.failed_roots.is_empty()
-            && reading.failed_accounts.is_empty()
-            && reading.refused_config_files.is_empty()
-        {
-            let listed = rows.iter().map(|(key, _row)| key.clone()).collect();
-            self.sources.tracker.forget_probes_of(provider, &listed);
+        if is_newest {
+            let listed = rows
+                .iter()
+                .map(|(key, row)| {
+                    (
+                        key,
+                        row.declaration.managed_account().map(|(owner, _)| owner),
+                    )
+                })
+                .collect::<HashSet<_>>();
+            let incomplete = !connectors.is_empty()
+                || !reading.failed_roots.is_empty()
+                || !reading.failed_accounts.is_empty()
+                || !reading.refused_config_files.is_empty();
+            // A partial report can omit a binding, but an account removed
+            // from the requested homes cannot supply another observation.
+            self.sources.tracker.record_probes(
+                provider,
+                probes.into_iter().filter(|probe| {
+                    listed.contains(&(
+                        &McpBindingKey::of(&probe.binding),
+                        probe.managed_account.as_ref(),
+                    ))
+                }),
+                || self.sources.attribution.is_current_read(provider, stamp),
+                |key, account| {
+                    listed.contains(&(key, account))
+                        || incomplete
+                            && account.is_none_or(|owner| {
+                                context.accounts.iter().any(|home| {
+                                    home.provider == provider.as_str()
+                                        && home.account_id == owner.as_str()
+                                })
+                            })
+                },
+            );
+        }
+        if is_refresh {
+            driver.reread_live_mcp_statuses().await;
         }
         Ok((
             rows,

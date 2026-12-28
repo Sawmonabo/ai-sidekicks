@@ -9,7 +9,7 @@ use sidekicks_contracts::mcp::server::inventory::{
 };
 use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerBindingRef, McpToolName};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_provider::driver::mcp_server::read::McpServerToolDefaults;
+use sidekicks_provider::driver::mcp_server::read::{McpAccountSignIn, McpServerToolDefaults};
 use sidekicks_provider::driver::mcp_server::status::{McpBindingLifetime, McpListedTool};
 use sidekicks_provider::tool_call_action::tool_word;
 use sidekicks_provider::wsl::GuestHome;
@@ -135,7 +135,8 @@ impl McpInventoryService {
             .transpose()?;
         let root = project.as_ref();
         let is_plugin = matches!(binding, McpServerBindingRef::Plugin { .. });
-        let execution = (driver.session_mcp_servers().is_some()
+        let execution = ((matches!(binding, McpServerBindingRef::Managed { .. })
+            || driver.session_mcp_servers().is_some())
             && !matches!(binding, McpServerBindingRef::Connector { .. }))
         .then(|| placed_root_path(target.working_folder, target.place))
         .transpose()?;
@@ -175,17 +176,22 @@ impl McpInventoryService {
             .as_ref()
             .ok_or("The binding store is unavailable.")?;
         let declaration = &row.declaration;
-        let working = if let Some((principal, path)) = selected.as_ref().zip(execution.as_ref())
-            && root != Some(path)
-        {
-            self.checkout_selection(
-                &read,
-                driver.as_ref(),
-                principal,
-                path,
-                account.as_ref(),
-                true,
-            )?
+        let managed = declaration.managed_account().is_some();
+        let working = if let Some(path) = execution.as_ref().filter(|path| root != Some(*path)) {
+            if let Some(principal) = &selected {
+                self.checkout_selection(
+                    &read,
+                    driver.as_ref(),
+                    principal,
+                    path,
+                    account.as_ref(),
+                    true,
+                )?
+            } else if managed {
+                self.selected_server(&read, driver.as_ref(), Some(path), account.as_ref(), true)?
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -256,18 +262,36 @@ impl McpInventoryService {
                 target.place,
             ),
         )?;
-        // A managed HTTP declaration exposes only its host. Keep a pending approval
-        // tied to the complete destination even when an account changes the path.
-        if declaration.managed_account().is_some() {
-            serde_json::to_writer(&mut digest, &declaration.sign_in_endpoint())?;
-        }
         digest.update(target.working_folder.as_os_str().as_encoded_bytes());
-        let entry_revision = active_plugin.map(|launch| launch.revision).or_else(|| {
-            active.and_then(|server| server.declared.as_ref().map(|entry| entry.revision))
-        });
+        // Compare the complete entry and source even when the displayed host is unchanged.
+        let entry_revision = if let Some(McpAccountSignIn::Managed {
+            verified_guest_roots,
+            ..
+        }) = &declaration.account_sign_in
+        {
+            if root
+                .into_iter()
+                .chain(&execution)
+                .any(|path| path.place.is_some() && !verified_guest_roots.contains(path))
+            {
+                return Err("The selected server belongs to another environment.".into());
+            }
+            Some(
+                declaration
+                    .managed_revision()
+                    .ok_or("The server’s settings are unavailable.")?,
+            )
+        } else {
+            active_plugin.map(|launch| launch.revision).or_else(|| {
+                active.and_then(|server| server.declared.as_ref().map(|entry| entry.revision))
+            })
+        };
         let root_folder = if let Some(plugin) = plugin {
             digest.update(plugin.revision.as_bytes());
             Some(target.working_folder.to_owned())
+        } else if managed {
+            root.or(execution.as_ref())
+                .map(|root| PathBuf::from(root.path.as_str()))
         } else {
             declared_root(binding).map(|root| PathBuf::from(root.path.as_str()))
         };

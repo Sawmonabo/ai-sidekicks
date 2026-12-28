@@ -5,6 +5,7 @@
 //! page's read also asks each driver for its provider's own verdict on each plugin that declares a
 //! server, which that read alone draws over the tracker's reading and never records.
 
+use std::error::Error;
 use std::sync::{Arc, OnceLock, Weak};
 
 use futures::future::join_all;
@@ -24,15 +25,14 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::wire::text::{TextError, is_ecmascript_whitespace};
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_ipc::redaction::{sanitize_failure_chain, sanitize_failure_reason};
+use sidekicks_ipc::redaction::{RedactedError, sanitize_failure_chain, sanitize_failure_reason};
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::account::homes::{AccountHome, AccountHomesReadError, read_account_homes};
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpPluginCheck, McpProbeReading, McpProbeScope, McpServerDeclaration, McpServersReadRequest,
+    McpPluginCheck, McpProbeScope, McpServerDeclaration, McpServersReadRequest,
 };
-use sidekicks_provider::driver::mcp_server::status::McpServerReading;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -542,21 +542,31 @@ impl McpInventoryService {
             let attached_roots = Vec::clone(&attached_roots);
             let context = &context;
             async move {
-                let emulated_local_bindings = match self.private_bindings(provider, &attached_roots).await {
+                let private = self.private_bindings(provider, &attached_roots).await;
+                let emulated_local_bindings = match private {
                     Ok(bindings) => bindings,
                     Err(error) => {
-                        tracing::warn!(%error, "could not read private MCP bindings for attribution");
+                        tracing::warn!(
+                            error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                            "could not read private MCP bindings for attribution"
+                        );
                         self.sources.attribution.record_failed_fill(provider);
                         return;
                     }
                 };
-                let (provider_account_ids, accounts) = if self.sources.providers.descriptor(provider)
-                    .is_ok_and(|descriptor| descriptor.takes_session_tool_servers)
-                {
+                let asks_accounts = self
+                    .sources
+                    .providers
+                    .descriptor(provider)
+                    .is_ok_and(|descriptor| descriptor.takes_session_tool_servers);
+                let (provider_account_ids, accounts) = if asks_accounts {
                     match provider_account_ids(provider, context) {
                         Ok(accounts) => (accounts, McpAccountsAsked::Asked),
                         Err(error) => {
-                            tracing::warn!(%error, "could not read MCP accounts for attribution");
+                            tracing::warn!(
+                                error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                                "could not read MCP accounts for attribution"
+                            );
                             self.sources.attribution.record_failed_fill(provider);
                             return;
                         }
@@ -577,12 +587,9 @@ impl McpInventoryService {
                 let stamp = self.sources.attribution.stamp_read();
                 match driver.read_mcp_servers(request).await {
                     Ok(reading) => {
-                        self.sources.attribution.replace_provider_loaded(
-                            provider,
-                            &reading,
-                            accounts,
-                            stamp,
-                        );
+                        self.sources
+                            .attribution
+                            .replace_provider_loaded(provider, &reading, accounts, stamp);
                     }
                     Err(error) => {
                         tracing::warn!(
@@ -677,7 +684,7 @@ impl McpInventoryService {
     /// trigger calls. Each row is keyed by its binding. The attribution table takes the provider's
     /// reading unless a later read already replaced it, a refresh then has the driver ask its live
     /// sessions again, each probe reading the driver answers lands in
-    /// [`Self::keep_probe_readings`], and, where this read is the newest, the tracker forgets the
+    /// the status tracker, and, where this read is the newest, the tracker forgets the
     /// probe reading of every binding of the provider the rows no longer hold. Fails with
     /// [`McpInventoryError::AccountId`] where a stored account of the provider has an id that is
     /// not one, and as the driver's read fails; a store that does not answer gives each row the
@@ -741,28 +748,13 @@ impl McpInventoryService {
                     row,
                     context,
                     &read_at,
+                    unread.stamp,
                     sign_ins.remove(&key).unwrap_or_default(),
                 );
                 (key, entry)
             })
             .collect();
         Ok((entries, unread, policies))
-    }
-
-    /// Records in the status tracker each probe reading that observed its server, with its error
-    /// text and tools; a switched-off reading leaves the binding's newest reading as it was.
-    fn keep_probe_readings(&self, readings: Vec<McpProbeReading>) {
-        for reading in readings {
-            match reading.reading {
-                McpServerReading::Observed(status) => self.sources.tracker.record_probe(
-                    &reading.binding,
-                    status,
-                    reading.failure_text,
-                    reading.tools,
-                ),
-                McpServerReading::SwitchedOff => {}
-            }
-        }
     }
 }
 

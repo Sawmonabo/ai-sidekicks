@@ -1,7 +1,7 @@
 //! The declarations a running process actually loaded, or a fresh reading on explicit refresh.
-//! Only names, scopes, switches and limits survive a read. Credentials stay with the process.
+//! Only names, scopes, switches, limits and entry revisions survive a read.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use lru::LruCache;
 use serde_json::{Map, Value};
 use sidekicks_contracts::canonical_json::digest_canonical_json;
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::{PlacedPath, WslPlace};
@@ -38,7 +39,7 @@ use crate::mcp::connectors::is_connector_row;
 use crate::mcp::machine_probe::{
     ClaudeMcpProbeHome, ClaudeMcpProbeProcessRequest, loaded_statuses,
 };
-use crate::mcp::organization::is_organization_row;
+use crate::mcp::organization::{ManagedSource, is_organization_row, settings_revisions};
 use crate::mcp::precedence::ClaudeMcpAccountServers;
 use crate::mcp::timeouts::ClaudeMcpTimeouts;
 use crate::session::rules::compose_claude_tool_server_name;
@@ -70,6 +71,7 @@ pub(crate) struct ClaudeMcpRestrictions {
     pub(crate) has_organization_policy: bool,
     sources: Option<Sha256Hex>,
     grants: Option<Arc<ToolGrants>>,
+    managed: Arc<BTreeMap<McpServerName, blake3::Hash>>,
     /// The names skipped by config validation in this process.
     pub(crate) invalid: Vec<String>,
     /// Project-file declarations Claude Code rejected.
@@ -169,6 +171,7 @@ impl ClaudeMcpRestrictions {
         Self {
             timeouts: ClaudeMcpTimeouts::from_settings(settings),
             grants: sources.as_ref().map(|_| Arc::new(grants)),
+            managed: Arc::new(settings_revisions(settings)),
             sources,
             invalid: Vec::new(),
             has_organization_policy,
@@ -197,6 +200,7 @@ pub(crate) struct ClaudeMcpLoad {
     pub(crate) restrictions: ClaudeMcpRestrictions,
     /// The winner of each name, including disabled servers.
     pub(crate) bindings: HashMap<McpServerName, McpServerBindingRef>,
+    managed: BTreeMap<McpServerName, ManagedSource>,
     /// Declarations visible only through the provider, including an ancestor project file.
     pub(crate) inherited: Vec<ClaudeMcpServer>,
     /// The names the process reports switched off.
@@ -231,6 +235,9 @@ impl ClaudeMcpLoad {
                 continue;
             }
             if let Some(binding) = load.binding(row, name.clone(), local_names) {
+                if let Some(source) = ManagedSource::of(row) {
+                    source.record(&mut load.managed, name.clone());
+                }
                 if row.status == Some(ClaudeMcpServerStatus::Disabled) {
                     load.disabled.push(name.clone());
                 }
@@ -285,6 +292,23 @@ impl ClaudeMcpLoad {
             }
         }
         load
+    }
+
+    /// The account's process must have loaded the same entry at the executing root.
+    /// A file comes from that machine. Settings include the provider's inherited policy.
+    pub(super) fn managed_revision(
+        &self,
+        binding: &McpServerBindingRef,
+        file: Option<&Map<String, Value>>,
+    ) -> Option<blake3::Hash> {
+        let name = binding.server_name();
+        if self.bindings.get(name) != Some(binding) || self.disabled.contains(name) {
+            return None;
+        }
+        match self.managed.get(name)? {
+            ManagedSource::File => ManagedSource::file_entry(name, file).revision(),
+            ManagedSource::Settings => self.restrictions.managed.get(name).copied(),
+        }
     }
 
     fn binding(
@@ -368,6 +392,22 @@ impl Default for ClaudeMcpLoads {
 }
 
 impl ClaudeMcpLoads {
+    /// The latest effective load on this account in this distribution and project.
+    pub(super) fn at_root(
+        &self,
+        place: &WslPlace,
+        root: &Path,
+        account: &ProviderAccountId,
+    ) -> Option<Arc<ClaudeMcpLoad>> {
+        let root = PlacedPath {
+            path: FilesystemPath::new(root.to_str()?.to_owned()).ok()?,
+            place: Some(place.clone()),
+        };
+        lock(&self.reports)
+            .peek(&(Some(root), Some(account.clone()), Some(place.clone())))
+            .cloned()
+    }
+
     /// Replaces the report of this location alone.
     pub(crate) fn record(&self, load: ClaudeMcpLoad, place: Option<WslPlace>) {
         let key = (load.root.clone(), load.account.clone(), place);

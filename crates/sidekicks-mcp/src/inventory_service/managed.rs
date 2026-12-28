@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::mem;
 
+use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::mcp_server::read::McpServerDeclaration;
 
@@ -32,18 +33,31 @@ pub(crate) fn permitted_source<'a>(
     )
 }
 
-/// Prefer a permitted account that actually loaded this binding, then the selected
-/// account. Account ids break ties independently of the order of the provider's reply.
+/// Prefer a permitted, loaded declaration over a masked status. Selection and
+/// account id break ties independently of the order of the provider's reply.
 pub(crate) fn preference<'a>(
     declaration: &'a McpServerDeclaration,
     readable: &[ProviderAccountId],
     selected: Option<&ProviderAccountId>,
-) -> (bool, bool, &'a str) {
+) -> (bool, bool, bool, &'a str) {
     let Some((account, _)) = declaration.managed_account() else {
-        return (false, false, "");
+        return (false, false, false, "");
     };
     let denied = permitted_source(declaration, readable).is_some_and(|result| result.is_err());
-    (denied, Some(account) != selected, account.as_str())
+    let incomplete = declaration.managed_revision().is_none()
+        || match declaration.config {
+            McpServerConfigView::Http { .. } | McpServerConfigView::Sse { .. } => {
+                declaration.sign_in_endpoint().is_none()
+            }
+            McpServerConfigView::Unknown { .. } => true,
+            McpServerConfigView::Stdio { .. } | McpServerConfigView::Ws { .. } => false,
+        };
+    (
+        denied,
+        incomplete,
+        Some(account) != selected,
+        account.as_str(),
+    )
 }
 
 /// Keep the preferred declaration intact, including its private endpoint identity.

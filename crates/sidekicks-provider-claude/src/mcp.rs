@@ -13,7 +13,8 @@ use sidekicks_contracts::mcp::server::requests::McpConfigFile;
 use sidekicks_ipc::redaction::sanitize_failure_chain;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpFailedAccount, McpFailedRoot, McpServersReadRequest, ProviderMcpServersReading,
+    McpAccountServers, McpFailedAccount, McpFailedRoot, McpServersReadRequest,
+    ProviderMcpServersReading,
 };
 use sidekicks_provider::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS;
 use tokio::sync::mpsc;
@@ -60,7 +61,7 @@ pub(crate) async fn read_claude_mcp_servers(
 ) -> Result<ProviderMcpServersReading, DriverError> {
     let groups = request.take_distributions(None);
     let accounts = request.provider_account_ids.clone();
-    let mut reading = read_at_home(driver, managed_settings_folder, request, None).await?;
+    let mut reading = read_at_home(driver, managed_settings_folder, request, None, &mut []).await?;
     for (place, mut request) in groups {
         let roots = request.attached_roots.clone();
         request.provider_account_ids.clone_from(&accounts);
@@ -81,13 +82,24 @@ pub(crate) async fn read_claude_mcp_servers(
                 .managed_settings
                 .as_ref()
                 .map(|path| guest.host_path(path));
-            read_at_home(driver, managed.as_deref(), request, Some(Arc::new(guest))).await
+            read_at_home(
+                driver,
+                managed.as_deref(),
+                request,
+                Some(Arc::new(guest)),
+                &mut reading.account_servers,
+            )
+            .await
         }
         .await;
         match result {
             Ok(rows) => reading.include_distribution(rows),
             Err(error) => {
-                tracing::warn!(distribution = place.distro.as_str(), error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS), "Claude Code could not read MCP settings in the distribution");
+                tracing::warn!(
+                    distribution = place.distro.as_str(),
+                    error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS),
+                    "Claude Code could not read MCP settings in the distribution"
+                );
                 reading.failed_roots.extend(
                     roots
                         .into_iter()
@@ -104,6 +116,7 @@ async fn read_at_home(
     managed_settings_folder: Option<&Path>,
     request: McpServersReadRequest,
     guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
+    native_accounts: &mut [McpAccountServers],
 ) -> Result<ProviderMcpServersReading, DriverError> {
     let mut refused_config_files = Vec::new();
     let managed_mcp_servers = match read_managed_mcp_file(managed_settings_folder).await {
@@ -210,8 +223,10 @@ async fn read_at_home(
                 accounts.push(servers);
             }
             Err(error) => {
-                tracing::warn!(error = %sanitize_failure_chain(&*error, FAILURE_TEXT_MAX_CODE_POINTS),
-                    "Claude Code could not report an account's servers");
+                tracing::warn!(
+                    error = %sanitize_failure_chain(&*error, FAILURE_TEXT_MAX_CODE_POINTS),
+                    "Claude Code could not report an account's servers"
+                );
                 let failed = McpFailedAccount {
                     provider_account_id: provider_account_id.clone(),
                 };
@@ -243,10 +258,13 @@ async fn read_at_home(
         &request.attached_roots,
         &request.provider_account_ids,
     );
+    if guest.is_some() {
+        precedence::verify_guest_roots(native_accounts, &reports, managed_mcp_servers.as_ref());
+    }
     let ranking = rank_claude_mcp_servers(
         &reading,
         &accounts,
-        has_managed_mcp_file,
+        managed_mcp_servers.as_ref(),
         &plugin_verdicts,
         &reports,
     );
@@ -258,9 +276,7 @@ async fn read_at_home(
                 .chain(&account.organization_readings)
             {
                 if request.probe.contains(&row.binding)
-                    && !probe_readings
-                        .iter()
-                        .any(|other| other.binding == row.binding)
+                    && !probe_readings.iter().any(|other| other.same_source(row))
                 {
                     probe_readings.push(row.clone());
                 }

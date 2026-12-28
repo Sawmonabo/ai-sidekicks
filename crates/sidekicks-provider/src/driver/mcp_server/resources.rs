@@ -16,6 +16,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::WslPlace;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::commands::McpConnectionOrigin;
 use sidekicks_contracts::session::controls::methods::SessionMcpResource;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -178,6 +179,8 @@ pub struct McpServerLaunch {
     pub guest: Option<std::sync::Arc<crate::wsl::GuestHome>>,
     /// The exact provider, scope and name selected for this call.
     pub binding: McpServerBindingRef,
+    /// The account whose policy and declarations authorized this launch.
+    pub provider_account_id: Option<ProviderAccountId>,
     /// The declaration's root, or the project whose config selected the plugin.
     pub root_folder: Option<PathBuf>,
     /// The complete provider entry or installed plugin selected for a workflow.
@@ -238,6 +241,8 @@ pub enum McpServerReach {
         distribution: Option<WslPlace>,
         /// The address.
         address: McpServerAddress,
+        /// A private connection to this OAuth server requires an active app grant.
+        requires_sign_in: bool,
         /// The headers each request carries, values included.
         headers: Vec<(String, String)>,
     },

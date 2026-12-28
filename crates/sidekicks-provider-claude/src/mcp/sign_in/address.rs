@@ -17,11 +17,11 @@ use sidekicks_provider::driver::mcp_server::address::{McpSignInEndpoint, names_s
 use sidekicks_provider::driver::mcp_server::read::{McpServerSignInSettings, binding_distribution};
 
 use super::owner_client_secret::read_claude_owner_client_secret;
-use super::{ClaudeMcpSignInSources, folder, read_sign_in_entry};
+use super::{ClaudeMcpSignInSources, SignInEntry, folder, read_sign_in_entry};
 use crate::lifecycle::ClaudeDriver;
 use crate::mcp::config::{
-    ClaudeDeclaredEntry, ClaudeOAuthMember, ClaudeServerEntryReader, HEADERS_MEMBER, HTTP_TYPE,
-    OAUTH_MEMBER, SSE_TYPE, URL_MEMBER, normalize_transport_type,
+    ClaudeOAuthMember, ClaudeServerEntryReader, HEADERS_MEMBER, HTTP_TYPE, OAUTH_MEMBER, SSE_TYPE,
+    URL_MEMBER, normalize_transport_type,
 };
 use crate::mcp::variables::{ClaudePluginPlaceholders, fill_entry_plugin_placeholders};
 use crate::session::transport::mcp_status::ClaudeMcpStatusReply;
@@ -72,14 +72,20 @@ pub(crate) async fn read_selected(
     })))
 }
 
-impl ClaudeDeclaredEntry {
+impl SignInEntry {
     /// Bind the exact entry to the inventory read before any substitution.
     /// The client registration still uses Claude's plugin placeholders.
     pub(super) fn into_sign_in(
         self,
         binding: &McpServerBindingRef,
     ) -> Result<(Entry, McpServerSignInSettings), DriverError> {
-        let url = self
+        let Self::Declared(declared) = &self else {
+            return Err(NoPersonServerEntry {
+                binding: binding.clone(),
+            }
+            .into());
+        };
+        let url = declared
             .entry
             .get(URL_MEMBER)
             .and_then(Value::as_str)
@@ -102,12 +108,18 @@ impl ClaudeDeclaredEntry {
         self,
         binding: &McpServerBindingRef,
     ) -> Result<Entry, DriverError> {
-        let entry = match self.plugin_folders {
+        let Self::Declared(declared) = self else {
+            return Err(NoPersonServerEntry {
+                binding: binding.clone(),
+            }
+            .into());
+        };
+        let entry = match declared.plugin_folders {
             Some(folders) => fill_entry_plugin_placeholders(
-                self.entry,
+                declared.entry,
                 &ClaudePluginPlaceholders::new(&folders, None),
             ),
-            None => self.entry,
+            None => declared.entry,
         };
         match entry {
             Value::Object(entry) => Ok(entry),
@@ -351,15 +363,17 @@ pub(crate) async fn read_claude_server_addresses(
         let mut pending = Vec::new();
         for (i, request) in group {
             let binding = &request.binding;
-            match read_sign_in_entry(
+            let result = read_sign_in_entry(
                 &sources,
                 &mut entries,
                 binding,
                 request.provider_account_id.as_ref(),
             )
-            .await
-            .and_then(|entry| entry.into_sign_in_values(binding))
-            {
+            .await;
+            if matches!(result, Ok(SignInEntry::ListedOnly)) {
+                continue;
+            }
+            match result.and_then(|entry| entry.into_sign_in_values(binding)) {
                 Err(error) => readings[i] = Err(error),
                 Ok(entry) if !remote(&entry) => {
                     readings[i] = Err(NoPersonServerEntry {

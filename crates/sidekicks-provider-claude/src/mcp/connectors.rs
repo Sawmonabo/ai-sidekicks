@@ -10,21 +10,18 @@ use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::mcp_server::read::McpProbeReading;
-use sidekicks_provider::driver::mcp_server::status::McpServerStatusEmission;
 use tokio::time::Instant;
 
 use crate::DESCRIPTOR;
 use crate::mcp::config::ClaudeMcpServer;
 use crate::mcp::connectors::organization_mark::ClaudeConnectorMarks;
-use crate::mcp::organization::{
-    is_organization_row, read_claude_organization_servers, remote_server_view,
-};
+use crate::mcp::organization::{read_claude_organization_servers, remote_server_view};
 use crate::mcp::precedence::ClaudeMcpAccountServers;
 use crate::session::errors::ClaudeSessionError;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{ClaudeControlRequest, ClaudeSettingsReply};
 use crate::session::transport::mcp_status::{ClaudeMcpServerStatusRow, ClaudeMcpStatusReply};
-use crate::tools::normalize_claude_mcp_status_reply;
+use crate::tools::normalize_claude_mcp_status_row;
 use crate::version::read_reported_version;
 
 pub(crate) mod organization_mark;
@@ -121,7 +118,6 @@ pub(crate) fn read_claude_account_servers(
     marks: Option<&ClaudeConnectorMarks>,
 ) -> ClaudeMcpAccountServers {
     let reply = &answers.mcp_status;
-    let emissions = normalize_claude_mcp_status_reply(reply).map_or_default(|read| read.emissions);
     let rows = reply
         .servers
         .as_ref()
@@ -133,7 +129,7 @@ pub(crate) fn read_claude_account_servers(
         .filter(|row| is_connector_row(row))
         .filter_map(|row| {
             let connector = read_connector(provider_account_id, row, marks)?;
-            let reading = read_row_reading(&connector.binding, row, &emissions)?;
+            let reading = read_row_reading(&connector.binding, None, row)?;
             Some((connector, reading))
         })
         .unzip();
@@ -141,26 +137,18 @@ pub(crate) fn read_claude_account_servers(
         .servers
         .iter()
         .filter_map(|server| {
-            let name = server.binding.server_name().as_str();
-            let row = rows
-                .iter()
-                .find(|row| is_organization_row(row) && row.name.as_deref() == Some(name))?;
-            read_row_reading(&server.binding, row, &emissions)
+            let name = server.binding.server_name();
+            let row = rows.iter().find(|row| organization.loaded_row(name, row))?;
+            read_row_reading(&server.binding, Some(provider_account_id), row)
         })
         .collect();
     ClaudeMcpAccountServers {
         restrictions: crate::mcp::loads::ClaudeMcpRestrictions::read(&settings),
-        loaded_organization_servers: rows
-            .iter()
-            .filter(|row| is_organization_row(row))
-            .filter_map(|row| McpServerName::new(row.name.clone()?).ok())
-            .collect(),
         provider_account_id: provider_account_id.clone(),
-        organization_servers: organization.servers,
+        organization,
         connectors,
         connector_readings,
         organization_readings,
-        organization_entries: organization.entries,
     }
 }
 
@@ -180,17 +168,16 @@ pub(crate) fn is_connector_row(row: &ClaudeMcpServerStatusRow) -> bool {
 // text through the one status mapping, and its tools; `None` for a row the mapping refused.
 fn read_row_reading(
     binding: &McpServerBindingRef,
+    managed_account: Option<&ProviderAccountId>,
     row: &ClaudeMcpServerStatusRow,
-    emissions: &[McpServerStatusEmission],
 ) -> Option<McpProbeReading> {
-    let emission = emissions
-        .iter()
-        .find(|emission| Some(emission.server_name.as_str()) == row.name.as_deref())?;
+    let emission = normalize_claude_mcp_status_row(row).ok()?;
     Some(McpProbeReading {
         binding: binding.clone(),
+        managed_account: managed_account.cloned(),
         reading: emission.reading,
-        failure_text: emission.failure_text.clone(),
-        tools: emission.tools.clone().unwrap_or_default(),
+        failure_text: emission.failure_text,
+        tools: emission.tools.unwrap_or_default(),
     })
 }
 

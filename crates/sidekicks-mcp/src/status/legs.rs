@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use sidekicks_contracts::mcp::server::inventory::{McpServerFailedReason, McpServerLegStatus};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
@@ -67,6 +68,7 @@ struct Leg {
 
 /// The machine probe's newest reading of a binding.
 struct ProbeReading {
+    managed_account: Option<ProviderAccountId>,
     status: McpServerStatus,
     failure_text: Option<String>,
     tools: Arc<[McpListedTool]>,
@@ -77,8 +79,11 @@ struct ProbeReading {
 struct BindingStatus {
     /// The legs holding an entry for the binding: the index the fold reads instead of every leg.
     legs: HashSet<LegId>,
-    /// The machine probe's newest reading.
-    probe: Option<ProbeReading>,
+    /// The fallback for this binding, including when its last live leg retires.
+    probe: Option<Arc<ProbeReading>>,
+    /// One observation per declared account. The inventory selects the fallback
+    /// only after it has resolved policy and the account in use.
+    managed: HashMap<ProviderAccountId, Arc<ProbeReading>>,
     /// The aggregate the last change left, the previous status of the next `sessionEnded`.
     aggregate: McpServerStatus,
 }
@@ -344,64 +349,102 @@ impl McpLegs {
     pub(super) fn record_probe(
         &mut self,
         binding: &McpServerBindingRef,
+        managed_account: Option<ProviderAccountId>,
         status: McpServerStatus,
         failure_text: Option<String>,
         tools: Vec<McpListedTool>,
         observed_at: WireInstant,
     ) -> ObservationOutcome {
         let key = McpBindingKey::of(binding);
-        let previous_tools = self.current_tools(&key);
-        let binding_status = self
-            .bindings
-            .entry(key.clone())
-            .or_insert_with(BindingStatus::new);
-        let previous_status = binding_status
-            .probe
-            .as_ref()
-            .map_or(McpServerStatus::Unknown, |probe| probe.status);
-        binding_status.probe = Some(ProbeReading {
+        let probe = Arc::new(ProbeReading {
+            managed_account,
             status,
-            failure_text: failure_text.clone(),
+            failure_text,
             tools: Arc::from(tools),
             observed_at,
         });
-        self.refold(&key);
-        let changes = (previous_status != status || previous_tools != self.current_tools(&key))
-            .then_some(StatusChange {
-                binding_key: key,
-                origin: ChangeOrigin::MachineProbe,
-                previous_status,
-                status,
-                failure_text,
-            })
-            .into_iter()
-            .collect();
+        let held = self
+            .bindings
+            .entry(key.clone())
+            .or_insert_with(BindingStatus::new);
+        let changes = if let Some(account) = &probe.managed_account {
+            held.managed.insert(account.clone(), probe);
+            Vec::new()
+        } else {
+            self.replace_probe(&key, Some(probe)).into_iter().collect()
+        };
         ObservationOutcome {
             changes,
             observed_binding: Some(binding.clone()),
         }
     }
 
-    /// Drops the probe reading of every binding of `provider` that `except` does not hold, so a
-    /// binding gone from the provider's config is not kept; one with no leg left is forgotten,
-    /// and one a live leg holds keeps its legs. It sends no notice: such a binding lists no row
-    /// for one to land on.
+    /// A switch can change the fallback even on a read without a new probe.
+    /// An account with no observation never inherits another account's report.
+    pub(super) fn select_probe(
+        &mut self,
+        key: &McpBindingKey,
+        account: &ProviderAccountId,
+    ) -> Option<StatusChange> {
+        let held = self.bindings.get(key)?;
+        let selected = held.managed.get(account).cloned();
+        self.replace_probe(key, selected)
+    }
+
+    fn replace_probe(
+        &mut self,
+        key: &McpBindingKey,
+        selected: Option<Arc<ProbeReading>>,
+    ) -> Option<StatusChange> {
+        let previous = &self.bindings.get(key)?.probe;
+        if matches!((previous, &selected), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+            || previous.is_none() && selected.is_none()
+        {
+            return None;
+        }
+        let previous_status = previous
+            .as_ref()
+            .map_or(McpServerStatus::Unknown, |probe| probe.status);
+        let status = selected
+            .as_ref()
+            .map_or(McpServerStatus::Unknown, |probe| probe.status);
+        let failure_changed = status == McpServerStatus::Failed
+            && previous
+                .as_ref()
+                .and_then(|probe| probe.failure_text.as_ref())
+                != selected
+                    .as_ref()
+                    .and_then(|probe| probe.failure_text.as_ref());
+        let previous_tools = self.current_tools(key);
+        self.bindings.get_mut(key)?.probe = selected.clone();
+        self.refold(key);
+        (previous_status != status || failure_changed || previous_tools != self.current_tools(key))
+            .then(|| StatusChange {
+                binding_key: key.clone(),
+                origin: ChangeOrigin::MachineProbe,
+                previous_status,
+                status,
+                failure_text: selected.and_then(|probe| probe.failure_text.clone()),
+            })
+    }
+
+    /// Drop each removed declaration's observation and leave its live legs intact.
     pub(super) fn forget_probes_of(
         &mut self,
         provider: &ProviderId,
-        except: &HashSet<McpBindingKey>,
+        retain: impl Fn(&McpBindingKey, Option<&ProviderAccountId>) -> bool,
     ) {
         let forgotten: Vec<McpBindingKey> = self
             .bindings
             .iter_mut()
-            .filter(|(key, binding_status)| {
-                &key.provider == provider
-                    && !except.contains(*key)
-                    && binding_status.probe.is_some()
-            })
-            .map(|(key, binding_status)| {
-                binding_status.probe = None;
-                key.clone()
+            .filter(|(key, _)| &key.provider == provider)
+            .filter_map(|(key, binding)| {
+                let before = binding.managed.len();
+                binding.managed.retain(|owner, _| retain(key, Some(owner)));
+                let removed = binding
+                    .probe
+                    .take_if(|probe| !retain(key, probe.managed_account.as_ref()));
+                (removed.is_some() || before != binding.managed.len()).then(|| key.clone())
             })
             .collect();
         for key in forgotten {
@@ -415,20 +458,18 @@ impl McpLegs {
         let Some(binding) = self.bindings.get(key) else {
             return Arc::default();
         };
-        // The stored instant is fixed-width UTC text, so its text order is its time order.
-        live_servers(&self.legs, key, binding)
-            .filter_map(|(_, server, _)| server.tools.as_ref())
-            .max_by(|one, other| one.observed_at.as_str().cmp(other.observed_at.as_str()))
-            .map(|reading| Arc::clone(&reading.tools))
-            .or_else(|| binding.probe.as_ref().map(|probe| Arc::clone(&probe.tools)))
-            .unwrap_or_default()
+        newest_tools(&self.legs, key, binding, binding.probe.as_deref())
     }
 
     /// `key`'s status, the legs in its aggregate, its server's newest tools (the newest list a
     /// live leg in the aggregate reported, else the probe's) and the failure text of the deciding
     /// reading for a `failed` status; `unknown` with no leg and no tools for a binding
     /// nothing reports.
-    pub(super) fn reading(&self, key: &McpBindingKey) -> McpBindingStatusReading {
+    pub(super) fn reading(
+        &self,
+        key: &McpBindingKey,
+        account: Option<&ProviderAccountId>,
+    ) -> McpBindingStatusReading {
         let Some(binding_status) = self.bindings.get(key) else {
             return McpBindingStatusReading {
                 status: McpServerStatus::Unknown,
@@ -438,7 +479,14 @@ impl McpLegs {
                 failure_text: None,
             };
         };
-        let fold = fold(&self.legs, key, binding_status);
+        let probe = match account {
+            Some(owner) => binding_status.managed.get(owner).map(Arc::as_ref),
+            None => binding_status
+                .probe
+                .as_deref()
+                .filter(|probe| probe.managed_account.is_none()),
+        };
+        let fold = fold(&self.legs, key, binding_status, probe);
         let legs: Vec<McpServerLegStatus> = live_servers(&self.legs, key, binding_status)
             .map(|(leg_id, server, status)| leg_status(leg_id, server, status))
             .collect();
@@ -450,7 +498,7 @@ impl McpLegs {
             failure_text,
             legs,
             observed_at: fold.observed_at,
-            tools: self.current_tools(key),
+            tools: newest_tools(&self.legs, key, binding_status, probe),
         }
     }
 
@@ -492,13 +540,21 @@ impl McpLegs {
     /// its aggregate `unknown`.
     fn refold(&mut self, key: &McpBindingKey) -> Option<AggregateFold> {
         let binding_status = self.bindings.get(key)?;
-        let folded = fold(&self.legs, key, binding_status);
+        let folded = fold(
+            &self.legs,
+            key,
+            binding_status,
+            binding_status.probe.as_deref(),
+        );
         let aggregate = AggregateFold {
             previous_status: binding_status.aggregate,
             status: folded.status,
             failure_text: folded.failure_text,
         };
-        if binding_status.legs.is_empty() && binding_status.probe.is_none() {
+        if binding_status.legs.is_empty()
+            && binding_status.probe.is_none()
+            && binding_status.managed.is_empty()
+        {
             self.bindings.remove(key);
         } else if let Some(binding_status) = self.bindings.get_mut(key) {
             binding_status.aggregate = aggregate.status;
@@ -537,6 +593,7 @@ impl BindingStatus {
         Self {
             legs: HashSet::new(),
             probe: None,
+            managed: HashMap::new(),
             aggregate: McpServerStatus::Unknown,
         }
     }
@@ -593,10 +650,30 @@ fn live_servers<'a>(
     })
 }
 
+fn newest_tools(
+    legs: &HashMap<LegId, Leg>,
+    key: &McpBindingKey,
+    binding: &BindingStatus,
+    probe: Option<&ProbeReading>,
+) -> Arc<[McpListedTool]> {
+    // The stored instant is fixed-width UTC text, so its text order is its time order.
+    live_servers(legs, key, binding)
+        .filter_map(|(_, server, _)| server.tools.as_ref())
+        .max_by(|one, other| one.observed_at.as_str().cmp(other.observed_at.as_str()))
+        .map(|reading| Arc::clone(&reading.tools))
+        .or_else(|| probe.map(|probe| Arc::clone(&probe.tools)))
+        .unwrap_or_default()
+}
+
 /// The most severe status among `key`'s live legs, ties going to the newest, with its error text;
 /// else the probe's newest reading; else `unknown`. `observed_at` is the newest live leg's, else
 /// the probe's.
-fn fold(legs: &HashMap<LegId, Leg>, key: &McpBindingKey, binding_status: &BindingStatus) -> Fold {
+fn fold(
+    legs: &HashMap<LegId, Leg>,
+    key: &McpBindingKey,
+    binding_status: &BindingStatus,
+    probe: Option<&ProbeReading>,
+) -> Fold {
     let mut deciding: Option<(usize, McpServerStatus, &LegServer)> = None;
     let mut newest: Option<&WireInstant> = None;
     for (_, server, status) in live_servers(legs, key, binding_status) {
@@ -619,7 +696,7 @@ fn fold(legs: &HashMap<LegId, Leg>, key: &McpBindingKey, binding_status: &Bindin
             observed_at: newest.cloned(),
         };
     }
-    match &binding_status.probe {
+    match probe {
         Some(probe) => Fold {
             status: probe.status,
             failure_text: probe.failure_text.clone(),

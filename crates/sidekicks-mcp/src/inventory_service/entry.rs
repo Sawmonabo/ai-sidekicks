@@ -20,13 +20,14 @@ use crate::binding::store::PROJECT_SWITCH_SCOPES;
 use crate::sign_in::server::InventorySignIn;
 
 impl McpInventoryService {
-    /// Applies this read's provider verdict and withholds write-only arguments before serialization.
+    /// Apply the provider verdict and withhold write-only arguments before serialization.
     pub(super) fn entry(
         &self,
         key: &McpBindingKey,
         row: McpBindingRow,
         context: &McpInventoryContext,
         read_at: &WireInstant,
+        stamp: Option<u64>,
         sign_in: InventorySignIn,
     ) -> McpServerInventoryEntry {
         let enabled = row.own_switch();
@@ -34,7 +35,15 @@ impl McpInventoryService {
             declaration,
             stored,
         } = row;
-        let status_reading = self.sources.tracker.reading(key);
+        let account = declaration.managed_account().map(|(owner, _)| owner);
+        let managed = account.is_some();
+        let status_reading = self.sources.tracker.inventory_reading(key, account, || {
+            stamp.is_some_and(|stamp| {
+                self.sources
+                    .attribution
+                    .is_current_read(&key.provider, stamp)
+            })
+        });
         let server_binding_id = key.server_binding_id();
         let native = declaration.native_sign_in();
         let observed_sign_in = sign_in
@@ -68,7 +77,8 @@ impl McpInventoryService {
             Some(McpPluginVerdict::Unread) => {
                 (McpServerStatus::Unknown, Some(read_at.clone()), None)
             }
-            None if declaration.unreported_text.is_some() => (
+            // A missing account report cannot override a session serving this binding.
+            None if declaration.unreported_text.is_some() && (!managed || legs.is_none()) => (
                 McpServerStatus::Failed,
                 Some(read_at.clone()),
                 declaration

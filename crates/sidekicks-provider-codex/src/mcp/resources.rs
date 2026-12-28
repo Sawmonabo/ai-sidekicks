@@ -97,6 +97,7 @@ impl CodexDriver {
             entry_revision,
             working_folder,
             environment,
+            ..
         } = launch;
         let unavailable = || DriverError::from(not_a_session_server(binding.server_name()));
         let entry = if matches!(&binding, McpServerBindingRef::Plugin { .. }) {
@@ -545,6 +546,7 @@ pub(super) fn effective_reach(
         headers.insert("Authorization".to_owned(), format!("Bearer {token}"));
     }
     Ok(McpServerReach::Address {
+        requires_sign_in: false,
         startup_timeout,
         tool_timeout,
         distribution,

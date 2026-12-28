@@ -253,6 +253,10 @@ pub enum McpAccountSignIn {
         account: ProviderAccountId,
         /// Whether the provider reported loading this server for that account.
         loaded: bool,
+        /// The complete source and entry for a private launch, absent for status-only reports.
+        revision: Option<blake3::Hash>,
+        /// Distribution roots where this account reported the same enabled declaration.
+        verified_guest_roots: Vec<PlacedPath>,
     },
     /// The selected account did not report this server's route.
     Unread,
@@ -421,6 +425,9 @@ pub struct McpAccountServers {
 pub struct McpProbeReading {
     /// The binding.
     pub binding: McpServerBindingRef,
+    /// The account that reported this managed declaration. Connectors already
+    /// name their account in the binding. Machine declarations have none.
+    pub managed_account: Option<ProviderAccountId>,
     /// What the provider reported.
     pub reading: McpServerReading,
     /// The provider's error text for the server, sanitized and cut to a bound.
@@ -429,12 +436,33 @@ pub struct McpProbeReading {
     pub tools: Vec<McpListedTool>,
 }
 
+impl McpProbeReading {
+    /// Only observations of the same declaration can replace one another.
+    pub fn same_source(&self, other: &Self) -> bool {
+        self.binding == other.binding && self.managed_account == other.managed_account
+    }
+}
+
 impl McpServerDeclaration {
     /// The source of an account-specific organization declaration and its load result.
     pub fn managed_account(&self) -> Option<(&ProviderAccountId, bool)> {
         match self.account_sign_in.as_ref()? {
-            McpAccountSignIn::Managed { account, loaded } => Some((account, *loaded)),
+            McpAccountSignIn::Managed {
+                account, loaded, ..
+            } => Some((account, *loaded)),
             McpAccountSignIn::Reported { .. } | McpAccountSignIn::Unread => None,
+        }
+    }
+
+    /// The full managed entry this account loaded. A masked status cannot authorize a launch.
+    pub fn managed_revision(&self) -> Option<blake3::Hash> {
+        match self.account_sign_in.as_ref()? {
+            McpAccountSignIn::Managed {
+                loaded: true,
+                revision,
+                ..
+            } => *revision,
+            _ => None,
         }
     }
 
@@ -442,12 +470,13 @@ impl McpServerDeclaration {
     pub fn sign_in_endpoint(&self) -> Option<McpSignInEndpoint> {
         match &self.account_sign_in {
             Some(McpAccountSignIn::Reported { endpoint, .. }) => Some(*endpoint),
-            Some(McpAccountSignIn::Unread | McpAccountSignIn::Managed { loaded: false, .. }) => {
-                None
-            }
-            Some(McpAccountSignIn::Managed { loaded: true, .. }) | None => {
-                self.sign_in_settings.as_ref()?.declared_endpoint
-            }
+            Some(McpAccountSignIn::Managed {
+                loaded: true,
+                revision: Some(_),
+                ..
+            })
+            | None => self.sign_in_settings.as_ref()?.declared_endpoint,
+            Some(McpAccountSignIn::Unread | McpAccountSignIn::Managed { .. }) => None,
         }
     }
 
@@ -597,7 +626,7 @@ impl ProviderMcpServersReading {
             if !self
                 .probe_readings
                 .iter()
-                .any(|prior| prior.binding == observation.binding)
+                .any(|prior| prior.same_source(&observation))
             {
                 self.probe_readings.push(observation);
             }

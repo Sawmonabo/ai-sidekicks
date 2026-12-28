@@ -91,9 +91,9 @@ pub(crate) fn codex_probe_targets(
 /// The conversations the probe of `targets` starts, each at a place one is loaded: a project's or
 /// a root's own binding at its root; any other at the first attached root that loads it, else at
 /// the person's home folder, where no attached root re-declares its name; a plugin's server, sent
-/// whole, at a place where the plugin is enabled. Each starts as that place's own merge has it: switched on by name
-/// where the merge there switches it off. A target no place loads, at a root that is not attached,
-/// or a plugin's server no installed plugin declares, is logged and not probed.
+/// whole, at a place where the plugin is enabled. Each starts with that place's merged settings,
+/// switched on by name where the merge switches it off. A target no place loads, at a root that
+/// is not attached, or a plugin's server no installed plugin declares, is logged and not probed.
 pub(crate) fn plan_codex_mcp_probe(
     targets: &[McpProbeTarget],
     reading: &CodexMcpConfigReading,
@@ -588,6 +588,7 @@ fn read_server(
     };
     McpProbeReading {
         binding: server.binding.clone(),
+        managed_account: None,
         reading,
         failure_text,
         tools,

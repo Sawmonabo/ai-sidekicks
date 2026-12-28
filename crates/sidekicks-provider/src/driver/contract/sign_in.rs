@@ -173,8 +173,8 @@ pub struct McpServerAddressRead {
 pub enum McpServerAddressReading {
     /// The whole address, its user name and query kept and its variables filled.
     Declared(McpServerAddress),
-    /// The entry's `url`, once filled, still names a variable with no value or is not a web
-    /// address.
+    /// The provider listed the server without its full entry, or the filled URL
+    /// still names a variable with no value or is not a web address.
     Unreadable,
 }
 

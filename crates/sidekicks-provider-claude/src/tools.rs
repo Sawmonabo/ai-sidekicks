@@ -19,8 +19,8 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::agent_run::AgentSettings;
 use sidekicks_provider::driver::callback_tool::SessionCallbacks;
 use sidekicks_provider::driver::mcp_server::status::{
-    McpServerReading, McpServerStatusIngestRejection, McpServerStatusIngestResult,
-    bound_mcp_server_status_emission,
+    McpServerReading, McpServerStatusEmission, McpServerStatusIngestRejection,
+    McpServerStatusIngestResult, bound_mcp_server_status_emission,
 };
 use sidekicks_provider::driver::native_helpers::PortableTool;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
@@ -30,7 +30,9 @@ use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use crate::hooks::registration::CLAUDE_HELPER_TOOL_NAME;
 use crate::mcp::precedence::claude_reported_server_name;
 use crate::session::rules::{compose_claude_tool_server_name, is_claude_tool_server_rule};
-use crate::session::transport::mcp_status::{ClaudeMcpServerStatus, ClaudeMcpStatusReply};
+use crate::session::transport::mcp_status::{
+    ClaudeMcpServerStatus, ClaudeMcpServerStatusRow, ClaudeMcpStatusReply,
+};
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 
 /// The tools Claude Code adds to a helper whenever native memory is enabled.
@@ -454,19 +456,27 @@ pub(crate) fn normalize_claude_mcp_status_reply(
     let rows = &reply.servers.as_ref()?.0;
     let mut result = McpServerStatusIngestResult::default();
     for row in rows {
-        let text_of = |text: &Option<String>| text.clone().map_or(Value::Null, Value::String);
-        match bound_mcp_server_status_emission(
-            &text_of(&row.name),
-            claude_mcp_server_reading(row.status),
-            &text_of(&row.error),
-            row.tools.is_some().then(|| row.listed_tools()),
-        ) {
+        match normalize_claude_mcp_status_row(row) {
             Ok(emission) => result.emissions.push(emission),
             Err(rejection) => result.rejections.push(rejection),
         }
     }
     Some(result)
 }
+
+/// Normalize the exact row its source selected. Reject names outside the wire bound.
+pub(crate) fn normalize_claude_mcp_status_row(
+    row: &ClaudeMcpServerStatusRow,
+) -> Result<McpServerStatusEmission, McpServerStatusIngestRejection> {
+    let text_of = |text: &Option<String>| text.clone().map_or(Value::Null, Value::String);
+    bound_mcp_server_status_emission(
+        &text_of(&row.name),
+        claude_mcp_server_reading(row.status),
+        &text_of(&row.error),
+        row.tools.is_some().then(|| row.listed_tools()),
+    )
+}
+
 // The reading of one status Claude Code sent for a server, the one map the `system/init` list and
 // the `mcp_status` answer share: `disabled` is the server switched off for the project, not a
 // status, and a status that is none of the five words (`None`) reads as `unknown`.

@@ -46,16 +46,11 @@ pub(crate) struct McpBindingRow {
     pub(crate) stored: Option<McpStoredBinding>,
 }
 
-/// Which binding each server name a session reports resolves to, per provider and project root:
-/// what the provider loads there by its own config, and for a session in no root, the provider's
-/// root-free bindings; a session's own set of tool servers is read by its status producer first.
-/// It also keeps the declarations each provider's own config made, which a session's set is
-/// composed from. It sits behind a lock taken only for a lookup or a replacement, never across an
-/// await, so a status producer reads it without waiting. Each read that replaces it is stamped
-/// before its driver read, so an older read that finishes later replaces nothing but, where it
-/// asked the accounts and no later read that asked them has replaced their bindings, those; a leg
-/// holding a report no name resolved waits on it and is handed each replacement; an opening waits
-/// on a provider's first fill before it composes a session's set from it.
+/// Provider declarations and name resolution by project and account. Status prefers
+/// a session's reported bindings. Calls can also identify the account in use.
+/// Reads are stamped before asking the driver. Only the newest read replaces each
+/// of the config and account reports, under a lock never held across an await.
+/// Openings wait for the first fill and unresolved legs retry on each replacement.
 #[derive(Debug, Default)]
 pub struct McpAttributionTable {
     roots: Mutex<McpAttributionRoots>,
@@ -126,6 +121,19 @@ struct McpAttributionRoots {
     applied_account_stamps: HashMap<ProviderId, u64>,
     /// The providers whose fill's read failed before any read replaced their declarations.
     failed_first_fills: HashSet<ProviderId>,
+}
+
+impl McpAttributionRoots {
+    fn account_servers(
+        &self,
+        provider: &ProviderId,
+        account: &ProviderAccountId,
+    ) -> Option<&McpAccountServers> {
+        self.account_declared
+            .get(provider)?
+            .iter()
+            .find(|servers| &servers.provider_account_id == account)
+    }
 }
 
 /// Whether a reading asked the provider's accounts, which decides where the table takes the
@@ -355,14 +363,12 @@ impl McpAttributionTable {
                 roots.applied_stamps.insert(provider.clone(), stamp);
                 roots.failed_first_fills.remove(provider);
             }
-            let declared: Vec<&McpServerBindingRef> = roots
+            let declared = roots
                 .config_declarations
                 .get(provider)
-                .into_iter()
-                .flatten()
-                .map(|declaration| &declaration.binding)
-                .collect();
-            let mut root_free = find_root_free(&declared);
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let mut root_free = find_root_free(declared);
             if let Some(configs) = roots.session_configs.get(provider)
                 && !configs.is_empty()
             {
@@ -440,13 +446,8 @@ impl McpAttributionTable {
     ) -> bool {
         let roots = lock(&self.roots);
         roots
-            .account_declared
-            .get(provider)
-            .is_some_and(|accounts| {
-                accounts.iter().any(|entry| {
-                    &entry.provider_account_id == account && entry.declarations.is_some()
-                })
-            })
+            .account_servers(provider, account)
+            .is_some_and(|entry| entry.declarations.is_some())
             && roots
                 .session_configs
                 .get(provider)
@@ -500,13 +501,7 @@ impl McpAttributionTable {
         root: Option<&PlacedPath>,
     ) -> Vec<(McpServerDeclaration, Option<McpConfiguredServer>)> {
         let roots = lock(&self.roots);
-        let Some(servers) = roots
-            .account_declared
-            .get(provider)
-            .into_iter()
-            .flatten()
-            .find(|servers| &servers.provider_account_id == account)
-        else {
+        let Some(servers) = roots.account_servers(provider, account) else {
             tracing::warn!("MCP account policy is unreadable, leaving external servers off");
             return Vec::new();
         };
@@ -598,10 +593,43 @@ impl McpAttributionTable {
         .unwrap_or_default()
     }
 
-    /// The binding `server_name` resolves to in a session of `provider` at `root`: what the
-    /// provider loads there; in a session with no root, the provider's root-free binding of that
-    /// name. `None` for a name neither holds, which never falls back to another root's or scope's
-    /// binding; the session's own set is read by its status producer before this.
+    /// A managed server loaded by this account owns its root-free name ahead
+    /// of the personal declaration, even if its switch prevents the call.
+    pub(crate) fn resolve_for_call(
+        &self,
+        binding: &McpServerBindingRef,
+        root: Option<&PlacedPath>,
+        account: Option<&ProviderAccountId>,
+    ) -> Option<McpServerBindingRef> {
+        let provider = binding.provider();
+        let name = binding.server_name();
+        let (
+            None,
+            Some(account),
+            McpServerBindingRef::Managed { .. } | McpServerBindingRef::User { .. },
+        ) = (root, account, binding)
+        else {
+            return self.resolve(provider, root, name);
+        };
+        let roots = lock(&self.roots);
+        let rows = roots
+            .account_servers(provider, account)
+            .and_then(|entry| entry.declarations.as_deref())
+            .unwrap_or_default();
+        rows.iter()
+            .find(|row| {
+                matches!(row.binding, McpServerBindingRef::Managed { .. })
+                    && row.binding.provider() == provider
+                    && row.binding.server_name() == name
+                    && row.managed_account() == Some((account, true))
+            })
+            .map(|row| &row.binding)
+            .or_else(|| roots.root_free.get(provider)?.get(name))
+            .cloned()
+    }
+
+    /// What the provider loads at this root without assuming an account.
+    /// A missing name never falls back to another root or scope.
     pub fn resolve(
         &self,
         provider: &ProviderId,
@@ -678,16 +706,16 @@ fn read_provider_loaded(
 // The root-free bindings among `declared`, each name to the binding of the scope first in
 // `ROOT_FREE_SCOPES` that declares it.
 fn find_root_free(
-    declared: &[&McpServerBindingRef],
+    declared: &[McpServerDeclaration],
 ) -> HashMap<McpServerName, McpServerBindingRef> {
     let mut root_free = HashMap::new();
     for scope in ROOT_FREE_SCOPES {
-        for binding in declared {
-            let key = McpBindingKey::of(binding);
+        for declaration in declared {
+            let key = McpBindingKey::of(&declaration.binding);
             if key.scope == scope {
                 root_free
                     .entry(key.server_name)
-                    .or_insert_with(|| (*binding).clone());
+                    .or_insert_with(|| declaration.binding.clone());
             }
         }
     }
