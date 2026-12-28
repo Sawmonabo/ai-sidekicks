@@ -7,12 +7,10 @@ use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::text_column;
 
-use super::{
-    EngineTick, LiveRun, RunTurn, StepFailure, StepReport, StepReportKind, StepSettlement,
-    step_failure,
-};
+use super::{EngineTick, LiveRun, RunTurn, StepFailure, step_failure};
 use crate::engine::chain::raise_chain_card;
 use crate::engine::ports::PortError;
+use crate::engine::tick::{StepReport, StepReportKind, StepSettlement};
 
 impl EngineTick {
     /// A decision can predate this turn's wait or its reload. Lift an approved wait in this

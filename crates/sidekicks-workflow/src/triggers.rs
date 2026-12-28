@@ -64,7 +64,8 @@ pub use webhook::intake::{
     SessionHookDelivery, SessionHookOutcome, SessionHooks, WebhookDeliveryId, WebhookDigest,
 };
 
-/// Cached reads of definitions, runs, events, held fires, pending cards, paused starts and webhooks.
+/// Cached reads of definitions, runs, events, held fires, pending cards,
+/// paused starts and webhooks.
 pub(crate) const TRIGGER_STATEMENT_CAPACITY: usize = 11;
 
 /// Services a trigger uses after recovery, shared with the workflow engine.
@@ -385,7 +386,10 @@ impl Worker {
                 () = self.stop.cancelled() => break,
                 position = starts.ready_fire(), if !self.retry.head => {
                     if let Err(error) = self.release_start(position).await {
-                        tracing::error!(error = error.as_ref() as &(dyn Error + 'static), "a paused trigger could not resume");
+                        tracing::error!(
+                            error = error.as_ref() as &(dyn Error + 'static),
+                            "a paused trigger could not resume"
+                        );
                         self.retry.head = true;
                         self.retry.schedule();
                     }
@@ -553,7 +557,10 @@ impl Worker {
             Err(error) => {
                 self.armed.remove(&id);
                 self.retry.schedule();
-                tracing::error!(%id, error = &error as &(dyn Error + 'static), "a workflow could not disarm");
+                tracing::error!(
+                    %id, error = &error as &(dyn Error + 'static),
+                    "a workflow could not disarm"
+                );
             }
         }
     }
@@ -628,19 +635,22 @@ impl Worker {
             return Err(unarmable("This workflow has no trigger that can arm."));
         }
         let options: delivery::Options = parameters(&node.params).map_err(unarmable)?;
-        let session = self
-            .sessions
-            .for_workflow(id, definition.name.clone(), options.project)
-            .await?;
-        if session.version != definition.version
-            || session.placement.provider != definition.provider
-        {
-            return Ok(ArmOutcome::Changed);
-        }
-        let existing = session.create.is_none().then_some(session.id);
-        let placement = session.placement;
         // A watcher may outlive many fires. Do not retain a claim while it is armed.
-        drop(session.create);
+        let (existing, placement) = {
+            let session = self
+                .sessions
+                .for_workflow(id, definition.name.clone(), options.project)
+                .await?;
+            if session.version != definition.version
+                || session.placement.provider != definition.provider
+            {
+                return Ok(ArmOutcome::Changed);
+            }
+            (
+                session.create.is_none().then_some(session.id),
+                session.placement,
+            )
+        };
         let source = match definition.kind {
             WorkflowTriggerKind::Schedule => {
                 if schedule::is_off(&node.params) {

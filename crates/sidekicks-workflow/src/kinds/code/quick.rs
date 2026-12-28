@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use rquickjs::{Array, CatchResultExt as _, Context, Function, Runtime, Value};
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::workflow::definition::item::WorkflowItem;
+use sidekicks_contracts::workflow::definition::item::{WorkflowItem, WorkflowStepError};
 use sidekicks_contracts::workflow::run::failures::{
     WorkflowStepThreadFailedDetails, WorkflowStepThreadFailedReason,
 };
