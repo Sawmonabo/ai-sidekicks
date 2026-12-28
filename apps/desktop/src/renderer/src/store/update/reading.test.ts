@@ -82,12 +82,22 @@ describe("the updater reading — which source wins", () => {
     const holder = new UpdaterReadingHolder(updater.updater, new ManualClock(0));
     holder.open();
 
-    updater.settleRead({ status: "downloading", percent: 42 });
+    updater.settleRead({
+      status: "downloading",
+      version: "1.4.0",
+      releasedAt: "2026-06-15T12:00:00Z",
+      percent: 42,
+    });
     await drain();
 
     expect(holder.snapshot().reading).toStrictEqual({
       kind: "state",
-      state: { status: "downloading", percent: 42 },
+      state: {
+        status: "downloading",
+        version: "1.4.0",
+        releasedAt: "2026-06-15T12:00:00Z",
+        percent: 42,
+      },
     });
   });
 

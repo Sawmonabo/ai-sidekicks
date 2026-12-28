@@ -237,8 +237,8 @@ export type UpdateFailedStep = "check" | "download" | "verify" | "restart";
  *
  * `idle` carries the instant of the last completed check so the settings read-out can say when
  * its answer was established; a build that has never completed a check has none. `available`
- * is an update found and not downloaded, with its version and release instant as the update
- * feed states them. `verifying` is the updater checking the downloaded update's signature.
+ * and `downloading` carry the version and release instant the feed reported.
+ * `verifying` is the updater checking the downloaded update's signature.
  * `ready` names the version it installs on restart. `error` names the step that failed.
  * The updater's own message stays in main's diagnostic log.
  */
@@ -246,8 +246,13 @@ export type UpdateState = (
   | { readonly status: "unavailable"; readonly cannotUpdateItself: UpdateSelfBlock }
   | { readonly status: "idle"; readonly lastCheckedAt?: string }
   | { readonly status: "checking" }
-  | { readonly status: "available"; readonly version: string; readonly releasedAt: string }
-  | { readonly status: "downloading"; readonly percent: number }
+  | ((
+      | { readonly status: "available" }
+      | { readonly status: "downloading"; readonly percent: number }
+    ) & {
+      readonly version: string;
+      readonly releasedAt: string;
+    })
   | { readonly status: "verifying" }
   | { readonly status: "ready"; readonly version: string }
   | { readonly status: "waiting"; readonly waitingOn: DaemonWorkInFlight }

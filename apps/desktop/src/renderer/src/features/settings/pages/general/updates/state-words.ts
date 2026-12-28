@@ -86,17 +86,7 @@ export function updateStateLine(
     case "checking":
       return ["Checking for updates…"];
     case "available":
-      return [
-        "Update available — ",
-        figurePart("wire", state.version),
-        ", released ",
-        figurePart(
-          "wire",
-          formatDate(state.releasedAt, clockLocale),
-          formatZonedDateTime(state.releasedAt, clockLocale),
-        ),
-        ".",
-      ];
+      return availableReleaseLine(state, clockLocale);
     case "downloading":
       return ["Downloading…"];
     case "verifying":
@@ -114,6 +104,24 @@ export function updateStateLine(
         " · Background service didn't start",
       ];
   }
+}
+
+/** Keep the same release details above the notes while progress changes. */
+export function availableReleaseLine(
+  state: Extract<UpdateState, { status: "available" | "downloading" }>,
+  clockLocale: string,
+): readonly FigureSentencePart[] {
+  return [
+    "Update available — ",
+    figurePart("wire", state.version),
+    ", released ",
+    figurePart(
+      "wire",
+      formatDate(state.releasedAt, clockLocale),
+      formatZonedDateTime(state.releasedAt, clockLocale),
+    ),
+    ".",
+  ];
 }
 
 /**

@@ -61,6 +61,19 @@ export class UnverifiedRelease extends Error {
   public override readonly name = "UnverifiedRelease";
 }
 
+/** Both download and native handoff can reject a staged release. */
+export function isVerificationFailure(error: unknown): boolean {
+  return (
+    error instanceof UnverifiedRelease ||
+    (error instanceof Error &&
+      "code" in error &&
+      (error.code === "ERR_UPDATER_INVALID_VERSION" ||
+        error.code === "ERR_UPDATER_INVALID_SIGNATURE" ||
+        error.code === "ERR_CHECKSUM_MISMATCH" ||
+        error.code === "ERR_UPDATER_NO_FILES_PROVIDED"))
+  );
+}
+
 /** Reject missing checksums before electron-updater can fall back to a weaker digest. */
 export function offeredRelease(info: UpdateInfo, latest?: Release): Release {
   if (!Array.isArray(info.files) || info.files.length > 32) {

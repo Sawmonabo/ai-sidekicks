@@ -12,7 +12,12 @@ import { relaunchArguments } from "../app-link.js";
 import type { IdleRestart } from "../daemon/service/idle-restart.js";
 import type { DaemonLink } from "../daemon/link/status.js";
 import type { DaemonSupervisor } from "../daemon/supervisor.js";
-import { saveRecord, type UpdateRecord } from "./release.js";
+import {
+  isVerificationFailure,
+  saveRecord,
+  UnverifiedRelease,
+  type UpdateRecord,
+} from "./release.js";
 
 /** The quit work of a running desktop. A CLI-only owner never installs. */
 export interface DesktopInstall {
@@ -47,24 +52,34 @@ export async function installRelease(
   const install = { from: app.getVersion(), phase: "installing", copyId } as const;
   await saveRecord(folder, { ...record, install }, system);
   try {
-    const {
-      fingerprint,
-      checkFiles,
-      handOff: schedule,
-    } = await recovery.keepPreviousInstall(copyId, staged);
-    await saveRecord(folder, { ...record, install: { ...install, fingerprint } }, system);
-    checkFiles?.();
-    if (!schedule) {
+    const kept = await recovery.keepPreviousInstall(copyId, staged);
+    await saveRecord(
+      folder,
+      { ...record, install: { ...install, fingerprint: kept.fingerprint } },
+      system,
+    );
+    if ("verifyNativeDownload" in kept) {
+      await kept.verifyNativeDownload();
       await handOff(feed, desktop);
       return;
     }
-    schedule(relaunchInstaller);
+    kept.checkFiles();
+    kept.handOff(relaunchInstaller);
   } catch (failure) {
     if (failure instanceof PendingRelaunch) throw failure;
+    const rejected = isVerificationFailure(failure);
     try {
       await recovery.discardPreviousInstall(copyId);
+    } catch (error) {
+      if (rejected)
+        throw new UnverifiedRelease(
+          "The update was rejected and its recovery copy could not be removed.",
+          { cause: error },
+        );
+      throw error;
     } finally {
-      await saveRecord(folder, record, system);
+      // The updater clears a rejected stage together with its in-memory event.
+      if (!rejected) await saveRecord(folder, record, system);
     }
     throw failure;
   }

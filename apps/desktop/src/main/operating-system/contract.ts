@@ -98,13 +98,16 @@ export interface InstallRecovery {
   keepPreviousInstall(
     copyId: string,
     staged: UpdateDownloadedEvent,
-  ): Promise<{
-    readonly fingerprint: string;
-    /** Refuse a replacement of a verified file while the receipt was being written. */
-    readonly checkFiles?: () => void;
-    /** Schedule only the install checked above. Otherwise use the platform updater. */
-    readonly handOff?: (relaunch: RelaunchInstaller) => void;
-  }>;
+  ): Promise<
+    { readonly fingerprint: string } & (
+      | { readonly verifyNativeDownload: () => Promise<void> }
+      | {
+          /** Refuse a replacement of a verified file while the receipt was being written. */
+          readonly checkFiles: () => void;
+          readonly handOff: (relaunch: RelaunchInstaller) => void;
+        }
+    )
+  >;
   /** Reauthenticate the bytes independently of the receipt without changing the installation. */
   prepareRestore(
     copyId: string,

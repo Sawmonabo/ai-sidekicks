@@ -13,6 +13,7 @@ import { isMissingPath } from "../missing-path.js";
 import { installRelease, type DesktopInstall } from "./install.js";
 import { finishInstall } from "./recovery.js";
 import {
+  isVerificationFailure,
   offeredRelease,
   readRecord,
   saveRecord,
@@ -203,15 +204,7 @@ export class AppUpdates {
       if (!installed) this.#offer(release);
     } catch (failure) {
       if (failure instanceof PendingRelaunch) this.#interrupted = failure;
-      this.#options.log.write({
-        level: "error",
-        source: SOURCE,
-        message: describeFailure(failure),
-      });
-      this.#show({
-        status: "error",
-        step: !this.#interrupted && isVerificationFailure(failure) ? "verify" : "restart",
-      });
+      await this.#failed("restart", failure);
     } finally {
       this.#restart = undefined;
     }
@@ -331,22 +324,48 @@ export class AppUpdates {
       this.#offer(release);
       return { kind: "ready", version: release.version };
     } catch (failure) {
-      this.#options.log.write({
-        level: "error",
-        source: SOURCE,
-        message: describeFailure(failure),
-      });
-      if (request !== "inspect")
-        this.#show({
-          status: "error",
-          step: step === "download" && isVerificationFailure(failure) ? "verify" : step,
-        });
+      await this.#failed(request === "inspect" ? "inspect" : step, failure);
       return { kind: "failed" };
     }
   }
 
+  async #failed(step: UpdateFailedStep | "inspect", failure: unknown): Promise<void> {
+    let message = describeFailure(failure);
+    if (
+      (step === "download" || step === "restart") &&
+      !this.#interrupted &&
+      isVerificationFailure(failure)
+    ) {
+      step = "verify";
+      // Retry must reselect the release and receive a new download event. Keep
+      // the monotone release identity but never advertise rejected bytes.
+      this.#selected = undefined;
+      this.#staged = undefined;
+      const record = this.#record;
+      if (record && record.staged?.version === record.latest.version) {
+        this.#pending = undefined;
+        this.#record = { latest: record.latest };
+        try {
+          await saveRecord(this.#userData, this.#record, this.#options.system);
+        } catch (error) {
+          message += " Could not clear the staged update. " + describeFailure(error);
+        }
+      }
+    }
+    this.#options.log.write({ level: "error", source: SOURCE, message });
+    if (step !== "inspect") this.#show({ status: "error", step });
+  }
+
   async #stage(feed: AppUpdater, release: Release): Promise<void> {
-    this.#show({ status: "downloading", percent: 0 }, release);
+    this.#show(
+      {
+        status: "downloading",
+        percent: 0,
+        version: release.version,
+        releasedAt: release.releasedAt,
+      },
+      release,
+    );
     let download: UpdateDownloadedEvent | undefined;
     const downloaded = (event: UpdateDownloadedEvent): void => {
       if (event.version === release.version) download = event;
@@ -364,6 +383,7 @@ export class AppUpdates {
     const record = { latest: release, staged: { version: release.version, cacheFile } };
     await saveRecord(this.#userData, record, this.#options.system);
     this.#record = record;
+    this.#pending = undefined;
     this.#staged = { release, event: download };
   }
 
@@ -371,8 +391,7 @@ export class AppUpdates {
     if (this.#state.status !== "downloading" || !Number.isFinite(percent)) return;
     const next = Math.max(0, Math.min(100, Math.floor(percent)));
     if (next === 100) this.#show({ status: "verifying" }, this.#selected);
-    else if (next !== this.#state.percent)
-      this.#show({ status: "downloading", percent: next }, this.#selected);
+    else if (next !== this.#state.percent) this.#show({ ...this.#state, percent: next });
   }
 
   #offer(release: Release): void {
@@ -407,18 +426,6 @@ async function hasPackagedFeed(): Promise<boolean> {
     if (isMissingPath(error)) return false;
     throw error;
   }
-}
-
-function isVerificationFailure(error: unknown): boolean {
-  return (
-    error instanceof UnverifiedRelease ||
-    (error instanceof Error &&
-      "code" in error &&
-      (error.code === "ERR_UPDATER_INVALID_VERSION" ||
-        error.code === "ERR_UPDATER_INVALID_SIGNATURE" ||
-        error.code === "ERR_CHECKSUM_MISMATCH" ||
-        error.code === "ERR_UPDATER_NO_FILES_PROVIDED"))
-  );
 }
 
 interface UpdateOptions {

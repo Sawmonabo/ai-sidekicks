@@ -1,14 +1,18 @@
 // ShipIt can repair its own swap. Keep one additional copy for a service that
 // fails after a successful swap. Never take a program or restore path from disk.
+import { unlinkSync } from "node:fs";
 import { lstat, mkdir, realpath, rename, rm, rmdir } from "node:fs/promises";
+import { userInfo } from "node:os";
 import path from "node:path";
-import { app } from "electron";
+import { app, autoUpdater } from "electron";
+import type { UpdateDownloadedEvent } from "electron-updater";
 
 import { runProgram } from "../bridge/native/editors/program-runner.js";
 import { OWNER_ONLY_FOLDER_MODE } from "../services/owner-only-file.js";
+import { UnverifiedRelease } from "../services/update/release.js";
 import type { InstallRecovery } from "./contract.js";
 import { readOwnedPath } from "./ownership.js";
-import { installFingerprint } from "./update/artifact.js";
+import { checkArtifact, installFingerprint, packagedFeed } from "./update/artifact.js";
 
 const SIGN = "/usr/bin/codesign";
 const PREVIOUS = "previous.app";
@@ -27,7 +31,10 @@ export const macInstallRecovery: InstallRecovery = {
     const copy = path.join(root, PREVIOUS);
     await runProgram("/bin/cp", ["-c", "-R", bundle, copy]);
     await verifyCopy(copy, bundle, app.getVersion());
-    return { fingerprint: installFingerprint(copyId, app.getVersion(), staged.version, bundle) };
+    return {
+      fingerprint: installFingerprint(copyId, app.getVersion(), staged.version, bundle),
+      verifyNativeDownload: () => verifyNativeDownload(staged),
+    };
   },
 
   async prepareRestore(copyId, version, fingerprint, relaunch) {
@@ -62,6 +69,79 @@ export const macInstallRecovery: InstallRecovery = {
     await rmdir(root);
   },
 };
+
+// Only after the service stops, let Squirrel fetch from MacUpdater's authenticated
+// local proxy. Calling quitAndInstall before acceptance leaves a permanent
+// update-downloaded listener on every refusal.
+async function verifyNativeDownload(staged: UpdateDownloadedEvent): Promise<void> {
+  const accepted = Promise.withResolvers<void>();
+  const downloaded = (): void => accepted.resolve();
+  const unavailable = (): void => accepted.reject(new Error("The staged update is unavailable."));
+  autoUpdater.once("update-downloaded", downloaded);
+  autoUpdater.once("update-not-available", unavailable);
+  autoUpdater.once("error", accepted.reject);
+  try {
+    autoUpdater.checkForUpdates();
+    await accepted.promise;
+  } catch (failure) {
+    if (
+      !(
+        failure instanceof Error &&
+        "domain" in failure &&
+        failure.domain === "SQRLCodeSignatureErrorDomain" &&
+        "code" in failure &&
+        failure.code === -1
+      )
+    )
+      throw failure;
+    try {
+      await discardRejectedArchive(staged);
+    } catch (error) {
+      throw new UnverifiedRelease(
+        "The update signature was rejected. The cached download could not be removed.",
+        { cause: error },
+      );
+    }
+    throw new UnverifiedRelease("The update signature was rejected.", { cause: failure });
+  } finally {
+    autoUpdater.removeListener("update-downloaded", downloaded);
+    autoUpdater.removeListener("update-not-available", unavailable);
+    autoUpdater.removeListener("error", accepted.reject);
+  }
+}
+
+// The updater otherwise reuses a same-process download by existence alone.
+// Authenticate only the actual event's ZIP, never a path from the receipt.
+async function discardRejectedArchive(staged: UpdateDownloadedEvent): Promise<void> {
+  const feed = await packagedFeed();
+  const pending = path.join(
+    userInfo().homedir,
+    "Library",
+    "Caches",
+    feed.updaterCacheDirName,
+    "pending",
+  );
+  const file = staged.downloadedFile;
+  const name = path.basename(file);
+  const directory = readOwnedPath(pending, "folder");
+  const selected = staged.files.find(
+    (entry) =>
+      path.basename(decodeURIComponent(new URL(entry.url, "https://github.com/").pathname)) ===
+      name,
+  );
+  if (
+    !selected ||
+    path.extname(name).toLowerCase() !== ".zip" ||
+    path.join(pending, name) !== file ||
+    !directory ||
+    (directory.mode & 0o022n) !== 0n ||
+    (await lstat(file, { bigint: true })).uid !== directory.uid
+  )
+    throw new Error("Could not identify the staged download.");
+  const check = await checkArtifact(file, selected.sha512);
+  check();
+  unlinkSync(file);
+}
 
 function folder(copyId: string): string {
   const profile = app.getPath("userData");

@@ -13,6 +13,7 @@ import type { Clock } from "#renderer/lib/clock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import type { UpdateReading } from "#renderer/store/update/reading.js";
 import {
+  availableReleaseLine,
   lastCheckedLine,
   UPDATE_FAILED_DETAIL,
   UPDATE_PATH_STEPS,
@@ -101,28 +102,16 @@ export function UpdateReadOut(props: {
     );
   }
   const line = <FigureSentence parts={updateStateLine(state, props.runningVersion, clockLocale)} />;
-  if (state.status === "downloading") {
-    return (
-      <>
-        <label htmlFor={progressId}>
-          {line} <WirePercentFigure percent={state.percent} />
-        </label>
-        <progress
-          className="meridian-settings-page__progress"
-          id={progressId}
-          max={100}
-          value={state.percent}
-        />
-        {path}
-      </>
-    );
-  }
   const isBusy =
     state.status === "checking" || state.status === "verifying" || state.status === "restarting";
   return (
     <>
       <p className="meridian-settings-page__state" aria-busy={isBusy ? true : undefined}>
-        {line}
+        {state.status === "downloading" ? (
+          <FigureSentence parts={availableReleaseLine(state, clockLocale)} />
+        ) : (
+          line
+        )}
       </p>
       {state.status === "waiting" && (
         <WaitingWork
@@ -142,6 +131,19 @@ export function UpdateReadOut(props: {
         </p>
       )}
       {path}
+      {state.status === "downloading" && (
+        <>
+          <label htmlFor={progressId}>
+            {line} <WirePercentFigure percent={state.percent} />
+          </label>
+          <progress
+            className="meridian-settings-page__progress"
+            id={progressId}
+            max={100}
+            value={state.percent}
+          />
+        </>
+      )}
     </>
   );
 }
