@@ -31,15 +31,23 @@ import { openSessionPane } from "#renderer/store/window/open-session-pane.js";
 import {
   canConvertSession,
   canEditSession,
+  canInspectTransfer,
   isRetiredSession,
 } from "#renderer/store/session/directory/state.js";
 import { canDeleteSession, sessionDeletionQuestion } from "../../rows/lifecycle.js";
 import { useSessionActions } from "../../hooks/useSessionActions.js";
+import { useTransferMachines } from "../../transfer/hooks/useTransferMachines.js";
 import "./SessionMenu.css";
 
 /** The header and context menu act on their own entry, even when a different view is focused. */
 export function SessionMenu({ row, target }: SessionMenuProps): React.JSX.Element | null {
-  const { frameStore, perform, setEdit } = useSessionActions();
+  const { bridge, frameStore, perform, setEdit } = useSessionActions();
+  const { destinations } = useTransferMachines(bridge);
+  const transfer = row.frozen
+    ? "Transfer details…"
+    : destinations.length && canInspectTransfer(row)
+      ? "Move or copy…"
+      : undefined;
   const { sessionId } = row;
   const source = target === undefined ? "header" : "row";
   const isFocused = useWindowStore(
@@ -59,7 +67,7 @@ export function SessionMenu({ row, target }: SessionMenuProps): React.JSX.Elemen
   const canConvert = canConvertSession(row) && findComposerRenderers() !== undefined;
   const canDelete = canDeleteSession(row);
   const isLive = canEditSession(row);
-  const canRestore = row.state === "archived" && row.historyDamage === undefined;
+  const canRestore = !row.frozen && row.state === "archived" && row.historyDamage === undefined;
   const isPinned = row.pinnedAt !== undefined;
 
   const dismiss = useCallback(() => {
@@ -104,10 +112,17 @@ export function SessionMenu({ row, target }: SessionMenuProps): React.JSX.Elemen
           setEdit({ kind: "convert", source, sessionId }),
         );
       }
+    }
+    if (transfer) {
+      add("session.transfer", transfer, () => setEdit({ kind: "transfer", sessionId }));
+    }
+    if (isLive || row.frozen) {
       add("session.copyLink", "Copy link", () => {
         setOpen(true);
         copyLink.current();
       });
+    }
+    if (isLive) {
       add("session.archive", "Archive session", () => perform("session.archive", { sessionId }));
       add("session.close", "Close session…", () => choose("close"));
     } else if (canRestore) {
@@ -125,6 +140,8 @@ export function SessionMenu({ row, target }: SessionMenuProps): React.JSX.Elemen
     isLive,
     isPinned,
     perform,
+    row.frozen,
+    transfer,
     row.muted,
     row.shape,
     sessionId,
@@ -182,7 +199,7 @@ export function SessionMenu({ row, target }: SessionMenuProps): React.JSX.Elemen
               const isCopy = command.id === "session.copyLink";
               return (
                 <Fragment key={command.id}>
-                  {isCopy && cloud !== undefined ? (
+                  {isCopy && isLive && cloud !== undefined ? (
                     <>
                       <HoverLabel text={reason} textRole="description">
                         <Menu.Item

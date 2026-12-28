@@ -238,6 +238,11 @@ import {
   type SessionTagMethodTypes,
 } from "@ai-sidekicks/contracts/session/tags";
 import {
+  SESSION_TRANSFER_METHOD_DESCRIPTORS,
+  type SessionTransferMethodDescriptors,
+  type SessionTransferMethodTypes,
+} from "@ai-sidekicks/contracts/session/transfer";
+import {
   SKILL_METHOD_DESCRIPTORS,
   type SkillMethodDescriptors,
   type SkillMethodTypes,
@@ -383,6 +388,7 @@ type WindowMethodTables = DaemonBackupMethodDescriptors &
   SessionMethodDescriptors &
   SessionRestoreMethodDescriptors &
   SessionTagMethodDescriptors &
+  SessionTransferMethodDescriptors &
   VoiceMethodDescriptors &
   SkillMethodDescriptors &
   TerminalControlMethodDescriptors &
@@ -448,6 +454,7 @@ export type WindowMethodTypes = DaemonBackupMethodTypes &
   SessionMethodTypes &
   SessionRestoreMethodTypes &
   SessionTagMethodTypes &
+  SessionTransferMethodTypes &
   VoiceMethodTypes &
   SkillMethodTypes &
   TerminalControlMethodTypes &
@@ -588,6 +595,7 @@ export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDesc
     ...SESSION_METHOD_DESCRIPTORS,
     ...SESSION_RESTORE_METHOD_DESCRIPTORS,
     ...SESSION_TAG_METHOD_DESCRIPTORS,
+    ...SESSION_TRANSFER_METHOD_DESCRIPTORS,
     ...VOICE_METHOD_DESCRIPTORS,
     ...SKILL_METHOD_DESCRIPTORS,
     ...TERMINAL_CONTROL_METHOD_DESCRIPTORS,

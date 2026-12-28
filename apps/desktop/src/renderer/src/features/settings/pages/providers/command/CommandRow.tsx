@@ -20,7 +20,8 @@ import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useInstallation } from "./hooks/useInstallation.js";
 import { InstallationOutcome } from "./InstallationOutcome.js";
-import { commandVersion, installationWords, placeName } from "./place.js";
+import { placeName } from "#renderer/lib/place.js";
+import { commandVersion, installationWords } from "./place.js";
 
 /** A command belongs to exactly one provider and place. Saving the path also checks it. */
 export function CommandRow({

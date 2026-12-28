@@ -4,10 +4,12 @@ import type {
   DaemonWireTopic,
   Unsubscribe,
 } from "#shared/preload-api.js";
-import type { Clock } from "#renderer/lib/clock.js";
+import { RealClock, type Clock } from "#renderer/lib/clock.js";
 import { ReadRetries, type RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import type { PlatformBridge } from "../platform/bridge.js";
 import { openReopeningSubscription } from "../transport/reopening-subscription.js";
+import { LatestFeed } from "#renderer/store/shared-feed.js";
+import { BridgeFeeds } from "./bridge-feeds.js";
 import type { DaemonReply } from "./reply.js";
 
 /** Only a failed stream has a retry budget. The reader owns it across all its views. */
@@ -55,4 +57,32 @@ export function openLatestFrame<Stream extends DaemonWireTopic>(
         publish({ status: "refused", refusal, retryStanding: retries.standing! });
     },
   });
+}
+
+/** Share one replaying operation per bridge and key, dropping it with its last reader. */
+export function latestFramesById<Stream extends DaemonWireTopic, Id extends string>(
+  stream: Stream,
+  request: (id: Id) => DaemonWireRequest<Stream>,
+) {
+  type Reading = FrameReply<DaemonWirePayload<Stream>>;
+  const feeds = new BridgeFeeds(() => new Map<Id, LatestFeed<Reading>>());
+  return {
+    watch(bridge: PlatformBridge, id: Id, receive: (reading: Reading) => void): Unsubscribe {
+      const shared = feeds.feedFor(bridge);
+      const feed =
+        shared.get(id) ??
+        new LatestFeed<Reading>((publish) =>
+          openLatestFrame(bridge, new RealClock(), stream, request(id), publish),
+        );
+      shared.set(id, feed);
+      const release = feed.follow(receive);
+      return () => {
+        release();
+        if (!feed.hasReaders && shared.get(id) === feed) shared.delete(id);
+      };
+    },
+    reread(bridge: PlatformBridge, id: Id): void {
+      feeds.feedFor(bridge).get(id)?.reread();
+    },
+  };
 }

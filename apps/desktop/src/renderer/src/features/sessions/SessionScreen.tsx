@@ -44,6 +44,7 @@ import { parsePaneAddress } from "#renderer/routing/panes/parse-address.js";
 import { type PaneContext } from "#renderer/registries/panes/context.js";
 import { ChildNavigationContext } from "#renderer/registries/transcript/child.js";
 import { workflowSession } from "#renderer/registries/workflows.js";
+import { TransferLine } from "./transfer/TransferLine.js";
 import { SessionFrame } from "./SessionFrame.js";
 import { UndoReceipt } from "./components/UndoReceipt.js";
 
@@ -271,7 +272,9 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
 
   const frame = (
     <SessionFrame
-      headerStatus={props.sessionStore && <UndoReceipt session={props.sessionStore} />}
+      headerStatus={
+        !isReadOnly && props.sessionStore && <UndoReceipt session={props.sessionStore} />
+      }
       reader={
         props.sessionStore === undefined ? null : (
           <ArtifactReader
@@ -317,18 +320,21 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
         )
       }
       workingLine={
-        isReadOnly || props.sessionStore === undefined ? null : (
-          <>
-            {clone === undefined ? null : (
-              <CloneLine
-                bridge={props.bridge}
-                frameStore={props.frameStore}
-                projectId={clone.projectId}
-              />
-            )}
-            <SessionCatchUpLine sessionStore={props.sessionStore} onTryAgain={tryAgain} />
-          </>
-        )
+        <>
+          {actions && lastEntry && <TransferLine key={lastEntry.sessionId} row={lastEntry} />}
+          {isReadOnly || props.sessionStore === undefined ? null : (
+            <>
+              {clone === undefined ? null : (
+                <CloneLine
+                  bridge={props.bridge}
+                  frameStore={props.frameStore}
+                  projectId={clone.projectId}
+                />
+              )}
+              <SessionCatchUpLine sessionStore={props.sessionStore} onTryAgain={tryAgain} />
+            </>
+          )}
+        </>
       }
       resting={props.sessionStore === undefined}
       composer={
@@ -379,7 +385,11 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
       </RunningCommands>
     );
   return (
-    <ConversationLockContext value={lastEntry?.conversation}>{content}</ConversationLockContext>
+    <ConversationLockContext
+      value={lastEntry?.frozen ? { writer: "transfer" } : lastEntry?.conversation}
+    >
+      {content}
+    </ConversationLockContext>
   );
 }
 

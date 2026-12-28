@@ -25,6 +25,7 @@ import { serviceBootStageOf } from "#renderer/store/window/main-process-state.js
 import {
   canConvertSession,
   canEditSession,
+  canInspectTransfer,
   isRetiredSession,
   listedSessionOf,
   type SessionDirectoryState,
@@ -35,6 +36,7 @@ import type { SessionStart } from "../start.js";
 /** One field at a time, on the row that opened it or in the header of the addressed view. */
 export type SessionEdit =
   | { kind: "rename"; sessionId: SessionId; source: "header" | "row" }
+  | { kind: "transfer"; sessionId: SessionId }
   | { kind: "convert"; sessionId: SessionId; source: "header" | "row"; initialPath?: string }
   | { kind: "newGroup"; row: Extract<SessionListEntry, { shape: "project" }> }
   | { kind: "renameGroup"; groupId: SessionGroupId };
@@ -56,7 +58,10 @@ const ACTS = {
 
 type LocalAnswer = (answer: Refusal | undefined) => boolean;
 
-interface SessionActions extends Pick<SessionStart["context"], "bridge" | "frameStore"> {
+interface SessionActions extends Pick<
+  SessionStart["context"],
+  "bridge" | "frameStore" | "sessionStoreRegistry"
+> {
   readonly isServiceUnreachable: boolean;
   readonly isDirectoryCurrent: () => boolean;
   readonly canApplyEdit: (edit: SessionEdit) => boolean;
@@ -124,7 +129,7 @@ export function useWindowSessionActions({
     const current = new Map(directory.sessions.map((row) => [row.sessionId, row]));
     // A replacement can revoke an edit without changing the row's id or lifecycle state.
     setEdit((held) => (held && matchesEditTarget(held, directory) ? held : undefined));
-    for (const { sessionId, state, historyDamage } of last) {
+    for (const { sessionId, state, historyDamage, frozen } of last) {
       const next = current.get(sessionId);
       if (next === undefined || (next.state !== state && isRetiredSession(next))) {
         frameStore.dropSessionView(sessionId);
@@ -136,8 +141,8 @@ export function useWindowSessionActions({
           if (composer !== undefined) draftStore.forgetSession(composer.draftKey(sessionId));
         }
       } else if (
-        historyDamage !== undefined &&
-        next.historyDamage === undefined &&
+        ((historyDamage !== undefined && next.historyDamage === undefined) ||
+          (frozen && !next.frozen)) &&
         sessionStoreRegistry.has(sessionId)
       ) {
         sessionStoreRegistry.requestRefresh(sessionId, "user-request");
@@ -167,7 +172,7 @@ export function useWindowSessionActions({
         const sessionId = "sessionId" in request ? request.sessionId : undefined;
         if (sessionId !== undefined) {
           const row = listedSessionOf(committed.current.directory, sessionId);
-          if (!row) return false;
+          if (!row || row.frozen) return false;
           if (method === "session.recovery.delete") {
             if (!canDeleteSession(row)) return false;
           } else if (method === "session.recovery.continue") {
@@ -205,6 +210,7 @@ export function useWindowSessionActions({
     () => ({
       bridge,
       frameStore,
+      sessionStoreRegistry,
       edit,
       dragging,
       isDirectoryCurrent,
@@ -212,7 +218,16 @@ export function useWindowSessionActions({
       isServiceUnreachable,
       ...dispatch,
     }),
-    [bridge, frameStore, edit, isDirectoryCurrent, canApplyEdit, isServiceUnreachable, dispatch],
+    [
+      bridge,
+      frameStore,
+      sessionStoreRegistry,
+      edit,
+      isDirectoryCurrent,
+      canApplyEdit,
+      isServiceUnreachable,
+      dispatch,
+    ],
   );
 }
 
@@ -228,6 +243,7 @@ function matchesEditTarget(edit: SessionEdit, directory: SessionDirectoryState):
     edit.kind === "newGroup" ? edit.row.sessionId : edit.sessionId,
   );
   if (!row) return false;
+  if (edit.kind === "transfer") return canInspectTransfer(row);
   if (edit.kind === "convert") return canConvertSession(row);
   return (
     canEditSession(row) &&

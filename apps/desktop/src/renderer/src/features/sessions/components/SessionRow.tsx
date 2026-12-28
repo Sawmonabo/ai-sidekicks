@@ -188,6 +188,8 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
             <span className="meridian-session-row__age">
               {position !== undefined ? (
                 <ChordHint chord={position} />
+              ) : row.frozen ? (
+                "Read-only"
               ) : state === "closed" ? (
                 "Closed"
               ) : state === "purgeRequested" ? (

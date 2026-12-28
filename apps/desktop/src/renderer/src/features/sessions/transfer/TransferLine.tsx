@@ -1,0 +1,78 @@
+import { useState } from "react";
+import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
+import type { SessionTransferId } from "@ai-sidekicks/contracts/session/transfer";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { canInspectTransfer } from "#renderer/store/session/directory/state.js";
+import { useSessionActions } from "../hooks/useSessionActions.js";
+import { useTransferMachines } from "./hooks/useTransferMachines.js";
+import { useTransferStatus } from "./hooks/useTransferStatus.js";
+import { canStartAnother, transferReadFailure, TransferProgress } from "./TransferProgress.js";
+
+/** Use the working line without displacing controls for running work or approvals. */
+export function TransferLine({
+  row,
+}: {
+  readonly row: SessionListEntry;
+}): React.JSX.Element | null {
+  const { bridge, edit, setEdit } = useSessionActions();
+  const { destinations } = useTransferMachines(bridge);
+  const { sessionId } = row;
+  const enabled = row.frozen || (destinations.length > 0 && canInspectTransfer(row));
+  const { status, failure, retry } = useTransferStatus(bridge, enabled ? sessionId : undefined);
+  const [dismissed, dismiss] = useState<SessionTransferId>();
+  const operation = status?.operation;
+  const machine = destinations.find((entry) => entry.machineId === operation?.machineId);
+  const shown = operation && operation.phase !== "canceled" && dismissed !== operation.transferId;
+  const hidden =
+    (!shown && !row.frozen && !failure) ||
+    (edit?.kind === "transfer" && edit.sessionId === sessionId);
+  return (
+    <StandingContent isOpening={!status && !failure}>
+      {!hidden && (
+        <div className="meridian-session-screen__status meridian-session-transfer__line">
+          {failure ? (
+            <InlineRefusal
+              isQuiet
+              code={failure.refusal.code}
+              detail={transferReadFailure(operation, machine)}
+              onTryAgain={retry}
+            />
+          ) : operation && shown ? (
+            <>
+              <TransferProgress
+                key={operation.transferId}
+                operation={operation}
+                machine={machine}
+              />
+              {operation.phase === "failed" && !row.frozen && (
+                <button
+                  type="button"
+                  className="meridian-clickable-word"
+                  onClick={() => setEdit({ kind: "transfer", sessionId })}
+                >
+                  Review transfer…
+                </button>
+              )}
+              {!row.frozen && canStartAnother(operation) && (
+                <HoverLabel text="Dismiss transfer result" textRole="name">
+                  <button
+                    type="button"
+                    className="meridian-disclosure-trigger"
+                    onClick={() => dismiss(operation.transferId)}
+                  >
+                    <Glyph name="close" />
+                  </button>
+                </HoverLabel>
+              )}
+            </>
+          ) : (
+            <span>Read-only here</span>
+          )}
+        </div>
+      )}
+    </StandingContent>
+  );
+}

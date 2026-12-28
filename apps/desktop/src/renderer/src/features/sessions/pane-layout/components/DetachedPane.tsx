@@ -21,6 +21,7 @@ import { WINDOW_HEIGHT_FLOOR_REM } from "#renderer/styles/palette.js";
 import { useKeptPaneSizes } from "../hooks/useKeptPaneSizes.js";
 import { paneWindowSizePx } from "../widths.js";
 import { ArtifactReader } from "../../components/ArtifactReader/ArtifactReader.js";
+import { TransferLine } from "../../transfer/TransferLine.js";
 import { UndoReceipt } from "../../components/UndoReceipt.js";
 import { RunningCommands } from "../../components/RunningCommands.js";
 import { PaneBody } from "./PaneBody.js";
@@ -85,76 +86,90 @@ export function DetachedPane({
       }}
       style={{ display: "flex", flexDirection: "column", height: "100%" }}
     >
-      <PaneEdgeDragContext value={edgeDrag}>
-        <PaneControlsContext
-          value={{
-            onClose: onReturn,
-            window: {
-              label: returning ? "Returning to session…" : "Return to session",
-              toggle: onReturn,
-            },
-            ...(address.kind === "diff"
-              ? {
-                  fileColumn: {
-                    widthPx: sizes.fileColumnWidthPx,
-                    setWidth: sizes.setFileColumnWidth,
-                  },
-                }
-              : {}),
-          }}
-        >
-          <ViewDismissalsContext value={dismissals.view}>
-            <ConversationLockContext value={entry?.conversation}>
-              {address.kind === "inspector" &&
-                sessionStore &&
-                !isOnScreen(sessionStore.sessionId) && <UndoReceipt session={sessionStore} />}
-              <RunningCommands
-                bridge={bridge}
-                sessionStore={showCommands ? sessionStore : undefined}
-              >
-                <ApprovalSession value={showCommands ? sessionStore : undefined}>
-                  <PaneBody
-                    descriptor={descriptor}
-                    context={{
-                      ...address,
-                      paneId: windowId,
-                      isPassive,
-                      restoredReview,
-                      bridge,
-                      frameStore,
-                      sessionStore,
-                      uiStateStore,
-                      draftStore,
-                    }}
-                    isSessionOpen={sessionStore !== undefined}
-                  />
-                </ApprovalSession>
-              </RunningCommands>
-              {DetachedInterrupt &&
-                sessionStore &&
-                isCommandTarget &&
-                !isOnScreen(sessionStore.sessionId) &&
-                editable &&
-                (entry?.workflowDefinitionId ?? sessionStore.snapshot().workflowDefinitionId) ===
-                  undefined && (
-                  <DetachedInterrupt
-                    key={sessionStore.sessionId}
-                    bridge={bridge}
-                    sessionStore={sessionStore}
-                  />
-                )}
-            </ConversationLockContext>
-            {address.kind === "diff" && sessionStore && (
-              <ArtifactReader
-                key={sessionStore.sessionId}
-                session={sessionStore}
-                frameStore={frameStore}
-                bridge={bridge}
-              />
-            )}
-          </ViewDismissalsContext>
-        </PaneControlsContext>
-      </PaneEdgeDragContext>
+      {entry?.frozen ? (
+        <>
+          <TransferLine key={entry.sessionId} row={entry} />
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            onClick={onReturn}
+            disabled={returning}
+          >
+            Return to session
+          </button>
+        </>
+      ) : (
+        <PaneEdgeDragContext value={edgeDrag}>
+          <PaneControlsContext
+            value={{
+              onClose: onReturn,
+              window: {
+                label: returning ? "Returning to session…" : "Return to session",
+                toggle: onReturn,
+              },
+              ...(address.kind === "diff"
+                ? {
+                    fileColumn: {
+                      widthPx: sizes.fileColumnWidthPx,
+                      setWidth: sizes.setFileColumnWidth,
+                    },
+                  }
+                : {}),
+            }}
+          >
+            <ViewDismissalsContext value={dismissals.view}>
+              <ConversationLockContext value={entry?.conversation}>
+                {address.kind === "inspector" &&
+                  sessionStore &&
+                  !isOnScreen(sessionStore.sessionId) && <UndoReceipt session={sessionStore} />}
+                <RunningCommands
+                  bridge={bridge}
+                  sessionStore={showCommands ? sessionStore : undefined}
+                >
+                  <ApprovalSession value={showCommands ? sessionStore : undefined}>
+                    <PaneBody
+                      descriptor={descriptor}
+                      context={{
+                        ...address,
+                        paneId: windowId,
+                        isPassive,
+                        restoredReview,
+                        bridge,
+                        frameStore,
+                        sessionStore,
+                        uiStateStore,
+                        draftStore,
+                      }}
+                      isSessionOpen={sessionStore !== undefined}
+                    />
+                  </ApprovalSession>
+                </RunningCommands>
+                {DetachedInterrupt &&
+                  sessionStore &&
+                  isCommandTarget &&
+                  !isOnScreen(sessionStore.sessionId) &&
+                  editable &&
+                  (entry?.workflowDefinitionId ?? sessionStore.snapshot().workflowDefinitionId) ===
+                    undefined && (
+                    <DetachedInterrupt
+                      key={sessionStore.sessionId}
+                      bridge={bridge}
+                      sessionStore={sessionStore}
+                    />
+                  )}
+              </ConversationLockContext>
+              {address.kind === "diff" && sessionStore && (
+                <ArtifactReader
+                  key={sessionStore.sessionId}
+                  session={sessionStore}
+                  frameStore={frameStore}
+                  bridge={bridge}
+                />
+              )}
+            </ViewDismissalsContext>
+          </PaneControlsContext>
+        </PaneEdgeDragContext>
+      )}
     </div>
   );
 }

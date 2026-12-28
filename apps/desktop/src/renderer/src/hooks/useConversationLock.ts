@@ -2,11 +2,13 @@ import { createContext, useContext } from "react";
 
 import type { ConversationStatus } from "@ai-sidekicks/contracts/session/directory";
 
+type ConversationLock = ConversationStatus | { readonly writer: "transfer" };
+
 /** One reading from the session's directory entry, shared by all visible rows and controls. */
-export const ConversationLockContext = createContext<ConversationStatus | undefined>(undefined);
+export const ConversationLockContext = createContext<ConversationLock | undefined>(undefined);
 
 /** A writer can hold the conversation even while its terminal is idle. */
-export function useConversationLock(): ConversationStatus | undefined {
+export function useConversationLock(): ConversationLock | undefined {
   const status = useContext(ConversationLockContext);
   return status?.writer === "available" ? undefined : status;
 }

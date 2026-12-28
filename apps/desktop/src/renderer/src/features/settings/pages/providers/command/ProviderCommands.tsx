@@ -41,7 +41,8 @@ import { VoiceChoice } from "../components/VoiceChoice.js";
 import { ProviderRules } from "../components/ProviderRules.js";
 import { ProviderImport } from "../import/ProviderImport.js";
 import { CommandRow } from "./CommandRow.js";
-import { installationState, installationWords, placeName, placeReading } from "./place.js";
+import { placeName } from "#renderer/lib/place.js";
+import { installationState, installationWords, placeReading } from "./place.js";
 import {
   commandControl,
   declaredControl,

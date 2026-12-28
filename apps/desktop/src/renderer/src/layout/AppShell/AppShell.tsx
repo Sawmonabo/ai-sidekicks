@@ -21,7 +21,11 @@ import type { AppRoute } from "#renderer/routing/routes.js";
 import type { LastSettingsPage } from "#renderer/store/last-settings-page.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
-import { SessionList, SessionSearch } from "#renderer/features/sessions/index.js";
+import {
+  SessionList,
+  SessionSearch,
+  SessionTransferDialog,
+} from "#renderer/features/sessions/index.js";
 import type { WindowSize } from "#shared/window/size.js";
 import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import type { ScreenRegistry } from "#renderer/registries/screens/registry.js";
@@ -276,6 +280,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
       overlays={
         <>
           <MachineFolderDialog />
+          <SessionTransferDialog />
           <SessionSearch bridge={context.bridge} frameStore={frameStore} />
           <CommandPalette
             {...palette}

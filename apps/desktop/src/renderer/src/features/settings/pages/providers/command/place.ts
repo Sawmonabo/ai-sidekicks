@@ -5,11 +5,7 @@ import type {
   ProviderSection,
 } from "@ai-sidekicks/contracts/provider/settings";
 
-/** A place is named only where a person has a choice of places. */
-export function placeName(place: Place | undefined): string {
-  if (place === undefined) return "";
-  return place === "windows" ? "Windows" : `${place.distro} (WSL)`;
-}
+import { placeName } from "#renderer/lib/place.js";
 
 /** Find the installation a switch belongs to by distribution, independently of row order. */
 export function placeReading(

@@ -8,7 +8,7 @@ export function isProjectListed(project: ProjectListEntry | undefined): boolean 
 
 /** Permanent deletion is a recovery action, including after an unfinished create was closed. */
 export function canDeleteSession(row: SessionListEntry): boolean {
-  return row.historyDamage !== undefined || row.isCreateUnfinished === true;
+  return !row.frozen && (row.historyDamage !== undefined || row.isCreateUnfinished === true);
 }
 
 /** Name the files the service will remove before a person confirms deletion. */

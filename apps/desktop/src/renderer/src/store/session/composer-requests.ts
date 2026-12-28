@@ -7,6 +7,7 @@
 // cleared waits here the same way, so the session's composer draws it whenever it is in view,
 // until the person's next key or edit in its line or its next act.
 
+import type { ChangeRequestIdentity } from "@ai-sidekicks/contracts/git/hosting";
 import type { PictureRequest } from "../window/pane-open-requests.js";
 import type { FilePathRef } from "#shared/preload-api.js";
 import type {
@@ -104,7 +105,7 @@ export type ReviewDestination =
   | "notes"
   | "resume"
   | "changes"
-  | { readonly requestNumber: number };
+  | { readonly request: ChangeRequestIdentity };
 
 /**
  * What a send took out of the held draft: the extras it carried, the staged files they name, and
@@ -241,6 +242,12 @@ export class ComposerRequests {
   public holdDraft(draft: SessionDraftOwner): void {
     if (this.lifetime.aborted) draft.dispose();
     else this.#draft = draft;
+  }
+
+  /** Save only this conversation before its history and attachments are captured. */
+  public async flushDraft(): Promise<ExtendedRefusal | undefined> {
+    if (this.lifetime.aborted) return SESSION_GONE;
+    return this.#draft?.flush();
   }
 
   /** The session disappeared or its registry shut down. A view close alone never calls this. */
@@ -415,6 +422,7 @@ export class ComposerRequests {
 }
 
 interface SessionDraftOwner {
+  readonly flush: () => Promise<ExtendedRefusal | undefined>;
   readonly subscribe: (listener: () => void) => () => void;
   readonly restoreMessage: ComposerRequestHandlers["returnToDraft"];
   readonly hasDraft: ComposerRequestHandlers["hasDraft"];

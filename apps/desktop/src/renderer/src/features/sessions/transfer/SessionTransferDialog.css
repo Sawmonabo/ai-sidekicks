@@ -1,0 +1,50 @@
+.meridian-session-transfer {
+  width: 60ch;
+  max-width: calc(100vw - 2 * var(--meridian-space-3));
+  font-size: var(--meridian-text-sm);
+  container-type: inline-size;
+}
+
+.meridian-session-transfer__choices,
+.meridian-session-transfer__files {
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+  gap: var(--meridian-space-3);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.meridian-session-transfer__field {
+  display: grid;
+  grid-template-columns: 10ch minmax(0, 1fr);
+  gap: var(--meridian-space-1);
+  align-items: center;
+}
+
+@container (width < 36ch) {
+  .meridian-session-transfer__field {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.meridian-session-transfer__line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  overflow-wrap: anywhere;
+}
+
+.meridian-session-transfer__files {
+  gap: var(--meridian-space-1);
+  max-block-size: 30vh;
+  overflow: auto;
+}
+
+.meridian-session-transfer__path {
+  font-family: var(--meridian-font-mono);
+  font-size: var(--meridian-text-xs);
+  white-space: pre-wrap;
+}

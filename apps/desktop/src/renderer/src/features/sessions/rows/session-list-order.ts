@@ -221,5 +221,5 @@ interface GroupLimit {
 }
 
 function hasSessionMenu(row: SessionListEntry): boolean {
-  return canEditSession(row) || row.state === "archived" || canDeleteSession(row);
+  return !!row.frozen || canEditSession(row) || row.state === "archived" || canDeleteSession(row);
 }

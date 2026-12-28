@@ -4,6 +4,7 @@
 // which `app/` hands main.
 
 export { SessionDestinationsProvider } from "./SessionDestinationsProvider.js";
+export { SessionTransferDialog } from "./transfer/SessionTransferDialog.js";
 export { SessionList } from "./components/SessionList.js";
 export { SessionSearch } from "./search/SessionSearch.js";
 export { registerSessionSearch } from "./contributions/search.js";

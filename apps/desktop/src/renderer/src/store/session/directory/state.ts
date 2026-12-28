@@ -99,7 +99,15 @@ export function isRetiredSession(row: SessionListEntry): boolean {
 
 /** A retired session or one awaiting a recovery decision opens read-only. */
 export function canEditSession(row: SessionListEntry): boolean {
-  return !isRetiredSession(row) && row.historyDamage === undefined;
+  return !row.frozen && !isRetiredSession(row) && row.historyDamage === undefined;
+}
+
+/** A frozen original still needs the controls for its accepted operation. */
+export function canInspectTransfer(row: SessionListEntry): boolean {
+  return (
+    !!row.frozen ||
+    (row.state === "active" && row.workflowDefinitionId === undefined && canEditSession(row))
+  );
 }
 
 /** A workflow's history has no chat workspace to copy into a project. */

@@ -13,7 +13,8 @@ import { listedAccountRegistry } from "#renderer/store/provider-accounts/fold.js
 import { commandControlId, renewalControlId, voiceControlId } from "#renderer/routing/readers.js";
 import type { SettingsControl } from "../../types.js";
 import { hasPastedCredential } from "./account-readout.js";
-import { installationState, installationWords, placeName } from "./command/place.js";
+import { placeName } from "#renderer/lib/place.js";
+import { installationState, installationWords } from "./command/place.js";
 import type { VoiceKind } from "@ai-sidekicks/contracts/voice";
 import { readinessForProvider } from "./quota-rows.js";
 

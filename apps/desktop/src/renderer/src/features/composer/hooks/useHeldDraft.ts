@@ -94,6 +94,7 @@ export function sessionComposition(
         ? hasDraft(heldDraft, staging)
         : heldDraft.hasUnsavedChanges || hasPendingFiles(staging);
     sessionStore.composerRequests.holdDraft({
+      flush: async () => (heldDraft.hasUnsavedChanges ? heldDraft.flush() : undefined),
       restoreMessage: (handBack) => heldDraft.restoreMessage(handBack),
       hasAttachment: (id) => heldDraft.hasAttachment(id),
       subscribe: heldDraft.subscribe,

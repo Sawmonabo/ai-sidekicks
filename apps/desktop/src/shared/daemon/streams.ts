@@ -71,6 +71,10 @@ export const PROVIDER_ACCOUNT_NOTICE_STREAM: Subscription<"provider.account.subs
 export const SESSION_IMPORT_STREAM: Subscription<"session.import.subscribe"> =
   "session.import.subscribe";
 
+/** The source session's latest move or copy, including its settlement. */
+export const SESSION_TRANSFER_STREAM: Subscription<"session.transfer.subscribe"> =
+  "session.transfer.subscribe";
+
 /** A single provider installation, scoped to the command's place. */
 export const PROVIDER_INSTALL_STREAM: Subscription<"provider.install.subscribe"> =
   "provider.install.subscribe";
@@ -218,6 +222,7 @@ export type DaemonStream =
   | typeof BACKUP_NOTICE_STREAM
   | typeof MCP_NOTICE_STREAM
   | typeof SESSION_IMPORT_STREAM
+  | typeof SESSION_TRANSFER_STREAM
   | typeof PROVIDER_ACCOUNT_NOTICE_STREAM
   | typeof PROVIDER_INSTALL_STREAM
   | typeof PROVIDER_UPDATE_STREAM

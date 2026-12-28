@@ -94,7 +94,7 @@ export function SessionNameField({
   );
 }
 
-type NameEdit = Exclude<SessionEdit, { kind: "convert" }>;
+type NameEdit = Exclude<SessionEdit, { kind: "convert" | "transfer" }>;
 
 const NAME_ACTS: Readonly<Record<NameEdit["kind"], string>> = {
   rename: "rename session",

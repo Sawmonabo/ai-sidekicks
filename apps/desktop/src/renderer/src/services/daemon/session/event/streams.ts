@@ -52,6 +52,7 @@ import {
   SESSION_ATTACHMENT_PREVIEW_STREAM,
   SESSION_EVENT_STREAM,
   SESSION_IMPORT_STREAM,
+  SESSION_TRANSFER_STREAM,
   SESSION_MCP_SERVER_STREAM,
   SESSION_PROVIDER_COMMAND_STREAM,
   SESSION_LIST_STREAM,
@@ -158,6 +159,7 @@ export type MachineNoticeStreamName =
   | typeof BACKUP_NOTICE_STREAM
   | typeof MCP_NOTICE_STREAM
   | typeof SESSION_IMPORT_STREAM
+  | typeof SESSION_TRANSFER_STREAM
   | typeof PROVIDER_ACCOUNT_NOTICE_STREAM
   | typeof PROVIDER_INSTALL_STREAM
   | typeof PROVIDER_UPDATE_STREAM
@@ -214,6 +216,9 @@ export const SESSION_EVENT_STREAMS: Readonly<Record<SessionEventStreamName, Sess
       scope: "machine-notices",
     } satisfies SessionEventStream),
     [MCP_NOTICE_STREAM]: Object.freeze({
+      scope: "machine-notices",
+    } satisfies SessionEventStream),
+    [SESSION_TRANSFER_STREAM]: Object.freeze({
       scope: "machine-notices",
     } satisfies SessionEventStream),
     [SESSION_IMPORT_STREAM]: Object.freeze({
