@@ -114,15 +114,14 @@ impl AgentBridge {
                 if !agents.same_conversation(&session_id, &caller, &handle.caller_run_id)? {
                     return Ok::<_, CallbackToolPortError>(None);
                 }
-                let (run_id, state, _) =
-                    latest_child_run(reader, session_id, handle.bridged_agent_id, bound)?
-                        .ok_or("the handle has no run")?;
-                let agent = agents.read_agent_binding(&session_id, &run_id)?;
+                let run = latest_child_run(reader, session_id, handle.bridged_agent_id, bound)?
+                    .ok_or("the handle has no run")?;
+                let agent = agents.read_agent_binding(&session_id, &run.run_id)?;
                 Ok(Some(Peer {
                     session_id,
                     handle,
-                    run_id,
-                    state,
+                    run_id: run.run_id,
+                    state: run.state,
                     // A pack alias may now name a different definition. Only the handle
                     // addresses this conversation once its first admission has committed.
                     name: format!(

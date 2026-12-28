@@ -5,10 +5,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
+use rusqlite::Connection;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
+use sidekicks_contracts::run::children::{
+    AgentChildRunControlRefusedDetails, AgentChildRunControlRefusedReason,
+};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{
     MessageContent, QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason,
@@ -17,6 +22,8 @@ use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::not_found::agent::agent_not_found;
 use sidekicks_provider::driver::callback_tool::BridgeGrant;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -63,6 +70,15 @@ mod approval;
 mod dispatch;
 
 use approval::ApprovalTurn;
+
+/// An existing agent's next turn or a message reopening an interrupted turn.
+#[derive(Clone, Copy)]
+pub(crate) enum ChildContinuation {
+    /// Keep this agent's conversation, including when another turn is still running.
+    Agent(AgentId),
+    /// Only this turn may take the new opening.
+    Interrupted(RunId),
+}
 
 /// The provider conversation that created a native helper, even if its original turn ended.
 pub(crate) enum HelperParent {
@@ -163,7 +179,73 @@ pub(super) struct AgentStart {
     pub(super) prepared: Arc<SessionProviderOpening>,
 }
 
+/// Fail on unreadable or historical conversations before preparing or queuing an opening.
+/// Only the session lead can exist before its first queued turn.
+pub(crate) fn require_child_target(
+    reader: &Connection,
+    session: SessionId,
+    target: ChildContinuation,
+    bound: i64,
+) -> Result<(), QueueError> {
+    let agent = match target {
+        ChildContinuation::Agent(id) => id,
+        ChildContinuation::Interrupted(run) => {
+            let owner = RunStateReader::new(reader)
+                .read_run_parentage(&run)?
+                .filter(|owner| owner.session_id == session)
+                .ok_or_else(|| crate::send::run_changed(session))?;
+            if owner.reached_by == Some(ChildRunProvenance::ProviderSubagent) {
+                return Ok(());
+            }
+            RunAgentReader::new(reader).read_agent(&session, &run)?
+        }
+    };
+    let Some(current) = latest_child_run(reader, session, agent, bound)? else {
+        if matches!(target, ChildContinuation::Agent(_))
+            && read_session_lead(reader, &session, bound)?
+                .is_some_and(|lead| lead.agent_id == agent)
+        {
+            return Ok(());
+        }
+        return Err(agent_not_found(&agent).into());
+    };
+    if !current.can_steer {
+        return Err(DomainError::new(
+            "This Sidekick’s conversation is unavailable here",
+            RefusalCode::AgentChildRunControlRefused,
+        )
+        .with_detail(AgentChildRunControlRefusedDetails {
+            reason: AgentChildRunControlRefusedReason::ChildEnded,
+        })
+        .into());
+    }
+    if let ChildContinuation::Interrupted(run) = target
+        && current.run_id != run
+    {
+        return Err(crate::send::run_changed(session).into());
+    }
+    Ok(())
+}
+
 impl QueueAdmission {
+    /// Refuse a lost conversation under the queue hold after dispatch preparation.
+    /// A native callback continues on its current driver.
+    pub(crate) async fn check_child_continuation(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        target: ChildContinuation,
+    ) -> Result<(), QueueError> {
+        let session = *hold.key();
+        let bound = session_read_bound(&*self.deps.read_damaged_from_sequence, &session, None);
+        self.deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                require_child_target(&snapshot, session, target, bound)
+            })
+            .await
+    }
+
     /// Finds the conversation that owns a helper. A different provider cannot wake it.
     pub(crate) async fn helper_parent(
         &self,
@@ -188,16 +270,16 @@ impl QueueAdmission {
                 {
                     return Ok(Some(None));
                 }
-                Ok(latest_child_run(reader, session_id, agent_id, bound)?.map(
-                    |(run_id, state, source)| {
+                Ok(latest_child_run(reader, session_id, agent_id, bound)?
+                    .filter(|run| run.can_steer)
+                    .map(|run| {
                         Some(HelperParent::Agent {
                             agent_id,
-                            run_id,
-                            state,
-                            can_continue: source == ChildRunProvenance::BridgeRun,
+                            run_id: run.run_id,
+                            state: run.state,
+                            can_continue: run.provenance == ChildRunProvenance::BridgeRun,
                         })
-                    },
-                ))
+                    }))
             })
             .await?;
         match owner {

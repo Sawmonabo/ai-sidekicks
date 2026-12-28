@@ -56,7 +56,9 @@ use sidekicks_store::events::session::read::session_read_bound;
 use super::receipts::{SendKey, SendRequest};
 use super::{RunQueue, created_response_of};
 use crate::admission::Dispatch;
-use crate::admission::agent::{HelperParent, helper_followup};
+use crate::admission::agent::{
+    ChildContinuation, HelperParent, helper_followup, require_child_target,
+};
 use crate::error::QueueError;
 use crate::read;
 use crate::recorder::{SendRoute, session_agent_queued};
@@ -134,8 +136,13 @@ impl RunQueue {
                     return Err(ChildRunControlError::SessionNotFound { session_id });
                 }
                 let target = if let Some(agent_id) = child_queue_agent(&handle) {
-                    latest_child_run(reader, session_id, agent_id, read_bound)?
-                        .map(|(id, state, source)| (id, state, source, None))
+                    let run = latest_child_run(reader, session_id, agent_id, read_bound)?;
+                    if run.is_some_and(|run| !run.can_steer) {
+                        return Err(ChildRunControlError::Refused {
+                            reason: AgentChildRunControlRefusedReason::ChildEnded,
+                        });
+                    }
+                    run.map(|run| (run.run_id, run.state, run.provenance, None))
                 } else if let Some(child) = resolve_child(reader, &session_id, &handle)? {
                     if child.state == RunState::Stopped {
                         let trigger = read_helper_by_subagent_id(
@@ -703,18 +710,26 @@ impl RunQueue {
         followup: Option<&ChildFollowup>,
     ) -> Result<(RunId, Dispatch), QueueError> {
         let previous = followup.map(|request| request.previous);
+        let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
         let (parent, ancestry, agent) = self
             .pool
             .read(ReadLength::Short, move |reader| {
+                let reader = &reader.unchecked_transaction()?;
                 if !session_exists(reader, &session_id)? {
                     return Err(QueueError::from(session_not_found(&session_id)));
                 }
                 let agent = target
                     .map(|id| {
-                        read_agent_row(reader, &id)?
+                        let row = read_agent_row(reader, &id)?
                             .filter(|agent| agent.session_id == session_id)
-                            .map(|row| compose_agent_entry(row, ObservedBinding::default()))
-                            .ok_or_else(|| QueueError::from(agent_not_found(&id)))
+                            .ok_or_else(|| QueueError::from(agent_not_found(&id)))?;
+                        require_child_target(
+                            reader,
+                            session_id,
+                            ChildContinuation::Agent(id),
+                            bound,
+                        )?;
+                        Ok::<_, QueueError>(compose_agent_entry(row, ObservedBinding::default()))
                     })
                     .transpose()?;
                 if let Some(run_id) = previous {

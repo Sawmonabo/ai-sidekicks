@@ -14,6 +14,7 @@ use sidekicks_contracts::run::queue::summary::LeadTurnRetry;
 use sidekicks_contracts::run::queue::{
     FirstSendDestination, MessageContent, PlanMessage, QueueItemId,
 };
+use sidekicks_contracts::run::queued::AgentRunQueuedPayload;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
@@ -40,6 +41,7 @@ use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use self::item::{message_extras, new_item};
 use crate::admission::QueueAdmission;
+use crate::admission::agent::ChildContinuation;
 use crate::delivery::{QueueDelivery, QueueWithdrawal};
 use crate::error::QueueError;
 use crate::read;
@@ -555,12 +557,27 @@ impl QueueSends {
     ) -> Result<QueueItemRecord, QueueError> {
         let session_id = *hold.key();
         let run_id = item.target_run_id;
-        // Limit releases already own their receipt. Settlement checks them before reopening.
-        if release.is_none() && matches!(route, SendRoute::InterruptedChild) {
+        if let SendRoute::NewRun {
+            queued: AgentRunQueuedPayload::SessionAgent(start),
+            ..
+        } = &route
+        {
             self.deps
                 .admission
-                .check_child_restart(hold, run_id)
+                .check_child_continuation(hold, ChildContinuation::Agent(start.agent_id))
                 .await?;
+        } else if matches!(route, SendRoute::InterruptedChild) {
+            self.deps
+                .admission
+                .check_child_continuation(hold, ChildContinuation::Interrupted(run_id))
+                .await?;
+            // A limit release defers only the capacity check until settlement.
+            if release.is_none() {
+                self.deps
+                    .admission
+                    .check_child_restart(hold, run_id)
+                    .await?;
+            }
         }
         let retries = if let Some(id) = replaces {
             let old = self

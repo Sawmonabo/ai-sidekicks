@@ -34,7 +34,7 @@ use crate::agent_tree::store::{AgentTreeNode, read_node, read_session_nodes};
 use crate::run::agent::{RUN_AGENT_STATEMENT_CAPACITY, RunAgentReadError, RunAgentReader};
 use crate::run::read::RunStateReader;
 
-use super::{agent_queue_handle, can_steer_native, pending_bridge_opening_sql};
+use super::{agent_queue_handle, can_steer_native, latest_child_runs, pending_bridge_opening_sql};
 
 mod ancestry;
 pub mod delegation;
@@ -142,9 +142,9 @@ static SELECT_HELD_STOP_SQL: LazyLock<String> = LazyLock::new(|| {
 /// runs, nodes, helper starts, admitted bindings, newest models, reported efforts, token counts,
 /// refused creates, one node, one own run and whether a helper stop names it, the heads' log
 /// reads, the interrupted turns, the frozen working line, an individual child status,
-/// then the run agent reader's.
+/// the current standalone conversations, then the run agent reader's.
 pub const AGENT_TREE_READ_STATEMENT_CAPACITY: usize =
-    14 + HEAD_LOG_STATEMENT_CAPACITY + RUN_AGENT_STATEMENT_CAPACITY;
+    15 + HEAD_LOG_STATEMENT_CAPACITY + RUN_AGENT_STATEMENT_CAPACITY;
 
 /// The SQL test that a stop of a helper already interrupted, an `agent.subagent.stopped` of the
 /// session `session_sql`, names the run `own_run_sql` as the helper's own; each argument is a
@@ -268,6 +268,11 @@ pub fn read_agent_tree(
         .collect();
 
     let invocations = Invocations::read(reader, &tree, read_bound, &drafts)?;
+    let standalone = if invocations.admitted_runs.is_empty() {
+        HashMap::new()
+    } else {
+        latest_child_runs(reader, *session_id, read_bound)?
+    };
     let head_runs: Vec<RunId> = drafts.iter().map(|draft| draft.head_run).collect();
     let token_counts = read_token_counts(reader, session_id, read_bound, &head_runs)?;
     let ended_runs: Vec<RunId> = drafts
@@ -343,8 +348,14 @@ pub fn read_agent_tree(
         let head = ChildRunHead {
             stop_trigger: end.and_then(|end| end.stop_trigger),
             provider_name: run_agent.binding.provider_name,
-            can_steer: matches!(draft.subject, LinkSubject::Run { .. })
-                || can_steer_native(draft.subject.state(), end.and_then(|end| end.stop_trigger)),
+            can_steer: match draft.subject {
+                LinkSubject::Run { .. } => standalone
+                    .get(&run_agent.agent_id)
+                    .is_some_and(|run| run.can_steer),
+                LinkSubject::Node { state, .. } => {
+                    can_steer_native(state, end.and_then(|end| end.stop_trigger))
+                }
+            },
             agent_name,
             nickname,
             ask,

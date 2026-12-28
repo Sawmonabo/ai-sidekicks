@@ -154,7 +154,7 @@ impl RunQueue {
                         Some(ChildRunProvenance::BridgeRun) => {
                             let agent = RunAgentReader::new(reader).read_agent(&session_id, &id)?;
                             if latest_child_run(reader, session_id, agent, bound)?
-                                .is_none_or(|(current, ..)| current != id)
+                                .is_none_or(|run| !run.can_steer || run.run_id != id)
                             {
                                 continue;
                             }
@@ -425,7 +425,9 @@ impl RunQueue {
                 }
                 let current = if let Some(handle) = handle {
                     if let Some(agent) = child_queue_agent(&handle) {
-                        latest_child_run(reader, session_id, agent, bound)?.map(|(id, ..)| id)
+                        latest_child_run(reader, session_id, agent, bound)?
+                            .filter(|run| run.can_steer)
+                            .map(|run| run.run_id)
                     } else {
                         read_node(reader, &handle)?
                             .filter(|node| node.session_id == session_id)

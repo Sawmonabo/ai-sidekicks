@@ -5,9 +5,11 @@
 //! drivers' hooks find a helper by, the read of the helpers a driver re-attaches after a restart,
 //! and a person's controls on one child, its interrupt.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::LazyLock;
 
-use rusqlite::{Connection, OptionalExtension as _, named_params};
+use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
@@ -45,15 +47,14 @@ pub fn child_queue_agent(handle: &ChildHandle) -> Option<AgentId> {
     AgentId::new(handle.as_str().strip_prefix("agent:")?).ok()
 }
 
-fn child_runs_sql(condition: &str) -> String {
+fn child_runs_sql(columns: &str, condition: &str) -> String {
     format!(
-        "SELECT r.run_id, r.state, r.reached_by FROM session_events AS queued
+        "SELECT {columns} FROM session_events AS queued
         JOIN runs AS r ON r.run_id = queued.run_id AND r.session_id = queued.session_id
         WHERE queued.session_id = @session_id AND queued.type = '{}' AND {}
-            AND {} = @agent_id AND r.parent_run_id IS NOT NULL AND {condition}",
+            AND r.parent_run_id IS NOT NULL AND {condition}",
         SessionEventType::AgentRunQueued.as_str(),
         readable_event_sql("queued"),
-        queued_run_agent_sql("queued"),
     )
 }
 
@@ -79,7 +80,7 @@ fn live_child_sql(run: &str) -> String {
     )
 }
 
-/// Child conversations a person can address again after their run finishes.
+/// Runs that own a conversation independently of their parent.
 pub(crate) static STANDALONE_CHILD_SOURCES_SQL: LazyLock<String> = LazyLock::new(|| {
     sql_list_of([
         <&'static str>::from(ChildRunProvenance::BridgeRun),
@@ -88,24 +89,48 @@ pub(crate) static STANDALONE_CHILD_SOURCES_SQL: LazyLock<String> = LazyLock::new
 });
 
 static LATEST_CHILD_RUN: LazyLock<String> = LazyLock::new(|| {
-    child_runs_sql(&format!(
-        "r.reached_by IN ({})
-        ORDER BY {} DESC, queued.sequence DESC LIMIT 1",
-        *STANDALONE_CHILD_SOURCES_SQL,
-        live_child_sql("r"),
-    ))
+    let agent = queued_run_agent_sql("queued");
+    child_runs_sql(
+        &format!("r.run_id, r.state, r.reached_by, queued.historical, {agent}"),
+        &format!(
+            "r.reached_by IN ({}) AND (@agent_id IS NULL OR {agent} = @agent_id)
+             ORDER BY {} DESC, queued.sequence DESC
+             LIMIT CASE WHEN @agent_id IS NULL THEN -1 ELSE 1 END",
+            *STANDALONE_CHILD_SOURCES_SQL,
+            live_child_sql("r"),
+        ),
+    )
 });
 
 static LIVE_CHILD_RUNS: LazyLock<String> = LazyLock::new(|| {
-    child_runs_sql(&format!(
-        "(r.reached_by = '{}' OR (@include_workflow AND r.reached_by = '{}'))
-          AND {}
-         ORDER BY queued.sequence DESC",
-        <&'static str>::from(ChildRunProvenance::BridgeRun),
-        <&'static str>::from(ChildRunProvenance::WorkflowStep),
-        live_child_sql("r"),
-    ))
+    child_runs_sql(
+        "r.run_id",
+        &format!(
+            "{} = @agent_id
+             AND (r.reached_by = '{}' OR (@include_workflow AND r.reached_by = '{}'))
+             AND {}
+             ORDER BY queued.sequence DESC",
+            queued_run_agent_sql("queued"),
+            <&'static str>::from(ChildRunProvenance::BridgeRun),
+            <&'static str>::from(ChildRunProvenance::WorkflowStep),
+            live_child_sql("r"),
+        ),
+    )
 });
+
+/// The turn addressed by a standalone child's handle. Imported history has no
+/// independent provider conversation here. A retained local turn keeps its original opening.
+#[derive(Clone, Copy, Debug)]
+pub struct StandaloneChildRun {
+    /// The selected turn, including when it can only be read.
+    pub run_id: RunId,
+    /// The persisted state before any pending opening.
+    pub state: RunState,
+    /// The route that started this turn.
+    pub provenance: ChildRunProvenance,
+    /// Whether this conversation can accept another message here.
+    pub can_steer: bool,
+}
 
 /// Which turns of a standalone agent participate in the operation.
 #[derive(Clone, Copy, Debug)]
@@ -141,30 +166,56 @@ pub fn live_child_runs(
 }
 
 /// The newest live standalone run, falling back to the last result only once all work has ended.
-/// A canceled follow-up cannot hide its predecessor from a steer or the next admission.
+/// Fails on a read error. A canceled follow-up cannot hide its live predecessor.
 pub fn latest_child_run(
     reader: &Connection,
     session_id: SessionId,
     agent_id: AgentId,
     read_bound: i64,
-) -> rusqlite::Result<Option<(RunId, RunState, ChildRunProvenance)>> {
+) -> rusqlite::Result<Option<StandaloneChildRun>> {
     reader
         .prepare_cached(&LATEST_CHILD_RUN)?
         .query_row(
             named_params! {
-                "@session_id":session_id.text().as_str(),
-                "@agent_id":agent_id.text().as_str(),
-                "@read_bound":read_bound,
+                "@session_id": session_id.text().as_str(),
+                "@agent_id": agent_id.text().as_str(),
+                "@read_bound": read_bound,
             },
-            |row| {
-                Ok((
-                    text_column(row, 0, |text| RunId::new(&text))?,
-                    text_column(row, 1, closed_word)?,
-                    text_column(row, 2, closed_word)?,
-                ))
-            },
+            standalone_child_run,
         )
         .optional()
+}
+
+// Every link to an agent addresses the same current turn. Take the first row in
+// exactly the same order as a single steer before checking whether it is local.
+fn latest_child_runs(
+    reader: &Connection,
+    session_id: SessionId,
+    read_bound: i64,
+) -> rusqlite::Result<HashMap<AgentId, StandaloneChildRun>> {
+    let mut statement = reader.prepare_cached(&LATEST_CHILD_RUN)?;
+    let mut rows = statement.query(named_params! {
+        "@session_id": session_id.text().as_str(),
+        "@agent_id": rusqlite::types::Null,
+        "@read_bound": read_bound,
+    })?;
+    let mut runs = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let agent = text_column(row, 4, |text| AgentId::new(&text))?;
+        if let Entry::Vacant(entry) = runs.entry(agent) {
+            entry.insert(standalone_child_run(row)?);
+        }
+    }
+    Ok(runs)
+}
+
+fn standalone_child_run(row: &Row<'_>) -> rusqlite::Result<StandaloneChildRun> {
+    Ok(StandaloneChildRun {
+        run_id: text_column(row, 0, |text| RunId::new(&text))?,
+        state: text_column(row, 1, closed_word)?,
+        provenance: text_column(row, 2, closed_word)?,
+        can_steer: !row.get::<_, bool>(3)?,
+    })
 }
 
 /// A stop at a limit can be continued. A provider stop for good takes the helper out of service.

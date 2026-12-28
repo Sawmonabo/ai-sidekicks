@@ -111,15 +111,16 @@ pub fn resolve_discussion(
             (run.run_id, run.state, Participant::Lead, None)
         }
         Some(id) => {
-            let Some((run, state, ChildRunProvenance::BridgeRun)) =
-                latest_child_run(reader, session, id, bound)?
-            else {
+            let Some(run) = latest_child_run(reader, session, id, bound)? else {
                 return Ok(None);
             };
-            if !bridge::is_open(reader, session, id)? {
+            if !run.can_steer
+                || run.provenance != ChildRunProvenance::BridgeRun
+                || !bridge::is_open(reader, session, id)?
+            {
                 return Ok(None);
             }
-            (run, state, Participant::Direct, None)
+            (run.run_id, run.state, Participant::Direct, None)
         }
         None => {
             let Some(child) = resolve_child(reader, &session, recipient)? else {
