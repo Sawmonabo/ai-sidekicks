@@ -3,6 +3,7 @@ import { ConversionFiles } from "./ConversionFiles.js";
 import { OpenSettingsFile } from "#renderer/components/OpenSettingsFile/OpenSettingsFile.js";
 import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
 import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
+import { useRelatedSession } from "#renderer/registries/screens/hooks/useRelatedSessions.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { useContext, useId, useState } from "react";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
@@ -101,7 +102,10 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
             />
           )}
           {systemMessage.freshSessionId !== undefined && (
-            <OpenFreshSession sessionId={systemMessage.freshSessionId} />
+            <OpenFreshSession
+              sessionId={sessionStore?.sessionId}
+              freshSessionId={systemMessage.freshSessionId}
+            />
           )}
           {systemMessage.sweptFrom === undefined ? null : (
             <SweptWorktree worktreeId={systemMessage.sweptFrom} />
@@ -234,14 +238,17 @@ function HandOverBrief(props: {
   );
 }
 
-function OpenFreshSession({ sessionId }: { readonly sessionId: string }): React.JSX.Element {
-  const destinations = useSessionDestinations();
+function OpenFreshSession({
+  sessionId,
+  freshSessionId,
+}: {
+  readonly sessionId: string | undefined;
+  readonly freshSessionId: string;
+}): React.JSX.Element | null {
+  const { open } = useRelatedSession(sessionId, freshSessionId);
+  if (!open) return null;
   return (
-    <button
-      type="button"
-      className="meridian-clickable-word"
-      onClick={() => destinations.openSession(sessionId)}
-    >
+    <button type="button" className="meridian-clickable-word" onClick={open}>
       Open
     </button>
   );

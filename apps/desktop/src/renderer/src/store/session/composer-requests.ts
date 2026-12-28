@@ -330,8 +330,9 @@ export class ComposerRequests {
     });
   }
 
-  /** Add formatted text below the current draft. Its holder reports any failed save. */
+  /** Reading a selection can outlast a move. Only append to a draft still accepting edits. */
   public async appendToDraft(words: string): Promise<void> {
+    if (!this.#draft?.canAppend()) return;
     await this.returnToDraft({ words, append: true });
   }
 
@@ -422,6 +423,7 @@ export class ComposerRequests {
 }
 
 interface SessionDraftOwner {
+  readonly canAppend: () => boolean;
   readonly flush: () => Promise<ExtendedRefusal | undefined>;
   readonly subscribe: (listener: () => void) => () => void;
   readonly restoreMessage: ComposerRequestHandlers["returnToDraft"];

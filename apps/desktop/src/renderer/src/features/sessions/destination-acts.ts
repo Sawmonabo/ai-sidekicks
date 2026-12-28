@@ -7,7 +7,7 @@ import type { WindowStore } from "#renderer/store/window/store.js";
 import { CloneStartView } from "./clone/view.js";
 import type { NewSessionProject } from "./new-session/control-contract.js";
 
-/** A pick held by its originating window, including the state of the draft at that address. */
+/** A pick held by the window that accepted it, including the draft state at that address. */
 export type SessionDraft = {
   readonly draftId: string;
   readonly held: HeldValues;
@@ -22,9 +22,9 @@ export function sessionDestinationActs(
   startClone: (draft: CloneDraft) => void,
 ): SessionDestinations {
   const { frameStore, draftStore } = context;
-  function hold(draftId: string, destination: DraftDestination): void {
+  function hold(owner: WindowStore, draftId: string, destination: DraftDestination): void {
     const held = draftStore.newSession(draftId);
-    const draft = { owner: new WeakRef(frameStore), draftId, held, ...destination };
+    const draft = { owner: new WeakRef(owner), draftId, held, ...destination };
     held.valueOf(DRAFT_DESTINATION, () => draft);
     if (draft.isClone) {
       startClone(draft);
@@ -43,8 +43,8 @@ export function sessionDestinationActs(
       frameStore.navigate(
         { kind: "draft", draftId },
         {
-          afterCommit: () => {
-            hold(draftId, { isClone: false, project });
+          afterCommit: (owner) => {
+            hold(owner, draftId, { isClone: false, project });
             if (text !== undefined) draftStore.write(draftId, text);
           },
         },
@@ -53,7 +53,7 @@ export function sessionDestinationActs(
     openClone: (project, focus) => {
       // Git already has this project. Even a refused navigation must keep its session start.
       const draftId = crypto.randomUUID();
-      hold(draftId, { isClone: true, project, view: new CloneStartView() });
+      hold(frameStore, draftId, { isClone: true, project, view: new CloneStartView() });
       if (focus) {
         frameStore.navigate({ kind: "draft", draftId });
       }

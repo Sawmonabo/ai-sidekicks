@@ -1,15 +1,21 @@
-import {
-  listedSessionOf,
-  type SessionDirectoryState,
-} from "#renderer/store/session/directory/state.js";
-import { useSessionDestinations } from "./useSessionDestinations.js";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { SessionRelatedListUpdate } from "@ai-sidekicks/contracts/session/links";
+
 import { RELATED_SESSION_STREAM } from "#shared/daemon/streams.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { useSharedFrame } from "#renderer/services/daemon/hooks/useLatestFrame.js";
-import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { latestFrames } from "#renderer/services/daemon/latest-frame.js";
+import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
+import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
+import {
+  canOpenSession,
+  listedSessionOf,
+  type SessionDirectoryState,
+} from "#renderer/store/session/directory/state.js";
+import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
+import { useSessionDestinations } from "./useSessionDestinations.js";
 
 const rankings = latestFrames(RELATED_SESSION_STREAM, (sessionId: SessionId) => ({ sessionId }));
 
@@ -37,5 +43,21 @@ export function useRelatedSessions(
     related: frame && frame.sessionId === sessionId ? frame.related : undefined,
     refusal: failure?.refusal,
     retry,
+  };
+}
+
+/** A historical reference stays readable after a purge. Only a listed or linked peer can open. */
+export function useRelatedSession(sessionId: string | undefined, peer: string | undefined) {
+  const directory = useSessionDirectory(sessionDirectoryFeedFor(usePlatformBridge()), !!peer);
+  const row = peer ? listedSessionOf(directory, peer, "lastListed") : undefined;
+  const { related, open } = useRelatedSessions(
+    peer && !row && sessionId ? readSessionId(sessionId) : undefined,
+    directory,
+  );
+  const link = related?.find((item) => item.sessionId === peer);
+  const available = row ? canOpenSession(row) : !!link;
+  return {
+    title: row ? sessionDisplayTitleOf(row).text : link?.name,
+    open: peer && available ? () => open(peer) : undefined,
   };
 }

@@ -1,5 +1,6 @@
 import "./PlanDocument.css";
 
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { lastPathSegment } from "#renderer/lib/path-segment.js";
 import { MarkdownDocument, type MarkdownDocumentProps } from "../Markdown/MarkdownDocument.js";
 import { usePlanSelection } from "./hooks/usePlanSelection.js";
@@ -14,6 +15,7 @@ export interface PlanDocumentProps extends MarkdownDocumentProps {
 
 /** Render the full plan and let the person move selected lines into an unsent reply. */
 export function PlanDocument(props: PlanDocumentProps): React.JSX.Element {
+  const readOnly = useConversationLock()?.writer === "readOnly";
   const { body, selection, quote } = usePlanSelection(props.onQuote);
   const { from, planFilePath } = props;
   return (
@@ -26,7 +28,7 @@ export function PlanDocument(props: PlanDocumentProps): React.JSX.Element {
             codeSpanReader={props.codeSpanReader}
           />
         </div>
-        {selection && (
+        {!readOnly && selection && (
           <button
             type="button"
             className="meridian-plan-document__quote"

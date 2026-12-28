@@ -1,8 +1,9 @@
 import { useLayoutEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 
-import { observeElementResize } from "#renderer/lib/element-resize.js";
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
+import { observeElementResize } from "#renderer/lib/element-resize.js";
 
 import "./SendToDraft.css";
 
@@ -17,12 +18,13 @@ export function SendToDraft(props: {
   readonly end: SelectionEnd;
   readonly read: () => string | undefined | Promise<string | undefined>;
   readonly append: (text: string) => Promise<void>;
-}): React.JSX.Element {
+}): React.JSX.Element | null {
   const ownerWindow = useOwnerWindow();
+  const readOnly = useConversationLock()?.writer === "readOnly";
   const button = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
     const element = button.current;
-    if (!element) return;
+    if (readOnly || !element) return;
     const place = (): void => {
       const { width, height } = element.getBoundingClientRect();
       const { x, y } = props.end;
@@ -38,7 +40,8 @@ export function SendToDraft(props: {
       stop();
       ownerWindow.removeEventListener("resize", place);
     };
-  }, [props.end, ownerWindow]);
+  }, [props.end, ownerWindow, readOnly]);
+  if (readOnly) return null;
   const send = async (): Promise<void> => {
     const text = await props.read();
     if (!text) return;

@@ -7,16 +7,19 @@ import type { ChildHandle } from "@ai-sidekicks/contracts/agent/tree";
 
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import type { Clock } from "#renderer/lib/clock.js";
-import { HeldValueKey } from "#renderer/store/session/held-values.js";
-import type { SessionStore } from "#renderer/store/session/store.js";
-import { ComposerStaging } from "../attachments/staging.js";
-import { stagingCallsOver } from "../attachments/hooks/useComposerStaging.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { followSessionDraft } from "#renderer/services/daemon/session-draft.js";
 import { heldIdAsWireId, readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { temporaryInput, type DraftStore } from "#renderer/store/drafts.js";
+import { sessionDirectoryFeeds } from "#renderer/store/session/directory/feeds.js";
+import { canEditSession, listedSessionOf } from "#renderer/store/session/directory/state.js";
+import { HeldValueKey } from "#renderer/store/session/held-values.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
+import { stagingCallsOver } from "../attachments/hooks/useComposerStaging.js";
+import { ComposerStaging } from "../attachments/staging.js";
 import { composerDraftKey, steerDraftKey } from "../draft-line/draft-key.js";
 import type { DraftLineCaret } from "../draft-line/send/controller-contract.js";
 import { readSendReceipts } from "../draft-line/send/dispatch.js";
@@ -97,6 +100,12 @@ export function sessionComposition(
         ? hasDraft(heldDraft, staging)
         : heldDraft.hasUnsavedChanges || hasPendingFiles(staging);
     sessionStore.composerRequests.holdDraft({
+      canAppend: () => {
+        if (sessionId === undefined) return true;
+        const directory = sessionDirectoryFeeds.stateOf(sessionDirectoryFeedFor(bridge));
+        const row = listedSessionOf(directory, sessionId, "lastListed");
+        return !!row && canEditSession(row);
+      },
       flush: async () => (heldDraft.hasUnsavedChanges ? heldDraft.flush() : undefined),
       restoreMessage: (handBack) => heldDraft.restoreMessage(handBack),
       hasAttachment: (id) => heldDraft.hasAttachment(id),

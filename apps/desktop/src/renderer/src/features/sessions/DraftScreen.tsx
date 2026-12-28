@@ -16,7 +16,7 @@ import { useDraftStart } from "./hooks/useDraftStart.js";
 import { SessionFrame } from "./SessionFrame.js";
 import { SessionsScreen } from "./SessionsScreen.js";
 
-/** A draft is local to its originating window. A stale address opens the empty sessions view. */
+/** A draft belongs to the window that accepted it. A stale address opens the empty sessions view. */
 export function DraftScreen(context: ScreenContext): React.JSX.Element {
   const { route } = context;
   const draft = route.kind === "draft" ? sessionDraftAt(context, route.draftId) : undefined;
