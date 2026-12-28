@@ -115,8 +115,13 @@ export function useCheckoutDiff(
     pending.current?.reply.value.release();
     pending.current = undefined;
     setSelection((previous) => {
+      // A repeated request can select a new base when Git displayed a fallback.
       const changed =
-        !previous || selectedCommit(previous.comparison) !== selectedCommit(comparison);
+        !previous ||
+        selectedCommit(previous.comparison) !== selectedCommit(comparison) ||
+        (comparison.scope === "branch" &&
+          value.comparison?.scope === "branch" &&
+          comparison.base !== value.comparison.base);
       return {
         comparison,
         ...(picked && { picked }),
@@ -241,16 +246,12 @@ export function useCheckoutDiff(
     );
   }, [selection, value.request, value.picked, file, target]);
   useEffect(() => {
-    const connection = bridge.transportReconnect.connection;
     return bridge.transportReconnect.subscribe(() => {
       if (value.state.kind === "failed") reread();
-      else if (
-        !value.stale &&
-        (lost?.aborted || (lost && bridge.transportReconnect.connection !== connection))
-      )
-        restore();
+      // Empty comparisons release their reader and have no loss signal.
+      else if (value.state.kind === "loaded" && !value.stale) restore();
     });
-  }, [bridge, lost, value.state.kind, value.stale, reread, restore]);
+  }, [bridge, value.state.kind, value.stale, reread, restore]);
   function retry(): void {
     cancelPendingOpen();
     if (disconnected && !value.refreshFailed) restore();
