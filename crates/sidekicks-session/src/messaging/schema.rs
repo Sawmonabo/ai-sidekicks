@@ -80,6 +80,8 @@ CREATE TABLE session_paused_message_queue (
   source_event_id    TEXT NOT NULL,
   arrived_at         TEXT NOT NULL,
   attempts           INTEGER NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 2),
+  attempt_target     TEXT CHECK (attempt_target IS NULL OR
+                                 (attempts > 0 AND json_valid(attempt_target))),
   PRIMARY KEY (target_session_id, arrival_sequence),
   -- One hold per send, so a delivery tried again after a restart holds nothing twice.
   UNIQUE (target_session_id, source_event_id)
@@ -154,7 +156,8 @@ CREATE TABLE session_open_sends (
   terminal_route     TEXT CHECK (terminal_route IS NULL OR json_valid(terminal_route)),
   terminal_provider  TEXT,
   terminal_conversation TEXT CHECK ((terminal_provider IS NULL) = (terminal_conversation IS NULL)),
-  attempts           INTEGER NOT NULL DEFAULT 1 CHECK (attempts BETWEEN 1 AND 2)
+  attempts           INTEGER NOT NULL DEFAULT 1 CHECK (attempts BETWEEN 1 AND 2),
+  attempt_target     TEXT CHECK (attempt_target IS NULL OR json_valid(attempt_target))
 ) STRICT;
 
 CREATE INDEX idx_open_sends_source ON session_open_sends(source_session_id);

@@ -219,26 +219,32 @@ impl SessionMessageService {
                     .await?;
                 continue;
             }
-            if !request && !self.can_drain(target, held.source).await? {
-                break;
+            // Watched updates reserve only after the driver's final destination check.
+            if !request {
+                if !self.can_drain(target, held.source).await? {
+                    break;
+                }
+                self.writer
+                    .write(vec![attempt_statement(&held, true, None)])
+                    .await
+                    .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
             }
-            self.writer
-                .write(vec![attempt_statement(&held, true)])
-                .await
-                .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
             let mut changes = external.then(|| self.log.change_count(&target));
             if !self.states.resume(&delivery, context.clone()) {
                 return Err(SessionSendError::Denied);
             }
+            let id = delivery.message_id;
             let result = self.hand_over(delivery, &context, None, false).await;
             let result = match result {
+                Err(_) | Ok(SessionMessageSent::Queued)
+                    if request && self.request_attempt(&context, id).await?.is_some() =>
+                {
+                    self.states.accepted(&send.message_id);
+                    Ok(SessionMessageSent::Sent)
+                }
                 // A failed pre-dispatch host read sent no input. Wait for the shared reader,
                 // never for the run's own failure event, which would immediately retry.
-                Err(error)
-                    if request
-                        && self.states.event_unattempted(&send.message_id)
-                        && (self.stop.is_cancelled() || before_input(&error)) =>
-                {
+                Err(error) if request && (self.stop.is_cancelled() || before_input(&error)) => {
                     changes = None;
                     Ok(SessionMessageSent::Queued)
                 }
@@ -252,10 +258,12 @@ impl SessionMessageService {
             match result {
                 Ok(SessionMessageSent::Queued) => {
                     self.states.queued(&send.message_id);
-                    self.writer
-                        .write(vec![attempt_statement(&held, false)])
-                        .await
-                        .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
+                    if !request {
+                        self.writer
+                            .write(vec![attempt_statement(&held, false, None)])
+                            .await
+                            .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
+                    }
                     if let Some(changes) = changes {
                         self.wait_for_writer(target, true, Some(changes))?;
                     } else if request {
@@ -320,7 +328,7 @@ fn before_input(error: &SessionSendError) -> bool {
     let SessionSendError::Driver(error) = error else {
         return false;
     };
-    if is_session_process_unavailable(error) {
+    if matches!(error, DriverError::Unanswered(_)) || is_session_process_unavailable(error) {
         return true;
     }
     let error: &(dyn Error + 'static) = error;

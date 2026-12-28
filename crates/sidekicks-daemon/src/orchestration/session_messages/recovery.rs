@@ -18,7 +18,10 @@ use sidekicks_provider::driver::session_messages::{
 use sidekicks_provider::port::session_message_reading_publisher::{
     SessionMessageReading, SessionMessageReadingPublisher,
 };
-use sidekicks_session::messaging::paused_queue::{MessageSource, PendingSend, receiver_record};
+use sidekicks_session::messaging::paused_queue::{
+    MessageSource, PendingSend, receiver_record, request_attempt,
+};
+use sidekicks_session::messaging::webhooks::WebhookTarget;
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
@@ -462,6 +465,21 @@ impl SessionMessageService {
         });
     }
 
+    pub(super) async fn request_attempt(
+        &self,
+        context: &SendContext,
+        id: QueueItemId,
+    ) -> Result<Option<WebhookTarget>, SessionSendError> {
+        let session = context.target_session_id;
+        let source = context.source;
+        self.directory
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                request_attempt(reader, session, source, id).map_err(SessionSendError::from)
+            })
+            .await
+    }
+
     pub(super) async fn provider_receipt(
         &self,
         context: &SendContext,
@@ -474,17 +492,22 @@ impl SessionMessageService {
             return Ok(SessionMessageReceipt::Unconfirmed);
         };
         let driver = self.directory.providers.lookup(&entry.provider)?;
-        // A first prompt may have had no conversation yet. Its own
-        // checkpoint must then identify it before we can trust a match.
-        // A watched request belongs to the receiving session across account homes. An
-        // exact native echo can still confirm it, but a miss cannot prove non-delivery.
-        if context.selected_conversation.is_none()
-            && opening.is_none()
-            && !matches!(
-                context.source,
-                MessageSource::Event(EventGrant::RequestWatch(_))
-            )
-        {
+        if matches!(
+            context.source,
+            MessageSource::Event(EventGrant::RequestWatch(_))
+        ) {
+            // An echo must belong to the provider and home that actually took the
+            // attempt. A miss cannot establish absence after an account change.
+            let Some(attempt) = self.request_attempt(context, id).await? else {
+                return Ok(SessionMessageReceipt::Unconfirmed);
+            };
+            if entry.reference() != Some(attempt.conversation) || entry.provider != attempt.provider
+            {
+                return Ok(SessionMessageReceipt::Unconfirmed);
+            }
+        } else if context.selected_conversation.is_none() && opening.is_none() {
+            // A first prompt may have had no conversation yet. Its own
+            // checkpoint must then identify it before we can trust a match.
             return Ok(SessionMessageReceipt::Unconfirmed);
         }
         let found = driver

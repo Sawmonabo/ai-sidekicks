@@ -219,9 +219,10 @@ impl SessionMessageService {
                 )
                 .await
             }
-            (EventGrant::RequestWatch(id), Some(SessionMessageKind::RequestUpdate { .. })) => {
-                self.request_allowed(context, id, message, None).await
-            }
+            (EventGrant::RequestWatch(id), Some(SessionMessageKind::RequestUpdate { .. })) => self
+                .request_allowed(context, id, message, None)
+                .await
+                .map(|guard| guard.is_some()),
             _ => Ok(false),
         }
     }
@@ -265,16 +266,16 @@ impl SessionMessageService {
     pub(in crate::orchestration::session_messages) async fn verify_destination(
         &self,
         handoff: EventHandoff,
-    ) -> Result<bool, SessionSendError> {
+    ) -> Result<Option<Vec<WriteStatement>>, SessionSendError> {
         let session = handoff.session_id;
         let Some(context) = self.states.context(&handoff.message_id.to_string()) else {
-            return Ok(false);
+            return Ok(None);
         };
         if context.source != MessageSource::Event(handoff.grant)
             || context.target_session_id != session
             || self.stop.is_cancelled()
         {
-            return Ok(false);
+            return Ok(None);
         }
         let id = match handoff.grant {
             EventGrant::RequestWatch(id) => {
@@ -290,14 +291,15 @@ impl SessionMessageService {
             .read(ReadLength::Short, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
                 let Some(grant) = Subscription::read(&snapshot, id)? else {
-                    return Ok(false);
+                    return Ok(None);
                 };
-                Ok(grant.session == session
+                Ok((grant.session == session
                     && grant.target.payer == handoff.account_id
                     && context.selected_conversation == Some(grant.target.conversation)
                     && Destination::read(&snapshot, &directory, session)?.is_some_and(|dest| {
                         dest.target == grant.target && dest.native == handoff.native
                     }))
+                .then(Vec::new))
             })
             .await
     }

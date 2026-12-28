@@ -19,8 +19,8 @@ use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessag
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
-    SessionMessageTarget,
+    EventGrant, SessionMessageDelivery, SessionMessageKind, SessionMessageSender,
+    SessionMessageSent, SessionMessageTarget,
 };
 use sidekicks_provider::port::run_pause::ContinuedMessagesError;
 use sidekicks_session::directory::lookups::session_exists;
@@ -369,7 +369,14 @@ impl SessionMessageService {
         let result = match driver.deliver_session_message(delivery).await {
             // The message left the sender. Transfer it out of the dispatch queue
             // and keep the very same receipt ready for a late echo or recovery.
-            Err(DriverError::Unanswered(_)) => SessionMessageSent::Sent,
+            Err(DriverError::Unanswered(_))
+                if !matches!(
+                    context.source,
+                    MessageSource::Event(EventGrant::RequestWatch(_))
+                ) =>
+            {
+                SessionMessageSent::Sent
+            }
             result => result?,
         };
         if result == SessionMessageSent::Sent {

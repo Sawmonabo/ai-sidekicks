@@ -269,21 +269,34 @@ impl SessionMessageReadingPublisher for SessionMessageService {
     ) -> futures::future::BoxFuture<'_, Result<bool, DriverError>> {
         Box::pin(async move {
             let session_id = handoff.session_id;
-            let message_id = handoff.message_id;
-            let allowed = self
+            let id = handoff.message_id.to_string();
+            let Some(writes) = self
                 .verify_destination(handoff)
                 .await
-                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+                .map_err(|error| DriverError::Internal(Box::new(error)))?
+            else {
+                return Ok(false);
+            };
             // Undo can take the lead while the driver reopens the conversation.
-            if allowed
-                && self
-                    .lead_release(session_id)
-                    .map_err(|error| DriverError::Internal(Box::new(error)))?
-                    .is_some()
+            if self
+                .lead_release(session_id)
+                .map_err(|error| DriverError::Internal(Box::new(error)))?
+                .is_some()
             {
                 return Err(DriverError::SessionTurnInFlight { session_id });
             }
-            Ok(allowed && !self.stop.is_cancelled() && self.states.authorize_event(message_id))
+            if self.stop.is_cancelled() || self.states.context(&id).is_none() {
+                return Ok(false);
+            }
+            // Opening a provider is reversible. From this commit on, a crash can hide
+            // an input write, so only a receipt may settle the watched request.
+            if !writes.is_empty() {
+                self.writer.write(writes).await.map_err(|error| {
+                    let cause = sidekicks_ipc::registry::HandlerError::Internal(Box::new(error));
+                    DriverError::Internal(Box::new(SessionSendError::RequestRefresh(cause)))
+                })?;
+            }
+            Ok(true)
         })
     }
 

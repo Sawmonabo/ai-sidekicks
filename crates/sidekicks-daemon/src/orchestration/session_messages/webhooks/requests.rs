@@ -24,7 +24,7 @@ use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::session_messages::EventGrant;
 use sidekicks_provider::port::session_message_reading_publisher::EventHandoff;
 use sidekicks_session::messaging::paused_queue::{
-    MessageSource, event_queue_full, pending_requests,
+    MessageSource, attempt_statement, event_queue_full, pending_requests,
 };
 use sidekicks_session::queue_store::{session_takes_messages, session_takes_messages_statement};
 use sidekicks_session::run::agent::lead_binding_guard;
@@ -32,7 +32,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::schema::session_directory::read_session_state;
 use sidekicks_store::database::statement::WriteStatement;
-use sidekicks_store::events::session::ownership::{admit, writable};
+use sidekicks_store::events::session::ownership::{admit, writable, writable_statement};
 use sidekicks_store::events::session::read::session_read_bound;
 use sidekicks_workspace::git::links::{self, PortableLink};
 
@@ -137,10 +137,10 @@ impl SessionMessageService {
         grant: QueueItemId,
         message: QueueItemId,
         handoff: Option<EventHandoff>,
-    ) -> Result<bool, SessionSendError> {
+    ) -> Result<Option<Vec<WriteStatement>>, SessionSendError> {
         let session = context.target_session_id;
         let Some(record) = self.current_watch(session, grant).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         if record.link.paused {
             return Err(defer());
@@ -158,7 +158,7 @@ impl SessionMessageService {
             return Err(SessionSendError::RequestRefresh(HandlerError::Canceled));
         };
         if !verified.map_err(SessionSendError::RequestRefresh)? {
-            return Ok(false);
+            return Ok(None);
         }
         let directory = Arc::clone(&self.directory);
         let source = context.source;
@@ -167,24 +167,24 @@ impl SessionMessageService {
             .read(ReadLength::Short, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
                 let Some(held) = directory.delivery_head(&snapshot, session)?.next else {
-                    return Ok(false);
+                    return Ok(None);
                 };
-                let send = held.send;
+                let send = &held.send;
                 if held.source != source
-                    || held.attempts != u8::from(handoff.is_some())
+                    || held.attempts != 0
                     || send.message_id != message.to_string()
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let Some(SessionMessageKind::RequestUpdate {
                     request,
                     body,
                     binding,
-                }) = send.content
+                }) = &send.content
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
-                if let Some(opened) = handoff {
+                let writes = if let Some(opened) = handoff {
                     // Account switches can change both home and native reference. A mismatch
                     // before input reaches the provider leaves the original item unsent.
                     let destination =
@@ -194,10 +194,15 @@ impl SessionMessageService {
                     {
                         return Err(defer());
                     }
+                    let mut writes = destination.guards;
+                    writes.push(writable_statement(session));
+                    writes.push(attempt_statement(&held, true, Some(&destination.target)));
+                    writes
                 } else {
                     request_guards(&snapshot, &directory, session)?.ok_or_else(defer)?;
-                }
-                Ok(writable(&snapshot, session)?
+                    Vec::new()
+                };
+                Ok((writable(&snapshot, session)?
                     && read_session_state(&snapshot, &session)? == Some(SessionState::Active)
                     && send.target_session_id == session
                     && send.source_session_id == source.address()
@@ -205,8 +210,9 @@ impl SessionMessageService {
                     && send.source_name == source_name(&record)
                     && send.receiver_conversation.is_none()
                     && send.state == SessionMessageState::Queued
-                    && request == record.link.request
-                    && binding == fingerprint(&record, session, message, &body))
+                    && request == &record.link.request
+                    && *binding == fingerprint(&record, session, message, body))
+                .then_some(writes))
             })
             .await
     }

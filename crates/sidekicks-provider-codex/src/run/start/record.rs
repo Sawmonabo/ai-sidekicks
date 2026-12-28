@@ -17,6 +17,7 @@ use sidekicks_provider::driver::callback_tool::BridgeGrant;
 use sidekicks_provider::driver::session_control::{
     ProviderSessionHandle, RequestedEffort, SelectedModel, permission_level_not_offered,
 };
+use sidekicks_provider::driver::session_messages::EventGrant;
 use sidekicks_provider::run::posture::{ExecutionPostureService, RunDelivery};
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use tokio::sync::watch;
@@ -40,6 +41,7 @@ use crate::session::establishment::answer_steer::CodexAnswerTarget;
 use crate::session::establishment::continuation::receipt;
 use crate::session::fork::binding::bind_codex_opening;
 use crate::session::fork::config_change::CodexConfigForks;
+use crate::session::peer_delivery::CodexPeerGuard;
 use crate::session::slots::no_live_session_refusal;
 use crate::session::starting_level::read_allowed_levels;
 use crate::session::state::{CodexSessionRecord, CodexTurnInput, CodexTurnMessage};
@@ -101,7 +103,7 @@ pub(crate) struct CodexTurnBegin {
     /// A guardian approval can only continue its original conversation.
     pub(crate) approval: Option<Arc<IdleApproval>>,
     /// An external grant or task destination to verify after rebinding.
-    pub(crate) peer_guard: Option<crate::session::peer_delivery::CodexPeerGuard>,
+    pub(crate) peer_guard: Option<CodexPeerGuard>,
     /// The independent opening recorded before any last-minute repair.
     pub(crate) agent_opening: Option<Arc<ProviderSessionHandle>>,
     /// An opening's gate and receipt. Turns of an existing run have no new opening.
@@ -388,13 +390,23 @@ pub(crate) async fn begin_codex_turn_start(
         dependencies.adoptions.undo(record, adoption);
         return CodexTurnBeginAnswer::Refused(error);
     }
-    // Only this final thread can receive the prepared input.
-    if let Some(guard) = begin.peer_guard
-        && let Err(error) = guard.verify(record, begin.run_id).await
-    {
-        dependencies.adoptions.undo(record, adoption);
-        return CodexTurnBeginAnswer::Refused(error);
-    }
+    // A watched request commits its attempt, so first let the run refuse dispatch.
+    let pending = match &begin.peer_guard {
+        Some(
+            guard @ CodexPeerGuard::Event {
+                grant: EventGrant::RequestWatch(_),
+                ..
+            },
+        ) => Some(guard),
+        Some(guard) => {
+            if let Err(error) = guard.verify(record, begin.run_id).await {
+                dependencies.adoptions.undo(record, adoption);
+                return CodexTurnBeginAnswer::Refused(error);
+            }
+            None
+        }
+        None => None,
+    };
     let recipient = (!delivery.grants().is_empty()).then(|| record.bridge_recipient());
     if !delivery.confirm_for(begin.run_id, &record.running_posture(), |grant| {
         recipient.as_ref().is_some_and(|check| check(grant))
@@ -403,6 +415,27 @@ pub(crate) async fn begin_codex_turn_start(
         return CodexTurnBeginAnswer::Refused(CodexError::TurnWithdrawn {
             run_id: begin.run_id,
         });
+    }
+    if let Some(guard) = pending {
+        let verified = begin
+            .withdrawn
+            .run_until_cancelled(guard.verify(record, begin.run_id))
+            .await;
+        // The host read can outlast a withdrawal or a change of posture.
+        match verified {
+            Some(Ok(()))
+                if !begin.withdrawn.is_cancelled()
+                    && delivery.current(begin.run_id) == delivery.sent() => {}
+            result => {
+                dependencies.adoptions.undo(record, adoption);
+                let error = result
+                    .and_then(Result::err)
+                    .unwrap_or(CodexError::TurnWithdrawn {
+                        run_id: begin.run_id,
+                    });
+                return CodexTurnBeginAnswer::Refused(error);
+            }
+        }
     }
     // A turn can end before Codex acknowledges the start.
     let notes = super::CodexOpeningNotes::default();

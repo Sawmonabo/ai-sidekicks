@@ -1,6 +1,10 @@
 //! Durable arrival order for a paused session. A queue row references the first delivery event,
 //! so attachments and message text stay out of it.
 
+mod attempt;
+
+pub use attempt::{attempt_statement, request_attempt};
+
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -31,7 +35,7 @@ use sidekicks_store::events::session::read::readable_event_sql;
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 
 /// Reads for admission, a send, queue recovery and the receiver's original words.
-pub const PAUSED_QUEUE_STORE_STATEMENT_CAPACITY: usize = 17;
+pub const PAUSED_QUEUE_STORE_STATEMENT_CAPACITY: usize = 18;
 
 const WATCH_PREFIX: &str = "requestWatch:";
 const MAX_PENDING_PER_GRANT: i64 = 64;
@@ -148,11 +152,14 @@ pub fn enqueue_statement(
         sql: Cow::Borrowed(
             "INSERT INTO session_paused_message_queue
             (target_session_id, arrival_sequence, source_session_id, source_event_id,
-             arrived_at, attempts)
+             arrived_at, attempts, attempt_target)
           SELECT @target, COALESCE(MAX(arrival_sequence), 0) + 1, @source, @event, @now,
               COALESCE((SELECT attempts FROM session_open_sends
                  WHERE @recovering AND source_event_id = @event
-                   AND target_session_id = @target AND source_session_id = @source), 0)
+                   AND target_session_id = @target AND source_session_id = @source), 0),
+              (SELECT attempt_target FROM session_open_sends
+                 WHERE @recovering AND source_event_id = @event
+                   AND target_session_id = @target AND source_session_id = @source)
           FROM session_paused_message_queue WHERE target_session_id = @target
           ON CONFLICT (target_session_id, source_event_id) DO NOTHING",
         ),
@@ -164,34 +171,6 @@ pub fn enqueue_statement(
             text_binding("@now", WireInstant::now().as_str()),
         ]),
         expected_row_count: None,
-    }
-}
-
-/// Reserve before dispatch, or undo only a hand the driver explicitly left queued.
-/// An answer lost between the provider and the receipt write consumes the attempt.
-pub fn attempt_statement(held: &HeldMessage, reserve: bool) -> WriteStatement {
-    let attempts = i64::from(held.attempts);
-    let (previous, next) = if reserve {
-        (attempts, attempts + 1)
-    } else {
-        (attempts + 1, attempts)
-    };
-    WriteStatement {
-        sql: Cow::Owned(format!(
-            "UPDATE session_paused_message_queue SET attempts = @next
-             WHERE target_session_id = @target AND source_session_id = @source
-               AND source_event_id = @event AND attempts = @previous
-               AND EXISTS (SELECT 1 FROM session_events AS event WHERE event.id = @event AND {})",
-            outside_skipped_ranges_sql("event")
-        )),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@target", held.send.target_session_id.text().as_str()),
-            text_binding("@source", &held.source.address()),
-            text_binding("@event", &held.source_event_id),
-            ("@previous".into(), previous.into()),
-            ("@next".into(), next.into()),
-        ]),
-        expected_row_count: Some(1),
     }
 }
 
@@ -793,11 +772,14 @@ pub fn open_send_statement(
         sql: Cow::Borrowed(
             "INSERT INTO session_open_sends
                 (message_id, source_session_id, target_session_id, source_event_id, latest_event_id,
-                 terminal_provider, terminal_conversation, attempts)
+                 terminal_provider, terminal_conversation, attempts, attempt_target)
             VALUES (@messageId, @source, @target, @original, @latest, @provider, @conversation,
                 COALESCE((SELECT attempts FROM session_paused_message_queue
                   WHERE target_session_id = @target AND source_session_id = @source
-                    AND source_event_id = @original), 1))
+                    AND source_event_id = @original), 1),
+                (SELECT attempt_target FROM session_paused_message_queue
+                  WHERE target_session_id = @target AND source_session_id = @source
+                    AND source_event_id = @original))
             ON CONFLICT(message_id) DO UPDATE SET latest_event_id = excluded.latest_event_id
             WHERE source_event_id = excluded.source_event_id
               AND source_session_id = excluded.source_session_id

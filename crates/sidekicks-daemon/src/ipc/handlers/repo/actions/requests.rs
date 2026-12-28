@@ -11,7 +11,7 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::git::hosting::{
     ChangeRequestDetail, ChangeRequestFrame, ChangeRequestIdentity, ChangeRequestReadDepth,
-    ChangeRequestState, ChangeRequestSummary, GitChangeRequestSubscribeRequest,
+    ChangeRequestState, ChangeRequestSummary, GitChangeRequestSubscribeRequest, GitHostKind,
 };
 use sidekicks_contracts::git::methods::GitChangeRequestSubscribe;
 use sidekicks_contracts::git::shared::HostHandle;
@@ -30,7 +30,7 @@ use sidekicks_workspace::git::actions::{ActionError, Checkout};
 use sidekicks_workspace::git::links;
 use sidekicks_workspace::git::process::hosting::{GitHosting, HostingError, SummaryCache};
 use sidekicks_workspace::working_folder::WorkingFolderReadError;
-use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, broadcast, watch};
 use tokio::time::{Instant, sleep_until};
 
 use super::Actions;
@@ -49,7 +49,7 @@ struct Key {
 }
 
 // The viewer query itself consumes the host's budget, before an account key is known.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Endpoint {
     place: Option<Place>,
     hostname: String,
@@ -68,10 +68,24 @@ impl Endpoint {
     }
 }
 
+type ViewerKey = (Endpoint, GitHostKind, PathBuf);
+
+enum SourceError {
+    Host(HostingError),
+    Waiting(Instant),
+}
+
+impl From<HostingError> for SourceError {
+    fn from(error: HostingError) -> Self {
+        Self::Host(error)
+    }
+}
+
 /// Readers live only as long as their subscriptions or explicit watches.
 pub(super) struct Readers {
     readers: Mutex<HashMap<Key, Weak<Reader>>>,
     cooldowns: Mutex<HashMap<Endpoint, Instant>>,
+    viewers: Mutex<HashMap<ViewerKey, Weak<OnceCell<HostHandle>>>>,
     links: broadcast::Sender<LinkUpdate>,
 }
 
@@ -80,6 +94,7 @@ impl Default for Readers {
         Self {
             readers: Mutex::default(),
             cooldowns: Mutex::default(),
+            viewers: Mutex::default(),
             links: broadcast::channel(32).0,
         }
     }
@@ -239,17 +254,64 @@ impl Readers {
         reader
     }
 
-    fn check_budget(&self, endpoint: &Endpoint) -> Result<(), HostingError> {
+    fn check_budget(&self, endpoint: &Endpoint) -> Result<(), SourceError> {
         let now = Instant::now();
         let mut deadlines = lock(&self.cooldowns);
         deadlines.retain(|_, until| *until > now);
-        if let Some(until) = deadlines.get(endpoint) {
-            return Err(HostingError::Limited {
-                wait: until.saturating_duration_since(now),
-                message: "Waiting to refresh the request".into(),
-            });
+        match deadlines.get(endpoint) {
+            Some(&until) => Err(SourceError::Waiting(until)),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    fn delay(&self, endpoint: &Endpoint, until: Instant) -> Instant {
+        *lock(&self.cooldowns)
+            .entry(endpoint.clone())
+            .and_modify(|at| *at = (*at).max(until))
+            .or_insert(until)
+    }
+
+    async fn viewer(
+        &self,
+        endpoint: &Endpoint,
+        root: &Path,
+        host: &GitHosting<'_>,
+        fresh: bool,
+    ) -> Result<HostHandle, SourceError> {
+        let read = || async {
+            self.check_budget(endpoint)?;
+            match host.viewer().await {
+                Err(HostingError::Limited { wait, .. }) => {
+                    // Publish before waking any other reader, even if the frame already
+                    // has an outstanding failure and won't refresh on this pass.
+                    let now = Instant::now();
+                    // A server can give an already elapsed reset time.
+                    let wait = wait.max(Duration::from_secs(1));
+                    let until = now.checked_add(wait).unwrap_or(now + ACTIVE);
+                    Err(SourceError::Waiting(self.delay(endpoint, until)))
+                }
+                other => other.map_err(SourceError::Host),
+            }
+        };
+        // The last concurrent caller drops the result. Dispatch never joins an
+        // earlier identity check, even in the same checkout.
+        if fresh {
+            return read().await;
+        }
+        let key = (endpoint.clone(), host.kind(), root.to_owned());
+        let pending = {
+            let mut viewers = lock(&self.viewers);
+            viewers.retain(|_, pending| pending.strong_count() > 0);
+            let slot = viewers.entry(key).or_default();
+            slot.upgrade()
+                .filter(|pending| pending.get().is_none())
+                .unwrap_or_else(|| {
+                    let pending = Arc::new(OnceCell::new());
+                    *slot = Arc::downgrade(&pending);
+                    pending
+                })
+        };
+        pending.get_or_try_init(read).await.cloned()
     }
 
     // Use a previous account only to report a transient failure on its own cached frame.
@@ -265,7 +327,7 @@ impl Readers {
     ) -> (Arc<Reader>, Option<HostingError>) {
         let mut endpoint = None;
         let mut repository = None;
-        let source: Result<(GitHosting<'_>, HostHandle), HostingError> = async {
+        let source: Result<(GitHosting<'_>, HostHandle), SourceError> = async {
             let host = if let Some(request) = request {
                 let repo = request.repository().ok_or(HostingError::Refused)?;
                 repository = Some(repo.to_owned());
@@ -290,23 +352,25 @@ impl Readers {
                 endpoint = Some(Endpoint::new(checkout, host.repository()));
                 host
             };
-            if let Some(endpoint) = &endpoint {
-                self.check_budget(endpoint)?;
-            }
-            let viewer = host.viewer().await?;
+            let viewer = self
+                .viewer(
+                    endpoint.as_ref().expect("a resolved host has an endpoint"),
+                    checkout.folder().1,
+                    &host,
+                    refresh,
+                )
+                .await?;
             Ok((host, viewer))
         }
         .await;
         let account = match &source {
             Ok((host, viewer)) => Some((host.repository().to_owned(), viewer.clone())),
-            Err(error) if error.is_retryable() || matches!(error, HostingError::Limited { .. }) => {
-                previous.and_then(|(prior, viewer)| {
-                    repository
-                        .filter(|repo| repo == prior)
-                        .map(|repo| (repo, viewer.clone()))
-                })
-            }
-            Err(_) => None,
+            Err(SourceError::Host(error)) if !error.is_retryable() => None,
+            Err(_) => previous.and_then(|(prior, viewer)| {
+                repository
+                    .filter(|repo| repo == prior)
+                    .map(|repo| (repo, viewer.clone()))
+            }),
         };
         let reader = self.for_checkout(checkout, request, depth, account);
         let mut latest = reader.latest.lock().await;
@@ -315,18 +379,26 @@ impl Readers {
             (Some(endpoint), Ok(verified)) => self.check_budget(endpoint).map(|()| verified),
             (_, result) => result,
         };
+        let source = match source {
+            Ok(verified) => Ok(verified),
+            Err(SourceError::Host(error)) => Err(error),
+            Err(SourceError::Waiting(until)) => {
+                // A local wait is neither a new host failure nor another retry.
+                latest.wait_until(&reader, until);
+                drop(latest);
+                return (reader, Some(waiting(until)));
+            }
+        };
         let checking_viewer = source.is_err();
         let failure = latest.refresh(&reader, source, request, refresh).await;
-        if let Some(endpoint) = endpoint
-            && let Some(error) = &failure
-            && (matches!(error, HostingError::Limited { .. })
-                || checking_viewer && error.is_retryable())
-        {
-            let mut deadlines = lock(&self.cooldowns);
-            deadlines
-                .entry(endpoint)
-                .and_modify(|at| *at = (*at).max(latest.refresh_at))
-                .or_insert(latest.refresh_at);
+        if let Some(endpoint) = endpoint {
+            if let Some(until) = latest.limited_until
+                && matches!(&failure, Some(HostingError::Limited { .. }))
+            {
+                self.delay(&endpoint, until);
+            } else if checking_viewer && failure.as_ref().is_some_and(HostingError::is_retryable) {
+                self.delay(&endpoint, latest.refresh_at);
+            }
         }
         drop(latest);
         (reader, failure)
@@ -365,10 +437,7 @@ impl Readers {
                     last_read_failed_at: None,
                     ..
                 } => requests.first().cloned().ok_or(HostingError::NotAvailable),
-                ChangeRequestFrame::Full { .. } => Err(HostingError::Limited {
-                    wait: refresh_at.saturating_duration_since(Instant::now()),
-                    message: "Waiting to refresh the request".into(),
-                }),
+                ChangeRequestFrame::Full { .. } => Err(waiting(refresh_at)),
                 ChangeRequestFrame::Summary { .. } => Err(HostingError::Refused),
             },
         };
@@ -572,7 +641,41 @@ impl Feed for Subscription {
     }
 }
 
+fn waiting(until: Instant) -> HostingError {
+    HostingError::Limited {
+        wait: until.saturating_duration_since(Instant::now()),
+        message: "Waiting to refresh the request".into(),
+    }
+}
+
 impl Latest {
+    fn mark_failed(&mut self) {
+        match &mut self.frame {
+            ChangeRequestFrame::Full {
+                last_read_failed_at,
+                ..
+            }
+            | ChangeRequestFrame::Summary {
+                last_read_failed_at,
+                ..
+            } => {
+                *last_read_failed_at = Some(WireInstant::now());
+            }
+        }
+    }
+
+    fn wait_until(&mut self, reader: &Reader, until: Instant) {
+        if until <= Instant::now() || self.limited_until.is_some_and(|at| at >= until) {
+            return;
+        }
+        self.refresh_at = until;
+        self.limited_until = Some(until);
+        self.access_lost = false;
+        self.mark_failed();
+        self.revision += 1;
+        reader.changed.send_modify(|_| {});
+    }
+
     async fn refresh(
         &mut self,
         reader: &Reader,
@@ -643,18 +746,7 @@ impl Latest {
                     self.limited_until = Some(until);
                     self.refresh_at = self.refresh_at.max(until);
                 }
-                match &mut self.frame {
-                    ChangeRequestFrame::Full {
-                        last_read_failed_at,
-                        ..
-                    }
-                    | ChangeRequestFrame::Summary {
-                        last_read_failed_at,
-                        ..
-                    } => {
-                        *last_read_failed_at = Some(WireInstant::now());
-                    }
-                }
+                self.mark_failed();
             }
         }
         reader.changed.send_modify(|_| {});
