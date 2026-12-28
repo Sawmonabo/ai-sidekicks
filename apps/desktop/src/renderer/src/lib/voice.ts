@@ -7,10 +7,19 @@ import {
 } from "@ai-sidekicks/contracts/transcript/search";
 import type { VoiceKind } from "@ai-sidekicks/contracts/voice";
 
+const DICTATE_WORD = "dictate";
+const CALL_WORD = "call";
+
 /** One spelling for the action in the picker, the voice line and the session notice. */
-export const VOICE_ACTIONS = {
-  dictation: { word: "dictate", label: VOICE_DICTATE_LABEL },
-  call: { word: "call", label: VOICE_CALL_LABEL },
+export const VOICE_ACTIONS: {
+  readonly dictation: {
+    readonly word: typeof DICTATE_WORD;
+    readonly label: typeof VOICE_DICTATE_LABEL;
+  };
+  readonly call: { readonly word: typeof CALL_WORD; readonly label: typeof VOICE_CALL_LABEL };
+} = {
+  dictation: { word: DICTATE_WORD, label: VOICE_DICTATE_LABEL },
+  call: { word: CALL_WORD, label: VOICE_CALL_LABEL },
 } as const satisfies Record<VoiceKind, { word: string; label: string }>;
 
 /** Resolve a typed action independently of the current session's available subset. */

@@ -9,7 +9,13 @@ import { useTimeLeftOn } from "#renderer/services/platform/hooks/useTimeLeft.js"
 export function useDeviceLink(
   { source, clock }: Pick<DevicesPageProps, "source" | "clock">,
   changed: () => void,
-) {
+): {
+  readonly state: Link;
+  readonly remaining: number | undefined;
+  readonly start: () => Promise<void>;
+  readonly stop: () => void;
+  readonly confirm: () => Promise<void>;
+} {
   const current = useRef<AbortController | undefined>(undefined);
   const [state, setState] = useState<Link>({ kind: "idle" });
   const remaining = useTimeLeftOn(clock, state.kind === "active" ? state.expiresAt : undefined);

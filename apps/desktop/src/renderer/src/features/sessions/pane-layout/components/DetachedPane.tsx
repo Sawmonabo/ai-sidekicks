@@ -65,7 +65,7 @@ export function DetachedPane({
   const descriptor = paneRegistry.descriptorFor(address.kind);
   useEffect(() => {
     void bridge.window
-      .setMinimumSize(windowId, {
+      .setMinimumSize?.(windowId, {
         width: paneWindowSizePx(address.kind, root).minimumWidth,
         height: WINDOW_HEIGHT_FLOOR_REM * root,
       })

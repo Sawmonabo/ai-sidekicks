@@ -41,4 +41,4 @@ class ProviderSignInRequests {
 }
 
 /** One explicit account renewal per press, consumed by the destination window. */
-export const signInRequests = new ProviderSignInRequests();
+export const signInRequests: ProviderSignInRequests = new ProviderSignInRequests();

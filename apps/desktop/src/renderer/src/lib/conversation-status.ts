@@ -26,16 +26,8 @@ export function terminalStatus(status: ConversationStatus): string {
     case "external":
       break;
   }
-  switch (status.activity) {
-    case "running":
-      return "Working";
-    case "waiting":
-      return "Waiting for you";
-    case "idle":
-      return "Idle";
-    case "done":
-    case "failed":
-    case undefined:
-      return "Status unknown";
-  }
+  if (status.activity === "running") return "Working";
+  if (status.activity === "waiting") return "Waiting for you";
+  if (status.activity === "idle") return "Idle";
+  return "Status unknown";
 }

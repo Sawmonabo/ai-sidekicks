@@ -84,12 +84,12 @@ export interface PatchProjection {
 }
 
 /** Show all replaces the set for its call. A pending copy can keep its earlier set. */
-export const OPEN_PATCH_FILES = new HeldValueKey<Map<string, ReadonlySet<number>>>();
+export const OPEN_PATCH_FILES: HeldValueKey<Map<string, ReadonlySet<number>>> = new HeldValueKey();
 
 /** A folded tool keeps its heading through a scroll without reading a patch just to copy it. */
-export const FOLDED_PATCH_COUNTS = new HeldValueKey<
+export const FOLDED_PATCH_COUNTS: HeldValueKey<
   Map<string, NonNullable<PatchProjection["counts"]>>
->();
+> = new HeldValueKey();
 
 /** A selection asks the card to lay out only the collapsed prefix at the feed's current size. */
 export interface PatchMeasurement {

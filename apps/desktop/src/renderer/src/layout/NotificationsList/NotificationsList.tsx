@@ -5,30 +5,13 @@
 
 import { ListActionButton } from "#renderer/components/ListActionButton/ListActionButton.js";
 import { useAgesNow } from "#renderer/hooks/useAgesNow.js";
-import type { AppRoute } from "#renderer/routing/routes.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { BellReading } from "#renderer/store/attention/bell.js";
-import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
+import type { OpenNotification } from "./entry-place.js";
 import { useNotificationCursor } from "./hooks/useNotificationCursor.js";
 import { NotificationsListBody } from "./NotificationsListBody.js";
 
 import "./NotificationsList.css";
-
-/** What the notifications list draws from: the attention reading and how to open an entry. */
-export interface NotificationsListProps {
-  readonly id?: string;
-  readonly isForeground: boolean;
-  /** The frame can defer opening focus while a modal is still closing. */
-  readonly firstEntryRef?: React.RefObject<HTMLElement | null>;
-  readonly onClose: () => void;
-  /** The projection read's result; the destination performs it and the session list shares it. */
-  readonly reading: BellReading;
-  /**
-   * Opens the entry's session, workflow run or provider section in Settings › Providers.
-   * The destination is already resolved.
-   */
-  readonly onOpen?: (place: AppRoute, machineId?: MachineId) => void;
-}
 
 /**
  * The notifications list: its heading over the `Waiting on you` and `Earlier` groups, every
@@ -74,4 +57,15 @@ export function NotificationsList(props: NotificationsListProps): React.JSX.Elem
       </div>
     </section>
   );
+}
+
+interface NotificationsListProps {
+  readonly id?: string;
+  readonly isForeground: boolean;
+  /** The frame can defer opening focus while a modal is still closing. */
+  readonly firstEntryRef?: React.RefObject<HTMLElement | null>;
+  readonly onClose: () => void;
+  /** The destination and the session list share the same projection. */
+  readonly reading: BellReading;
+  readonly onOpen?: OpenNotification;
 }

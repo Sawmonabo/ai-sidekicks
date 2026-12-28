@@ -1,5 +1,5 @@
 import type { AttentionItem } from "@ai-sidekicks/contracts/attention";
-import type { NotificationsListProps } from "./NotificationsList.js";
+import type { OpenNotification } from "./entry-place.js";
 import type { BellSource } from "#renderer/store/attention/bell.js";
 import { NotificationEntry } from "./NotificationEntry.js";
 
@@ -8,7 +8,7 @@ export function NotificationEntryList(props: {
   readonly items: readonly AttentionItem[];
   readonly activeId: string | undefined;
   readonly nowMilliseconds: number;
-  readonly onOpen: NotificationsListProps["onOpen"];
+  readonly onOpen: OpenNotification | undefined;
   readonly sources: ReadonlyMap<AttentionItem, BellSource> | undefined;
 }): React.JSX.Element {
   return (

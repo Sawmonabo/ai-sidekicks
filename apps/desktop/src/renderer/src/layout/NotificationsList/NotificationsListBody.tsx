@@ -3,7 +3,7 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { WAITING_ON_YOU_WORDS } from "#renderer/lib/conversation-status.js";
 import { formatCount, formatWireString } from "#renderer/lib/wire/figures.js";
-import type { NotificationsListProps } from "./NotificationsList.js";
+import type { OpenNotification } from "./entry-place.js";
 import type { BellReading } from "#renderer/store/attention/bell.js";
 import { ATTENTION_SUBJECT, type AttentionReading } from "#renderer/store/attention/summary.js";
 import { NotificationEntryList } from "./NotificationEntryList.js";
@@ -19,7 +19,7 @@ export function NotificationsListBody(props: {
   readonly activeId: string | undefined;
   readonly clock: Clock;
   readonly nowMilliseconds: number;
-  readonly onOpen: NotificationsListProps["onOpen"];
+  readonly onOpen: OpenNotification | undefined;
 }): React.JSX.Element | null {
   const { reading } = props;
   if (reading.phase === "reading") {

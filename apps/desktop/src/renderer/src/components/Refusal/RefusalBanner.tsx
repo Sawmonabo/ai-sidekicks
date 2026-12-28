@@ -28,10 +28,7 @@ export function RefusalBanner(props: RefusalBannerProps): React.JSX.Element {
   return (
     <div
       className="meridian-refusal meridian-refusal--banner"
-      // Not a live region: the frame announces each of its banners as it is raised
-      // (`layout/AppShell/hooks/useRefusalBannerAnnouncements.ts`), and a view drawing its own
-      // says it through `hooks/announce/useAnnounceBannerRefusal.ts`. A `role="status"` would
-      // read the sentence twice.
+      // The frame announces each new banner once. A live region here would repeat it.
       role="group"
       data-refusal-code={props.code}
     >

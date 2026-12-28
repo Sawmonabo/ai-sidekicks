@@ -11,7 +11,12 @@ import { answerLost, callDaemon, type DaemonReply } from "#renderer/services/dae
 import { useSessionActions } from "../../hooks/useSessionActions.js";
 
 /** Keep one outstanding press per session across its dialog, working line and detached panes. */
-export function useTransferAction(sessionId: SessionId) {
+export function useTransferAction(sessionId: SessionId): {
+  readonly busy: boolean;
+  readonly failure: string | undefined;
+  readonly perform: PerformTransfer;
+  readonly clearFailure: () => void;
+} {
   const { bridge, frameStore, isDirectoryCurrent } = useSessionActions();
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
@@ -22,11 +27,7 @@ export function useTransferAction(sessionId: SessionId) {
       mounted.current = false;
     };
   }, []);
-  async function perform(
-    press: SessionTransferMode | "retry" | "cancel",
-    transferId: SessionTransferId,
-    invoke: (active: () => boolean) => Promise<DaemonReply<SessionTransferStatus> | undefined>,
-  ) {
+  const perform: PerformTransfer = async (press, transferId, invoke) => {
     const starting = press === "move" || press === "copy";
     const act = press + (starting ? " session" : " transfer");
     if (starting && !isDirectoryCurrent()) {
@@ -65,7 +66,7 @@ export function useTransferAction(sessionId: SessionId) {
       claim.release();
       if (mounted.current) setBusy(false);
     }
-  }
+  };
   return { busy, failure, perform, clearFailure: () => setFailure(undefined) };
 }
 
@@ -75,3 +76,9 @@ export function transferFailure(act: string, refusal: ExtendedRefusal): string {
     ? failedActWords(act, refusal.detail)
     : refusedActWords(act, refusal);
 }
+
+type PerformTransfer = (
+  press: SessionTransferMode | "retry" | "cancel",
+  transferId: SessionTransferId,
+  invoke: (active: () => boolean) => Promise<DaemonReply<SessionTransferStatus> | undefined>,
+) => Promise<void>;

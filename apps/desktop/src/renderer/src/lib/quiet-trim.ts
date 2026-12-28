@@ -114,4 +114,4 @@ class QuietTrim {
 }
 
 /** Schedules parser replacement, picture release and transcript measurement cleanup together. */
-export const quietTrim = new QuietTrim();
+export const quietTrim: QuietTrim = new QuietTrim();

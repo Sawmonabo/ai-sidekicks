@@ -47,7 +47,13 @@ export function useRelatedSessions(
 }
 
 /** A historical reference stays readable after a purge. Only a listed or linked peer can open. */
-export function useRelatedSession(sessionId: string | undefined, peer: string | undefined) {
+export function useRelatedSession(
+  sessionId: string | undefined,
+  peer: string | undefined,
+): {
+  readonly title: string | undefined;
+  readonly open: (() => void) | undefined;
+} {
   const directory = useSessionDirectory(sessionDirectoryFeedFor(usePlatformBridge()), !!peer);
   const row = peer ? listedSessionOf(directory, peer, "lastListed") : undefined;
   const { related, open } = useRelatedSessions(

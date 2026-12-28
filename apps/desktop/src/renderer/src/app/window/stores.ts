@@ -46,7 +46,7 @@ export interface OpenWindowStore {
  * service has answered yet.
  */
 export class WindowStores {
-  public readonly savedPanes = new SavedPanes(() => this.#publish());
+  public readonly savedPanes: SavedPanes = new SavedPanes(() => this.#publish());
   public readonly toasts: ToastQueue = new ToastQueue();
   readonly #heldByWindowId = new Map<string, HeldWindowStore>();
   readonly #listeners = new Set<() => void>();

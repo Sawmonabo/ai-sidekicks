@@ -36,7 +36,11 @@ export function useTransferIntent(
   bridge: PlatformBridge,
   sessionId: SessionId,
   destinations: readonly MachineEntry[],
-) {
+): {
+  readonly intent: TransferIntent;
+  readonly change: (intent: TransferIntent) => void;
+  readonly prepare: (target: SetupTarget) => void;
+} {
   const setup = setups.feedFor(machineSource(bridge));
   const [intent, change] = useState<TransferIntent>(() =>
     setup.pending?.sessionId === sessionId
@@ -49,7 +53,7 @@ export function useTransferIntent(
   useEffect(() => {
     if (setup.pending?.sessionId === sessionId) delete setup.pending;
   }, [setup, sessionId]);
-  function prepare(target: "newSession" | "providers") {
+  function prepare(target: SetupTarget): void {
     if (!intent.chosen || !bridge.machines) return;
     setup.pending = { sessionId, intent };
     bridge.machines.openOn(
@@ -59,3 +63,5 @@ export function useTransferIntent(
   }
   return { intent, change, prepare };
 }
+
+type SetupTarget = "newSession" | "providers";

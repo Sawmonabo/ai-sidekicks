@@ -35,10 +35,10 @@ export class DesktopSelection implements MachineNavigation {
   constructor(
     desktop: NonNullable<PlatformBridge["desktop"]>,
     change: (next: DesktopSelection) => void,
-    target = desktop.local,
+    target: PlatformBridge = desktop.local,
     generation = 0,
     route: MachineDestination = DEFAULT_ROUTE,
-    displayed = new Set<AppToastSource>(),
+    displayed: Set<AppToastSource> = new Set(),
   ) {
     this.#displayed = displayed;
     this.generation = generation;

@@ -1,4 +1,4 @@
-import { createContext, useContext, useLayoutEffect } from "react";
+import { createContext, useContext, useLayoutEffect, type Context } from "react";
 import { useLatestRef } from "./useLatestRef.js";
 
 const ORDER = ["list", "view", "pane"] as const;
@@ -30,7 +30,10 @@ export class BrowserBackSteps {
   }
 }
 
-export const BrowserBackContext = createContext<BrowserBackSteps | undefined>(undefined);
+/** The dismissal order for controls mounted in the current window. */
+export const BrowserBackContext: Context<BrowserBackSteps | undefined> = createContext<
+  BrowserBackSteps | undefined
+>(undefined);
 
 /** Offer only a close action. It may decline when the control is covered. */
 export function useBrowserBack(step: Surface["step"], read: Surface["read"] | undefined): void {

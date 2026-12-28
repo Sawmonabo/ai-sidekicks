@@ -7,7 +7,7 @@ import { createContext, useContext, type Context } from "react";
 import type { WslPlace } from "@ai-sidekicks/contracts/place";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 
-import { RereadableRefusalError } from "#renderer/lib/refusal/contract.js";
+import { RereadableRefusalError, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ProviderSectionsState } from "../sections.js";
 import type { ProviderSectionsReading } from "./useProviderSectionsState.js";
 
@@ -17,7 +17,7 @@ export const ProviderSectionsContext: Context<ScreenReading | undefined> = creat
 >(undefined);
 
 /** Drafts can keep displaying labels during a refusal, but cannot use them for new actions. */
-export function useDraftProviderFailure() {
+export function useDraftProviderFailure(): DraftProviderFailure | undefined {
   const reading = useContext(ProviderSectionsContext);
   if (!reading?.editing || reading.state.status !== "failed") return undefined;
   const { refusal, retryStanding } = reading.state;
@@ -44,6 +44,11 @@ export function useProviderSections(): readonly ProviderSection[] {
 /** A stopped distribution must stay stopped until a person chooses Check or Install. */
 export function useStoppedDistributions(): readonly WslPlace[] {
   return servedSections(useContext(ProviderSectionsContext)).stoppedDistributions ?? [];
+}
+
+interface DraftProviderFailure extends Refusal {
+  readonly attempt: Refusal;
+  readonly onTryAgain: (() => void) | undefined;
 }
 
 type ScreenReading = ProviderSectionsReading & { readonly editing?: boolean };
