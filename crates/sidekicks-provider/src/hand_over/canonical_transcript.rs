@@ -31,6 +31,7 @@ use sidekicks_contracts::run::queue::{QueueItemId, UserMessageSentPayload};
 use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::is_blank;
+use sidekicks_store::database::stored_column::StoredJsonFault;
 use sidekicks_store::events::session::read::tool_call_closes::ToolCallCloses;
 use sidekicks_store::events::session::read::{
     HydratedPage, SessionEventReads, SessionLogReadError,
@@ -222,9 +223,9 @@ pub enum CanonicalTranscriptFoldError {
     Payload {
         /// The row's sequence.
         sequence: u64,
-        /// Why the payload was refused.
+        /// The fault category and location, without the row's stored text.
         #[source]
-        cause: serde_json::Error,
+        cause: StoredJsonFault,
     },
 }
 
@@ -746,8 +747,10 @@ pub(crate) fn read_payload<Payload: DeserializeOwned>(
     sequence: u64,
     payload: &Map<String, Value>,
 ) -> Result<Payload, CanonicalTranscriptFoldError> {
-    Payload::deserialize(payload)
-        .map_err(|cause| CanonicalTranscriptFoldError::Payload { sequence, cause })
+    Payload::deserialize(payload).map_err(|cause| CanonicalTranscriptFoldError::Payload {
+        sequence,
+        cause: cause.into(),
+    })
 }
 
 fn text_segment(position: u64, text: String) -> CanonicalTranscriptSegment {
