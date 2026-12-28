@@ -86,7 +86,7 @@ impl CaptureHold {
     }
 
     /// Holds the session across admission and failure bookkeeping. Fails during deletion.
-    /// Check [Self::session_present] before reading any capture inputs or publishing files.
+    /// Check [`Self::session_present`] before reading any capture inputs or publishing files.
     pub fn session_owner(data: &Path, session: SessionId) -> io::Result<Arc<Self>> {
         Self::owner(data, &session_storage_folder(data, &session))
     }

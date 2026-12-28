@@ -79,7 +79,7 @@ async fn scan(
         Purpose::Capture(Some(selection)) => {
             Some(selection.files.iter().cloned().collect::<BTreeSet<_>>())
         }
-        _ => None,
+        Purpose::Preview | Purpose::Capture(None) => None,
     };
     let mut can_capture = true;
     let (head, index, local_commits, mut entries) = if is_git {
@@ -167,8 +167,9 @@ async fn scan(
     } else {
         let path = root.to_owned();
         let stop = cancel.clone();
-        let names = tokio::task::spawn_blocking(move || plain(&path, selected, previewing, &stop))
-            .await??;
+        let names =
+            tokio::task::spawn_blocking(move || plain(&path, selected.as_ref(), previewing, &stop))
+                .await??;
         (None, Vec::new(), SafeInt::ZERO, names)
     };
     entries.sort_unstable_by(|a, b| {
@@ -234,8 +235,8 @@ async fn scan(
     .await??;
     Ok(Scan {
         preview,
-        index,
         head,
+        index,
         can_capture,
     })
 }
@@ -302,14 +303,14 @@ fn new_entry(path: FilesystemPath) -> WorkspaceTransferFile {
 
 fn plain(
     root: &Path,
-    selected: Option<BTreeSet<FilesystemPath>>,
+    selected: Option<&BTreeSet<FilesystemPath>>,
     previewing: bool,
     cancel: &CancellationToken,
 ) -> Result<Vec<WorkspaceTransferFile>, TransferError> {
     let mut entries = Vec::new();
     let mut excluded = BTreeSet::new();
     let git_name = std::ffi::OsStr::new(GIT_ENTRY_NAME);
-    let included = selected.as_ref().map(|names| {
+    let included = selected.map(|names| {
         names
             .iter()
             .flat_map(|name| {

@@ -26,10 +26,18 @@ pub(super) struct Permissions {
     merge_state_status: String,
     can_be_rebased: bool,
     is_merge_queue_enabled: bool,
-    viewer_can_enable_auto_merge: bool,
-    viewer_can_disable_auto_merge: bool,
+    #[serde(flatten)]
+    auto_merge: AutoMergePermissions,
     auto_merge_request: Option<AutoMerge>,
     base_ref: Option<BaseRef>,
+}
+
+#[derive(Deserialize)]
+struct AutoMergePermissions {
+    #[serde(rename = "viewerCanEnableAutoMerge")]
+    can_enable: bool,
+    #[serde(rename = "viewerCanDisableAutoMerge")]
+    can_disable: bool,
 }
 
 #[derive(Deserialize)]
@@ -74,7 +82,7 @@ impl Permissions {
                     _ => None,
                 }
             }),
-            can_cancel: self.auto_merge_request.is_some() && self.viewer_can_disable_auto_merge,
+            can_cancel: self.auto_merge_request.is_some() && self.auto_merge.can_disable,
             ..MergeOptions::default()
         };
         let repo = &self.repository;
@@ -127,7 +135,7 @@ impl Permissions {
         if repo.rebase_merge_allowed && self.can_be_rebased {
             methods.push(MergeMethod::Rebase);
         }
-        if self.viewer_can_enable_auto_merge {
+        if self.auto_merge.can_enable {
             options.auto_methods.clone_from(&methods);
         }
         if options.blockers.is_empty() {

@@ -172,7 +172,7 @@ impl GitHosting<'_> {
             let start = self.budget.started.get_or_init(tokio::time::Instant::now);
             tokio::time::timeout_at(*start + self.git.limits.timeout, operation)
                 .await
-                .map_err(|_| HostingError::Connection("Request timed out".into()))??
+                .map_err(|_elapsed| HostingError::Connection("Request timed out".into()))??
         } else {
             // A read deadline cannot interrupt a write already sent to the host.
             operation.await?
@@ -249,7 +249,13 @@ fn page(response: &str, failure: Option<String>) -> Result<Option<Page>, Hosting
         .filter(|value| !value.is_empty() && *value != "0")
         .map(str::parse::<usize>)
         .transpose()
-        .map_err(|_| HostingError::Refused)?;
+        .map_err(|error| {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "invalid next page number from the hosting tool"
+            );
+            HostingError::Refused
+        })?;
     // Both list readers use numeric pages. Validate the cursor, never follow a returned URL.
     if let Some(link) =
         header("link").and_then(|links| links.split(',').find(|link| link.contains("rel=\"next\"")))

@@ -130,7 +130,9 @@ pub(super) async fn apply(
         let owner = payload.clone();
         let path = match &action {
             Installation::Objects(folder) => folder.clone(),
-            _ => target.to_owned(),
+            Installation::Checkout(_) | Installation::Folder | Installation::Chat => {
+                target.to_owned()
+            }
         };
         tokio::task::spawn_blocking(move || {
             let selection = journal::preflight(&path, &inventory, listing, &owner, chat)?;
@@ -578,7 +580,7 @@ impl InstallationFiles {
             if let Err(error) = self.publish_index(&owner.common, &record, &index) {
                 // A partial copy needs the original index for prefix verification.
                 // The operation owns this scratch folder until cleanup.
-                let _ = scratch.keep();
+                drop(scratch.keep());
                 return Err(error);
             }
             scratch.close()?;

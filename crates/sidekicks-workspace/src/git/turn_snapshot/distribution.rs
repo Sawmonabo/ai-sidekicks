@@ -101,8 +101,11 @@ pub(crate) enum Task {
     CheckSelection,
     /// Admission evidence collected on the checkout's own filesystem.
     Identify {
+        /// Working directory the run will use, possibly below the checkout root.
         execution: PathBuf,
+        /// Root of the tree selected for capture.
         checkout: PathBuf,
+        /// Shared Git directory, absent for a plain folder.
         common: Option<PathBuf>,
     },
     /// Move one owner's captures under the guest's packing locks.
@@ -121,7 +124,9 @@ pub(crate) enum Task {
     Sweep(Location),
     /// A rebuilt worktree's files excluded from the fresh checkout.
     Recover {
+        /// Rebuilt checkout with its expected registration, branch and commit.
         target: Box<RestoreTarget>,
+        /// Candidate snapshots grouped by their original owner and mount lineage.
         captures: Vec<TreeRunCaptures>,
     },
 }

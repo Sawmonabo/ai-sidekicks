@@ -753,7 +753,7 @@ impl<'repo> GitHosting<'repo> {
     }
 
     /// Resolves the exact base and head the host reports. Missing objects are fetched without
-    /// moving local or tracking refs or replacing the person's FETCH_HEAD.
+    /// moving local or tracking refs or replacing the person's `FETCH_HEAD`.
     pub async fn comparison(
         &self,
         number: ChangeRequestNumber,
@@ -831,7 +831,7 @@ impl<'repo> GitHosting<'repo> {
         Ok(pair)
     }
 
-    /// Fetch only verified, missing commits, leaving refs and FETCH_HEAD untouched.
+    /// Fetch only verified, missing commits, leaving refs and `FETCH_HEAD` untouched.
     pub(crate) async fn ensure_objects(
         &self,
         commits: &[&GitObjectId],
@@ -884,7 +884,8 @@ struct PullRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 struct DiffRefs {
-    start_sha: GitObjectId,
+    #[serde(rename = "start_sha")]
+    target_at_start: GitObjectId,
     head_sha: GitObjectId,
     base_sha: GitObjectId,
 }

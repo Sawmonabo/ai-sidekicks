@@ -295,9 +295,10 @@ impl Checkout {
     }
 
     pub(super) async fn pending(&self) -> Result<Option<PendingGitOperation>, ActionError> {
+        use PendingGitOperationKind::{Bisect, Merge, Rebase};
+
         let place = self.place.as_ref();
         let folder = read_tree_git_folder(&self.git, place, &self.root).await?;
-        use PendingGitOperationKind::{Bisect, Merge, Rebase};
         for (marker, kind, end) in [
             (REBASE_FOLDER_NAMES[0], Rebase, "git rebase --continue"),
             (REBASE_FOLDER_NAMES[1], Rebase, "git rebase --continue"),

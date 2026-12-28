@@ -38,7 +38,7 @@ use crate::git::turn_snapshot::refs::{
 };
 use crate::git::turn_snapshot::repack::CapturePacking;
 use crate::git::turn_snapshot::retention::RunContextKey;
-use crate::git::worktree::kept_copy::saved_state::read_head_refs;
+use crate::git::worktree::kept_copy::saved_state::{HeadRefs, read_head_refs};
 use crate::git::worktree::tree_records::ownership::{
     RegistrationRead, TreeRegistration, read_registration,
 };
@@ -65,15 +65,8 @@ impl RestoreTarget {
         git: &GitRunner,
         place: Option<&Place>,
     ) -> Result<(), UncommittedWorkError> {
-        let (refs, owner) = tokio::join!(
-            read_head_refs(git, place, &self.tree),
-            read_registration(git, place, &self.tree, RegistrationRead::Check)
-        );
-        let refs = refs
-            .map_err(io::Error::other)
-            .map_err(UncommittedWorkError::Checkout)?;
-        let owner = owner
-            .map_err(io::Error::other)
+        let (refs, owner) = read_restore_target(git, place, &self.tree)
+            .await
             .map_err(UncommittedWorkError::Checkout)?;
         if owner.as_ref() != Some(&self.registration)
             || refs.commit.as_str() != self.head
@@ -95,6 +88,22 @@ impl RestoreTarget {
         self.verify(git, None).await?;
         Ok(changed.into_iter().collect())
     }
+}
+
+/// Wait for both checkout reads to finish before reporting either failure.
+async fn read_restore_target(
+    git: &GitRunner,
+    place: Option<&Place>,
+    tree: &Path,
+) -> io::Result<(HeadRefs, Option<TreeRegistration>)> {
+    let (refs, owner) = tokio::join!(
+        read_head_refs(git, place, tree),
+        read_registration(git, place, tree, RegistrationRead::Check)
+    );
+    Ok((
+        refs.map_err(io::Error::other)?,
+        owner.map_err(io::Error::other)?,
+    ))
 }
 
 /// The captures of one owner for one repository in one mount lineage that may hold a tree's

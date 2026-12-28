@@ -36,7 +36,8 @@ struct User {
 #[derive(Deserialize)]
 pub(super) struct Status {
     draft: bool,
-    detailed_merge_status: Option<String>,
+    #[serde(rename = "detailed_merge_status")]
+    merge: Option<String>,
     has_conflicts: Option<bool>,
 }
 
@@ -79,7 +80,8 @@ struct Approval {
 struct Approvals {
     approved: bool,
     approved_by: Vec<Approval>,
-    approvals_left: Option<u64>,
+    #[serde(rename = "approvals_left")]
+    remaining: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -152,7 +154,7 @@ pub(super) async fn details(
     let viewer: User = host.api("GET", "user", None).await?;
     let mut requests = Vec::with_capacity(summaries.len());
     for summary in summaries {
-        let current = read_detail(host, summary.number, &viewer).await?;
+        let current = Box::pin(read_detail(host, summary.number, &viewer)).await?;
         if current.head_branch.as_str() == branch {
             requests.push(current);
         }
@@ -166,7 +168,7 @@ pub(super) async fn detail(
     number: ChangeRequestNumber,
 ) -> Result<ChangeRequestDetail, HostingError> {
     let viewer: User = host.api("GET", "user", None).await?;
-    read_detail(host, number, &viewer).await
+    Box::pin(read_detail(host, number, &viewer)).await
 }
 
 async fn read_detail(
@@ -222,16 +224,15 @@ impl Status {
         url: HostingAddress,
         state: &str,
     ) -> Result<ChangeRequestSummary, HostingError> {
-        let status = self.detailed_merge_status.as_deref();
+        let status = self.merge.as_deref();
         Ok(ChangeRequestSummary {
             number,
             url: Some(url),
             state: match state {
-                "opened" => ChangeRequestState::Open,
+                // The host locks an open merge request temporarily while merging.
+                "opened" | "locked" => ChangeRequestState::Open,
                 "merged" => ChangeRequestState::Merged,
                 "closed" => ChangeRequestState::Closed,
-                // The host locks a merge request temporarily while merging.
-                "locked" => ChangeRequestState::Open,
                 _ => return Err(HostingError::Refused),
             },
             is_draft: self.draft,
@@ -298,7 +299,7 @@ impl Approvals {
     fn apply(self, detail: &mut ChangeRequestDetail, reviewers: Vec<Reviewer>) {
         // With no approval rules GitLab can report approved even when nobody has approved.
         if detail.review_decision != Some(ChangeRequestReviewDecision::ChangesRequested) {
-            if self.approvals_left.is_some_and(|left| left > 0) {
+            if self.remaining.is_some_and(|left| left > 0) {
                 detail.review_decision = Some(ChangeRequestReviewDecision::ReviewRequired);
             } else if self.approved && !self.approved_by.is_empty() {
                 detail.review_decision = Some(ChangeRequestReviewDecision::Approved);

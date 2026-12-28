@@ -93,6 +93,16 @@ pub(in super::super) async fn check_log(
     struct Pull {
         checks: Option<Rollup>,
     }
+    #[derive(Deserialize)]
+    struct Record {
+        node: Output,
+    }
+    #[derive(Deserialize)]
+    struct Output {
+        summary: Option<String>,
+        text: Option<String>,
+        description: Option<String>,
+    }
 
     let (owner, name) = project(host)?;
     let query = format!(
@@ -131,16 +141,6 @@ pub(in super::super) async fn check_log(
     }
     // An outside CI vendor can supply its output directly on the check. Never follow a
     // vendor-supplied URL with the hosting tool's credentials.
-    #[derive(Deserialize)]
-    struct Record {
-        node: Output,
-    }
-    #[derive(Deserialize)]
-    struct Output {
-        summary: Option<String>,
-        text: Option<String>,
-        description: Option<String>,
-    }
     let query = "query($id:ID!) { node(id:$id) {
         ... on CheckRun { summary text }
         ... on StatusContext { description }

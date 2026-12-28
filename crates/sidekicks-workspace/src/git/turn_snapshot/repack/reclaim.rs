@@ -133,7 +133,7 @@ impl ReclaimMark {
             Ok(None) => return Ok(None),
             Err(error) => error,
         };
-        report_blocked(target, &folder, run, error)?;
+        report_blocked(target, &folder, run, &error)?;
         Ok(None)
     }
 
@@ -194,7 +194,7 @@ impl DueMarks {
         for (run, mark) in &self.marks {
             match mark.verify(&self.storage.target.capture, *run) {
                 Ok(()) => return Ok(true),
-                Err(error) => report_blocked(&self.storage.target, &mark.folder, *run, error)?,
+                Err(error) => report_blocked(&self.storage.target, &mark.folder, *run, &error)?,
             }
         }
         Ok(false)
@@ -219,7 +219,7 @@ impl DueMarks {
         for (run, mark) in &self.marks {
             self.storage.verify()?;
             if let Err(error) = mark.remove(&self.storage.target, *run) {
-                report_blocked(&self.storage.target, &mark.folder, *run, error)?;
+                report_blocked(&self.storage.target, &mark.folder, *run, &error)?;
             }
         }
         Ok(())
@@ -450,7 +450,7 @@ impl CapturePacking {
         let timeout = remaining(started);
         let types = tokio::time::timeout(timeout, self.object_types(place, folder, None, &roots))
             .await
-            .map_err(|_| GitError::TimedOut { timeout })??;
+            .map_err(|_elapsed| GitError::TimedOut { timeout })??;
         let local = object_lines(
             roots
                 .into_iter()
@@ -494,13 +494,13 @@ fn report_blocked(
     target: &PruneTarget,
     folder: &HeldFolder,
     run: RunContextKey,
-    error: io::Error,
+    error: &io::Error,
 ) -> io::Result<()> {
     target.verify()?;
     verify_parent(&target.capture, folder)?;
     tracing::warn!(
         %run,
-        error = &error as &(dyn Error + 'static),
+        error = error as &(dyn Error + 'static),
         "a reclaim mark could not be used or removed and will be checked again"
     );
     Ok(())

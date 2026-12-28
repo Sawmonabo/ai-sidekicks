@@ -229,16 +229,22 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             owner.guest_admission = Some(Arc::new(move |bytes| {
                 let (tx, rx) = oneshot::channel();
                 send.blocking_send((bytes, tx))
-                    .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+                    .map_err(|error| io::Error::new(io::ErrorKind::ConnectionAborted, error))?;
                 rx.blocking_recv()
-                    .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+                    .map_err(|error| io::Error::new(io::ErrorKind::ConnectionAborted, error))?;
                 Ok(Box::new(()))
             }));
             serve_capture(
                 stream,
                 &cancel,
                 requests,
-                super::capture::freeze(git, &root, input, selection.as_ref(), &owner),
+                Box::pin(super::capture::freeze(
+                    git,
+                    &root,
+                    input,
+                    selection.as_ref(),
+                    &owner,
+                )),
             )
             .await
         }
@@ -258,7 +264,7 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             complete(
                 stream,
                 &cancel,
-                restore::apply(git, &owner, &root, action, abort),
+                Box::pin(restore::apply(git, &owner, &root, action, abort)),
             )
             .await
         }

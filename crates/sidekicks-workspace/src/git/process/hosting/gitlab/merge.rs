@@ -140,7 +140,7 @@ impl Policy {
             _ => None,
         };
         let mut options = MergeOptions::default();
-        let status = request.status.detailed_merge_status.as_deref();
+        let status = request.status.merge.as_deref();
         if request.status.has_conflicts == Some(true) || status == Some("conflict") {
             options.blockers.push(MergeBlocker::Conflicts);
         }

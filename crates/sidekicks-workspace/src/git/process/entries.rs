@@ -158,7 +158,7 @@ impl Capture {
         {
             let handle = Arc::clone(&cache.selection_blocks.groups)
                 .try_acquire_owned()
-                .map_err(|_| io::ErrorKind::StorageFull)?;
+                .map_err(|error| io::Error::new(io::ErrorKind::StorageFull, error))?;
             let group = Group {
                 disk: Mutex::new(ChargedFile {
                     file: tempfile::tempfile()?,
@@ -473,7 +473,7 @@ impl AsyncWrite for GitSpool {
                             disk.file.write_all(&bytes)?;
                         }
                         Disk::Selection(capture) => {
-                            capture.append(&cache, &bytes, stored.length)?
+                            capture.append(&cache, &bytes, stored.length)?;
                         }
                     }
                     bytes.clear();

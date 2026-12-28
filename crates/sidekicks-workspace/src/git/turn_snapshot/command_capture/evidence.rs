@@ -318,7 +318,7 @@ impl SnapshotCheckout<'_> {
         let recorded: HashSet<_> = changes.iter().map(TreeChange::path).collect();
         let selected = execution_root
             .strip_prefix(self.root)
-            .map_err(|_| CaptureStepError::CheckoutMismatch)?;
+            .map_err(|_outside_checkout| CaptureStepError::CheckoutMismatch)?;
         let listing = self
             .tree_output(&["ls-tree", "-r", "-z", tree.as_str()])
             .await?;
@@ -449,7 +449,7 @@ impl SnapshotCheckout<'_> {
                 && !new.large(key)
                 && (old.large(key) || old.changed(new, key))
         };
-        if !old.mode.zip(new.mode).is_some_and(|(a, b)| a != b)
+        if old.mode.zip(new.mode).is_none_or(|(a, b)| a == b)
             && !old
                 .exceptions
                 .keys()
@@ -688,14 +688,11 @@ impl FileEvidence {
                 return Ok(());
             }
             remaining -= size;
-            match raw_digest(root, &relative, size, mode) {
-                Ok(digest) => {
-                    self.saved.filtered.insert(key, digest);
-                }
-                Err(_) => {
-                    self.saved.unchecked_filters = true;
-                    self.protect(&relative);
-                }
+            if let Ok(digest) = raw_digest(root, &relative, size, mode) {
+                self.saved.filtered.insert(key, digest);
+            } else {
+                self.saved.unchecked_filters = true;
+                self.protect(&relative);
             }
             Ok(())
         })?;

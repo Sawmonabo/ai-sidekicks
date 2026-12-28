@@ -93,7 +93,7 @@ impl Hook {
             return Ok(());
         }
         let edited = if comments {
-            let mut message = body.to_vec();
+            let mut message = body.clone();
             if !message.ends_with(b"\n") {
                 message.push(b'\n');
             }

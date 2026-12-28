@@ -13,6 +13,7 @@ use sidekicks_platforms::{
     rename_without_replacing,
 };
 use sidekicks_std::file::clone_or_copy::CopyRoot;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     GIT_OUTPUT_MAX_BYTES, TransferError, WorkspacePayload, chat, files, journal, write_record,
@@ -151,7 +152,7 @@ impl StagedFolder {
         child.require_identity(&path, identity)?;
         // Finish the ownership write even when the request stops after mkdir.
         let mut proof = payload.clone();
-        proof.cancel = Default::default();
+        proof.cancel = CancellationToken::new();
         intent.identity = Some(identity);
         if let Err(error) = intent.write(&proof, ConditionalWrite::Replace(&file)) {
             child.remove_empty(&path)?;

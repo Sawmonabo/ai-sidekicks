@@ -18,6 +18,7 @@ use super::{
 use crate::clone::streamed_git;
 use crate::wsl::{Request, Work};
 
+/// Git invocation on the checkout's distribution. Input bytes follow the request frame.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Command {
     arguments: Vec<String>,
@@ -28,11 +29,21 @@ pub(crate) struct Command {
     action: Action,
 }
 
+/// How the guest delivers Git output to the caller.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Action {
+    /// Return buffered output within the supplied time limit.
     Run(Duration),
+    /// Stream the saved output after Git finishes within the supplied time limit.
     Spool(Duration),
-    Entries { separator: u8, timeout: Duration },
+    /// Stream complete records as Git emits them.
+    Entries {
+        /// Byte separating adjacent records.
+        separator: u8,
+        /// Time limit for the entire listing.
+        timeout: Duration,
+    },
+    /// Exchange progress and cancellation signals while Git runs.
     ControlledProgress,
 }
 
@@ -59,7 +70,7 @@ struct Answer {
 const END_OF_ENTRIES: u64 = u64::MAX;
 
 fn argument(value: OsString) -> Result<String, GitError> {
-    value.into_string().map_err(|_| {
+    value.into_string().map_err(|_non_unicode| {
         GitError::PathText(io::Error::new(
             io::ErrorKind::InvalidData,
             "a Git argument is not Unicode",
@@ -111,7 +122,7 @@ pub(super) async fn run(
         read_answer(&mut stream, GIT_OUTPUT_MAX_BYTES).await
     })
     .await
-    .map_err(|_| GitError::TimedOut { timeout })?
+    .map_err(|_elapsed| GitError::TimedOut { timeout })?
 }
 
 pub(super) async fn spool(
@@ -130,7 +141,7 @@ pub(super) async fn spool(
         GitSpool::receive(git, &mut stream).await
     })
     .await
-    .map_err(|_| GitError::TimedOut { timeout })?
+    .map_err(|_elapsed| GitError::TimedOut { timeout })?
 }
 
 pub(super) async fn entries(
@@ -166,7 +177,7 @@ pub(super) async fn entries(
         }
     })
     .await
-    .map_err(|_| GitError::TimedOut { timeout })?
+    .map_err(|_elapsed| GitError::TimedOut { timeout })?
 }
 
 async fn read_answer(stream: &mut WslStream, stdout_bound: usize) -> Result<GitOutput, GitError> {
@@ -276,7 +287,12 @@ pub(crate) async fn serve(
                 GitError::TimedOut { timeout } => Outcome::TimedOut(timeout),
                 GitError::OutputTooLarge { bound } => Outcome::TooLarge(bound),
                 GitError::NotFound => Outcome::Missing,
-                other => Outcome::Failure(other.to_string()),
+                GitError::Start(_)
+                | GitError::Read(_)
+                | GitError::Exited { .. }
+                | GitError::PathText(_)
+                | GitError::UnreadableVersion
+                | GitError::NotStartable => Outcome::Failure(error.to_string()),
             };
             (outcome, Vec::new(), String::new())
         }

@@ -212,7 +212,7 @@ impl SelectedFile {
                 self.verify_facts()
             },
         )?;
-        self.name = target.to_owned();
+        target.clone_into(&mut self.name);
         self.facts = file_facts_of(&self.file)?;
         self.verify(parent)
     }

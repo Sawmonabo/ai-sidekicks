@@ -14,6 +14,7 @@ use sidekicks_contracts::session::id::SessionId;
 use super::{ActionError, Plan, Settlement};
 use crate::git::process::{GitCall, GitError, GitRunner, background_read, strip_line_end};
 
+/// Maximum reflog entries the watcher requests per page.
 pub(crate) const PAGE: usize = 32;
 
 /// The position at which to stop a walk. A ref without a reflog has no position.
@@ -28,15 +29,21 @@ pub(crate) struct Position {
 /// the cursor without reporting a new act.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Change {
+    /// Git recorded a new commit, including an amend.
     Commit,
+    /// A push updated a tracking ref.
     Push,
+    /// An entry that advances the cursor without a receipt.
     Other,
 }
 
 /// Git selection shared by the watcher and a foreground Ship command.
 pub(crate) struct Logs<'a> {
+    /// Runner that owns the checkout's Git commands.
     pub(crate) git: &'a GitRunner,
+    /// Distribution that owns the checkout, or none for the local machine.
     pub(crate) place: Option<&'a Place>,
+    /// Working directory used to select the repository and worktree.
     pub(crate) folder: &'a Path,
 }
 
@@ -49,6 +56,7 @@ impl<'a> Logs<'a> {
         }
     }
 
+    /// Return raw output for a background read or propagate the Git failure.
     pub(crate) async fn read(&self, args: &[&str]) -> Result<Vec<u8>, GitError> {
         Ok(self
             .git
@@ -60,6 +68,7 @@ impl<'a> Logs<'a> {
             .stdout)
     }
 
+    /// Return the newest entry if present. Fail on unreadable or malformed output.
     pub(crate) async fn latest(&self, reference: &str) -> Result<Option<Position>, ActionError> {
         Ok(self.page(reference, 0, 1).await?.pop())
     }
@@ -166,11 +175,13 @@ impl<'a> Logs<'a> {
 pub(crate) struct Commit {
     id: GitObjectId,
     short: GitShortObjectId,
+    /// Run named by the commit trailer, subject to verification by the watcher.
     pub(crate) run: Option<RunId>,
     subject: String,
 }
 
 impl Commit {
+    /// Identify a commit receipt by its full object ID and use the caller's confirmed run.
     pub(crate) fn settled(
         self,
         session: SessionId,
@@ -193,14 +204,17 @@ impl Commit {
 }
 
 impl Position {
+    /// The action Git recorded for this movement.
     pub(crate) fn change(&self) -> Change {
         self.change
     }
 
+    /// Full object ID at this reflog position.
     pub(crate) fn revision(&self) -> &str {
         self.commit.as_str()
     }
 
+    /// Identify a push receipt by both its selector and the object it reached.
     pub(crate) fn push(
         &self,
         session: SessionId,

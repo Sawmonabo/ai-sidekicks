@@ -56,6 +56,9 @@ pub enum ActionError {
     /// A count printed by Git could not be read.
     #[error(transparent)]
     Count(#[from] std::num::ParseIntError),
+    /// The checkout's execution location could not be encoded for the preview.
+    #[error("Could not read the Git command or its result")]
+    Place(#[from] serde_json::Error),
     /// A command or its result contains invalid text.
     #[error("Could not read the Git command or its result")]
     Invalid,
@@ -104,7 +107,7 @@ impl Checkout {
             return Err(ActionError::Unavailable);
         }
         let mut steps = Vec::new();
-        let mut step = |kind, command: Vec<String>| steps.push(Step { kind, command });
+        let mut step = |kind, command: Vec<String>| steps.push(Step { command, kind });
         let remote = branch.remote.as_deref();
         let push = || -> Result<Vec<String>, ActionError> {
             let remote = remote.ok_or(ActionError::Unavailable)?;
@@ -167,7 +170,7 @@ impl Checkout {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut digest = Sha256::new();
-        digest.update(serde_json::to_vec(&self.place).map_err(|_| ActionError::Invalid)?);
+        digest.update(serde_json::to_vec(&self.place)?);
         digest.update(self.mount.text().as_str().as_bytes());
         digest.update(binding.as_str().as_bytes());
         digest.update([0]);
@@ -243,9 +246,9 @@ pub struct CommandFailure {
 }
 
 impl CommandFailure {
-    fn unconfirmed(error: impl ToString) -> Self {
+    fn unconfirmed(text: String) -> Self {
         Self {
-            text: error.to_string(),
+            text,
             retryable: false,
         }
     }
@@ -311,7 +314,7 @@ impl Plan {
             let host = checkout
                 .hosting()
                 .await
-                .map_err(CommandFailure::unconfirmed)?;
+                .map_err(|error| CommandFailure::unconfirmed(error.to_string()))?;
             return host
                 .create(&args)
                 .await
@@ -329,11 +332,11 @@ impl Plan {
             let reference = self
                 .tracking
                 .as_deref()
-                .ok_or_else(|| CommandFailure::unconfirmed(ActionError::Unavailable))?;
+                .ok_or_else(|| CommandFailure::unconfirmed(ActionError::Unavailable.to_string()))?;
             Logs::from_plan(self)
                 .latest(reference)
                 .await
-                .map_err(CommandFailure::unconfirmed)?
+                .map_err(|error| CommandFailure::unconfirmed(error.to_string()))?
         } else {
             None
         };
@@ -351,7 +354,7 @@ impl Plan {
                 text: format!("{}{}", String::from_utf8_lossy(&stdout), stderr),
                 retryable: true,
             }),
-            Err(error) => Err(CommandFailure::unconfirmed(error)),
+            Err(error) => Err(CommandFailure::unconfirmed(error.to_string())),
         }
     }
 

@@ -158,7 +158,7 @@ pub(super) async fn recover(
     let pending: Pending = serde_json::from_reader(io::BufReader::new(file.take(facts.size)))?;
     let staging = match &pending.source {
         Source::Index(..) => checkout.ok_or(TransferError::Invalid)?.common.clone(),
-        _ => installation
+        Source::Body(_) | Source::Blob(_) => installation
             .target
             .parent()
             .ok_or(TransferError::Invalid)?
@@ -259,7 +259,7 @@ impl Pending {
                     .filter(|(_, facts)| facts == expected)
                     .ok_or_else(|| io::ErrorKind::InvalidData.into())
             }
-            _ => Err(io::ErrorKind::InvalidData.into()),
+            Source::Blob(_) | Source::Index(..) => Err(io::ErrorKind::InvalidData.into()),
         }
     }
 }

@@ -45,9 +45,8 @@ impl GitFeature {
         let minor = match self {
             Self::RepackGeometric => 32,
             Self::CoreFsync => 36,
-            Self::SparseCheckoutCheckRules => 41,
             Self::LsFilesSparse => 35,
-            Self::AttributeSource => 41,
+            Self::SparseCheckoutCheckRules | Self::AttributeSource => 41,
             Self::ShowRefFormat => 44,
             Self::ConfiguredHooks => 54,
             Self::HookEventSwitch => 55,

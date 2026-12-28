@@ -223,6 +223,14 @@ async fn decide(
     path: &str,
     viewer: u64,
 ) -> Result<(), HostingError> {
+    #[derive(Deserialize)]
+    struct Data {
+        result: Decision,
+    }
+    #[derive(Deserialize)]
+    struct Decision {
+        errors: Vec<String>,
+    }
     if request.verdict == ReviewSubmitVerdict::Approve {
         let input = json!({"sha": request.head_commit_id});
         let result: Approvals = host
@@ -234,14 +242,6 @@ async fn decide(
         return Ok(());
     }
     // Unlike bulk_publish, the dedicated mutation cannot downgrade the decision to a comment.
-    #[derive(Deserialize)]
-    struct Data {
-        result: Decision,
-    }
-    #[derive(Deserialize)]
-    struct Decision {
-        errors: Vec<String>,
-    }
     let query = "mutation($input: MergeRequestRequestChangesInput!) {
         result: mergeRequestRequestChanges(input: $input) { errors }
     }";

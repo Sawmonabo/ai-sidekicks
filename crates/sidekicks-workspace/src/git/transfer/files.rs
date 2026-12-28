@@ -65,9 +65,9 @@ pub(super) fn digest_cancelable(
     facts: FileFacts,
     cancel: &CancellationToken,
 ) -> io::Result<Sha256Hex> {
-    let mut limited = CheckedReader(&file, cancel).take(facts.size);
+    let mut limited = CheckedReader(file, cancel).take(facts.size);
     let digest = copy_with_sha256(&mut limited, &mut io::sink(), |_| {})?;
-    if limited.limit() != 0 || file_facts_of(&file)? != facts {
+    if limited.limit() != 0 || file_facts_of(&limited.get_ref().0)? != facts {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(hex(&digest))

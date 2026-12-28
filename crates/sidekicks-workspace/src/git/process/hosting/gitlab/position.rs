@@ -104,7 +104,7 @@ async fn position(
     let mut position = json!({
         "position_type": "text",
         "base_sha": refs.base_sha,
-        "start_sha": refs.start_sha,
+        "start_sha": refs.target_at_start,
         "head_sha": refs.head_sha,
         "new_path": note.path,
         "old_path": note.old_path.as_ref().unwrap_or(&note.path),

@@ -35,11 +35,9 @@ impl WorkspacePayload {
 
     pub(super) fn mounted(path: PathBuf, cancel: CancellationToken) -> io::Result<Self> {
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let owner = Owner::Guest(
-            path.clone(),
-            Arc::new(HeldFolder::open(parent)?),
-            Arc::new(HeldFolder::open(&path)?),
-        );
+        let parent = Arc::new(HeldFolder::open(parent)?);
+        let folder = Arc::new(HeldFolder::open(&path)?);
+        let owner = Owner::Guest(path, parent, folder);
         Ok(Self {
             owner,
             cancel,

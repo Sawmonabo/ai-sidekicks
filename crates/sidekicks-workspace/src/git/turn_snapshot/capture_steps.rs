@@ -48,6 +48,7 @@ use crate::git::turn_snapshot::capture::{
 use crate::git::turn_snapshot::capture_folder::{
     CaptureFolder, CaptureFolderError, git_folder_argument, in_git_folder,
 };
+use crate::git::turn_snapshot::command_capture::evidence::FileEvidence;
 use crate::git::turn_snapshot::diagnostics::CaptureStep;
 use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 
@@ -481,7 +482,7 @@ impl SnapshotCheckout<'_> {
         skipped_embedded_repositories: &[&[u8]],
         sparse_boundary_paths: Option<&[&[u8]]>,
         left_out_paths: &[Vec<u8>],
-        evidence: &super::command_capture::evidence::FileEvidence,
+        evidence: &FileEvidence,
         captured_at: Timestamp,
     ) -> Result<GitObjectId, CaptureStepError> {
         let date = to_raw_git_date(captured_at);
@@ -725,7 +726,7 @@ fn partition_by_size(root: &Path, listing: &[u8]) -> SizePartition {
     let mut partition = SizePartition {
         staged_listing: Vec::with_capacity(listing.len()),
         large_files: Vec::new(),
-        evidence: Default::default(),
+        evidence: FileEvidence::default(),
         unread_paths: Vec::new(),
         large_entries: Vec::new(),
         left_out_entries: Vec::new(),

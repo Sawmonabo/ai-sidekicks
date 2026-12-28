@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_platforms::{DirectoryIdentity, FileFacts, HeldFolder, entry_identity};
 use sidekicks_std::file::clone_or_copy::CopyRoot;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     GIT_OUTPUT_MAX_BYTES, GitRunner, RECEIPT, StagedFolder, TransferError, WorkspacePayload, files,
@@ -47,7 +48,7 @@ impl Repository {
         init_repository(git, None, &stage.path).await?;
         // Cancellation after Git exits must still leave a complete rollback proof.
         let mut owner = payload.clone();
-        owner.cancel = Default::default();
+        owner.cancel = CancellationToken::new();
         tokio::task::spawn_blocking(move || {
             owner.check()?;
             let selected = HeldFolder::open(&stage.path)?;

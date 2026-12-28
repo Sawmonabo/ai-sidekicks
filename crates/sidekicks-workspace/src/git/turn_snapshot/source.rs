@@ -199,8 +199,8 @@ impl CheckoutIdentity {
     }
 
     /// Read a recorded observation without echoing any of the stored text on failure.
-    pub(crate) fn parse(text: String) -> Result<Self, StoredJsonFault> {
-        serde_json::from_str(&text).map_err(StoredJsonFault::from)
+    pub(crate) fn parse(text: impl AsRef<str>) -> Result<Self, StoredJsonFault> {
+        serde_json::from_str(text.as_ref()).map_err(StoredJsonFault::from)
     }
 
     /// Evidence of the linked pair, independent of service ownership.
@@ -615,7 +615,7 @@ impl CheckoutSource {
             else {
                 return Ok(None);
             };
-            self.checkout_root = root.to_owned();
+            root.clone_into(&mut self.checkout_root);
             self.execution_root = execution.into();
         }
         if let Some(expected) = &mounted.common {
@@ -779,13 +779,7 @@ impl CheckoutSource {
                 };
             }
         }
-        let (live, common) = tokio::try_join!(
-            read_live_top_level(git, place, &self.execution_root),
-            async {
-                let named = read_git_common_folder(git, place, &self.execution_root, None).await?;
-                resolve_symlinks(named).await
-            }
-        )?;
+        let (live, common) = read_live_roots(git, place, &self.execution_root).await?;
         if live != *root
             || self
                 .common()
@@ -795,4 +789,16 @@ impl CheckoutSource {
         }
         Ok(Some(common))
     }
+}
+
+/// Resolve the worktree and common folder together, stopping if either lookup fails.
+async fn read_live_roots(
+    git: &GitRunner,
+    place: Option<&Place>,
+    execution_root: &Path,
+) -> Result<(PathBuf, PathBuf), CaptureStepError> {
+    tokio::try_join!(read_live_top_level(git, place, execution_root), async {
+        let named = read_git_common_folder(git, place, execution_root, None).await?;
+        resolve_symlinks(named).await
+    })
 }

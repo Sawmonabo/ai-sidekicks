@@ -91,7 +91,7 @@ impl GitRunner {
         let timeout = self.limits.timeout;
         tokio::time::timeout(timeout, self.tree_ends.spawn(transaction))
             .await
-            .map_err(|_| GitError::TimedOut { timeout })?
+            .map_err(|_elapsed| GitError::TimedOut { timeout })?
             .map_err(|error| GitError::Read(io::Error::other(error)))?
     }
 
@@ -146,13 +146,13 @@ impl GitRunner {
             ),
         )
         .await
-        .map_err(|_| GitError::TimedOut { timeout })??;
+        .map_err(|_elapsed| GitError::TimedOut { timeout })??;
         let input = child.take_stdin().expect("update-ref has piped input");
         let mut output = child.take_stdout().expect("update-ref has piped output");
         let mut error = child.take_stderr().expect("git has piped standard error");
         let mut diagnostic = Vec::new();
         let bound = self.limits.output_bytes;
-        let publication = StashLock(Arc::new(Mutex::new(Some(PreparedChild { child, input }))));
+        let publication = StashLock(Arc::new(Mutex::new(Some(PreparedChild { input, child }))));
         let mut sent_commit = false;
         let result = {
             let exchange = async {
