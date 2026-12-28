@@ -439,7 +439,7 @@ async fn a_session_left_off_the_current_account_moves_onto_it(#[case] mark_left:
             lock(&fixture.legs.script).insert(left_behind, ScriptedMove::FirstRequestNeverComes);
             fixture
                 .accounts
-                .make_current(&current, &first_provider(), false)
+                .make_current(&current, &first_provider(), false, None)
                 .await
                 .expect("the mark moves while the daemon is down")
                 .expect("the account is authenticated");
@@ -455,7 +455,7 @@ async fn a_session_left_off_the_current_account_moves_onto_it(#[case] mark_left:
             if matches!(mark_left, MarkLeft::BeforeRemoval) {
                 fixture
                     .accounts
-                    .make_current(&current, &first_provider(), false)
+                    .make_current(&current, &first_provider(), false, None)
                     .await
                     .expect("the mark moves, its session left behind")
                     .expect("the account is authenticated");

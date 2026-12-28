@@ -57,23 +57,16 @@ use std::sync::{Arc, Mutex, Weak};
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, join_all};
 use sidekicks_contracts::agent::provider_binding::{SwitchId, mint_switch_id};
-use sidekicks_contracts::method::Method as _;
-use sidekicks_contracts::provider::account::methods::{
-    ProviderAccountCurrentUpdate, ProviderAccountRegister,
-};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::account::observer::ProviderAccountObserver;
 use sidekicks_provider::account::registry::publication::AccountPublication;
 use sidekicks_provider::account::registry::{CurrentAccountMark, ProviderAccountRegistry};
-use sidekicks_provider::account::sign_in::{
-    AccountsInFlight, InFlightGuard, SignedInAccountWatcher,
-};
+use sidekicks_provider::account::sign_in::{AccountsInFlight, InFlightGuard};
 use sidekicks_provider::driver::contract::account::{MoveTarget, ProviderSwitchLegs};
 use sidekicks_provider::driver::{CurrentProviderAccount, ProviderAccountReader};
 use sidekicks_queue::provider_session::ProviderSessions;
@@ -92,10 +85,12 @@ use tokio::task::JoinHandle;
 use self::follow::MoveIntent;
 use crate::ipc::handlers::provider_account::notifications::ProviderAccountNotifications;
 
+mod automatic;
 mod dead_target;
 pub(crate) mod follow;
 mod landing;
 pub(crate) mod move_record;
+mod selection;
 mod transfer;
 
 /// Rechecks a lead's permission level against its actual account after a move.
@@ -137,6 +132,7 @@ pub(crate) struct AccountSwitchDeps {
 /// The current-account switch, one for the daemon; see the module doc.
 pub(crate) struct AccountSwitch {
     deps: AccountSwitchDeps,
+    automatic: Option<automatic::Automatic>,
     // Starts share a read hold through the binding write. A switch takes the writer before
     // reading those bindings and keeps it until every move has landed or reached a live driver.
     locks: Arc<KeyedReadWriteLock<ProviderId>>,
@@ -180,6 +176,8 @@ struct HeldMove {
 pub(crate) enum SwitchTarget {
     /// The account picked on an existing row.
     Manual(ProviderAccountId),
+    /// A quota decision which must still hold at publication.
+    Automatic(Box<automatic::QuotaChoice>),
     /// The account just added or re-supplied.
     Registration {
         /// The account whose registration committed.
@@ -275,147 +273,13 @@ impl AccountSwitch {
     pub(crate) fn new(deps: AccountSwitchDeps) -> Self {
         Self {
             deps,
+            automatic: None,
             locks: Arc::default(),
             in_flight_holds: Mutex::default(),
             held_moves: Mutex::default(),
             follows_owed: Mutex::default(),
             follows_asked: Mutex::default(),
         }
-    }
-
-    /// Makes `target` its provider's current account for `actor`, then moves every running
-    /// session of that provider not already on it. Answers once the mark has moved; the moves land
-    /// after, under the provider's lock, and, for an account with a sign-in or a reset in flight,
-    /// once that act has let it go. Refused `provider.account.notFound` for an account not
-    /// registered or being removed, and, each with the account's remedy,
-    /// `provider.account.credentialHome.unavailable` for a home that is gone and
-    /// `provider.account.notAuthenticated` for a sign-in its stored reading says is gone, read
-    /// again from the provider first and refused only where that answer still says so or no read
-    /// could run, each with the mark unmoved and no session sent anything.
-    pub(crate) async fn make_current(
-        self: &Arc<Self>,
-        target: SwitchTarget,
-        actor: DeviceId,
-    ) -> Result<CurrentAccountMade, HandlerError> {
-        let (provider, account_id, is_registration, method) = match target {
-            SwitchTarget::Manual(id) => (
-                self.deps.accounts.read(id.clone()).await?.provider,
-                id,
-                false,
-                ProviderAccountCurrentUpdate::DESCRIPTOR.method,
-            ),
-            SwitchTarget::Registration {
-                account_id,
-                provider,
-            } => (
-                provider,
-                account_id,
-                true,
-                ProviderAccountRegister::DESCRIPTOR.method,
-            ),
-        };
-        let (answer, answered) = oneshot::channel::<SwitchAnswer>();
-        let switch = Arc::clone(self);
-        // A switch once begun lands whole, whether or not its caller still waits.
-        let settled = tokio::spawn(async move {
-            let hold = switch.locks.write(provider.clone()).await;
-            match switch.begin(provider.clone(), account_id.clone()).await {
-                Err(refusal) => {
-                    // A refused switch leaves a registration committed. A competing removal
-                    // may since have withdrawn it, or a sign-in may have renewed it.
-                    if is_registration {
-                        let publication = switch.deps.accounts.publication().await;
-                        match publication.read(account_id.clone()).await {
-                            Ok(current) => {
-                                switch
-                                    .deps
-                                    .publisher
-                                    .publish_change(method, &actor, &current);
-                                switch.deps.observer.watch_signed_in(&current);
-                            }
-                            Err(ProviderAccountRegistryError::NotFound) => {}
-                            Err(error) => {
-                                switch.deps.observer.recover_watch(&account_id);
-                                tracing::warn!(
-                                    error = &error as &(dyn Error + 'static),
-                                    "a registered account could not be read after a refused switch"
-                                );
-                            }
-                        }
-                    }
-                    let _unheard = answer.send(Err(refusal));
-                }
-                Ok(StartedSwitch {
-                    plan,
-                    mark,
-                    guard,
-                    mut publication,
-                }) => {
-                    let choice = publication.choose(&provider);
-                    switch.select_home(&choice, &plan);
-                    // Publish before answering or releasing the lock. Losing the caller
-                    // cannot suppress either half of the change.
-                    if let Some(left) = &mark.left {
-                        switch.deps.publisher.publish_change(method, &actor, left);
-                    }
-                    if mark.is_moved || is_registration {
-                        switch
-                            .deps
-                            .publisher
-                            .publish_change(method, &actor, &mark.account);
-                    }
-                    if is_registration {
-                        switch.deps.observer.watch_signed_in(&mark.account);
-                    }
-                    drop(publication);
-                    // A declined switch leaves media untouched. The provider writer still
-                    // excludes a new start, including when the target login is deferred.
-                    if mark.is_moved {
-                        switch
-                            .deps
-                            .accounts_in_flight
-                            .changed_default(&provider, &account_id)
-                            .await;
-                    }
-                    let mut moving = plan
-                        .followers
-                        .iter()
-                        .filter(|follower| follower.ownership.is_some())
-                        .map(|follower| follower.conversation.target.session_id)
-                        .collect::<Vec<_>>();
-                    moving.dedup();
-                    let _unheard = answer.send(Ok((mark, moving)));
-                    let intent = MoveIntent::Manual(Arc::downgrade(&choice));
-                    let first_requests = if let Some(in_flight_guard) = guard {
-                        switch
-                            .carry_out(
-                                plan,
-                                actor,
-                                Some(in_flight_guard),
-                                hold,
-                                MoveSource::Batch(intent),
-                            )
-                            .await
-                    } else {
-                        drop(plan);
-                        drop(hold);
-                        switch
-                            .carry_out_once_free(provider, account_id, actor, intent)
-                            .await
-                    };
-                    drop(choice);
-                    first_requests.await;
-                }
-            }
-        });
-        let (mark, moving_sessions) = answered
-            .await
-            .map_err(|_ended| HandlerError::Internal(Box::new(SwitchEnded)))??;
-        Ok(CurrentAccountMade {
-            mark,
-            moving_sessions,
-            settled,
-        })
     }
 
     /// Moves every session the last stop left on another account than its provider's current one
@@ -454,67 +318,6 @@ impl AccountSwitch {
         }))
         .await;
         followed.into_iter().collect()
-    }
-
-    // Finish the fallible planning under the provider lock before moving the mark.
-    async fn begin(
-        &self,
-        provider: ProviderId,
-        account_id: ProviderAccountId,
-    ) -> Result<StartedSwitch<'_>, HandlerError> {
-        let followers = self
-            .read_targets(provider.clone(), account_id.clone(), None)
-            .await
-            .map_err(HandlerError::Internal)?;
-        let mut rechecked = false;
-        let mut reason = None;
-        loop {
-            let guard = self.hold_in_flight(&account_id)?;
-            let placed = async {
-                // An open sign-in or reset defers both checks until it lets the account go.
-                let account = self.deps.accounts.read(account_id.clone()).await?;
-                if guard.is_some() {
-                    self.check_switch_home(&account).await?;
-                }
-                let publication = self.deps.accounts.publication().await;
-                let mark = self
-                    .deps
-                    .accounts
-                    .make_current(&account_id, &provider, guard.is_none())
-                    .await?;
-                if mark.is_none() && rechecked {
-                    return Err(dead_target::sign_in_gone(&account, reason.take()));
-                }
-                Ok(mark.map(|mark| (mark, publication)))
-            }
-            .await;
-            match placed {
-                Ok(Some((mark, publication))) => {
-                    let plan = SwitchPlan {
-                        provider,
-                        to: account_id,
-                        followers,
-                    };
-                    return Ok(StartedSwitch {
-                        plan,
-                        mark,
-                        guard,
-                        publication,
-                    });
-                }
-                Err(error) => {
-                    self.let_go_in_flight(guard);
-                    return Err(error);
-                }
-                Ok(None) => {
-                    // Only an actual lost login in the write reaches here. The observer
-                    // skips accounts in flight, so let it take the home before trying again.
-                    self.let_go_in_flight(guard);
-                    reason = self.read_sign_in_again(&account_id).await;
-                    rechecked = true;
-                }
-            }
-        }
     }
 
     // Follow the provider's current account at startup, if it has one.

@@ -205,8 +205,8 @@ async fn concurrent_handovers_leave_one_current_account() {
     assert!(first.is_default && !second.is_default && !third.is_default);
 
     let (to_second, to_third) = tokio::join!(
-        registry.make_current(&second.account_id, &second.provider, false),
-        registry.make_current(&third.account_id, &third.provider, false),
+        registry.make_current(&second.account_id, &second.provider, false, None),
+        registry.make_current(&third.account_id, &third.provider, false, None),
     );
     to_second
         .expect("the first handover lands")
@@ -244,7 +244,7 @@ async fn concurrent_handovers_leave_one_current_account() {
         .await
         .expect("the racing mark is made");
     let lost = registry
-        .make_current(&first.account_id, &first.provider, false)
+        .make_current(&first.account_id, &first.provider, false, None)
         .await
         .expect_err("the index refuses the second current account");
     assert!(matches!(
@@ -321,7 +321,7 @@ async fn no_refusal_or_printed_account_carries_a_home_path() {
 
     let unknown = ProviderAccountId::new("unknown".to_owned()).expect("a test account id");
     let not_found = registry
-        .make_current(&unknown, &account.provider, false)
+        .make_current(&unknown, &account.provider, false, None)
         .await
         .expect_err("an unknown account is refused");
     let full_folder = tempfile::tempdir().expect("a data folder whose homes folder is a file");

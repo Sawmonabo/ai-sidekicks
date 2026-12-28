@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
@@ -24,6 +25,14 @@ use super::errors::ProviderSessionError;
 
 /// What a session's start asks of the account switch.
 pub trait SessionAccountStarts: Send + Sync {
+    /// A capacity check for an unpinned opening. Run before taking any transition or
+    /// account hold and resolve the payer again after any change.
+    fn check_capacity(
+        &self,
+        session: SessionId,
+        binding: &AgentProviderBinding,
+    ) -> Option<BoxFuture<'static, ()>>;
+
     /// The switch takes the exclusive hold from its read of the leads through driver acceptance.
     fn provider_locks(&self) -> &KeyedReadWriteLock<ProviderId>;
 
@@ -88,6 +97,18 @@ impl StartAccountHold<'_> {
 }
 
 impl ProviderSessions {
+    /// No provider work or lock on a pin or when automatic switching is off.
+    pub(crate) fn check_capacity(
+        &self,
+        session: SessionId,
+        binding: &AgentProviderBinding,
+    ) -> Option<BoxFuture<'static, ()>> {
+        if binding.provider_account_id.is_some() || self.deps.stop.is_cancelled() {
+            return None;
+        }
+        self.account_starts.port()?.check_capacity(session, binding)
+    }
+
     /// Before a conversation exists, use its explicit pin or the current account.
     /// Fails on a read error or a missing default.
     pub(super) async fn first_account(

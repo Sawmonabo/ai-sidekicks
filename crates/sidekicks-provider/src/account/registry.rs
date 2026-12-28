@@ -59,7 +59,7 @@ use crate::account::credential_home::{
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::memory_import::MemoryImportError;
 use crate::account::observed_auth_modes::ObservedAuthModes;
-use crate::account::resolver::registered_account_guard;
+use crate::account::resolver::{credential_guard, current_account_guard, registered_account_guard};
 use crate::account::sign_in::ProviderAccountNotificationPublisher;
 use crate::account::usage_turns::credential_generation_binding;
 use crate::driver::contract::account::{ObservedAccountIdentity, ProviderAccountLegs};
@@ -254,8 +254,8 @@ pub struct RegisteredAccount {
     pub sign_in_needed_at_estimate: Option<WireInstant>,
     /// When the credential was last seen renewed, `None` for none seen.
     pub last_refresh_observed_at: Option<WireInstant>,
-    /// A whole-account reading can explicitly name no windows.
-    pub(super) limits_read_at: Option<WireInstant>,
+    /// The most recent whole-account reading. Sparse updates never advance this.
+    pub limits_read_at: Option<WireInstant>,
     /// The paid token check reserved before handoff, until confirmed or withdrawn.
     pub(super) token_check_pending_at: Option<WireInstant>,
     /// A confirmed paid check, independent of the complete limits read.
@@ -537,17 +537,28 @@ impl ProviderAccountRegistry {
     /// Move `provider`'s default and read both changed accounts within the same write. A missing
     /// target, a competing mark or an unreadable row rolls back the whole change. A lost
     /// sign-in leaves the mark untouched and returns `None` unless the switch defers that check.
+    /// An automatic choice must still have its original payer and both authenticated logins.
     pub async fn make_current(
         &self,
         account_id: &ProviderAccountId,
         provider: &ProviderId,
         defers_login_check: bool,
+        automatic: Option<(&RegisteredAccount, CredentialGeneration)>,
     ) -> Result<Option<CurrentAccountMark>, ProviderAccountRegistryError> {
         let id = text_binding("@account_id", account_id.as_str());
         let refused = (!defers_login_check).then_some(<&'static str>::from(
             ProviderAccountHealthState::ReauthRequired,
         ));
-        let statements = vec![
+        let mut statements = Vec::new();
+        if let Some((from, generation)) = automatic {
+            statements.extend([
+                current_account_guard(&from.account_id, provider),
+                credential_guard(&from.account_id, from.credential_generation, true),
+                credential_guard(account_id, generation, true),
+            ]);
+        }
+        let offset = statements.len();
+        statements.extend([
             registered_account_guard(account_id, provider),
             WriteStatement {
                 sql: Cow::Borrowed(SIGN_IN_GONE_SQL.as_str()),
@@ -570,12 +581,12 @@ impl ProviderAccountRegistry {
                 bindings: StatementBindings::Named(vec![id]),
                 expected_row_count: None,
             },
-        ];
+        ]);
         let target = account_id.clone();
         let placed = self
             .writer
             .write_and_read(statements, None, move |reader, results| {
-                let left = results[2]
+                let left = results[offset + 2]
                     .rows
                     .first()
                     .map(|row| read_written_account(&reader, returned_text(row, 0)?))
@@ -583,12 +594,18 @@ impl ProviderAccountRegistry {
                 Ok(CurrentAccountMark {
                     account: read_written_account(&reader, target.as_str())?,
                     left,
-                    is_moved: results[3].row_count == 1,
+                    is_moved: results[offset + 3].row_count == 1,
                 })
             })
             .await;
         match placed {
-            Err(error) if error.refused_statement_index() == Some(1) => Ok(None),
+            Err(error)
+                if error
+                    .refused_statement_index()
+                    .is_some_and(|index| index < offset || index == offset + 1) =>
+            {
+                Ok(None)
+            }
             other => other.map(Some).map_err(current_refusal_or_failure),
         }
     }

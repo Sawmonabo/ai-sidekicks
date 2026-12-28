@@ -309,6 +309,7 @@ impl ProviderSessions {
             Some(OpeningTarget::HandOver(target, recovery)) => (Some(target), true, recovery, None),
             None => (None, false, None, None),
         };
+        let mut checked = hand_over;
         let mut account_hold: Option<StartAccountHold<'_>> = None;
         loop {
             let hold = self.hold_start(session_id).await?;
@@ -323,11 +324,19 @@ impl ProviderSessions {
             };
             let provider = &lead.binding.provider_name;
             let opened_provider = self.opened_provider(session_id);
-            // An account wait releases the transition. Recheck before any process change.
             if expected.is_some_and(|id| {
                 id != provider || opened_provider.as_ref().is_some_and(|open| open != id)
             }) {
                 return Err(ProviderSessionError::NotOpen { session_id });
+            }
+            if !checked
+                && account_hold.is_none()
+                && let Some(check) = self.check_capacity(session_id, &lead.binding)
+            {
+                drop(hold);
+                checked = true;
+                check.await;
+                continue;
             }
             self.close_held_fork(session_id).await?;
             let is_fresh = target.is_some_and(|target| target.is_fresh);
@@ -355,8 +364,7 @@ impl ProviderSessions {
                 }
             }
             if hand_over && is_fresh {
-                // The recovery answer already compared the original record under
-                // its run lock. A new conversation cannot inherit that record.
+                // A new conversation cannot inherit a recovered conversation's writer.
                 require_desktop_writer(
                     session_id,
                     self.conversation_writer(session_id, WriterRead::Current)
@@ -380,9 +388,8 @@ impl ProviderSessions {
                 )
                 .await?
             };
-            // Stored conversations follow the driver's landing, including a failed switch.
-            // A fresh recovery is tied to its source. Other first openings follow the
-            // current choice even if the message waited at a gate or across a restart.
+            // Follow the landing or recovery source. Only a first opening resolves the
+            // latest default after a gate or restart.
             let account = match leg.as_ref().or_else(|| recovery.map(|claim| &claim.source)) {
                 Some(leg)
                     if hand_over && !is_fresh && lead.binding.provider_account_id.is_none() =>
@@ -399,8 +406,7 @@ impl ProviderSessions {
                 Some(leg) => leg.spawn_config.provider_account_id.clone(),
                 None => self.first_account(&lead).await?,
             };
-            // Wait without blocking a close or holding the previous account. A move can change
-            // the target while we wait, so check it again before stopping the old process.
+            // Release the transition and recheck the account before closing any process.
             if account_hold
                 .as_ref()
                 .is_none_or(|held| !held.covers(provider, &account))
@@ -425,8 +431,7 @@ impl ProviderSessions {
                     .await?;
             }
             if let Some(leg) = leg {
-                // A failed binding fails this run alone. The resumed process stays open, so the
-                // next admission binds to it without resuming it again.
+                // A failed binding leaves the resumed process open for the next admission.
                 let changed = (account != leg.spawn_config.provider_account_id).then_some(account);
                 self.relaunch(session_id, leg, Relaunch::Resume, lead, changed)
                     .await?;

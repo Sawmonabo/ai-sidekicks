@@ -174,6 +174,9 @@ impl AgentStart {
             independent_agent: Some(self.agent.agent_id),
         };
         let follows = binding.provider_account_id.is_none();
+        if at_dispatch && let Some(check) = sessions.check_capacity(self.session_id, binding) {
+            check.await;
+        }
         let current = || {
             self.admission
                 .agent_account(self.session_id, self.agent.agent_id, binding)

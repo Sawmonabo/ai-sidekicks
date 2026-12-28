@@ -550,6 +550,14 @@ impl SigningIn {
 }
 
 impl SessionAccountStarts for SigningIn {
+    fn check_capacity(
+        &self,
+        _: SessionId,
+        _: &sidekicks_contracts::agent::definition::binding::AgentProviderBinding,
+    ) -> Option<BoxFuture<'static, ()>> {
+        None
+    }
+
     fn provider_locks(&self) -> &KeyedReadWriteLock<ProviderId> {
         &self.locks
     }

@@ -16,6 +16,7 @@ use std::sync::{Arc, Weak};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::provider::account::record::readiness::ProviderReadiness;
 use sidekicks_contracts::provider::account::record::{
     ObservedHealthState, ProviderAccount, ProviderAccountId, ProviderAccountNotification,
@@ -311,9 +312,12 @@ impl AccountSwitch {
                 }
                 Ok(AccountUpdate::Event(
                     ProviderAccountNotification::SignInCompleted { .. }
-                    | ProviderAccountNotification::SignInCodeRequested { .. }
-                    | ProviderAccountNotification::UsageWindowUpdated { .. },
+                    | ProviderAccountNotification::SignInCodeRequested { .. },
                 )) => {}
+                Ok(AccountUpdate::Event(ProviderAccountNotification::UsageWindowUpdated {
+                    window,
+                    ..
+                })) => self.windows_changed(&window, &actor),
                 // A change it missed may have left a current account able to run; a follow with
                 // nothing to move moves none.
                 Ok(AccountUpdate::Resync) | Err(RecvError::Lagged(_)) => {
@@ -441,6 +445,16 @@ impl AccountSwitch {
 }
 
 impl SessionAccountStarts for SwitchAccountStarts {
+    fn check_capacity(
+        &self,
+        session: SessionId,
+        binding: &AgentProviderBinding,
+    ) -> Option<BoxFuture<'static, ()>> {
+        self.switch
+            .upgrade()?
+            .before_opening(session, binding, &self.machine_device_id)
+    }
+
     fn provider_locks(&self) -> &KeyedReadWriteLock<ProviderId> {
         &self.locks
     }
