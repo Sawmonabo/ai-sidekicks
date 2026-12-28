@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
@@ -32,7 +33,24 @@ const PREPARING: &str = "preparing-workspace";
 
 // Preserve the exact private installation receipts independently of the payload
 // generation. A peer may supply neither a checkpoint nor any of its filenames.
-type Checkpoint = BTreeMap<String, String>;
+type Records = BTreeMap<String, String>;
+
+#[derive(Serialize, Deserialize)]
+enum Checkpoint {
+    ReservingChat(RepoMountId),
+    Installed(Records),
+}
+
+impl Checkpoint {
+    fn chat_mount(&self) -> Result<RepoMountId, TransferError> {
+        match self {
+            Self::ReservingChat(mount) => Ok(*mount),
+            Self::Installed(records) => Ok(serde_json::from_str(
+                records.get(PREPARING).ok_or_else(changed)?,
+            )?),
+        }
+    }
+}
 
 // A missing file can be recreated from local evidence. Refuse any divergence
 // or change of identity, including while reading the inventory or index.
@@ -74,8 +92,8 @@ fn checkpoint_file(
     Ok(Some(bytes))
 }
 
-fn checkpoint(root: &StoredTree, saved: Option<&Checkpoint>) -> Result<Checkpoint, TransferError> {
-    let mut current = Checkpoint::new();
+fn checkpoint(root: &StoredTree, saved: Option<&Records>) -> Result<Records, TransferError> {
+    let mut current = Records::new();
     for name in [
         PREPARING,
         transfer::WORKSPACE_RECEIPT,
@@ -132,11 +150,11 @@ impl RollbackFiles {
 }
 
 impl SessionForks {
-    pub(super) async fn restore_checkpoint(
+    async fn restore_checkpoint(
         &self,
         root: &StoredTree,
         plan: &SessionTransferPlan,
-    ) -> Result<bool, TransferError> {
+    ) -> Result<Option<Checkpoint>, TransferError> {
         let id = plan.transfer_id;
         let saved: Option<String> = self
             .creation
@@ -150,31 +168,52 @@ impl SessionForks {
                 )?)
             })
             .await?;
-        let Some(saved) = saved else { return Ok(false) };
+        let Some(saved) = saved else { return Ok(None) };
         let owner = root.clone();
+        let chat = plan.project_id.is_none();
         tokio::task::spawn_blocking(move || {
-            checkpoint(&owner, Some(&serde_json::from_str(&saved)?))?;
-            Ok(true)
+            let saved = serde_json::from_str(&saved)?;
+            match &saved {
+                Checkpoint::ReservingChat(mount) if chat => {
+                    // The installer may already have local receipts or a journal.
+                    // Only the chat identity was fixed before it started.
+                    checkpoint_file(&owner, PREPARING, Some(&serde_json::to_vec(mount)?))?;
+                }
+                Checkpoint::ReservingChat(_) => return Err(changed()),
+                Checkpoint::Installed(records) => {
+                    checkpoint(&owner, Some(records))?;
+                }
+            }
+            Ok(Some(saved))
         })
         .await
         .map_err(io::Error::other)?
     }
 
-    pub(super) async fn save_checkpoint(
+    async fn save_checkpoint(
         &self,
         root: &StoredTree,
         plan: &SessionTransferPlan,
+        stage: Checkpoint,
         checkout: bool,
     ) -> Result<(), TransferError> {
         let owner = root.clone();
-        let files_selected = plan.project_id.is_none() || plan.files.is_some();
-        let (encoded, inventory, index) = tokio::task::spawn_blocking(move || {
-            let records = checkpoint(&owner, None)?;
-            if records.contains_key(PREPARING) != files_selected
-                || records.contains_key(transfer::WORKSPACE_RECEIPT) != files_selected
-                || (!files_selected && !records.is_empty())
-            {
-                return Err(changed());
+        let chat = plan.project_id.is_none();
+        let files_selected = chat || plan.files.is_some();
+        let (encoded, inventory, index, previous) = tokio::task::spawn_blocking(move || {
+            let mut previous = None;
+            if let Checkpoint::Installed(records) = &stage {
+                if records.contains_key(PREPARING) != files_selected
+                    || records.contains_key(transfer::WORKSPACE_RECEIPT) != files_selected
+                    || (!files_selected && !records.is_empty())
+                {
+                    return Err(changed());
+                }
+                if chat {
+                    previous = Some(serde_json::to_string(&Checkpoint::ReservingChat(
+                        stage.chat_mount()?,
+                    ))?);
+                }
             }
             let (inventory, index) = if files_selected {
                 let files = RollbackFiles::read(&owner)?;
@@ -185,7 +224,8 @@ impl SessionForks {
             } else {
                 (None, None)
             };
-            Ok::<_, TransferError>((serde_json::to_string(&records)?, inventory, index))
+            owner.verify()?;
+            Ok::<_, TransferError>((serde_json::to_string(&stage)?, inventory, index, previous))
         })
         .await
         .map_err(io::Error::other)??;
@@ -195,7 +235,8 @@ impl SessionForks {
                 sql: Cow::Borrowed(
                     "UPDATE session_transfer_blocks SET workspace_receipt=?1,
                      workspace_inventory=?2, workspace_index=?3
-                 WHERE transfer_id=?4 AND number=0 AND workspace_receipt IS NULL
+                 WHERE transfer_id=?4 AND number=0 AND workspace_receipt IS ?5
+                   AND (?5 IS NULL OR workspace_inventory IS ?2)
                    AND EXISTS (SELECT 1 FROM session_transfers WHERE id=?4
                        AND incoming=1 AND phase IN ('sending','checking'))",
                 ),
@@ -204,6 +245,7 @@ impl SessionForks {
                     inventory.into(),
                     index.into(),
                     plan.transfer_id.to_string().into(),
+                    previous.into(),
                 ]),
                 expected_row_count: Some(1),
             }])
@@ -311,81 +353,85 @@ impl SessionForks {
     ) -> Result<(RepoMountId, PreparedWorkspace), TransferError> {
         super::check_cancel(cancel)?;
         root.verify()?;
+        let saved = self.restore_checkpoint(root, plan).await?;
+        let installed = matches!(saved, Some(Checkpoint::Installed(_)));
         let prepare = || {
             let selected = root.descendant(&root.path().join("workspace"))?;
             selected.held()?;
             Ok::<_, TransferError>(WorkspacePayload::new(selected, cancel))
         };
-        if let (Some(project), Some(mount)) = (plan.project_id, plan.repo_mount_id) {
-            let selected = self
-                .creation
-                .read_session_mount(session, Some(project))
-                .await?
-                .filter(|selected| selected.id == mount)
-                .ok_or_else(changed)?;
-            let workspace = if plan.files.is_some() {
-                let payload = prepare()?;
-                files::mark(root, PREPARING, session).await?;
-                self.creator
-                    .prepare_transfer(session, project, mount, &payload, plan.transfer_id)
-                    .await?
-            } else {
-                let folder = self
+        let (mount, workspace) =
+            if let (Some(project), Some(mount)) = (plan.project_id, plan.repo_mount_id) {
+                let selected = self
                     .creation
-                    .workspaces
-                    .check_binding(mount, None)
-                    .await
-                    .map_err(SessionCreateError::from)?;
-                PreparedWorkspace {
-                    folder,
-                    place: selected.place,
-                    tree: None,
-                }
-            };
-            return Ok((mount, workspace));
-        }
-        let payload = prepare()?;
-        let chat = self
-            .transferred_chat(root, plan, session, &payload, false)
-            .await?;
-        Ok((
-            chat.repo_mount_id,
-            PreparedWorkspace {
-                folder: chat.path,
-                place: chat.place,
-                tree: None,
-            },
-        ))
-    }
-
-    async fn transferred_chat(
-        &self,
-        root: &StoredTree,
-        plan: &SessionTransferPlan,
-        session: SessionId,
-        payload: &WorkspacePayload,
-        abort: bool,
-    ) -> Result<sidekicks_workspace::managed::service::ManagedWorkspace, TransferError> {
-        let root = root.clone();
-        let mount = tokio::task::spawn_blocking(move || {
-            match files::read::<RepoMountId>(&root, PREPARING) {
-                Err(TransferError::File(error))
-                    if error.kind() == io::ErrorKind::NotFound && !abort =>
-                {
+                    .read_session_mount(session, Some(project))
+                    .await?
+                    .filter(|selected| selected.id == mount)
+                    .ok_or_else(changed)?;
+                let workspace = if plan.files.is_some() {
+                    let payload = prepare()?;
+                    files::mark(root, PREPARING, session).await?;
+                    self.creator
+                        .prepare_transfer(session, project, mount, &payload, plan.transfer_id)
+                        .await?
+                } else {
+                    let folder = self
+                        .creation
+                        .workspaces
+                        .check_binding(mount, None)
+                        .await
+                        .map_err(SessionCreateError::from)?;
+                    PreparedWorkspace {
+                        folder,
+                        place: selected.place,
+                        tree: None,
+                    }
+                };
+                (mount, workspace)
+            } else {
+                let payload = prepare()?;
+                let mount = if let Some(saved) = saved {
+                    saved.chat_mount()?
+                } else {
+                    // A reserved mount can outlive the whole private staging tree.
+                    // Record its identity and rollback inventory before registration.
                     let mount = new_repo_mount_id();
-                    files::write(&root, PREPARING, &mount)?;
-                    Ok(mount)
-                }
-                result => result,
-            }
-        })
-        .await
-        .map_err(io::Error::other)??;
-        Ok(self
-            .creation
-            .managed_workspaces
-            .transfer(session, mount, plan.chat_place.as_ref(), payload, abort)
-            .await?)
+                    self.save_checkpoint(root, plan, Checkpoint::ReservingChat(mount), false)
+                        .await?;
+                    let owner = root.clone();
+                    tokio::task::spawn_blocking(move || files::write(&owner, PREPARING, &mount))
+                        .await
+                        .map_err(io::Error::other)??;
+                    mount
+                };
+                let chat = self
+                    .creation
+                    .managed_workspaces
+                    .transfer(session, mount, plan.chat_place.as_ref(), &payload, false)
+                    .await?;
+                (
+                    chat.repo_mount_id,
+                    PreparedWorkspace {
+                        folder: chat.path,
+                        place: chat.place,
+                        tree: None,
+                    },
+                )
+            };
+        if !installed {
+            let owner = root.clone();
+            let records = tokio::task::spawn_blocking(move || checkpoint(&owner, None))
+                .await
+                .map_err(io::Error::other)??;
+            self.save_checkpoint(
+                root,
+                plan,
+                Checkpoint::Installed(records),
+                workspace.tree.is_some(),
+            )
+            .await?;
+        }
+        Ok((mount, workspace))
     }
 
     /// Roll back only the working files installed by the still-uncommitted operation.
@@ -398,17 +444,17 @@ impl SessionForks {
         if !plan.matches_destination(session) {
             return Err(changed());
         }
-        let verified = self.restore_checkpoint(root, plan).await?;
+        let saved = self.restore_checkpoint(root, plan).await?;
         if !files::marked(root, PREPARING).await? {
-            if (verified && (plan.project_id.is_none() || plan.files.is_some()))
+            if (saved.is_some() && (plan.project_id.is_none() || plan.files.is_some()))
                 || files::marked(root, transfer::WORKSPACE_RECEIPT).await?
             {
                 return Err(changed());
             }
             return Ok(());
         }
-        if verified {
-            // A completed preparation requires no source payload for rollback.
+        if saved.is_some() {
+            // A saved preparation requires no source payload for rollback.
             // Reconstruct just the saved listing and inventory, never working files.
             let id = plan.transfer_id;
             let owner = root.clone();
@@ -441,7 +487,10 @@ impl SessionForks {
                     .await?;
             }
         } else {
-            self.transferred_chat(root, plan, session, &payload, true)
+            let mount = saved.ok_or_else(changed)?.chat_mount()?;
+            self.creation
+                .managed_workspaces
+                .transfer(session, mount, plan.chat_place.as_ref(), &payload, true)
                 .await?;
         }
         Ok(())

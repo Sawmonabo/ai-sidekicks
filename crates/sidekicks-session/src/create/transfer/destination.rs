@@ -288,14 +288,9 @@ impl SessionForks {
             .await?;
         let _chat = (capture.shape == SessionShape::Chat)
             .then(|| ChatBeingCreated::enter(&self.creation.chats_being_created, session));
-        let checked = self.restore_checkpoint(root, plan).await?;
         let (mount, workspace) = self
             .destination_workspace(root, plan, session, cancel)
             .await?;
-        if !checked {
-            self.save_checkpoint(root, plan, workspace.tree.is_some())
-                .await?;
-        }
         if previous
             .as_ref()
             .is_some_and(|(place, _)| place != &workspace.place)

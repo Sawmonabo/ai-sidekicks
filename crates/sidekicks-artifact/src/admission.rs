@@ -21,23 +21,30 @@ use tokio_util::task::TaskTracker;
 use crate::ingest::limits::MAX_ACTIVE_INGEST_STREAMS;
 use crate::refusals::{ArtifactError, artifact_too_large_for_volume, ingest_capacity_exhausted};
 
-// Each open upload's room yet to write, shared with the guard that releases it.
-type OpenUploads = Arc<Mutex<Vec<Arc<AtomicU64>>>>;
-
 // Capture runs on blocking workers, including within the source's read snapshot.
 // Give those workers the remaining headroom of the most recent admission. A new
 // volume reading must also deduct every write that could have raced that reading.
 #[derive(Default)]
-struct Captures {
+struct Reservations {
+    uploads: Vec<Arc<AtomicU64>>,
+    transfers: u64,
     available: u64,
     pending: u64,
     since_read: u64,
     overlap: u64,
-    reserved: u64,
+}
+
+impl Reservations {
+    fn upload_bytes(&self) -> u64 {
+        self.uploads
+            .iter()
+            .map(|upload| upload.load(Ordering::Acquire))
+            .fold(0, u64::saturating_add)
+    }
 }
 
 struct CaptureWrite {
-    ledger: Arc<Mutex<Captures>>,
+    ledger: Arc<Mutex<Reservations>>,
     bytes: u64,
 }
 
@@ -54,8 +61,7 @@ pub struct UploadAdmission {
     pub(crate) spool_work: TaskTracker,
     read_volume_free_bytes: VolumeFreeBytesReader,
     ledger: KeyedLock<()>,
-    captures: Arc<Mutex<Captures>>,
-    open_uploads: OpenUploads,
+    reservations: Arc<Mutex<Reservations>>,
     transfers: Option<Arc<DatabaseReadPool>>,
     /// Where a test holds an admission between reading the open uploads and installing its own.
     #[cfg(test)]
@@ -66,7 +72,7 @@ pub struct UploadAdmission {
 /// it gives both back.
 pub(crate) struct AdmittedUpload {
     remaining_bytes: Arc<AtomicU64>,
-    open_uploads: OpenUploads,
+    reservations: Arc<Mutex<Reservations>>,
 }
 
 impl UploadAdmission {
@@ -78,8 +84,7 @@ impl UploadAdmission {
             spool_work: TaskTracker::new(),
             read_volume_free_bytes,
             ledger: KeyedLock::new(),
-            captures: Arc::default(),
-            open_uploads: Arc::default(),
+            reservations: Arc::default(),
             transfers: None,
             #[cfg(test)]
             pause: PausePoint::default(),
@@ -96,14 +101,14 @@ impl UploadAdmission {
     /// would spend another upload's room or the volume or reservation read failed.
     pub async fn reserve_transfer(&self, bytes: u64) -> Result<KeyHold<'_, ()>, ArtifactError> {
         let hold = self.ledger.acquire(()).await;
-        self.check_room(bytes, None, false).await?;
+        self.check_room(bytes, None, false).await?.transfers += bytes;
         Ok(hold)
     }
 
     /// Charge actual source bytes against unpromised room, without keeping the
     /// admission lock across a Git call, a provider read or an attachment copy.
     pub fn capture_space(&self) -> CaptureSpace {
-        let ledger = Arc::clone(&self.captures);
+        let ledger = Arc::clone(&self.reservations);
         let spool = self.spool.clone();
         let read_volume_free_bytes = self.read_volume_free_bytes;
         Arc::new(move |bytes| {
@@ -113,8 +118,12 @@ impl UploadAdmission {
             // only against fresh free space, and still cover every pending write.
             if bytes > space.available && space.overlap != 0 {
                 spool.verify()?;
+                // Read remaining promises first. An upload that finishes during
+                // the volume read can only make this estimate more conservative.
+                let uploads = space.upload_bytes();
                 let free = read_volume_free_bytes(spool.path())?
-                    .saturating_sub(space.reserved)
+                    .saturating_sub(uploads)
+                    .saturating_sub(space.transfers)
                     .saturating_sub(space.pending);
                 let reclaimed = free.saturating_sub(space.available).min(space.overlap);
                 space.available += reclaimed;
@@ -172,13 +181,14 @@ impl UploadAdmission {
         file_name: Option<&str>,
     ) -> Result<AdmittedUpload, ArtifactError> {
         let _ledger_hold = self.ledger.acquire(()).await;
-        self.check_room(declared_size_bytes, file_name, true)
-            .await?;
         let remaining_bytes = Arc::new(AtomicU64::new(declared_size_bytes));
-        lock_open_uploads(&self.open_uploads).push(Arc::clone(&remaining_bytes));
+        self.check_room(declared_size_bytes, file_name, true)
+            .await?
+            .uploads
+            .push(Arc::clone(&remaining_bytes));
         Ok(AdmittedUpload {
             remaining_bytes,
-            open_uploads: Arc::clone(&self.open_uploads),
+            reservations: Arc::clone(&self.reservations),
         })
     }
 
@@ -190,7 +200,7 @@ impl UploadAdmission {
         file_name: &str,
     ) -> Result<(), ArtifactError> {
         let _ledger_hold = self.ledger.acquire(()).await;
-        self.check_room(bytes, Some(file_name), false).await?;
+        let _space = self.check_room(bytes, Some(file_name), false).await?;
         upload.set_remaining_bytes(bytes);
         Ok(())
     }
@@ -203,33 +213,35 @@ impl UploadAdmission {
         chunk: &[u8],
     ) -> Result<(), ArtifactError> {
         let _ledger_hold = self.ledger.acquire(()).await;
-        self.check_room(chunk.len() as u64, None, false).await?;
+        let bytes = chunk.len() as u64;
+        self.check_room(bytes, None, false).await?.pending += bytes;
+        let _pending = CaptureWrite {
+            ledger: Arc::clone(&self.reservations),
+            bytes,
+        };
         spool.write_all(chunk).await?;
         spool.flush().await?;
         Ok(())
     }
 
+    // Install the new promise under this same guard. Otherwise a synchronous
+    // capture could refresh between charging the room and recording its owner.
     async fn check_room(
         &self,
         declared_size_bytes: u64,
         file_name: Option<&str>,
         is_new: bool,
-    ) -> Result<(), ArtifactError> {
+    ) -> Result<MutexGuard<'_, Reservations>, ArtifactError> {
         // A completed write reduces both free space and its reservation. Observe
         // reservations first so the same bytes never appear free on both sides.
-        let (open_count, reserved_bytes) = {
-            let open_uploads = lock_open_uploads(&self.open_uploads);
-            let reserved_bytes: u64 = open_uploads
-                .iter()
-                .map(|upload| upload.load(Ordering::Acquire))
-                .fold(0, u64::saturating_add);
-            (open_uploads.len(), reserved_bytes)
-        };
-        let reserved_bytes = reserved_bytes.saturating_add(self.transfer_reservations().await?);
-        let pending = {
-            let mut space = lock(&self.captures);
+        let transfers = self.transfer_reservations().await?;
+        let (reserved_bytes, pending) = {
+            let mut space = lock(&self.reservations);
             space.since_read = 0;
-            space.pending
+            (
+                space.upload_bytes().saturating_add(transfers),
+                space.pending,
+            )
         };
         let spool = self.spool.clone();
         let read_volume_free_bytes = self.read_volume_free_bytes;
@@ -240,13 +252,13 @@ impl UploadAdmission {
         .await??;
         #[cfg(test)]
         self.pause.pass().await;
-        let mut space = lock(&self.captures);
+        let mut space = lock(&self.reservations);
         let overlap = pending.saturating_add(space.since_read);
         let room = available_bytes.checked_sub(reserved_bytes.saturating_add(overlap));
         if declared_size_bytes > available_bytes {
             return Err(artifact_too_large_for_volume(file_name, available_bytes).into());
         }
-        if is_new && open_count >= MAX_ACTIVE_INGEST_STREAMS {
+        if is_new && space.uploads.len() >= MAX_ACTIVE_INGEST_STREAMS {
             return Err(ingest_capacity_exhausted().into());
         }
         let Some(remaining) = room.and_then(|free| free.checked_sub(declared_size_bytes)) else {
@@ -256,8 +268,8 @@ impl UploadAdmission {
         // previously admitted allowance.
         space.available = remaining;
         space.overlap = overlap;
-        space.reserved = reserved_bytes + declared_size_bytes;
-        Ok(())
+        space.transfers = transfers;
+        Ok(space)
     }
 
     /// Holds the ledger, so no admission runs until the hold drops: for a pass that must see the
@@ -293,14 +305,10 @@ impl AdmittedUpload {
 
 impl Drop for AdmittedUpload {
     fn drop(&mut self) {
-        lock_open_uploads(&self.open_uploads)
+        lock(&self.reservations)
+            .uploads
             .retain(|upload| !Arc::ptr_eq(upload, &self.remaining_bytes));
     }
-}
-
-fn lock_open_uploads(open_uploads: &OpenUploads) -> MutexGuard<'_, Vec<Arc<AtomicU64>>> {
-    // The list holds no invariant a panicking holder could break.
-    lock(open_uploads)
 }
 
 #[cfg(test)]

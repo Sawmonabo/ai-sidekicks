@@ -72,6 +72,27 @@ pub(super) async fn apply(
     abort: bool,
 ) -> Result<(), TransferError> {
     payload.check()?;
+    let chat = matches!(&action, Installation::Chat);
+    if abort && chat {
+        // Registration precedes inventory validation. A rejected payload cannot
+        // authorize cleanup, or prevent release of an unpublished reservation.
+        let owner = payload.clone();
+        let parent = target.parent().ok_or(TransferError::Invalid)?.to_owned();
+        let unpublished = tokio::task::spawn_blocking(move || {
+            owner.check()?;
+            let local = owner.path().parent().ok_or(TransferError::Invalid)?;
+            if files::open(local, Path::new(RECEIPT))?.is_some() {
+                return Ok::<_, TransferError>(false);
+            }
+            // With no receipt, only the private stage has authority to undo work.
+            stage::settle(&owner, &parent)?;
+            Ok(true)
+        })
+        .await??;
+        if unpublished {
+            return Ok(());
+        }
+    }
     let inventory = files::inventory(payload).await?;
     if inventory.head.is_none()
         && (inventory.execution.is_some()
@@ -81,7 +102,6 @@ pub(super) async fn apply(
     {
         return Err(TransferError::Invalid);
     }
-    let chat = matches!(&action, Installation::Chat);
     let inventory = if abort {
         inventory
     } else {
