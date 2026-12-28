@@ -4,15 +4,20 @@ use std::sync::LazyLock;
 
 use rusqlite::{Transaction, named_params};
 use sidekicks_contracts::event::envelope::EventEnvelope;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::messaging::SessionMessageUpdatedPayload;
 use sidekicks_store::events::session::read::{
     SELECTED_COLUMNS, SessionEventFilter, SessionEventReads, readable_event_sql,
 };
 use sidekicks_store::transcript::rejoin::stored_patch_part_sql;
 
-use super::{ANCHOR_EVENT_TYPES, ConversationAnchorsReadError, RECOVERY_EVENT_TYPES, SESSION_TOOL};
-use crate::messaging::paused_queue::delivery_metadata_sql;
+use super::{
+    ANCHOR_EVENT_TYPES, ConversationAnchorsReadError, RECOVERY_EVENT_TYPES, RecoveryPrefix,
+    SESSION_TOOL,
+};
+use crate::messaging::paused_queue::{delivery_metadata_sql, receiver_opening};
 
 // Session tool calls are not receipts. A receipt needs its route and state,
 // even if a large reminder or task result was stored inline on that event.
@@ -85,4 +90,27 @@ pub(super) fn visit(
         }
     }
     Ok(())
+}
+
+impl RecoveryPrefix {
+    /// The native record can precede repair of the local delivery state. A claim
+    /// identifies only an exact echo, never a delivery on its own.
+    pub(super) fn note_receiver(
+        &mut self,
+        reader: &Transaction<'_>,
+        message: &SessionMessageUpdatedPayload,
+        read_bound: i64,
+    ) -> rusqlite::Result<()> {
+        let Ok(id) = QueueItemId::new(&message.message_id) else {
+            return Ok(());
+        };
+        if let Some(address) = message.receiver_conversation {
+            self.received.addressed.insert((address, id));
+        } else if let Some((run, _)) = receiver_opening(reader, message, read_bound)?
+            && message.run_id.is_none_or(|owner| owner == run)
+        {
+            self.first_openings.entry(run).or_default().push(id);
+        }
+        Ok(())
+    }
 }

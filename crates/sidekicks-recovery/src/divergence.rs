@@ -36,6 +36,7 @@ use sidekicks_provider::driver::record_reading::{
 use sidekicks_provider::driver::session_control::{
     ProviderTurnAnswer, ResumedBinding, ResumedRunHalt,
 };
+use sidekicks_provider::driver::session_messages::conversation_reference;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_provider::runtime_binding::store::{RuntimeBinding, read_binding};
 use sidekicks_session::agent_tree::reattach::read_helpers_to_reattach;
@@ -49,16 +50,19 @@ use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::read::{LiveRun, RunStateReader, read_run_provider};
 use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions};
+use sidekicks_session::run::stored_leg::read_lead_binding_on;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::database::session_place::read_session_place;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
     SessionEventLinkage,
 };
 use sidekicks_store::events::session::read::{SessionEventReads, SessionLogReadError};
+use sidekicks_workspace::wsl::distribution_place;
 
 use crate::status::RecoveryStatusTracker;
 use outcome::Outcome;
@@ -345,6 +349,7 @@ impl RecoveryDecisions {
     // even when its parent's runtime binding carried it.
     async fn record_params(
         &self,
+        driver: &dyn ProviderDriver,
         run: ComparedRun<'_>,
         open: Option<&OpenQuestion>,
     ) -> Result<Option<LocalRecord>, RecoveryDecisionError> {
@@ -365,7 +370,8 @@ impl RecoveryDecisions {
             )
         });
         let status = Arc::clone(&self.status);
-        self.reads
+        let Some((mut local, opening)) = self
+            .reads
             .read(ReadLength::Long, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
                 let reader = &snapshot;
@@ -440,7 +446,7 @@ impl RecoveryDecisions {
                     }
                     Err(error) => return Err(error.into()),
                 };
-                Ok(Some(LocalRecord {
+                let mut local = LocalRecord {
                     provider: bound.provider,
                     params: ReadRecordParams {
                         session_id,
@@ -457,9 +463,42 @@ impl RecoveryDecisions {
                         None => record_guard(session_id, &leg, head),
                     },
                     helper,
-                }))
+                };
+                // An input admitted before the first conversation was opened
+                // can name only this run's current, independently selected lead leg.
+                let opening = if is_lead
+                    && leg.run_id == run_id
+                    && let Some(messages) = local.prefix.first_openings.remove(&run_id)
+                    && read_lead_binding_on(reader, &session_id, head + 1, None, true)?
+                        .is_some_and(|source| source.binding.as_ref() == Some(&leg))
+                {
+                    Some((leg, read_session_place(reader, &session_id)?, messages))
+                } else {
+                    None
+                };
+                Ok(Some((local, opening)))
             })
-            .await
+            .await?
+        else {
+            return Ok(None);
+        };
+        if let Some((leg, place, messages)) = opening
+            && let Some(native) = &leg.resume_handle
+            && let Some(home) = driver.conversation_home(&leg)
+        {
+            let address = conversation_reference(
+                &leg.provider_name,
+                distribution_place(place.as_ref()),
+                &home,
+                native,
+            );
+            let receipts = Arc::get_mut(&mut local.params.received)
+                .expect("only the local record holds receipts before comparison");
+            for id in messages {
+                receipts.addressed.insert((address, id));
+            }
+        }
+        Ok(Some(local))
     }
 
     async fn compare(
@@ -591,7 +630,7 @@ impl RecoveryDecisions {
             mut helper,
             guard,
         }) = self
-            .record_params(ComparedRun::Live(live), open.as_ref())
+            .record_params(driver, ComparedRun::Live(live), open.as_ref())
             .await?
         else {
             return Ok(false);

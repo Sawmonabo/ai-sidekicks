@@ -320,6 +320,8 @@ impl ActivePrompts {
 pub struct RecoveryPrefix {
     /// Hosted receipts and dispatches awaiting an exact native echo.
     pub received: MessageReceipts,
+    /// Inputs admitted before their conversation existed, by the run they opened.
+    pub first_openings: HashMap<RunId, Vec<QueueItemId>>,
     added_steps: u64,
     terminal_tip: Option<String>,
     imported: Vec<(RunId, SessionEventType, String)>,
@@ -604,26 +606,13 @@ pub fn read_conversation_anchors(
                 _ if attempts.contains(event.id.as_str()) => false,
                 _ => return Ok(()),
             };
-            // The native record can precede repair of the local delivery state.
-            // A claim identifies only an exact echo, never a delivery on its own.
-            let addressed = if !confirmed || message.run_id.is_none() {
-                let (Some(address), Ok(id)) = (
-                    message.receiver_conversation,
-                    QueueItemId::new(&message.message_id),
-                ) else {
-                    return Ok(());
-                };
-                Some((address, id))
-            } else {
-                None
-            };
             if message.run_id.is_none() {
                 if message.receiver_run_id.is_none() {
-                    prefix.received.addressed.extend(addressed);
+                    prefix.note_receiver(reader, &message, head + 1)?;
                 }
                 return Ok(());
             }
-            Some((message, addressed))
+            Some((message, confirmed))
         } else {
             None
         };
@@ -658,16 +647,16 @@ pub fn read_conversation_anchors(
         if outside_record {
             return Ok(());
         }
-        if let Some((message, addressed)) = receipt {
+        if let Some((message, confirmed)) = receipt {
             if message.run_id == Some(stamp.run_id)
                 && message
                     .receiver_run_id
                     .is_none_or(|owner| owner == stamp.run_id)
             {
-                if let Some(input) = addressed {
-                    prefix.received.addressed.insert(input);
-                } else {
+                if confirmed {
                     prefix.received.attributed.insert(message.message_id);
+                } else {
+                    prefix.note_receiver(reader, &message, head + 1)?;
                 }
             }
             return Ok(());

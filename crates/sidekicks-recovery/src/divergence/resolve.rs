@@ -21,6 +21,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::restore::SessionRestoreRequest;
 use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
 use sidekicks_session::checkpoints::store::restores::{
@@ -225,6 +226,22 @@ impl RunRecoveryAnswer<'_> {
         }
     }
 
+    async fn comparison_record(
+        &self,
+        providers: &ProviderRegistry,
+        run: ComparedRun<'_>,
+    ) -> Result<(Arc<dyn ProviderDriver>, LocalRecord), RecoveryDecisionError> {
+        let driver = providers
+            .lookup(&self.question.payload.provider)
+            .map_err(|error| RecoveryDecisionError::Provider(Box::new(error)))?;
+        let record = self
+            .service
+            .record_params(driver.as_ref(), run, Some(&self.question))
+            .await?
+            .ok_or(RecoveryDecisionError::Stale)?;
+        Ok((driver, record))
+    }
+
     fn settlement(&self) -> Result<RunWriteCompanions, RecoveryDecisionError> {
         let request = self.request();
         let mut write = RunWriteCompanions::default();
@@ -252,21 +269,17 @@ impl RunRecoveryAnswer<'_> {
         {
             return Err(RecoveryDecisionError::Stale);
         }
+        let (driver, record) = self
+            .comparison_record(providers, ComparedRun::Live(live))
+            .await?;
         let LocalRecord {
             provider,
             params,
             helper,
             prefix,
             guard,
-        } = self
-            .service
-            .record_params(ComparedRun::Live(live), Some(&self.question))
-            .await?
-            .ok_or(RecoveryDecisionError::Stale)?;
+        } = record;
         let mut target = helper.ok_or(RecoveryDecisionError::Stale)?;
-        let driver = providers
-            .lookup(&provider)
-            .map_err(|error| RecoveryDecisionError::Provider(Box::new(error)))?;
         let reading = driver.read_record_after(params.clone()).await?;
         let agreement =
             agreement_proof(&params, &target, &reading).ok_or(RecoveryDecisionError::Stale)?;
@@ -401,21 +414,17 @@ impl RunRecoveryAnswer<'_> {
         {
             return Err(RecoveryDecisionError::Stale);
         }
+        let (driver, record) = self
+            .comparison_record(providers, ComparedRun::Live(live))
+            .await?;
         let LocalRecord {
             provider,
             params,
             prefix,
             guard,
             helper,
-        } = self
-            .service
-            .record_params(ComparedRun::Live(live), Some(&self.question))
-            .await?
-            .ok_or(RecoveryDecisionError::Stale)?;
+        } = record;
         let owner = self.verified_owner(helper, cut).await?;
-        let driver = providers
-            .lookup(&provider)
-            .map_err(|error| RecoveryDecisionError::Provider(Box::new(error)))?;
         let reading = driver.read_record_after(params.clone()).await?;
         if agreement_proof(&params, &owner, &reading).as_ref() != Some(&cut.agreement) {
             return Err(RecoveryDecisionError::Stale);
@@ -541,20 +550,14 @@ impl RunRecoveryAnswer<'_> {
                 None if hand_over => ComparedRun::InterruptedLead(&self.question),
                 None => return Err(RecoveryDecisionError::Stale),
             };
+            let (driver, record) = self.comparison_record(providers, run).await?;
             let LocalRecord {
                 provider,
                 params,
                 prefix,
                 guard,
                 helper,
-            } = self
-                .service
-                .record_params(run, Some(&self.question))
-                .await?
-                .ok_or(RecoveryDecisionError::Stale)?;
-            let driver = providers
-                .lookup(&provider)
-                .map_err(|error| RecoveryDecisionError::Provider(Box::new(error)))?;
+            } = record;
             let outcome = self
                 .service
                 .compare(driver.as_ref(), &params, Some(&self.question), prefix)
