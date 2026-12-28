@@ -20,6 +20,9 @@ export type ArtifactReadCall = (
   request: ArtifactReadRequest,
 ) => Promise<DaemonReply<ArtifactReadResponse>>;
 
+/** A resolved version stays fixed even as its path gains more versions. */
+export type SelectedArtifact = Pick<ArtifactReadResponse, "manifest" | "versionNumber">;
+
 /** A window may end inside a character. The consumer chooses how to continue decoding it. */
 export interface ArtifactWindow {
   readonly reply: ArtifactReadResponse;
@@ -48,14 +51,28 @@ export interface ArtifactPage {
       };
 }
 
-/** Read one bounded range. After the first range, require the exact selected manifest. */
+/** Compare the resolved original, including who recorded it in a shared chat folder. */
+export function matchesSelectedArtifact(
+  reply: ArtifactReadResponse,
+  expected: SelectedArtifact,
+): boolean {
+  return (
+    reply.versionNumber === expected.versionNumber &&
+    reply.manifest.id === expected.manifest.id &&
+    reply.manifest.sessionId === expected.manifest.sessionId &&
+    reply.manifest.digest === expected.manifest.digest &&
+    reply.manifest.size === expected.manifest.size
+  );
+}
+
+/** Read one bounded range. A download already knows the selection at the first byte. */
 export async function readArtifactWindow(
   read: ArtifactReadCall,
   artifactId: ArtifactId,
   version: number | undefined,
   offset: number,
   length: number = ARTIFACT_CHUNK_MAX_BYTES,
-  expected?: Pick<ArtifactReadResponse, "manifest" | "versionNumber">,
+  expected?: SelectedArtifact,
 ): Promise<DaemonReply<ArtifactWindow>> {
   const result = await read({
     artifactId,
@@ -67,10 +84,7 @@ export async function readArtifactWindow(
   const bytes = reply.payload;
   if (
     (version !== undefined && reply.versionNumber !== version) ||
-    (expected !== undefined &&
-      (reply.manifest.id !== expected.manifest.id ||
-        reply.manifest.size !== expected.manifest.size ||
-        reply.versionNumber !== expected.versionNumber)) ||
+    (expected !== undefined && !matchesSelectedArtifact(reply, expected)) ||
     bytes?.length !== Math.min(reply.manifest.size - offset, length)
   ) {
     return unreadablePayload();

@@ -1,10 +1,10 @@
 import type { SaveDialogOptions, SaveDialogResult } from "#shared/preload-api.js";
-import type { ArtifactManifest } from "@ai-sidekicks/contracts/artifacts/manifest";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import { lastPathSegment } from "#renderer/lib/path-segment.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import { isSavedFolder } from "#renderer/lib/wire/artifact.js";
+import type { SelectedArtifact } from "#renderer/services/artifacts/payload-read.js";
 import { answerLost, callDaemon } from "#renderer/services/daemon/reply.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -14,15 +14,26 @@ import { InlineRefusal } from "../Refusal/InlineRefusal.js";
 export function SaveArtifact({
   bridge,
   sessionId,
-  manifest,
+  selected,
   name,
 }: {
   readonly bridge: PlatformBridge;
   readonly sessionId: string;
-  readonly manifest: ArtifactManifest;
+  readonly selected: SelectedArtifact;
   readonly name: string;
 }): React.JSX.Element | null {
-  const scope = useReadScope(bridge, JSON.stringify([sessionId, manifest.id]));
+  const { manifest, versionNumber } = selected;
+  const scope = useReadScope(
+    bridge,
+    JSON.stringify([
+      sessionId,
+      manifest.id,
+      manifest.sessionId,
+      versionNumber,
+      manifest.digest,
+      manifest.size,
+    ]),
+  );
   const { value, publish } = useSubjectScopedState<"idle" | "busy" | Refusal>(
     scope,
     undefined,
@@ -39,8 +50,13 @@ export function SaveArtifact({
     const suggestedName = lastPathSegment(typeof sourceName === "string" ? sourceName : name);
     if (bridge.files) {
       try {
-        if (sessionId !== manifest.sessionId) throw new Error("File changed.");
-        await bridge.files.saveArtifact(bridge, manifest, suggestedName, press.signal);
+        await bridge.files.saveArtifact(
+          bridge,
+          heldIdAsWireId(sessionId),
+          selected,
+          suggestedName,
+          press.signal,
+        );
         press.settle(() => publish("idle"));
       } catch {
         press.settle(() =>

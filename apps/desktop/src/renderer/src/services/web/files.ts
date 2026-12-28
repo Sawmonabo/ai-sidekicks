@@ -1,12 +1,17 @@
 // A browser owns its selected files and completed downloads for one machine view.
 // Only a session or an authorized page may take a pick. No filesystem path crosses the wire.
-import type { ArtifactManifest } from "@ai-sidekicks/contracts/artifacts/manifest";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import {
   PREVIEW_FILE_PART_MAX_BYTES,
   type PreviewScreencastSaveAcknowledgeRequest,
 } from "@ai-sidekicks/contracts/preview/methods";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
-import { readArtifactWindow } from "../artifacts/payload-read.js";
+import {
+  matchesSelectedArtifact,
+  readArtifactWindow,
+  type ArtifactReadCall,
+  type SelectedArtifact,
+} from "../artifacts/payload-read.js";
 import { callDaemon } from "../daemon/reply.js";
 import type { PlatformBridge } from "../platform/bridge.js";
 import { chooseFiles, chooseForPage } from "./files/choose.js";
@@ -26,7 +31,8 @@ export interface WebFiles {
   saveFile(save: PageSave, signal?: AbortSignal): Promise<void>;
   saveArtifact(
     bridge: PlatformBridge,
-    manifest: ArtifactManifest,
+    exportSessionId: SessionId,
+    selected: SelectedArtifact,
     name: string,
     signal: AbortSignal,
   ): Promise<void>;
@@ -85,32 +91,40 @@ export function createWebFiles(): WebFiles {
         reader.releaseLock();
       }
     },
-    async saveArtifact(bridge, manifest, name, signal) {
+    async saveArtifact(bridge, exportSessionId, selected, name, signal) {
       const owner = active(signal);
-      let version: number | undefined;
-      const { id, size } = manifest;
-      const read = async (offset: number): Promise<Uint8Array | undefined> => {
-        if (offset === size && version !== undefined) return undefined;
-        const result = await readArtifactWindow(
-          (request) => callDaemon(bridge, "artifact.read", request, { signal: owner }),
-          id,
-          version,
-          offset,
-          PREVIEW_FILE_PART_MAX_BYTES,
-        );
-        if (result.status === "refused") throw new RefusalError(result.refusal);
-        const { reply, bytes } = result.value;
-        if (
-          reply.manifest.id !== id ||
-          reply.manifest.sessionId !== manifest.sessionId ||
-          reply.manifest.digest !== manifest.digest ||
-          reply.manifest.size !== size
-        )
-          throw new Error("File changed.");
-        version = reply.versionNumber;
-        return size === 0 ? undefined : bytes;
-      };
-      await downloads.save({ name, size, next: read }, owner);
+      const {
+        manifest: { id: artifactId, size },
+        versionNumber: version,
+      } = selected;
+      const read: ArtifactReadCall = (request) =>
+        callDaemon(bridge, "artifact.read", { ...request, exportSessionId }, { signal: owner });
+      await downloads.save(
+        {
+          name,
+          size,
+          async next(offset) {
+            // Even an empty file needs a served range containing its zero bytes.
+            if (offset === size && size !== 0) return undefined;
+            const result = await readArtifactWindow(
+              read,
+              artifactId,
+              version,
+              offset,
+              PREVIEW_FILE_PART_MAX_BYTES,
+              selected,
+            );
+            if (result.status === "refused") throw new RefusalError(result.refusal);
+            return size === 0 ? undefined : result.value.bytes;
+          },
+          async confirm() {
+            const result = await read({ artifactId, version, payloadSelection: { kind: "none" } });
+            if (result.status === "refused") throw new RefusalError(result.refusal);
+            if (!matchesSelectedArtifact(result.value, selected)) throw new Error("File changed.");
+          },
+        },
+        owner,
+      );
     },
     close() {
       lifetime.abort();

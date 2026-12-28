@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use rusqlite::{Connection, OptionalExtension as _};
+use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::artifacts::operations::{ArtifactExportRequest, ArtifactExportResponse};
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{CopyAccess, HeldFolder, PathRules, file_mode_of, real_path};
 use sidekicks_session::directory::lookups::session_exists;
@@ -55,8 +57,9 @@ pub async fn export_artifact(
     let stop = cancellation.clone();
     let result = reads
         .read(ReadLength::Long, move |reader| {
-            let (hash, size) = original(reader, &request)?
-                .ok_or_else(|| artifact_not_found(request.artifact_id, None))?;
+            let original = || exportable_original(reader, request.session_id, request.artifact_id);
+            let (hash, size) =
+                original()?.ok_or_else(|| artifact_not_found(request.artifact_id, None))?;
             let destination = Path::new(request.file_path.as_str());
             publish(
                 destination,
@@ -70,9 +73,7 @@ pub async fn export_artifact(
                 || {
                     // No transaction spans the copy. Check the session and reference again after
                     // flushing, including a hand-off withdrawal or loss of a shared folder hold.
-                    if original(reader, &request).map_err(io::Error::other)?
-                        != Some((hash.clone(), size))
-                    {
+                    if original().map_err(io::Error::other)? != Some((hash.clone(), size)) {
                         return Err(io::ErrorKind::NotFound.into());
                     }
                     if stop.is_cancelled() {
@@ -92,19 +93,21 @@ pub async fn export_artifact(
     }
 }
 
-fn original(
+/// Resolve the original this viewing session can save on this machine or a linked device.
+pub(crate) fn exportable_original(
     reader: &Connection,
-    request: &ArtifactExportRequest,
+    session_id: SessionId,
+    artifact_id: ArtifactId,
 ) -> rusqlite::Result<Option<(ContentHash, u64)>> {
-    if !session_exists(reader, &request.session_id)? {
+    if !session_exists(reader, &session_id)? {
         return Ok(None);
     }
     reader
         .prepare_cached(&ORIGINAL_SQL)?
         .query_row(
             (
-                request.session_id.text().as_str(),
-                request.artifact_id.text().as_str(),
+                session_id.text().as_str(),
+                artifact_id.text().as_str(),
                 FOLDER_MEDIA_TYPE,
             ),
             |row| Ok((text_column(row, 0, ContentHash::from_stored)?, row.get(1)?)),

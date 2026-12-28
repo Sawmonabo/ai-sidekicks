@@ -120,6 +120,14 @@ pub struct ArtifactReadRequest {
     )]
     #[schemars(with = "SafeInt<1>")]
     pub version: Option<SafeInt<1>>,
+    /// For a download, require this session's export rights to this exact id and version.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionId")]
+    pub export_session_id: Option<SessionId>,
     /// How much of the payload to answer.
     pub payload_selection: ArtifactPayloadSelection,
 }

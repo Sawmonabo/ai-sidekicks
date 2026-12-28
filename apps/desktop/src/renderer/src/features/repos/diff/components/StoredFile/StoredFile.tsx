@@ -105,7 +105,7 @@ export function StoredFile({
             <SaveArtifact
               bridge={bridge}
               sessionId={session.sessionId}
-              manifest={file.manifest}
+              selected={{ manifest: file.manifest, versionNumber: file.number }}
               name={title ?? "file"}
             />
           )}

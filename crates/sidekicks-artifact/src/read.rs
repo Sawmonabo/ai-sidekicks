@@ -26,6 +26,7 @@ use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, safe_int_column, text_column,
 };
 
+use crate::export::exportable_original;
 use crate::manifest_write::{
     MANIFEST_COLUMN_COUNT, MANIFEST_COLUMNS, read_manifest, stored_workspace_path,
 };
@@ -93,9 +94,8 @@ struct StoredVersion {
     version_count: SafeInt<1>,
 }
 
-/// Reads `request`'s artifact and as much of its payload as it picks. Fails with
-/// `artifact.notFound` for an id the daemon does not hold or a version past the group's count, as
-/// the read fails, and as the payload's file read fails.
+/// Read one version and its selected bytes. An absent version or a download the viewing
+/// session can no longer claim returns `artifact.notFound`.
 pub async fn read_artifact(
     reads: &DatabaseReadPool,
     payloads: &PayloadStore,
@@ -105,8 +105,19 @@ pub async fn read_artifact(
     let version = request.version;
     let stored = reads
         .read(ReadLength::Short, move |connection| {
-            let mut stored = read_version(connection, artifact_id, version)?
-                .ok_or_else(|| ArtifactError::from(artifact_not_found(artifact_id, version)))?;
+            let unavailable = || ArtifactError::from(artifact_not_found(artifact_id, version));
+            let mut stored =
+                read_version(connection, artifact_id, version)?.ok_or_else(unavailable)?;
+            // A group alias can open another version in the viewer. A download can only
+            // continue with the exact manifest the viewer selected and still holds.
+            if let Some(session_id) = request.export_session_id
+                && (stored.manifest.id != artifact_id
+                    || Some(stored.version_number) != version
+                    || exportable_original(connection, session_id, artifact_id)?
+                        != Some((stored.content_hash.clone(), stored.manifest.size.get())))
+            {
+                return Err(unavailable());
+            }
             stored.pdf_preview = read_pdf_preview(connection, &stored.manifest.id)?;
             Ok::<_, ArtifactError>(stored)
         })

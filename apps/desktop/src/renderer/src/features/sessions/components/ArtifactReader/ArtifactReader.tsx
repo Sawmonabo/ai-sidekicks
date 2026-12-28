@@ -1,6 +1,5 @@
 import "./ArtifactReader.css";
 
-import type { ArtifactManifest } from "@ai-sidekicks/contracts/artifacts/manifest";
 import type { ArtifactPictureSize } from "@ai-sidekicks/contracts/artifacts/operations";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { readStoredPlan, type StoredPlan } from "#renderer/services/artifacts/plan.js";
@@ -15,6 +14,7 @@ import { usePlanDocument } from "#renderer/registries/screens/hooks/usePlanDocum
 import {
   readArtifactPage,
   type ArtifactReadCall,
+  type SelectedArtifact,
 } from "#renderer/services/artifacts/payload-read.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
@@ -68,7 +68,7 @@ type Contents =
   | StoredPlan
   | {
       readonly kind: "picture";
-      readonly manifest?: ArtifactManifest;
+      readonly selected?: SelectedArtifact;
       readonly bytes: Uint8Array;
       readonly before?: Uint8Array | undefined;
       readonly pageCount: number | undefined;
@@ -93,18 +93,19 @@ async function readContents(
   const result = await readArtifactPage(read, request.artifactId, 0, undefined);
   if (result.status === "refused") return result;
   const { body, reply } = result.value;
+  const { manifest, versionNumber } = reply;
   return {
     status: "served",
     value:
       body.kind === "picture"
         ? {
             kind: "picture",
-            manifest: reply.manifest,
+            selected: { manifest, versionNumber },
             bytes: body.bytes,
             naturalSize: reply.naturalSize,
             pageCount: reply.pdfPreview?.pageCount,
           }
-        : { kind: "unavailable", manifest: reply.manifest },
+        : { kind: "unavailable", manifest, versionNumber },
   };
 }
 
@@ -126,6 +127,8 @@ function ReaderDialog({ request, session, bridge, close }: DialogProps): React.J
     [bridge, request],
   );
   const { reply, retry } = useDaemonRead(read);
+  const stored = reply?.status === "served" ? reply.value : undefined;
+  const selected = stored?.kind === "picture" ? stored.selected : stored;
 
   return (
     <FileReaderDialog
@@ -160,11 +163,11 @@ function ReaderDialog({ request, session, bridge, close }: DialogProps): React.J
       ) : (
         <p>{request.plan ? NO_PREVIEW_LINE : request.name}</p>
       )}
-      {reply?.status === "served" && reply.value.manifest && !request.cover && (
+      {selected && !request.cover && (
         <SaveArtifact
           bridge={bridge}
           sessionId={request.sessionId}
-          manifest={reply.value.manifest}
+          selected={selected}
           name={request.plan ? request.name + ".md" : request.name}
         />
       )}

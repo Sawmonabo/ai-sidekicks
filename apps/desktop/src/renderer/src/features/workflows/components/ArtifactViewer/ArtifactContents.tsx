@@ -71,7 +71,7 @@ export function ArtifactContents(props: {
         <SaveArtifact
           bridge={bridge}
           sessionId={reply.manifest.sessionId}
-          manifest={reply.manifest}
+          selected={reply}
           name={props.label}
         />
       </p>

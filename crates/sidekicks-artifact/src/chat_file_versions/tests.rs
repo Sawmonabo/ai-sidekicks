@@ -553,6 +553,7 @@ async fn read(store: &ArtifactTestStore, id: &str, version: Option<u64>) -> Arti
         ArtifactReadRequest {
             artifact_id: ArtifactId::new(id).expect("a stored id reads"),
             version: version.and_then(SafeInt::new),
+            export_session_id: None,
             payload_selection: ArtifactPayloadSelection::Whole {},
         },
     )

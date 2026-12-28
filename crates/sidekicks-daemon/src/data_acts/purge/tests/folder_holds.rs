@@ -349,6 +349,7 @@ async fn read_version(
         ArtifactReadRequest {
             artifact_id: ArtifactId::new(manifest_id).expect("a stored id reads"),
             version: SafeInt::new(version),
+            export_session_id: None,
             payload_selection: ArtifactPayloadSelection::Whole {},
         },
     )

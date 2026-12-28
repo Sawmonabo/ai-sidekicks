@@ -52,6 +52,10 @@ export class Downloads {
         const complete = await file.getFile();
         signal.throwIfAborted();
         if (this.#closed || complete.size !== save.size) throw new Error("Incomplete download.");
+        if (save.confirm) {
+          await save.confirm();
+          signal.throwIfAborted();
+        }
         url = URL.createObjectURL(complete);
         const link = document.createElement("a");
         link.href = url;
@@ -103,6 +107,8 @@ interface Save {
   readonly size: number;
   /** Pull just one part from the channel. A missing part interrupts the save. */
   readonly next: (offset: number, signal: AbortSignal) => Promise<Uint8Array | undefined>;
+  /** A shared file can lose its viewing session's hold during the last write. */
+  readonly confirm?: () => Promise<void>;
 }
 
 async function receive(file: FileSystemFileHandle, save: Save, signal: AbortSignal): Promise<void> {
