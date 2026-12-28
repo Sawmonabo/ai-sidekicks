@@ -4,11 +4,13 @@
 // The service's sign-in to the hosted account, as the window and the command line see it: start one, hand it a pasted code, cancel it, follow the newest state, sign out, and delete the account.
 
 import type { SiteOrigin } from "../browser.js";
+import type { LinkAddress, LinkDigits } from "../device.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse } from "../jsonrpc/streaming.js";
 import type { EmptyPayload } from "../method-descriptor.js";
 import type { UserId } from "../session/id.js";
 import type { SignInAttemptCancelStatus, SignInCodeSubmitStatus } from "../sign-in-attempt.js";
+import type { TrustStatementHash } from "../trust-statement.js";
 
 /** Days a sign-in can go unused before its next trade signs the machine out. */
 export const UNUSED_SIGN_IN_DAYS = 90 as const;
@@ -98,6 +100,27 @@ export type AccountSignInResponse =
  */
 export type AccountSignInStep = "inBrowser" | "finishing";
 /**
+ * The public progress of a link. The service never publishes the link itself.
+ */
+export type AccountLinkProgress =
+  | {
+      step: "redeeming";
+    }
+  | {
+      step: "confirm";
+      /**
+       * The device that needs to confirm.
+       */
+      linkingName: string;
+      /**
+       * Compare these digits on both devices.
+       */
+      digits: LinkDigits;
+    }
+  | {
+      step: "finishing";
+    };
+/**
  * Why the relay signed this machine out, kept until the next sign-in. `unusedSignIn` is the
  * relay ending a sign-in no trade reached in 90 days, never the attempt's own expiry.
  */
@@ -121,6 +144,16 @@ export type AccountSignInFailureReason =
  */
 export type AccountSignInLastAttempt =
   | {
+      outcome: "linkExpired";
+    }
+  | {
+      outcome: "linkFailed";
+      /**
+       * Why the sign-in failed.
+       */
+      reason: AccountSignInFailureReason;
+    }
+  | {
       outcome: "failed";
       /**
        * Why.
@@ -131,7 +164,7 @@ export type AccountSignInLastAttempt =
       outcome: "expired";
     };
 /**
- * The newest sign-in state, never a queue of them: signed in, signing in, or signed out.
+ * The latest state of the account and its one sign-in or linking attempt.
  */
 export type AccountSignInState =
   | {
@@ -146,9 +179,25 @@ export type AccountSignInState =
        */
       userId: UserId;
       /**
-       * The name the account supplied at sign-in.
+       * The last name verified with the signed-in account.
        */
       displayName: string;
+    }
+  | {
+      state: "linking";
+      /**
+       * The HTTPS origin for this attempt or the saved origin, null when neither exists.
+       * The service saves a proposed origin only after the first successful sign-in.
+       */
+      relayOrigin: SiteOrigin | null;
+      /**
+       * The same attempt id used for cancellation in a browser sign-in.
+       */
+      attemptId: AccountSignInAttemptId;
+      /**
+       * Where the link stands.
+       */
+      progress: AccountLinkProgress;
     }
   | {
       state: "signingIn";
@@ -215,6 +264,15 @@ export interface AccountSignInRequest {
   relayAddress?: string;
 }
 /**
+ * A link pasted into the local console. The fragment stays on this computer.
+ */
+export interface AccountSignInLinkRequest {
+  /**
+   * The link supplied by a signed-in device.
+   */
+  link: LinkAddress;
+}
+/**
  * Hands a pasted code to the attempt waiting for it. `Debug` prints only a marker for the code.
  */
 export interface AccountSignInCodeSubmitRequest {
@@ -254,6 +312,72 @@ export interface AccountSignInAttemptCancelResponse {
    */
   status: SignInAttemptCancelStatus;
 }
+/**
+ * The hosted account selected before confirmation. Only the local service checks this pair.
+ */
+export interface AccountSelection {
+  /**
+   * The issuer where the selected account is registered.
+   */
+  expectedRelayOrigin: SiteOrigin;
+  /**
+   * The selected account at that issuer.
+   */
+  expectedUserId: UserId;
+}
+/**
+ * The facts shown for one active passkey. The credential itself stays in the service.
+ */
+export interface AccountPasskey {
+  /**
+   * The exact signed addition, even if a removed credential id is later reused.
+   */
+  addition: TrustStatementHash;
+  /**
+   * The platform recorded when the passkey joined.
+   */
+  platform: string;
+  /**
+   * When the addition was signed.
+   */
+  addedAt: WireInstant;
+  /**
+   * The name at revocation of a device that signed this addition.
+   */
+  revokedDevice?: string;
+}
+/**
+ * The signed-in account's active passkeys at one verified chain head.
+ */
+export interface AccountPasskeyListResponse {
+  /**
+   * The head against which the person can confirm removal.
+   */
+  head: TrustStatementHash;
+  /**
+   * Active passkeys in addition order.
+   */
+  passkeys: AccountPasskey[];
+}
+/**
+ * Remove the exact addition the person confirmed, with the same last-passkey warning.
+ */
+export interface AccountPasskeyRemoveRequest {
+  /**
+   * The confirmed user at the original issuer.
+   */
+  account: AccountSelection;
+  /**
+   * The head at confirmation.
+   */
+  head: TrustStatementHash;
+  /**
+   * The confirmed addition, never a credential or private key.
+   */
+  addition: TrustStatementHash;
+}
+
+export { validateAccountSelection } from "../checks/account/sign-in.js";
 
 /** The methods of {@link ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS}, each with its kind. */
 export interface AccountSignInMethodDescriptors {
@@ -261,31 +385,64 @@ export interface AccountSignInMethodDescriptors {
     readonly method: "account.signIn";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
+  readonly "account.signIn.link": {
+    readonly method: "account.signIn.link";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "account.signInCode.submit": {
     readonly method: "account.signInCode.submit";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "account.signInAttempt.cancel": {
     readonly method: "account.signInAttempt.cancel";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "account.signIn.subscribe": {
     readonly method: "account.signIn.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
+  readonly "account.passkey.list": {
+    readonly method: "account.passkey.list";
+    readonly procedureType: "query";
+    readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
+  readonly "account.passkey.remove": {
+    readonly method: "account.passkey.remove";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "account.signOut": {
     readonly method: "account.signOut";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "account.delete": {
     readonly method: "account.delete";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS}. */
@@ -293,6 +450,10 @@ export interface AccountSignInMethodTypes {
   readonly "account.signIn": {
     readonly params: AccountSignInRequest;
     readonly result: AccountSignInResponse;
+  };
+  readonly "account.signIn.link": {
+    readonly params: AccountSignInLinkRequest;
+    readonly result: EmptyPayload;
   };
   readonly "account.signInCode.submit": {
     readonly params: AccountSignInCodeSubmitRequest;
@@ -307,8 +468,16 @@ export interface AccountSignInMethodTypes {
     readonly result: SubscribeAcknowledgmentResponse;
     readonly emission: AccountSignInState;
   };
+  readonly "account.passkey.list": {
+    readonly params: AccountSelection;
+    readonly result: AccountPasskeyListResponse;
+  };
+  readonly "account.passkey.remove": {
+    readonly params: AccountPasskeyRemoveRequest;
+    readonly result: EmptyPayload;
+  };
   readonly "account.signOut": { readonly params: EmptyPayload; readonly result: EmptyPayload };
-  readonly "account.delete": { readonly params: EmptyPayload; readonly result: EmptyPayload };
+  readonly "account.delete": { readonly params: AccountSelection; readonly result: EmptyPayload };
 }
 /** The service's sign-in to the hosted account, its sign-out and the account's deletion. */
 export const ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS: AccountSignInMethodDescriptors =
@@ -317,30 +486,63 @@ export const ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS: AccountSignInMethodDescriptors 
       method: "account.signIn",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
+    }),
+    "account.signIn.link": /* @__PURE__ */ Object.freeze({
+      method: "account.signIn.link",
+      procedureType: "mutation",
+      mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "account.signInCode.submit": /* @__PURE__ */ Object.freeze({
       method: "account.signInCode.submit",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "account.signInAttempt.cancel": /* @__PURE__ */ Object.freeze({
       method: "account.signInAttempt.cancel",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "account.signIn.subscribe": /* @__PURE__ */ Object.freeze({
       method: "account.signIn.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
+    }),
+    "account.passkey.list": /* @__PURE__ */ Object.freeze({
+      method: "account.passkey.list",
+      procedureType: "query",
+      mutating: false,
+      keyed: false,
+      takesCallSlot: true,
+    }),
+    "account.passkey.remove": /* @__PURE__ */ Object.freeze({
+      method: "account.passkey.remove",
+      procedureType: "mutation",
+      mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "account.signOut": /* @__PURE__ */ Object.freeze({
       method: "account.signOut",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "account.delete": /* @__PURE__ */ Object.freeze({
       method: "account.delete",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

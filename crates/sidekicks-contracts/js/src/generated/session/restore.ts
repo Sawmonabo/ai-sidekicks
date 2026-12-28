@@ -8,13 +8,28 @@ import type {
   AttachmentReferenceList,
   MessageAttachmentSummary,
 } from "../artifacts/attachment-reference.js";
-import type { CommandId } from "../command.js";
+import type { CommandOutputId, CommandPartyId } from "../command.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { ToolCallId } from "../provider/tool-call.js";
 import type { Sha256Hex } from "../release-manifest.js";
+import type { AgentRunRecoveryPreviewRequest, RunRecoveryUndo } from "../run/control.js";
 import type { RunId } from "../run/id.js";
-import type { QueueItemId, QueuedSkillPick } from "../run/queue.js";
+import type { QueueItemId, QueuedSkillPick, SessionMention } from "../run/queue.js";
 import type { EventCursor, SessionId } from "./id.js";
+
+/** The explanation beside each file left in place by a fork or restore. */
+export const SESSION_RESTORE_SKIP_LABELS = {
+  alsoChanged: "also changed by another session",
+  branchMovedByCommand: "a Git command moved the branch",
+  changedSinceCapture: "changed since capture or couldn’t be verified",
+  directoryMoved: "folder moved",
+  hardLink: "hard link",
+  noPlaceOnVolume: "no storage location outside the checkout on this volume",
+  notARegularFile: "not a regular file",
+  symbolicLink: "symbolic link",
+  tooLarge: "too large to keep",
+  unmerged: "unresolved merge conflict",
+} as const;
 
 /**
  * The daemon-minted id of one of a session's snapshots. Opaque to every client.
@@ -100,9 +115,9 @@ export type SessionRestoreUncoveredWork =
        */
       path: string;
       /**
-       * The file change item or tool call that wrote it.
+       * The file change item or tool call, when the provider supplied an ID.
        */
-      toolCallId: ToolCallId;
+      toolCallId?: ToolCallId;
     }
   | {
       kind: "turn";
@@ -131,10 +146,11 @@ export type SessionRestoreUncoveredWork =
       kind: "unrecordedCommand";
     };
 /**
- * What an undo, or an edit and resend, reports, split on `outcome`: a finished undo with what
- * was asked, what went back and the daemon's reason for every asked-for part that did not, an
- * edit and resend whose undo applied and whose send failed, or an undo that moved nothing because
- * more runs after its point than the person agreed to stop.
+ * Once the service takes an edit, only the service can send it or return it to the draft.
+ */
+export type SessionRestoreResendState = "returned" | "sent";
+/**
+ * The combined result of a restore and any resend, or a request for further consent.
  */
 export type SessionRestoreOutcome =
   | {
@@ -156,24 +172,17 @@ export type SessionRestoreOutcome =
        */
       restored: SessionRestoredScope;
       /**
-       * What the files part did, present exactly when the files went back.
+       * What the files part did, including verified replacements and skipped paths.
        */
       files?: SessionRestoreFileOutcome;
       /**
        * The daemon's reason for each asked-for part that did not go back.
        */
       failures?: SessionRestoreFailures;
-    }
-  | {
-      outcome: "resendUnapplied";
       /**
-       * The refusal of the edited send.
+       * Where the submitted edit went. Absent if the service never took it.
        */
-      code: string;
-      /**
-       * The send's reason.
-       */
-      reason: string;
+      resend?: SessionRestoreResendState;
     }
   | {
       outcome: "restartRequired";
@@ -192,6 +201,45 @@ export type SessionRestoreOutcome =
        * What the undo would stop now.
        */
       stops: SessionRestoreStops;
+    };
+/**
+ * Identify the original undo without answering a question or submitting work again.
+ */
+export type SessionRestoreReceiptRequest =
+  | {
+      kind: "restore";
+      /**
+       * The exact request, including its original idempotency key.
+       */
+      request: SessionRestoreRequest;
+    }
+  | {
+      kind: "recovery";
+      /**
+       * The original run and question, even after the question closes.
+       */
+      question: AgentRunRecoveryPreviewRequest;
+      /**
+       * The consent that accompanied this answer.
+       */
+      undo: RunRecoveryUndo;
+    };
+/**
+ * A read of the original request after losing its reply. Only the service resumes work.
+ */
+export type SessionRestoreReceiptResponse =
+  | {
+      kind: "absent";
+    }
+  | {
+      kind: "pending";
+    }
+  | {
+      kind: "finished";
+      /**
+       * The saved outcome, including any unresolved failures.
+       */
+      result: SessionRestoreOutcome;
     };
 
 /**
@@ -262,14 +310,14 @@ export interface SessionRestoreAlsoChanged {
  */
 export interface SessionRestoreStops {
   /**
-   * The running commands.
+   * One live output ID per command the person agreed to stop.
    */
-  commandIds: CommandId[];
+  commandOutputIds: CommandOutputId[];
   /**
    * The commands whose wrapper started after the point and whose command the provider has not
-   * named yet, each by its wrapper's process id.
+   * named yet, each by its wrapper's admission.
    */
-  unnamedCommandWrappers: number[];
+  unnamedCommandWrappers: CommandPartyId[];
   /**
    * The running agents.
    */
@@ -375,6 +423,14 @@ export interface SessionRestorePreviewResponse {
  */
 export interface SessionRestoreResend {
   /**
+   * The exact session names and identities chosen with these words.
+   */
+  mentions?: SessionMention[];
+  /**
+   * Relative paths picked in the text, for display only.
+   */
+  fileMentions?: string[];
+  /**
    * The edited message's words; blank only where `attachments` holds a file.
    */
   content: string;
@@ -453,7 +509,7 @@ export interface SessionRestoreFailure {
   reason: string;
 }
 /**
- * The daemon's reason for each asked-for part that did not go back.
+ * The daemon's unresolved reasons, including a partial file restore and a failed resend.
  */
 export interface SessionRestoreFailures {
   /**
@@ -461,9 +517,13 @@ export interface SessionRestoreFailures {
    */
   conversation?: SessionRestoreFailure;
   /**
-   * Why the files did not go back.
+   * Why some or all files did not go back, even when a file outcome is present.
    */
   files?: SessionRestoreFailure;
+  /**
+   * Why the edited message could not be sent after a cut.
+   */
+  resend?: SessionRestoreFailure;
 }
 /**
  * What the files part of an undo actually did: the files it put back, the lines across them, and
@@ -514,6 +574,7 @@ export {
   validateSessionRestoreFileOutcome,
   validateSessionRestoreOutcome,
   validateSessionRestoreResend,
+  validateSessionRestoreResendState,
   validateSessionRestoreScope,
   validateSessionRestoreSkipReason,
   validateSessionRestoreSkippedFile,
@@ -529,16 +590,29 @@ export interface SessionRestoreMethodDescriptors {
     readonly method: "session.restore.preview";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.restore": {
     readonly method: "session.restore";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
+  };
+  readonly "session.restore.receipt": {
+    readonly method: "session.restore.receipt";
+    readonly procedureType: "query";
+    readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.snapshot.list": {
     readonly method: "session.snapshot.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link SESSION_RESTORE_METHOD_DESCRIPTORS}. */
@@ -550,6 +624,10 @@ export interface SessionRestoreMethodTypes {
   readonly "session.restore": {
     readonly params: SessionRestoreRequest;
     readonly result: SessionRestoreOutcome;
+  };
+  readonly "session.restore.receipt": {
+    readonly params: SessionRestoreReceiptRequest;
+    readonly result: SessionRestoreReceiptResponse;
   };
   readonly "session.snapshot.list": {
     readonly params: SessionSnapshotListRequest;
@@ -563,15 +641,28 @@ export const SESSION_RESTORE_METHOD_DESCRIPTORS: SessionRestoreMethodDescriptors
       method: "session.restore.preview",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.restore": /* @__PURE__ */ Object.freeze({
       method: "session.restore",
       procedureType: "mutation",
       mutating: true,
+      keyed: true,
+      takesCallSlot: true,
+    }),
+    "session.restore.receipt": /* @__PURE__ */ Object.freeze({
+      method: "session.restore.receipt",
+      procedureType: "query",
+      mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.snapshot.list": /* @__PURE__ */ Object.freeze({
       method: "session.snapshot.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

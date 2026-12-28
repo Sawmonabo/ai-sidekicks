@@ -11,9 +11,16 @@ import type { ExecutionPosture } from "../provider/driver/capabilities.js";
 import type { RecoveryCondition } from "../provider/driver/recovery.js";
 import type { ProviderId } from "../provider/id.js";
 import type { ToolCallId } from "../provider/tool-call.js";
+import type { Sha256Hex } from "../release-manifest.js";
 import type { RunSafetyBufferingUpdatedPayload } from "../session/controls/events.js";
 import type { EventCursor, SessionId } from "../session/id.js";
 import type { SessionMessageState } from "../session/messaging.js";
+import type {
+  SessionRestoreOutcome,
+  SessionRestorePreviewResponse,
+  SessionRestoreStops,
+  SessionRestoreTarget,
+} from "../session/restore.js";
 import type {
   AgentChildRunInterruptRequest,
   AgentChildRunInterruptResponse,
@@ -39,21 +46,19 @@ import type {
   AgentQueueItemListResponse,
   AgentQueueItemReorderRequest,
   AgentQueueItemSubscribeRequest,
+  QueueItemId,
   RunQueueStreamFrame,
 } from "./queue.js";
 import type { RunState } from "./state.js";
+import type { SubagentId } from "./subagent.js";
 
-/**
- * The code of a move the run's current state does not allow, such as a second or late answer
- * to a choice the run already settled.
- */
+/** The control's run is gone. */
+export const AGENT_RUN_NOT_FOUND_CODE = "agent.run.notFound" as const;
+
+/** A move the run's current state disallows, such as answering a settled choice. */
 export const AGENT_RUN_INVALID_TRANSITION_CODE = "agent.run.invalidTransition" as const;
 
-/**
- * The code of an `agent.run.pause` or `agent.run.resume` whose `expectedRunVersion` is not
- * the run's current version, older or newer; nothing is written and the run is left as it
- * was.
- */
+/** A pause or resume with a mismatched run version leaves the run unchanged. */
 export const AGENT_RUN_VERSION_STALE_CODE = "agent.run.versionStale" as const;
 
 /**
@@ -720,7 +725,7 @@ export type RunStateChangeEvent =
 export type RunStateStreamEvent =
   | RunStateChangeEvent
   | AgentRunRolledBackEvent
-  | AgentRunRecoveryRequestedPayload
+  | RunRecoveryPrompt
   | AgentRunRecoveryResolvedPayload
   | RunSafetyBufferingUpdatedPayload
   | RunSessionSend;
@@ -762,6 +767,21 @@ export type RunRecoveryQuestion =
       cutBeforeCursor?: EventCursor;
     }
   | {
+      kind: "terminalChanged";
+      /**
+       * The provider's last surviving entry on the original conversation.
+       */
+      terminalTip: string;
+      /**
+       * Fingerprint of the record and the compared desktop position.
+       */
+      revision: string;
+      /**
+       * New terminal turns on that branch.
+       */
+      terminalTurns: number;
+    }
+  | {
       kind: "daemonAhead";
       /**
        * How many turns are missing from the provider's context.
@@ -775,6 +795,49 @@ export type RunRecoveryQuestion =
  * conversation with the hand-over brief.
  */
 export type RunRecoveryChoice = "keepProvider" | "undoToAgreed" | "continueProvider" | "handOver";
+/**
+ * A decision can settle a run, return a composed undo or require fresh consent.
+ */
+export type AgentRunRecoveryResolveResponse =
+  | {
+      kind: "resolved";
+      /**
+       * The run after settlement.
+       */
+      run: AgentRunControlResponse;
+    }
+  | {
+      kind: "previewChanged";
+      /**
+       * The current review of the same question.
+       */
+      review: AgentRunRecoveryPreviewResponse;
+    }
+  | {
+      kind: "undo";
+      /**
+       * The ordinary restore result, including any returned draft.
+       */
+      result: SessionRestoreOutcome;
+    };
+/**
+ * Look up the exact request with its original recipient and method.
+ */
+export type AgentQueueItemReceiptRequest =
+  | {
+      kind: "message";
+      /**
+       * The unexpanded send.
+       */
+      request: AgentQueueItemCreateRequest;
+    }
+  | {
+      kind: "steer";
+      /**
+       * The original steer.
+       */
+      request: AgentChildRunSteerRequest;
+    };
 
 /**
  * A run rewound to an earlier run position, carried on `agent.run.subscribe`, and the stored
@@ -888,6 +951,10 @@ export interface AgentRunControlResponse {
    * Its run version now.
    */
   runVersion: number;
+  /**
+   * Only on resume, when the provider withdrew the held call before it could be released.
+   */
+  holdLost?: true;
 }
 /**
  * The question a resumed run is waiting for a person to answer.
@@ -898,13 +965,21 @@ export interface AgentRunRecoveryRequestedPayload {
    */
   sessionId: SessionId;
   /**
-   * The halted run.
+   * The halted run or the completed run holding the original binding.
    */
   runId: RunId;
   /**
    * The provider whose record differs.
    */
   provider: ProviderId;
+  /**
+   * The affected native conversation, absent on the lead.
+   */
+  subagentId?: SubagentId;
+  /**
+   * Why the provider cannot remove just the extra work.
+   */
+  undoUnavailable?: string;
   /**
    * Which record is ahead and where.
    */
@@ -932,6 +1007,71 @@ export interface AgentRunRecoveryStepsUnseenPayload {
   fromSequence: number;
 }
 /**
+ * A question delivered on the run stream, including after reconnect. Its event id
+ * stays the same when a current-state replay carries the newest stream cursor.
+ */
+export interface RunRecoveryPrompt {
+  /**
+   * Original request event.
+   */
+  questionId: string;
+  /**
+   * The exact stored question.
+   */
+  recovery: AgentRunRecoveryRequestedPayload;
+  /**
+   * An interrupted undo or hand-over can only retry that action.
+   */
+  interrupted: boolean;
+}
+/**
+ * Read the effects of undoing to the point held by this question.
+ */
+export interface AgentRunRecoveryPreviewRequest {
+  /**
+   * The run whose history diverged.
+   */
+  runId: RunId;
+  /**
+   * Original request event.
+   */
+  questionId: string;
+}
+/**
+ * What the question would undo now, with the revision the person can accept.
+ */
+export interface AgentRunRecoveryPreviewResponse {
+  /**
+   * The agreed position selected by the service.
+   */
+  target: SessionRestoreTarget;
+  /**
+   * The same effects and stops as an ordinary undo to that position.
+   */
+  preview: SessionRestorePreviewResponse;
+  /**
+   * Digest of the request event id, position and entire preview.
+   */
+  previewDigest: Sha256Hex;
+}
+/**
+ * Consent to exactly one reviewed undo, with shared files left out by default.
+ */
+export interface RunRecoveryUndo {
+  /**
+   * Covers the reviewed file comparisons and the work that would stop.
+   */
+  previewDigest: Sha256Hex;
+  /**
+   * The person opted in to restoring other sessions' changes in that preview.
+   */
+  includeAlsoChanged: boolean;
+  /**
+   * When a restart was offered, the full set of stops the person agreed to.
+   */
+  restartStops?: SessionRestoreStops;
+}
+/**
  * Answers the recovery question a restart left a run halted on (`agent.run.recovery.resolve`).
  */
 export interface AgentRunRecoveryResolveRequest {
@@ -940,9 +1080,21 @@ export interface AgentRunRecoveryResolveRequest {
    */
   runId: RunId;
   /**
+   * The event the person answered, unchanged by a reconnect.
+   */
+  questionId: string;
+  /**
+   * A terminal answer addresses only the reviewed pair of histories.
+   */
+  revision?: string;
+  /**
    * The person's answer.
    */
   choice: RunRecoveryChoice;
+  /**
+   * Required only when the person chose to undo.
+   */
+  undo?: RunRecoveryUndo;
 }
 /**
  * The payload of `agent.run.recovery.resolved`: which choice settled the question.
@@ -962,8 +1114,33 @@ export interface AgentRunRecoveryResolvedPayload {
   choice: RunRecoveryChoice;
 }
 /**
- * The payload of `agent.run.recoverySteps.added`: after a restart, `count` steps from the
- * provider's own record that only read were added to the transcript as the provider recorded them.
+ * A historical boundary and the native counts reported for imported messages.
+ * It has no proven billing identity and never enters live pricing.
+ */
+export interface TerminalHistory {
+  /**
+   * Last imported position on the original conversation.
+   */
+  tip: string;
+  /**
+   * Uncached input tokens, when known.
+   */
+  input?: number;
+  /**
+   * Input read from cache tokens, when known.
+   */
+  cacheRead?: number;
+  /**
+   * Input written to cache tokens, when known.
+   */
+  cacheWrite?: number;
+  /**
+   * Output tokens, when known.
+   */
+  output?: number;
+}
+/**
+ * Steps recovered after restart or complete historical turns added on return from a terminal.
  */
 export interface AgentRunRecoveryStepsAddedPayload {
   /**
@@ -975,7 +1152,11 @@ export interface AgentRunRecoveryStepsAddedPayload {
    */
   runId: RunId;
   /**
-   * How many steps were added, at least one.
+   * Optional boundary of the historical turns committed in this import.
+   */
+  terminal?: TerminalHistory;
+  /**
+   * The number of recovered steps or terminal turns.
    */
   count: number;
   /**
@@ -998,6 +1179,15 @@ export interface AgentRunSubscribeRequest {
    */
   afterCursor?: EventCursor;
 }
+/**
+ * The original queue or addressed delivery id, absent only when no send was accepted.
+ */
+export interface AgentQueueItemReceiptResponse {
+  /**
+   * A failed read or a mismatched request refuses the query instead of reporting absence.
+   */
+  queueItemId: QueueItemId | null;
+}
 
 export {
   validateAgentRunRecoveryRequestedPayload,
@@ -1008,9 +1198,11 @@ export {
   validateProcessExit,
   validateRunFailureCategory,
   validateRunRecoveryChoice,
+  validateRunRecoveryPrompt,
   validateRunRecoveryQuestion,
   validateRunStateChangeEvent,
   validateStopTrigger,
+  validateTerminalHistory,
 } from "../checks/run/control.js";
 
 /** The methods of {@link RUN_CONTROL_METHOD_DESCRIPTORS}, each with its kind. */
@@ -1019,81 +1211,127 @@ export interface RunControlMethodDescriptors {
     readonly method: "agent.queueItem.create";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
+  };
+  readonly "agent.queueItem.receipt": {
+    readonly method: "agent.queueItem.receipt";
+    readonly procedureType: "query";
+    readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.queueItem.list": {
     readonly method: "agent.queueItem.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.queueItem.cancel": {
     readonly method: "agent.queueItem.cancel";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.queueItem.reorder": {
     readonly method: "agent.queueItem.reorder";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.queueItem.subscribe": {
     readonly method: "agent.queueItem.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.run.intervene": {
     readonly method: "agent.run.intervene";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "agent.run.pause": {
     readonly method: "agent.run.pause";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.run.resume": {
     readonly method: "agent.run.resume";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.run.subscribe": {
     readonly method: "agent.run.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.childRun.steer": {
     readonly method: "agent.childRun.steer";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "agent.childRun.interrupt": {
     readonly method: "agent.childRun.interrupt";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "agent.childRun.paused.update": {
     readonly method: "agent.childRun.paused.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.childRun.stopAll": {
     readonly method: "agent.childRun.stopAll";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
+  readonly "agent.run.recovery.preview": {
+    readonly method: "agent.run.recovery.preview";
+    readonly procedureType: "query";
+    readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.run.recovery.resolve": {
     readonly method: "agent.run.recovery.resolve";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.run.refusalChoice.resolve": {
     readonly method: "agent.run.refusalChoice.resolve";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.run.usageCreditsChoice.resolve": {
     readonly method: "agent.run.usageCreditsChoice.resolve";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link RUN_CONTROL_METHOD_DESCRIPTORS}. */
@@ -1101,6 +1339,10 @@ export interface RunControlMethodTypes {
   readonly "agent.queueItem.create": {
     readonly params: AgentQueueItemCreateRequest;
     readonly result: AgentQueueItemCreateResponse;
+  };
+  readonly "agent.queueItem.receipt": {
+    readonly params: AgentQueueItemReceiptRequest;
+    readonly result: AgentQueueItemReceiptResponse;
   };
   readonly "agent.queueItem.list": {
     readonly params: AgentQueueItemListRequest;
@@ -1152,9 +1394,13 @@ export interface RunControlMethodTypes {
     readonly params: AgentChildRunStopAllRequest;
     readonly result: AgentChildRunStopAllResponse;
   };
+  readonly "agent.run.recovery.preview": {
+    readonly params: AgentRunRecoveryPreviewRequest;
+    readonly result: AgentRunRecoveryPreviewResponse;
+  };
   readonly "agent.run.recovery.resolve": {
     readonly params: AgentRunRecoveryResolveRequest;
-    readonly result: AgentRunControlResponse;
+    readonly result: AgentRunRecoveryResolveResponse;
   };
   readonly "agent.run.refusalChoice.resolve": {
     readonly params: AgentRunRefusalChoiceResolveRequest;
@@ -1175,80 +1421,126 @@ export const RUN_CONTROL_METHOD_DESCRIPTORS: RunControlMethodDescriptors =
       method: "agent.queueItem.create",
       procedureType: "mutation",
       mutating: true,
+      keyed: true,
+      takesCallSlot: true,
+    }),
+    "agent.queueItem.receipt": /* @__PURE__ */ Object.freeze({
+      method: "agent.queueItem.receipt",
+      procedureType: "query",
+      mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "agent.queueItem.list": /* @__PURE__ */ Object.freeze({
       method: "agent.queueItem.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "agent.queueItem.cancel": /* @__PURE__ */ Object.freeze({
       method: "agent.queueItem.cancel",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "agent.queueItem.reorder": /* @__PURE__ */ Object.freeze({
       method: "agent.queueItem.reorder",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "agent.queueItem.subscribe": /* @__PURE__ */ Object.freeze({
       method: "agent.queueItem.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "agent.run.intervene": /* @__PURE__ */ Object.freeze({
       method: "agent.run.intervene",
       procedureType: "mutation",
       mutating: true,
+      keyed: true,
+      takesCallSlot: true,
     }),
     "agent.run.pause": /* @__PURE__ */ Object.freeze({
       method: "agent.run.pause",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "agent.run.resume": /* @__PURE__ */ Object.freeze({
       method: "agent.run.resume",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "agent.run.subscribe": /* @__PURE__ */ Object.freeze({
       method: "agent.run.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "agent.childRun.steer": /* @__PURE__ */ Object.freeze({
       method: "agent.childRun.steer",
       procedureType: "mutation",
       mutating: true,
+      keyed: true,
+      takesCallSlot: true,
     }),
     "agent.childRun.interrupt": /* @__PURE__ */ Object.freeze({
       method: "agent.childRun.interrupt",
       procedureType: "mutation",
       mutating: true,
+      keyed: true,
+      takesCallSlot: true,
     }),
     "agent.childRun.paused.update": /* @__PURE__ */ Object.freeze({
       method: "agent.childRun.paused.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "agent.childRun.stopAll": /* @__PURE__ */ Object.freeze({
       method: "agent.childRun.stopAll",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
+    }),
+    "agent.run.recovery.preview": /* @__PURE__ */ Object.freeze({
+      method: "agent.run.recovery.preview",
+      procedureType: "query",
+      mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "agent.run.recovery.resolve": /* @__PURE__ */ Object.freeze({
       method: "agent.run.recovery.resolve",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "agent.run.refusalChoice.resolve": /* @__PURE__ */ Object.freeze({
       method: "agent.run.refusalChoice.resolve",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "agent.run.usageCreditsChoice.resolve": /* @__PURE__ */ Object.freeze({
       method: "agent.run.usageCreditsChoice.resolve",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

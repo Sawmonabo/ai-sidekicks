@@ -9,6 +9,9 @@ import type { RunId } from "./id.js";
 import type { QueueItemId } from "./queue.js";
 import type { RunState } from "./state.js";
 
+/** The handle no longer names a child of this run. */
+export const AGENT_CHILD_RUN_NOT_FOUND_CODE = "agent.childRun.notFound" as const;
+
 /**
  * The refusal of a child control: the child has ended or the provider refused the act. A
  * handle that names no child of the run is `agent.childRun.notFound`, and a hold lost before
@@ -68,6 +71,10 @@ export type ChildStopOutcome =
        */
       child: AgentTreeMember;
       /**
+       * Only failures need a run to match the failure to the live tree.
+       */
+      childRunId?: never;
+      /**
        * The state the stop left the child in.
        */
       state: ChildStoppedState;
@@ -82,6 +89,10 @@ export type ChildStopOutcome =
        * The child.
        */
       child: AgentTreeMember;
+      /**
+       * Only failures need a run to match the failure to the live tree.
+       */
+      childRunId?: never;
       /**
        * Only a stopped child carries the state the stop left it in.
        */
@@ -98,14 +109,22 @@ export type ChildStopOutcome =
        */
       child: AgentTreeMember;
       /**
+       * The exact run the stop targeted, even if the child has since resumed.
+       */
+      childRunId: RunId;
+      /**
        * Only a stopped child carries the state the stop left it in.
        */
       state?: never;
       /**
-       * The daemon's reason.
+       * Only a known refusal code or an unspecified stop failure.
        */
       reason: string;
     };
+/**
+ * A failure affecting the child list as a whole, separate from each attempted stop.
+ */
+export type ChildStopFailure = "targetsChanged" | "unavailable" | "recordingFailed";
 /**
  * Why a child control was refused.
  */
@@ -150,6 +169,10 @@ export interface AgentChildRunInterruptRequest {
    */
   targetRunId: RunId;
   /**
+   * The child's own run when the control was offered. A handle may outlive it.
+   */
+  childRunId: RunId;
+  /**
    * The child.
    */
   childHandle: ChildHandle;
@@ -179,6 +202,10 @@ export interface AgentChildRunInterruptResponse {
    * Where it stands.
    */
   state: RunState;
+  /**
+   * The child finished before this request could act, including any `deliverFirst`.
+   */
+  alreadyEnded?: boolean;
 }
 /**
  * Pauses one child (`paused: true`) or continues it (`paused: false`)
@@ -190,6 +217,10 @@ export interface AgentChildRunPausedUpdateRequest {
    * The run the child belongs to.
    */
   targetRunId: RunId;
+  /**
+   * The child's own run when the control was offered.
+   */
+  childRunId: RunId;
   /**
    * The child.
    */
@@ -217,6 +248,10 @@ export interface AgentChildRunStopAllRequest {
    * Interrupt the lead and each session directly exchanging messages with it as well.
    */
   interruptEverything: boolean;
+  /**
+   * The exact stop targets confirmed in the list, empty for Interrupt everything.
+   */
+  confirmedRuns: RunId[];
 }
 /**
  * A session reached by Interrupt everything, with the reason its stop failed, if any.
@@ -239,6 +274,10 @@ export interface AgentChildRunStopAllResponse {
    * One row per child.
    */
   children: ChildStopOutcome[];
+  /**
+   * Failure across the list does not erase any individual results.
+   */
+  childrenFailure?: ChildStopFailure;
   /**
    * Lead and peer results, empty for a stop limited to children.
    */

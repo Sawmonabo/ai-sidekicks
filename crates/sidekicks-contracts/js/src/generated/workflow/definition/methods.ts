@@ -11,7 +11,10 @@ import type { SessionId } from "../../session/id.js";
 import type { TagList } from "../../tag.js";
 import type { WorkflowRunId } from "../run/id.js";
 import type { WorkflowRunStatus } from "../run/status.js";
+import type { WorkflowMissedFire } from "../run/trigger.js";
 import type {
+  NewWorkflowDraft,
+  SavedWorkflowDraft,
   WorkflowBackgroundBrowser,
   WorkflowBackgroundBrowserUpdateRequest,
   WorkflowBackgroundBrowserUpdateResponse,
@@ -32,6 +35,8 @@ import type {
   WorkflowProviderUpdateRequest,
   WorkflowProviderUpdateResponse,
   WorkflowTagsUpdateRequest,
+  WorkflowWebhookLastFire,
+  WorkflowWebhookListenerReadRequest,
   WorkflowWebhookListenerReadResponse,
   WorkflowWebhookTokenRotateRequest,
   WorkflowWebhookTokenRotateResponse,
@@ -55,7 +60,7 @@ import type {
 } from "./versions.js";
 
 /**
- * A workflow control whose result is a single notice in the conversation.
+ * A workflow control whose refusal returns to the initiating composer.
  */
 export type WorkflowCommand =
   | {
@@ -99,6 +104,15 @@ export type WorkflowCommand =
       workflowRunId: WorkflowRunId;
     };
 /**
+ * The reason a schedule command could not apply its trigger change.
+ */
+export type WorkflowScheduleRefusalReason =
+  | "missingTrigger"
+  | "invalidInterval"
+  | "missingTimeZone"
+  | "invalidSchedule"
+  | "savedButNotApplied";
+/**
  * Where a create comes from, tagged on `kind`: a Save of the editor's new workflow, which clears
  * the new-workflow draft in the same write; a file import; or a Duplicate of a saved version.
  */
@@ -117,14 +131,9 @@ export type WorkflowCreateOrigin =
       copiedVersionId: WorkflowVersionId;
     };
 /**
- * What a webhook fire came to: a run started, skipped because a run was still going, waiting to
- * run once the going run finishes, or refused for a token that did not match.
- */
-export type WorkflowWebhookFireOutcome = "started" | "skipped" | "waiting" | "tokenMismatch";
-/**
- * The `workflow.definition.read` result, its tags riding the document. The webhook token is never
- * read back, only its hash is kept, so the reply carries the token's dates and the last fire's
- * outcome, a last use only beside the token's creation.
+ * The `workflow.definition.read` result. Only the latest version includes live pins and tags.
+ * Older documents retain their saved name and layout. Only the token's hash is kept, so the
+ * reply carries its dates and the last fire's outcome, never the token itself.
  */
 export type WorkflowDefinitionReadResponse =
   | WorkflowDefinitionReadWithWebhookToken
@@ -142,11 +151,11 @@ export type WorkflowDefinitionListCursor = string & {
 export type WorkflowBuilderSave = "draft" | "retryPackages";
 
 /**
- * A control the person pressed from a session, with its outcome recorded there.
+ * A control pressed from a session. Only an accepted command posts a notice.
  */
 export interface WorkflowCommandExecuteRequest {
   /**
-   * The session to receive the outcome.
+   * The session to receive the confirmation.
    */
   sessionId: SessionId;
   /**
@@ -168,6 +177,10 @@ export interface WorkflowDefinitionCreateRequest {
    * Where the create comes from.
    */
   origin: WorkflowCreateOrigin;
+  /**
+   * For a new workflow, the exact draft to clear. Omitting it requires no draft.
+   */
+  expectedDraft?: NewWorkflowDraft;
 }
 /**
  * The `workflow.definition.create` result: the new definition and its first version, with what a
@@ -215,21 +228,7 @@ export interface WorkflowDefinitionReadRequest {
   version?: number;
 }
 /**
- * The last call to a workflow's webhook address and what became of it.
- */
-export interface WorkflowWebhookLastFire {
-  /**
-   * When the call came.
-   */
-  at: WireInstant;
-  /**
-   * What became of it.
-   */
-  outcome: WorkflowWebhookFireOutcome;
-}
-/**
- * A definition read of a workflow that holds a webhook token: when it was made, and when a
- * call last presented it.
+ * The latest saved webhook has a token. The read carries its dates.
  */
 export interface WorkflowDefinitionReadWithWebhookToken {
   /**
@@ -237,7 +236,7 @@ export interface WorkflowDefinitionReadWithWebhookToken {
    */
   id: WorkflowDefinitionId;
   /**
-   * Its name.
+   * Its name in this version.
    */
   name: string;
   /**
@@ -280,7 +279,7 @@ export interface WorkflowDefinitionReadWithWebhookToken {
    */
   createdAt: WireInstant;
   /**
-   * The last call to the workflow's webhook address and what became of it.
+   * The latest saved webhook's last call. Absent on historical versions.
    */
   webhookLastFire?: WorkflowWebhookLastFire;
   /**
@@ -293,13 +292,12 @@ export interface WorkflowDefinitionReadWithWebhookToken {
    */
   webhookTokenCreatedAt: WireInstant;
   /**
-   * When a call last presented the token; absent until one has.
+   * The last authentication with this token. Absent until its first use.
    */
   webhookTokenLastUsedAt?: WireInstant;
 }
 /**
- * A definition read of a workflow that holds no webhook token, so no call to its address is
- * taken.
+ * A historical version or a current workflow without a webhook token.
  */
 export interface WorkflowDefinitionReadWithoutWebhookToken {
   /**
@@ -307,7 +305,7 @@ export interface WorkflowDefinitionReadWithoutWebhookToken {
    */
   id: WorkflowDefinitionId;
   /**
-   * Its name.
+   * Its name in this version.
    */
   name: string;
   /**
@@ -350,7 +348,7 @@ export interface WorkflowDefinitionReadWithoutWebhookToken {
    */
   createdAt: WireInstant;
   /**
-   * The last call to the workflow's webhook address and what became of it.
+   * The latest saved webhook's last call. Absent on historical versions.
    */
   webhookLastFire?: WorkflowWebhookLastFire;
   /**
@@ -359,11 +357,11 @@ export interface WorkflowDefinitionReadWithoutWebhookToken {
    */
   deletedAt?: WireInstant;
   /**
-   * Never present: there is no token.
+   * Absent on this read.
    */
   webhookTokenCreatedAt?: never;
   /**
-   * Never present: there is no token.
+   * Absent on this read.
    */
   webhookTokenLastUsedAt?: never;
 }
@@ -462,13 +460,25 @@ export interface WorkflowDefinitionSummary {
    */
   triggerKind: WorkflowNodeKindId;
   /**
-   * The last run; absent where the workflow never ran, which is no failure.
+   * The chat trigger's literal argument hint for name completion.
+   */
+  argumentHint?: string;
+  /**
+   * The most recently started run, absent where the workflow never ran.
    */
   lastRun?: WorkflowDefinitionLastRun;
+  /**
+   * Whether the most recently finished run failed. False if no run has finished.
+   */
+  lastTerminalRunFailed: boolean;
   /**
    * The schedule; absent where the workflow declares none.
    */
   schedule?: WorkflowDefinitionSchedule;
+  /**
+   * How the schedule handled the last occurrence missed while the service was down.
+   */
+  lastMissedFire?: WorkflowMissedFire;
   /**
    * The last fire the trigger's overlap choice skipped.
    */
@@ -533,6 +543,10 @@ export interface WorkflowDefinitionUpdateRequest {
    * Absent when supplying a complete document with a replacement pin map.
    */
   builderSave?: WorkflowBuilderSave;
+  /**
+   * For a builder save, the exact draft held. Omitting it requires no draft.
+   */
+  expectedDraft?: SavedWorkflowDraft;
   /**
    * On a Restore, the older version the document repeats.
    */
@@ -661,116 +675,162 @@ export interface WorkflowDefinitionMethodDescriptors {
     readonly method: "workflow.definition.create";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.definition.read": {
     readonly method: "workflow.definition.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.definition.list": {
     readonly method: "workflow.definition.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.version.read": {
     readonly method: "workflow.version.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.version.list": {
     readonly method: "workflow.version.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.definition.update": {
     readonly method: "workflow.definition.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.definition.delete": {
     readonly method: "workflow.definition.delete";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.definition.export": {
     readonly method: "workflow.definition.export";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.definition.import": {
     readonly method: "workflow.definition.import";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.command.execute": {
     readonly method: "workflow.command.execute";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.enabled.update": {
     readonly method: "workflow.enabled.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.layout.update": {
     readonly method: "workflow.layout.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.tags.update": {
     readonly method: "workflow.tags.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.permissionLevel.update": {
     readonly method: "workflow.permissionLevel.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.backgroundBrowser.update": {
     readonly method: "workflow.backgroundBrowser.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.provider.update": {
     readonly method: "workflow.provider.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.pinData.update": {
     readonly method: "workflow.pinData.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.draft.update": {
     readonly method: "workflow.draft.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.draft.read": {
     readonly method: "workflow.draft.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.expression.preview": {
     readonly method: "workflow.expression.preview";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.version.diff.read": {
     readonly method: "workflow.version.diff.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.webhookToken.rotate": {
     readonly method: "workflow.webhookToken.rotate";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.webhookListener.read": {
     readonly method: "workflow.webhookListener.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link WORKFLOW_DEFINITION_METHOD_DESCRIPTORS}. */
@@ -864,7 +924,7 @@ export interface WorkflowDefinitionMethodTypes {
     readonly result: WorkflowWebhookTokenRotateResponse;
   };
   readonly "workflow.webhookListener.read": {
-    readonly params: EmptyPayload;
+    readonly params: WorkflowWebhookListenerReadRequest;
     readonly result: WorkflowWebhookListenerReadResponse;
   };
 }
@@ -879,115 +939,161 @@ export const WORKFLOW_DEFINITION_METHOD_DESCRIPTORS: WorkflowDefinitionMethodDes
       method: "workflow.definition.create",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.definition.read": /* @__PURE__ */ Object.freeze({
       method: "workflow.definition.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.definition.list": /* @__PURE__ */ Object.freeze({
       method: "workflow.definition.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.version.read": /* @__PURE__ */ Object.freeze({
       method: "workflow.version.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.version.list": /* @__PURE__ */ Object.freeze({
       method: "workflow.version.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.definition.update": /* @__PURE__ */ Object.freeze({
       method: "workflow.definition.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.definition.delete": /* @__PURE__ */ Object.freeze({
       method: "workflow.definition.delete",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.definition.export": /* @__PURE__ */ Object.freeze({
       method: "workflow.definition.export",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.definition.import": /* @__PURE__ */ Object.freeze({
       method: "workflow.definition.import",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.command.execute": /* @__PURE__ */ Object.freeze({
       method: "workflow.command.execute",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.enabled.update": /* @__PURE__ */ Object.freeze({
       method: "workflow.enabled.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.layout.update": /* @__PURE__ */ Object.freeze({
       method: "workflow.layout.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.tags.update": /* @__PURE__ */ Object.freeze({
       method: "workflow.tags.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.permissionLevel.update": /* @__PURE__ */ Object.freeze({
       method: "workflow.permissionLevel.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.backgroundBrowser.update": /* @__PURE__ */ Object.freeze({
       method: "workflow.backgroundBrowser.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.provider.update": /* @__PURE__ */ Object.freeze({
       method: "workflow.provider.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.pinData.update": /* @__PURE__ */ Object.freeze({
       method: "workflow.pinData.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.draft.update": /* @__PURE__ */ Object.freeze({
       method: "workflow.draft.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.draft.read": /* @__PURE__ */ Object.freeze({
       method: "workflow.draft.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.expression.preview": /* @__PURE__ */ Object.freeze({
       method: "workflow.expression.preview",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.version.diff.read": /* @__PURE__ */ Object.freeze({
       method: "workflow.version.diff.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.webhookToken.rotate": /* @__PURE__ */ Object.freeze({
       method: "workflow.webhookToken.rotate",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.webhookListener.read": /* @__PURE__ */ Object.freeze({
       method: "workflow.webhookListener.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

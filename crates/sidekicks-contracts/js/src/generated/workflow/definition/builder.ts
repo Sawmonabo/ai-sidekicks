@@ -12,8 +12,12 @@ import type {
   WorkflowDraftDocument,
   WorkflowLayout,
   WorkflowNodeId,
+  WorkflowVersionId,
 } from "./document.js";
 import type { WorkflowPinnedItem } from "./item.js";
+
+/** A create or rotation whose saved webhook or token has changed. */
+export const WORKFLOW_WEBHOOK_TOKEN_STALE_CODE = "workflow.webhookToken.stale" as const;
 
 /**
  * Wire members a reply-logging transport redacts before writing a record: the webhook token a
@@ -47,9 +51,26 @@ export type WorkflowExpressionPreviewResponse =
   | WorkflowExpressionResolved
   | WorkflowExpressionUnresolved;
 /**
- * Whether the webhook listener listens.
+ * The identity of one issued webhook token. It carries no authority or secret.
  */
-export type WorkflowWebhookListenerState = "listening" | "portTaken";
+export type WorkflowWebhookGenerationId = string & {
+  readonly __brand: "WorkflowWebhookGenerationId";
+};
+/**
+ * What became of a call to the webhook, including refusals before a run could start.
+ */
+export type WorkflowWebhookFireOutcome =
+  | "started"
+  | "skipped"
+  | "waiting"
+  | "tokenMismatch"
+  | "disabled"
+  | "invalidBody"
+  | "refused";
+/**
+ * Outcome of binding the configured webhook port on loopback.
+ */
+export type WorkflowWebhookListenerState = "listening" | "portTaken" | "unavailable";
 
 /**
  * The `workflow.enabled.update` input: arm or disarm every trigger of one workflow. A trigger that
@@ -245,6 +266,10 @@ export interface WorkflowPinDataUpdateResponse {
    * Whether it is pinned.
    */
   pinned: boolean;
+  /**
+   * When this write removed a local override from the held draft.
+   */
+  draftUpdatedAt?: WireInstant;
 }
 /**
  * A saved workflow's draft as `workflow.draft.update` sends it.
@@ -266,6 +291,11 @@ export interface SavedWorkflowDraftUpdateRequest {
    * The unsaved document. Its pins are local edits layered over the definition's pins.
    */
   document: WorkflowDraftDocument;
+  /**
+   * During recovery, replace only this draft (or none for `null`) while
+   * `basedOnVersionNumber` is current. Omitted for ordinary edits.
+   */
+  expectedDraft?: SavedWorkflowDraft | null;
 }
 /**
  * The new workflow's draft as `workflow.draft.update` sends it.
@@ -287,6 +317,10 @@ export interface NewWorkflowDraftUpdateRequest {
    * The whole unsaved document.
    */
   document: WorkflowDraftDocument;
+  /**
+   * A new workflow has no saved version to recover against.
+   */
+  expectedDraft?: never;
 }
 /**
  * When the daemon stored the draft.
@@ -435,6 +469,14 @@ export interface WorkflowWebhookTokenRotateRequest {
    * The workflow.
    */
   definitionId: WorkflowDefinitionId;
+  /**
+   * The saved webhook version the person saw.
+   */
+  workflowVersionId: WorkflowVersionId;
+  /**
+   * The generation shown in the inspector. Omit only when creating the first token.
+   */
+  expectedGenerationId?: WorkflowWebhookGenerationId;
 }
 /**
  * The `workflow.webhookToken.rotate` result: the new token, shown once. Only its hash is kept, so
@@ -446,6 +488,10 @@ export interface WorkflowWebhookTokenRotateResponse {
    */
   definitionId: WorkflowDefinitionId;
   /**
+   * Identifies this generation even when the wall clock goes backwards.
+   */
+  generationId: WorkflowWebhookGenerationId;
+  /**
    * The token.
    */
   token: string;
@@ -453,6 +499,66 @@ export interface WorkflowWebhookTokenRotateResponse {
    * When it was made.
    */
   createdAt: WireInstant;
+}
+/**
+ * The last call to a workflow's webhook address and what became of it.
+ */
+export interface WorkflowWebhookLastFire {
+  /**
+   * The original occurrence time, retained when a waiting call starts or is refused.
+   */
+  at: WireInstant;
+  /**
+   * What became of it.
+   */
+  outcome: WorkflowWebhookFireOutcome;
+}
+/**
+ * The listener's own status in Settings, plus a saved webhook's activity in the inspector.
+ */
+export interface WorkflowWebhookListenerReadRequest {
+  /**
+   * The saved workflow shown in the inspector. Settings omits this.
+   */
+  definitionId?: WorkflowDefinitionId;
+}
+/**
+ * The dates of the current token. Its value never appears in a read.
+ */
+export interface WorkflowWebhookDates {
+  /**
+   * The generation these dates describe.
+   */
+  generationId: WorkflowWebhookGenerationId;
+  /**
+   * When this token was issued.
+   */
+  createdAt: WireInstant;
+  /**
+   * Absent until a request authenticates with this token. Rotation resets it.
+   */
+  lastUsedAt?: WireInstant;
+}
+/**
+ * What the inspector may read without loading the entire workflow document.
+ */
+export interface WorkflowWebhookActivity {
+  /**
+   * The workflow.
+   */
+  definitionId: WorkflowDefinitionId;
+  /**
+   * Its current saved version.
+   */
+  workflowVersionId: WorkflowVersionId;
+  /**
+   * Absent before the first token is created.
+   */
+  dates?: WorkflowWebhookDates;
+  /**
+   * The latest call, including a refusal before any token existed.
+   */
+  lastFire?: WorkflowWebhookLastFire;
 }
 /**
  * The `workflow.webhookListener.read` result: the one loopback port the listener binds, and
@@ -467,4 +573,8 @@ export interface WorkflowWebhookListenerReadResponse {
    * Whether it listens.
    */
   state: WorkflowWebhookListenerState;
+  /**
+   * Present only for a request naming a saved webhook.
+   */
+  activity?: WorkflowWebhookActivity;
 }

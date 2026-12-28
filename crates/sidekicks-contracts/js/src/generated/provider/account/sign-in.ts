@@ -5,7 +5,7 @@
 
 import type { WireInstant } from "../../internal/wire-scalars.js";
 import type { KeychainRefusalCause } from "../../keychain.js";
-import type { SignInAttemptCancelStatus, SignInCodeSubmitStatus } from "../../sign-in-attempt.js";
+import type { SignInCodeSubmitStatus } from "../../sign-in-attempt.js";
 import type { ProviderId } from "../id.js";
 import type {
   BillingMode,
@@ -13,6 +13,7 @@ import type {
   ProviderAccount,
   ProviderAccountHealthState,
   ProviderAccountId,
+  ProviderSignInOutcome,
 } from "./record.js";
 
 /** The longest provider verification address, carried verbatim. */
@@ -169,6 +170,26 @@ export type ProviderAccountSignInRequest =
        */
       arm?: ProviderSignInArm;
     };
+/**
+ * The broker's answer to Stop, including the outcome when the provider finished first.
+ */
+export type ProviderAccountSignInAttemptCancelResponse =
+  | {
+      status: "canceled";
+    }
+  | {
+      status: "settling";
+    }
+  | {
+      status: "completed";
+      /**
+       * The same outcome carried by the completion notification.
+       */
+      outcome: ProviderSignInOutcome;
+    }
+  | {
+      status: "notFound";
+    };
 
 /**
  * The registered, or token-replaced, account.
@@ -251,15 +272,6 @@ export interface ProviderAccountSignInAttemptCancelRequest {
    * The attempt.
    */
   attemptId: string;
-}
-/**
- * How the cancel ended.
- */
-export interface ProviderAccountSignInAttemptCancelResponse {
-  /**
-   * The outcome.
-   */
-  status: SignInAttemptCancelStatus;
 }
 /**
  * Sends the code a Claude Code sign-in page shows to the sign-in waiting for it, after

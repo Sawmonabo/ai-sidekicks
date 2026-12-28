@@ -128,13 +128,10 @@ import type {
   SessionRenamedPayload,
 } from "../session/events.js";
 import type { SessionGoalClearedPayload, SessionGoalUpdatedPayload } from "../session/goal.js";
-import type {
-  SessionExchangeEndedPayload,
-  SessionMessageUpdatedPayload,
-} from "../session/messaging.js";
+import type { SessionExchangeEndedPayload } from "../session/messaging.js";
 import type { SessionDamagedEventsSkippedPayload } from "../session/recovery.js";
 import type { SessionRestoreCompletedPayload } from "../session/restore.js";
-import type { SessionToolUpdatedPayload } from "../session/tool.js";
+import type { SessionToolUpdate } from "../session/tool.js";
 import type { TerminalControlChangedPayload } from "../terminal.js";
 import type {
   WorkflowTriggerArmedPayload,
@@ -181,6 +178,7 @@ import type {
 import type {
   SessionBranchChangedPayload,
   SessionSweptToCheckoutPayload,
+  WorktreeBoundPayload,
   WorktreeCreatedPayload,
   WorktreeRetiredPayload,
 } from "../worktree/events.js";
@@ -270,7 +268,6 @@ export const SESSION_EVENT_TYPES = [
   "session.restore.completed",
   "session.goal.cleared",
   "session.notice.posted",
-  "session.message.updated",
   "session.tool.updated",
   "session.exchange.ended",
   "session.sideQuestion.answered",
@@ -422,7 +419,7 @@ export type SessionEvent =
     }
   | {
       type: "worktree.bound";
-      payload: WorktreeLifecyclePayload;
+      payload: WorktreeBoundPayload;
     }
   | {
       type: "worktree.dirtied";
@@ -661,12 +658,8 @@ export type SessionEvent =
       payload: SessionNoticePostedPayload;
     }
   | {
-      type: "session.message.updated";
-      payload: SessionMessageUpdatedPayload;
-    }
-  | {
       type: "session.tool.updated";
-      payload: SessionToolUpdatedPayload;
+      payload: SessionToolUpdate;
     }
   | {
       type: "session.exchange.ended";

@@ -3,6 +3,7 @@
 
 // The machine's settings file and the three service methods that read, write and stream it, with the environment-name rule the service checks a row's name against.
 
+import type { AccountSelection } from "../account/sign-in.js";
 import type { Port, WireInstant } from "../internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse } from "../jsonrpc/streaming.js";
 import type { EmptyPayload } from "../method-descriptor.js";
@@ -11,12 +12,20 @@ import type { ProjectId } from "../project.js";
 import type { ProviderDeclarationId, ProviderPlaceSwitch } from "../provider/declaration.js";
 import type { ProviderId } from "../provider/id.js";
 import type { ExecutionMode } from "../repo/mount.js";
+import type { MachineIdentityKey } from "../trust-statement.js";
+import type { MachineId } from "./id.js";
 
 /** Where the file sits, relative to the person's home folder. */
 export const MACHINE_SETTINGS_FILE_PATH_SEGMENTS = [
   ".ai-sidekicks",
   "machine-settings.json",
 ] as const;
+
+/** Disk-only key for a lead effort awaiting the provider's first model selection. */
+export const PENDING_LEAD_SESSION_KEY = "pendingLeadSession" as const;
+
+/** Disk-only key for the grant and any issuers still owed a disablement. */
+export const REMOTE_CONTROL_APPROVALS_KEY = "remoteControlApprovals" as const;
 
 /**
  * The most UTF-16 units one environment entry, `NAME=value` and its NUL, may fill: Windows'
@@ -107,8 +116,14 @@ export const PROJECT_ENVIRONMENT_NAME_REFUSED_CODE = "project.environment.nameRe
 /** The code the service answers with when a branch-name pattern is refused. */
 export const PROJECT_BRANCH_PATTERN_REFUSED_CODE = "project.branchPattern.refused" as const;
 
+/** A saved wake opt-out whose cleanup can be retried even while window starts are paused. */
+export const MACHINE_WAKE_HELPER_CLEANUP_FAILED_CODE = "machine.wakeHelper.cleanupFailed" as const;
+
 /** The placeholder a branch-name pattern holds exactly once: the tail of the session's title. */
 export const BRANCH_NAME_TITLE_PLACEHOLDER = "{title}" as const;
+
+/** Every notification switch in display order on each channel. */
+export const NOTIFICATION_KINDS = ["waitingOnYou", "finished", "failed", "notifyStep"] as const;
 
 /** Every [`EmailDigestPeriod`], shortest first. */
 export const EMAIL_DIGEST_PERIODS = ["hour", "fourHours", "day"] as const;
@@ -125,6 +140,11 @@ export const SETTINGS_FILE_REPAIR_CAUSES = ["unparsable", "schemaRefused"] as co
 /** What each value is before anybody has chosen. */
 export const MACHINE_SETTINGS_DEFAULTS: Readonly<MachineSettings> = {
   updatesAutomatic: true,
+  providerUpdatesAutomatic: false,
+  keepAccountsFresh: true,
+  startUsageWindowsAutomatically: true,
+  wakeForWindowStart: false,
+  lowerCreditModelDismissed: false,
   keepCrashReports: true,
   editorId: null,
   providerSettings: {},
@@ -159,6 +179,7 @@ export const MACHINE_SETTINGS_DEFAULTS: Readonly<MachineSettings> = {
   lastLeadModel: null,
   keepAwakeWhileAgentWorks: false,
   keepAwakeForOtherDevices: false,
+  remoteControl: false,
   notifications: {
     appIconCount: true,
     notifyOutsideApp: true,
@@ -228,9 +249,137 @@ export type EmailDigestPeriod = "hour" | "fourHours" | "day";
  */
 export type EmailAddress = string;
 /**
+ * Which of a channel's switches the person changed.
+ */
+export type NotificationKind = "waitingOnYou" | "finished" | "failed" | "notifyStep";
+/**
+ * One delivery setting bound to the reviewed mailbox.
+ */
+export type MailboxChange =
+  | {
+      field: "emailDigest";
+      /**
+       * Whether to send automatic digests of eligible alerts.
+       */
+      value: boolean;
+    }
+  | {
+      field: "sendTo";
+      /**
+       * The recipient's email address, or `null` to clear it.
+       */
+      value: EmailAddress | null;
+    }
+  | {
+      field: "mailServer";
+      /**
+       * The outgoing server's host name, or `null` to clear it.
+       */
+      value: string | null;
+    }
+  | {
+      field: "port";
+      /**
+       * The custom server's port, or `null` to use port 587.
+       */
+      value: Port | null;
+    }
+  | {
+      field: "userName";
+      /**
+       * The mail server login, or `null` to use the recipient's address.
+       */
+      value: string | null;
+    };
+/**
+ * One edit interpreted against the latest machine settings.
+ */
+export type NotificationSettingsChange =
+  | {
+      field: "appIconCount";
+      /**
+       * Whether the app icon shows how many items still need action.
+       */
+      value: boolean;
+    }
+  | {
+      field: "notifyOutsideApp";
+      /**
+       * Whether to show system notifications for the selected kinds of alerts.
+       */
+      value: boolean;
+    }
+  | {
+      field: "banner";
+      /**
+       * The kind of alert whose system notification setting changes.
+       */
+      kind: NotificationKind;
+      /**
+       * Whether this kind can trigger a system notification.
+       */
+      value: boolean;
+    }
+  | {
+      field: "webAddress";
+      /**
+       * Whether to send selected alerts to the saved web address.
+       */
+      value: boolean;
+    }
+  | {
+      field: "webKind";
+      /**
+       * The kind of alert whose web delivery setting changes.
+       */
+      kind: NotificationKind;
+      /**
+       * Whether to include this kind when web delivery is enabled.
+       */
+      value: boolean;
+    }
+  | {
+      field: "after";
+      /**
+       * The delay from the oldest eligible alert or the last attempt, whichever is later.
+       */
+      value: EmailDigestPeriod;
+    }
+  | {
+      field: "mailbox";
+      /**
+       * The recipient, server, port and user name that must still match before the edit.
+       */
+      expected: EmailDigestSettings;
+      /**
+       * The edit to apply if the mailbox still matches.
+       */
+      change: MailboxChange;
+    };
+/**
  * Whether Space is held while talking or tapped to start and stop, on every provider.
  */
 export type VoiceMode = "hold" | "tap";
+/**
+ * Change only the field edited by this window. The saved speaking voice stays read-only.
+ */
+export type VoiceSettingsChange =
+  | {
+      mode: VoiceMode;
+    }
+  | {
+      dictationLanguage: string | null;
+    };
+/**
+ * Change one backup control without restating the other window's choice.
+ */
+export type BackupSettingsChange =
+  | {
+      automatic: boolean;
+    }
+  | {
+      folder: string | null;
+    };
 /**
  * A saved branch-name pattern: a change's pattern that also holds `{title}` exactly once.
  */
@@ -241,18 +390,31 @@ export type BranchNamePattern = string;
  */
 export type ProviderRowValue = [ProviderPlaceSwitch, ...ProviderPlaceSwitch[]] | (string | null);
 /**
- * How agents may send commands to a shared terminal. A sandboxed run stays inside its sandbox.
+ * Shared terminal access. Both enabled modes require the person to confirm one action on one
+ * terminal at every permission level. Sandboxed runs stay inside their own sandbox.
  */
 export type SharedShellMode = "byLevel" | "ask" | "disabled";
 /**
- * One change to the file: exactly one top-level member, with its whole value. A group such as
- * `notifications` is written whole, so a change to one of its switches carries the group as the
- * page last read it with that switch moved. A pattern's `{title}` rule is the service's coded
- * refusal, not a parse failure.
+ * Change one member. Backup, notification and voice controls change independently.
  */
 export type MachineSettingsChange =
   | {
       updatesAutomatic: boolean;
+    }
+  | {
+      providerUpdatesAutomatic: boolean;
+    }
+  | {
+      keepAccountsFresh: boolean;
+    }
+  | {
+      startUsageWindowsAutomatically: boolean;
+    }
+  | {
+      wakeForWindowStart: boolean;
+    }
+  | {
+      lowerCreditModelDismissed: boolean;
     }
   | {
       keepCrashReports: boolean;
@@ -282,7 +444,10 @@ export type MachineSettingsChange =
       keepAwakeForOtherDevices: boolean;
     }
   | {
-      notifications: NotificationSettings;
+      remoteControl: boolean;
+    }
+  | {
+      notifications: NotificationSettingsChange;
     }
   | {
       rememberSiteData: boolean;
@@ -300,7 +465,7 @@ export type MachineSettingsChange =
       environmentRows: EnvironmentRow[];
     }
   | {
-      backup: BackupSettings;
+      backup: BackupSettingsChange;
     }
   | {
       branchNamePattern: string;
@@ -309,7 +474,7 @@ export type MachineSettingsChange =
       cloneFolder: PlacedPath | null;
     }
   | {
-      voice: VoiceSettings;
+      voice: VoiceSettingsChange;
     };
 /**
  * Why a settings file was found broken.
@@ -440,8 +605,7 @@ export interface NotificationSettings {
   webAddress: WebAddressSettings;
 }
 /**
- * Voice's settings. `callVoice`, the voice a spoken call answers in, and `dictationLanguage`, the
- * language dictation hears, are `null` until picked, while the provider's own value is followed.
+ * Voice preferences across sign-ins. The speaking voice and dictation language default to `null`.
  */
 export interface VoiceSettings {
   /**
@@ -449,7 +613,7 @@ export interface VoiceSettings {
    */
   mode: VoiceMode;
   /**
-   * The voice a spoken call answers in.
+   * The app-wide preference, preserved while the provider lacks per-call voice selection.
    */
   callVoice: string | null;
   /**
@@ -617,35 +781,98 @@ export interface GitApprovalSettings {
  */
 export interface CommandApprovalSettings {
   /**
-   * Which Git operations require one-time approval instead of a remembered allow.
+   * Which Git operations a standing allow cannot answer. These also identify risky Git
+   * operations on shared terminal requests in both enabled modes.
    */
   git: GitApprovalSettings;
   /**
-   * Access to shared terminals for agent commands.
+   * Whether agents may request shared terminal access and which warnings apply.
    */
   sharedShell: SharedShellMode;
   /**
-   * Ask before removal commands in a shared terminal at YOLO.
+   * Warn about file removal on a YOLO terminal request in `byLevel` mode.
    */
   yoloConfirmRemovals: boolean;
   /**
-   * Ask about commands the app cannot classify in a shared terminal at YOLO.
+   * Warn about unidentified commands on a YOLO terminal request in `byLevel` mode.
    */
   yoloConfirmUnknown: boolean;
   /**
-   * Ask about the selected Git operations in shared terminals and workflows at YOLO.
+   * Require one-time approval for selected Git operations in workflows at YOLO.
    */
   yoloConfirmGit: boolean;
 }
 /**
- * Every value the machine's settings file holds; its check refuses two entries for one place in
- * a provider's command paths or a declared switch row.
+ * A machine's account at one issuer. Contains no credentials.
+ */
+export interface RemoteControlOwner {
+  /**
+   * The computer enrolled by this grant.
+   */
+  machineId: MachineId;
+  /**
+   * The user and issuer against which the machine must authenticate.
+   */
+  account: AccountSelection;
+}
+/**
+ * The relay displaced this copy of an enrolled key until the person chooses Connect here.
+ */
+export interface DisplacedRelay {
+  /**
+   * The machine and signed-in account for which the relay refused automatic reconnect.
+   */
+  owner: RemoteControlOwner;
+  /**
+   * The registered public identity key. Replacement keys do not inherit this hold.
+   */
+  key: MachineIdentityKey;
+}
+/**
+ * Only a matching signed-in account may resume access or settle an outstanding turn-off.
+ */
+export interface RemoteControlApprovals {
+  /**
+   * The sole owner who approved the current switch.
+   */
+  active: RemoteControlOwner | null;
+  /**
+   * Distinct prior approvals whose issuers have not yet confirmed access is off.
+   */
+  pendingOff: RemoteControlOwner[];
+  /**
+   * A hold lasts across service starts and reauthentication to the same account.
+   */
+  displaced: DisplacedRelay[];
+}
+/**
+ * Machine settings reject duplicate command paths for one place and duplicate switch rows.
  */
 export interface MachineSettings {
   /**
    * `Check for updates automatically`.
    */
   updatesAutomatic: boolean;
+  /**
+   * `Automatically update provider CLIs` across every account and session.
+   */
+  providerUpdatesAutomatic: boolean;
+  /**
+   * Check all eligible saved accounts, including inactive ones.
+   */
+  keepAccountsFresh: boolean;
+  /**
+   * Start eligible usage windows while automatic checks are on.
+   */
+  startUsageWindowsAutomatically: boolean;
+  /**
+   * Wake this computer for a reset while automatic window starts are on.
+   */
+  wakeForWindowStart: boolean;
+  /**
+   * Hide lower-credit model suggestions across sessions and sign-ins.
+   */
+  lowerCreditModelDismissed: boolean;
   /**
    * `Keep crash reports`.
    */
@@ -655,9 +882,8 @@ export interface MachineSettings {
    */
   editorId: string | null;
   /**
-   * The values set in the app on the Settings rows each provider's driver declares, written by
-   * `provider.update` and passed to the app's own sessions; empty until one is set, while each
-   * provider's own values are followed.
+   * Settings values written by `provider.update`. An omitted row uses the default declared
+   * by its provider's driver.
    */
   providerSettings: {
     [k: string]:
@@ -712,6 +938,10 @@ export interface MachineSettings {
    * `Keep this Mac awake for other devices`, held only while on power.
    */
   keepAwakeForOtherDevices: boolean;
+  /**
+   * Whether this computer allows Remote Control. Only a local request can turn it on.
+   */
+  remoteControl: boolean;
   /**
    * The Notifications page's settings.
    */
@@ -809,9 +1039,11 @@ export interface MachineSettingsUpdateResponse {
 
 export {
   validateBackupSettings,
+  validateBackupSettingsChange,
   validateBranchNamePattern,
   validateCommandApprovalSettings,
   validateCommitTextModel,
+  validateDisplacedRelay,
   validateEmailAddress,
   validateEmailDigestPeriod,
   validateEmailDigestSettings,
@@ -820,14 +1052,20 @@ export {
   validateLastLeadModel,
   validateMachineSettings,
   validateMachineSettingsChange,
+  validateMailboxChange,
+  validateNotificationKind,
   validateNotificationKindSwitches,
   validateNotificationSettings,
+  validateNotificationSettingsChange,
   validateProviderCommandPath,
   validateProviderKnobs,
   validateProviderRowValue,
+  validateRemoteControlApprovals,
+  validateRemoteControlOwner,
   validateSharedShellMode,
   validateVoiceMode,
   validateVoiceSettings,
+  validateVoiceSettingsChange,
   validateWebAddressSettings,
 } from "../checks/machine/settings.js";
 
@@ -837,16 +1075,22 @@ export interface MachineSettingsMethodDescriptors {
     readonly method: "machine.settings.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "machine.settings.update": {
     readonly method: "machine.settings.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "machine.settings.subscribe": {
     readonly method: "machine.settings.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link MACHINE_SETTINGS_METHOD_DESCRIPTORS}. */
@@ -872,15 +1116,21 @@ export const MACHINE_SETTINGS_METHOD_DESCRIPTORS: MachineSettingsMethodDescripto
       method: "machine.settings.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "machine.settings.update": /* @__PURE__ */ Object.freeze({
       method: "machine.settings.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "machine.settings.subscribe": /* @__PURE__ */ Object.freeze({
       method: "machine.settings.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

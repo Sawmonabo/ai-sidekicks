@@ -4,14 +4,16 @@
 // The draft lead read and the model, mode and command lists grouped by provider.
 
 import type { AgentId } from "../../agent/definition.js";
+import type { EffortScope } from "../../agent/provider-binding.js";
 import type { ProjectId } from "../../project.js";
 import type { PermissionLevel, SessionMode } from "../../session/controls/methods.js";
+import type { SessionLead } from "../../session/directory.js";
 import type { SessionId } from "../../session/id.js";
 import type { SessionCompactionBound } from "../../session/inspector.js";
 import type { ProviderAccountId } from "../account/record.js";
 import type { ProviderId } from "../id.js";
 import type { ProviderMode, ProviderModel } from "./capabilities.js";
-import type { ProviderCommandListResponse } from "./commands.js";
+import type { ProviderCommandBinding, ProviderCommandListResponse } from "./commands.js";
 
 /**
  * The longest short identifier or label: a model's and a mode's id and name, and the words
@@ -34,6 +36,26 @@ export const PROVIDER_WIRE_CONTRACT_VERSION_MAX_LEN = 64 as const;
 /** The refusal of a provider operation that outlived its deadline. */
 export const PROVIDER_TIMEOUT_CODE = "provider.timeout" as const;
 
+/** The provider is unavailable for this request. */
+export const PROVIDER_UNAVAILABLE_CODE = "provider.unavailable" as const;
+
+/**
+ * A session uses its own account. A workflow can preview the account assigned to its
+ * agent. The two scopes are mutually exclusive.
+ */
+export type ProviderModelListRequest =
+  | {
+      /**
+       * The session whose lead selects the account.
+       */
+      sessionId?: SessionId;
+    }
+  | {
+      /**
+       * The provider and its registered account.
+       */
+      payer: ProviderCommandBinding;
+    };
 /**
  * One installed provider's outcome in the `provider.model.list` reply: its models, or the failure
  * its catalog's read answered, so one provider's outage never hides another's models. With no
@@ -113,6 +135,11 @@ export interface ProviderLeadReadRequest {
    */
   provider: ProviderId;
   /**
+   * Preview a fresh session from this plan's session. Its folder and the provider's
+   * current account determine the destination, ignoring draft and live-session picks.
+   */
+  freshFromSessionId?: SessionId;
+  /**
    * The account chosen for a draft, absent to follow the current account. A session uses its own.
    */
   providerAccountId?: ProviderAccountId;
@@ -134,9 +161,38 @@ export interface ProviderLeadReadRequest {
   largerWindow?: number;
 }
 /**
+ * The controls the session opened with, independent of later changes and current defaults.
+ */
+export interface SessionComposerStart {
+  /**
+   * The original choices, including defaults reported when the provider opened.
+   */
+  lead: SessionLead;
+  /**
+   * False if the model and window were a preview the provider never confirmed.
+   */
+  modelConfirmed: boolean;
+  /**
+   * The level the session actually started at.
+   */
+  permissionLevel: PermissionLevel;
+  /**
+   * The mode in effect on activation.
+   */
+  sessionMode: SessionMode;
+}
+/**
  * The lead's settings, resolved by its provider without sending a turn.
  */
 export interface ProviderLeadReadResponse {
+  /**
+   * Available on the current session's lead read when its opening is known.
+   */
+  sessionStart?: SessionComposerStart;
+  /**
+   * The account and conversation to which a session effort command applies.
+   */
+  effortScope?: EffortScope;
   /**
    * The model the draft opens on.
    */
@@ -181,17 +237,6 @@ export interface ProviderLeadReadResponse {
    * The extra folders the person's own settings make writable in the sandbox.
    */
   additionalWritableFolders: string[];
-}
-/**
- * The request of `provider.model.list`: the session whose model control reads the catalog, or
- * none for each installed provider's models read once on its current account, as a page with no
- * session reads them; no account is named.
- */
-export interface ProviderModelListRequest {
-  /**
-   * The session; absent for the list no session asks for.
-   */
-  sessionId?: SessionId;
 }
 /**
  * The request of `provider.mode.list`: the session whose level control reads the report.
@@ -252,8 +297,8 @@ export interface ProviderModelsFailed {
   models?: never;
 }
 /**
- * The reply of `provider.model.list`: one outcome per installed provider, in the provider table's
- * order, with the session's own provider first where a session is named.
+ * The requested binding's catalog, or all installed providers in table order with the
+ * session's own provider first where a session is named.
  */
 export interface ProviderModelListResponse {
   /**
@@ -326,21 +371,29 @@ export interface ProviderDriverMethodDescriptors {
     readonly method: "provider.lead.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.model.list": {
     readonly method: "provider.model.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.mode.list": {
     readonly method: "provider.mode.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.command.list": {
     readonly method: "provider.command.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link PROVIDER_DRIVER_METHOD_DESCRIPTORS}. */
@@ -369,20 +422,28 @@ export const PROVIDER_DRIVER_METHOD_DESCRIPTORS: ProviderDriverMethodDescriptors
       method: "provider.lead.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.model.list": /* @__PURE__ */ Object.freeze({
       method: "provider.model.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.mode.list": /* @__PURE__ */ Object.freeze({
       method: "provider.mode.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.command.list": /* @__PURE__ */ Object.freeze({
       method: "provider.command.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

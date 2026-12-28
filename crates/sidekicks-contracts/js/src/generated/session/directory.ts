@@ -10,12 +10,15 @@ import type {
   AgentProviderBinding,
   AgentResolvedConfiguration,
 } from "../agent/definition.js";
+import type { EffortToggleSelection } from "../agent/provider-binding.js";
+import type { ChangeRequestIdentity, ReviewContext } from "../git/hosting.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse, SubscriptionId } from "../jsonrpc/streaming.js";
 import type { EmptyPayload } from "../method-descriptor.js";
 import type { Place } from "../place.js";
 import type { ProjectId } from "../project.js";
 import type { ProviderOptionSetting } from "../provider/declaration.js";
+import type { RuntimeBindingId } from "../provider/driver/runtime-binding.js";
 import type { ProviderId } from "../provider/id.js";
 import type { GitObjectId } from "../repo/git-reads.js";
 import type { ExecutionMode, RepoMountId } from "../repo/mount.js";
@@ -31,6 +34,7 @@ import type {
   SessionState,
   SessionStreamFrame,
 } from "./methods.js";
+import type { ConversationWriter } from "./ownership.js";
 import type {
   SessionRestoreFailure,
   SessionRestoreFileOutcome,
@@ -95,6 +99,10 @@ export type SessionListEntry =
        */
       state: SessionState;
       /**
+       * Present while a transfer makes this conversation read-only on this computer.
+       */
+      frozen?: boolean;
+      /**
        * A create that never finished can still be deleted after an archive or close.
        */
       isCreateUnfinished?: true;
@@ -102,6 +110,10 @@ export type SessionListEntry =
        * Present only while the session needs a history recovery decision.
        */
       historyDamage?: SessionListDamage;
+      /**
+       * Present while desktop submissions to the same conversation must wait.
+       */
+      conversation?: ConversationStatus;
       /**
        * The row's state word.
        */
@@ -136,6 +148,11 @@ export type SessionListEntry =
        * The project.
        */
       projectId: ProjectId;
+      /**
+       * The current conversation this project can continue in the host terminal.
+       * The daemon checks the same binding and all active work again at launch.
+       */
+      terminalBindingId?: RuntimeBindingId;
       /**
        * The branch the daemon holds for the session, so the row costs no git read.
        */
@@ -180,6 +197,10 @@ export type SessionListEntry =
        */
       state: SessionState;
       /**
+       * Present while a transfer makes this conversation read-only on this computer.
+       */
+      frozen?: boolean;
+      /**
        * A create that never finished can still be deleted after an archive or close.
        */
       isCreateUnfinished?: true;
@@ -187,6 +208,10 @@ export type SessionListEntry =
        * Present only while the session needs a history recovery decision.
        */
       historyDamage?: SessionListDamage;
+      /**
+       * Present while desktop submissions to the same conversation must wait.
+       */
+      conversation?: ConversationStatus;
       /**
        * The row's state word.
        */
@@ -251,6 +276,10 @@ export type SessionListChange =
        */
       entry: SessionListEntry;
       /**
+       * Refresh the public webhook list for this session. No grant or credential is carried.
+       */
+      webhooksChanged?: true;
+      /**
        * The chats in the live list.
        */
       chatCount: number;
@@ -277,6 +306,10 @@ export type SessionBinding = SessionChatBinding | SessionProjectBinding;
 export type SessionCreateRequest =
   | {
       /**
+       * The draft's session-only effort command, rechecked against the selected account.
+       */
+      effortToggle?: EffortToggleSelection;
+      /**
        * The key that makes a repeated create one session.
        */
       clientIdempotencyKey: string;
@@ -288,6 +321,11 @@ export type SessionCreateRequest =
        * The lead, as the app chose it; a session is born with its lead.
        */
       lead: SessionLead;
+      /**
+       * Let the provider choose the model on first opening. The lead's model id is a
+       * preview and cannot be paired with a selected window. Effort is independent.
+       */
+      useProviderModel?: true;
       /**
        * The draft's chosen access, or the provider's starting level when absent.
        */
@@ -303,6 +341,10 @@ export type SessionCreateRequest =
     }
   | {
       /**
+       * The draft's session-only effort command, rechecked against the selected account.
+       */
+      effortToggle?: EffortToggleSelection;
+      /**
        * The key that makes a repeated create one session.
        */
       clientIdempotencyKey: string;
@@ -314,6 +356,11 @@ export type SessionCreateRequest =
        * The lead, as the app chose it; a session is born with its lead.
        */
       lead: SessionLead;
+      /**
+       * Let the provider choose the model on first opening. The lead's model id is a
+       * preview and cannot be paired with a selected window. Effort is independent.
+       */
+      useProviderModel?: true;
       /**
        * The draft's chosen access, or the provider's starting level when absent.
        */
@@ -361,6 +408,19 @@ export type SessionCreateRequest =
        */
       groupId?: SessionGroupId;
     };
+/**
+ * Why a retained Try it session could not take a fresh definition.
+ */
+export type ScratchSessionFailure =
+  | "chatArchived"
+  | "projectAttached"
+  | "controlsChanged"
+  | "locationChanged"
+  | "providerMismatch"
+  | "accountMismatch"
+  | "scratchChanged"
+  | "scratchBusy"
+  | "historyDamaged";
 /**
  * The fork. A project fork lands on a new worktree cut from the parent's current one; a chat fork
  * gets its own managed workspace and has no worktree.
@@ -419,6 +479,10 @@ export interface SessionExchange {
    * The messages traded.
    */
   messageCount: number;
+  /**
+   * The sender event identifying this exchange at the last counted message.
+   */
+  latestEventId: string;
 }
 /**
  * The group of its project a session sits in, named as the list draws it.
@@ -432,6 +496,19 @@ export interface SessionListGroup {
    * Its name.
    */
   name: string;
+}
+/**
+ * Independent ownership, including an idle terminal, leaves desktop activity unchanged.
+ */
+export interface ConversationStatus {
+  /**
+   * Whether another writer holds the conversation or ownership is uncertain.
+   */
+  writer: ConversationWriter;
+  /**
+   * Present only for work, a wait or idleness reported by the independent client.
+   */
+  activity?: SessionActivity;
 }
 /**
  * `session.subscribe`'s acknowledgment: the subscription, the first page of every session as it
@@ -467,6 +544,23 @@ export interface SessionChatBinding {
   kind: "chat";
 }
 /**
+ * The reviewed revision a draft must open. The host verifies the selection on first send.
+ */
+export interface SessionRequestHead {
+  /**
+   * The request in the attached repository.
+   */
+  request: ChangeRequestIdentity;
+  /**
+   * The exact commit shown in Review, including a source fork's commit.
+   */
+  headCommitId: GitObjectId;
+  /**
+   * The permanent request and account identities from the same reading.
+   */
+  reviewContext: ReviewContext;
+}
+/**
  * A project session binds to the project's mount in the same step, working in a worktree of its
  * own (`provisionedWorktree`) or in the project's checkout (`boundRoot`).
  */
@@ -483,6 +577,10 @@ export interface SessionProjectBinding {
    * Where in it the session works.
    */
   executionMode: ExecutionMode;
+  /**
+   * Require this head in the existing checkout or start the new worktree from it.
+   */
+  requestHead?: SessionRequestHead;
 }
 /**
  * The lead as the app chose it: its provider, model and effort, and its output speed where one
@@ -555,7 +653,19 @@ export interface SessionCreateResponse {
    */
   lead: AgentProviderBinding;
   /**
-   * The saved settings the lead started with, present when the lead came from a definition.
+   * The event that supplied the lead binding, for a first send still copying files.
+   */
+  leadSequence: number;
+  /**
+   * A move already waiting to replace this binding on the next opening.
+   */
+  pendingSwitchId?: string;
+  /**
+   * The current model is a preview or a provider selection, with no manual replacement.
+   */
+  useProviderModel?: true;
+  /**
+   * The applied definition snapshot. Scratch replies include the current lead selection.
    */
   resolvedConfiguration?: AgentResolvedConfiguration;
   /**
@@ -758,9 +868,9 @@ export interface SessionPendingWorkingFolderChangedPayload {
   } | null;
   /**
    * The move the run boundary dropped because the tree it went to was removed or deleted
-   * outside the app, present only on such a drop, whose `pendingWorkingFolder` is `null`; a
-   * removal through the app reports its clear in `session.sweptToCheckout`'s
-   * `pendingMoveCleared` instead.
+   * outside the app, present only on such a drop, whose `pendingWorkingFolder` is `null`.
+   * An in-app removal also reports the clear in `session.sweptToCheckout` when it moves
+   * this session back to the repository root.
    */
   removedTreeMove?: {
     /**
@@ -854,46 +964,64 @@ export interface SessionDirectoryMethodDescriptors {
     readonly method: "session.create";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "session.create.read": {
     readonly method: "session.create.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.subscribe": {
     readonly method: "session.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.event.subscribe": {
     readonly method: "session.event.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.convert": {
     readonly method: "session.convert";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "session.fork.preview": {
     readonly method: "session.fork.preview";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.fork": {
     readonly method: "session.fork";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "session.workingFolder.update": {
     readonly method: "session.workingFolder.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.overview.read": {
     readonly method: "session.overview.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link SESSION_DIRECTORY_METHOD_DESCRIPTORS}. */
@@ -944,45 +1072,63 @@ export const SESSION_DIRECTORY_METHOD_DESCRIPTORS: SessionDirectoryMethodDescrip
       method: "session.create",
       procedureType: "mutation",
       mutating: true,
+      keyed: true,
+      takesCallSlot: true,
     }),
     "session.create.read": /* @__PURE__ */ Object.freeze({
       method: "session.create.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.subscribe": /* @__PURE__ */ Object.freeze({
       method: "session.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.event.subscribe": /* @__PURE__ */ Object.freeze({
       method: "session.event.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.convert": /* @__PURE__ */ Object.freeze({
       method: "session.convert",
       procedureType: "mutation",
       mutating: true,
+      keyed: true,
+      takesCallSlot: true,
     }),
     "session.fork.preview": /* @__PURE__ */ Object.freeze({
       method: "session.fork.preview",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.fork": /* @__PURE__ */ Object.freeze({
       method: "session.fork",
       procedureType: "mutation",
       mutating: true,
+      keyed: true,
+      takesCallSlot: true,
     }),
     "session.workingFolder.update": /* @__PURE__ */ Object.freeze({
       method: "session.workingFolder.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.overview.read": /* @__PURE__ */ Object.freeze({
       method: "session.overview.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

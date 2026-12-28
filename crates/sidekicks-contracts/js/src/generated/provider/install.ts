@@ -5,6 +5,7 @@
 
 import type { SubscribeAcknowledgmentResponse } from "../jsonrpc/streaming.js";
 import type { EmptyPayload } from "../method-descriptor.js";
+import type { Place } from "../place.js";
 import type { ProviderId } from "./id.js";
 import type { ProviderPlaceRequest } from "./settings.js";
 
@@ -57,6 +58,13 @@ export type ProviderInstallProgress =
  */
 export type ProviderInstallUpdateProgress =
   | {
+      state: "cleared";
+      /**
+       * The provider.
+       */
+      provider: ProviderId;
+    }
+  | {
       state: "running";
       /**
        * The provider.
@@ -96,17 +104,21 @@ export type ProviderInstallUpdateProgress =
        */
       provider: ProviderId;
       /**
-       * The version it still resolves to.
+       * The update ran, but an installation change or missing reading prevented verification.
        */
-      version: string;
+      isUnconfirmed?: true;
+      /**
+       * The installed version, when reported.
+       */
+      version?: string;
       /**
        * The update's last lines, credentials removed.
        */
       reason: string;
       /**
-       * The update command, for the person to run.
+       * A manual command when the verified update route can be safely repeated.
        */
-      command: string;
+      command?: string;
     }
   | {
       state: "needsAdministrator";
@@ -120,32 +132,60 @@ export type ProviderInstallUpdateProgress =
       command: string;
     };
 
+/**
+ * Settings checks the current command. A notification also names the specific release offered.
+ */
+export interface ProviderInstallUpdateRequest {
+  /**
+   * The provider.
+   */
+  provider: ProviderId;
+  /**
+   * The same place as the command's reading.
+   */
+  place?: Place;
+  /**
+   * The available build's attention id, absent on a request from Settings.
+   */
+  offerId?: string;
+}
+
 /** The methods of {@link PROVIDER_INSTALL_METHOD_DESCRIPTORS}, each with its kind. */
 export interface ProviderInstallMethodDescriptors {
   readonly "provider.install.start": {
     readonly method: "provider.install.start";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.install.subscribe": {
     readonly method: "provider.install.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.install.stop": {
     readonly method: "provider.install.stop";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.installUpdate.start": {
     readonly method: "provider.installUpdate.start";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.installUpdate.subscribe": {
     readonly method: "provider.installUpdate.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link PROVIDER_INSTALL_METHOD_DESCRIPTORS}. */
@@ -164,7 +204,7 @@ export interface ProviderInstallMethodTypes {
     readonly result: EmptyPayload;
   };
   readonly "provider.installUpdate.start": {
-    readonly params: ProviderPlaceRequest;
+    readonly params: ProviderInstallUpdateRequest;
     readonly result: EmptyPayload;
   };
   readonly "provider.installUpdate.subscribe": {
@@ -183,25 +223,35 @@ export const PROVIDER_INSTALL_METHOD_DESCRIPTORS: ProviderInstallMethodDescripto
       method: "provider.install.start",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.install.subscribe": /* @__PURE__ */ Object.freeze({
       method: "provider.install.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.install.stop": /* @__PURE__ */ Object.freeze({
       method: "provider.install.stop",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.installUpdate.start": /* @__PURE__ */ Object.freeze({
       method: "provider.installUpdate.start",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.installUpdate.subscribe": /* @__PURE__ */ Object.freeze({
       method: "provider.installUpdate.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

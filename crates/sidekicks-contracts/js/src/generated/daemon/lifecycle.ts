@@ -51,26 +51,36 @@ export interface DaemonLifecycleMethodDescriptors {
     readonly method: "daemon.distribution.start";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "daemon.stop": {
     readonly method: "daemon.stop";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: false;
   };
   readonly "daemon.restart": {
     readonly method: "daemon.restart";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "daemon.flush": {
     readonly method: "daemon.flush";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "daemon.ping": {
     readonly method: "daemon.ping";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: false;
   };
 }
 /** The params, result and emission types of each method of {@link DAEMON_LIFECYCLE_METHOD_DESCRIPTORS}. */
@@ -97,25 +107,35 @@ export const DAEMON_LIFECYCLE_METHOD_DESCRIPTORS: DaemonLifecycleMethodDescripto
       method: "daemon.distribution.start",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "daemon.stop": /* @__PURE__ */ Object.freeze({
       method: "daemon.stop",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: false,
     }),
     "daemon.restart": /* @__PURE__ */ Object.freeze({
       method: "daemon.restart",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "daemon.flush": /* @__PURE__ */ Object.freeze({
       method: "daemon.flush",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "daemon.ping": /* @__PURE__ */ Object.freeze({
       method: "daemon.ping",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: false,
     }),
   });

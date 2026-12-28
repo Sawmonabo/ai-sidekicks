@@ -33,8 +33,7 @@ export type DaemonRetentionUpdateRequest =
  */
 export interface DaemonRetentionBounds {
   /**
-   * The service's own logs and, in each account home, what the provider writes and never reads
-   * back for a session. Any period is taken as set.
+   * How long the app keeps its own diagnostics. Each provider manages its own logs.
    */
   keepDiagnosticLogsDays: number;
   /**
@@ -99,21 +98,29 @@ export interface DaemonRetentionMethodDescriptors {
     readonly method: "daemon.retention.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "daemon.retention.update": {
     readonly method: "daemon.retention.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "daemon.retention.purge": {
     readonly method: "daemon.retention.purge";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "daemon.retention.subscribe": {
     readonly method: "daemon.retention.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link DAEMON_RETENTION_METHOD_DESCRIPTORS}. */
@@ -143,20 +150,28 @@ export const DAEMON_RETENTION_METHOD_DESCRIPTORS: DaemonRetentionMethodDescripto
       method: "daemon.retention.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "daemon.retention.update": /* @__PURE__ */ Object.freeze({
       method: "daemon.retention.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "daemon.retention.purge": /* @__PURE__ */ Object.freeze({
       method: "daemon.retention.purge",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "daemon.retention.subscribe": /* @__PURE__ */ Object.freeze({
       method: "daemon.retention.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

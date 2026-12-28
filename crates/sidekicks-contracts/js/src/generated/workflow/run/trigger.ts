@@ -4,6 +4,7 @@
 // How a workflow run was started and by whom: the run mode, the trigger node's kind, the trigger node that started it, the run's place in its chain, and the person, device, message or parent run that started it.
 
 import type { AgentId } from "../../agent/definition.js";
+import type { WireInstant } from "../../internal/wire-scalars.js";
 import type { EventCursor, SessionId } from "../../session/id.js";
 import type { DeviceId } from "../../trust-statement.js";
 import type { WorkflowNodeId } from "../definition/document.js";
@@ -60,6 +61,10 @@ export type WorkflowTriggerKind =
   | "trigger.chat"
   | "trigger.subWorkflow"
   | "trigger.error";
+/**
+ * What a schedule does when the service was down at the scheduled time.
+ */
+export type WorkflowMissedFirePolicy = "skip" | "catchUpOnce";
 /**
  * A run's place in its chain: it starts a chain of its own, or it joins the chain whose first run
  * is `chain_root_run_id`, through an error trigger when `is_from_error`.
@@ -135,6 +140,19 @@ export type WorkflowStartedBy =
     };
 
 /**
+ * A missed schedule occurrence, independent of any overlapping run.
+ */
+export interface WorkflowMissedFire {
+  /**
+   * The first scheduled time missed during this outage.
+   */
+  scheduledAt: WireInstant;
+  /**
+   * The schedule's decision when the service resumed.
+   */
+  disposition: WorkflowMissedFirePolicy;
+}
+/**
  * Which trigger node started a run, as its row's trigger record and its started event carry it.
  */
 export interface WorkflowRunTrigger {
@@ -146,9 +164,15 @@ export interface WorkflowRunTrigger {
    * The trigger node.
    */
   nodeId: WorkflowNodeId;
+  /**
+   * The missed time this fire catches up or the earlier time skipped before this fire.
+   */
+  missedFire?: WorkflowMissedFire;
 }
 
 export {
+  validateWorkflowMissedFire,
+  validateWorkflowMissedFirePolicy,
   validateWorkflowRunChainPlace,
   validateWorkflowRunMode,
   validateWorkflowRunTrigger,

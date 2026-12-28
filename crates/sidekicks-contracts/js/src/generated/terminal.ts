@@ -4,10 +4,11 @@
 // A session's shells as a client addresses them: the live list, opening, closing and ordering, one shell's output stream, writing and resizing, terminal appearance, flow control, and the per-shell control lease.
 
 import type { HexColor } from "./color.js";
-import type { CommandId } from "./command.js";
+import type { CommandId, CommandOutputId } from "./command.js";
 import type { WireInstant } from "./internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse, SubscriptionId } from "./jsonrpc/streaming.js";
 import type { NullPayload } from "./method-descriptor.js";
+import type { RuntimeBindingId } from "./provider/driver/runtime-binding.js";
 import type { RunId } from "./run/id.js";
 import type { SessionId } from "./session/id.js";
 import type { DeviceId } from "./trust-statement.js";
@@ -43,6 +44,19 @@ export const TERMINAL_WRITES_WAITING_PER_SHELL = 8 as const;
  * so an interrupt, quit or suspend key sent at once with the keys before it still fits.
  */
 export const TERMINAL_WRITES_WAITING_LIMIT = 16 as const;
+
+/** Interrupt, quit and suspend. Only the terminal decides if one is a signal. */
+export const TERMINAL_SIGNAL_KEYS = ["\u0003", "\u001c", "\u001a"] as const;
+
+/** The subscription ended before the shell could receive the write. */
+export const TERMINAL_OUTPUT_SUBSCRIPTION_NOT_FOUND_CODE =
+  "terminal.output.subscriptionNotFound" as const;
+
+/** The paste already ended. Discard its unsent tail. */
+export const TERMINAL_PASTE_ENDED_CODE = "terminal.paste.ended" as const;
+
+/** The paste was interrupted. Discard its unsent tail. */
+export const TERMINAL_PASTE_INTERRUPTED_CODE = "terminal.paste.interrupted" as const;
 
 /** The event every change of one shell's holder is broadcast on. */
 export const TERMINAL_CONTROL_CHANGED_EVENT = "terminal.control.changed" as const;
@@ -111,6 +125,10 @@ export type TerminalShellStatus =
        */
       cause: TerminalStartFailure;
     };
+/**
+ * Which single action the person can direct an agent to perform.
+ */
+export type TerminalAction = "list" | "read" | "run" | "openAndRun";
 /**
  * One change on a shell's output stream; `cursor` is the shell's output offset once the change is
  * applied, in bytes since the shell started. `scrollback` opens the scrollback window, starting at
@@ -317,6 +335,17 @@ export type TerminalWriteResponse = "accepted" | "inOrder";
  */
 export type TerminalAppearanceReportRequest =
   | {
+      source: "clearedPane";
+      /**
+       * The session.
+       */
+      sessionId: SessionId;
+      /**
+       * The shell.
+       */
+      terminalId: TerminalId;
+    }
+  | {
       source: "consoleTheme";
       /**
        * The colors.
@@ -392,6 +421,10 @@ export type TerminalControlChangedPayload =
        */
       holderCommandId?: CommandId;
       /**
+       * Only a run's hold identifies a live command occurrence.
+       */
+      holderOutputId?: CommandOutputId;
+      /**
        * The device that held it before, or `null`.
        */
       previousHolderDeviceId: DeviceId | null;
@@ -422,6 +455,10 @@ export type TerminalControlChangedPayload =
        * Never present: no run takes a shell by force.
        */
       holderCommandId?: never;
+      /**
+       * Only a run's hold identifies a live command occurrence.
+       */
+      holderOutputId?: never;
       /**
        * The device it was moved off.
        */
@@ -454,6 +491,10 @@ export type TerminalControlChangedPayload =
        */
       holderCommandId?: never;
       /**
+       * Only a run's hold identifies a live command occurrence.
+       */
+      holderOutputId?: never;
+      /**
        * The holder the release ended.
        */
       previousHolderDeviceId: DeviceId;
@@ -484,6 +525,10 @@ export type TerminalControlChangedPayload =
        * Never present: a release leaves no run holding the shell.
        */
       holderCommandId?: never;
+      /**
+       * Only a run's hold identifies a live command occurrence.
+       */
+      holderOutputId?: never;
       /**
        * The holder the release ended.
        */
@@ -516,6 +561,10 @@ export type TerminalControlChangedPayload =
        */
       holderCommandId?: never;
       /**
+       * Only a run's hold identifies a live command occurrence.
+       */
+      holderOutputId?: never;
+      /**
        * The holder the release ended.
        */
       previousHolderDeviceId: DeviceId;
@@ -547,6 +596,10 @@ export type TerminalControlChangedPayload =
        */
       holderCommandId?: never;
       /**
+       * Only a run's hold identifies a live command occurrence.
+       */
+      holderOutputId?: never;
+      /**
        * The holder the release ended.
        */
       previousHolderDeviceId: DeviceId;
@@ -568,6 +621,10 @@ export interface TerminalControlHolder {
    * The holding command, which is what stopping the hold stops.
    */
   holderCommandId?: CommandId;
+  /**
+   * Only a run's hold identifies a live command occurrence.
+   */
+  holderOutputId?: CommandOutputId;
 }
 /**
  * `terminal.subscribe`: the session whose shells the subscription follows.
@@ -593,6 +650,42 @@ export interface TerminalCommandEnd {
   endedAt: WireInstant;
 }
 /**
+ * A one-time request and its answer. A request can leave target selection
+ * to the person. Only a read answer carries an output selection.
+ */
+export interface TerminalDirection {
+  /**
+   * The operation shown on the card.
+   */
+  action: TerminalAction;
+  /**
+   * The chosen existing terminal.
+   */
+  terminalId?: TerminalId;
+  /**
+   * The approved command output, never the entire terminal.
+   */
+  output?: TerminalOutputSelection;
+}
+/**
+ * The latest marked command and the last byte that could be shared when
+ * the person selected it. The id is unrelated to the shell's private marks.
+ */
+export interface TerminalOutputSelection {
+  /**
+   * An opaque id scoped to this shell.
+   */
+  id: string;
+  /**
+   * The first retained byte within the command.
+   */
+  from: number;
+  /**
+   * Bytes after this cursor were never part of the selection.
+   */
+  through: number;
+}
+/**
  * One shell as the tab strip draws it. `title` is the title the shell set for itself, or its
  * program's base name until it sets one. `holder` is `null` while nobody holds the shell, and
  * `leaseVersion` is the lease version that holder was read at. `lastCommandEnd` is `null` until a
@@ -600,9 +693,17 @@ export interface TerminalCommandEnd {
  */
 export interface TerminalListEntry {
   /**
+   * A provider conversation is for the person alone. It is never a command tool target.
+   */
+  isConversation?: true;
+  /**
    * The shell.
    */
   terminalId: TerminalId;
+  /**
+   * The original tab across deliberate restarts. Only `terminal_id` addresses a process.
+   */
+  restoredTabId?: TerminalId;
   /**
    * Its title.
    */
@@ -623,6 +724,10 @@ export interface TerminalListEntry {
    * Its last command's end, or `null`.
    */
   lastCommandEnd: TerminalCommandEnd | null;
+  /**
+   * Selectable output of the latest marked command, if any.
+   */
+  recentOutput?: TerminalOutputSelection;
 }
 /**
  * The session's whole set of shells, sent on every change, in tab order. The order is the
@@ -640,8 +745,8 @@ export interface TerminalListUpdate {
   terminals: TerminalListEntry[];
 }
 /**
- * `terminal.open`: another shell for the session, the person's own login shell in the session's
- * tree, so the request carries no program, arguments or folder. The caller mints the key, and a
+ * `terminal.open`: a login shell or an explicit transfer of the session's current conversation.
+ * The request carries no program, arguments or folder. The caller mints the key, and a
  * retry with the same key never opens a second shell.
  */
 export interface TerminalOpenRequest {
@@ -653,10 +758,19 @@ export interface TerminalOpenRequest {
    * The caller's key for this open.
    */
   clientIdempotencyKey: string;
+  /**
+   * Present for an automatic first tab, even when empty. The pane's first listing
+   * already showed these tabs ended. New arrivals, including failed starts, are shared.
+   */
+  endedOnArrival?: TerminalId[];
+  /**
+   * Present only for a handoff requested by the desktop on the host device.
+   */
+  resumeBindingId?: RuntimeBindingId;
 }
 /**
- * The new shell's id. A shell that fails to start still has one: its tab stays and its list entry
- * reads `didNotStart` with the cause.
+ * The selected shell's id. A shell that fails to start still has one. Its tab stays and its
+ * list entry reads `didNotStart` with the cause.
  */
 export interface TerminalOpenResponse {
   /**
@@ -907,20 +1021,27 @@ export interface TerminalControlHeldByOtherDetails {
    * The holding command, which is what stopping the hold stops.
    */
   holderCommandId?: CommandId;
+  /**
+   * Only a run's hold identifies a live command occurrence.
+   */
+  holderOutputId?: CommandOutputId;
 }
 
 export {
+  validateTerminalAction,
   validateTerminalAppearanceReportRequest,
   validateTerminalCellSize,
   validateTerminalColors,
   validateTerminalCommandEnd,
   validateTerminalControlChangedPayload,
   validateTerminalControlHolder,
+  validateTerminalDirection,
   validateTerminalId,
   validateTerminalListEntry,
   validateTerminalListUpdate,
   validateTerminalOutputChange,
   validateTerminalOutputFrame,
+  validateTerminalOutputSelection,
   validateTerminalShellStatus,
   validateTerminalStartFailure,
 } from "./checks/terminal.js";
@@ -931,41 +1052,57 @@ export interface TerminalMethodDescriptors {
     readonly method: "terminal.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "terminal.open": {
     readonly method: "terminal.open";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "terminal.close": {
     readonly method: "terminal.close";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "terminal.reorder": {
     readonly method: "terminal.reorder";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "terminal.output.subscribe": {
     readonly method: "terminal.output.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "terminal.write": {
     readonly method: "terminal.write";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: false;
   };
   readonly "terminal.resize": {
     readonly method: "terminal.resize";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "terminal.appearance.report": {
     readonly method: "terminal.appearance.report";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link TERMINAL_METHOD_DESCRIPTORS}. */
@@ -1012,41 +1149,57 @@ export const TERMINAL_METHOD_DESCRIPTORS: TerminalMethodDescriptors = /* @__PURE
       method: "terminal.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "terminal.open": /* @__PURE__ */ Object.freeze({
       method: "terminal.open",
       procedureType: "mutation",
       mutating: true,
+      keyed: true,
+      takesCallSlot: true,
     }),
     "terminal.close": /* @__PURE__ */ Object.freeze({
       method: "terminal.close",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "terminal.reorder": /* @__PURE__ */ Object.freeze({
       method: "terminal.reorder",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "terminal.output.subscribe": /* @__PURE__ */ Object.freeze({
       method: "terminal.output.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "terminal.write": /* @__PURE__ */ Object.freeze({
       method: "terminal.write",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: false,
     }),
     "terminal.resize": /* @__PURE__ */ Object.freeze({
       method: "terminal.resize",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "terminal.appearance.report": /* @__PURE__ */ Object.freeze({
       method: "terminal.appearance.report",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   },
 );
@@ -1057,11 +1210,15 @@ export interface TerminalControlMethodDescriptors {
     readonly method: "terminal.control.take";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "terminal.flowControl.update": {
     readonly method: "terminal.flowControl.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link TERMINAL_CONTROL_METHOD_DESCRIPTORS}. */
@@ -1082,10 +1239,14 @@ export const TERMINAL_CONTROL_METHOD_DESCRIPTORS: TerminalControlMethodDescripto
       method: "terminal.control.take",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "terminal.flowControl.update": /* @__PURE__ */ Object.freeze({
       method: "terminal.flowControl.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

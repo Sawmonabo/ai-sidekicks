@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// Listing a session's artifacts and reading one of them, and the refusal codes the artifact calls answer with.
+// Listing, reading and exporting originals from a session, and artifact refusals.
 
 import type { PlanId, PlanState } from "../plan.js";
 import type { SessionId } from "../session/id.js";
@@ -55,7 +55,7 @@ export type ArtifactListEntry =
        */
       path: string;
       /**
-       * How many versions it has; a folder's is 1.
+       * Versions of this path, including transitions between a file and a folder.
        */
       versionCount: number;
     };
@@ -215,6 +215,10 @@ export interface ArtifactReadRequest {
    */
   version?: number;
   /**
+   * For a download, require this session's export rights to this exact id and version.
+   */
+  exportSessionId?: SessionId;
+  /**
    * How much of the payload to answer.
    */
   payloadSelection: ArtifactPayloadSelection;
@@ -246,6 +250,32 @@ export interface ArtifactPdfPreview {
    * How many pages the PDF has.
    */
   pageCount: number;
+}
+/**
+ * Save the original bytes of one resolved manifest, never the latest version of its group.
+ */
+export interface ArtifactExportRequest {
+  /**
+   * The viewing session, which may share the recording session's chat folder.
+   */
+  sessionId: SessionId;
+  /**
+   * The manifest returned by the read, including when the display shows a PDF preview.
+   */
+  artifactId: ArtifactId;
+  /**
+   * The destination from the native save dialog. Main substitutes it for the page's token.
+   */
+  filePath: string;
+}
+/**
+ * The exact manifest written by `artifact.export`.
+ */
+export interface ArtifactExportResponse {
+  /**
+   * The published copy's source.
+   */
+  artifactId: ArtifactId;
 }
 
 export {

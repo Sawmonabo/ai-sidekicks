@@ -95,16 +95,22 @@ export interface SessionLinkMethodDescriptors {
     readonly method: "session.relatedSession.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.link.add": {
     readonly method: "session.link.add";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.link.remove": {
     readonly method: "session.link.remove";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link SESSION_LINK_METHOD_DESCRIPTORS}. */
@@ -130,15 +136,21 @@ export const SESSION_LINK_METHOD_DESCRIPTORS: SessionLinkMethodDescriptors =
       method: "session.relatedSession.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.link.add": /* @__PURE__ */ Object.freeze({
       method: "session.link.add",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.link.remove": /* @__PURE__ */ Object.freeze({
       method: "session.link.remove",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

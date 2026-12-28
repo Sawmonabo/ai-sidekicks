@@ -218,42 +218,58 @@ export interface BrowserChromiumFetchResponse {
   started: true;
 }
 
+export { validateSiteOrigin } from "./checks/browser.js";
+
 /** The methods of {@link BROWSER_METHOD_DESCRIPTORS}, each with its kind. */
 export interface BrowserMethodDescriptors {
   readonly "browser.siteData.list": {
     readonly method: "browser.siteData.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "browser.site.signIn": {
     readonly method: "browser.site.signIn";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "browser.cookie.clear": {
     readonly method: "browser.cookie.clear";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "browser.siteData.forget": {
     readonly method: "browser.siteData.forget";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "browser.siteData.clear": {
     readonly method: "browser.siteData.clear";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "browser.chromium.read": {
     readonly method: "browser.chromium.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "browser.chromium.fetch": {
     readonly method: "browser.chromium.fetch";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link BROWSER_METHOD_DESCRIPTORS}. */
@@ -293,35 +309,49 @@ export const BROWSER_METHOD_DESCRIPTORS: BrowserMethodDescriptors = /* @__PURE__
     method: "browser.siteData.list",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "browser.site.signIn": /* @__PURE__ */ Object.freeze({
     method: "browser.site.signIn",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "browser.cookie.clear": /* @__PURE__ */ Object.freeze({
     method: "browser.cookie.clear",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "browser.siteData.forget": /* @__PURE__ */ Object.freeze({
     method: "browser.siteData.forget",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "browser.siteData.clear": /* @__PURE__ */ Object.freeze({
     method: "browser.siteData.clear",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "browser.chromium.read": /* @__PURE__ */ Object.freeze({
     method: "browser.chromium.read",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "browser.chromium.fetch": /* @__PURE__ */ Object.freeze({
     method: "browser.chromium.fetch",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
 });

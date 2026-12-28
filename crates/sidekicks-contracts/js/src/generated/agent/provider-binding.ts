@@ -7,9 +7,10 @@ import type { ProviderAccountId } from "../provider/account/record.js";
 import type { ProviderOptionSetting } from "../provider/declaration.js";
 import type { DeclaredLossKind } from "../provider/driver/declared-loss.js";
 import type { ProviderId } from "../provider/id.js";
+import type { SessionMode } from "../session/controls/methods.js";
 import type { SessionId } from "../session/id.js";
 import type { DeviceId } from "../trust-statement.js";
-import type { AgentId, AgentProviderBinding } from "./definition.js";
+import type { AgentId, AgentProviderBinding, AgentResolvedConfiguration } from "./definition.js";
 
 /** The event a deferred switch settles with when it applied. */
 export const AGENT_PROVIDER_BINDING_CHANGED_EVENT = "agent.providerBinding.changed" as const;
@@ -146,6 +147,44 @@ export type AgentBindingSwitchDisposition =
     };
 
 /**
+ * Where an effort was read. A new draft has an account but no conversation yet.
+ */
+export interface EffortScope {
+  /**
+   * The account actually serving the selection, even when the agent is unpinned.
+   */
+  account: ProviderAccountId;
+  /**
+   * An opaque identity for one resumable conversation.
+   */
+  conversation?: string;
+}
+/**
+ * A session-only toggle submitted through the normal model and effort controls.
+ */
+export interface EffortToggleSelection {
+  /**
+   * The account and conversation whose choices the person saw.
+   */
+  scope: EffortScope;
+  /**
+   * The mode whose previous effort the control remembers.
+   */
+  mode: SessionMode;
+  /**
+   * The model selected before opening the command.
+   */
+  sourceModelId: string;
+  /**
+   * The provider's target model slug, including when a picker id is an alias.
+   */
+  model: string;
+  /**
+   * The native effort toggled by this command.
+   */
+  level: string;
+}
+/**
  * The binding members a switch moves and the value each moves to; an omitted member does not
  * move. `largerWindow` as a number moves to that window in tokens and `null` back to the model's
  * default.
@@ -215,6 +254,19 @@ export interface AgentBindingSwitchPending {
   replacedSwitchId?: string;
 }
 /**
+ * The saved sidekick applied to an idle scratch session on another Try it.
+ */
+export interface ScratchLead {
+  /**
+   * The current saved name.
+   */
+  name: string;
+  /**
+   * The configuration the next opening uses, including the actual payer.
+   */
+  resolvedConfiguration: AgentResolvedConfiguration;
+}
+/**
  * The payload of [`AGENT_PROVIDER_BINDING_CHANGED_EVENT`]: a switch that applied. The landed
  * account is kept apart from `to`'s, so an agent that follows the current account is never
  * pinned to it.
@@ -228,6 +280,10 @@ export interface AgentProviderBindingChangedPayload {
    * What caused the change.
    */
   source: AgentBindingChangeSource;
+  /**
+   * A lead switch preserved in a fork's transcript. The fork starts on its own binding.
+   */
+  inheritedFromParent?: true;
   /**
    * What was lost.
    */
@@ -258,6 +314,10 @@ export interface AgentProviderBindingChangedPayload {
    */
   to: AgentProviderBinding;
   /**
+   * Present only when a new Try it applies fresh settings to the same idle lead.
+   */
+  scratchLead?: ScratchLead;
+  /**
    * The account the switch landed on.
    */
   landedProviderAccountId: ProviderAccountId;
@@ -271,9 +331,10 @@ export interface AgentProviderBindingChangedPayload {
   handOverBriefBytes?: number;
 }
 /**
- * The payload of [`AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT`]: an accepted switch that could
- * not be applied. The agent stays on `from`; exactly one of the two events ends every switch not
- * replaced.
+ * [`AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT`] ordinarily records a switch that could not
+ * be applied. If the provider refuses the login on the first request after a `currentAccount`
+ * move, this failure shares the landing's `switchId` and replaces its transcript notice.
+ * The log retains both events.
  */
 export interface AgentProviderBindingChangeFailedPayload {
   /**
@@ -301,7 +362,7 @@ export interface AgentProviderBindingChangeFailedPayload {
    */
   actor: DeviceId;
   /**
-   * The binding the agent stays on.
+   * The binding before the attempted switch.
    */
   from: AgentProviderBinding;
   /**
@@ -320,4 +381,5 @@ export {
   validateAgentBindingSwitchTarget,
   validateAgentProviderBindingChangeFailedPayload,
   validateAgentProviderBindingChangedPayload,
+  validateScratchLead,
 } from "../checks/agent/provider-binding.js";

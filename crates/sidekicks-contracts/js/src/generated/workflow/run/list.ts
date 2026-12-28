@@ -63,13 +63,17 @@ export type WorkflowRunSummary =
        */
       stepCount: number;
       /**
-       * What it cost, with the account that paid; absent where no provider was billed.
+       * What the run cost, by payer. Absent when nothing was spent.
        */
       cost?: WorkflowCost;
       /**
        * The Keep mark the row shows.
        */
       keep: boolean;
+      /**
+       * A finished run cannot be deleted yet because another run still needs it.
+       */
+      isNeededByAnotherRun?: true;
       /**
        * The run's own summary line, which a `Write a summary` step writes; absent until one
        * does.
@@ -131,13 +135,17 @@ export type WorkflowRunSummary =
        */
       stepCount: number;
       /**
-       * What it cost, with the account that paid; absent where no provider was billed.
+       * What the run cost, by payer. Absent when nothing was spent.
        */
       cost?: WorkflowCost;
       /**
        * The Keep mark the row shows.
        */
       keep: boolean;
+      /**
+       * A finished run cannot be deleted yet because another run still needs it.
+       */
+      isNeededByAnotherRun?: true;
       /**
        * The run's own summary line, which a `Write a summary` step writes; absent until one
        * does.
@@ -200,13 +208,17 @@ export type WorkflowRunSummary =
            */
           stepCount: number;
           /**
-           * What it cost, with the account that paid; absent where no provider was billed.
+           * What the run cost, by payer. Absent when nothing was spent.
            */
           cost?: WorkflowCost;
           /**
            * The Keep mark the row shows.
            */
           keep: boolean;
+          /**
+           * A finished run cannot be deleted yet because another run still needs it.
+           */
+          isNeededByAnotherRun?: true;
           /**
            * The run's own summary line, which a `Write a summary` step writes; absent until one
            * does.
@@ -264,13 +276,17 @@ export type WorkflowRunSummary =
            */
           stepCount: number;
           /**
-           * What it cost, with the account that paid; absent where no provider was billed.
+           * What the run cost, by payer. Absent when nothing was spent.
            */
           cost?: WorkflowCost;
           /**
            * The Keep mark the row shows.
            */
           keep: boolean;
+          /**
+           * A finished run cannot be deleted yet because another run still needs it.
+           */
+          isNeededByAnotherRun?: true;
           /**
            * The run's own summary line, which a `Write a summary` step writes; absent until one
            * does.
@@ -328,13 +344,17 @@ export type WorkflowRunSummary =
            */
           stepCount: number;
           /**
-           * What it cost, with the account that paid; absent where no provider was billed.
+           * What the run cost, by payer. Absent when nothing was spent.
            */
           cost?: WorkflowCost;
           /**
            * The Keep mark the row shows.
            */
           keep: boolean;
+          /**
+           * A finished run cannot be deleted yet because another run still needs it.
+           */
+          isNeededByAnotherRun?: true;
           /**
            * The run's own summary line, which a `Write a summary` step writes; absent until one
            * does.
@@ -392,13 +412,17 @@ export type WorkflowRunSummary =
            */
           stepCount: number;
           /**
-           * What it cost, with the account that paid; absent where no provider was billed.
+           * What the run cost, by payer. Absent when nothing was spent.
            */
           cost?: WorkflowCost;
           /**
            * The Keep mark the row shows.
            */
           keep: boolean;
+          /**
+           * A finished run cannot be deleted yet because another run still needs it.
+           */
+          isNeededByAnotherRun?: true;
           /**
            * The run's own summary line, which a `Write a summary` step writes; absent until one
            * does.
@@ -456,13 +480,17 @@ export type WorkflowRunSummary =
            */
           stepCount: number;
           /**
-           * What it cost, with the account that paid; absent where no provider was billed.
+           * What the run cost, by payer. Absent when nothing was spent.
            */
           cost?: WorkflowCost;
           /**
            * The Keep mark the row shows.
            */
           keep: boolean;
+          /**
+           * A finished run cannot be deleted yet because another run still needs it.
+           */
+          isNeededByAnotherRun?: true;
           /**
            * The run's own summary line, which a `Write a summary` step writes; absent until one
            * does.
@@ -520,13 +548,17 @@ export type WorkflowRunSummary =
            */
           stepCount: number;
           /**
-           * What it cost, with the account that paid; absent where no provider was billed.
+           * What the run cost, by payer. Absent when nothing was spent.
            */
           cost?: WorkflowCost;
           /**
            * The Keep mark the row shows.
            */
           keep: boolean;
+          /**
+           * A finished run cannot be deleted yet because another run still needs it.
+           */
+          isNeededByAnotherRun?: true;
           /**
            * The run's own summary line, which a `Write a summary` step writes; absent until one
            * does.
@@ -587,13 +619,17 @@ export type WorkflowRunSummary =
        */
       stepCount: number;
       /**
-       * What it cost, with the account that paid; absent where no provider was billed.
+       * What the run cost, by payer. Absent when nothing was spent.
        */
       cost?: WorkflowCost;
       /**
        * The Keep mark the row shows.
        */
       keep: boolean;
+      /**
+       * A finished run cannot be deleted yet because another run still needs it.
+       */
+      isNeededByAnotherRun?: true;
       /**
        * The run's own summary line, which a `Write a summary` step writes; absent until one
        * does.
@@ -655,13 +691,17 @@ export type WorkflowRunSummary =
        */
       stepCount: number;
       /**
-       * What it cost, with the account that paid; absent where no provider was billed.
+       * What the run cost, by payer. Absent when nothing was spent.
        */
       cost?: WorkflowCost;
       /**
        * The Keep mark the row shows.
        */
       keep: boolean;
+      /**
+       * A finished run cannot be deleted yet because another run still needs it.
+       */
+      isNeededByAnotherRun?: true;
       /**
        * The run's own summary line, which a `Write a summary` step writes; absent until one
        * does.
@@ -723,13 +763,17 @@ export type WorkflowRunSummary =
        */
       stepCount: number;
       /**
-       * What it cost, with the account that paid; absent where no provider was billed.
+       * What the run cost, by payer. Absent when nothing was spent.
        */
       cost?: WorkflowCost;
       /**
        * The Keep mark the row shows.
        */
       keep: boolean;
+      /**
+       * A finished run cannot be deleted yet because another run still needs it.
+       */
+      isNeededByAnotherRun?: true;
       /**
        * The run's own summary line, which a `Write a summary` step writes; absent until one
        * does.
@@ -791,13 +835,17 @@ export type WorkflowRunSummary =
        */
       stepCount: number;
       /**
-       * What it cost, with the account that paid; absent where no provider was billed.
+       * What the run cost, by payer. Absent when nothing was spent.
        */
       cost?: WorkflowCost;
       /**
        * The Keep mark the row shows.
        */
       keep: boolean;
+      /**
+       * A finished run cannot be deleted yet because another run still needs it.
+       */
+      isNeededByAnotherRun?: true;
       /**
        * The run's own summary line, which a `Write a summary` step writes; absent until one
        * does.
@@ -859,13 +907,17 @@ export type WorkflowRunSummary =
        */
       stepCount: number;
       /**
-       * What it cost, with the account that paid; absent where no provider was billed.
+       * What the run cost, by payer. Absent when nothing was spent.
        */
       cost?: WorkflowCost;
       /**
        * The Keep mark the row shows.
        */
       keep: boolean;
+      /**
+       * A finished run cannot be deleted yet because another run still needs it.
+       */
+      isNeededByAnotherRun?: true;
       /**
        * The run's own summary line, which a `Write a summary` step writes; absent until one
        * does.

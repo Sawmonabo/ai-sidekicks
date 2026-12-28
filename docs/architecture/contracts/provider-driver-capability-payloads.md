@@ -31,12 +31,9 @@ interface ProviderSessionHandle {
 // available look accepted after a restart. It reaches clients as a LIVE-SCOPED projection on
 // `AgentSubscribeResponse.agents[]`, present only while the binding it was read on is live.
 //
-// `declared` is carried VERBATIM and is deliberately not narrowed to `outputSpeedLevels`: that
-// vocabulary bounds what a caller may REQUEST, while this is what the provider REPORTED, and a
-// provider that returns a level the vocabulary does not list is reporting a real state under
-// version skew — coercing it to `off` would fabricate exactly the false reading this member exists
-// to prevent. `reason` is the provider's own explanation, present only where the provider supplied
-// one; its absence means the provider gave no reason, never that there was none. Both strings are
+// Keep `declared` verbatim even when it differs from every listed speed and the optional
+// `unlistedOutputSpeed`. A reported speed alone never authorizes a new selection.
+// Include `reason` only when the provider supplies an explanation. Both strings are
 // provider-authored and `FreeFormText<MAX>`-bounded per the head of provider-driver-payloads.md
 // §Plan-003.
 interface ProviderOutputSpeedState {
@@ -53,30 +50,24 @@ interface ProviderOutputSpeedLevel {
   kind: "standard" | "fast" | "other";
 }
 
-// One model row, mirrored from the provider's own list in its order and words (Claude Code's
-// `list_models`, which keeps the rows it grays; Codex's `model/list`).
+// One model row from the provider's catalog, in the provider's order and words.
 interface ProviderModel {
   id: string;
   name: string;
   capabilities: string[];
   // The provider's full-access caution for this model, in place of the usual YOLO note.
   yoloNote?: string;
-  // The provider's own reason, as sent, where it lists the model as unusable for this account; the
-  // row stays in the list, grayed with that reason. Absent on a usable row.
-  unavailableReason?: string;
-  // Per-model reasoning-effort levels, in the provider's order — the lists differ per model WITHIN
-  // one provider, so there is no provider-wide list (Spec-004 §Provider Parameter Vocabularies).
-  // `value` is the level as the provider sends it; `word` is the shared lowercase word the driver's
-  // effort map gives it (`xhigh` reads `extra high`), or the value as sent where the map has none.
-  // Absent = the model exposes no effort selection, and the composer draws no Effort row.
-  effortLevels?: Array<{ value: string; word: string }>;
-  // Choices available for this model, including the explicit reset. Use each ID as sent.
+  // Readable effort tokens for this model, in provider order. Omit when none can be shown.
+  effortLevels?: string[];
+  // A session-only effort command can remain active after this model stops offering it.
+  effortToggle?: ProviderEffortToggle;
+  // Picker choices for this model and account, including the explicit reset. Use each ID as sent.
   // Fast is identified by its role. Additional tiers keep the order the provider reports.
   outputSpeedLevels?: ProviderOutputSpeedLevel[];
-  // Whether this row is the model's larger window, offered beside its default row; the driver fills
-  // it from the provider (Codex's catalog `max_context_window`, Claude Code's `[1m]` mark on the
-  // model id). On Codex the row's `contextWindow` is the figure a pick of it records; a Claude
-  // larger row is picked by its own id.
+  // An additional speed ID the driver accepts as a typed shortcut. Keep it out of picker and
+  // command suggestions. Only the driver determines eligibility. If absent, infer no extra tier.
+  unlistedOutputSpeed?: string;
+  // Match the model ID and this flag together to distinguish the larger window from the default.
   largerWindow: boolean;
   // The provider's own catalog marks this model as the one a new session starts on; at most one row.
   isDefault: boolean;
@@ -85,9 +76,26 @@ interface ProviderModel {
   contextWindow?: number;
 }
 
+// Both directions use the session's effort control and leave saved preferences unchanged.
+interface ProviderEffortToggle {
+  // The provider's model name for the command. The picker ID may be an alias.
+  model: string;
+  // The effort token selected when enabling the command.
+  level: string;
+  // Offer only eligible targets. An active level can still be turned off when this is false.
+  canEnable: boolean;
+  // On the current model, wait for the provider to confirm ordinary usage has resumed.
+  requiresOrdinaryUsage: boolean;
+  // On disable, restore the previous effort for this conversation and mode if still listed.
+  // Otherwise use this fallback. Keep the current selection if neither is available.
+  fallback?: string;
+}
+
 interface ProviderMode {
   id: string;
   name: string;
+  // The provider's reason when this mode is visible but cannot currently be selected.
+  unavailableReason?: string;
 }
 
 // Effective sandbox/permission posture (shape owned by Spec-004, policy semantics by Spec-010

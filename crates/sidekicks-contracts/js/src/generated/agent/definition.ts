@@ -4,6 +4,7 @@
 // Saved agents: the definition registry, the binding that says which provider runs an agent, and the requests and refusals of the definition verbs.
 
 import type { WireInstant } from "../internal/wire-scalars.js";
+import type { SubscriptionId } from "../jsonrpc/streaming.js";
 import type { WslPlace } from "../place.js";
 import type { ProjectId } from "../project.js";
 import type { ProviderAccountId } from "../provider/account/record.js";
@@ -75,16 +76,6 @@ export type AgentListedProviderBinding =
        */
       effort: string | null;
       /**
-       * The speed; a saved definition leaves it absent.
-       */
-      outputSpeed?: string;
-      /**
-       * The session option values; a saved definition leaves them absent.
-       *
-       * @minItems 1
-       */
-      options?: [ProviderOptionSetting, ...ProviderOptionSetting[]];
-      /**
        * The larger window chosen, in tokens.
        */
       largerWindow?: number;
@@ -110,16 +101,6 @@ export type AgentListedProviderBinding =
        * The effort, or `null` for the driver's default.
        */
       effort: string | null;
-      /**
-       * The speed; a saved definition leaves it absent.
-       */
-      outputSpeed?: string;
-      /**
-       * The session option values; a saved definition leaves them absent.
-       *
-       * @minItems 1
-       */
-      options?: [ProviderOptionSetting, ...ProviderOptionSetting[]];
       /**
        * The larger window chosen, in tokens.
        */
@@ -156,6 +137,56 @@ export type AgentDefinitionScope = "global" | "project";
  * `originProvider`, or a plugin's, which is read-only.
  */
 export type AgentDefinitionOrigin = "ours" | "provider" | "plugin";
+/**
+ * A watch delivers snapshots. A delivery reserves the result of exactly one call.
+ */
+export type AgentDefinitionSubscribeRequest =
+  | {
+      mode: "watch";
+    }
+  | {
+      mode: "delivery";
+    };
+/**
+ * One complete line of the selected result, before splitting into byte pages.
+ */
+export type AgentDefinitionItem =
+  | {
+      kind: "definition";
+      /**
+       * Exact saved row.
+       */
+      definition: AgentDefinitionListEntry;
+    }
+  | {
+      kind: "skipped";
+      /**
+       * The original file name and reason.
+       */
+      file: SkippedImportFile;
+    }
+  | {
+      kind: "workflowUsage";
+      /**
+       * The saved agent.
+       */
+      definitionId: AgentDefinitionId;
+      /**
+       * Number of workflows using it.
+       */
+      count: number;
+    }
+  | {
+      kind: "lastUsedAt";
+      /**
+       * The saved agent.
+       */
+      definitionId: AgentDefinitionId;
+      /**
+       * Latest recorded use.
+       */
+      at: WireInstant;
+    };
 /**
  * The code of a definition that cannot resolve to a runnable agent, wherever its refusal is
  * carried: always `agent.definition.resolutionRefused`.
@@ -221,15 +252,12 @@ export type AgentDefinitionResolutionRefusedDetails =
       unsupportedProviderName: string;
     };
 /**
- * Why an update was refused: the definition is a plugin's agent, which is read-only, or a
- * reattach named a record that is not orphaned.
+ * Why an edit or deletion of a saved definition was refused.
  */
-export type AgentDefinitionUpdateRefusedReason = "pluginReadOnly" | "notOrphaned";
+export type AgentDefinitionUpdateRefusedReason = "pluginReadOnly" | "notOrphaned" | "sourceChanged";
 
 /**
- * Which provider runs an agent, on which model, paying from which account, at which effort,
- * speed and session options: one shape for a saved definition's bindings and a running
- * agent's binding.
+ * A running agent's provider, model, account, effort, speed and session options.
  */
 export interface AgentProviderBinding {
   /**
@@ -311,11 +339,63 @@ export interface AgentDefinitionBindings {
   /**
    * The default binding.
    */
-  default: AgentProviderBinding;
+  default: {
+    /**
+     * The provider.
+     */
+    providerName: ProviderId;
+    /**
+     * Only a provider no registered driver answers is named as the file gave it.
+     */
+    unsupportedProviderName?: never;
+    /**
+     * The model.
+     */
+    modelId: string;
+    /**
+     * The account, or `null` to follow the provider's current account.
+     */
+    providerAccountId: ProviderAccountId | null;
+    /**
+     * The effort, or `null` for the driver's default.
+     */
+    effort: string | null;
+    /**
+     * The larger window chosen, in tokens.
+     */
+    largerWindow?: number;
+  };
   /**
    * One binding per further provider.
+   *
+   * Items: A listed binding naming a provider a registered driver answers.
    */
-  overrides: AgentProviderBinding[];
+  overrides: {
+    /**
+     * The provider.
+     */
+    providerName: ProviderId;
+    /**
+     * Only a provider no registered driver answers is named as the file gave it.
+     */
+    unsupportedProviderName?: never;
+    /**
+     * The model.
+     */
+    modelId: string;
+    /**
+     * The account, or `null` to follow the provider's current account.
+     */
+    providerAccountId: ProviderAccountId | null;
+    /**
+     * The effort, or `null` for the driver's default.
+     */
+    effort: string | null;
+    /**
+     * The larger window chosen, in tokens.
+     */
+    largerWindow?: number;
+  }[];
 }
 /**
  * A write's bindings: `overrides` may be left out, and is stored as an empty list.
@@ -373,8 +453,7 @@ export interface AgentHooks {
   [k: string]: AgentHookGroup[] | undefined;
 }
 /**
- * One provider's failure to load a definition's file or a skill's folder, with the reason, so the
- * entry grays on that provider alone.
+ * One provider's failure to load a definition's file or a skill's folder.
  */
 export interface ProviderLoadError {
   /**
@@ -385,6 +464,10 @@ export interface ProviderLoadError {
    * Why it fails.
    */
   reason: string;
+  /**
+   * The saved agent has only repair data. No binding can run from this source.
+   */
+  sourceUnavailable?: true;
 }
 /**
  * One saved definition, as our own agent files hold it.
@@ -451,9 +534,13 @@ export interface AgentDefinition {
   updatedAt: WireInstant;
 }
 /**
- * One execution provider's identifier and the exact words that mention it.
+ * A binding's exact identifier in the calling provider's session.
  */
 export interface AgentDefinitionCallForm {
+  /**
+   * The configured provider that runs this binding.
+   */
+  targetProvider: ProviderId;
   /**
    * Name reported by an active child.
    */
@@ -545,11 +632,19 @@ export interface AgentDefinitionListEntry {
    */
   updatedAt: WireInstant;
   /**
-   * The exact invocation spelling in each provider's session.
+   * Invocation spellings by caller, with one form per supported target binding.
    */
   callForms: {
-    [k: string]: AgentDefinitionCallForm | undefined;
+    [k: string]: AgentDefinitionCallForm[] | undefined;
   };
+  /**
+   * The suggested name for an editable copy, on live library rows only.
+   */
+  copyName?: string;
+  /**
+   * The provider supplying native model defaults and tool rules, including in copies.
+   */
+  nativeProvider?: ProviderId;
   /**
    * Which files it came from.
    */
@@ -603,14 +698,74 @@ export interface AgentDefinitionListEntry {
   loadErrors: ProviderLoadError[];
 }
 /**
+ * Provider file restrictions for an independent conversation, including an explicit
+ * empty tool list. A native rule is never a grant to an application tool or server.
+ */
+export interface AgentNativeAccess {
+  /**
+   * The provider that interprets these rules.
+   */
+  providerName: ProviderId;
+  /**
+   * Tools the provider must exclude, including scoped rules.
+   */
+  disallowedTools?: string[];
+  /**
+   * The provider's own limit on agentic turns, separate from an application limit.
+   */
+  maxTurns?: number;
+}
+/**
+ * The provider role selected for a conversation. Inline server credentials are
+ * only read at launch, from the exact registered file this role came from.
+ */
+export interface AgentNativeRole {
+  /**
+   * Provider-facing name, including any plugin namespace.
+   */
+  name: string;
+  /**
+   * The description at selection.
+   */
+  description: string;
+  /**
+   * Skills preloaded for this role.
+   */
+  skills?: string[];
+  /**
+   * The provider's observer selection.
+   */
+  observer?: string;
+  /**
+   * Instructions sent to the observers.
+   */
+  observerMessage?: string;
+  /**
+   * The provider's critical system reminder.
+   */
+  criticalReminder?: string;
+  /**
+   * Named server references without commands or credentials.
+   */
+  servers?: string[];
+  /**
+   * Verified source revision required to load private declarations.
+   */
+  inlineRevision?: string;
+  /**
+   * The role's own first turn, only when chosen to lead a new session.
+   */
+  initialPrompt?: string;
+}
+/**
  * What a running agent was started with, echoed on whichever reply started it: a record of the
  * start with the resolved binding, never a live view of the definition, which may have moved.
  */
 export interface AgentResolvedConfiguration {
   /**
-   * The definition the agent came from.
+   * Absent for a general-purpose subagent with a delegated tool restriction.
    */
-  resolvedFromDefinitionId: AgentDefinitionId;
+  resolvedFromDefinitionId?: AgentDefinitionId;
   /**
    * The binding it resolved to.
    */
@@ -623,6 +778,14 @@ export interface AgentResolvedConfiguration {
    * The tool allowlist as applied.
    */
   toolAllowlist: string[] | null;
+  /**
+   * Native-file tool semantics and restrictions for the original provider.
+   */
+  nativeAccess?: AgentNativeAccess;
+  /**
+   * The captured native role, active only on its original provider.
+   */
+  nativeRole?: AgentNativeRole;
   /**
    * The hooks in effect at start.
    */
@@ -651,6 +814,109 @@ export interface AgentResolvedConfiguration {
   goal: string | null;
 }
 /**
+ * Select the acknowledged one-shot subscription that will own this list.
+ */
+export interface AgentDefinitionListRequest {
+  /**
+   * The reservation on the calling connection.
+   */
+  subscriptionId: SubscriptionId;
+}
+/**
+ * Reserve delivery before applying the enclosed request.
+ */
+export interface AgentDefinitionCreateCall {
+  /**
+   * The one-shot subscription on the calling connection.
+   */
+  subscriptionId: SubscriptionId;
+  /**
+   * The complete logical input.
+   */
+  request: AgentDefinitionCreateRequest;
+}
+/**
+ * Reserve delivery before applying the enclosed request.
+ */
+export interface AgentDefinitionUpdateCall {
+  /**
+   * The one-shot subscription on the calling connection.
+   */
+  subscriptionId: SubscriptionId;
+  /**
+   * The complete logical input.
+   */
+  request: AgentDefinitionUpdateRequest;
+}
+/**
+ * Reserve delivery before applying the enclosed request.
+ */
+export interface AgentDefinitionImportCall {
+  /**
+   * The one-shot subscription on the calling connection.
+   */
+  subscriptionId: SubscriptionId;
+  /**
+   * The complete logical input.
+   */
+  request: AgentDefinitionImportRequest;
+}
+/**
+ * A frozen result, including the availability of each independent usage reading.
+ */
+export interface AgentDefinitionReceipt {
+  /**
+   * The subscription that owns this result.
+   */
+  subscriptionId: SubscriptionId;
+  /**
+   * A zero-based revision within this subscription.
+   */
+  sequence: number;
+  /**
+   * Number of newline-terminated records. Zero requires no page calls.
+   */
+  itemCount: number;
+  /**
+   * A successful workflow count can contain no records.
+   */
+  workflowUsage: boolean;
+  /**
+   * A successful run-history reading can contain no records.
+   */
+  lastUsedAt: boolean;
+}
+/**
+ * The next contiguous span. A consumed or foreign position cannot select a result.
+ */
+export interface AgentDefinitionPageRequest {
+  /**
+   * The live subscription on this connection.
+   */
+  subscriptionId: SubscriptionId;
+  /**
+   * The receipt's revision.
+   */
+  sequence: number;
+  /**
+   * Number of bytes already consumed for this result.
+   */
+  offset: number;
+}
+/**
+ * A bounded piece of the UTF-8 JSON lines encoded from [AgentDefinitionItem].
+ */
+export interface AgentDefinitionPageResponse {
+  /**
+   * The next bytes in order, with LF after every item including the last.
+   */
+  data: Uint8Array;
+  /**
+   * Whether another page remains in this revision.
+   */
+  more: boolean;
+}
+/**
  * The whole registry and two readings folded per reply and never stored. Each reading is absent
  * as a whole only when its source could not be read, so a card leaves its line out rather than
  * showing zero; a definition never run has no `lastUsedAt` key.
@@ -674,15 +940,19 @@ export interface AgentDefinitionListResponse {
   };
 }
 /**
- * A new definition. An omitted member is stored as its null state, so a definition never
- * silently pins today's default; `scope` defaults to `global`, and a project scope names its
- * project.
+ * A new definition. An omitted setting keeps its null state unless copied from a native
+ * definition. The scope defaults to global and a project scope names its project.
  */
 export interface AgentDefinitionCreateRequest {
   /**
    * The name.
    */
   name: string;
+  /**
+   * Copy provider-specific options from this revision, retaining its selector grammar
+   * and exclusions. Omitting the tool list also keeps that revision's selectors.
+   */
+  copyNativeFrom?: AgentDefinitionSelection;
   /**
    * The bindings.
    */
@@ -744,7 +1014,8 @@ export interface AgentDefinitionCreateResponse {
   definition: AgentDefinitionListEntry;
 }
 /**
- * A partial patch: an absent member is unchanged and `null` clears to the inherit state;
+ * A partial patch against the selected version, source and file state. An absent
+ * patch field is unchanged and `null` clears it to the inherit state.
  * `bindings` and `hooks` replace the stored value whole. `reattachFilePath` reattaches an
  * orphaned record to a provider's file, the path main's relay put in place of the chooser's
  * token.
@@ -754,6 +1025,18 @@ export interface AgentDefinitionUpdateRequest {
    * The definition.
    */
   definitionId: AgentDefinitionId;
+  /**
+   * The update time on the selected row.
+   */
+  expectedUpdatedAt: WireInstant;
+  /**
+   * Whether the selected row was a record without a file.
+   */
+  expectedOrphaned: boolean;
+  /**
+   * Compare with the recorded path only. The registry selects the actual file.
+   */
+  expectedSourcePath: string;
   /**
    * The name.
    */
@@ -816,15 +1099,25 @@ export interface AgentDefinitionUpdateResponse {
   definition: AgentDefinitionListEntry;
 }
 /**
- * Deletes a definition: never refused and never cascading. On a provider's own agent the daemon
- * deletes that file and the record beside it in one act; on an orphaned record it discards the
- * record.
+ * The exact definition revision selected for a copy, edit or deletion.
  */
-export interface AgentDefinitionDeleteRequest {
+export interface AgentDefinitionSelection {
   /**
    * The definition.
    */
   definitionId: AgentDefinitionId;
+  /**
+   * The update time on the selected row.
+   */
+  expectedUpdatedAt: WireInstant;
+  /**
+   * Whether the selected row was a record without a file.
+   */
+  expectedOrphaned: boolean;
+  /**
+   * Compare with the recorded path only. The registry selects the actual file.
+   */
+  expectedSourcePath: string;
 }
 /**
  * A delete's answer.
@@ -837,7 +1130,7 @@ export interface AgentDefinitionDeleteResponse {
 }
 /**
  * Writes the chosen definitions into the folder the person picked, one Markdown file each, every
- * binding with its account left out. An unknown id refuses the whole export.
+ * binding with its account left out. An unknown or orphaned id refuses the whole export.
  */
 export interface AgentDefinitionExportRequest {
   /**
@@ -922,10 +1215,13 @@ export interface AgentDefinitionUpdateRefusedDetails {
 
 export {
   validateAgentAccentHue,
+  validateAgentDefinitionCallForm,
   validateAgentDefinitionId,
   validateAgentHookGroup,
   validateAgentId,
   validateAgentMemoryScope,
+  validateAgentNativeAccess,
+  validateAgentNativeRole,
   validateAgentProviderBinding,
   validateAgentResolvedConfiguration,
 } from "../checks/agent/definition.js";

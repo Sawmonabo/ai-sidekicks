@@ -143,6 +143,38 @@ export type WorkflowTriggerInput =
     };
 
 /**
+ * A literal read of JSON fields in one expression, for comparison with observed items.
+ */
+export interface WorkflowExpressionField {
+  /**
+   * The parameter containing the expression.
+   */
+  param: string;
+  /**
+   * The named producer, absent for the step's input.
+   */
+  sourceId?: WorkflowNodeId;
+  /**
+   * Object keys below the item's JSON, keeping a dot inside a key literal.
+   */
+  path: string[];
+}
+/**
+ * One edited node's bound labels and static fields. Only the bindings are saved.
+ */
+export interface WorkflowExpressionIndex {
+  /**
+   * The stable node bindings, when any.
+   */
+  bindings?: {
+    [k: string]: WorkflowNodeId | undefined;
+  };
+  /**
+   * Reads whose source and path are statically known.
+   */
+  fields: WorkflowExpressionField[];
+}
+/**
  * A node's retries on failure, as the author asks for them; the engine clamps both.
  */
 export interface WorkflowNodeRetry {

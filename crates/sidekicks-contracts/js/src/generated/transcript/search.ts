@@ -90,6 +90,10 @@ export const TRANSCRIPT_SEARCH_EVENTS = [
   "user.message.sent",
   "agent.message.sent",
   "agent.toolCall.invoked",
+  "session.tool.updated",
+  "agent.toolCall.completed",
+  "agent.toolCall.failed",
+  "agent.command.ended",
   "agent.thinking.updated",
   "session.created",
   "agent.providerBinding.changed",
@@ -111,8 +115,18 @@ export const TRANSCRIPT_SEARCH_EVENTS = [
   "agent.turn.rerouted",
   "agent.run.recoverySteps.added",
   "agent.run.failed",
+  "worktree.bound",
+  "workspace.prepared",
+  "worktree.retired",
   "session.sweptToCheckout",
+  "session.converted",
 ] as const;
+
+/** The chat's conversion receipt, followed by its copy counts. */
+export const CONVERTED_TO_PROJECT_LABEL = "Converted to project" as const;
+
+/** The words queued for the next provider input after a conversion left files behind. */
+export const CONVERSION_NOTE_LABEL = "Note to the sidekick" as const;
 
 /** The interruption labels used by the conversation and its search. */
 export const TURN_INTERRUPTED_LABEL = "Turn interrupted" as const;
@@ -173,14 +187,8 @@ export const SWITCH_TO_LABEL = "Switch to" as const;
 /** The word after a failed switch's destination. */
 export const SWITCH_FAILED_LABEL = "failed" as const;
 
-/** A change of effort on the same model. */
-export const EFFORT_CHANGED_LABEL = "Effort changed" as const;
-
-/** A change of output speed on the same model. */
+/** A provider used a different output speed than requested. */
 export const OUTPUT_SPEED_CHANGED_LABEL = "Output speed changed" as const;
-
-/** A change of model options, whose contents stay out of the transcript. */
-export const MODEL_OPTIONS_CHANGED_LABEL = "Model options changed" as const;
 
 /** The destination of a switch to the model's own context window. */
 export const DEFAULT_CONTEXT_LABEL = "default context" as const;
@@ -233,8 +241,17 @@ export const SPEND_INTERRUPTION_LABEL = "Stopped at the spend limit" as const;
 /** The token limit line shared by the transcript and its search index. */
 export const TOKEN_LIMIT_LABEL = "Token limit reached" as const;
 
-/** The voice started line shared by the transcript and its search index. */
-export const VOICE_STARTED_LABEL = "Voice started" as const;
+/** The named voice actions and gestures shared by the composer, transcript and index. */
+export const VOICE_DICTATE_LABEL = "Dictate" as const;
+
+/** A spoken exchange. */
+export const VOICE_CALL_LABEL = "Live call" as const;
+
+/** Hold to speak. */
+export const VOICE_HOLD_HINT = "Hold Space to talk" as const;
+
+/** Tap to speak in an empty draft. */
+export const VOICE_TAP_HINT = "Tap Space to talk" as const;
 
 /** The voice ended line shared by the transcript and its search index. */
 export const VOICE_ENDED_LABEL = "Voice ended" as const;
@@ -309,6 +326,21 @@ export const PROVIDER_RESTARTED_LABEL = "Restarted" as const;
 
 /** The provider crash loop line shared by the transcript and its search index. */
 export const PROVIDER_CRASH_LOOP_LABEL = "Not restarted" as const;
+
+/** The conversation and search join these labels to the recorded worktree names. */
+export const WORKTREE_LABEL = "Worktree" as const;
+
+/** Between the new checkout's name and the ref it started from. */
+export const CREATED_OFF_LABEL = "created off" as const;
+
+/** After the retired checkout's name. */
+export const REMOVED_LABEL = "removed" as const;
+
+/** A requested move to another checkout. */
+export const MOVED_TO_WORKTREE_LABEL = "Moved to worktree" as const;
+
+/** A requested move to the project's own checkout. */
+export const MOVED_TO_REPO_ROOT_LABEL = "Moved to the repo root" as const;
 
 /** The swept to checkout line shared by the transcript and its search index. */
 export const SWEPT_TO_CHECKOUT_LABEL = "Worktree removed · Moved back to the repo root" as const;

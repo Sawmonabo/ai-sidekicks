@@ -1,9 +1,10 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// A goal inside a session: the condition one agent works toward, the two methods that set and clear it, and the two events that record each change.
+// An agent's native goal, its commands and the events recording each change.
 
 import type { AgentId } from "../agent/definition.js";
+import type { Sha256Hex } from "../release-manifest.js";
 import type { SessionAcknowledgment } from "./controls/methods.js";
 import type { SessionId } from "./id.js";
 
@@ -20,6 +21,36 @@ export type SessionGoalStatus =
   | "budgetLimited"
   | "complete"
   | "impossible";
+/**
+ * The provider's response to opening or saving an existing objective.
+ */
+export type SessionGoalEditResult =
+  | {
+      kind: "draft";
+      /**
+       * The objective and its original selection.
+       */
+      draft: SessionGoalEdit;
+      /**
+       * A read failure leaves the literal reference available to edit.
+       */
+      summary?: string;
+    }
+  | {
+      kind: "saved";
+      /**
+       * Its reported status, usage and budget.
+       */
+      summary: string;
+      /**
+       * Only opening the editor supplies the draft.
+       */
+      draft?: never;
+    };
+/**
+ * An explicit goal command that never supplies a new objective.
+ */
+export type SessionGoalControl = "read" | "pause" | "resume";
 
 /**
  * A goal's condition, as the person wrote it. `text` has no length cap of the app's own; it is
@@ -33,7 +64,20 @@ export interface SessionGoal {
   text: string;
 }
 /**
- * Sets or replaces the goal of one agent in the session. The last write wins.
+ * A provider's editable objective and the selection to recheck before saving it.
+ */
+export interface SessionGoalEdit {
+  /**
+   * The full condition, including the contents of a native goal file.
+   */
+  goal: SessionGoal;
+  /**
+   * Identifies the original conversation and goal without exposing provider handles.
+   */
+  revision: Sha256Hex;
+}
+/**
+ * Sets or replaces one agent's goal, or edits the goal the person opened.
  */
 export interface SessionGoalUpdateRequest {
   /**
@@ -48,19 +92,23 @@ export interface SessionGoalUpdateRequest {
    * The goal.
    */
   goal: SessionGoal;
+  /**
+   * Present only on save from the native editor. The condition is then literal.
+   */
+  editRevision?: Sha256Hex;
 }
 /**
- * The accepted goal, echoed exactly as the `session.goal.updated` event carries it.
+ * Acknowledges an applied change, or supplies the result of an explicit edit.
  */
 export interface SessionGoalUpdateResponse {
   /**
-   * The session.
+   * The addressed session.
    */
   sessionId: SessionId;
   /**
-   * The goal.
+   * Only for a native editor command or its save.
    */
-  goal: SessionGoal;
+  edit?: SessionGoalEditResult;
 }
 /**
  * Removes one agent's goal. With no goal set it succeeds, as a provider's own clear does.
@@ -74,6 +122,23 @@ export interface SessionGoalClearRequest {
    * The agent.
    */
   agentId: AgentId;
+}
+/**
+ * Reads or changes the status of one agent's native goal.
+ */
+export interface SessionGoalControlRequest {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+  /**
+   * The addressed agent.
+   */
+  agentId: AgentId;
+  /**
+   * The requested operation.
+   */
+  control: SessionGoalControl;
 }
 /**
  * The `session.goal.updated` payload: the goal and where it now stands. `reason` is the provider's
@@ -132,11 +197,22 @@ export interface SessionGoalMethodDescriptors {
     readonly method: "session.goal.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.goal.clear": {
     readonly method: "session.goal.clear";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
+  readonly "session.goal.control": {
+    readonly method: "session.goal.control";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link SESSION_GOAL_METHOD_DESCRIPTORS}. */
@@ -149,6 +225,10 @@ export interface SessionGoalMethodTypes {
     readonly params: SessionGoalClearRequest;
     readonly result: SessionAcknowledgment;
   };
+  readonly "session.goal.control": {
+    readonly params: SessionGoalControlRequest;
+    readonly result: SessionAcknowledgment;
+  };
 }
 /** The goal methods' wire contract: name, procedure type and types. */
 export const SESSION_GOAL_METHOD_DESCRIPTORS: SessionGoalMethodDescriptors =
@@ -157,10 +237,21 @@ export const SESSION_GOAL_METHOD_DESCRIPTORS: SessionGoalMethodDescriptors =
       method: "session.goal.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.goal.clear": /* @__PURE__ */ Object.freeze({
       method: "session.goal.clear",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
+    }),
+    "session.goal.control": /* @__PURE__ */ Object.freeze({
+      method: "session.goal.control",
+      procedureType: "mutation",
+      mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

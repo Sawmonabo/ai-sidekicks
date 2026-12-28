@@ -6,11 +6,24 @@
 import type { WireInstant } from "./internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse } from "./jsonrpc/streaming.js";
 import type { KeychainRefusalCause } from "./keychain.js";
+import type { MachineId } from "./machine/id.js";
+import type { EmailDigestSettings, NotificationKind } from "./machine/settings.js";
 import type { EmptyPayload } from "./method-descriptor.js";
+import type { Place } from "./place.js";
 import type { ProviderId } from "./provider/id.js";
+import type { PushCollapseId } from "./push.js";
 import type { EventCursor, SessionId } from "./session/id.js";
 import type { WorkflowNodeId } from "./workflow/definition/document.js";
 import type { WorkflowRunId } from "./workflow/run/id.js";
+
+/** HPKE application context for an encrypted push, in UTF-8. */
+export const PUSH_INFO = "sidekicks.push.v1" as const;
+
+/** The X-Wing encapsulated key preceding the authenticated ciphertext. */
+export const PUSH_ENCAPSULATED_KEY_BYTES = 1120 as const;
+
+/** These 32-byte tags and the two moment bounds fit in the visible Web Push. */
+export const WEB_PUSH_ACTIVE_WAIT_LIMIT = 32 as const;
 
 /**
  * The longest id an attention entry carries: its own, its moment's, its run's and its source
@@ -21,8 +34,12 @@ export const ATTENTION_ID_MAX_LEN = 256 as const;
 /** The longest mail password or web address the daemon accepts. */
 export const ATTENTION_DELIVERY_SECRET_MAX_LEN = 8192 as const;
 
-/** Domains whose outgoing service requires Microsoft sign-in. */
-export const MICROSOFT_MAIL_HOSTS = ["office365.com", "outlook.com", "hotmail.com"] as const;
+/** Remove the prefix through the last @ and non-directory characters before lowercasing. */
+export const MAIL_DOMAIN_FILTER_PATTERN = "^[\\s\\S]*@|[^a-zA-Z0-9.-]" as const;
+
+/** Microsoft mail hosts and subdomains, with ASCII case and optional trailing dots. */
+export const MICROSOFT_MAIL_HOST_PATTERN =
+  "(?:^|\\.)(?:[Oo][Ff][Ff][Ii][Cc][Ee]365|[Oo][Uu][Tt][Ll][Oo][Oo][Kk]|[Hh][Oo][Tt][Mm][Aa][Ii][Ll])\\.[Cc][Oo][Mm]\\.*$" as const;
 
 /** Every attention trigger; a client never invents one. */
 export const ATTENTION_TRIGGERS = [
@@ -30,6 +47,7 @@ export const ATTENTION_TRIGGERS = [
   "pendingInput",
   "runCompleted",
   "runFailed",
+  "requestUpdated",
   "workflowNotify",
   "providerBuild",
 ] as const;
@@ -55,6 +73,7 @@ export type AttentionTrigger =
   | "pendingInput"
   | "runCompleted"
   | "runFailed"
+  | "requestUpdated"
   | "workflowNotify"
   | "providerBuild";
 /**
@@ -69,7 +88,8 @@ export type AttentionMomentTrigger =
   | "pendingApproval"
   | "pendingInput"
   | "runCompleted"
-  | "runFailed";
+  | "runFailed"
+  | "requestUpdated";
 /**
  * A banner state main settles a `pending` entry to; settling back to `pending` is refused.
  */
@@ -99,8 +119,8 @@ export type AttentionItem =
        * `plan:<planId>` or `session:<sessionId>`, and for a Notify step, which is also its
        * entry's id, `notify:` and 32 hex digits of the BLAKE3 hash of its run, node and
        * execution index. A provider's build, also its entry's id, is `providerBuild:` and 32
-       * hex digits of the BLAKE3 hash of the provider and the build. The daemon mints each
-       * form within the 64 bytes a banner's tag and a push's collapse id hold.
+       * hex digits of the BLAKE3 hash of the installation and build. A push derives a 32-character
+       * collapse id from the machine and this moment.
        */
       momentId: string;
       /**
@@ -176,8 +196,8 @@ export type AttentionItem =
        * `plan:<planId>` or `session:<sessionId>`, and for a Notify step, which is also its
        * entry's id, `notify:` and 32 hex digits of the BLAKE3 hash of its run, node and
        * execution index. A provider's build, also its entry's id, is `providerBuild:` and 32
-       * hex digits of the BLAKE3 hash of the provider and the build. The daemon mints each
-       * form within the 64 bytes a banner's tag and a push's collapse id hold.
+       * hex digits of the BLAKE3 hash of the installation and build. A push derives a 32-character
+       * collapse id from the machine and this moment.
        */
       momentId: string;
       /**
@@ -244,7 +264,7 @@ export type AttentionItem =
        */
       id: string;
       /**
-       * `providerBuild:` and 32 hex digits of the BLAKE3 hash of the provider and the build.
+       * `providerBuild:` and 32 hex digits of the BLAKE3 hash of the installation and build.
        */
       momentId: string;
       /**
@@ -275,6 +295,81 @@ export type AttentionItem =
        * Always `withheld`: no banner is raised for it.
        */
       bannerState: "withheld";
+    };
+/**
+ * The authenticated JSON inside one sealed push. A device groups its notifications
+ * by machine and replaces the one with the same collapse id.
+ */
+export type PushNotice =
+  | {
+      type: "show";
+      /**
+       * The machine that owns the moment.
+       */
+      machineId: MachineId;
+      /**
+       * Its name when there is more than one machine.
+       */
+      machineName?: string;
+      /**
+       * The session to open.
+       */
+      sessionId: SessionId;
+      /**
+       * The workflow run to open, when present.
+       */
+      workflowRunId?: WorkflowRunId;
+      /**
+       * The platform replacement tag.
+       */
+      collapseId: PushCollapseId;
+      /**
+       * The attention moment on this machine.
+       */
+      momentId: string;
+      /**
+       * The public session or run name.
+       */
+      displayName: string;
+      /**
+       * The public state or the Notify step's message.
+       */
+      stateWord: string;
+      /**
+       * The recipient's notification kind.
+       */
+      kind: NotificationKind;
+      /**
+       * Web Push always displays a notice alongside any withdrawals.
+       */
+      web?: WebPushUpdate;
+      /**
+       * Unresolved actionable items on this machine, if enabled.
+       */
+      waitingCount?: number;
+      /**
+       * When the moment was raised.
+       */
+      at: WireInstant;
+    }
+  | {
+      type: "withdraw";
+      /**
+       * The machine that owns the moment.
+       */
+      machineId: MachineId;
+      /**
+       * The platform replacement tag.
+       */
+      collapseId: PushCollapseId;
+      /**
+       * The attention moment on this machine.
+       */
+      momentId: string;
+      /**
+       * Unresolved actionable items on this machine, if enabled.
+       */
+      waitingCount?: number;
     };
 /**
  * Where the desktop sends an eligible banner.
@@ -337,8 +432,56 @@ export type AttentionDeliveryStoreUnavailableCause =
   | "secretMissing"
   | "secretDamaged";
 /**
- * What the web address last did. The address is shown back as its scheme and host only, present
- * exactly when an address is saved; neither the address nor its signing secret is ever sent.
+ * Only the selected mailbox's credential status, never the password or token.
+ */
+export type AttentionMailCredentials =
+  | {
+      state: "read";
+      /**
+       * The Microsoft sign-in status for this mailbox.
+       */
+      signIn: AttentionMailSignIn;
+      /**
+       * Whether a password is saved for this recipient, server, port and user name.
+       */
+      passwordSaved: boolean;
+    }
+  | {
+      state: "unavailable";
+      /**
+       * Why the service could not check this mailbox's credentials.
+       */
+      cause: KeychainRefusalCause;
+    }
+  | {
+      state: "mailboxChanged";
+    }
+  | {
+      state: "settingsUnavailable";
+    };
+/**
+ * The public part of a saved address. A refused read proves nothing about whether it exists.
+ */
+export type AttentionWebAddressReading =
+  | {
+      state: "saved";
+      /**
+       * The saved address as `scheme://host`, without the port, path or query.
+       */
+      host: string;
+    }
+  | {
+      state: "empty";
+    }
+  | {
+      state: "unavailable";
+      /**
+       * Why the service could not check for a saved address.
+       */
+      cause: KeychainRefusalCause;
+    };
+/**
+ * What the web address last did, independently of access to the address itself.
  */
 export type AttentionWebAddressDelivery = {
   lastOutcome?: {
@@ -346,13 +489,9 @@ export type AttentionWebAddressDelivery = {
   };
 } & {
   /**
-   * Whether an address is saved.
+   * The address reading from the credential store.
    */
-  saved: boolean;
-  /**
-   * The saved address's scheme and host, or `null` when nothing is saved.
-   */
-  host: string | null;
+  address: AttentionWebAddressReading;
   /**
    * Its last attempt, or `null`.
    */
@@ -367,9 +506,9 @@ export type AttentionEmailDigestDelivery = {
   };
 } & {
   /**
-   * The saved Microsoft account's state.
+   * The current credential reading for this mailbox.
    */
-  signIn: AttentionMailSignIn;
+  credentials: AttentionMailCredentials;
   /**
    * Domains and aliases the service already knows how to reach.
    */
@@ -379,10 +518,6 @@ export type AttentionEmailDigestDelivery = {
    */
   microsoftMailDomains: MailDomain[];
   /**
-   * Whether a mail password is saved.
-   */
-  passwordSaved: boolean;
-  /**
    * Its last attempt, or `null`.
    */
   lastOutcome: AttentionDeliveryOutcome | null;
@@ -390,7 +525,12 @@ export type AttentionEmailDigestDelivery = {
 /**
  * What a channel still needs before it can send.
  */
-export type AttentionDeliveryMissing = "address" | "mailServer" | "signIn" | "password";
+export type AttentionDeliveryMissing =
+  | "address"
+  | "mailServer"
+  | "signIn"
+  | "password"
+  | "mailboxChanged";
 
 /**
  * A provider's new build: the build its command moved from and to, with the address of the
@@ -402,6 +542,10 @@ export interface AttentionProviderBuild {
    * The provider.
    */
   provider: ProviderId;
+  /**
+   * The installation's place on Windows, absent on a single-place system.
+   */
+  place?: Place;
   /**
    * The build the command moved from; absent on a build only available.
    */
@@ -417,6 +561,64 @@ export interface AttentionProviderBuild {
   releaseNotesAddress?: string;
 }
 /**
+ * All waiting tags in one interval of the machine's ASCII moment ids.
+ * An omitted bound extends to the corresponding end of the order.
+ */
+export interface WebPushWaits {
+  /**
+   * Exclusive lower bound.
+   */
+  after?: string;
+  /**
+   * Inclusive upper bound.
+   */
+  through?: string;
+  /**
+   * The same tags the browser uses for live and pushed cards.
+   *
+   * @maxItems 32
+   */
+  collapseIds: PushCollapseId[];
+}
+/**
+ * The sending machine's ordering and withdrawal evidence for one web recipient.
+ */
+export interface WebPushUpdate {
+  /**
+   * First decision for this visible notice.
+   */
+  decision: number;
+  /**
+   * Machine attention version at the read of the badge and active waits.
+   */
+  version: number;
+  /**
+   * Withdrawal evidence, independent of the optional badge count.
+   */
+  waits: WebPushWaits;
+}
+/**
+ * A banner that passed the shared quiet and mute rules, before device switches.
+ */
+export interface DeviceBanner {
+  /**
+   * Machine attention version at the first decision, shared with push delivery.
+   */
+  decision: number;
+  /**
+   * The entry carrying the words and destination.
+   */
+  entryId: string;
+  /**
+   * The same platform tag as a push from this machine.
+   */
+  collapseId: PushCollapseId;
+  /**
+   * The switch to apply on the device.
+   */
+  kind: NotificationKind;
+}
+/**
  * The whole projection, as every emission of `attention.subscribe` carries it.
  */
 export interface AttentionProjection {
@@ -424,6 +626,15 @@ export interface AttentionProjection {
    * Every entry.
    */
   items: AttentionItem[];
+  /**
+   * Decisions for a connected device's whole-machine subscription. Each window
+   * lists its candidates in priority order. Only the first enabled kind posts.
+   */
+  deviceBanners?: DeviceBanner[][];
+  /**
+   * Machine attention version of a linked device's whole projection, even if empty.
+   */
+  deviceVersion?: number;
   /**
    * Whether a desktop on this machine is handling banners, for the login task.
    */
@@ -547,6 +758,10 @@ export interface AttentionDeliveryOutcome {
    */
   stage?: AttentionDeliveryRefusalStage;
   /**
+   * The rejected SMTP exchange's three-digit reply, without the server's text.
+   */
+  smtpCode?: number;
+  /**
    * The address's HTTP status, or `null`.
    */
   httpStatus: number | null;
@@ -554,6 +769,15 @@ export interface AttentionDeliveryOutcome {
    * Messages given up on since the last delivery.
    */
   undelivered: number;
+}
+/**
+ * The account that the person reviewed for listing or removing a password.
+ */
+export interface AttentionMailboxRequest {
+  /**
+   * Only the recipient and transport fields are compared.
+   */
+  expected: EmailDigestSettings;
 }
 /**
  * What each channel last did.
@@ -591,6 +815,10 @@ export interface AttentionDeliveryTestResponse {
  * never sent back.
  */
 export interface AttentionMailPasswordUpdateRequest {
+  /**
+   * The recipient and transport reviewed before entering the password.
+   */
+  expected: EmailDigestSettings;
   /**
    * The password.
    */
@@ -654,6 +882,9 @@ export {
   validateAttentionMailAccountSignInCompletedPayload,
   validateAttentionMailSignInOutcome,
   validateAttentionMailSignInReason,
+  validatePushNotice,
+  validateWebPushUpdate,
+  validateWebPushWaits,
 } from "./checks/attention.js";
 
 /** The methods of {@link ATTENTION_METHOD_DESCRIPTORS}, each with its kind. */
@@ -662,61 +893,85 @@ export interface AttentionMethodDescriptors {
     readonly method: "attention.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "attention.banner.settle": {
     readonly method: "attention.banner.settle";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "attention.seen.update": {
     readonly method: "attention.seen.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "attention.delivery.list": {
     readonly method: "attention.delivery.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "attention.delivery.test": {
     readonly method: "attention.delivery.test";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "attention.mailPassword.update": {
     readonly method: "attention.mailPassword.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "attention.mailPassword.delete": {
     readonly method: "attention.mailPassword.delete";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "attention.mailAccount.signIn": {
     readonly method: "attention.mailAccount.signIn";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "attention.mailAccount.signOut": {
     readonly method: "attention.mailAccount.signOut";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "attention.webAddress.update": {
     readonly method: "attention.webAddress.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "attention.webAddress.secret.rotate": {
     readonly method: "attention.webAddress.secret.rotate";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "attention.webAddress.delete": {
     readonly method: "attention.webAddress.delete";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link ATTENTION_METHOD_DESCRIPTORS}. */
@@ -735,7 +990,7 @@ export interface AttentionMethodTypes {
     readonly result: EmptyPayload;
   };
   readonly "attention.delivery.list": {
-    readonly params: EmptyPayload;
+    readonly params: AttentionMailboxRequest;
     readonly result: AttentionDeliveryListResponse;
   };
   readonly "attention.delivery.test": {
@@ -747,7 +1002,7 @@ export interface AttentionMethodTypes {
     readonly result: EmptyPayload;
   };
   readonly "attention.mailPassword.delete": {
-    readonly params: EmptyPayload;
+    readonly params: AttentionMailboxRequest;
     readonly result: EmptyPayload;
   };
   readonly "attention.mailAccount.signIn": {
@@ -778,60 +1033,84 @@ export const ATTENTION_METHOD_DESCRIPTORS: AttentionMethodDescriptors =
       method: "attention.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "attention.banner.settle": /* @__PURE__ */ Object.freeze({
       method: "attention.banner.settle",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "attention.seen.update": /* @__PURE__ */ Object.freeze({
       method: "attention.seen.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "attention.delivery.list": /* @__PURE__ */ Object.freeze({
       method: "attention.delivery.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "attention.delivery.test": /* @__PURE__ */ Object.freeze({
       method: "attention.delivery.test",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "attention.mailPassword.update": /* @__PURE__ */ Object.freeze({
       method: "attention.mailPassword.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "attention.mailPassword.delete": /* @__PURE__ */ Object.freeze({
       method: "attention.mailPassword.delete",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "attention.mailAccount.signIn": /* @__PURE__ */ Object.freeze({
       method: "attention.mailAccount.signIn",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "attention.mailAccount.signOut": /* @__PURE__ */ Object.freeze({
       method: "attention.mailAccount.signOut",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "attention.webAddress.update": /* @__PURE__ */ Object.freeze({
       method: "attention.webAddress.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "attention.webAddress.secret.rotate": /* @__PURE__ */ Object.freeze({
       method: "attention.webAddress.secret.rotate",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "attention.webAddress.delete": /* @__PURE__ */ Object.freeze({
       method: "attention.webAddress.delete",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

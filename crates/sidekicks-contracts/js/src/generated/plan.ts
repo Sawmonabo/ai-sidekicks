@@ -309,6 +309,10 @@ export interface PlanFreshSession {
    * The level.
    */
   level: PermissionLevel;
+  /**
+   * The unavailable source level, only when the person picked a replacement.
+   */
+  fallbackFor?: PermissionLevel;
 }
 /**
  * The facts the card needs from a proposal, without another copy of its Markdown.
@@ -390,11 +394,15 @@ export interface PlanMethodDescriptors {
     readonly method: "plan.pending";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "plan.resolve": {
     readonly method: "plan.resolve";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link PLAN_METHOD_DESCRIPTORS}. */
@@ -414,10 +422,14 @@ export const PLAN_METHOD_DESCRIPTORS: PlanMethodDescriptors = /* @__PURE__ */ Ob
     method: "plan.pending",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "plan.resolve": /* @__PURE__ */ Object.freeze({
     method: "plan.resolve",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
 });

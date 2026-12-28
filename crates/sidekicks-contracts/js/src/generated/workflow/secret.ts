@@ -3,6 +3,7 @@
 
 // Workflow secrets: the records a step's Credential chooser lists and manages, the `secret://<scope>/<name>` reference a node's sensitive parameter stores, the `workflow.secret.*` methods and the refusals a secret answers with.
 
+import type { WireInstant } from "../internal/wire-scalars.js";
 import type { KeychainRefusalCause } from "../keychain.js";
 import type { EmptyPayload } from "../method-descriptor.js";
 import type { ProjectId } from "../project.js";
@@ -32,7 +33,7 @@ export type WorkflowSecretScope = "project" | "shared";
  */
 export type WorkflowSecretReference = string;
 /**
- * One secret as the chooser lists it: its place and name, and never its value.
+ * A secret's place, name and creation time. The chooser never receives its value.
  */
 export type WorkflowSecretSummary =
   | {
@@ -46,9 +47,17 @@ export type WorkflowSecretSummary =
        */
       name: WorkflowSecretName;
       /**
+       * When the record was created, unchanged by replacement.
+       */
+      createdAt: WireInstant;
+      /**
        * The project record's id.
        */
       scopeRef: ProjectId;
+      /**
+       * Whether the project has been forgotten, leaving the secret available for deletion.
+       */
+      isProjectRemoved: boolean;
     }
   | {
       scope: "shared";
@@ -61,15 +70,18 @@ export type WorkflowSecretSummary =
        */
       name: WorkflowSecretName;
       /**
+       * When the record was created, unchanged by replacement.
+       */
+      createdAt: WireInstant;
+      /**
        * Never present: a shared secret belongs to no project.
        */
       scopeRef?: never;
     };
 /**
- * The `workflow.secret.create` input: the daemon seals `secretValue` in the keychain before it
- * writes the record, so a keychain that cannot take it leaves no record. A `name` that breaks
- * the rule is refused with `workflow.secret.nameInvalid`, one the place already holds with
- * `workflow.secret.nameTaken`.
+ * The `workflow.secret.create` input. A hidden removal intent covers the keychain item until
+ * the daemon seals and verifies `secretValue`, then publishes the record. An invalid `name`
+ * receives `workflow.secret.nameInvalid`, a duplicate receives `workflow.secret.nameTaken`.
  */
 export type WorkflowSecretCreateRequest =
   | {
@@ -117,8 +129,8 @@ export type WorkflowSecretNotFoundDetails =
   | WorkflowSecretRecordNotFound;
 
 /**
- * The `workflow.secret.update` input: a new value for one secret, sealed before the record's
- * change is written.
+ * The `workflow.secret.update` input. The daemon seals and verifies the replacement under a fresh
+ * opaque key, then selects it and retires the previous key together. The secret keeps its id.
  */
 export interface WorkflowSecretUpdateRequest {
   /**
@@ -214,21 +226,29 @@ export interface WorkflowSecretMethodDescriptors {
     readonly method: "workflow.secret.create";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.secret.update": {
     readonly method: "workflow.secret.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.secret.delete": {
     readonly method: "workflow.secret.delete";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.secret.list": {
     readonly method: "workflow.secret.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link WORKFLOW_SECRET_METHOD_DESCRIPTORS}. */
@@ -257,20 +277,28 @@ export const WORKFLOW_SECRET_METHOD_DESCRIPTORS: WorkflowSecretMethodDescriptors
       method: "workflow.secret.create",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.secret.update": /* @__PURE__ */ Object.freeze({
       method: "workflow.secret.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.secret.delete": /* @__PURE__ */ Object.freeze({
       method: "workflow.secret.delete",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.secret.list": /* @__PURE__ */ Object.freeze({
       method: "workflow.secret.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

@@ -8,6 +8,7 @@ import type { EventEnvelope } from "../event/envelope.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { EmptyPayload } from "../method-descriptor.js";
 import type { Place } from "../place.js";
+import type { ProjectId } from "../project.js";
 import type { ProviderAccountId } from "../provider/account/record.js";
 import type { RunId } from "../run/id.js";
 import type { RunState } from "../run/state.js";
@@ -43,18 +44,27 @@ export type SessionState = "provisioning" | "active" | "archived" | "closed" | "
  */
 export type SessionShape = "chat" | "project";
 /**
- * Changes since the last frame or the log head the stream moved to.
+ * Changes in log order or the head a stream was moved to.
  */
 export type SessionStreamFrame =
   | {
       kind: "changes";
       /**
-       * The changes, oldest first.
+       * Every change has its own cursor.
        *
        * @minItems 1
        * @maxItems 50
        */
       changes: [SessionStreamChange, ...SessionStreamChange[]];
+    }
+  | {
+      kind: "caughtUp";
+      /**
+       * Empty when no event is owed or every remaining event was omitted.
+       *
+       * @maxItems 50
+       */
+      changes: SessionStreamChange[];
     }
   | {
       kind: "behind";
@@ -98,6 +108,38 @@ export type SessionSearchResponse =
        * No hits follow.
        */
       hasMore: false;
+    };
+/**
+ * The `session.file.search` input. The daemon resolves the folder in its own place.
+ */
+export type SessionFileSearchRequest =
+  | {
+      /**
+       * The owner of the folder to search.
+       */
+      sessionId: SessionId;
+      /**
+       * Never present. A search has exactly one owner.
+       */
+      projectId?: never;
+      /**
+       * The text after `@`, empty to list all files and folders.
+       */
+      query: string;
+    }
+  | {
+      /**
+       * The owner of the folder to search.
+       */
+      projectId: ProjectId;
+      /**
+       * Never present. A search has exactly one owner.
+       */
+      sessionId?: never;
+      /**
+       * The text after `@`, empty to list all files and folders.
+       */
+      query: string;
     };
 /**
  * What a `session.file.search` row names.
@@ -181,6 +223,10 @@ export interface SessionRecord {
    */
   maxStepsPerTurn?: number;
   /**
+   * Local speaking voice preference. Absent when following the app default.
+   */
+  callVoice?: string;
+  /**
    * The level it runs at, as the level control reads it.
    */
   permissionLevel: PermissionLevel;
@@ -216,6 +262,15 @@ export interface SessionReadRequest {
    * The session.
    */
   sessionId: SessionId;
+}
+/**
+ * Whether this machine holds the session named in an address.
+ */
+export interface SessionExistsResponse {
+  /**
+   * The session has a row on this machine.
+   */
+  exists: boolean;
 }
 /**
  * One run of the session not yet ended, as the daemon's run record holds it now.
@@ -324,6 +379,10 @@ export interface SessionEventSubscribeRequest {
    * Catch up from after this position.
    */
   afterCursor?: EventCursor;
+  /**
+   * Mark the page that reaches the opening head, even if it has no visible changes.
+   */
+  reportCatchUp?: true;
 }
 /**
  * One fragment placed by byte offset, so a page overlapping a stream never doubles text.
@@ -513,20 +572,6 @@ export interface SessionSearchGroup {
   hits: [SessionSearchHit, ...SessionSearchHit[]];
 }
 /**
- * The `session.file.search` input: the text typed after `@` in a session's draft. An empty query
- * lists the working folder's files and folders; the list narrows as the name is typed.
- */
-export interface SessionFileSearchRequest {
-  /**
-   * The session.
-   */
-  sessionId: SessionId;
-  /**
-   * The text typed.
-   */
-  query: string;
-}
-/**
  * One `session.file.search` row: a path relative to the working folder, and whether it names a
  * file or a folder.
  */
@@ -557,6 +602,7 @@ export interface SessionFileSearchResponse {
 }
 
 export {
+  validateSessionExistsResponse,
   validateSessionShape,
   validateSessionState,
   validateSessionStreamChange,
@@ -567,84 +613,125 @@ export {
 
 /** The methods of {@link SESSION_METHOD_DESCRIPTORS}, each with its kind. */
 export interface SessionMethodDescriptors {
+  readonly "session.exists": {
+    readonly method: "session.exists";
+    readonly procedureType: "query";
+    readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
   readonly "session.read": {
     readonly method: "session.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.rename": {
     readonly method: "session.rename";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.archive": {
     readonly method: "session.archive";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.reactivate": {
     readonly method: "session.reactivate";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.close": {
     readonly method: "session.close";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.pin": {
     readonly method: "session.pin";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.unpin": {
     readonly method: "session.unpin";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.mute": {
     readonly method: "session.mute";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.unmute": {
     readonly method: "session.unmute";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.restart": {
     readonly method: "session.restart";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.recovery.continue": {
     readonly method: "session.recovery.continue";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.recovery.delete": {
     readonly method: "session.recovery.delete";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.search": {
     readonly method: "session.search";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.file.search": {
     readonly method: "session.file.search";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.conversion.skippedFile.list": {
     readonly method: "session.conversion.skippedFile.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link SESSION_METHOD_DESCRIPTORS}. */
 export interface SessionMethodTypes {
+  readonly "session.exists": {
+    readonly params: SessionTargetRequest;
+    readonly result: SessionExistsResponse;
+  };
   readonly "session.read": {
     readonly params: SessionReadRequest;
     readonly result: SessionReadResponse;
@@ -702,79 +789,116 @@ export interface SessionMethodTypes {
 }
 /** The `session.*` methods on one session, its searches and its conversion's skipped files. */
 export const SESSION_METHOD_DESCRIPTORS: SessionMethodDescriptors = /* @__PURE__ */ Object.freeze({
+  "session.exists": /* @__PURE__ */ Object.freeze({
+    method: "session.exists",
+    procedureType: "query",
+    mutating: false,
+    keyed: false,
+    takesCallSlot: true,
+  }),
   "session.read": /* @__PURE__ */ Object.freeze({
     method: "session.read",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "session.rename": /* @__PURE__ */ Object.freeze({
     method: "session.rename",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "session.archive": /* @__PURE__ */ Object.freeze({
     method: "session.archive",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "session.reactivate": /* @__PURE__ */ Object.freeze({
     method: "session.reactivate",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "session.close": /* @__PURE__ */ Object.freeze({
     method: "session.close",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "session.pin": /* @__PURE__ */ Object.freeze({
     method: "session.pin",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "session.unpin": /* @__PURE__ */ Object.freeze({
     method: "session.unpin",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "session.mute": /* @__PURE__ */ Object.freeze({
     method: "session.mute",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "session.unmute": /* @__PURE__ */ Object.freeze({
     method: "session.unmute",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "session.restart": /* @__PURE__ */ Object.freeze({
     method: "session.restart",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "session.recovery.continue": /* @__PURE__ */ Object.freeze({
     method: "session.recovery.continue",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "session.recovery.delete": /* @__PURE__ */ Object.freeze({
     method: "session.recovery.delete",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "session.search": /* @__PURE__ */ Object.freeze({
     method: "session.search",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "session.file.search": /* @__PURE__ */ Object.freeze({
     method: "session.file.search",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "session.conversion.skippedFile.list": /* @__PURE__ */ Object.freeze({
     method: "session.conversion.skippedFile.list",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
 });

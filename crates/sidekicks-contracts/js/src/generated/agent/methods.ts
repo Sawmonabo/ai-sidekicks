@@ -5,23 +5,24 @@
 
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse, SubscriptionId } from "../jsonrpc/streaming.js";
-import type { EmptyPayload } from "../method-descriptor.js";
 import type { ObservedProviderOption, ProviderOptionSetting } from "../provider/declaration.js";
 import type { ProviderOutputSpeedState } from "../provider/driver/output-speed.js";
 import type { ProviderId } from "../provider/id.js";
+import type { FirstSendDestination } from "../run/queue.js";
 import type { SessionId } from "../session/id.js";
 import type {
-  AgentDefinitionCreateRequest,
-  AgentDefinitionCreateResponse,
-  AgentDefinitionDeleteRequest,
+  AgentDefinitionCreateCall,
   AgentDefinitionDeleteResponse,
   AgentDefinitionExportRequest,
   AgentDefinitionExportResponse,
-  AgentDefinitionImportRequest,
-  AgentDefinitionImportResponse,
-  AgentDefinitionListResponse,
-  AgentDefinitionUpdateRequest,
-  AgentDefinitionUpdateResponse,
+  AgentDefinitionImportCall,
+  AgentDefinitionListRequest,
+  AgentDefinitionPageRequest,
+  AgentDefinitionPageResponse,
+  AgentDefinitionReceipt,
+  AgentDefinitionSelection,
+  AgentDefinitionSubscribeRequest,
+  AgentDefinitionUpdateCall,
   AgentId,
   AgentProviderBinding,
   AgentResolvedConfiguration,
@@ -29,6 +30,7 @@ import type {
 import type {
   AgentBindingSwitchDisposition,
   AgentBindingSwitchPending,
+  EffortToggleSelection,
 } from "./provider-binding.js";
 import type { AgentTreeMember } from "./tree.js";
 
@@ -78,8 +80,7 @@ export interface AgentSubscribeEntry {
    */
   pendingSwitch?: AgentBindingSwitchPending;
   /**
-   * Present exactly when the agent started from a saved definition, which names it on
-   * screen.
+   * The saved definition or the tool restrictions applied to a general-purpose subagent.
    */
   resolvedConfiguration?: AgentResolvedConfiguration;
   /**
@@ -118,6 +119,10 @@ export interface AgentConfigUpdateRequest {
    */
   agentId: AgentId;
   /**
+   * For an edited retry, require the draft's previous destination before applying the change.
+   */
+  firstSend?: FirstSendDestination;
+  /**
    * The provider.
    */
   providerName?: ProviderId;
@@ -129,6 +134,10 @@ export interface AgentConfigUpdateRequest {
    * The effort.
    */
   effort?: string;
+  /**
+   * Present for a session-only effort command. Manual choices remain independent.
+   */
+  effortToggle?: EffortToggleSelection;
   /**
    * The speed.
    */
@@ -176,46 +185,71 @@ export interface AgentMethodDescriptors {
     readonly method: "agent.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.config.update": {
     readonly method: "agent.config.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.definition.list": {
     readonly method: "agent.definition.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.definition.subscribe": {
     readonly method: "agent.definition.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
+  readonly "agent.definition.page": {
+    readonly method: "agent.definition.page";
+    readonly procedureType: "query";
+    readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.definition.create": {
     readonly method: "agent.definition.create";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.definition.update": {
     readonly method: "agent.definition.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.definition.delete": {
     readonly method: "agent.definition.delete";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.definition.export": {
     readonly method: "agent.definition.export";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.definition.import": {
     readonly method: "agent.definition.import";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link AGENT_METHOD_DESCRIPTORS}. */
@@ -230,24 +264,28 @@ export interface AgentMethodTypes {
     readonly result: AgentConfigUpdateResponse;
   };
   readonly "agent.definition.list": {
-    readonly params: EmptyPayload;
-    readonly result: AgentDefinitionListResponse;
+    readonly params: AgentDefinitionListRequest;
+    readonly result: AgentDefinitionReceipt;
   };
   readonly "agent.definition.subscribe": {
-    readonly params: EmptyPayload;
+    readonly params: AgentDefinitionSubscribeRequest;
     readonly result: SubscribeAcknowledgmentResponse;
-    readonly emission: AgentDefinitionListResponse;
+    readonly emission: AgentDefinitionReceipt;
+  };
+  readonly "agent.definition.page": {
+    readonly params: AgentDefinitionPageRequest;
+    readonly result: AgentDefinitionPageResponse;
   };
   readonly "agent.definition.create": {
-    readonly params: AgentDefinitionCreateRequest;
-    readonly result: AgentDefinitionCreateResponse;
+    readonly params: AgentDefinitionCreateCall;
+    readonly result: AgentDefinitionReceipt;
   };
   readonly "agent.definition.update": {
-    readonly params: AgentDefinitionUpdateRequest;
-    readonly result: AgentDefinitionUpdateResponse;
+    readonly params: AgentDefinitionUpdateCall;
+    readonly result: AgentDefinitionReceipt;
   };
   readonly "agent.definition.delete": {
-    readonly params: AgentDefinitionDeleteRequest;
+    readonly params: AgentDefinitionSelection;
     readonly result: AgentDefinitionDeleteResponse;
   };
   readonly "agent.definition.export": {
@@ -255,58 +293,83 @@ export interface AgentMethodTypes {
     readonly result: AgentDefinitionExportResponse;
   };
   readonly "agent.definition.import": {
-    readonly params: AgentDefinitionImportRequest;
-    readonly result: AgentDefinitionImportResponse;
+    readonly params: AgentDefinitionImportCall;
+    readonly result: AgentDefinitionReceipt;
   };
 }
 /**
- * The live agents' methods and the definition verbs. `agent.definition.subscribe` resends
- * the whole `agent.definition.list` reply on each change to the registry.
+ * The live agents' methods and the definition verbs. `agent.definition.subscribe` pins
+ * a complete snapshot per revision or a single call result.
  */
 export const AGENT_METHOD_DESCRIPTORS: AgentMethodDescriptors = /* @__PURE__ */ Object.freeze({
   "agent.subscribe": /* @__PURE__ */ Object.freeze({
     method: "agent.subscribe",
     procedureType: "subscription",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "agent.config.update": /* @__PURE__ */ Object.freeze({
     method: "agent.config.update",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "agent.definition.list": /* @__PURE__ */ Object.freeze({
     method: "agent.definition.list",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "agent.definition.subscribe": /* @__PURE__ */ Object.freeze({
     method: "agent.definition.subscribe",
     procedureType: "subscription",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
+  }),
+  "agent.definition.page": /* @__PURE__ */ Object.freeze({
+    method: "agent.definition.page",
+    procedureType: "query",
+    mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "agent.definition.create": /* @__PURE__ */ Object.freeze({
     method: "agent.definition.create",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "agent.definition.update": /* @__PURE__ */ Object.freeze({
     method: "agent.definition.update",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "agent.definition.delete": /* @__PURE__ */ Object.freeze({
     method: "agent.definition.delete",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "agent.definition.export": /* @__PURE__ */ Object.freeze({
     method: "agent.definition.export",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "agent.definition.import": /* @__PURE__ */ Object.freeze({
     method: "agent.definition.import",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
 });

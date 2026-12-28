@@ -6,8 +6,20 @@
 // Each issue leg records a single-use challenge and hands back the transaction id its verify leg quotes; a sign-in's verify reply carries a freshly issued token pair bound to the caller's DPoP key.
 
 import type { OAuthRequestUri } from "../account/oauth.js";
+import type { LinkHost } from "../device.js";
+import type { WireInstant } from "../internal/wire-scalars.js";
 import type { UserId } from "../session/id.js";
-import type { CoseAlgorithm, PasskeyPublicKey, TrustStatementHash } from "../trust-statement.js";
+import type {
+  ChannelPublicKey,
+  CoseAlgorithm,
+  DeviceId,
+  IdentityPublicKey,
+  PasskeyPublicKey,
+  TrustStatementHash,
+} from "../trust-statement.js";
+
+/** Lifetime in seconds of an access token issued with a passkey, code or link grant. */
+export const ACCESS_TOKEN_LIFETIME_SECONDS = 900 as const;
 
 /** How long a ceremony's options stay good, in milliseconds: the challenge's own five minutes. */
 export const CEREMONY_TIMEOUT_MS = 300000 as const;
@@ -55,11 +67,12 @@ export type WebAuthnRegistrationOptionsIssueRequest =
   | WebAuthnAccountCreationOptionsIssueRequest
   | WebAuthnPasskeyAdditionOptionsIssueRequest;
 /**
- * A sign-in options issue: for a statement, for account creation's first passkey, or for a
+ * A sign-in options issue for a device, statement, account creation's first passkey, or a
  * sign-in on the sign-in page. An arm reads only its own members, so `{requestUri}` never reads as
  * the first passkey's arm and `{}` never as a sign-in page's.
  */
 export type WebAuthnAuthenticationOptionsIssueRequest =
+  | WebAuthnDeviceLinkOptionsIssueRequest
   | WebAuthnFirstPasskeyOptionsIssueRequest
   | WebAuthnRequestOptionsIssueRequest
   | WebAuthnStatementOptionsIssueRequest;
@@ -356,6 +369,57 @@ export interface WebAuthnRegistrationOptionsIssueResponse {
   options: RegistrationOptions;
 }
 /**
+ * A new installation's proposed keys for a passkey sign-in. The account and
+ * current predecessor come from the issuer.
+ */
+export interface PasskeyDeviceLink {
+  /**
+   * The new installation.
+   */
+  deviceId: DeviceId;
+  /**
+   * Its public signing key.
+   */
+  identityKey: IdentityPublicKey;
+  /**
+   * Its public channel key.
+   */
+  channelKey: ChannelPublicKey;
+  /**
+   * The name to show on other installations.
+   */
+  name: string;
+  /**
+   * The platform holding these keys.
+   */
+  platform: string;
+  /**
+   * The app that holds this device.
+   */
+  kind: LinkHost;
+  /**
+   * The version requesting the link.
+   */
+  appVersion: string;
+  /**
+   * The instant the new installation will verify in the signed statement.
+   */
+  issuedAt: WireInstant;
+  /**
+   * The DPoP key that must claim the sign-in.
+   */
+  proofKeyThumbprint: string;
+}
+/**
+ * An unauthenticated request to sign the new device's enrollment.
+ */
+export interface WebAuthnDeviceLinkOptionsIssueRequest {
+  /**
+   * Facts for this new installation.
+   */
+  link: PasskeyDeviceLink;
+}
+/**
  * A sign-in options issue for a statement: with a `statementHash`, the challenge binds the
  * statement the passkey is to sign.
  */
@@ -426,7 +490,11 @@ export interface WebAuthnAuthenticationOptionsIssueResponse {
    */
   options: AuthenticationOptions;
   /**
-   * With a `statementHash`, the nonce the challenge was made from: SHA-256(nonce ‖ hash).
+   * Only on a device link, the predecessor needed to check the challenge.
+   */
+  previousHash?: TrustStatementHash;
+  /**
+   * With a statement, the nonce the challenge was made from: SHA-256(nonce ‖ hash).
    */
   challengeNonce?: string;
 }
@@ -765,27 +833,60 @@ export interface SignInPageRedirect {
   redirectTo: string;
 }
 
+export {
+  validateAaguid,
+  validateAccessToken,
+  validateAssertionResponse,
+  validateAttestationResponse,
+  validateAuthenticationOptions,
+  validateAuthenticationResponse,
+  validateAuthenticatorAttachment,
+  validateAuthenticatorSelection,
+  validateCredentialDescriptor,
+  validateCredentialParameter,
+  validatePublicKeyCredentialHint,
+  validateRefreshToken,
+  validateRegistrationExtensions,
+  validateRegistrationOptions,
+  validateRegistrationResponse,
+  validateRelyingPartyEntity,
+  validateUserEntity,
+  validateWebAuthnAuthenticationOptionsIssueResponse,
+  validateWebAuthnAuthenticationVerifyResponse,
+  validateWebAuthnRegistrationOptionsIssueResponse,
+  validateWebAuthnRegistrationVerifyResponse,
+  validateWebAuthnTransactionId,
+} from "../checks/webauthn/ceremony.js";
+
 /** The methods of {@link WEBAUTHN_CEREMONY_METHOD_DESCRIPTORS}, each with its kind. */
 export interface WebauthnCeremonyMethodDescriptors {
   readonly "webauthn.registrationOptions.issue": {
     readonly method: "webauthn.registrationOptions.issue";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "webauthn.registration.verify": {
     readonly method: "webauthn.registration.verify";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "webauthn.authenticationOptions.issue": {
     readonly method: "webauthn.authenticationOptions.issue";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "webauthn.authentication.verify": {
     readonly method: "webauthn.authentication.verify";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link WEBAUTHN_CEREMONY_METHOD_DESCRIPTORS}. */
@@ -814,20 +915,28 @@ export const WEBAUTHN_CEREMONY_METHOD_DESCRIPTORS: WebauthnCeremonyMethodDescrip
       method: "webauthn.registrationOptions.issue",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "webauthn.registration.verify": /* @__PURE__ */ Object.freeze({
       method: "webauthn.registration.verify",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "webauthn.authenticationOptions.issue": /* @__PURE__ */ Object.freeze({
       method: "webauthn.authenticationOptions.issue",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "webauthn.authentication.verify": /* @__PURE__ */ Object.freeze({
       method: "webauthn.authentication.verify",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

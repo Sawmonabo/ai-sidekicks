@@ -90,11 +90,15 @@ export interface TurnMethodDescriptors {
     readonly method: "agent.turn.usage.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "agent.turn.task.subscribe": {
     readonly method: "agent.turn.task.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link TURN_METHOD_DESCRIPTORS}. */
@@ -116,10 +120,14 @@ export const TURN_METHOD_DESCRIPTORS: TurnMethodDescriptors = /* @__PURE__ */ Ob
     method: "agent.turn.usage.subscribe",
     procedureType: "subscription",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "agent.turn.task.subscribe": /* @__PURE__ */ Object.freeze({
     method: "agent.turn.task.subscribe",
     procedureType: "subscription",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
 });

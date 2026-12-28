@@ -7,7 +7,7 @@ import type { WireInstant } from "../internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse } from "../jsonrpc/streaming.js";
 import type { EmptyPayload } from "../method-descriptor.js";
 import type { DistroName } from "../place.js";
-import type { ReleaseVersion } from "../release-manifest.js";
+import type { ReleaseVersion, Sha256Hex } from "../release-manifest.js";
 
 /** The default folder for backups inside the service's data folder. */
 export const BACKUP_DEFAULT_FOLDER_NAME = "backups" as const;
@@ -17,6 +17,18 @@ export const DATABASE_BACKUPS_MODE = ["database", "backups"] as const;
 
 /** Restores one backup folder, or one id within a backups folder, with the service stopped. */
 export const DATABASE_RESTORE_MODE = ["database", "restore"] as const;
+
+/** Inspect a CLI generation before asking for confirmation. */
+export const RESTORE_SELECT = "select" as const;
+
+/** Verify a listed generation before stopping the service. */
+export const RESTORE_CHECK = "check" as const;
+
+/** Apply the selected backup under the data-folder lock. */
+export const RESTORE_APPLY = "apply" as const;
+
+/** Read the committed event after a lost reply. */
+export const RESTORE_RECEIPT = "receipt" as const;
 
 /** The restore result for a part kept because its distribution is missing. */
 export const BACKUP_MISSING_DISTRIBUTION_MESSAGE =
@@ -30,27 +42,72 @@ export const BACKUP_LABEL_MAX_LEN = 256 as const;
  */
 export type BackupId = string & { readonly __brand: "BackupId" };
 /**
- * How the last backup run ended: `completed`, or `failed` with the service's own words for the
- * cause. A failed run keeps the backups already there.
+ * How the last run ended. A failed run keeps the backups already there.
  */
 export type BackupLastRun =
   | {
       outcome: "completed";
       /**
-       * When it finished.
+       * The recorded event for this particular run.
+       */
+      eventId: string;
+      /**
+       * When it ended.
        */
       finishedAt: WireInstant;
+      /**
+       * The generation written by this run, even after a clock change.
+       */
+      backupId: BackupId;
+      /**
+       * Its recorded size, even if the selected folder has changed.
+       */
+      totalBytes: number;
+      /**
+       * Only a failed run has a reason.
+       */
+      message?: never;
     }
   | {
       outcome: "failed";
       /**
-       * When it stopped.
+       * The recorded event for this particular run.
+       */
+      eventId: string;
+      /**
+       * When it ended.
        */
       finishedAt: WireInstant;
       /**
        * The cause, in the service's own words.
        */
       message: string;
+      /**
+       * No size was recorded.
+       */
+      totalBytes?: never;
+      /**
+       * A failed run selects no generation.
+       */
+      backupId?: never;
+    };
+/**
+ * Whether the selected folder can be listed now, independent of how a previous run ended.
+ */
+export type BackupLocation =
+  | {
+      status: "available";
+      /**
+       * The measured contents.
+       */
+      listing: BackupFolder;
+    }
+  | {
+      status: "unavailable";
+      /**
+       * No list is safe to use.
+       */
+      listing?: never;
     };
 
 /**
@@ -96,6 +153,10 @@ export interface BackupManifest {
  */
 export interface BackupListEntry {
   /**
+   * Binds confirmation to this generation, its manifest, parent and shared mirror.
+   */
+  source: Sha256Hex;
+  /**
    * The backup.
    */
   backupId: BackupId;
@@ -130,10 +191,9 @@ export interface OfflineBackupListing {
   backups: BackupListEntry[];
 }
 /**
- * Where the backups stand: the folder and whether it sits on the service's own disk, the
- * folder's total size, the last run (`null` before the first) and every backup in the folder.
+ * The selected folder and everything available to restore there.
  */
-export interface DaemonBackupReadResponse {
+export interface BackupFolder {
   /**
    * The folder.
    */
@@ -147,13 +207,23 @@ export interface DaemonBackupReadResponse {
    */
   totalBytes: number;
   /**
+   * Every backup in the folder, newest first.
+   */
+  backups: BackupListEntry[];
+}
+/**
+ * The current folder and the last recorded run. A folder read failure leaves
+ * the run's outcome available, including a failure to read the settings file.
+ */
+export interface DaemonBackupReadResponse {
+  /**
+   * Whether a backup can be selected from the configured folder.
+   */
+  location: BackupLocation;
+  /**
    * The last run, or `null` before the first.
    */
   lastRun: BackupLastRun | null;
-  /**
-   * Every backup in the folder.
-   */
-  backups: BackupListEntry[];
 }
 /**
  * `daemon.backup.completed`: a run wrote a backup.
@@ -211,6 +281,7 @@ export interface DaemonBackupRestoredPayload {
 export {
   validateBackupId,
   validateBackupKeptDistributionPart,
+  validateBackupListEntry,
   validateDaemonBackupCompletedPayload,
   validateDaemonBackupFailedPayload,
   validateDaemonBackupRestoredPayload,
@@ -222,16 +293,22 @@ export interface DaemonBackupMethodDescriptors {
     readonly method: "daemon.backup.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "daemon.backup.subscribe": {
     readonly method: "daemon.backup.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "daemon.backup.start": {
     readonly method: "daemon.backup.start";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link DAEMON_BACKUP_METHOD_DESCRIPTORS}. */
@@ -254,15 +331,21 @@ export const DAEMON_BACKUP_METHOD_DESCRIPTORS: DaemonBackupMethodDescriptors =
       method: "daemon.backup.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "daemon.backup.subscribe": /* @__PURE__ */ Object.freeze({
       method: "daemon.backup.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "daemon.backup.start": /* @__PURE__ */ Object.freeze({
       method: "daemon.backup.start",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

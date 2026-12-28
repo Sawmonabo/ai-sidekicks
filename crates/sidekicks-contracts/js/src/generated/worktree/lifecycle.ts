@@ -319,6 +319,10 @@ export interface WorktreeRemovalRisks {
    */
   ignoredFileCount: number;
   /**
+   * A populated gitlink or submodule data in the linked worktree's own Git record.
+   */
+  hasSubmoduleData: boolean;
+  /**
    * Commits no remote-tracking branch reaches.
    */
   unpushedCommitCount: number;

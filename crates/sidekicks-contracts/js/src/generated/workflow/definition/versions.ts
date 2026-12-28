@@ -26,6 +26,10 @@ export type WorkflowVersionSavedBy =
        * Never present: the person is no agent.
        */
       agentId?: never;
+      /**
+       * A person's save has no agent name.
+       */
+      name?: never;
     }
   | {
       kind: "agent";
@@ -33,6 +37,10 @@ export type WorkflowVersionSavedBy =
        * The agent.
        */
       agentId: AgentId;
+      /**
+       * The agent's name at save time, even if the session is later purged.
+       */
+      name: string;
     };
 /**
  * One node of a version difference, whole: the trigger travels with its inputs, every other node

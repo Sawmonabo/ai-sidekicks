@@ -16,6 +16,15 @@ export const CONTENT_LENGTH_PAYLOAD_KEY = "contentLength" as const;
 /** The payload key naming the stored body's encoding, present only on a compressed body. */
 export const CONTENT_ENCODING_PAYLOAD_KEY = "contentEncoding" as const;
 
+/** The transcript's labels for tool calls that ended without a result. */
+export const TOOL_CALL_END_LABELS = {
+  daemonRestart: "Service restarted",
+  daemonStop: "Service stopped",
+  outcomeUnknown: "Outcome unknown",
+  processExit: "Process exited",
+  stopped: "Stopped",
+} as const;
+
 /**
  * How a stored body's bytes are encoded when they are not its UTF-8 as it is: a body of 1 KiB or
  * more is compressed, and its payload names the encoding so a reader decodes it.
@@ -114,9 +123,57 @@ export type AgentOutputPayload =
       contentEncoding?: ContentEncoding;
     };
 /**
+ * Why the provider could not obtain advice. Codes keep the provider's spelling.
+ */
+export type AdvisorUnavailableReason =
+  | "max_uses_exceeded"
+  | "too_many_requests"
+  | "overloaded"
+  | "prompt_too_long"
+  | "execution_time_exceeded"
+  | "unavailable"
+  | "unknown";
+/**
+ * The provider's result for a native advisor call. Readable text lives in the body.
+ */
+export type AdvisorOutcome =
+  | {
+      kind: "advice";
+      /**
+       * Only an unavailable advisor carries a reason code.
+       */
+      reason?: never;
+    }
+  | {
+      kind: "sealed";
+      /**
+       * Only an unavailable advisor carries a reason code.
+       */
+      reason?: never;
+    }
+  | {
+      kind: "declined";
+      /**
+       * Only an unavailable advisor carries a reason code.
+       */
+      reason?: never;
+    }
+  | {
+      kind: "unavailable";
+      /**
+       * The provider's reason for the error.
+       */
+      reason: AdvisorUnavailableReason;
+    };
+/**
  * Why a tool call ended with no result.
  */
-export type ToolCallEndCause = "daemonRestart" | "daemonStop" | "processExit" | "stopped";
+export type ToolCallEndCause =
+  | "daemonRestart"
+  | "daemonStop"
+  | "processExit"
+  | "outcomeUnknown"
+  | "stopped";
 
 /**
  * One session a deletion removed, with the range of its rows the deletion deleted. Each end is a
@@ -272,6 +329,19 @@ export interface VoiceAgentOutputPayload {
   contentEncoding?: ContentEncoding;
 }
 /**
+ * A native advisor consultation, identified even when the provider omits its model.
+ */
+export interface AdvisorCall {
+  /**
+   * The model attached to this consultation.
+   */
+  model?: string;
+  /**
+   * Present only on a confirmed result.
+   */
+  outcome?: AdvisorOutcome;
+}
+/**
  * The payload of `agent.toolCall.invoked` and `agent.toolCall.completed`; the call's
  * arguments or result body is kept apart from it. It takes the epoch stamp.
  */
@@ -298,6 +368,11 @@ export interface ToolActivityPayload {
    */
   mcpServerLabel?: string;
   /**
+   * What the call does and to what. After invocation, only where a later
+   * row supplies a subject the opening could not name.
+   */
+  action?: ToolCallAction;
+  /**
    * Ordered argument parts for a call without a more specific action subject.
    *
    * @minItems 1
@@ -305,27 +380,35 @@ export interface ToolActivityPayload {
    */
   toolArgumentSummary?: [string, ...string[]];
   /**
-   * What the call does and to what, read by its driver from the call's own input; set on
-   * its start, and on its end only where the end names what the start could not, as a
-   * search's query its provider names only when the call ends.
+   * Only for a native operation on the issuing agent's task list.
    */
-  action?: ToolCallAction;
+  taskList?: true;
+  /**
+   * Only for a native advisor consultation.
+   */
+  advisor?: AdvisorCall;
   /**
    * The provider's id of the call.
    */
   toolCallId?: ToolCallId;
   /**
+   * The task whose ending closed a background call. Absent on invocation.
+   */
+  taskId?: string;
+  /**
    * How long the call took, in milliseconds.
    */
   durationMs?: number;
   /**
-   * On a completion whose body holds its file patches, every file in the body's
-   * order with its patch's UTF-8 size, so a row whose body is too large to travel
-   * still names them; set by the producer. A body naming files is stored in bounded
-   * parts of each file, which the patch read pages; an empty list names none, and
-   * its body is stored as any other.
+   * The producer names each changed file and its patch's UTF-8 size in order.
+   * The patch read pages the indexed files independently of any printed text.
    */
   omittedPatches?: TranscriptOmittedPatch[];
+  /**
+   * The completion's body holds the tool's printed output alongside separately indexed
+   * patches. A patch-only completion's body reconstructs its file list.
+   */
+  patchOutput?: true;
   /**
    * The execution epoch a late row is attributed to; comes with `sourcePosition`.
    */
@@ -372,6 +455,11 @@ export interface ToolCallFailedPayload {
    */
   mcpServerLabel?: string;
   /**
+   * What the call does and to what. After invocation, only where a later
+   * row supplies a subject the opening could not name.
+   */
+  action?: ToolCallAction;
+  /**
    * Ordered argument parts for a call without a more specific action subject.
    *
    * @minItems 1
@@ -379,25 +467,28 @@ export interface ToolCallFailedPayload {
    */
   toolArgumentSummary?: [string, ...string[]];
   /**
-   * What the call does and to what, read by its driver from the call's own input; set on
-   * its start, and on its end only where the end names what the start could not, as a
-   * search's query its provider names only when the call ends.
+   * Only for a native operation on the issuing agent's task list.
    */
-  action?: ToolCallAction;
+  taskList?: true;
+  /**
+   * Only for a native advisor consultation.
+   */
+  advisor?: AdvisorCall;
   /**
    * The provider's id of the call.
    */
   toolCallId?: ToolCallId;
   /**
+   * The task whose ending closed a background call. Absent on invocation.
+   */
+  taskId?: string;
+  /**
    * How long the call took, in milliseconds.
    */
   durationMs?: number;
   /**
-   * On a completion whose body holds its file patches, every file in the body's
-   * order with its patch's UTF-8 size, so a row whose body is too large to travel
-   * still names them; set by the producer. A body naming files is stored in bounded
-   * parts of each file, which the patch read pages; an empty list names none, and
-   * its body is stored as any other.
+   * The producer names each changed file and its patch's UTF-8 size in order.
+   * The patch read pages the indexed files independently of any printed text.
    */
   omittedPatches?: TranscriptOmittedPatch[];
   /**
@@ -424,6 +515,8 @@ export interface ToolCallFailedPayload {
 /**
  * The payload of `agent.toolCall.backgrounded`: the provider moved the call to the background
  * and answered the model with a stand-in naming its task, which is the row's body.
+ * The server can identify a reused call id. Other heading fields carry only
+ * facts first supplied or corrected after invocation.
  */
 export interface ToolCallBackgroundedPayload {
   /**
@@ -440,6 +533,19 @@ export interface ToolCallBackgroundedPayload {
    */
   toolName: string;
   /**
+   * The shared PascalCase tool word, when its name yields one.
+   */
+  toolWord?: string;
+  /**
+   * The provider's separate server label, absent for the app's own tools.
+   */
+  mcpServerLabel?: string;
+  /**
+   * What the call does and to what. After invocation, only where a later
+   * row supplies a subject the opening could not name.
+   */
+  action?: ToolCallAction;
+  /**
    * The provider's id of the call.
    */
   toolCallId: ToolCallId;
@@ -447,6 +553,14 @@ export interface ToolCallBackgroundedPayload {
    * The provider's id of the background task the call became.
    */
   taskId: string;
+  /**
+   * The verified replacement arguments. Null clears an earlier summary and
+   * absence retains it.
+   *
+   * @minItems 1
+   * @maxItems 256
+   */
+  toolArgumentSummary?: [string, ...string[]] | null;
   /**
    * Whether the task outlives a restart of the background service.
    */
@@ -470,6 +584,9 @@ export interface ToolCallBackgroundedPayload {
 }
 
 export {
+  validateAdvisorCall,
+  validateAdvisorOutcome,
+  validateAdvisorUnavailableReason,
   validateAgentOutputPayload,
   validateContentEncoding,
   validateProviderBlock,

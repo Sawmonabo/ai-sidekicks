@@ -77,12 +77,13 @@ export const MCP_SERVER_SIGN_IN_UNSUPPORTED_CODE = "mcp.server.signInUnsupported
 export const MCP_SERVER_SIGN_OUT_FAILED_CODE = "mcp.server.signOutFailed" as const;
 
 /**
- * `mcp.server.status.changed`, the live notice of a status change on `mcp.subscribe`,
+ * `mcp.server.status.changed`, the live notice of a server update on `mcp.subscribe`,
  * written to no log, tagged on `origin`, placed on its row by `serverBindingId`: a
- * `sessionFeed` notice names the session and the live leg whose own status changed, its two
+ * `sessionFeed` notice names the session and the live leg that reported, its two
  * statuses that leg's, so a page updates that leg's line; a `sessionEnded` notice names the
  * session whose leg left, its `status` the aggregate over the legs that remain; a
  * `machineProbe` notice carries the probe's own readings and names neither.
+ * Equal statuses can mark a change to the current tool list or failure text.
  */
 export type McpServerStatusChangedNotice =
   | {
@@ -129,7 +130,7 @@ export type McpServerStatusChangedNotice =
        */
       bindingId: RuntimeBindingId;
       /**
-       * When the leg's reading that changed its status was observed.
+       * When the leg's reading was observed.
        */
       observedAt: WireInstant;
     }
@@ -272,6 +273,10 @@ export type McpBindingStoreUnavailableCause =
  */
 export interface McpServerSignInCompletedPayload {
   /**
+   * The original sign-in press, distinguishing successive attempts on the same row.
+   */
+  clientIdempotencyKey: string;
+  /**
    * The exact inventory row, including its project, distribution or provider account.
    */
   serverBindingId: McpServerBindingId;
@@ -368,56 +373,78 @@ export interface McpMethodDescriptors {
     readonly method: "mcp.server.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "mcp.server.read": {
     readonly method: "mcp.server.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "mcp.registry.search": {
     readonly method: "mcp.registry.search";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "mcp.server.upsert": {
     readonly method: "mcp.server.upsert";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "mcp.server.delete": {
     readonly method: "mcp.server.delete";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "mcp.server.enabled.update": {
     readonly method: "mcp.server.enabled.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "mcp.toolOverride.update": {
     readonly method: "mcp.toolOverride.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "mcp.toolOverride.clear": {
     readonly method: "mcp.toolOverride.clear";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "mcp.server.signIn": {
     readonly method: "mcp.server.signIn";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "mcp.server.signOut": {
     readonly method: "mcp.server.signOut";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "mcp.server.reconnect": {
     readonly method: "mcp.server.reconnect";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link MCP_METHOD_DESCRIPTORS}. */
@@ -476,55 +503,77 @@ export const MCP_METHOD_DESCRIPTORS: McpMethodDescriptors = /* @__PURE__ */ Obje
     method: "mcp.server.list",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "mcp.server.read": /* @__PURE__ */ Object.freeze({
     method: "mcp.server.read",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "mcp.registry.search": /* @__PURE__ */ Object.freeze({
     method: "mcp.registry.search",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "mcp.server.upsert": /* @__PURE__ */ Object.freeze({
     method: "mcp.server.upsert",
     procedureType: "mutation",
     mutating: true,
+    keyed: true,
+    takesCallSlot: true,
   }),
   "mcp.server.delete": /* @__PURE__ */ Object.freeze({
     method: "mcp.server.delete",
     procedureType: "mutation",
     mutating: true,
+    keyed: true,
+    takesCallSlot: true,
   }),
   "mcp.server.enabled.update": /* @__PURE__ */ Object.freeze({
     method: "mcp.server.enabled.update",
     procedureType: "mutation",
     mutating: true,
+    keyed: true,
+    takesCallSlot: true,
   }),
   "mcp.toolOverride.update": /* @__PURE__ */ Object.freeze({
     method: "mcp.toolOverride.update",
     procedureType: "mutation",
     mutating: true,
+    keyed: true,
+    takesCallSlot: true,
   }),
   "mcp.toolOverride.clear": /* @__PURE__ */ Object.freeze({
     method: "mcp.toolOverride.clear",
     procedureType: "mutation",
     mutating: true,
+    keyed: true,
+    takesCallSlot: true,
   }),
   "mcp.server.signIn": /* @__PURE__ */ Object.freeze({
     method: "mcp.server.signIn",
     procedureType: "mutation",
     mutating: true,
+    keyed: true,
+    takesCallSlot: true,
   }),
   "mcp.server.signOut": /* @__PURE__ */ Object.freeze({
     method: "mcp.server.signOut",
     procedureType: "mutation",
     mutating: true,
+    keyed: true,
+    takesCallSlot: true,
   }),
   "mcp.server.reconnect": /* @__PURE__ */ Object.freeze({
     method: "mcp.server.reconnect",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
 });

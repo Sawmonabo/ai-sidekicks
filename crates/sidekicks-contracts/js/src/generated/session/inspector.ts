@@ -5,6 +5,7 @@
 
 import type { SubscribeAcknowledgmentResponse } from "../jsonrpc/streaming.js";
 import type { ProviderId } from "../provider/id.js";
+import type { TagList } from "../tag.js";
 import type { SessionAddressedRequest } from "./controls/methods.js";
 import type { SessionId } from "./id.js";
 import type { SessionAddress } from "./methods.js";
@@ -66,14 +67,63 @@ export type SessionContextBreakdown =
       reasoningTokens: number;
     };
 /**
+ * Either measured usage or an explicit provider refusal with no usage figures.
+ */
+export type SessionContextUsage =
+  | {
+      /**
+       * The used tokens.
+       */
+      usedTokens: number;
+      /**
+       * The used share of the window, in percent.
+       */
+      usedPercent: number;
+      /**
+       * What the used tokens are made of.
+       */
+      breakdown: SessionContextBreakdown;
+      /**
+       * Never present on a measurement.
+       */
+      exceeded?: never;
+    }
+  | {
+      /**
+       * Always true.
+       */
+      exceeded: true;
+      /**
+       * No token count accompanied this refusal.
+       */
+      usedTokens?: never;
+      /**
+       * No share accompanied this refusal.
+       */
+      usedPercent?: never;
+      /**
+       * No breakdown accompanied this refusal.
+       */
+      breakdown?: never;
+    };
+/**
  * One complete replacement on the context stream. Each fact changes independently.
  */
 export type SessionContextUpdate =
   | {
+      costChanged: true;
+    }
+  | {
       reading: SessionContextReading;
     }
   | {
+      unreadableUsageFile: string | null;
+    }
+  | {
       addresses: SessionAddress[];
+    }
+  | {
+      tags: TagList;
     };
 /**
  * Whether a memory path is a file or a folder.
@@ -136,9 +186,26 @@ export type SessionAutoMemoryReading =
  */
 export type SessionMemoryHomeScope = "account" | "sharedAcrossAccounts";
 /**
- * When an `Auto memory` change takes effect.
+ * The stage at which a change could no longer be confirmed.
  */
-export type SessionAutoMemoryAppliesAt = "now" | "nextTurn";
+export type SessionAutoMemoryFailure = "memoryRestoreUnconfirmed" | "memoryHandoffFailed";
+/**
+ * When the saved Auto memory choice takes effect, or why it could not be applied.
+ */
+export type SessionAutoMemoryAppliesAt =
+  | {
+      state: "now";
+    }
+  | {
+      state: "nextTurn";
+    }
+  | {
+      state: "unavailable";
+      /**
+       * The restriction to explain at the control that requested the change.
+       */
+      reason: string;
+    };
 /**
  * One hook the provider loaded for a folder, tagged on what it runs. `event`, `matcher`,
  * `source` and `trustStatus` are the provider's own words, carried as sent.
@@ -565,23 +632,6 @@ export interface SessionContextCategory {
   parts?: SessionContextPart[];
 }
 /**
- * The used tokens against the window, and what they are made of.
- */
-export interface SessionContextUsage {
-  /**
-   * The used tokens.
-   */
-  usedTokens: number;
-  /**
-   * The used share of the window, in percent.
-   */
-  usedPercent: number;
-  /**
-   * What the used tokens are made of.
-   */
-  breakdown: SessionContextBreakdown;
-}
-/**
  * One reading of the session's context, which feeds the ring and the inspector's `Context`
  * section alike so the two never disagree. Every figure is the provider's own, read at creation,
  * on every model change and on each usage report; it is sent again when a compaction starts or
@@ -594,13 +644,17 @@ export interface SessionContextReading {
    */
   sessionId: SessionId;
   /**
-   * The window, in tokens.
+   * The provider that measured this window and its compaction range.
    */
-  windowTokens: number;
+  provider: ProviderId;
   /**
-   * Where the session compacts.
+   * The window in tokens, unknown only when the provider reported an overflow without it.
    */
-  compaction: SessionCompactionBound;
+  windowTokens: number | null;
+  /**
+   * Where the session compacts, or `null` when the provider's limit is unknown.
+   */
+  compaction: SessionCompactionBound | null;
   /**
    * The usage, `null` until the provider has reported one.
    */
@@ -611,7 +665,7 @@ export interface SessionContextReading {
   isCompacting: boolean;
 }
 /**
- * One memory file or folder the provider reported for this session.
+ * One memory path reported by the provider or actively granted to this project.
  */
 export interface SessionMemoryEntry {
   /**
@@ -622,6 +676,10 @@ export interface SessionMemoryEntry {
    * Whether it is a file or a folder.
    */
   kind: SessionMemoryEntryKind;
+  /**
+   * This folder holds app notes for this project across accounts in this installation.
+   */
+  sharedProject?: boolean;
 }
 /**
  * The `Auto memory` switch: the provider's answer, with the value it takes from the session's
@@ -632,6 +690,10 @@ export interface SessionAutoMemory {
    * The provider's answer.
    */
   reading: SessionAutoMemoryReading;
+  /**
+   * The saved session choice or shared app default, even when it cannot apply.
+   */
+  requested?: boolean;
   /**
    * The value it takes from the session's next turn, while a change waits for it.
    */
@@ -682,8 +744,7 @@ export interface SessionAutoMemoryUpdateRequest {
   enabled: boolean;
 }
 /**
- * The switch, and when it takes effect: at once, or from the session's next turn where a running
- * provider takes it between turns.
+ * The saved choice and the provider's answer to this press.
  */
 export interface SessionAutoMemoryUpdateResponse {
   /**
@@ -691,7 +752,7 @@ export interface SessionAutoMemoryUpdateResponse {
    */
   sessionId: SessionId;
   /**
-   * Whether it is on.
+   * Whether the session requested Auto memory. Read the inspector for effective state.
    */
   enabled: boolean;
   /**
@@ -841,21 +902,29 @@ export interface SessionInspectorMethodDescriptors {
     readonly method: "session.context.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.memory.read": {
     readonly method: "session.memory.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.autoMemory.update": {
     readonly method: "session.autoMemory.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.hook.list": {
     readonly method: "session.hook.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link SESSION_INSPECTOR_METHOD_DESCRIPTORS}. */
@@ -885,20 +954,28 @@ export const SESSION_INSPECTOR_METHOD_DESCRIPTORS: SessionInspectorMethodDescrip
       method: "session.context.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.memory.read": /* @__PURE__ */ Object.freeze({
       method: "session.memory.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.autoMemory.update": /* @__PURE__ */ Object.freeze({
       method: "session.autoMemory.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.hook.list": /* @__PURE__ */ Object.freeze({
       method: "session.hook.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

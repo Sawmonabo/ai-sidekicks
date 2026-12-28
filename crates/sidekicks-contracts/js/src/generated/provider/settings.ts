@@ -10,7 +10,7 @@ import type { EmptyPayload } from "../method-descriptor.js";
 import type { Place, WslPlace } from "../place.js";
 import type { RepoMountId } from "../repo/mount.js";
 import type { VoiceKind } from "../voice.js";
-import type { ProviderAccountId } from "./account/record.js";
+import type { ProviderAccountId, ProviderAuthMode } from "./account/record.js";
 import type {
   ProviderDeclarationId,
   ProviderRow,
@@ -56,16 +56,21 @@ export type ProviderInstallation =
   | {
       state: "installed";
       /**
-       * The version as the command printed it.
+       * Whether to offer Update, including instructions that require an administrator.
+       * A press checks the current policy again.
        */
-      rawVersion: string;
+      canUpdate: boolean;
+      /**
+       * The printed version when the command supplies safe, bounded text.
+       */
+      rawVersion?: string;
       /**
        * The version, where it parses; every version runs.
        */
       parsedVersion?: string;
       /**
        * The newer build the provider's latest-version marker names, drawn as `Update
-       * available`; absent while the command resolves to the latest build.
+       * available`; absent unless the versions can be compared.
        */
       latestVersion?: string;
     }
@@ -81,6 +86,16 @@ export type ProviderInstallation =
   | {
       state: "distributionNeedsWsl2";
     };
+/**
+ * How a reserved provider spelling is handled even before the session's live list arrives.
+ * These are routing rules, never evidence that the command is available.
+ */
+export type ProviderCommandRoute =
+  | "unavailable"
+  | "answer"
+  | "review"
+  | "mcpAliases"
+  | "serviceTier";
 /**
  * One setting changed, one member per press: a row every provider offers, one the provider's
  * driver declares, whose value the daemon holds to the row's declaration
@@ -388,6 +403,16 @@ export interface ProviderSection {
    */
   commandWord: string;
   /**
+   * Whether extra `o` characters in `/goal` still address this provider's goal command.
+   */
+  allowsExtendedGoalSpelling: boolean;
+  /**
+   * Reserved slash words, excluding the slash. Other names come from session discovery.
+   */
+  commandRoutes: {
+    [k: string]: ProviderCommandRoute | undefined;
+  };
+  /**
    * The provider's own word for its settings file, such as `config file`, which the
    * conversation's ignored-settings line names when the provider's report names no file.
    */
@@ -396,6 +421,10 @@ export interface ProviderSection {
    * The cost of checking a pasted token's limits, shown only when the driver declares one.
    */
   tokenLimitsLine?: string;
+  /**
+   * The sign-in kind eligible to redeem usage resets. Omitted for providers without resets.
+   */
+  resetAuthMode?: ProviderAuthMode;
   /**
    * The words its plan ids read as, unique by plan id; may be empty.
    */
@@ -424,8 +453,7 @@ export interface ProviderSection {
    */
   voiceKinds: VoiceKind[];
   /**
-   * The output-speed levels every one of its models offers, present only where the provider
-   * publishes none per model.
+   * The driver's fixed speed vocabulary, where it has one. Each model reports availability.
    */
   outputSpeedLevels?: string[];
   /**
@@ -568,7 +596,7 @@ export interface ProviderTerminalPluginUpdateRequest {
   enabled: boolean;
 }
 /**
- * A settings file the provider skipped and its own reason, with credential text removed.
+ * Settings a provider skipped or the service could not read in a place.
  */
 export interface ProviderIgnoredSettings {
   /**
@@ -580,7 +608,7 @@ export interface ProviderIgnoredSettings {
    */
   openPath?: string;
   /**
-   * Where the file belongs on a machine with distributions.
+   * The place whose settings could not be read, including an unavailable distribution.
    */
   place?: Place;
   /**
@@ -588,7 +616,7 @@ export interface ProviderIgnoredSettings {
    */
   accountId?: ProviderAccountId;
   /**
-   * The reason the provider gave.
+   * The provider’s reason with credential text removed, or a brief explanation when absent.
    */
   message: string;
 }
@@ -609,7 +637,7 @@ export interface ProviderProtectedPathListResponse {
    */
   enforcement: string;
   /**
-   * The files the provider ignored.
+   * The settings files or places the list could not fully cover.
    */
   ignored: ProviderIgnoredSettings[];
 }
@@ -663,7 +691,7 @@ export interface ProviderStandingRuleListResponse {
    */
   rules: ProviderStandingRule[];
   /**
-   * The files the provider ignored.
+   * The settings files or places the list could not fully cover.
    */
   ignored: ProviderIgnoredSettings[];
   /**
@@ -704,41 +732,57 @@ export interface ProviderMethodDescriptors {
     readonly method: "provider.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.subscribe": {
     readonly method: "provider.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.update": {
     readonly method: "provider.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.probe": {
     readonly method: "provider.probe";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.terminalPlugin.update": {
     readonly method: "provider.terminalPlugin.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.protectedPath.list": {
     readonly method: "provider.protectedPath.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.standingRule.list": {
     readonly method: "provider.standingRule.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.standingRule.revoke": {
     readonly method: "provider.standingRule.revoke";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link PROVIDER_METHOD_DESCRIPTORS}. */
@@ -784,41 +828,57 @@ export const PROVIDER_METHOD_DESCRIPTORS: ProviderMethodDescriptors = /* @__PURE
       method: "provider.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.subscribe": /* @__PURE__ */ Object.freeze({
       method: "provider.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.update": /* @__PURE__ */ Object.freeze({
       method: "provider.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.probe": /* @__PURE__ */ Object.freeze({
       method: "provider.probe",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.terminalPlugin.update": /* @__PURE__ */ Object.freeze({
       method: "provider.terminalPlugin.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.protectedPath.list": /* @__PURE__ */ Object.freeze({
       method: "provider.protectedPath.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.standingRule.list": /* @__PURE__ */ Object.freeze({
       method: "provider.standingRule.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.standingRule.revoke": /* @__PURE__ */ Object.freeze({
       method: "provider.standingRule.revoke",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   },
 );

@@ -1,13 +1,29 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The git reads the panes make: the branch list, reading a file's lines by path or by blob, and the signal that a session's working folder changed.
+// The git reads the panes make: the branch list, working file byte ranges, gap lines from a comparison, and the signal that a session's working folder changed.
 
-import type { DiffFileUnreadableReason } from "../git/local.js";
+import type { ArtifactPictureSize } from "../artifacts/operations.js";
+import type { DiffFileUnreadableReason, WorkflowRunSnapshotPoint } from "../git/local.js";
+import type { HostingAddress } from "../git/shared.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
+import type { Sha256Hex } from "../release-manifest.js";
 import type { SessionId } from "../session/id.js";
+import type { WorkflowRunId } from "../workflow/run/id.js";
 import type { WorktreeId } from "../worktree/lifecycle.js";
-import type { RepoMountId } from "./mount.js";
+import type { RepoMountId, WorkspaceId } from "./mount.js";
+
+/** The most context rows in one reply. A wide line can span several replies. */
+export const PROJECT_FILE_GAP_LINES = 2048 as const;
+
+/**
+ * Byte stride for pieces of an oversized line. A boundary inside a UTF-8
+ * character moves back to the start of that character.
+ */
+export const PROJECT_FILE_GAP_PIECE_BYTES = 8192 as const;
+
+/** Bound the disk work of one verification to the normal attachment budget. */
+export const PROJECT_FILE_VERIFY_WINDOWS = 8 as const;
 
 /**
  * A git object name as git prints it: 40 lower-case hex digits for SHA-1, 64 for SHA-256.
@@ -15,14 +31,125 @@ import type { RepoMountId } from "./mount.js";
  */
 export type GitObjectId = string & { readonly __brand: "GitObjectId" };
 /**
- * Which side of a comparison a gap read is on: a `committed` side is read from git's object
- * store; a `workingTree` side from disk, and only while the file there still has the blob id the
- * diff was read at.
+ * The service's authentication tag for one reviewed file.
  */
-export type ProjectFileSide = "committed" | "workingTree";
+export type ProjectFileGapTag = string & { readonly __brand: "ProjectFileGapTag" };
+/**
+ * Binds a note to the exact project comparison that the service returned.
+ */
+export type ReviewComparisonTag = string & { readonly __brand: "ReviewComparisonTag" };
+/**
+ * The post-image of a file in Review. An individual commit takes precedence over a branch tip.
+ */
+export type ProjectFileSide =
+  | {
+      kind: "workingTree";
+      /**
+       * The entry that supplied the file.
+       */
+      entry: Sha256Hex;
+    }
+  | {
+      kind: "committed";
+      /**
+       * The exact commit that supplied the lines.
+       */
+      commitId: GitObjectId;
+    }
+  | {
+      kind: "workflowRun";
+      /**
+       * The owning run.
+       */
+      workflowRunId: WorkflowRunId;
+      /**
+       * The selected snapshot.
+       */
+      point: WorkflowRunSnapshotPoint;
+      /**
+       * The snapshot commit at the time of the comparison.
+       */
+      commitId: GitObjectId;
+    };
+/**
+ * A subsequent working file read or a disk-side check of an indexed group of ranges.
+ */
+export type ProjectFileWindow =
+  | {
+      kind: "read";
+      /**
+       * The version selected at open, bound to the checkout, path and file facts.
+       */
+      revision: Sha256Hex;
+      /**
+       * The first byte to return, counted from zero.
+       */
+      offset: number;
+      /**
+       * The digest of that range when the reader has already seen it.
+       */
+      digest?: Sha256Hex;
+    }
+  | {
+      kind: "verify";
+      /**
+       * The version selected at open.
+       */
+      revision: Sha256Hex;
+      /**
+       * Ranges from that revision, bounded by the disk work of one call.
+       *
+       * @minItems 1
+       * @maxItems 8
+       */
+      ranges:
+        | [ProjectFileRangeDigest]
+        | [ProjectFileRangeDigest, ProjectFileRangeDigest]
+        | [ProjectFileRangeDigest, ProjectFileRangeDigest, ProjectFileRangeDigest]
+        | [
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+          ]
+        | [
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+          ]
+        | [
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+          ]
+        | [
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+          ]
+        | [
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+            ProjectFileRangeDigest,
+          ];
+    };
 /**
  * `project.file.read`: a file in the session's working folder, or the lines inside a collapsed gap
- * of a diff, which names its blob and its side together.
+ * of a comparison the service returned.
  */
 export type ProjectFileReadRequest =
   | {
@@ -31,21 +158,25 @@ export type ProjectFileReadRequest =
        */
       sessionId: SessionId;
       /**
+       * When navigating from a checked path, require its original checkout.
+       */
+      checkout?: ReviewCheckout;
+      /**
        * The file, inside the working folder.
        */
       path: string;
       /**
-       * The blob the diff gave that side.
+       * The file's source from that comparison.
        */
-      blobId: GitObjectId;
+      gap: ProjectFileGap;
       /**
-       * The side.
+       * The lines to read from the comparison.
        */
-      side: ProjectFileSide;
+      lines: ProjectFileLineRange;
       /**
-       * The lines to read; absent reads the whole file.
+       * Only a standalone working file selects a byte range.
        */
-      lines?: ProjectFileLineRange;
+      window?: never;
     }
   | {
       /**
@@ -53,26 +184,34 @@ export type ProjectFileReadRequest =
        */
       sessionId: SessionId;
       /**
+       * When navigating from a checked path, require its original checkout.
+       */
+      checkout?: ReviewCheckout;
+      /**
        * The file, inside the working folder.
        */
       path: string;
       /**
-       * Only a gap read names a blob.
+       * Only a gap read names a comparison.
        */
-      blobId?: never;
+      gap?: never;
       /**
-       * Only a gap read names a side.
+       * Only a gap read selects a line range.
        */
-      side?: never;
+      lines?: never;
       /**
-       * The lines to read; absent reads the whole file.
+       * Read a picture from a checked transcript path without starting a guest or
+       * granting editor access. On opening, return dimensions instead of bytes.
        */
-      lines?: ProjectFileLineRange;
+      picture?: true;
+      /**
+       * Omit on opening. Later reads must name the original revision.
+       */
+      window?: ProjectFileWindow;
     };
 /**
- * The `project.file.read` result: the lines read; `stale` when the working-tree side no longer
- * holds the blob the diff was read at, so the pane shows its reload mark; `binary` when the file
- * is not text.
+ * A working file travels as byte ranges, so a line can cross any number of replies.
+ * A comparison reads its lines at the requested blob.
  */
 export type ProjectFileReadResponse =
   | {
@@ -83,8 +222,19 @@ export type ProjectFileReadResponse =
       path: string;
       /**
        * The lines.
+       *
+       * @maxItems 2048
        */
       lines: string[];
+      /**
+       * Only an oversized line travels alone in pieces. Its complete byte length
+       * excludes the line ending and determines how many pieces it has.
+       */
+      lineBytes?: number;
+      /**
+       * When present, request the next piece of this same line at this byte offset.
+       */
+      nextOffset?: number;
       /**
        * The first line's number, from 1.
        */
@@ -93,20 +243,72 @@ export type ProjectFileReadResponse =
        * How many lines the file has.
        */
       totalLines: number;
+    }
+  | {
+      outcome: "picture";
       /**
-       * The checked absolute path, only for a regular working file.
+       * The checkout that owns the picture.
        */
-      openPath?: string;
+      checkout: ReviewCheckout;
+      /**
+       * The selected revision for subsequent byte windows.
+       */
+      revision: Sha256Hex;
+      /**
+       * Size of the original file in bytes.
+       */
+      size: number;
+      /**
+       * Display dimensions, absent for an unsupported or unreadable picture header.
+       */
+      naturalSize?: ArtifactPictureSize;
+    }
+  | {
+      outcome: "window";
+      /**
+       * The checkout checked before and after the read.
+       */
+      checkout: ReviewCheckout;
+      /**
+       * The version every range of this file must name.
+       */
+      revision: Sha256Hex;
+      /**
+       * Size of the file in bytes.
+       */
+      size: number;
+      /**
+       * The first byte in this range.
+       */
+      offset: number;
+      /**
+       * The range's SHA-256 digest.
+       */
+      digest: Sha256Hex;
+      /**
+       * Exact bytes including any line endings, up to one file window.
+       */
+      bytes: Uint8Array;
+      /**
+       * Whether the reader needs a disk-side check before displaying this scan.
+       */
+      verify: boolean;
+      /**
+       * A checked editor target for the selected working file.
+       */
+      openFile?: ReviewFileOffer;
+    }
+  | {
+      outcome: "verified";
     }
   | {
       outcome: "stale";
     }
   | {
+      outcome: "unavailable";
+    }
+  | {
       outcome: "binary";
-      /**
-       * The checked absolute path, only for a regular working file.
-       */
-      openPath?: string;
     }
   | {
       outcome: "unreadable";
@@ -208,7 +410,115 @@ export interface ProjectBranchListResponse {
   countsAsOf?: WireInstant;
 }
 /**
- * The lines a read narrows to: `count` lines from line `from`, counted from 1.
+ * The checkout in which the daemon resolved a file. The service derives the folder
+ * from its own records again before using the path.
+ */
+export interface ReviewCheckout {
+  /**
+   * The workspace whose Review pane can show this file.
+   */
+  workspaceId: WorkspaceId;
+  /**
+   * The session, mount, workspace revision and disk identities, without exposing paths.
+   */
+  version: Sha256Hex;
+  /**
+   * Only a workflow's editor offer names the run whose recorded checkout owns the file.
+   */
+  workflowRunId?: WorkflowRunId;
+}
+/**
+ * A branch or change request offers a working file only when its tip and blob match.
+ */
+export interface ReviewFileCommit {
+  /**
+   * The checked-out commit that supplied this comparison.
+   */
+  head: GitObjectId;
+  /**
+   * The file's content after Git applies its clean filters.
+   */
+  blob: GitObjectId;
+}
+/**
+ * An editor offer follows edits to a working file, but never silently changes a commit.
+ */
+export interface ReviewFileVersion {
+  /**
+   * The name and identity of the regular file on the owning disk.
+   */
+  entry: Sha256Hex;
+  /**
+   * Present only for a file reviewed against a branch or change request.
+   */
+  commit?: ReviewFileCommit;
+}
+/**
+ * A regular file checked on the disk that owns the session.
+ */
+export interface ReviewFileOffer {
+  /**
+   * The absolute name used by the editor or file manager.
+   */
+  path: string;
+  /**
+   * The entry and any commit constraint on its contents.
+   */
+  version: ReviewFileVersion;
+}
+/**
+ * The file and checkout that a Review token must still name when redeemed.
+ */
+export interface ReviewFileOrigin {
+  /**
+   * The checkout that offered the path.
+   */
+  checkout: ReviewCheckout;
+  /**
+   * The identity from that file's offer.
+   */
+  version: ReviewFileVersion;
+}
+/**
+ * Reopen a displayed pair in the authorized history of the selected branch or request.
+ */
+export interface GitDiffRange {
+  /**
+   * The selected merge base or parent.
+   */
+  baseCommitId: GitObjectId;
+  /**
+   * The head that supplied the reviewed file.
+   */
+  headCommitId: GitObjectId;
+  /**
+   * Required for a hosted comparison, absent for a local branch.
+   */
+  requestUrl?: HostingAddress;
+}
+/**
+ * The source offered for unchanged lines. Return it intact with the original checkout and path.
+ */
+export interface ProjectFileGap {
+  /**
+   * Present when the verified comparison reads another attached repository.
+   */
+  requestUrl?: HostingAddress;
+  /**
+   * The Git blob whose line numbers the post-image uses.
+   */
+  blobId: GitObjectId;
+  /**
+   * Where the service found it.
+   */
+  side: ProjectFileSide;
+  /**
+   * Binds the selection to this session, file and source.
+   */
+  tag: ProjectFileGapTag;
+}
+/**
+ * A window of context lines. A count of zero asks only for the file's line count.
  */
 export interface ProjectFileLineRange {
   /**
@@ -219,6 +529,23 @@ export interface ProjectFileLineRange {
    * How many lines.
    */
   count: number;
+  /**
+   * Select a piece of one long line by a multiple of the byte stride.
+   */
+  offset?: number;
+}
+/**
+ * A digest of a previously indexed range, starting at a byte offset in the source.
+ */
+export interface ProjectFileRangeDigest {
+  /**
+   * First byte of this range, counted from zero.
+   */
+  offset: number;
+  /**
+   * SHA-256 of the entire range returned by that read.
+   */
+  digest: Sha256Hex;
 }
 /**
  * `session.workingFolder.subscribe`: the session whose working folder the daemon watches.
@@ -230,7 +557,7 @@ export interface SessionWorkingFolderSubscribeRequest {
   sessionId: SessionId;
 }
 /**
- * One `session.workingFolder.subscribe` emission: the working folder changed at `changedAt`.
+ * A working folder change or its initial slow watch mode.
  */
 export interface WorkingTreeChange {
   /**
@@ -238,11 +565,11 @@ export interface WorkingTreeChange {
    */
   sessionId: SessionId;
   /**
-   * When it changed.
+   * When it changed. Absent for the initial mode alone.
    */
-  changedAt: WireInstant;
+  changedAt?: WireInstant;
   /**
-   * How the daemon noticed.
+   * How the daemon watches the folder.
    */
   mode: WorkingTreeChangeMode;
 }

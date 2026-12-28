@@ -3,6 +3,7 @@
 
 // The message queue: every message the person sends waits here until the agent takes it at its next step. Also the `agent.queueItem.*` event payloads and the frame `agent.queueItem.subscribe` sends.
 
+import type { AgentDefinitionCallForm, AgentDefinitionId } from "../agent/definition.js";
 import type { ChildHandle } from "../agent/tree.js";
 import type {
   AttachmentReferenceList,
@@ -16,8 +17,13 @@ import type { PlanId } from "../plan.js";
 import type { CompactionNotApplied } from "../provider/driver/compaction.js";
 import type { ProviderId } from "../provider/id.js";
 import type { QuestionId } from "../question.js";
+import type { Sha256Hex } from "../release-manifest.js";
 import type { WorkspaceId } from "../repo/mount.js";
-import type { SessionReviewTarget } from "../session/controls/methods.js";
+import type {
+  PermissionLevel,
+  SessionMode,
+  SessionReviewTarget,
+} from "../session/controls/methods.js";
 import type { EventCursor, SessionId } from "../session/id.js";
 import type { DeviceId } from "../trust-statement.js";
 import type { RunId } from "./id.js";
@@ -289,6 +295,18 @@ export type QueueItemSummary =
            */
           content: string;
           /**
+           * The exact session names and identities chosen with these words.
+           */
+          mentions?: SessionMention[];
+          /**
+           * Relative paths picked in the text, for display only.
+           */
+          fileMentions?: string[];
+          /**
+           * A waiting message can still be edited with its original, unused selection.
+           */
+          agents?: QueuedAgentPick[];
+          /**
            * The person's original skill picks, in composer order.
            */
           skills?: QueuedSkillPick[];
@@ -348,6 +366,18 @@ export type QueueItemSummary =
            * The words; blank on a message of files alone.
            */
           content: string;
+          /**
+           * The exact session names and identities chosen with these words.
+           */
+          mentions?: SessionMention[];
+          /**
+           * Relative paths picked in the text, for display only.
+           */
+          fileMentions?: string[];
+          /**
+           * A waiting message can still be edited with its original, unused selection.
+           */
+          agents?: QueuedAgentPick[];
           /**
            * The person's original skill picks, in composer order.
            */
@@ -409,6 +439,18 @@ export type QueueItemSummary =
            */
           content: string;
           /**
+           * The exact session names and identities chosen with these words.
+           */
+          mentions?: SessionMention[];
+          /**
+           * Relative paths picked in the text, for display only.
+           */
+          fileMentions?: string[];
+          /**
+           * A waiting message can still be edited with its original, unused selection.
+           */
+          agents?: QueuedAgentPick[];
+          /**
            * The person's original skill picks, in composer order.
            */
           skills?: QueuedSkillPick[];
@@ -468,6 +510,18 @@ export type QueueItemSummary =
            * The words; blank on a message of files alone.
            */
           content: string;
+          /**
+           * The exact session names and identities chosen with these words.
+           */
+          mentions?: SessionMention[];
+          /**
+           * Relative paths picked in the text, for display only.
+           */
+          fileMentions?: string[];
+          /**
+           * A waiting message can still be edited with its original, unused selection.
+           */
+          agents?: QueuedAgentPick[];
           /**
            * The person's original skill picks, in composer order.
            */
@@ -529,6 +583,18 @@ export type QueueItemSummary =
            */
           content: string;
           /**
+           * The exact session names and identities chosen with these words.
+           */
+          mentions?: SessionMention[];
+          /**
+           * Relative paths picked in the text, for display only.
+           */
+          fileMentions?: string[];
+          /**
+           * A waiting message can still be edited with its original, unused selection.
+           */
+          agents?: QueuedAgentPick[];
+          /**
            * The person's original skill picks, in composer order.
            */
           skills?: QueuedSkillPick[];
@@ -588,6 +654,18 @@ export type QueueItemSummary =
            * The words; blank on a message of files alone.
            */
           content: string;
+          /**
+           * The exact session names and identities chosen with these words.
+           */
+          mentions?: SessionMention[];
+          /**
+           * Relative paths picked in the text, for display only.
+           */
+          fileMentions?: string[];
+          /**
+           * A waiting message can still be edited with its original, unused selection.
+           */
+          agents?: QueuedAgentPick[];
           /**
            * The person's original skill picks, in composer order.
            */
@@ -1405,6 +1483,27 @@ export interface SessionMention {
   text: string;
 }
 /**
+ * A choice from the saved agent list. Matching text alone cannot create one.
+ */
+export interface QueuedAgentPick {
+  /**
+   * The definition the person selected.
+   */
+  definitionId: AgentDefinitionId;
+  /**
+   * The selected revision, invalidated on any edit.
+   */
+  updatedAt: WireInstant;
+  /**
+   * The provider whose composer offered the target.
+   */
+  callerProvider: ProviderId;
+  /**
+   * The exact binding and spelling at the time of the choice.
+   */
+  form: AgentDefinitionCallForm;
+}
+/**
  * One skill a send picked: its front-matter name and its folder, as `skill.list` gives them. A
  * provider that takes a skill as its own input item receives the `SKILL.md` path its own skill
  * list gives for that name in that folder.
@@ -1424,6 +1523,40 @@ export interface QueuedSkillPick {
   place?: WslPlace;
 }
 /**
+ * The destination a draft confirmed. An omitted control must still match its activation value.
+ */
+export interface FirstSendDestination {
+  /**
+   * The lead binding event returned by session creation.
+   */
+  leadSequence: number;
+  /**
+   * Only the switch accepted for this draft's own edit may be pending.
+   */
+  pendingSwitchId?: string;
+  /**
+   * The access the person explicitly selected.
+   */
+  permissionLevel?: PermissionLevel;
+  /**
+   * The mode the person explicitly selected.
+   */
+  sessionMode?: SessionMode;
+}
+/**
+ * The newest turn of the current lead, guarded against a new turn or a conversation cut.
+ */
+export interface LeadTurnRetry {
+  /**
+   * The lead that took the person's messages.
+   */
+  runId: RunId;
+  /**
+   * The version on the failure or the held turn.
+   */
+  expectedRunVersion: number;
+}
+/**
  * Sends one message to the lead, whether a turn is running or not (`agent.queueItem.create`). A
  * message holds words or at least one file: its `content` is blank only beside a file.
  */
@@ -1433,13 +1566,30 @@ export interface AgentQueueItemCreateRequest {
    */
   sessionId: SessionId;
   /**
+   * Retry this failed lead turn. Only the same words, files, skills, repository and speed
+   * are accepted, except for the standard speed offered after a flex failure.
+   */
+  retryTurn?: LeadTurnRetry;
+  /**
+   * For the draft's own first message, checked in the write that accepts it.
+   */
+  firstSend?: FirstSendDestination;
+  /**
    * Another session to deliver to instead; the message arrives there as its own row.
    */
-  to?: SessionId;
+  to?: SessionMention;
   /**
    * Sessions mentioned in the words, apart from the addressee.
    */
   mentions?: SessionMention[];
+  /**
+   * Relative paths picked in the text, for display only.
+   */
+  fileMentions?: string[];
+  /**
+   * Explicit cross-provider choices from the person's composer for this submission only.
+   */
+  agents?: QueuedAgentPick[];
   /**
    * Binds the run a send starts to its repository.
    */
@@ -1478,6 +1628,12 @@ export interface AgentQueueItemCreateRequest {
    * the `user.message.sent` row it writes, which marks the question answered.
    */
   answersQuestionId?: QuestionId;
+  /**
+   * Exact options picked for a queued answer. The message alone carries free text.
+   *
+   * @minItems 1
+   */
+  pickedLabels?: [string, ...string[]];
   /**
    * The output-speed level this send's turn alone runs at, the agent's own level staying as it
    * is: `Use standard` after a turn failed for want of flex capacity sends the standard level.
@@ -1540,6 +1696,14 @@ export interface UserMessageSentPayload {
    */
   mentions?: SessionMention[];
   /**
+   * Relative paths picked in the text, for display only.
+   */
+  fileMentions?: string[];
+  /**
+   * Identity of a prompt read from native history, without exposing its original id.
+   */
+  providerPromptDigest?: Sha256Hex;
+  /**
    * The queued message, where the send went through the queue.
    */
   queueItemId?: QueueItemId;
@@ -1577,6 +1741,12 @@ export interface UserMessageSentPayload {
    */
   answersQuestionId?: QuestionId;
   /**
+   * Exact options picked for a queued answer. The message alone carries free text.
+   *
+   * @minItems 1
+   */
+  pickedLabels?: [string, ...string[]];
+  /**
    * The prompts that belong with a held answer. Queued answers quote them in their words.
    */
   answerPages?: QuestionAnswerPage[];
@@ -1586,8 +1756,8 @@ export interface UserMessageSentPayload {
    */
   planMessage?: PlanMessage;
   /**
-   * The cloud work it started and the account that runs it, on a message sent to the provider's
-   * cloud, which the agent never received; absent on every other message.
+   * A cloud prompt the agent never received. Only the submitting session
+   * retains the work and its account. A fork retains just the origin.
    */
   cloudTask?: CloudTaskLink;
 }
@@ -1727,6 +1897,14 @@ export interface AgentQueueItemHandedBackPayload {
    */
   state: "handedBack";
   /**
+   * The message's transcript run, including a helper's own run inside its parent.
+   */
+  runId?: RunId;
+  /**
+   * The queue that receives the returned words, absent on the lead's queue.
+   */
+  childHandle?: ChildHandle;
+  /**
    * Why it was handed back.
    */
   handedBackReason: QueueItemHandBackReason;
@@ -1741,6 +1919,11 @@ export interface AgentQueueItemListRequest {
    * The session.
    */
   sessionId: SessionId;
+  /**
+   * Instead of a queue, read the messages of this held or failed turn in prompt order.
+   * Empty if it is no longer current. Takes neither a child nor a state.
+   */
+  retryTurn?: LeadTurnRetry;
   /**
    * The child whose queue to read; absent for the lead's.
    */
@@ -1815,6 +1998,10 @@ export interface AgentQueueItemCancelRequest {
    * The item.
    */
   queueItemId: QueueItemId;
+  /**
+   * Edit an undelivered message by saving its contents in the session draft upon removal.
+   */
+  returnToDraft: boolean;
   /**
    * The child whose queue holds it; absent for the lead's.
    */
@@ -1903,6 +2090,7 @@ export {
   validateQueueItemId,
   validateQueueItemNotDeliveredReason,
   validateQueueItemSummary,
+  validateQueuedAgentPick,
   validateQueuedSkillPick,
   validateSessionMention,
   validateSessionMessageTooLargeDetails,

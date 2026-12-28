@@ -5,6 +5,7 @@
 
 import type { SubscribeAcknowledgmentResponse } from "./jsonrpc/streaming.js";
 import type { EmptyPayload } from "./method-descriptor.js";
+import type { CredentialGeneration, ProviderAccountId } from "./provider/account/record.js";
 import type { ProviderId } from "./provider/id.js";
 import type { SessionId } from "./session/id.js";
 
@@ -61,6 +62,28 @@ export type VoiceKind = "dictation" | "call";
  * sign-in kind no voice.
  */
 export type VoiceAccountNotEntitledReason = "signInKindNotEntitled";
+/**
+ * How to change the selection. Neither action opens the microphone.
+ */
+export type VoiceAction = "prepare" | "clear";
+/**
+ * The committed state, returned by an update and sent first to every subscriber.
+ */
+export type VoiceState =
+  | {
+      state: "off";
+    }
+  | {
+      state: "prepared";
+      /**
+       * The addressed conversation.
+       */
+      sessionId: SessionId;
+      /**
+       * The only operation that can start here.
+       */
+      kind: VoiceKind;
+    };
 /**
  * Why a recording ended without its words: only silent samples reached the microphone; sound but
  * no words; the connection failed after its one retry or was refused; the speech service refused
@@ -226,10 +249,19 @@ export type VoiceCallFrame =
        */
       message: string;
     };
+/**
+ * A provider setting follows the displayed account. A conversation follows its own service.
+ */
+export type VoiceListTarget =
+  | {
+      account: ProviderAccountId;
+    }
+  | {
+      session: SessionId;
+    };
 
 /**
- * The `voice.accountNotEntitled` refusal's details: why, and the session's provider; the screen
- * draws one sentence naming the account, the same on every provider.
+ * An entitlement refusal names the sign-in checked, even when preparation leaves voice off.
  */
 export interface VoiceAccountNotEntitledDetails {
   /**
@@ -237,20 +269,26 @@ export interface VoiceAccountNotEntitledDetails {
    */
   reason: VoiceAccountNotEntitledReason;
   /**
-   * The session's provider.
+   * Never show this refusal against a different payer or a subsequent sign-in.
    */
-  provider: ProviderId;
+  binding: VoiceBinding;
 }
 /**
- * The session voice is on in, or `null` when it is off: the request and result of
- * `voice.state.update`, and each delivery of `voice.state.subscribe`, the first of which is the
- * current state.
+ * The target of a selection or clear. A delayed clear cannot stop a different selection.
  */
-export interface VoiceState {
+export interface VoiceStateUpdateRequest {
   /**
-   * The session, or `null`.
+   * Whether to prepare or clear.
    */
-  sessionId: SessionId | null;
+  action: VoiceAction;
+  /**
+   * The addressed conversation.
+   */
+  sessionId: SessionId;
+  /**
+   * The action selected by the person.
+   */
+  kind: VoiceKind;
 }
 /**
  * The private address of one recording or call, never published on the state stream.
@@ -262,9 +300,35 @@ export interface VoiceOperation {
   operationId: string;
 }
 /**
+ * The account the person began speaking on. The daemon verifies all four facts against
+ * the session and registry before admitting an offer or a recording, including retries.
+ */
+export interface VoiceBinding {
+  /**
+   * Provider selected by the lead.
+   */
+  provider: ProviderId;
+  /**
+   * Payer selected by the lead or resolved from the current account.
+   */
+  accountId: ProviderAccountId;
+  /**
+   * A new login under the same account cannot take an earlier gesture.
+   */
+  credentialGeneration: CredentialGeneration;
+  /**
+   * Whether this selection stays on the account when its provider's default changes.
+   */
+  pinned: boolean;
+}
+/**
  * `voice.dictation.start`: starts a recording in a session whose voice is dictation.
  */
 export interface VoiceDictationStartRequest {
+  /**
+   * Original selection at microphone capture.
+   */
+  binding: VoiceBinding;
   /**
    * The window’s private id for this start.
    */
@@ -311,6 +375,10 @@ export interface VoiceDictationStopRequest {
  */
 export interface VoiceCallStartRequest {
   /**
+   * Original selection, including on a redial.
+   */
+  binding: VoiceBinding;
+  /**
    * The window’s private id for this start.
    */
   operationId: string;
@@ -333,27 +401,29 @@ export interface VoiceCallStartResponse {
   answerSdp: string;
 }
 /**
- * `voice.list`: the provider whose voices are asked for; its driver answers.
+ * `voice.list` reads the provider's selection for the next call.
  */
 export interface VoiceListRequest {
   /**
    * The provider.
    */
   provider: ProviderId;
+  /**
+   * The setting the person opened.
+   */
+  target: VoiceListTarget;
 }
 /**
- * The voices the provider offers a call, and the one it uses until the person picks another.
+ * The provider's display name for the next call, when known.
  */
 export interface VoiceListResponse {
   /**
-   * The voices.
+   * `null` when the account changed or its live service cannot confirm the selection.
    */
-  voices: string[];
-  /**
-   * The voice used until the person picks another.
-   */
-  defaultVoice: string;
+  selectedName: string | null;
 }
+
+export { validateVoiceKind } from "./checks/voice.js";
 
 /** The methods of {@link VOICE_METHOD_DESCRIPTORS}, each with its kind. */
 export interface VoiceMethodDescriptors {
@@ -361,56 +431,79 @@ export interface VoiceMethodDescriptors {
     readonly method: "voice.state.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "voice.state.subscribe": {
     readonly method: "voice.state.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "voice.dictation.start": {
     readonly method: "voice.dictation.start";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "voice.dictation.write": {
     readonly method: "voice.dictation.write";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "voice.dictation.stop": {
     readonly method: "voice.dictation.stop";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "voice.dictation.subscribe": {
     readonly method: "voice.dictation.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "voice.call.start": {
     readonly method: "voice.call.start";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "voice.call.stop": {
     readonly method: "voice.call.stop";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "voice.call.subscribe": {
     readonly method: "voice.call.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "voice.list": {
     readonly method: "voice.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link VOICE_METHOD_DESCRIPTORS}. */
 export interface VoiceMethodTypes {
-  readonly "voice.state.update": { readonly params: VoiceState; readonly result: VoiceState };
+  readonly "voice.state.update": {
+    readonly params: VoiceStateUpdateRequest;
+    readonly result: VoiceState;
+  };
   readonly "voice.state.subscribe": {
     readonly params: EmptyPayload;
     readonly result: SubscribeAcknowledgmentResponse;
@@ -451,50 +544,70 @@ export const VOICE_METHOD_DESCRIPTORS: VoiceMethodDescriptors = /* @__PURE__ */ 
     method: "voice.state.update",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "voice.state.subscribe": /* @__PURE__ */ Object.freeze({
     method: "voice.state.subscribe",
     procedureType: "subscription",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "voice.dictation.start": /* @__PURE__ */ Object.freeze({
     method: "voice.dictation.start",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "voice.dictation.write": /* @__PURE__ */ Object.freeze({
     method: "voice.dictation.write",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "voice.dictation.stop": /* @__PURE__ */ Object.freeze({
     method: "voice.dictation.stop",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "voice.dictation.subscribe": /* @__PURE__ */ Object.freeze({
     method: "voice.dictation.subscribe",
     procedureType: "subscription",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "voice.call.start": /* @__PURE__ */ Object.freeze({
     method: "voice.call.start",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "voice.call.stop": /* @__PURE__ */ Object.freeze({
     method: "voice.call.stop",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "voice.call.subscribe": /* @__PURE__ */ Object.freeze({
     method: "voice.call.subscribe",
     procedureType: "subscription",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "voice.list": /* @__PURE__ */ Object.freeze({
     method: "voice.list",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
 });

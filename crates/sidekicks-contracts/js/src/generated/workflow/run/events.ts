@@ -4,6 +4,7 @@
 // The events a workflow run appends about the run as a whole: it started, joined a chain, was gated, waited, began winding down on a cancel or a failure, failed, parked on a step the daemon's stop cut, completed, was canceled, resumed, kept or deleted, and its results were posted into a session.
 
 import type { ProviderId } from "../../provider/id.js";
+import type { RepoMountId } from "../../repo/mount.js";
 import type { SessionId } from "../../session/id.js";
 import type {
   WorkflowContentHash,
@@ -121,6 +122,14 @@ export interface WorkflowRunStartedPayload {
    */
   parentStep?: WorkflowStepKey;
   /**
+   * The run whose private folder this run works in, absent for chat and repo folders.
+   */
+  folderRunId?: WorkflowRunId;
+  /**
+   * The managed chat folder this run keeps if its session converts to a project.
+   */
+  chatMountId?: RepoMountId;
+  /**
    * The trigger node that started it.
    */
   trigger: WorkflowRunTrigger;
@@ -144,6 +153,11 @@ export interface WorkflowRunStartedPayload {
    * The run a retry retries; present exactly on a retry.
    */
   retriedWorkflowRunId?: WorkflowRunId;
+  /**
+   * How the first run in this retry chain started. A missing origin never grants a
+   * retry permission to post results into a conversation.
+   */
+  retriedMode?: WorkflowRunMode;
   /**
    * The test data pinned onto its nodes by node id as the run started, which it gives in
    * place of running them for its whole life; absent where it honors no pin.
@@ -609,6 +623,10 @@ export interface WorkflowResultsPostedPayload {
    * Whether this completes a run in the conversation that asked for it.
    */
   automatic: boolean;
+  /**
+   * A copied result carries its files without a local workflow run to open.
+   */
+  historical?: true;
   /**
    * Files saved by the run for the person, in creation order.
    */

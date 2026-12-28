@@ -5,6 +5,7 @@
 
 import type { RunId } from "../run/id.js";
 import type { SessionId } from "../session/id.js";
+import type { WorkflowRunId } from "../workflow/run/id.js";
 import type { ArtifactId } from "./id.js";
 import type { ArtifactManifest, ArtifactType } from "./manifest.js";
 
@@ -74,6 +75,10 @@ export interface ArtifactPublicationPayload {
    * The run that produced it.
    */
   runId?: RunId;
+  /**
+   * The publishing workflow, including a run reusing another run's output.
+   */
+  workflowRunId?: WorkflowRunId;
   /**
    * The diff artifact that came with it.
    */

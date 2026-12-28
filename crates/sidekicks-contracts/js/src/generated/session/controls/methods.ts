@@ -6,16 +6,51 @@
 import type { SubscribeAcknowledgmentResponse } from "../../jsonrpc/streaming.js";
 import type { McpServerStatus } from "../../mcp/server.js";
 import type { EmptyPayload } from "../../method-descriptor.js";
+import type { ProviderUsageAccount } from "../../provider/account/methods.js";
 import type {
+  McpConnectionOrigin,
   ProviderCommandEntry,
   ProviderPromptArgument,
+  ProviderPromptInvocation,
 } from "../../provider/driver/commands.js";
 import type { SessionContextCompactResponse } from "../../provider/driver/compaction.js";
 import type { ProviderId } from "../../provider/id.js";
-import type { AgentQueueItemCreateResponse } from "../../run/queue.js";
+import type { Sha256Hex } from "../../release-manifest.js";
+import type { AgentQueueItemCreateResponse, FirstSendDestination } from "../../run/queue.js";
 import type { SessionBudgetState, TokensPerRun, UsdMicros } from "../cost.js";
 import type { SessionId } from "../id.js";
+import type { SessionWebhookId } from "../messaging.js";
+import type { LowerCreditChoice } from "./events.js";
 
+/** Maximum number of event names one session webhook accepts. */
+export const SESSION_WEBHOOK_EVENT_LIMIT = 16 as const;
+
+/**
+ * The selected action. A client cannot pick a different destination.
+ */
+export type SessionUsageAnswer =
+  | {
+      action: "lowerCredit";
+      /**
+       * The original lead revision and login, as recorded in the offer.
+       */
+      sourceDigest: Sha256Hex;
+      /**
+       * Which action the person pressed.
+       */
+      choice: LowerCreditChoice;
+    }
+  | {
+      action: "continue";
+      /**
+       * The login on which the notice appeared.
+       */
+      account: ProviderUsageAccount;
+      /**
+       * The exact notice the person saw.
+       */
+      occurrence: Sha256Hex;
+    };
 /**
  * The five permission levels, most careful first, the same five words on every provider. Only
  * the first three ever ask the person; at `sandboxed` and `yolo` the daemon answers every ask
@@ -82,6 +117,275 @@ export type SessionReviewTarget = "workingTree" | "staged" | "branch";
 export type TerminalProviderSessionState = "working" | "idle" | "unreachable";
 
 /**
+ * One active subscription, without the token or its digest.
+ */
+export interface SessionWebhook {
+  /**
+   * The non-secret route component.
+   */
+  subscriptionId: SessionWebhookId;
+  /**
+   * The source the person authorized.
+   */
+  source: string;
+  /**
+   * The events allowed through this route.
+   *
+   * @minItems 1
+   * @maxItems 16
+   */
+  events:
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string]
+    | [string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ];
+  /**
+   * False after a change of conversation or payer. A new opt-in is required.
+   */
+  available: boolean;
+}
+/**
+ * The source label and event names the person chooses for one session.
+ */
+export interface SessionWebhookCreateRequest {
+  /**
+   * The receiving session.
+   */
+  sessionId: SessionId;
+  /**
+   * The verified source label kept with every event.
+   */
+  source: string;
+  /**
+   * Exact, case-sensitive event names.
+   *
+   * @minItems 1
+   * @maxItems 16
+   */
+  events:
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string]
+    | [string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ];
+}
+/**
+ * The only reply that includes the original bearer token.
+ */
+export interface SessionWebhookCreateResponse {
+  /**
+   * The receiving session.
+   */
+  sessionId: SessionId;
+  /**
+   * The new grant.
+   */
+  subscription: SessionWebhook;
+  /**
+   * The listener's redacted credential type, shown once.
+   */
+  token: string;
+}
+/**
+ * The subscriptions in this session, in creation order.
+ */
+export interface SessionWebhookListResponse {
+  /**
+   * The receiving session.
+   */
+  sessionId: SessionId;
+  /**
+   * Each independently revocable grant.
+   */
+  subscriptions: SessionWebhook[];
+}
+/**
+ * Stop one grant without changing any other source or session.
+ */
+export interface SessionWebhookRevokeRequest {
+  /**
+   * The session the person is viewing.
+   */
+  sessionId: SessionId;
+  /**
+   * The exact grant to remove.
+   */
+  subscriptionId: SessionWebhookId;
+}
+/**
  * The one input every session read takes: the session.
  */
 export interface SessionAddressedRequest {
@@ -100,14 +404,31 @@ export interface SessionAcknowledgment {
   sessionId: SessionId;
 }
 /**
- * Moves the session to a level. Setting the level it already has changes nothing, and a move never
- * answers an open card: the new level decides from the next ask.
+ * A response to the specific provider occurrence shown in the session.
+ */
+export interface SessionUsageAnswerRequest {
+  /**
+   * The lead's session.
+   */
+  sessionId: SessionId;
+  /**
+   * The offered action and its original identity.
+   */
+  answer: SessionUsageAnswer;
+}
+/**
+ * Chooses a level from the next ask. Choosing Ask while it temporarily replaces Reviewed
+ * keeps Ask. Open cards stay open.
  */
 export interface SessionPermissionLevelUpdateRequest {
   /**
    * The session.
    */
   sessionId: SessionId;
+  /**
+   * For an edited retry, require the draft's previous destination before applying the change.
+   */
+  firstSend?: FirstSendDestination;
   /**
    * The level to move to.
    */
@@ -134,6 +455,10 @@ export interface SessionModeUpdateRequest {
    * The session.
    */
   sessionId: SessionId;
+  /**
+   * For an edited retry, require the draft's previous destination before applying the change.
+   */
+  firstSend?: FirstSendDestination;
   /**
    * The mode to run in.
    */
@@ -162,6 +487,14 @@ export interface SessionAutoCompactUpdateRequest {
    * The session.
    */
   sessionId: SessionId;
+  /**
+   * The provider whose range the user saw.
+   */
+  provider: ProviderId;
+  /**
+   * The full model window the slider or command used to select the bound.
+   */
+  modelWindowTokens: number;
   /**
    * The bound, or `null` for the Settings default.
    */
@@ -291,6 +624,10 @@ export interface McpResourceListRequest {
  */
 export interface SessionMcpResource {
   /**
+   * The listed connection and registration. Absent when the provider reads the URI itself.
+   */
+  origin?: McpConnectionOrigin;
+  /**
    * The resource's address on its server.
    */
   uri: string;
@@ -345,6 +682,10 @@ export interface SessionMcpPromptReadRequest {
    */
   sessionId: SessionId;
   /**
+   * The connection and registration the person selected.
+   */
+  origin: McpConnectionOrigin;
+  /**
    * The server that published the prompt.
    */
   serverName: string;
@@ -373,9 +714,9 @@ export interface SessionMcpPromptReadResponse {
  */
 export interface SessionServerPrompt {
   /**
-   * What to insert directly, absent when the app reads the server's prompt text.
+   * How the composer invokes this prompt.
    */
-  callForm?: string;
+  invocation: ProviderPromptInvocation;
   /**
    * The named inputs to a prompt read.
    */
@@ -644,97 +985,175 @@ export {
 
 /** The methods of {@link SESSION_CONTROL_METHOD_DESCRIPTORS}, each with its kind. */
 export interface SessionControlMethodDescriptors {
+  readonly "session.webhooks.list": {
+    readonly method: "session.webhooks.list";
+    readonly procedureType: "query";
+    readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
+  readonly "session.webhooks.create": {
+    readonly method: "session.webhooks.create";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
+  readonly "session.webhooks.revoke": {
+    readonly method: "session.webhooks.revoke";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
   readonly "session.permissionLevel.update": {
     readonly method: "session.permissionLevel.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
+  readonly "session.usage.respond": {
+    readonly method: "session.usage.respond";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.mode.update": {
     readonly method: "session.mode.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.autoCompact.update": {
     readonly method: "session.autoCompact.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.mcpServer.subscribe": {
     readonly method: "session.mcpServer.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.mcpServer.enabled.update": {
     readonly method: "session.mcpServer.enabled.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.mcpPrompt.read": {
     readonly method: "session.mcpPrompt.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "mcp.resource.list": {
     readonly method: "mcp.resource.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.providerCommand.answer": {
     readonly method: "session.providerCommand.answer";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.providerCommand.subscribe": {
     readonly method: "session.providerCommand.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.sideQuestion.ask": {
     readonly method: "session.sideQuestion.ask";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.context.compact": {
     readonly method: "session.context.compact";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "session.codeReview.start": {
     readonly method: "session.codeReview.start";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "session.definition.reload": {
     readonly method: "session.definition.reload";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.maxSteps.update": {
     readonly method: "session.maxSteps.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.spendLimit.update": {
     readonly method: "session.spendLimit.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.tokensPerRun.update": {
     readonly method: "session.tokensPerRun.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.terminalSession.list": {
     readonly method: "provider.terminalSession.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link SESSION_CONTROL_METHOD_DESCRIPTORS}. */
 export interface SessionControlMethodTypes {
+  readonly "session.webhooks.list": {
+    readonly params: SessionAddressedRequest;
+    readonly result: SessionWebhookListResponse;
+  };
+  readonly "session.webhooks.create": {
+    readonly params: SessionWebhookCreateRequest;
+    readonly result: SessionWebhookCreateResponse;
+  };
+  readonly "session.webhooks.revoke": {
+    readonly params: SessionWebhookRevokeRequest;
+    readonly result: SessionAcknowledgment;
+  };
   readonly "session.permissionLevel.update": {
     readonly params: SessionPermissionLevelUpdateRequest;
     readonly result: SessionPermissionLevelUpdateResponse;
+  };
+  readonly "session.usage.respond": {
+    readonly params: SessionUsageAnswerRequest;
+    readonly result: SessionAcknowledgment;
   };
   readonly "session.mode.update": {
     readonly params: SessionModeUpdateRequest;
@@ -806,89 +1225,151 @@ export interface SessionControlMethodTypes {
 /** The session-control methods' wire contract: name, procedure type and types. */
 export const SESSION_CONTROL_METHOD_DESCRIPTORS: SessionControlMethodDescriptors =
   /* @__PURE__ */ Object.freeze({
+    "session.webhooks.list": /* @__PURE__ */ Object.freeze({
+      method: "session.webhooks.list",
+      procedureType: "query",
+      mutating: false,
+      keyed: false,
+      takesCallSlot: true,
+    }),
+    "session.webhooks.create": /* @__PURE__ */ Object.freeze({
+      method: "session.webhooks.create",
+      procedureType: "mutation",
+      mutating: true,
+      keyed: false,
+      takesCallSlot: true,
+    }),
+    "session.webhooks.revoke": /* @__PURE__ */ Object.freeze({
+      method: "session.webhooks.revoke",
+      procedureType: "mutation",
+      mutating: true,
+      keyed: false,
+      takesCallSlot: true,
+    }),
     "session.permissionLevel.update": /* @__PURE__ */ Object.freeze({
       method: "session.permissionLevel.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
+    }),
+    "session.usage.respond": /* @__PURE__ */ Object.freeze({
+      method: "session.usage.respond",
+      procedureType: "mutation",
+      mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.mode.update": /* @__PURE__ */ Object.freeze({
       method: "session.mode.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.autoCompact.update": /* @__PURE__ */ Object.freeze({
       method: "session.autoCompact.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.mcpServer.subscribe": /* @__PURE__ */ Object.freeze({
       method: "session.mcpServer.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.mcpServer.enabled.update": /* @__PURE__ */ Object.freeze({
       method: "session.mcpServer.enabled.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.mcpPrompt.read": /* @__PURE__ */ Object.freeze({
       method: "session.mcpPrompt.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "mcp.resource.list": /* @__PURE__ */ Object.freeze({
       method: "mcp.resource.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.providerCommand.answer": /* @__PURE__ */ Object.freeze({
       method: "session.providerCommand.answer",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.providerCommand.subscribe": /* @__PURE__ */ Object.freeze({
       method: "session.providerCommand.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.sideQuestion.ask": /* @__PURE__ */ Object.freeze({
       method: "session.sideQuestion.ask",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.context.compact": /* @__PURE__ */ Object.freeze({
       method: "session.context.compact",
       procedureType: "mutation",
       mutating: true,
+      keyed: true,
+      takesCallSlot: true,
     }),
     "session.codeReview.start": /* @__PURE__ */ Object.freeze({
       method: "session.codeReview.start",
       procedureType: "mutation",
       mutating: true,
+      keyed: true,
+      takesCallSlot: true,
     }),
     "session.definition.reload": /* @__PURE__ */ Object.freeze({
       method: "session.definition.reload",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.maxSteps.update": /* @__PURE__ */ Object.freeze({
       method: "session.maxSteps.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.spendLimit.update": /* @__PURE__ */ Object.freeze({
       method: "session.spendLimit.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.tokensPerRun.update": /* @__PURE__ */ Object.freeze({
       method: "session.tokensPerRun.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.terminalSession.list": /* @__PURE__ */ Object.freeze({
       method: "provider.terminalSession.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

@@ -56,7 +56,7 @@ export type ModelRerouteScope = "turn" | "session" | "local";
 export type ModelRerouteCause = "safety" | "modelUnavailable" | "modelBlocked" | "outOfCredits";
 
 /**
- * A provider's whole-turn charge belongs to this conversation and turn.
+ * The provider turn that contains this request, including requests priced individually.
  */
 export interface UsageBillingTurn {
   /**
@@ -71,9 +71,8 @@ export interface UsageBillingTurn {
 /**
  * The `usage.tokenCount.recorded` payload: one turn's own token figures, never a running total, so
  * a run's or a session's total is the sum of its rows. A count is absent when the provider
- * reported none, never zero. The account is the one the turn was charged to: the account its
- * runtime binding names when the reading is recorded, never the provider's word, so a turn that
- * spans an account switch records its readings on each side of the switch under each account.
+ * reported none, never zero. Each request keeps its original payer even if its reading arrives
+ * after an account switch. Requests in one turn can therefore name different accounts.
  */
 export interface UsageTokenCountRecordedPayload {
   /**
@@ -117,11 +116,15 @@ export interface UsageTokenCountRecordedPayload {
    */
   providerName: ProviderId;
   /**
-   * Set while the provider prices a whole turn. The stored identity survives a restart.
+   * The original billing turn, including requests priced individually.
    */
   billingTurn?: UsageBillingTurn;
   /**
-   * The account the turn was charged to: its binding's account when the reading was recorded.
+   * True for a plan, false for an API key. Omitted when the sign-in rule was unknown.
+   */
+  billingUsesPlan?: boolean;
+  /**
+   * The account charged for this request.
    */
   providerAccountId: ProviderAccountId;
   /**
@@ -313,9 +316,7 @@ export interface UsageContextWindowUpdatedPayload {
   sourcePosition?: SourcePosition;
 }
 /**
- * One window of an account's whole set of quota readings: its limit, absent naming the default
- * limit, and what names the window within it, its length in minutes or, where the provider sent
- * none, its label.
+ * The limit and its window length, or its label when no length is known.
  */
 export interface UsageRateLimitWindowKey {
   /**
@@ -332,11 +333,7 @@ export interface UsageRateLimitWindowKey {
   label?: string;
 }
 /**
- * The `usage.rateLimit.updated` payload: a snapshot of one of an account's quotas, keyed by the
- * account, `limitId` and `windowMins`, or `label` where the provider sent no length. It names no
- * session and no run; the envelope binds it to the machine's sentinel session, and its
- * `occurredAt` is when the quota was read. A display reading only, never an input to a security
- * or admission decision.
+ * A quota reading or explicit empty set, timed by the sentinel event's `occurredAt`.
  */
 export interface UsageRateLimitUpdatedPayload {
   /**
@@ -348,8 +345,7 @@ export interface UsageRateLimitUpdatedPayload {
    */
   providerAccountId: ProviderAccountId;
   /**
-   * The account's credential generation when the reading was taken, so a reading from before a
-   * sign-in again reads as stale.
+   * The credential generation that supplied this reading.
    */
   credentialGeneration: CredentialGeneration;
   /**
@@ -357,31 +353,33 @@ export interface UsageRateLimitUpdatedPayload {
    */
   limitId?: string;
   /**
-   * The quota's window in minutes as the provider gave it, absent where it gave none; a reader
-   * drops a window at or below zero.
+   * The provider's window length in minutes. Readers drop nonpositive lengths.
    */
   windowMins?: number;
   /**
-   * The window's label, present on a window the provider sent with no length, which it names;
-   * a reader drops a window with neither.
+   * The name of a window without a duration. Readers skip windows with neither.
    */
   label?: string;
   /**
-   * The share of the window used, in percent as the provider gave it.
+   * The provider's percentage. Only an empty whole set carries no window.
    */
-  usedPercent: number;
+  usedPercent?: number;
   /**
    * When the window resets, absent when the provider did not say.
    */
   resetsAt?: WireInstant;
   /**
-   * Every window the account's own limits read named, this one among them, on a reading that
-   * read: the account's whole standing, so a stored window it does not name is gone. Absent on
-   * what the provider pushes during a turn, which names only the windows that moved.
-   *
-   * @minItems 1
+   * Retire omitted windows in scope. Sparse updates omit this field.
    */
-  wholeSet?: [UsageRateLimitWindowKey, ...UsageRateLimitWindowKey[]];
+  wholeSet?: UsageRateLimitWindowKey[];
+  /**
+   * A sparse limits read, as distinct from an update sent by a turn.
+   */
+  partialProbe?: boolean;
+  /**
+   * When supplied, only retire windows of this scoped limit kind.
+   */
+  wholeSetScope?: string;
 }
 /**
  * The `usage.apiRequest.retried` payload: the provider retried a request mid-run, so trouble with

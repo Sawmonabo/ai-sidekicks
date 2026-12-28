@@ -1,7 +1,22 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The frame codec's limits: the header, the largest chunk, a lane's first credit and a message's caps.
+// The frame codec's kinds, flags, header size, chunk limits, lane credit and message caps.
+
+/** A chunk of a lane's message. */
+export const DATA_KIND = 1 as const;
+
+/** A grant of more bytes on a lane. */
+export const CREDIT_KIND = 2 as const;
+
+/** Discard a lane's partial message. */
+export const ABORT_KIND = 3 as const;
+
+/** The last DATA chunk of a message. */
+export const END_FLAG = 1 as const;
+
+/** Close the lane after this DATA message or immediately on ABORT. */
+export const CLOSE_FLAG = 2 as const;
 
 /** The bytes of a frame's header: kind, flags, lane and length. */
 export const FRAME_HEADER_BYTES = 10 as const;
@@ -14,6 +29,9 @@ export const MAX_CHUNK_BYTES = 65509 as const;
 
 /** The credit each lane starts with in each direction, in body bytes. */
 export const INITIAL_LANE_CREDIT = 262144 as const;
+
+/** The most open subscription lanes, excluding the control lane. */
+export const MAX_OPEN_LANES = 10000 as const;
 
 /**
  * The most bytes of JSON one message carries: a send of 2^20 characters, the largest input a

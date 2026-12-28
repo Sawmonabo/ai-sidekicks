@@ -3,6 +3,7 @@
 
 // The composer's daemon-held store for one session: the unsent draft with what rides with its words, the staged files, covering part of a staged picture, and the refusals staging can answer with.
 
+import type { ChildHandle } from "../agent/tree.js";
 import type {
   AttachmentReferenceList,
   MessageAttachmentSummary,
@@ -11,8 +12,15 @@ import type { ArtifactId } from "../artifacts/id.js";
 import type { ArtifactPictureSize } from "../artifacts/operations.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse } from "../jsonrpc/streaming.js";
+import type { McpConnectionOrigin } from "../provider/driver/commands.js";
+import type { Sha256Hex } from "../release-manifest.js";
 import type { WorkspaceId } from "../repo/mount.js";
-import type { QueuedSkillPick } from "../run/queue.js";
+import type {
+  QueueItemId,
+  QueuedAgentPick,
+  QueuedSkillPick,
+  SessionMention,
+} from "../run/queue.js";
 import type { SessionId } from "./id.js";
 
 /** A draft save carrying a revision that is no longer the draft's current one. */
@@ -22,11 +30,26 @@ export const SESSION_DRAFT_REVISION_STALE_CODE = "session.draft.revisionStale" a
 export const SESSION_ATTACHMENT_REFUSED_CODE = "session.attachment.refused" as const;
 
 /**
- * One thing to stage: a file picked, dropped or pasted, by its path, or a resource a tool server
+ * One thing to stage: a local file, an uploaded file or a resource a tool server
  * publishes. A path reaches the daemon only from the main process or the command line; a
  * resource's address names it on its server and is never read as a path.
  */
 export type SessionAttachmentItem =
+  | {
+      kind: "upload";
+      /**
+       * The key used to start the stream on this session.
+       */
+      clientStagingId: string;
+      /**
+       * The authenticated device's uncommitted stream.
+       */
+      ingestId: string;
+      /**
+       * The original name for per-item refusals, including an interrupted transfer.
+       */
+      fileName: string;
+    }
   | {
       kind: "file";
       /**
@@ -41,6 +64,10 @@ export type SessionAttachmentItem =
        * Display name for a paste or a covered copy held under a private temporary name.
        */
       fileName?: string;
+      /**
+       * Never present on a file.
+       */
+      origin?: never;
     }
   | {
       kind: "mcpResource";
@@ -56,6 +83,14 @@ export type SessionAttachmentItem =
        * The resource's own address on the server.
        */
       uri: string;
+      /**
+       * The listed connection and registration. Absent when the provider reads the URI itself.
+       */
+      origin?: McpConnectionOrigin;
+      /**
+       * Retry only this previously refused content, under a new staging id.
+       */
+      part?: SessionResourcePart;
     };
 /**
  * Why the session would not stage a file, by a rule of its own.
@@ -135,6 +170,32 @@ export type SessionAttachmentRefusalCause =
        */
       code: "artifact.ingest.capacityExhausted";
     };
+/**
+ * Remove one staged artifact or cancel a pending pick with all its contents.
+ */
+export type SessionAttachmentRemoveRequest =
+  | {
+      kind: "staged";
+      /**
+       * The owning session.
+       */
+      sessionId: SessionId;
+      /**
+       * The artifact to unstage.
+       */
+      artifactId: ArtifactId;
+    }
+  | {
+      kind: "pending";
+      /**
+       * The owning session.
+       */
+      sessionId: SessionId;
+      /**
+       * The original add's id for this pick alone.
+       */
+      clientStagingId: string;
+    };
 
 /**
  * What rides with a draft's words, in the shapes a send carries them: the files, the skill picks,
@@ -142,6 +203,22 @@ export type SessionAttachmentRefusalCause =
  * interrupt returns to the composer brings its own here, so it is sent again whole.
  */
 export interface SessionDraftExtras {
+  /**
+   * Opening addresses retained when failed presses and queue returns share a draft.
+   */
+  recipients?: SessionMention[];
+  /**
+   * The exact session names and identities chosen with these words.
+   */
+  mentions?: SessionMention[];
+  /**
+   * Relative paths picked in the text, for display only.
+   */
+  fileMentions?: string[];
+  /**
+   * Saved bindings picked for this draft. Typed names alone grant nothing.
+   */
+  agents?: QueuedAgentPick[];
   /**
    * The files, in staging order, by artifact id. A returned message's files stay here as the
    * artifacts they are and go out as the next send's `attachments`.
@@ -186,6 +263,10 @@ export interface SessionDraftUpdateRequest {
    */
   sessionId: SessionId;
   /**
+   * The child's steer box. Omit for the lead composer.
+   */
+  childHandle?: ChildHandle;
+  /**
    * The whole draft; an empty one clears it.
    */
   draft: SessionDraft;
@@ -220,12 +301,29 @@ export interface SessionDraftSubscribeRequest {
    * The session.
    */
   sessionId: SessionId;
+  /**
+   * The child's steer box. Omit for the lead composer.
+   */
+  childHandle?: ChildHandle;
 }
 /**
  * A session's draft as the daemon holds it, with its revision: an empty draft at revision 0
  * before any draft was held.
  */
 export interface HeldSessionDraft {
+  /**
+   * Revision before the uninterrupted run of prepends, cleared on a whole-draft save.
+   */
+  returnBaseRevision?: number;
+  /**
+   * A committed undelivered Edit at the front of this revision.
+   */
+  editedQueueItemId?: QueueItemId;
+  /**
+   * Earlier Edits whose skill spellings can still be held by the originating composer.
+   * Oldest first, within the same uninterrupted set of returns as the front message.
+   */
+  earlierEditedQueueItemIds?: QueueItemId[];
   /**
    * Files of messages handed back to this draft, resolved alongside the staged set on session.read.
    */
@@ -267,6 +365,23 @@ export interface SessionAttachmentSummary {
   markCount?: number;
 }
 /**
+ * Identifies one content in a resource without retaining its address or bytes in the draft.
+ */
+export interface SessionResourcePart {
+  /**
+   * Original zero-based position in the server's answer.
+   */
+  index: number;
+  /**
+   * Opaque identity of this selection and content.
+   */
+  digest: Sha256Hex;
+  /**
+   * The actual length of this content, independent of the advertised resource size.
+   */
+  sizeBytes: number;
+}
+/**
  * Stages files for the next message. The count is not limited here: a pick over the message's
  * limit stages as many as fit and refuses each of the rest by name; an empty list is refused.
  */
@@ -294,6 +409,10 @@ export interface SessionAttachmentRefusal {
    * The name the refusal line shows.
    */
   name: string;
+  /**
+   * Present for a single refused content of a successful resource read.
+   */
+  part?: SessionResourcePart;
   /**
    * Why it was not staged.
    */
@@ -332,20 +451,6 @@ export interface SessionAttachmentAddResponse {
    * This request's refused items or resource contents.
    */
   refused: SessionAttachmentRefusal[];
-}
-/**
- * Unstages one file. The artifact itself keeps its own life; only its place in the staged set
- * goes. Removing a file that is no longer staged answers with the set as it is.
- */
-export interface SessionAttachmentRemoveRequest {
-  /**
-   * The session.
-   */
-  sessionId: SessionId;
-  /**
-   * The staged file's artifact.
-   */
-  artifactId: ArtifactId;
 }
 /**
  * The whole staged set left after the removal.
@@ -478,31 +583,43 @@ export interface SessionDraftMethodDescriptors {
     readonly method: "session.draft.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.draft.subscribe": {
     readonly method: "session.draft.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.attachment.preview": {
     readonly method: "session.attachment.preview";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.attachment.add": {
     readonly method: "session.attachment.add";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.attachment.remove": {
     readonly method: "session.attachment.remove";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.attachment.cover": {
     readonly method: "session.attachment.cover";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link SESSION_DRAFT_METHOD_DESCRIPTORS}. */
@@ -541,30 +658,42 @@ export const SESSION_DRAFT_METHOD_DESCRIPTORS: SessionDraftMethodDescriptors =
       method: "session.draft.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.draft.subscribe": /* @__PURE__ */ Object.freeze({
       method: "session.draft.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.attachment.preview": /* @__PURE__ */ Object.freeze({
       method: "session.attachment.preview",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.attachment.add": /* @__PURE__ */ Object.freeze({
       method: "session.attachment.add",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.attachment.remove": /* @__PURE__ */ Object.freeze({
       method: "session.attachment.remove",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.attachment.cover": /* @__PURE__ */ Object.freeze({
       method: "session.attachment.cover",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

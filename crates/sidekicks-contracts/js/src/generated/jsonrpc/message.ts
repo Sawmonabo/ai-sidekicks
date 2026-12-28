@@ -4,6 +4,7 @@
 // JSON-RPC 2.0 messages shared by the daemon and its clients: the kinds of message, the error a response carries, the bound on a request's id, the calls a connection holds in flight and why a request's protocol version is refused.
 
 import type { RefusalCategory } from "./refusal.js";
+import type { SubscriptionId } from "./streaming.js";
 
 /** The `jsonrpc` member every message carries. */
 export const JSONRPC_VERSION = "2.0" as const;
@@ -22,6 +23,18 @@ export const JSON_RPC_ID_MAX_BYTES = 256 as const;
  * conforming client is never refused.
  */
 export const MAX_CALLS_IN_FLIGHT = 100 as const;
+
+/** The forwarded control-plane subset of the ordinary call slots per connection. */
+export const MAX_CONTROL_PLANE_CALLS = 8 as const;
+
+/** The time in which a lost keyed call can be sent once more after a disconnect. */
+export const KEYED_CALL_RESEND_WINDOW_MS = 180000 as const;
+
+/**
+ * The notification that asks the daemon to stop a call it has not answered. The call
+ * still gets exactly one response, `-32800` with `request.canceled` if stopped before commit.
+ */
+export const CANCEL_REQUEST_METHOD = "$/cancelRequest" as const;
 
 /**
  * The refusal a client reports when the daemon cannot be reached: nothing listens on its
@@ -103,6 +116,23 @@ export interface JsonRpcError {
   data?: JsonRpcErrorData;
 }
 /**
+ * A request on the local link for one selection and its initialized generation.
+ */
+export interface MachineRoute {
+  /**
+   * Owned by the same local transport as this request.
+   */
+  subscriptionId: SubscriptionId;
+  /**
+   * The target handshake the view observed.
+   */
+  generation: number;
+  /**
+   * Restrict even an ordinarily replayable request to the current link.
+   */
+  currentLinkOnly: boolean;
+}
+/**
  * A JSON-RPC 2.0 request: a call that gets exactly one response. `protocolVersion` is absent
  * only on `connection.initialize`.
  */
@@ -112,6 +142,7 @@ export interface JsonRpcRequest {
   method: string;
   params?: unknown;
   protocolVersion?: string;
+  machineRoute?: MachineRoute;
 }
 /**
  * A JSON-RPC 2.0 notification: a call with no `id`, which gets no response.
@@ -151,3 +182,13 @@ export interface ProtocolVersionInvalidDetails {
    */
   observedType?: ObservedType;
 }
+
+export {
+  validateJsonRpcError,
+  validateJsonRpcErrorData,
+  validateJsonRpcErrorResponse,
+  validateJsonRpcId,
+  validateJsonRpcNotification,
+  validateJsonRpcResponse,
+  validateJsonRpcServerMessage,
+} from "../checks/jsonrpc/message.js";

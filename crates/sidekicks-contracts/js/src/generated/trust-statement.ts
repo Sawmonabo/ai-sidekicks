@@ -686,4 +686,18 @@ export interface MachineRemovedStatement {
   machineId: MachineId;
 }
 
-export { validateDeviceId } from "./checks/trust-statement.js";
+export {
+  validateChannelPublicKey,
+  validateCoseAlgorithm,
+  validateDeviceId,
+  validateDeviceLinkedStatement,
+  validateIdentityPublicKey,
+  validateMachineAddedStatement,
+  validateMachineIdentityKey,
+  validatePasskeyPublicKey,
+  validateTrustSigner,
+  validateTrustStatement,
+  validateTrustStatementHash,
+  validateTrustStatementKind,
+  validateTrustStatementSignature,
+} from "./checks/trust-statement.js";

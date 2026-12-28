@@ -7,6 +7,9 @@ import type { Port, WireInstant } from "../internal/wire-scalars.js";
 import type { EmptyPayload } from "../method-descriptor.js";
 import type { TokensPerRun, UsdMicros } from "../session/cost.js";
 
+/** The fixed loopback port used until the person picks another in Settings. */
+export const DEFAULT_WORKFLOW_LISTENER_PORT = 7391 as const;
+
 /** Run durations offered by the service, in minutes. */
 export const RUN_TIME_LIMIT_MINUTES = [30, 60, 240, 720, 1440] as const;
 
@@ -160,21 +163,29 @@ export interface DaemonConfigMethodDescriptors {
     readonly method: "daemon.config.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "daemon.config.update": {
     readonly method: "daemon.config.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "daemon.packageCache.list": {
     readonly method: "daemon.packageCache.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "daemon.packageCache.clear": {
     readonly method: "daemon.packageCache.clear";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link DAEMON_CONFIG_METHOD_DESCRIPTORS}. */
@@ -200,20 +211,28 @@ export const DAEMON_CONFIG_METHOD_DESCRIPTORS: DaemonConfigMethodDescriptors =
       method: "daemon.config.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "daemon.config.update": /* @__PURE__ */ Object.freeze({
       method: "daemon.config.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "daemon.packageCache.list": /* @__PURE__ */ Object.freeze({
       method: "daemon.packageCache.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "daemon.packageCache.clear": /* @__PURE__ */ Object.freeze({
       method: "daemon.packageCache.clear",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

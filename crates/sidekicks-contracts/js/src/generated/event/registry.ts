@@ -84,7 +84,6 @@ export type SessionEventType =
   | "session.goal.cleared"
   | "session.providerStatus.reported"
   | "session.notice.posted"
-  | "session.message.updated"
   | "session.tool.updated"
   | "session.exchange.ended"
   | "session.renamed"

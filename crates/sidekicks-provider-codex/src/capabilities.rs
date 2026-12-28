@@ -484,7 +484,7 @@ impl CodexModelCatalogReader {
             effort_levels,
             effort_levels_incomplete,
             effort_toggle,
-            output_speed_levels,
+            output_speed_levels: Some(output_speed_levels),
             unlisted_output_speed: None,
             // A larger window is read from the catalog dump, which adds its own row for it.
             larger_window: false,
@@ -502,15 +502,7 @@ impl CodexModelCatalogReader {
         id: &CatalogText,
         place: RowPlace,
         diagnostics: &mut OnceReportedDiagnostics,
-    ) -> Option<Vec<ProviderOutputSpeedLevel>> {
-        let tiers: &[Value] = match row.get("serviceTiers") {
-            None | Some(Value::Null) => &[],
-            Some(Value::Array(tiers)) => tiers,
-            Some(_) => {
-                self.report_unreadable_member(diagnostics, "serviceTiers", id, place);
-                return None;
-            }
-        };
+    ) -> Vec<ProviderOutputSpeedLevel> {
         let fixed = |id: &str| {
             DESCRIPTOR.output_speed_level(
                 CatalogText::new(id.to_owned()).expect("a built-in tier ID fits the contract"),
@@ -518,6 +510,15 @@ impl CodexModelCatalogReader {
             )
         };
         let mut levels = vec![fixed(DESCRIPTOR.standard_output_speed)];
+        let tiers: &[Value] = match row.get("serviceTiers") {
+            None | Some(Value::Null) => &[],
+            Some(Value::Array(tiers)) => tiers,
+            Some(_) => {
+                // A malformed list still permits a reset, but cannot justify legacy Fast.
+                self.report_unreadable_member(diagnostics, "serviceTiers", id, place);
+                return levels;
+            }
+        };
         let mut seen = HashSet::new();
         for tier in tiers {
             let Some(tier) = tier.as_object() else {
@@ -561,7 +562,7 @@ impl CodexModelCatalogReader {
         {
             fast.kind = OutputSpeedKind::Fast;
         }
-        Some(levels)
+        levels
     }
 
     // The row's reasoning efforts, each `{ reasoningEffort, description }`, kept as the open words

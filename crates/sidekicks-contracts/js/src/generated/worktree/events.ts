@@ -42,6 +42,43 @@ export interface WorktreeCreatedPayload {
   restoredFrom?: RemovedWorktreeId;
 }
 /**
+ * The checkout Git actually made, including any suffix selected after a collision.
+ */
+export interface WorktreeBoundPayload {
+  /**
+   * The envelope's session, repeated so a projector can read the payload alone.
+   */
+  sessionId: SessionId;
+  /**
+   * The mount, when it is the subject or beside it.
+   */
+  repoMountId?: RepoMountId;
+  /**
+   * The workspace, when it is the subject or beside it.
+   */
+  workspaceId?: WorkspaceId;
+  /**
+   * The worktree, when it is the subject.
+   */
+  worktreeId?: string;
+  /**
+   * The subject's state after the transition.
+   */
+  state: WorktreeState;
+  /**
+   * The envelope's actor, repeated; a system event sends `null` or leaves it out.
+   */
+  actor?: string | null;
+  /**
+   * The folder name at binding.
+   */
+  name: string;
+  /**
+   * The starting ref chosen for this checkout.
+   */
+  baseRef: string;
+}
+/**
  * `worktree.retired`'s payload, naming the kept copy when the removal was a discard that kept
  * one.
  */
@@ -70,6 +107,10 @@ export interface WorktreeRetiredPayload {
    * The envelope's actor, repeated; a system event sends `null` or leaves it out.
    */
   actor?: string | null;
+  /**
+   * The last folder name. Cleaning up a failed creation has no bound tree to remove.
+   */
+  name?: string;
   /**
    * The kept copy.
    */
@@ -129,6 +170,7 @@ export interface SessionBranchChangedPayload {
 export {
   validateSessionBranchChangedPayload,
   validateSessionSweptToCheckoutPayload,
+  validateWorktreeBoundPayload,
   validateWorktreeCreatedPayload,
   validateWorktreeRetiredPayload,
 } from "../checks/worktree/events.js";

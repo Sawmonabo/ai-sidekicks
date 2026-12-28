@@ -3,6 +3,8 @@
 
 // Interventions on a running run: the interrupt and the faster-model retry a caller sends through `agent.run.intervene`, the daemon's answer, the states an intervention passes through, and an interrupt's stored record.
 
+import type { MessageAttachmentSummary } from "../artifacts/attachment-reference.js";
+import type { SessionRestoreResend } from "../session/restore.js";
 import type { ProviderTurnId } from "../turn.js";
 import type { RunId } from "./id.js";
 import type { QueueItemId } from "./queue.js";
@@ -53,6 +55,10 @@ export type PersonInterruptRecord =
   | {
       pending: "nextTurn";
       /**
+       * Sender event of the displayed exchange. Omit for a lead-only interrupt.
+       */
+      exchangeEventId?: string;
+      /**
        * The message `Send now` puts ahead of the rest.
        */
       deliverFirst?: QueueItemId;
@@ -61,12 +67,20 @@ export type PersonInterruptRecord =
        */
       reason?: string;
       /**
+       * The lead turn captured at submission and any required exchange.
+       */
+      scope?: InterruptScope;
+      /**
        * Never present: only the daemon's own stop carries a limit.
        */
       limit?: never;
     }
   | {
       pending: "returnToDraft";
+      /**
+       * Never present. Only an ordinary next-turn interrupt can follow a displayed peer.
+       */
+      exchangeEventId?: never;
       /**
        * Never present: a message delivered first goes as the next turn.
        */
@@ -75,6 +89,10 @@ export type PersonInterruptRecord =
        * The person's reason.
        */
       reason?: string;
+      /**
+       * The lead turn captured at submission and any required exchange.
+       */
+      scope?: InterruptScope;
       /**
        * Never present: only the daemon's own stop carries a limit.
        */
@@ -118,6 +136,10 @@ export type AgentRunInterveneRequest =
            */
           reason?: string;
           /**
+           * Sender event of the displayed exchange. Omit for a lead-only interrupt.
+           */
+          exchangeEventId?: string;
+          /**
            * The message `Send now` puts ahead of the rest.
            */
           deliverFirst?: QueueItemId;
@@ -142,6 +164,10 @@ export type AgentRunInterveneRequest =
            * The person's reason.
            */
           reason?: string;
+          /**
+           * Never present. Only an ordinary next-turn interrupt can follow a displayed peer.
+           */
+          exchangeEventId?: never;
           /**
            * Never present: a message delivered first goes as the next turn.
            */
@@ -200,6 +226,10 @@ export type AgentRunInterveneResponse =
        */
       runVersion: number;
       /**
+       * The target was already terminal when this result was read.
+       */
+      runEnded?: boolean;
+      /**
        * Never present outside `rejected`.
        */
       rejectionReason?: never;
@@ -223,6 +253,10 @@ export type AgentRunInterveneResponse =
        * `expectedRunVersion`.
        */
       runVersion: number;
+      /**
+       * The target was already terminal when this result was read.
+       */
+      runEnded?: boolean;
       /**
        * Never present outside `rejected`.
        */
@@ -248,6 +282,10 @@ export type AgentRunInterveneResponse =
        */
       runVersion: number;
       /**
+       * The target was already terminal when this result was read.
+       */
+      runEnded?: boolean;
+      /**
        * Never present outside `rejected`.
        */
       rejectionReason?: never;
@@ -255,6 +293,10 @@ export type AgentRunInterveneResponse =
        * Never present outside `failed`.
        */
       failureReason?: never;
+      /**
+       * Present only when Stop cut an otherwise empty turn back to its prompt.
+       */
+      unsent?: UnsentMessage;
     }
   | {
       state: "degraded";
@@ -271,6 +313,10 @@ export type AgentRunInterveneResponse =
        * `expectedRunVersion`.
        */
       runVersion: number;
+      /**
+       * The target was already terminal when this result was read.
+       */
+      runEnded?: boolean;
       /**
        * Never present outside `rejected`.
        */
@@ -296,6 +342,10 @@ export type AgentRunInterveneResponse =
        */
       runVersion: number;
       /**
+       * The target was already terminal when this result was read.
+       */
+      runEnded?: boolean;
+      /**
        * Never present outside `rejected`.
        */
       rejectionReason?: never;
@@ -319,6 +369,10 @@ export type AgentRunInterveneResponse =
        * `expectedRunVersion`.
        */
       runVersion: number;
+      /**
+       * The target was already terminal when this result was read.
+       */
+      runEnded?: boolean;
       /**
        * The machine-readable cause, such as `provider.capability.unsupported`.
        */
@@ -344,6 +398,10 @@ export type AgentRunInterveneResponse =
        */
       runVersion: number;
       /**
+       * The target was already terminal when this result was read.
+       */
+      runEnded?: boolean;
+      /**
        * The thrown error's code, else its message, or why it never completed or was never
        * sent.
        */
@@ -354,6 +412,20 @@ export type AgentRunInterveneResponse =
       rejectionReason?: never;
     };
 
+/**
+ * A daemon-selected turn. It may have no open turn yet when the run starts or pauses.
+ * A stop that follows an exchange also needs the same sender event at dispatch.
+ */
+export interface InterruptScope {
+  /**
+   * The newest open turn, absent only when none was open.
+   */
+  turnNumber?: number;
+  /**
+   * Only the peer's interrupt depends on this exchange still being current.
+   */
+  exchangeEventId?: string;
+}
 /**
  * The daemon's own stop at a limit as its `interventions` row stores it, with no device: the
  * limit and the turn the stop cut, so a restart settles the run and ends that turn with that
@@ -379,6 +451,19 @@ export interface UndoInterruptRecord {
    * The idempotency key of the undo the interrupt serves.
    */
   undoKey: string;
+}
+/**
+ * The one message taken back by Stop, including the files the draft can display.
+ */
+export interface UnsentMessage {
+  /**
+   * The original picks, words and attachment references from the queue.
+   */
+  message: SessionRestoreResend;
+  /**
+   * The attachment names and availability at the cut.
+   */
+  files: MessageAttachmentSummary[];
 }
 
 export {

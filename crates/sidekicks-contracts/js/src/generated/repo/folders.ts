@@ -9,6 +9,7 @@ import type { DistroName, Place, WslPlace } from "../place.js";
 import type { ProjectId } from "../project.js";
 import type { SessionId } from "../session/id.js";
 import type { RunningHolder, WorktreeId } from "../worktree/lifecycle.js";
+import type { ReviewFileOrigin } from "./git-reads.js";
 import type {
   RepoMountHealth,
   RepoMountId,
@@ -115,6 +116,10 @@ export type MachineFolderPathSegment =
        * Its path.
        */
       path: string;
+      /**
+       * This segment is the service account's home in this place.
+       */
+      home?: true;
     };
 /**
  * One entry of a Windows computer's top level: a drive, or a WSL 2 distribution, which opens on
@@ -152,6 +157,11 @@ export type MachineFolderListResponse =
        * The folder in view.
        */
       path: string;
+      /**
+       * The lossless Windows form of a distribution folder, for fields accepting only
+       * one native path. Mount requests use the original path and place.
+       */
+      hostPath?: string;
       /**
        * The path's segments, at least the folder in view.
        *
@@ -191,9 +201,9 @@ export type MachineFolderNativePathRequest =
        */
       path: string;
       /**
-       * Recheck that an editor target from Review still belongs to this checkout.
+       * Require the original file in the original checkout when redeeming a Review token.
        */
-      review?: true;
+      review?: ReviewFileOrigin;
     }
   | {
       /**

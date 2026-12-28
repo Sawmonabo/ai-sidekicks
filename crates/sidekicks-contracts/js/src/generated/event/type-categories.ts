@@ -80,7 +80,6 @@ export const SESSION_EVENT_CATEGORY_RECORD = {
   "session.goal.cleared": "sessionLifecycle",
   "session.providerStatus.reported": "sessionLifecycle",
   "session.notice.posted": "sessionLifecycle",
-  "session.message.updated": "sessionLifecycle",
   "session.tool.updated": "sessionLifecycle",
   "session.exchange.ended": "sessionLifecycle",
   "session.renamed": "sessionLifecycle",

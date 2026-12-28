@@ -328,7 +328,7 @@ export interface AgentRunCompletedPayload {
 }
 /**
  * The `agent.run.interrupted` payload, with why the daemon interrupted the run where it did so
- * itself; the person's own interrupt carries none.
+ * itself; the person's own interrupt carries none. A step-limit report may have a local JSON body.
  */
 export interface AgentRunInterruptedPayload {
   /**
@@ -371,6 +371,14 @@ export interface AgentRunInterruptedPayload {
    * Why the daemon itself interrupted the run.
    */
   trigger?: InterruptReason;
+  /**
+   * The stored body's UTF-8 byte length.
+   */
+  contentLength?: number;
+  /**
+   * How the stored body is encoded, present only when it is compressed.
+   */
+  contentEncoding?: ContentEncoding;
 }
 /**
  * The `agent.run.stopped` payload, with why the daemon stopped the run where it did so
@@ -638,12 +646,12 @@ export interface AgentTurnInterruptedPayload {
   cause?: TurnEndCause;
 }
 /**
- * The `agent.children.stopped` payload: the flow row of one stop of every agent a session
- * dispatched, its word the session's provider's and its names the agents the stop reached.
+ * One flow row of a stop of every agent a session dispatched. Adjacent agents with the
+ * same outcome share a row so mixed stops retain dispatch order.
  */
 export interface AgentChildrenStoppedPayload {
   /**
-   * How the session's provider stops a child, whatever each reached child's own end.
+   * The resulting state shared by these agents.
    */
   word: ChildStoppedState;
   /**

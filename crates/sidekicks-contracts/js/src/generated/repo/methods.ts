@@ -34,7 +34,11 @@ import type {
   WorktreeRemovedListResponse,
   WorktreeRestoreResponse,
 } from "../worktree/removed.js";
-import type { WorktreeSetupRequest, WorktreeSetupStatus } from "../worktree/setup.js";
+import type {
+  WorktreeSetupControl,
+  WorktreeSetupRequest,
+  WorktreeSetupStatus,
+} from "../worktree/setup.js";
 import type {
   ProjectCloneAnswerRequest,
   ProjectCloneCancelRequest,
@@ -82,191 +86,274 @@ export interface RepoMethodDescriptors {
     readonly method: "repoMount.attach";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "repoMount.read": {
     readonly method: "repoMount.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "repoMount.git.initialize": {
     readonly method: "repoMount.git.initialize";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "repoMount.list": {
     readonly method: "repoMount.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "repoMount.detach": {
     readonly method: "repoMount.detach";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "repoMount.reattach": {
     readonly method: "repoMount.reattach";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "repoMount.move": {
     readonly method: "repoMount.move";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "machine.folder.list": {
     readonly method: "machine.folder.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "machine.folder.nativePath": {
     readonly method: "machine.folder.nativePath";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workspace.bind": {
     readonly method: "workspace.bind";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workspace.list": {
     readonly method: "workspace.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "project.subscribe": {
     readonly method: "project.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "project.rename": {
     readonly method: "project.rename";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "project.archive": {
     readonly method: "project.archive";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "project.reactivate": {
     readonly method: "project.reactivate";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "project.setup.update": {
     readonly method: "project.setup.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "project.environment.update": {
     readonly method: "project.environment.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "project.branchPattern.preview": {
     readonly method: "project.branchPattern.preview";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "project.branchPattern.update": {
     readonly method: "project.branchPattern.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "project.clone.start": {
     readonly method: "project.clone.start";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "project.clone.subscribe": {
     readonly method: "project.clone.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "project.clone.answer": {
     readonly method: "project.clone.answer";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "project.clone.cancel": {
     readonly method: "project.clone.cancel";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "project.clone.folder.read": {
     readonly method: "project.clone.folder.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "project.largeFile.pull": {
     readonly method: "project.largeFile.pull";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "project.branch.check": {
     readonly method: "project.branch.check";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "project.branch.list": {
     readonly method: "project.branch.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "project.file.read": {
     readonly method: "project.file.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.workingFolder.subscribe": {
     readonly method: "session.workingFolder.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workspace.executionRoot.prepare": {
     readonly method: "workspace.executionRoot.prepare";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "worktree.retire": {
     readonly method: "worktree.retire";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "worktree.status.read": {
     readonly method: "worktree.status.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "worktree.setup.subscribe": {
     readonly method: "worktree.setup.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
+  readonly "worktree.setup.cancel": {
+    readonly method: "worktree.setup.cancel";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "worktree.setup.retry": {
     readonly method: "worktree.setup.retry";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "worktree.copy.subscribe": {
     readonly method: "worktree.copy.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "worktree.removed.list": {
     readonly method: "worktree.removed.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "worktree.restore": {
     readonly method: "worktree.restore";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "worktree.removed.delete": {
     readonly method: "worktree.removed.delete";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link REPO_METHOD_DESCRIPTORS}. */
@@ -407,8 +494,12 @@ export interface RepoMethodTypes {
     readonly result: SubscribeAcknowledgmentResponse;
     readonly emission: WorktreeSetupStatus;
   };
+  readonly "worktree.setup.cancel": {
+    readonly params: WorktreeSetupControl;
+    readonly result: EmptyPayload;
+  };
   readonly "worktree.setup.retry": {
-    readonly params: WorktreeSetupRequest;
+    readonly params: WorktreeSetupControl;
     readonly result: EmptyPayload;
   };
   readonly "worktree.copy.subscribe": {
@@ -435,190 +526,273 @@ export const REPO_METHOD_DESCRIPTORS: RepoMethodDescriptors = /* @__PURE__ */ Ob
     method: "repoMount.attach",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "repoMount.read": /* @__PURE__ */ Object.freeze({
     method: "repoMount.read",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "repoMount.git.initialize": /* @__PURE__ */ Object.freeze({
     method: "repoMount.git.initialize",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "repoMount.list": /* @__PURE__ */ Object.freeze({
     method: "repoMount.list",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "repoMount.detach": /* @__PURE__ */ Object.freeze({
     method: "repoMount.detach",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "repoMount.reattach": /* @__PURE__ */ Object.freeze({
     method: "repoMount.reattach",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "repoMount.move": /* @__PURE__ */ Object.freeze({
     method: "repoMount.move",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "machine.folder.list": /* @__PURE__ */ Object.freeze({
     method: "machine.folder.list",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "machine.folder.nativePath": /* @__PURE__ */ Object.freeze({
     method: "machine.folder.nativePath",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "workspace.bind": /* @__PURE__ */ Object.freeze({
     method: "workspace.bind",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "workspace.list": /* @__PURE__ */ Object.freeze({
     method: "workspace.list",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "project.subscribe": /* @__PURE__ */ Object.freeze({
     method: "project.subscribe",
     procedureType: "subscription",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "project.rename": /* @__PURE__ */ Object.freeze({
     method: "project.rename",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "project.archive": /* @__PURE__ */ Object.freeze({
     method: "project.archive",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "project.reactivate": /* @__PURE__ */ Object.freeze({
     method: "project.reactivate",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "project.setup.update": /* @__PURE__ */ Object.freeze({
     method: "project.setup.update",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "project.environment.update": /* @__PURE__ */ Object.freeze({
     method: "project.environment.update",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "project.branchPattern.preview": /* @__PURE__ */ Object.freeze({
     method: "project.branchPattern.preview",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "project.branchPattern.update": /* @__PURE__ */ Object.freeze({
     method: "project.branchPattern.update",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "project.clone.start": /* @__PURE__ */ Object.freeze({
     method: "project.clone.start",
     procedureType: "mutation",
     mutating: true,
+    keyed: true,
+    takesCallSlot: true,
   }),
   "project.clone.subscribe": /* @__PURE__ */ Object.freeze({
     method: "project.clone.subscribe",
     procedureType: "subscription",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "project.clone.answer": /* @__PURE__ */ Object.freeze({
     method: "project.clone.answer",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "project.clone.cancel": /* @__PURE__ */ Object.freeze({
     method: "project.clone.cancel",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "project.clone.folder.read": /* @__PURE__ */ Object.freeze({
     method: "project.clone.folder.read",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "project.largeFile.pull": /* @__PURE__ */ Object.freeze({
     method: "project.largeFile.pull",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "project.branch.check": /* @__PURE__ */ Object.freeze({
     method: "project.branch.check",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "project.branch.list": /* @__PURE__ */ Object.freeze({
     method: "project.branch.list",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "project.file.read": /* @__PURE__ */ Object.freeze({
     method: "project.file.read",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "session.workingFolder.subscribe": /* @__PURE__ */ Object.freeze({
     method: "session.workingFolder.subscribe",
     procedureType: "subscription",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "workspace.executionRoot.prepare": /* @__PURE__ */ Object.freeze({
     method: "workspace.executionRoot.prepare",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "worktree.retire": /* @__PURE__ */ Object.freeze({
     method: "worktree.retire",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "worktree.status.read": /* @__PURE__ */ Object.freeze({
     method: "worktree.status.read",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "worktree.setup.subscribe": /* @__PURE__ */ Object.freeze({
     method: "worktree.setup.subscribe",
     procedureType: "subscription",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
+  }),
+  "worktree.setup.cancel": /* @__PURE__ */ Object.freeze({
+    method: "worktree.setup.cancel",
+    procedureType: "mutation",
+    mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "worktree.setup.retry": /* @__PURE__ */ Object.freeze({
     method: "worktree.setup.retry",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "worktree.copy.subscribe": /* @__PURE__ */ Object.freeze({
     method: "worktree.copy.subscribe",
     procedureType: "subscription",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "worktree.removed.list": /* @__PURE__ */ Object.freeze({
     method: "worktree.removed.list",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "worktree.restore": /* @__PURE__ */ Object.freeze({
     method: "worktree.restore",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "worktree.removed.delete": /* @__PURE__ */ Object.freeze({
     method: "worktree.removed.delete",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
 });

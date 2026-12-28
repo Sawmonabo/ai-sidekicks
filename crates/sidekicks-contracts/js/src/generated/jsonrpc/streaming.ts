@@ -113,3 +113,9 @@ export interface SubscriptionCancelResponse {
    */
   canceled: boolean;
 }
+
+export {
+  validateSubscriptionEndParams,
+  validateSubscriptionId,
+  validateSubscriptionNotifyParams,
+} from "../checks/jsonrpc/streaming.js";

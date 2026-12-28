@@ -63,16 +63,22 @@ export interface PresenceMethodDescriptors {
     readonly method: "presence.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "presence.heartbeat.send": {
     readonly method: "presence.heartbeat.send";
     readonly procedureType: "mutation";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "presence.subscribe": {
     readonly method: "presence.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link PRESENCE_METHOD_DESCRIPTORS}. */
@@ -95,16 +101,22 @@ export const PRESENCE_METHOD_DESCRIPTORS: PresenceMethodDescriptors = /* @__PURE
       method: "presence.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "presence.heartbeat.send": /* @__PURE__ */ Object.freeze({
       method: "presence.heartbeat.send",
       procedureType: "mutation",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "presence.subscribe": /* @__PURE__ */ Object.freeze({
       method: "presence.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   },
 );

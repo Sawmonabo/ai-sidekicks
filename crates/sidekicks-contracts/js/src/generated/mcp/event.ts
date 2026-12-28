@@ -32,6 +32,8 @@ export interface McpEventMethodDescriptors {
     readonly method: "mcp.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link MCP_EVENT_METHOD_DESCRIPTORS}. */
@@ -54,5 +56,7 @@ export const MCP_EVENT_METHOD_DESCRIPTORS: McpEventMethodDescriptors =
       method: "mcp.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

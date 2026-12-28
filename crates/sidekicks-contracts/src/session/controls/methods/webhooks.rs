@@ -5,9 +5,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::session::id::SessionId;
 use crate::session::messaging::SessionWebhookId;
+use crate::typescript::ts_constants;
 use crate::wire::list::UniqueList;
 use crate::wire::text::FreeFormText;
 use crate::workflow::definition::builder::WorkflowWebhookToken;
+
+ts_constants! {
+    /// Maximum number of event names one session webhook accepts.
+    pub const SESSION_WEBHOOK_EVENT_LIMIT: usize = 16;
+}
+
+/// The exact event names selected for one webhook grant.
+pub type SessionWebhookEvents = UniqueList<FreeFormText<64>, 1, SESSION_WEBHOOK_EVENT_LIMIT>;
 
 /// The source label and event names the person chooses for one session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -20,7 +29,7 @@ pub struct SessionWebhookCreateRequest {
     pub source: FreeFormText<64>,
     /// Exact, case-sensitive event names.
     #[garde(dive)]
-    pub events: UniqueList<FreeFormText<64>, 1, 16>,
+    pub events: SessionWebhookEvents,
 }
 
 /// One active subscription, without the token or its digest.
@@ -34,7 +43,7 @@ pub struct SessionWebhook {
     pub source: FreeFormText<64>,
     /// The events allowed through this route.
     #[garde(dive)]
-    pub events: UniqueList<FreeFormText<64>, 1, 16>,
+    pub events: SessionWebhookEvents,
     /// False after a change of conversation or payer. A new opt-in is required.
     pub available: bool,
 }

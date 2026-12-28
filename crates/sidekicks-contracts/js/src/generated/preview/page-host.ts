@@ -5,6 +5,7 @@
 
 import type { InstalledChromiumReading, SiteOrigin } from "../browser.js";
 import type { EmptyPayload } from "../method-descriptor.js";
+import type { SessionId } from "../session/id.js";
 import type {
   PreviewInputMessageId,
   PreviewMenuEdit,
@@ -63,10 +64,14 @@ export type PreviewMenuTriggerPhase = "press" | "release";
  */
 export type PreviewStagedFileId = string & { readonly __brand: "PreviewStagedFileId" };
 /**
- * The state a relayed download ended in: Electron's download item's own when done, or the one main
- * reports for a download it canceled at the free-space floor.
+ * Main reports the start and exactly one terminal state of the same download.
  */
-export type PreviewDownloadState = "completed" | "cancelled" | "interrupted" | "lowDiskSpace";
+export type PreviewDownloadState =
+  | "started"
+  | "completed"
+  | "cancelled"
+  | "interrupted"
+  | "lowDiskSpace";
 /**
  * What the daemon did with a reported download.
  */
@@ -76,6 +81,19 @@ export type PreviewDownloadVerdict = "accepted" | "refused";
  */
 export type PreviewCookieSameSite = "Strict" | "Lax" | "None";
 
+/**
+ * A change in whether the person can see the page, ordered even across a window move.
+ */
+export interface PreviewPageVisibility {
+  /**
+   * Increasing for the lifetime of the native view.
+   */
+  revision: number;
+  /**
+   * A visible pane, a person marking its frozen page or a save still using its debugger.
+   */
+  inUse: boolean;
+}
 /**
  * Main reports the debug target behind one page's view, once the view exists.
  */
@@ -88,6 +106,58 @@ export interface PreviewPageTargetReportRequest {
    * Its debug target.
    */
   targetId: PreviewDebuggerTargetId;
+  /**
+   * Present only on a visibility change for a target already registered on this connection.
+   */
+  visibility?: PreviewPageVisibility;
+}
+/**
+ * The exact hidden interval selected for idle or low-memory release.
+ */
+export interface PreviewHiddenView {
+  /**
+   * The native debugger target.
+   */
+  targetId: PreviewDebuggerTargetId;
+  /**
+   * A page shown and then hidden again starts a new interval.
+   */
+  revision: number;
+}
+/**
+ * A native tab or a temporary sign-in view.
+ */
+export interface PreviewHostPage {
+  /**
+   * Only a sign-in view belongs to no session.
+   */
+  sessionId?: SessionId;
+  /**
+   * The exact view the service opened.
+   */
+  pageId: PreviewPageId;
+}
+/**
+ * A tab close is unconditional. Resource release must still match the hidden view.
+ */
+export interface PreviewPageViewCloseRequest {
+  /**
+   * The page to close.
+   */
+  page: PreviewHostPage;
+  /**
+   * A release carries the observation main must confirm just before disposing its view.
+   */
+  ifHidden?: PreviewHiddenView;
+}
+/**
+ * Whether main disposed the view or kept it because the release was stale.
+ */
+export interface PreviewPageViewCloseResponse {
+  /**
+   * False keeps the live tab and its debugger.
+   */
+  closed: boolean;
 }
 /**
  * One debugger message for one page, in either direction: the daemon sends a command to main, and
@@ -99,6 +169,14 @@ export interface PreviewPageDebuggerMessageRequest {
    * The page.
    */
   pageId: PreviewPageId;
+  /**
+   * Only on an input command. Main returns this id with a download it starts.
+   */
+  inputId?: PreviewInputMessageId;
+  /**
+   * The point already names a location in the fitted viewport. Never fit it a second time.
+   */
+  viewportInput?: true;
   /**
    * The message's JSON text.
    */
@@ -151,6 +229,10 @@ export interface PreviewSignInPageOpenRequest {
    * The site it opens on.
    */
   origin: SiteOrigin;
+  /**
+   * A linked viewer uses the partition's page without displaying a local window.
+   */
+  streamed: boolean;
 }
 /**
  * The inputs that raise a page's menu on one operating system, as Chromium reads them there; main
@@ -232,6 +314,15 @@ export interface PreviewPageMenuReportRequest {
   menu: PreviewPageMenu;
 }
 /**
+ * Opening the download staging folder registers the current native partition.
+ */
+export interface PreviewPageStagingFolderReadRequest {
+  /**
+   * A fresh id for this launch's partition, stable across helper and service restarts.
+   */
+  partitionId: string;
+}
+/**
  * The folder main writes a relayed download into, read once per connection: the daemon's own
  * staging folder, which it reads itself.
  */
@@ -253,7 +344,7 @@ export interface PreviewPageLocalInputReportRequest {
 }
 /**
  * A download a relayed input owns, which main wrote to `<staging folder>/<fileId>` and reports
- * once it is done in any state. The daemon resolves `fileId` inside its folder itself and refuses
+ * before it resumes and once it is done in any state. The daemon resolves `fileId` inside its folder itself and refuses
  * one main did not mint with `preview.filePathRefused`.
  */
 export interface PreviewPageDownloadReportRequest {
@@ -262,9 +353,9 @@ export interface PreviewPageDownloadReportRequest {
    */
   pageId: PreviewPageId;
   /**
-   * The last relayed input main carried to the page, which owns the download.
+   * The last relayed input, absent when a local press overlapped it.
    */
-  messageId: PreviewInputMessageId;
+  messageId?: PreviewInputMessageId;
   /**
    * The id main minted for the download.
    */
@@ -448,46 +539,64 @@ export interface PreviewPageLinkMethodDescriptors {
     readonly method: "preview.page.target.report";
     readonly procedureType: "mutation";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: false;
   };
   readonly "preview.page.debugger.report": {
     readonly method: "preview.page.debugger.report";
     readonly procedureType: "mutation";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: false;
   };
   readonly "preview.page.menu.report": {
     readonly method: "preview.page.menu.report";
     readonly procedureType: "mutation";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: false;
   };
   readonly "preview.page.stagingFolder.read": {
     readonly method: "preview.page.stagingFolder.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.page.localInput.report": {
     readonly method: "preview.page.localInput.report";
     readonly procedureType: "mutation";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: false;
   };
   readonly "preview.page.size.report": {
     readonly method: "preview.page.size.report";
     readonly procedureType: "mutation";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: false;
   };
   readonly "preview.page.siteData.carry": {
     readonly method: "preview.page.siteData.carry";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.page.download.report": {
     readonly method: "preview.page.download.report";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.save.read": {
     readonly method: "preview.save.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link PREVIEW_PAGE_LINK_METHOD_DESCRIPTORS}. */
@@ -505,7 +614,7 @@ export interface PreviewPageLinkMethodTypes {
     readonly result: PreviewReceivedResponse;
   };
   readonly "preview.page.stagingFolder.read": {
-    readonly params: EmptyPayload;
+    readonly params: PreviewPageStagingFolderReadRequest;
     readonly result: PreviewPageStagingFolderReadResponse;
   };
   readonly "preview.page.localInput.report": {
@@ -536,46 +645,64 @@ export const PREVIEW_PAGE_LINK_METHOD_DESCRIPTORS: PreviewPageLinkMethodDescript
       method: "preview.page.target.report",
       procedureType: "mutation",
       mutating: false,
+      keyed: false,
+      takesCallSlot: false,
     }),
     "preview.page.debugger.report": /* @__PURE__ */ Object.freeze({
       method: "preview.page.debugger.report",
       procedureType: "mutation",
       mutating: false,
+      keyed: false,
+      takesCallSlot: false,
     }),
     "preview.page.menu.report": /* @__PURE__ */ Object.freeze({
       method: "preview.page.menu.report",
       procedureType: "mutation",
       mutating: false,
+      keyed: false,
+      takesCallSlot: false,
     }),
     "preview.page.stagingFolder.read": /* @__PURE__ */ Object.freeze({
       method: "preview.page.stagingFolder.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "preview.page.localInput.report": /* @__PURE__ */ Object.freeze({
       method: "preview.page.localInput.report",
       procedureType: "mutation",
       mutating: false,
+      keyed: false,
+      takesCallSlot: false,
     }),
     "preview.page.size.report": /* @__PURE__ */ Object.freeze({
       method: "preview.page.size.report",
       procedureType: "mutation",
       mutating: false,
+      keyed: false,
+      takesCallSlot: false,
     }),
     "preview.page.siteData.carry": /* @__PURE__ */ Object.freeze({
       method: "preview.page.siteData.carry",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "preview.page.download.report": /* @__PURE__ */ Object.freeze({
       method: "preview.page.download.report",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "preview.save.read": /* @__PURE__ */ Object.freeze({
       method: "preview.save.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });
 
@@ -585,51 +712,71 @@ export interface PreviewPageHostMethodDescriptors {
     readonly method: "preview.page.chromium.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.page.view.open": {
     readonly method: "preview.page.view.open";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.page.view.close": {
     readonly method: "preview.page.view.close";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.page.debugger.send": {
     readonly method: "preview.page.debugger.send";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.page.edit": {
     readonly method: "preview.page.edit";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.page.cookie.list": {
     readonly method: "preview.page.cookie.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.page.cookie.update": {
     readonly method: "preview.page.cookie.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.page.cookie.clear": {
     readonly method: "preview.page.cookie.clear";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.page.siteData.clear": {
     readonly method: "preview.page.siteData.clear";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.signInPage.open": {
     readonly method: "preview.signInPage.open";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link PREVIEW_PAGE_HOST_METHOD_DESCRIPTORS}. */
@@ -643,8 +790,8 @@ export interface PreviewPageHostMethodTypes {
     readonly result: PreviewPageTargetReportRequest;
   };
   readonly "preview.page.view.close": {
-    readonly params: PreviewPageRequest;
-    readonly result: PreviewReceivedResponse;
+    readonly params: PreviewPageViewCloseRequest;
+    readonly result: PreviewPageViewCloseResponse;
   };
   readonly "preview.page.debugger.send": {
     readonly params: PreviewPageDebuggerMessageRequest;
@@ -685,50 +832,70 @@ export const PREVIEW_PAGE_HOST_METHOD_DESCRIPTORS: PreviewPageHostMethodDescript
       method: "preview.page.chromium.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "preview.page.view.open": /* @__PURE__ */ Object.freeze({
       method: "preview.page.view.open",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "preview.page.view.close": /* @__PURE__ */ Object.freeze({
       method: "preview.page.view.close",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "preview.page.debugger.send": /* @__PURE__ */ Object.freeze({
       method: "preview.page.debugger.send",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "preview.page.edit": /* @__PURE__ */ Object.freeze({
       method: "preview.page.edit",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "preview.page.cookie.list": /* @__PURE__ */ Object.freeze({
       method: "preview.page.cookie.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "preview.page.cookie.update": /* @__PURE__ */ Object.freeze({
       method: "preview.page.cookie.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "preview.page.cookie.clear": /* @__PURE__ */ Object.freeze({
       method: "preview.page.cookie.clear",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "preview.page.siteData.clear": /* @__PURE__ */ Object.freeze({
       method: "preview.page.siteData.clear",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "preview.signInPage.open": /* @__PURE__ */ Object.freeze({
       method: "preview.signInPage.open",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

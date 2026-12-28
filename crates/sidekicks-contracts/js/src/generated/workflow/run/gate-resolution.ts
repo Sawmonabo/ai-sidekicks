@@ -15,6 +15,10 @@ import type { WorkflowRunId } from "./id.js";
  */
 export type WorkflowGateResolutionId = string & { readonly __brand: "WorkflowGateResolutionId" };
 /**
+ * What a workflow asks permission to do. Every choice uses the same gate policy.
+ */
+export type WorkflowApprovalPurpose = "publish" | "spend" | "write";
+/**
  * The category of the approval request a gate answered: an approval's categories but a plan's,
  * which no workflow gate asks.
  */
@@ -122,4 +126,7 @@ export type WorkflowGateResolution =
       nodeId?: never;
     };
 
-export { validateWorkflowGateResolutionId } from "../../checks/workflow/run/gate-resolution.js";
+export {
+  validateWorkflowApprovalPurpose,
+  validateWorkflowGateResolutionId,
+} from "../../checks/workflow/run/gate-resolution.js";

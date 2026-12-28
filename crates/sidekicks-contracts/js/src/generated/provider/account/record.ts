@@ -123,8 +123,7 @@ export type ProviderAccountId = string & { readonly __brand: "ProviderAccountId"
  */
 export type CredentialGeneration = number;
 /**
- * How the account's one memory import went: `imported` counts what was copied and when,
- * `nothingToImport` found nothing. The outcome is kept on the account, and a repeat is refused.
+ * The provider's last explicit import. Unassigned notes stay at the source for a later attempt.
  */
 export type ProviderAccountMemoryImportOutcome =
   | {
@@ -137,6 +136,13 @@ export type ProviderAccountMemoryImportOutcome =
        * When.
        */
       importedAt: WireInstant;
+    }
+  | {
+      outcome: "unassigned";
+      /**
+       * The number of notes successfully copied.
+       */
+      count: number;
     }
   | {
       outcome: "nothingToImport";
@@ -216,25 +222,20 @@ export type ProviderAccount =
        */
       lastRefreshObservedAt: WireInstant | null;
       /**
+       * The last complete limits read on this credential, even if it named no meters.
+       */
+      limitsReadAt?: WireInstant;
+      /**
        * An estimate of when sign-in will be needed again, shown as approximate; `null`
        * when the issue time or the mode is.
        */
       signInNeededAtEstimate: WireInstant | null;
       /**
-       * `false` when the person silenced the background observer for this account.
+       * The latest reported number of available usage resets. Null when unknown.
        */
-      probeEnabled: boolean;
+      resetCreditsAvailable: number | null;
       /**
-       * Start each usage window as soon as it opens; it does nothing while the observer is
-       * off.
-       */
-      windowStartEnabled: boolean;
-      /**
-       * Wake this computer for a window that resets while it sleeps.
-       */
-      wakeForWindowStartEnabled: boolean;
-      /**
-       * The account's one memory import, or `null` until it has run.
+       * The provider's latest memory import, or `null` until it has run.
        */
       memoryImport: ProviderAccountMemoryImportOutcome | null;
     }
@@ -308,25 +309,20 @@ export type ProviderAccount =
        */
       lastRefreshObservedAt: WireInstant | null;
       /**
+       * The last complete limits read on this credential, even if it named no meters.
+       */
+      limitsReadAt?: WireInstant;
+      /**
        * An estimate of when sign-in will be needed again, shown as approximate; `null`
        * when the issue time or the mode is.
        */
       signInNeededAtEstimate: WireInstant | null;
       /**
-       * `false` when the person silenced the background observer for this account.
+       * The latest reported number of available usage resets. Null when unknown.
        */
-      probeEnabled: boolean;
+      resetCreditsAvailable: number | null;
       /**
-       * Start each usage window as soon as it opens; it does nothing while the observer is
-       * off.
-       */
-      windowStartEnabled: boolean;
-      /**
-       * Wake this computer for a window that resets while it sleeps.
-       */
-      wakeForWindowStartEnabled: boolean;
-      /**
-       * The account's one memory import, or `null` until it has run.
+       * The provider's latest memory import, or `null` until it has run.
        */
       memoryImport: ProviderAccountMemoryImportOutcome | null;
     };

@@ -42,8 +42,9 @@ pub use commands::{
     SessionServerPrompt,
 };
 pub use webhooks::{
-    SessionWebhook, SessionWebhookCreateRequest, SessionWebhookCreateResponse,
-    SessionWebhookListResponse, SessionWebhookRevokeRequest,
+    SESSION_WEBHOOK_EVENT_LIMIT, SessionWebhook, SessionWebhookCreateRequest,
+    SessionWebhookCreateResponse, SessionWebhookEvents, SessionWebhookListResponse,
+    SessionWebhookRevokeRequest,
 };
 
 /// The one input every session read takes: the session.
@@ -894,6 +895,6 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<TerminalSessionProvider>(),
         Definition::read::<ProviderTerminalSessionListResponse>(),
     ],
-    constants: &[],
+    constants: webhooks::TS_CONSTANTS,
     method_tables: &[&SESSION_CONTROL_METHOD_DESCRIPTORS],
 };

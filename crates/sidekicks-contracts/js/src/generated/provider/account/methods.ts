@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The `provider.account.*` methods not in the sign-in module (update, delete, current update, probe, memory import, usage list) and the namespace's method table.
+// The `provider.account.*` methods not in the sign-in module (update, delete, current update, probe, memory import, usage and resets) and the namespace's method table.
 
 import type { WireDate, WireInstant } from "../../internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse } from "../../jsonrpc/streaming.js";
@@ -40,9 +40,6 @@ import type {
 /** The longest model id on a usage row, as the provider names it. */
 export const PROVIDER_ACCOUNT_USAGE_MODEL_MAX_LEN = 256 as const;
 
-/** The longest reason the wake helper did not install, in the installer's own words. */
-export const PROVIDER_WAKE_HELPER_REASON_MAX_LEN = 1024 as const;
-
 /**
  * The update renamed an account the person did not name: only an account added from a
  * pasted token or API key carries a typed name.
@@ -58,10 +55,10 @@ export const PROVIDER_ACCOUNT_NOT_REGISTERED_CODE = "provider.account.notRegiste
  */
 export const PROVIDER_ACCOUNT_IN_USE_CODE = "provider.account.inUse" as const;
 
-/**
- * The keychain refused to delete a pasted credential. Sign-out can be retried, and a
- * removal already marked in the registry finishes at the next start.
- */
+/** Another operation holds the account or a sign-in may still be using its browser callback. */
+export const PROVIDER_ACCOUNT_SIGN_IN_IN_FLIGHT_CODE = "provider.account.signInInFlight" as const;
+
+/** The keychain could not confirm deletion or cleanup of a pasted credential. */
 export const PROVIDER_ACCOUNT_CREDENTIAL_DESTROY_REFUSED_CODE =
   "provider.account.credentialDestroyRefused" as const;
 
@@ -71,26 +68,16 @@ export const PROVIDER_ACCOUNT_CREDENTIAL_DESTROY_REFUSED_CODE =
  */
 export const PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE = "provider.account.notAuthenticated" as const;
 
-/** The account's one memory import has already run, so it is not run again. */
+/** All applicable folders of this provider have already been imported. */
 export const PROVIDER_ACCOUNT_MEMORY_ALREADY_IMPORTED_CODE =
   "provider.account.memory.alreadyImported" as const;
 
 /**
- * Where the helper that wakes this computer for a window start stands. The update reply reads
- * `installed` or `notInstalled`, one that did not install leaving the switch off and giving its
- * reason; `daemon.status.read` reads `installed`, `turnedOff` (turned off in the system's login
- * items) or `missing`.
+ * The wake helper's state on this machine, reported by `daemon.status.read`.
  */
 export type ProviderWakeHelperState =
   | {
       state: "installed";
-    }
-  | {
-      state: "notInstalled";
-      /**
-       * Why, in the installer's own words.
-       */
-      reason: string;
     }
   | {
       state: "turnedOff";
@@ -122,6 +109,10 @@ export type ProviderAccountInUseDetails =
       workflowRunIds: [WorkflowRunId, ...WorkflowRunId[]];
     };
 /**
+ * What this request did to the login, independent of any later account changes.
+ */
+export type ProviderSignOutOutcome = "unchanged" | "uncertain" | "confirmed";
+/**
  * The account now current and the sessions the switch is moving.
  */
 export type ProviderAccountCurrentUpdateResponse = {
@@ -148,6 +139,37 @@ export type ProviderAccountProbeOutcome =
   | "held"
   | "unanswered"
   | "unavailable";
+/**
+ * What a member can ask a workspace owner to do.
+ */
+export type ProviderWorkspaceEmailKind = "requestIncrease" | "notifyOwner";
+/**
+ * What the provider confirmed about the workspace email.
+ */
+export type ProviderWorkspaceEmailOutcome =
+  | {
+      outcome: "sent";
+    }
+  | {
+      outcome: "cooldownActive";
+    };
+/**
+ * The provider's answer to a confirmed request.
+ */
+export type ProviderUsageResetOutcome =
+  | {
+      outcome: "reset";
+      /**
+       * The remaining count from a new reading, or null if that read did not supply it.
+       */
+      availableCount: number | null;
+    }
+  | {
+      outcome: "nothingToReset";
+    }
+  | {
+      outcome: "noCredit";
+    };
 /**
  * The accounts a usage read covers: one account, or every account of one provider.
  */
@@ -186,20 +208,6 @@ export interface ProviderAccountUpdateRequest {
    * How `unknown` is resolved to a declared mode.
    */
   billingMode?: BillingMode;
-  /**
-   * The lasting per-account opt-out for the background observer; on by default.
-   */
-  probeEnabled?: boolean;
-  /**
-   * Start each usage window as soon as it opens; it does nothing while the observer is off,
-   * and turning it on then is kept rather than refused.
-   */
-  windowStartEnabled?: boolean;
-  /**
-   * Wake this computer for a window that resets while it sleeps; the first account turned on
-   * installs the wake helper and the last one turned off removes it.
-   */
-  wakeForWindowStartEnabled?: boolean;
 }
 /**
  * The updated account.
@@ -209,10 +217,6 @@ export interface ProviderAccountUpdateResponse {
    * The account.
    */
   account: ProviderAccount;
-  /**
-   * Present when the request changed the wake switch on a machine that uses the helper.
-   */
-  wakeHelper?: ProviderWakeHelperState;
 }
 /**
  * Removes one account.
@@ -244,6 +248,10 @@ export interface ProviderAccountCredentialDestroyRefusedDetails {
    * Why the keychain could not be used.
    */
   cause: KeychainRefusalCause;
+  /**
+   * Present on sign-out, absent on account removal.
+   */
+  signOutOutcome?: ProviderSignOutOutcome;
 }
 /**
  * Makes this account its provider's current account, the one the default mark sits on. New
@@ -257,7 +265,8 @@ export interface ProviderAccountCurrentUpdateRequest {
   accountId: ProviderAccountId;
 }
 /**
- * One running session the switch is moving between its turns.
+ * A session following the new default between Claude Code turns or between Codex model
+ * requests once outstanding answers on its service finish.
  */
 export interface ProviderAccountMovingSession {
   /**
@@ -316,14 +325,87 @@ export interface ProviderAccountProbeResponse {
   credentialGeneration: CredentialGeneration;
 }
 /**
- * Copies the person's own provider memory into this account's home, once, never overwriting a
- * file, and answers with the outcome the account keeps; a repeat is refused and copies nothing.
+ * Imports applicable notes for this provider from each installation, skipping completed scopes.
  */
 export interface ProviderAccountMemoryImportRequest {
   /**
    * The account.
    */
   accountId: ProviderAccountId;
+}
+/**
+ * The exact sign-in to use for a usage action. The registration must
+ * still match when the provider receives the request.
+ */
+export interface ProviderUsageAccount {
+  /**
+   * The registered sign-in, including when it is not current.
+   */
+  accountId: ProviderAccountId;
+  /**
+   * The generation selected on screen.
+   */
+  credentialGeneration: CredentialGeneration;
+}
+/**
+ * The person's explicit request to contact the owner on one sign-in.
+ */
+export interface ProviderWorkspaceEmailRequest {
+  /**
+   * The payer that received the provider's workspace notice.
+   */
+  account: ProviderUsageAccount;
+  /**
+   * The kind of email offered.
+   */
+  kind: ProviderWorkspaceEmailKind;
+}
+/**
+ * One available usage reset as reported by the provider.
+ */
+export interface ProviderUsageReset {
+  /**
+   * The exact identifier to redeem, never a position in the list.
+   */
+  creditId: string;
+  /**
+   * The provider's title, omitted where it named none.
+   */
+  title?: string;
+  /**
+   * Omitted for an unknown expiration. An explicit null means it never expires.
+   */
+  expiresAt?: WireInstant | null;
+}
+/**
+ * A deliberate detailed reading. The provider can cap or omit the list independently of the count.
+ */
+export interface ProviderUsageResets {
+  /**
+   * How many the provider says are available, including those it did not list.
+   */
+  availableCount: number;
+  /**
+   * The available rows, earliest expiration first. Null when details could not be read.
+   */
+  credits: ProviderUsageReset[] | null;
+}
+/**
+ * One confirmed redemption. Reuse the entire request when retrying after a lost result.
+ */
+export interface ProviderUsageResetRequest {
+  /**
+   * The sign-in that offered the reset.
+   */
+  account: ProviderUsageAccount;
+  /**
+   * The provider's exact identifier.
+   */
+  creditId: string;
+  /**
+   * A fresh UUID for this confirmation.
+   */
+  idempotencyKey: string;
 }
 /**
  * Reads each account's tokens and committed charges, including late reports on a plan.
@@ -453,72 +535,124 @@ export interface ProviderAccountUsageListResponse {
   rows: ProviderAccountUsageRow[];
 }
 
+export {
+  validateProviderUsageAccount,
+  validateProviderWorkspaceEmailKind,
+} from "../../checks/provider/account/methods.js";
+
 /** The methods of {@link PROVIDER_ACCOUNT_METHOD_DESCRIPTORS}, each with its kind. */
 export interface ProviderAccountMethodDescriptors {
   readonly "provider.account.list": {
     readonly method: "provider.account.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.account.subscribe": {
     readonly method: "provider.account.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.account.register": {
     readonly method: "provider.account.register";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.account.update": {
     readonly method: "provider.account.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.account.delete": {
     readonly method: "provider.account.delete";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.account.current.update": {
     readonly method: "provider.account.current.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.account.probe": {
     readonly method: "provider.account.probe";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.account.credentialHome.reset": {
     readonly method: "provider.account.credentialHome.reset";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.account.signIn": {
     readonly method: "provider.account.signIn";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.account.signInCode.submit": {
     readonly method: "provider.account.signInCode.submit";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.account.signInAttempt.cancel": {
     readonly method: "provider.account.signInAttempt.cancel";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.account.memory.import": {
     readonly method: "provider.account.memory.import";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
+  readonly "provider.account.usageResets.list": {
+    readonly method: "provider.account.usageResets.list";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
+  readonly "provider.account.usageResets.redeem": {
+    readonly method: "provider.account.usageResets.redeem";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
+  readonly "provider.account.workspace.notify": {
+    readonly method: "provider.account.workspace.notify";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "provider.account.usage.list": {
     readonly method: "provider.account.usage.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link PROVIDER_ACCOUNT_METHOD_DESCRIPTORS}. */
@@ -572,6 +706,18 @@ export interface ProviderAccountMethodTypes {
     readonly params: ProviderAccountMemoryImportRequest;
     readonly result: ProviderAccountMemoryImportOutcome;
   };
+  readonly "provider.account.usageResets.list": {
+    readonly params: ProviderUsageAccount;
+    readonly result: ProviderUsageResets;
+  };
+  readonly "provider.account.usageResets.redeem": {
+    readonly params: ProviderUsageResetRequest;
+    readonly result: ProviderUsageResetOutcome;
+  };
+  readonly "provider.account.workspace.notify": {
+    readonly params: ProviderWorkspaceEmailRequest;
+    readonly result: ProviderWorkspaceEmailOutcome;
+  };
   readonly "provider.account.usage.list": {
     readonly params: ProviderAccountUsageListRequest;
     readonly result: ProviderAccountUsageListResponse;
@@ -584,65 +730,112 @@ export const PROVIDER_ACCOUNT_METHOD_DESCRIPTORS: ProviderAccountMethodDescripto
       method: "provider.account.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.account.subscribe": /* @__PURE__ */ Object.freeze({
       method: "provider.account.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.account.register": /* @__PURE__ */ Object.freeze({
       method: "provider.account.register",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.account.update": /* @__PURE__ */ Object.freeze({
       method: "provider.account.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.account.delete": /* @__PURE__ */ Object.freeze({
       method: "provider.account.delete",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.account.current.update": /* @__PURE__ */ Object.freeze({
       method: "provider.account.current.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.account.probe": /* @__PURE__ */ Object.freeze({
       method: "provider.account.probe",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.account.credentialHome.reset": /* @__PURE__ */ Object.freeze({
       method: "provider.account.credentialHome.reset",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.account.signIn": /* @__PURE__ */ Object.freeze({
       method: "provider.account.signIn",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.account.signInCode.submit": /* @__PURE__ */ Object.freeze({
       method: "provider.account.signInCode.submit",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.account.signInAttempt.cancel": /* @__PURE__ */ Object.freeze({
       method: "provider.account.signInAttempt.cancel",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.account.memory.import": /* @__PURE__ */ Object.freeze({
       method: "provider.account.memory.import",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
+    }),
+    "provider.account.usageResets.list": /* @__PURE__ */ Object.freeze({
+      method: "provider.account.usageResets.list",
+      procedureType: "mutation",
+      mutating: true,
+      keyed: false,
+      takesCallSlot: true,
+    }),
+    "provider.account.usageResets.redeem": /* @__PURE__ */ Object.freeze({
+      method: "provider.account.usageResets.redeem",
+      procedureType: "mutation",
+      mutating: true,
+      keyed: false,
+      takesCallSlot: true,
+    }),
+    "provider.account.workspace.notify": /* @__PURE__ */ Object.freeze({
+      method: "provider.account.workspace.notify",
+      procedureType: "mutation",
+      mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "provider.account.usage.list": /* @__PURE__ */ Object.freeze({
       method: "provider.account.usage.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

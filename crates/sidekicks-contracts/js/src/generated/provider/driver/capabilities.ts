@@ -3,6 +3,8 @@
 
 // What a driver offers a client: its models and modes, the legs it may withhold, and the execution posture a run starts under.
 
+import type { ProviderOutputSpeedLevel } from "./output-speed.js";
+
 /**
  * A part of the product a provider serves from its own service and its driver may withhold. A
  * call to a withheld one is refused `provider.capability.unsupported` naming it as `leg`.
@@ -93,19 +95,26 @@ export interface ProviderModel {
    */
   capabilities: string[];
   /**
-   * The model's reasoning-effort levels, as the installed build offers them; absent means the
-   * model has no effort axis, which an empty list would deny.
+   * The provider's caution on the full-access row for this model.
+   */
+  yoloNote?: string;
+  /**
+   * The readable effort levels the installed build offers. Absent when none can be shown.
    */
   effortLevels?: string[];
   /**
-   * The model's output-speed levels where its provider publishes them per model; absent means
-   * the model exposes no speed selection.
+   * A session effort command and its return choice, including when already active
+   * on a model that no longer offers the command.
    */
-  outputSpeedLevels?: string[];
+  effortToggle?: ProviderEffortToggle;
   /**
-   * Whether the model supports fast output. When true, the driver lists fast last.
+   * Named levels this model offers on the selected account, including the standard reset.
    */
-  fast: boolean;
+  outputSpeedLevels?: ProviderOutputSpeedLevel[];
+  /**
+   * A speed ID the driver accepts as a typed shortcut. Omit it from picker suggestions.
+   */
+  unlistedOutputSpeed?: string;
   /**
    * Whether this row is the model's larger window, offered beside its default row.
    */
@@ -121,7 +130,33 @@ export interface ProviderModel {
   contextWindow?: number;
 }
 /**
- * One selectable mode of one provider, normalized at the driver's boundary.
+ * A provider's session-only effort toggle. Both directions use the normal effort operation.
+ */
+export interface ProviderEffortToggle {
+  /**
+   * The provider's model name for this operation. A picker id may be an alias.
+   */
+  model: string;
+  /**
+   * The effort to select when turning the command on.
+   */
+  level: string;
+  /**
+   * Whether the model can be offered when enabling the command.
+   */
+  canEnable: boolean;
+  /**
+   * When this model is current, the command requires confirmed recovery of ordinary usage.
+   */
+  requiresOrdinaryUsage: boolean;
+  /**
+   * Restore the previous effort for this mode if still listed. Otherwise use this
+   * provider fallback. Keep the current selection when neither is available.
+   */
+  fallback?: string;
+}
+/**
+ * One provider mode, including a temporarily unavailable choice and the provider's reason.
  */
 export interface ProviderMode {
   /**
@@ -132,6 +167,10 @@ export interface ProviderMode {
    * The mode's name.
    */
   name: string;
+  /**
+   * The provider's refusal when the level is visible but cannot currently be selected.
+   */
+  unavailableReason?: string;
 }
 
 export { validateExecutionPosture } from "../../checks/provider/driver/capabilities.js";

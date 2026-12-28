@@ -181,6 +181,8 @@ export interface DaemonAppDiagnosticMethodDescriptors {
     readonly method: "daemon.appDiagnostic.record";
     readonly procedureType: "mutation";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link DAEMON_APP_DIAGNOSTIC_METHOD_DESCRIPTORS}. */
@@ -197,5 +199,7 @@ export const DAEMON_APP_DIAGNOSTIC_METHOD_DESCRIPTORS: DaemonAppDiagnosticMethod
       method: "daemon.appDiagnostic.record",
       procedureType: "mutation",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

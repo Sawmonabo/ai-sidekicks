@@ -41,6 +41,10 @@ export interface PluginSummary {
    */
   id: string;
   /**
+   * The reviewed installation and the provider's identity for this source.
+   */
+  revision: string;
+  /**
    * Its provider.
    */
   provider: ProviderId;
@@ -103,6 +107,10 @@ export interface PluginCarriedCounts {
  */
 export interface PluginMarketplace {
   /**
+   * The reviewed installation and the provider's identity for this source.
+   */
+  revision: string;
+  /**
    * Its provider-assigned name.
    */
   name: string;
@@ -119,6 +127,10 @@ export interface PluginCatalogEntry {
    * The provider's id for it.
    */
   id: string;
+  /**
+   * The reviewed installation and the provider's identity for this source.
+   */
+  revision: string;
   /**
    * Its provider.
    */
@@ -194,11 +206,15 @@ export interface PluginCatalogListRequest {
  */
 export interface PluginCatalogListResponse {
   /**
+   * The selected terminal installation for marketplace changes.
+   */
+  terminal: string;
+  /**
    * The page.
    */
   plugins: PluginCatalogEntry[];
   /**
-   * The provider's marketplaces, even when no rows match the query.
+   * The same page range in the provider's matching marketplaces, including empty ones.
    */
   marketplaces: PluginMarketplace[];
   /**
@@ -214,16 +230,23 @@ export interface PluginCatalogListResponse {
    */
   sharedWithMeTotal: number;
   /**
-   * Installed ids in the unfiltered catalog, so the first page can distinguish installations
-   * missing from the catalog from those on later pages. Omitted at nonzero offsets.
+   * Matching marketplaces, including those outside this page.
    */
-  catalogIds?: string[];
+  marketplaceTotal: number;
+  /**
+   * Why some marketplaces could not be included.
+   */
+  warning?: string;
 }
 /**
  * One plugin, named by its provider and that provider's id for it: what `plugin.read` and
  * `plugin.uninstall` act on.
  */
 export interface PluginRef {
+  /**
+   * The reviewed installation and the provider's identity for this source.
+   */
+  revision: string;
   /**
    * The provider.
    */
@@ -238,6 +261,10 @@ export interface PluginRef {
  * it reaches any session.
  */
 export interface PluginInstallRequest {
+  /**
+   * The reviewed installation and the provider's identity for this source.
+   */
+  revision: string;
   /**
    * The provider.
    */
@@ -295,6 +322,10 @@ export interface PluginOptionsResponse {
  * `plugin.options.update`: set only the fields the person supplied.
  */
 export interface PluginOptionsUpdateRequest {
+  /**
+   * The reviewed installation and the provider's identity for this source.
+   */
+  revision: string;
   /**
    * The provider.
    */
@@ -410,15 +441,39 @@ export interface PluginInstalledListRequest {
    * The provider.
    */
   provider?: ProviderId;
+  /**
+   * The typed filter.
+   */
+  query?: string;
+  /**
+   * How many matching plugins to skip. Defaults to zero.
+   */
+  offset?: number;
+  /**
+   * The maximum number of matching plugins to return.
+   */
+  limit?: number;
+  /**
+   * Reuse the current terminal read for paging and filtering an installed-only view.
+   */
+  reuse?: true;
 }
 /**
  * The provider's installed plugins, including those installed in the terminal.
  */
 export interface PluginInstalledListResponse {
   /**
+   * The selected installation when the caller asked for one provider.
+   */
+  terminal?: string;
+  /**
    * The plugins.
    */
   plugins: PluginSummary[];
+  /**
+   * Matching installations before paging.
+   */
+  total: number;
 }
 /**
  * `plugin.marketplace.add`: adds a marketplace by a repository address or a folder, through the
@@ -427,6 +482,10 @@ export interface PluginInstalledListResponse {
  * there without adding it.
  */
 export interface PluginMarketplaceAddRequest {
+  /**
+   * The selected terminal installation for marketplace changes.
+   */
+  terminal: string;
   /**
    * The provider.
    */
@@ -449,6 +508,10 @@ export interface PluginMarketplaceAddResponse {
  * `plugin.marketplace.remove`: removes a marketplace by the name its provider gave it.
  */
 export interface PluginMarketplaceRemoveRequest {
+  /**
+   * The reviewed installation and the provider's identity for this source.
+   */
+  revision: string;
   /**
    * The provider.
    */
@@ -474,6 +537,10 @@ export interface PluginMarketplaceRemoveResponse {
  * anything.
  */
 export interface PluginAppListRequest {
+  /**
+   * The reviewed installation and the provider's identity for this source.
+   */
+  revision: string;
   /**
    * The provider, one whose plugins carry apps.
    */
@@ -547,51 +614,71 @@ export interface PluginMethodDescriptors {
     readonly method: "plugin.catalog.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "plugin.read": {
     readonly method: "plugin.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "plugin.options.read": {
     readonly method: "plugin.options.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "plugin.options.update": {
     readonly method: "plugin.options.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "plugin.install": {
     readonly method: "plugin.install";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "plugin.uninstall": {
     readonly method: "plugin.uninstall";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "plugin.installed.list": {
     readonly method: "plugin.installed.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "plugin.marketplace.add": {
     readonly method: "plugin.marketplace.add";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "plugin.marketplace.remove": {
     readonly method: "plugin.marketplace.remove";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "plugin.app.list": {
     readonly method: "plugin.app.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link PLUGIN_METHOD_DESCRIPTORS}. */
@@ -640,50 +727,70 @@ export const PLUGIN_METHOD_DESCRIPTORS: PluginMethodDescriptors = /* @__PURE__ *
     method: "plugin.catalog.list",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "plugin.read": /* @__PURE__ */ Object.freeze({
     method: "plugin.read",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "plugin.options.read": /* @__PURE__ */ Object.freeze({
     method: "plugin.options.read",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "plugin.options.update": /* @__PURE__ */ Object.freeze({
     method: "plugin.options.update",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "plugin.install": /* @__PURE__ */ Object.freeze({
     method: "plugin.install",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "plugin.uninstall": /* @__PURE__ */ Object.freeze({
     method: "plugin.uninstall",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "plugin.installed.list": /* @__PURE__ */ Object.freeze({
     method: "plugin.installed.list",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "plugin.marketplace.add": /* @__PURE__ */ Object.freeze({
     method: "plugin.marketplace.add",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "plugin.marketplace.remove": /* @__PURE__ */ Object.freeze({
     method: "plugin.marketplace.remove",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "plugin.app.list": /* @__PURE__ */ Object.freeze({
     method: "plugin.app.list",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
 });

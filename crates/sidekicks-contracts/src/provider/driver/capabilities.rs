@@ -68,8 +68,13 @@ pub struct ProviderModel {
     )]
     #[schemars(with = "Vec<ProviderOutputSpeedLevel>")]
     pub output_speed_levels: Option<Vec<ProviderOutputSpeedLevel>>,
-    /// A driver may accept an explicit request without advertising it in the picker.
-    #[serde(skip)]
+    /// A speed ID the driver accepts as a typed shortcut. Omit it from picker suggestions.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>")]
     pub unlisted_output_speed: Option<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>,
     /// Whether this row is the model's larger window, offered beside its default row.
     pub larger_window: bool,

@@ -4,11 +4,15 @@
 // Open questions, their answers and the last workflow receipt in a session.
 
 import type { WireInstant } from "./internal/wire-scalars.js";
+import type { Sha256Hex } from "./release-manifest.js";
 import type { RunId } from "./run/id.js";
 import type { SessionId } from "./session/id.js";
 import type { DeviceId } from "./trust-statement.js";
 import type { WorkflowRunId } from "./workflow/run/id.js";
 import type { WorkflowStepKey } from "./workflow/run/step/record.js";
+
+/** Maximum displayed cards whose answers can be recovered together after a stream gap. */
+export const CARD_ANSWER_PAGE_SIZE = 128 as const;
 
 /**
  * The daemon-minted id of one question record.
@@ -62,6 +66,11 @@ export type QuestionAskedPayload =
        */
       providerRequestId?: string;
       /**
+       * The digest of the provider's ordered answer keys and choice mappings.
+       * Recovery compares it alongside the displayed questions.
+       */
+      answerMappingDigest?: Sha256Hex;
+      /**
        * Only a workflow step's question names a wait.
        */
       waitId?: never;
@@ -70,8 +79,8 @@ export type QuestionAskedPayload =
        */
       formSchema?: never;
       /**
-       * Whether the question is a tool server's form, the one record a close settles and whose
-       * card offers `Accept`, `Decline` and `Cancel`; absent reads false.
+       * A tool server's form or browser request can be declined or canceled.
+       * An absent flag reads false.
        */
       isToolServerForm?: boolean;
       /**
@@ -101,6 +110,10 @@ export type QuestionAskedPayload =
        * Only an agent's or a tool server's question names a run.
        */
       runId?: never;
+      /**
+       * A workflow wait has no provider answer mapping.
+       */
+      answerMappingDigest?: never;
       /**
        * The workflow wait.
        */
@@ -155,8 +168,7 @@ export type QuestionCanceledReason =
  */
 export type QuestionWaitOutcome = "answered" | "timedOut" | "ended";
 /**
- * The answer to one question: the picked labels, typed text, a secret, a picked folder's path, or
- * a skip; each question takes exactly one.
+ * Each question takes one answer. A multi-select may combine picks and free text.
  */
 export type QuestionAnswer =
   | {
@@ -167,6 +179,10 @@ export type QuestionAnswer =
        * @minItems 1
        */
       labels: [string, ...string[]];
+      /**
+       * A further answer on an open multi-select, after the picked labels.
+       */
+      text?: string;
     }
   | {
       kind: "typed";
@@ -193,12 +209,7 @@ export type QuestionAnswer =
       kind: "skipped";
     };
 /**
- * Why `question.answerInvalid` refused one answer, carried as its `reason`: a secret for a plain
- * question, a path for a question that takes none, a label the question does not offer, several
- * labels for a question that takes one, typed text for a question that takes only its options,
- * typed text that is not a value of the question's kind (a number, a whole number or a flag), a
- * skip of a field its form requires (a workflow wait's required question or a tool server's
- * required field), or a value its workflow form field does not take.
+ * The reason an answer failed validation against its question.
  */
 export type QuestionAnswerInvalidReason =
   | "secretOnPlain"
@@ -257,11 +268,19 @@ export type QuestionResolveRequest =
  */
 export type QuestionResolveState = "answered" | "canceled" | "kept";
 /**
+ * Where the card's id is recorded in the session log.
+ */
+export type AnswerCardKind = "approval" | "question" | "wait" | "plan";
+/**
  * The latest workflow receipt, cleared by another card or the person's next message.
  */
 export type QuestionReceipt =
   | {
       kind: "wait";
+      /**
+       * The wait whose card this replaces.
+       */
+      waitId: string;
       /**
        * How the wait ended.
        */
@@ -428,6 +447,10 @@ export interface QuestionWaitSettledPayload {
    * How the wait ended.
    */
   outcome: QuestionWaitOutcome;
+  /**
+   * The device whose answer settled the wait. A timeout or a stopped run has no answerer.
+   */
+  deviceId?: DeviceId;
 }
 /**
  * The `question.resolve` result: the record's settled state, or the kept reply.
@@ -443,6 +466,36 @@ export interface QuestionResolveResponse {
   state: QuestionResolveState;
 }
 /**
+ * One composer card visible before a gap in the session stream.
+ */
+export interface AnswerCard {
+  /**
+   * The kind of ask.
+   */
+  kind: AnswerCardKind;
+  /**
+   * The approval request, question, workflow wait or plan id.
+   */
+  id: string;
+}
+/**
+ * The device that settled a displayed card, read from the session log without the answer text.
+ */
+export interface CardAnswer {
+  /**
+   * The displayed card.
+   */
+  card: AnswerCard;
+  /**
+   * The device that answered.
+   */
+  deviceId: DeviceId;
+  /**
+   * Which approval press was accepted, where recorded.
+   */
+  clientResolutionId?: string;
+}
+/**
  * The session whose questions are shown above its message box.
  */
 export interface QuestionListRequest {
@@ -450,6 +503,13 @@ export interface QuestionListRequest {
    * The session.
    */
   sessionId: SessionId;
+  /**
+   * Cards visible here when the stream lost events. Omitted on ordinary list reads.
+   *
+   * @minItems 1
+   * @maxItems 128
+   */
+  displayed?: [AnswerCard, ...AnswerCard[]];
 }
 /**
  * The session's active asks in arrival order. Each run question carries its current state.
@@ -463,6 +523,10 @@ export interface QuestionListResponse {
    * A workflow answer still visible in the place of its question.
    */
   receipt?: QuestionReceipt;
+  /**
+   * Committed device answers to the displayed cards, in log order.
+   */
+  answers?: CardAnswer[];
 }
 
 export {
@@ -486,11 +550,15 @@ export interface QuestionMethodDescriptors {
     readonly method: "question.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "question.resolve": {
     readonly method: "question.resolve";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link QUESTION_METHOD_DESCRIPTORS}. */
@@ -511,11 +579,15 @@ export const QUESTION_METHOD_DESCRIPTORS: QuestionMethodDescriptors = /* @__PURE
       method: "question.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "question.resolve": /* @__PURE__ */ Object.freeze({
       method: "question.resolve",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   },
 );

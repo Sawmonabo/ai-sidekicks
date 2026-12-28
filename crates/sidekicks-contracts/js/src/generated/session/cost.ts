@@ -108,6 +108,10 @@ export interface SessionCostReceiptAccountRow {
  */
 export interface SessionCostReceiptVoiceRow {
   /**
+   * Distinct billing modes of the accounts that paid for the priced calls.
+   */
+  billingModes: BillingMode[];
+  /**
    * How long the calls ran, in seconds.
    */
   seconds: number;
@@ -148,6 +152,10 @@ export interface SessionCostReceipt {
    * The session's committed spend and limits.
    */
   sessionTotal: SessionBudgetState;
+  /**
+   * The provider reported billed permission checks while the cost feed was down.
+   */
+  hasUnpricedPermissionChecks: boolean;
   /**
    * The providers the session spent on.
    */

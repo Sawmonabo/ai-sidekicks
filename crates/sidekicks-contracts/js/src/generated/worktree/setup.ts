@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// Setting a new tree up, as the composer's setup card follows it, and its retry.
+// Setting up a new worktree, its progress, cancellation and retry.
 
 import type { WorktreeId } from "./lifecycle.js";
 
@@ -12,21 +12,30 @@ import type { WorktreeId } from "./lifecycle.js";
 export const WORKTREE_SETUP_OUTPUT_MAX_LEN = 32768 as const;
 
 /**
+ * One attempt at setting up a new worktree.
+ */
+export type WorktreeSetupAttemptId = string & { readonly __brand: "WorktreeSetupAttemptId" };
+/**
  * The stages of setting a tree up, in the order they run.
  */
 export type WorktreeSetupStage = "makeTree" | "projectSteps" | "warmCaches";
 /**
  * Where one setup step stands.
  */
-export type WorktreeSetupStepState = "pending" | "running" | "succeeded" | "failed";
+export type WorktreeSetupStepState = "pending" | "running" | "succeeded" | "canceled" | "failed";
 /**
- * Where a tree's setup card stands; `notRun`, with no steps, is a tree with no card to show: its
- * setup did not run since the daemon started, or it has none.
+ * The latest setup state, kept while the daemon holds the tree.
  */
-export type WorktreeSetupState = "running" | "succeeded" | "failed" | "notRun";
+export type WorktreeSetupState =
+  | "running"
+  | "succeeded"
+  | "canceling"
+  | "canceled"
+  | "failed"
+  | "notRun";
 
 /**
- * One step of the setup card, in run order. `error` and `output` are present on a failed step,
+ * One step of the setup, in run order. `error` and `output` are present on a failed step,
  * `output` also on a made tree's step whose checkout hook failed, and `elapsedMs` once the step
  * has run.
  */
@@ -57,7 +66,7 @@ export interface WorktreeSetupStep {
   output?: string;
 }
 /**
- * One `worktree.setup.subscribe` emission: the whole card for one tree.
+ * One `worktree.setup.subscribe` emission: all steps for one tree.
  */
 export interface WorktreeSetupStatus {
   /**
@@ -65,7 +74,11 @@ export interface WorktreeSetupStatus {
    */
   worktreeId: WorktreeId;
   /**
-   * Where the card stands.
+   * The attempt to act on. Absent when no setup has run.
+   */
+  attemptId?: WorktreeSetupAttemptId;
+  /**
+   * Where setup stands.
    */
   state: WorktreeSetupState;
   /**
@@ -74,12 +87,24 @@ export interface WorktreeSetupStatus {
   steps: WorktreeSetupStep[];
 }
 /**
- * `worktree.setup.subscribe` and `worktree.setup.retry`: the tree whose setup a card follows
- * or retries. A retry runs the failed step and the ones after it.
+ * Subscribe to setup of this tree, including later retries.
  */
 export interface WorktreeSetupRequest {
   /**
    * The tree.
    */
   worktreeId: WorktreeId;
+}
+/**
+ * Cancel or retry the exact setup attempt shown on the working line.
+ */
+export interface WorktreeSetupControl {
+  /**
+   * The tree.
+   */
+  worktreeId: WorktreeId;
+  /**
+   * The attempt whose progress was shown.
+   */
+  attemptId: WorktreeSetupAttemptId;
 }

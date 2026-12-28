@@ -4,6 +4,12 @@
 // The Preview pane's wire: the pages a session owns and the verbs that move them, the dev servers the daemon discovers, the marks sent to the provider, and the live picture for another device with the input, menu acts, chosen files and saves that answer it.
 
 import type { ArtifactId } from "../artifacts/id.js";
+import type {
+  ArtifactIngestCompleteRequest,
+  ArtifactIngestStartResponse,
+  ArtifactIngestWriteRequest,
+  ArtifactIngestWriteResponse,
+} from "../artifacts/ingest.js";
 import type { HexColor } from "../color.js";
 import type { Port } from "../internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse } from "../jsonrpc/streaming.js";
@@ -37,6 +43,12 @@ export const PREVIEW_BROWSER_CANNOT_START_CODE = "preview.browser.cannotStart" a
 
 /** The longest note a comment or a box carries. */
 export const PREVIEW_MARK_NOTE_MAX_LEN = 4096 as const;
+
+/** A mark cannot be staged once its frozen page has been released or replaced. */
+export const PREVIEW_MARK_SNAPSHOT_NOT_HELD_CODE = "preview.mark.snapshotNotHeld" as const;
+
+/** Largest side of the requested live picture in physical pixels. */
+export const PREVIEW_SCREENCAST_MAX_EDGE = 4096 as const;
 
 /** The longest input message id the daemon mints. */
 export const PREVIEW_INPUT_MESSAGE_ID_MAX_LEN = 256 as const;
@@ -150,6 +162,24 @@ export type PreviewNavigationTarget =
  * list once the reader has room, never a queue of the lists between.
  */
 export type PreviewDevServerListFrame = PreviewDevServer[];
+/**
+ * The document the desktop captured, or the view the remote picture came from.
+ */
+export type PreviewMarkSource =
+  | {
+      kind: "desktop";
+      /**
+       * Changes even for a reload at the same address.
+       */
+      loaderId: string;
+    }
+  | {
+      kind: "screencast";
+      /**
+       * The frame's document and viewport generation.
+       */
+      viewGeneration: number;
+    };
 /**
  * One mark on the frozen picture, tagged on `kind`: a numbered comment pin, a numbered box, or an
  * unnumbered freehand stroke. It carries no element: the daemon finds the one it landed on in the
@@ -351,18 +381,15 @@ export type PreviewScreencastElement =
       isLastPart: boolean;
     }
   | {
-      kind: "downloadRefused";
-      /**
-       * The page.
-       */
-      pageId: PreviewPageId;
-    }
-  | {
       kind: "saveCanceled";
       /**
        * The page.
        */
       pageId: PreviewPageId;
+      /**
+       * Present only if the receiving desktop's own staging volume ran low.
+       */
+      onThisComputer?: true;
       /**
        * The file's name.
        */
@@ -826,10 +853,34 @@ export interface PreviewRect {
   height: number;
 }
 /**
- * The page snapshot `preview.mark.snapshot` took, which the daemon holds, one per page, until the
- * send that names it.
+ * Read hit targets only for the document and viewport the picture shows.
+ */
+export interface PreviewMarkSnapshotRequest {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+  /**
+   * The page.
+   */
+  pageId: PreviewPageId;
+  /**
+   * Identifies the captured view on that page.
+   */
+  source: PreviewMarkSource;
+  /**
+   * Scroll origin and visible size in page CSS pixels.
+   */
+  viewport: PreviewRect;
+}
+/**
+ * The picture's committed address and the hit targets held for edits and send.
  */
 export interface PreviewMarkSnapshotResponse {
+  /**
+   * The address at capture, including any committed redirect.
+   */
+  address: string;
   /**
    * The snapshot's generation, which the send of the marks drawn on the frozen picture names.
    */
@@ -901,6 +952,14 @@ export interface PreviewScreencastSubscribeRequest {
    * The page.
    */
   pageId: PreviewPageId;
+  /**
+   * Opening width of the viewer's pane in physical pixels.
+   */
+  maxWidth: number;
+  /**
+   * Opening height of the viewer's pane in physical pixels.
+   */
+  maxHeight: number;
 }
 /**
  * Names the sign-in page `browser.site.signIn` opened, which belongs to no session, to close it.
@@ -916,6 +975,10 @@ export interface PreviewSignInPageCloseRequest {
  * same element as one drawn on the page.
  */
 export interface PreviewScreencastFrameMetadata {
+  /**
+   * The document and viewport this frame came from, for freezing marks.
+   */
+  viewGeneration: number;
   /**
    * The top offset in CSS pixels.
    */
@@ -1033,11 +1096,72 @@ export interface PreviewMenuEditResponse {
   applied: true;
 }
 /**
- * One file the device picked, already staged on the machine through the attachment ingest.
+ * A sign-in has no session manifest. Stage one file for the open chooser alone.
+ */
+export interface PreviewScreencastFileStageStartRequest {
+  /**
+   * The sign-in page.
+   */
+  pageId: PreviewPageId;
+  /**
+   * The input behind its chooser.
+   */
+  messageId: PreviewInputMessageId;
+  /**
+   * The caller's file name, cleaned before use.
+   */
+  fileName: string;
+  /**
+   * The caller's optional description, never evidence about the bytes.
+   */
+  mediaType?: string;
+  /**
+   * The amount of space to reserve for the spool.
+   */
+  declaredSizeBytes: number;
+  /**
+   * Repeating the same opening within this chooser returns the same handle.
+   */
+  clientIdempotencyKey: string;
+}
+/**
+ * A temporary id redeemable only by the same caller on the original sign-in chooser.
+ */
+export interface PreviewScreencastFileStageCompleteResponse {
+  /**
+   * The file reference to return through the existing chooser answer.
+   */
+  artifactId: ArtifactId;
+}
+/**
+ * The browser device's next read releases one part on its live stream. Another
+ * desktop's service consumes the parts under stream credit instead.
+ */
+export interface PreviewScreencastSaveReadRequest {
+  /**
+   * Absent for a sign-in.
+   */
+  sessionId?: SessionId;
+  /**
+   * The subscribed page.
+   */
+  pageId: PreviewPageId;
+  /**
+   * The save the stream just offered.
+   */
+  saveId: PreviewSaveId;
+  /**
+   * Exact next byte, starting at zero.
+   */
+  offset: number;
+}
+/**
+ * One file the device picked and staged on the machine for a page's chooser.
  */
 export interface PreviewChosenFile {
   /**
-   * The staged artifact, from its ingest's completion.
+   * A session page uses the id from `artifact.ingest.complete`. A sign-in page uses the
+   * temporary id from `preview.screencast.fileStage.complete` for this chooser only.
    */
   artifactId: ArtifactId;
   /**
@@ -1108,86 +1232,148 @@ export interface PreviewMethodDescriptors {
     readonly method: "preview.page.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.page.open": {
     readonly method: "preview.page.open";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.page.close": {
     readonly method: "preview.page.close";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.page.activate": {
     readonly method: "preview.page.activate";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.page.reorder": {
     readonly method: "preview.page.reorder";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.page.navigate": {
     readonly method: "preview.page.navigate";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.page.zoom.update": {
     readonly method: "preview.page.zoom.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.devServer.subscribe": {
     readonly method: "preview.devServer.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.mark.snapshot": {
     readonly method: "preview.mark.snapshot";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.mark.send": {
     readonly method: "preview.mark.send";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.screencast.subscribe": {
     readonly method: "preview.screencast.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.screencast.acknowledge": {
     readonly method: "preview.screencast.acknowledge";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.screencast.input.send": {
     readonly method: "preview.screencast.input.send";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.screencast.edit": {
     readonly method: "preview.screencast.edit";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
+  readonly "preview.screencast.fileStage.start": {
+    readonly method: "preview.screencast.fileStage.start";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
+  };
+  readonly "preview.screencast.fileStage.write": {
+    readonly method: "preview.screencast.fileStage.write";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
+  readonly "preview.screencast.fileStage.complete": {
+    readonly method: "preview.screencast.fileStage.complete";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
+  readonly "preview.screencast.save.read": {
+    readonly method: "preview.screencast.save.read";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.screencast.file.choose": {
     readonly method: "preview.screencast.file.choose";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.screencast.save.acknowledge": {
     readonly method: "preview.screencast.save.acknowledge";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "preview.signInPage.close": {
     readonly method: "preview.signInPage.close";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link PREVIEW_METHOD_DESCRIPTORS}. */
@@ -1227,7 +1413,7 @@ export interface PreviewMethodTypes {
     readonly emission: PreviewDevServerListFrame;
   };
   readonly "preview.mark.snapshot": {
-    readonly params: PreviewPageRequest;
+    readonly params: PreviewMarkSnapshotRequest;
     readonly result: PreviewMarkSnapshotResponse;
   };
   readonly "preview.mark.send": {
@@ -1251,6 +1437,22 @@ export interface PreviewMethodTypes {
     readonly params: PreviewScreencastEditRequest;
     readonly result: PreviewMenuEditResponse;
   };
+  readonly "preview.screencast.fileStage.start": {
+    readonly params: PreviewScreencastFileStageStartRequest;
+    readonly result: ArtifactIngestStartResponse;
+  };
+  readonly "preview.screencast.fileStage.write": {
+    readonly params: ArtifactIngestWriteRequest;
+    readonly result: ArtifactIngestWriteResponse;
+  };
+  readonly "preview.screencast.fileStage.complete": {
+    readonly params: ArtifactIngestCompleteRequest;
+    readonly result: PreviewScreencastFileStageCompleteResponse;
+  };
+  readonly "preview.screencast.save.read": {
+    readonly params: PreviewScreencastSaveReadRequest;
+    readonly result: EmptyPayload;
+  };
   readonly "preview.screencast.file.choose": {
     readonly params: PreviewScreencastFileChooseRequest;
     readonly result: PreviewScreencastFileChooseResponse;
@@ -1270,85 +1472,147 @@ export const PREVIEW_METHOD_DESCRIPTORS: PreviewMethodDescriptors = /* @__PURE__
     method: "preview.page.subscribe",
     procedureType: "subscription",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "preview.page.open": /* @__PURE__ */ Object.freeze({
     method: "preview.page.open",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "preview.page.close": /* @__PURE__ */ Object.freeze({
     method: "preview.page.close",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "preview.page.activate": /* @__PURE__ */ Object.freeze({
     method: "preview.page.activate",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "preview.page.reorder": /* @__PURE__ */ Object.freeze({
     method: "preview.page.reorder",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "preview.page.navigate": /* @__PURE__ */ Object.freeze({
     method: "preview.page.navigate",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "preview.page.zoom.update": /* @__PURE__ */ Object.freeze({
     method: "preview.page.zoom.update",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "preview.devServer.subscribe": /* @__PURE__ */ Object.freeze({
     method: "preview.devServer.subscribe",
     procedureType: "subscription",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "preview.mark.snapshot": /* @__PURE__ */ Object.freeze({
     method: "preview.mark.snapshot",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "preview.mark.send": /* @__PURE__ */ Object.freeze({
     method: "preview.mark.send",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "preview.screencast.subscribe": /* @__PURE__ */ Object.freeze({
     method: "preview.screencast.subscribe",
     procedureType: "subscription",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "preview.screencast.acknowledge": /* @__PURE__ */ Object.freeze({
     method: "preview.screencast.acknowledge",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "preview.screencast.input.send": /* @__PURE__ */ Object.freeze({
     method: "preview.screencast.input.send",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "preview.screencast.edit": /* @__PURE__ */ Object.freeze({
     method: "preview.screencast.edit",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
+  }),
+  "preview.screencast.fileStage.start": /* @__PURE__ */ Object.freeze({
+    method: "preview.screencast.fileStage.start",
+    procedureType: "mutation",
+    mutating: true,
+    keyed: true,
+    takesCallSlot: true,
+  }),
+  "preview.screencast.fileStage.write": /* @__PURE__ */ Object.freeze({
+    method: "preview.screencast.fileStage.write",
+    procedureType: "mutation",
+    mutating: true,
+    keyed: false,
+    takesCallSlot: true,
+  }),
+  "preview.screencast.fileStage.complete": /* @__PURE__ */ Object.freeze({
+    method: "preview.screencast.fileStage.complete",
+    procedureType: "mutation",
+    mutating: true,
+    keyed: false,
+    takesCallSlot: true,
+  }),
+  "preview.screencast.save.read": /* @__PURE__ */ Object.freeze({
+    method: "preview.screencast.save.read",
+    procedureType: "mutation",
+    mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "preview.screencast.file.choose": /* @__PURE__ */ Object.freeze({
     method: "preview.screencast.file.choose",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "preview.screencast.save.acknowledge": /* @__PURE__ */ Object.freeze({
     method: "preview.screencast.save.acknowledge",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "preview.signInPage.close": /* @__PURE__ */ Object.freeze({
     method: "preview.signInPage.close",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
 });

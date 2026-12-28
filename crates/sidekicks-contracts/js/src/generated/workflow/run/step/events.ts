@@ -17,7 +17,7 @@ import type {
   WorkflowVersionId,
 } from "../../definition/document.js";
 import type { WorkflowStepError } from "../../definition/item.js";
-import type { WorkflowGateResolutionId } from "../gate-resolution.js";
+import type { WorkflowApprovalPurpose, WorkflowGateResolutionId } from "../gate-resolution.js";
 import type { WorkflowRunId } from "../id.js";
 import type {
   WorkflowCost,
@@ -136,6 +136,10 @@ export type WorkflowPhaseSuspendedPayload =
        * Which execution of the node, increasing through the run.
        */
       executionIndex: number;
+      /**
+       * The action this step asks a person to approve.
+       */
+      approvalPurpose: WorkflowApprovalPurpose;
       /**
        * Never present: only an account wait names an account.
        */
@@ -577,7 +581,7 @@ export interface WorkflowStepCompletedPayload {
    */
   logRef: WorkflowPayloadRef;
   /**
-   * What it cost; absent where no provider was billed.
+   * The receipt at completion. Later prices appear on the step read.
    */
   cost?: WorkflowCost;
   /**

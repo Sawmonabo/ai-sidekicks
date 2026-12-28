@@ -6,6 +6,13 @@
 import type { EmptyPayload } from "../method-descriptor.js";
 import type { WorkflowNodeKindId } from "./definition/document.js";
 
+/** The kinds whose timeout ends a wait for a person. */
+export const WORKFLOW_PERSON_WAIT_KINDS = [
+  "human.approval",
+  "human.form",
+  "human.waitForChatReply",
+] as const;
+
 /** The name a person reads for each node kind the catalog ships, by the kind's key. */
 export const WORKFLOW_NODE_KIND_NAMES = {
   "agent.askQuestion": "Ask a question",
@@ -170,7 +177,9 @@ export type WorkflowParamType =
   | "mcpTool"
   | "callbackTool"
   | "session"
-  | "project";
+  | "project"
+  | "workflow"
+  | "subWorkflow";
 /**
  * A parameter's id, which a node's params are keyed by.
  */
@@ -387,6 +396,8 @@ export interface WorkflowKindMethodDescriptors {
     readonly method: "workflow.kind.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link WORKFLOW_KIND_METHOD_DESCRIPTORS}. */
@@ -403,5 +414,7 @@ export const WORKFLOW_KIND_METHOD_DESCRIPTORS: WorkflowKindMethodDescriptors =
       method: "workflow.kind.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

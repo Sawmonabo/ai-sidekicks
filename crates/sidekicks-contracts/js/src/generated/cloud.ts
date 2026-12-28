@@ -100,6 +100,10 @@ export type CloudWork =
        */
       environment: string;
       /**
+       * The selected native environment when the list supplied its id.
+       */
+      environmentId?: string;
+      /**
        * How many attempts it runs.
        */
       attempts: number;
@@ -137,6 +141,10 @@ export type CloudWork =
        * The environment it runs in.
        */
       environment: string;
+      /**
+       * The selected native environment when the list supplied its id.
+       */
+      environmentId?: string;
       /**
        * How many attempts it runs.
        */
@@ -186,6 +194,31 @@ export type CloudWork =
       url: string;
     };
 /**
+ * A cloud prompt belongs to its submitting session. Forks keep the prompt
+ * and its origin without the task id, account or permission to act on it.
+ */
+export type CloudTaskLink =
+  | {
+      /**
+       * The work.
+       */
+      taskId: CloudTaskId;
+      /**
+       * The account it runs under.
+       */
+      providerAccountId: ProviderAccountId;
+      /**
+       * What to follow until the task first appears. Sessions need no poll.
+       */
+      submission?: CloudTaskSubmission;
+    }
+  | {
+      /**
+       * The agent never received this prompt as a local message.
+       */
+      inheritedFromParent: true;
+    };
+/**
  * Which controls the composer shows for this provider's cloud.
  */
 export type CloudWorkKind = "task" | "session";
@@ -218,9 +251,9 @@ export type CloudTaskAvailability =
   | {
       state: "available";
       /**
-       * Which controls the composer offers.
+       * The selection to keep until the person cancels or sends.
        */
-      kind: CloudWorkKind;
+      target: CloudDestination;
     };
 /**
  * What bringing cloud work back did: for a task, what the apply reported; for a cloud session,
@@ -257,9 +290,37 @@ export interface CloudAccountNotEntitledDetails {
   provider: ProviderId;
 }
 /**
- * `cloud.task.start`: sends one message to the session's provider's cloud instead of to the
- * agent. `environment` and `attempts` belong to a task with attempts: the environment's label and
- * how many attempts to run.
+ * The destination offered when the person armed their next message.
+ */
+export interface CloudDestination {
+  /**
+   * Which cloud operation the person chose.
+   */
+  kind: CloudWorkKind;
+  /**
+   * The session's provider.
+   */
+  provider: ProviderId;
+  /**
+   * The account whose environments and cloud work the composer can use.
+   */
+  providerAccountId: ProviderAccountId;
+}
+/**
+ * A typed label or an environment from this account's task list.
+ */
+export interface CloudEnvironment {
+  /**
+   * The name the person sees.
+   */
+  label: string;
+  /**
+   * When present the command uses this id even if another environment has the same name.
+   */
+  id?: string;
+}
+/**
+ * `cloud.task.start` sends one message to the session's provider's cloud.
  */
 export interface CloudTaskStartRequest {
   /**
@@ -267,13 +328,21 @@ export interface CloudTaskStartRequest {
    */
   sessionId: SessionId;
   /**
+   * The selected session binding and operation.
+   */
+  target: CloudDestination;
+  /**
+   * Retries of the same send keep this key.
+   */
+  clientIdempotencyKey: string;
+  /**
    * The message.
    */
   prompt: NonBlankText;
   /**
-   * The environment's label.
+   * The chosen environment.
    */
-  environment?: string;
+  environment?: CloudEnvironment;
   /**
    * How many attempts to run.
    */
@@ -287,25 +356,6 @@ export interface CloudTaskStartResponse {
    * The new work.
    */
   taskId: CloudTaskId;
-}
-/**
- * The mark on a message sent to the provider's cloud, the one link between the message and its
- * work: the work it started and the start's one record of the account every later read and
- * bring-back of that work runs under.
- */
-export interface CloudTaskLink {
-  /**
-   * The work.
-   */
-  taskId: CloudTaskId;
-  /**
-   * The account it runs under.
-   */
-  providerAccountId: ProviderAccountId;
-  /**
-   * What to follow until a task first appears in its provider's list. Sessions need no poll.
-   */
-  submission?: CloudTaskSubmission;
 }
 /**
  * A submitted task's launch details, so polling can resume even before its first report.
@@ -324,22 +374,60 @@ export interface CloudTaskSubmission {
    */
   environment: string;
   /**
+   * The exact environment selected in the provider's list, absent for a typed label.
+   */
+  environmentId?: string;
+  /**
    * How many attempts were requested.
    */
   attempts: number;
+}
+/**
+ * Read only the environments of the selected account.
+ */
+export interface CloudEnvironmentListRequest {
+  /**
+   * The session that armed this message.
+   */
+  sessionId: SessionId;
+  /**
+   * The selected account and operation.
+   */
+  target: CloudDestination;
 }
 /**
  * The environment labels the composer offers.
  */
 export interface CloudEnvironmentListResponse {
   /**
-   * The label of the project's newest task, offered first, or `null` before its first.
+   * The last choice for this project and account, or `null` before its first.
    */
-  projectLabel: string | null;
+  projectEnvironment: CloudEnvironment | null;
   /**
-   * Every label this account's tasks already name, each once.
+   * The environments this account's tasks already name.
    */
-  labels: string[];
+  environments: CloudEnvironment[];
+}
+/**
+ * A stored report with the actions the submitting installation can perform now.
+ */
+export interface CloudTaskView {
+  /**
+   * History survives changes to the installed provider.
+   */
+  task: CloudWork;
+  /**
+   * Compare at the start of a bring-back, including after a release or Undo.
+   */
+  revision: string;
+  /**
+   * The provider can read the selected attempt.
+   */
+  canReadDiff: boolean;
+  /**
+   * The provider can bring this work back and no previous claim blocks it.
+   */
+  canBringBack: boolean;
 }
 /**
  * The session's whole set of cloud work, sent first on subscribing and again on each change, so a
@@ -353,7 +441,7 @@ export interface CloudTaskSubscribeFrame {
   /**
    * Its cloud work.
    */
-  tasks: CloudWork[];
+  tasks: CloudTaskView[];
 }
 /**
  * `cloud.task.read`: the cloud work to read.
@@ -379,6 +467,19 @@ export interface CloudTaskAttemptRequest {
   attempt?: number;
 }
 /**
+ * Bring back the exact report the person chose.
+ */
+export interface CloudTaskApplyRequest {
+  /**
+   * The selected task and attempt.
+   */
+  target: CloudTaskAttemptRequest;
+  /**
+   * The observed task revision.
+   */
+  revision: string;
+}
+/**
  * The attempt's diff as the provider prints it, for the review pane to show read-only.
  */
 export interface CloudTaskDiffReadResponse {
@@ -396,17 +497,78 @@ export interface CloudTaskDiffReadResponse {
   diff: string;
 }
 /**
- * A file checkpoint saved for a cloud task before Git changes the checkout.
+ * Exclusive claim on one ready attempt before any file is published.
  */
 export interface CloudTaskCheckpointedPayload {
   /**
-   * Which task is being brought back.
+   * The exact report reviewed before preparing the patch.
    */
-  taskId: CloudTaskId;
+  task: {
+    /**
+     * Always `task`.
+     */
+    kind: "task";
+    /**
+     * The task.
+     */
+    taskId: CloudTaskId;
+    /**
+     * The session that sent it.
+     */
+    sessionId: SessionId;
+    /**
+     * The provider whose cloud runs it.
+     */
+    provider: ProviderId;
+    /**
+     * Its address on the provider's site, as the start printed it.
+     */
+    url: string;
+    /**
+     * The environment it runs in.
+     */
+    environment: string;
+    /**
+     * The selected native environment when the list supplied its id.
+     */
+    environmentId?: string;
+    /**
+     * How many attempts it runs.
+     */
+    attempts: number;
+    /**
+     * The last bring-back of this task, or `null` before the first.
+     */
+    bringBack: CloudBringBack | null;
+    /**
+     * Its state.
+     */
+    state: CloudTaskState;
+  };
+  /**
+   * The first task read's revision, which an intervening Undo cannot restore.
+   */
+  revision: string;
+  /**
+   * Which attempt produced the patch.
+   */
+  attempt: number;
   /**
    * The checkpoint that can undo this application.
    */
   snapshotId: SnapshotId;
+  /**
+   * Checkout-relative paths in checkpoint version order.
+   */
+  plannedPaths: string[];
+  /**
+   * Paths the merge could not prepare.
+   */
+  skippedPaths: string[];
+  /**
+   * Prepared paths containing conflicts.
+   */
+  conflictingPaths: string[];
 }
 /**
  * The `cloud.task.updated` payload: cloud work was sent, its provider reported a new state, or it
@@ -418,6 +580,18 @@ export interface CloudTaskUpdatedPayload {
    * The work.
    */
   task: CloudWork;
+  /**
+   * The new local conversation, committed atomically with this successful pull.
+   */
+  importedSessionId?: SessionId;
+  /**
+   * The claim released after verifying that no file changed.
+   */
+  releasedSnapshotId?: SnapshotId;
+  /**
+   * The number of saved versions Undo must account for on an applied or partial result.
+   */
+  retainedFileCount?: number;
 }
 
 export {
@@ -437,36 +611,50 @@ export interface CloudMethodDescriptors {
     readonly method: "cloud.task.start";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "cloud.task.availability.read": {
     readonly method: "cloud.task.availability.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "cloud.environment.list": {
     readonly method: "cloud.environment.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "cloud.task.subscribe": {
     readonly method: "cloud.task.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "cloud.task.read": {
     readonly method: "cloud.task.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "cloud.task.diff.read": {
     readonly method: "cloud.task.diff.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "cloud.task.apply": {
     readonly method: "cloud.task.apply";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link CLOUD_METHOD_DESCRIPTORS}. */
@@ -480,7 +668,7 @@ export interface CloudMethodTypes {
     readonly result: CloudTaskAvailability;
   };
   readonly "cloud.environment.list": {
-    readonly params: SessionTargetRequest;
+    readonly params: CloudEnvironmentListRequest;
     readonly result: CloudEnvironmentListResponse;
   };
   readonly "cloud.task.subscribe": {
@@ -494,7 +682,7 @@ export interface CloudMethodTypes {
     readonly result: CloudTaskDiffReadResponse;
   };
   readonly "cloud.task.apply": {
-    readonly params: CloudTaskAttemptRequest;
+    readonly params: CloudTaskApplyRequest;
     readonly result: CloudTaskApplyResponse;
   };
 }
@@ -504,35 +692,49 @@ export const CLOUD_METHOD_DESCRIPTORS: CloudMethodDescriptors = /* @__PURE__ */ 
     method: "cloud.task.start",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "cloud.task.availability.read": /* @__PURE__ */ Object.freeze({
     method: "cloud.task.availability.read",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "cloud.environment.list": /* @__PURE__ */ Object.freeze({
     method: "cloud.environment.list",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "cloud.task.subscribe": /* @__PURE__ */ Object.freeze({
     method: "cloud.task.subscribe",
     procedureType: "subscription",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "cloud.task.read": /* @__PURE__ */ Object.freeze({
     method: "cloud.task.read",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "cloud.task.diff.read": /* @__PURE__ */ Object.freeze({
     method: "cloud.task.diff.read",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "cloud.task.apply": /* @__PURE__ */ Object.freeze({
     method: "cloud.task.apply",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
 });

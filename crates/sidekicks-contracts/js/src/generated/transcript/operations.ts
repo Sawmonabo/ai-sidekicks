@@ -3,6 +3,7 @@
 
 // The transcript reads: `transcript.read`, the reasoning read and the child-run expansion, each page held to the shared page budget; the run facts a window serves; and the reads of a row's large body and of a tool call's left-out patches.
 
+import type { CommandOutputId } from "../command.js";
 import type { HydratedContentUnavailableReason } from "../event/envelope.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { ProviderAccountId } from "../provider/account/record.js";
@@ -54,6 +55,28 @@ export type RunStateEventType =
   | "agent.run.interrupted"
   | "agent.run.stopped"
   | "agent.run.failed";
+/**
+ * A stored event or the output already published by one running command.
+ */
+export type TranscriptBodySource =
+  | {
+      kind: "stored";
+      /**
+       * Its event id.
+       */
+      rowId: string;
+    }
+  | {
+      kind: "runningCommand";
+      /**
+       * The occurrence in the session's current running set.
+       */
+      outputId: CommandOutputId;
+      /**
+       * The exclusive UTF-8 byte offset of the last output frame seen.
+       */
+      endOffset: number;
+    };
 /**
  * The row's body, one part at a time, or why it cannot be read. `contentLength` is echoed from the
  * stored event, so each part says how long the whole is. Each part fits one page; a body longer
@@ -435,8 +458,7 @@ export interface TranscriptRunFacts {
   foldedThroughSequence: number;
 }
 /**
- * The row whose large body, full output or hand-over brief a client opens. `rowId` is the id
- * of the event the row renders.
+ * A stored row's body or the output of a running command through one fixed point.
  */
 export interface TranscriptBodyReadRequest {
   /**
@@ -444,9 +466,9 @@ export interface TranscriptBodyReadRequest {
    */
   sessionId: SessionId;
   /**
-   * The row.
+   * The same source for every part of the read.
    */
-  rowId: string;
+  source: TranscriptBodySource;
   /**
    * Where the part starts: a UTF-8 byte offset into the body, on a character boundary and not
    * past its end; the body's start when absent.
@@ -479,6 +501,10 @@ export interface TranscriptPatchListRequest {
    * The tool call.
    */
   toolCallId: ToolCallId;
+  /**
+   * The original completion's event id. Without it, read the newest matching completion.
+   */
+  rowId?: string;
   /**
    * Where the part starts; the first file's start when absent.
    */
@@ -587,6 +613,7 @@ export {
   validateRunStateEventType,
   validateTranscriptBodyReadRequest,
   validateTranscriptBodyReadResponse,
+  validateTranscriptBodySource,
   validateTranscriptReadRequest,
   validateTranscriptReadResponse,
   validateTranscriptRunFacts,

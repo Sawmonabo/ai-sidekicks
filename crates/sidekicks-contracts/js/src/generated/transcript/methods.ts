@@ -24,36 +24,50 @@ export interface TranscriptMethodDescriptors {
     readonly method: "transcript.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "transcript.reasoning.read": {
     readonly method: "transcript.reasoning.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "transcript.childRun.expand": {
     readonly method: "transcript.childRun.expand";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "transcript.body.read": {
     readonly method: "transcript.body.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "transcript.patch.list": {
     readonly method: "transcript.patch.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "transcript.path.resolve": {
     readonly method: "transcript.path.resolve";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "transcript.search": {
     readonly method: "transcript.search";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link TRANSCRIPT_METHOD_DESCRIPTORS}. */
@@ -94,35 +108,49 @@ export const TRANSCRIPT_METHOD_DESCRIPTORS: TranscriptMethodDescriptors =
       method: "transcript.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "transcript.reasoning.read": /* @__PURE__ */ Object.freeze({
       method: "transcript.reasoning.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "transcript.childRun.expand": /* @__PURE__ */ Object.freeze({
       method: "transcript.childRun.expand",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "transcript.body.read": /* @__PURE__ */ Object.freeze({
       method: "transcript.body.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "transcript.patch.list": /* @__PURE__ */ Object.freeze({
       method: "transcript.patch.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "transcript.path.resolve": /* @__PURE__ */ Object.freeze({
       method: "transcript.path.resolve",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "transcript.search": /* @__PURE__ */ Object.freeze({
       method: "transcript.search",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

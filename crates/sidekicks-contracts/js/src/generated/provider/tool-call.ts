@@ -20,6 +20,10 @@ export type ToolCallActionKind =
   | "search"
   | "network"
   | "tool";
+/**
+ * Icon family for a daemon tool. This display hint never grants access to a tool.
+ */
+export type AppToolFamily = "session" | "browser" | "workflow";
 
 /**
  * What one tool call does and to what, read by its provider's driver from the call's own input:
@@ -44,9 +48,22 @@ export interface ToolCallAction {
    * A one-based column on that line.
    */
   column?: number;
+  /**
+   * The edited cell's own identifier, only when confirmed by the notebook result.
+   */
+  notebookCellId?: string;
+  /**
+   * The daemon tool's icon family, separate from its name and the provider's identifier.
+   */
+  appToolFamily?: AppToolFamily;
+  /**
+   * The provider identified an MCP invocation before its hook supplied the server.
+   */
+  mcpServerPending?: true;
 }
 
 export {
+  validateAppToolFamily,
   validateToolCallAction,
   validateToolCallActionKind,
   validateToolCallId,

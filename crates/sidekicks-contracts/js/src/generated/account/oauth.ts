@@ -6,7 +6,11 @@
 import type { MachineId } from "../machine/id.js";
 import type { ReleaseVersion } from "../release-manifest.js";
 import type { UserId } from "../session/id.js";
-import type { MachineAddedStatement, PasskeyPublicKey } from "../trust-statement.js";
+import type {
+  MachineAddedStatement,
+  PasskeyPublicKey,
+  TrustStatementHash,
+} from "../trust-statement.js";
 import type { Aaguid, AccessToken, AssertionResponse, RefreshToken } from "../webauthn/ceremony.js";
 import type { AccountSignInSource } from "./sign-in.js";
 
@@ -49,6 +53,7 @@ export type OAuthErrorDescription =
   | "clockSkewed"
   | "reusedSignIn"
   | "machineRemoved"
+  | "deviceRevoked"
   | "accountDeleted"
   | "unusedSignIn";
 
@@ -91,6 +96,15 @@ export interface OAuthPushedAuthorizationRequest {
    * alone names it.
    */
   dpop_jkt?: string;
+  /**
+   * Recover only an already confirmed link that followed this exact removed enrollment.
+   */
+  previous_enrollment?: TrustStatementHash;
+  /**
+   * Earlier candidates for a lost claim. Without a previous hash the first
+   * pair identifies the original peer enrollment and cannot take the grant.
+   */
+  earlier_proposals?: string;
   /**
    * The machine signing in.
    */
@@ -297,3 +311,10 @@ export interface OAuthErrorResponse {
    */
   error_description?: OAuthErrorDescription;
 }
+
+export {
+  validateOAuthErrorCode,
+  validateOAuthErrorDescription,
+  validateOAuthErrorResponse,
+  validateOAuthRefreshTokenResponse,
+} from "../checks/account/oauth.js";

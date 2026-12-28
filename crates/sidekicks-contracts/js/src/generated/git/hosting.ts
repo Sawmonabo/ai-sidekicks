@@ -5,24 +5,78 @@
 
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { GitObjectId } from "../repo/git-reads.js";
-import type { ReviewNoteId } from "../review-note.js";
+import type { ReviewNoteId, ReviewNoteVersion } from "../review-note.js";
 import type { SessionId } from "../session/id.js";
 import type { ChangeRequestNumber, HostHandle, HostingAddress } from "./shared.js";
 
 /** The longest host name DNS allows. */
 export const GIT_HOST_NAME_MAX_LEN = 253 as const;
 
+/** Only this refusal proves that a review has no publication record. */
+export const GIT_REVIEW_NOT_FOUND_CODE = "git.review.notFound" as const;
+
 /**
  * The hosting services served. A host is kept with the kind whose tool answered for it.
  */
 export type GitHostKind = "github" | "gitlab";
 /**
+ * How the host integrates the change.
+ */
+export type MergeMethod = "merge" | "squash" | "rebase" | "fastForward";
+/**
+ * A host requirement with its own explanation or matching detail in Review.
+ */
+export type MergeBlocker =
+  | "access"
+  | "draft"
+  | "queue"
+  | "conflicts"
+  | "requestedChanges"
+  | "approval"
+  | "behind"
+  | "branchRules"
+  | "evaluating"
+  | "merging"
+  | "preparingDiff"
+  | "mergeMethod"
+  | "pipelineRunning"
+  | "pipelineRequired"
+  | "discussions"
+  | "checks"
+  | "rebase"
+  | "dependency"
+  | "requirements";
+/**
+ * One expressly confirmed action. Canceling never submits a new merge.
+ */
+export type MergeAction =
+  | {
+      type: "merge";
+      /**
+       * The confirmed method.
+       */
+      method: MergeMethod;
+    }
+  | {
+      type: "enableAutoMerge";
+      /**
+       * The confirmed method.
+       */
+      method: MergeMethod;
+    }
+  | {
+      type: "cancelAutoMerge";
+      /**
+       * The pending method shown at confirmation.
+       */
+      method: MergeMethod;
+    };
+/**
  * Where a change request stands on its host.
  */
 export type ChangeRequestState = "open" | "merged" | "closed";
 /**
- * Whether the host can merge a change request. While the host is still working it out the member
- * is absent: an unsettled answer is never a conflict and never an error.
+ * The host's conflict assessment against the base branch. Only `MergeOptions` grants actions.
  */
 export type ChangeRequestMergeability = "mergeable" | "conflicting";
 /**
@@ -104,6 +158,52 @@ export type ChangeRequestFrame =
       lastReadFailedAt?: WireInstant;
     };
 
+/**
+ * A single request on a specific host and repository, independent of its current head.
+ */
+export interface ChangeRequestIdentity {
+  /**
+   * The service that owns the request.
+   */
+  hostKind: GitHostKind;
+  /**
+   * The canonical request page, including host and repository.
+   */
+  url: HostingAddress;
+  /**
+   * The number in this repository.
+   */
+  number: ChangeRequestNumber;
+}
+/**
+ * Available methods and pending host state. An empty list grants no action.
+ */
+export interface MergeOptions {
+  /**
+   * Methods available now.
+   */
+  methods: MergeMethod[];
+  /**
+   * Methods available through the host's auto-merge.
+   */
+  autoMethods: MergeMethod[];
+  /**
+   * Whether auto-merge is already enabled.
+   */
+  autoMerge: boolean;
+  /**
+   * The pending method, when the host reports one.
+   */
+  autoMethod?: MergeMethod;
+  /**
+   * Whether this account can withdraw the pending auto-merge.
+   */
+  canCancel: boolean;
+  /**
+   * Outstanding host requirements.
+   */
+  blockers: MergeBlocker[];
+}
 /**
  * The details of a `git.host.invalid` refusal.
  */
@@ -202,7 +302,7 @@ export interface ChangeRequestSummary {
    */
   isDraft: boolean;
   /**
-   * Whether the host can merge it; absent while the host works it out.
+   * Conflict status, absent while the host works it out.
    */
   mergeable?: ChangeRequestMergeability;
   /**
@@ -215,7 +315,7 @@ export interface ChangeRequestSummary {
   url?: HostingAddress;
 }
 /**
- * `git.changeRequest.subscribe`: the session's branch and the depth to read at.
+ * Read the current branch or one explicitly selected request at the given depth.
  */
 export interface GitChangeRequestSubscribeRequest {
   /**
@@ -226,6 +326,10 @@ export interface GitChangeRequestSubscribeRequest {
    * The depth.
    */
   depth: ChangeRequestReadDepth;
+  /**
+   * The selected request. Omit for current-branch discovery.
+   */
+  request?: ChangeRequestIdentity;
 }
 /**
  * One comment in a review thread; the first is the note that opened it.
@@ -239,6 +343,10 @@ export interface ReviewThreadComment {
    * Its author.
    */
   author: string;
+  /**
+   * The host identifies a human author other than the signed-in account.
+   */
+  canWake: boolean;
   /**
    * Its text.
    */
@@ -333,7 +441,7 @@ export interface ChangeRequestDetail {
    */
   isDraft: boolean;
   /**
-   * Whether the host can merge it; absent while the host works it out.
+   * Conflict status, absent while the host works it out.
    */
   mergeable?: ChangeRequestMergeability;
   /**
@@ -349,6 +457,18 @@ export interface ChangeRequestDetail {
    */
   reviewContext: ReviewContext;
   /**
+   * The title on the hosting service.
+   */
+  title: string;
+  /**
+   * The host and path of the source repository, absent for an unavailable fork.
+   */
+  headRepository?: string;
+  /**
+   * The source branch, paired with the target in the review context.
+   */
+  headBranch: string;
+  /**
    * The author on the hosting service.
    */
   author: string;
@@ -356,6 +476,18 @@ export interface ChangeRequestDetail {
    * Whether the person wrote it.
    */
   viewerIsAuthor: boolean;
+  /**
+   * The account reading this request, for distinguishing its own comments.
+   */
+  viewerLogin: string;
+  /**
+   * Standalone discussion comments and review summaries.
+   */
+  comments: ReviewThreadComment[];
+  /**
+   * What this account can do at the reviewed head.
+   */
+  merge: MergeOptions;
   /**
    * Its description.
    */
@@ -460,8 +592,7 @@ export interface ReviewContext {
   baseCommitId?: GitObjectId;
 }
 /**
- * `git.review.submit`. The notes are the session's held notes, read from the daemon's own
- * store, so no note text crosses the wire; `body` is the verdict's one free-standing summary.
+ * `git.review.submit`. The daemon matches the selected versions under the session lock.
  */
 export interface GitReviewSubmitRequest {
   /**
@@ -484,6 +615,10 @@ export interface GitReviewSubmitRequest {
    * The request and account the person saw.
    */
   reviewContext: ReviewContext;
+  /**
+   * The exact drafts shown at submission. Later edits need a new confirmation.
+   */
+  notes: ReviewNoteVersion[];
   /**
    * Resending this key returns the original result, even after a disconnect.
    */
@@ -606,6 +741,10 @@ export interface GitReviewThreadResolveRequest {
    */
   requestUrl: HostingAddress;
   /**
+   * The viewer and immutable request the person saw.
+   */
+  reviewContext: ReviewContext;
+  /**
    * The thread.
    */
   threadId: HostHandle;
@@ -640,9 +779,17 @@ export interface GitReviewThreadReplyRequest {
    */
   requestUrl: HostingAddress;
   /**
+   * The viewer and immutable request the person saw.
+   */
+  reviewContext: ReviewContext;
+  /**
    * The thread.
    */
   threadId: HostHandle;
+  /**
+   * The last comment visible when this reply was first sent.
+   */
+  afterCommentId: HostHandle;
   /**
    * The reply.
    */
@@ -678,6 +825,14 @@ export interface GitCheckLogReadRequest {
    */
   requestUrl: HostingAddress;
   /**
+   * The head whose failing checks were shown.
+   */
+  headCommitId: GitObjectId;
+  /**
+   * The account and permanent request identity that supplied the check.
+   */
+  reviewContext: ReviewContext;
+  /**
    * The check.
    */
   checkId: HostHandle;
@@ -706,4 +861,8 @@ export interface GitCheckLogReadResponse {
   runUrl?: HostingAddress;
 }
 
-export { validateGitHostKind, validateReviewSubmitVerdict } from "../checks/git/hosting.js";
+export {
+  validateChangeRequestIdentity,
+  validateGitHostKind,
+  validateReviewSubmitVerdict,
+} from "../checks/git/hosting.js";

@@ -130,6 +130,8 @@ export interface HighlightMethodDescriptors {
     readonly method: "highlight.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link HIGHLIGHT_METHOD_DESCRIPTORS}. */
@@ -146,5 +148,7 @@ export const HIGHLIGHT_METHOD_DESCRIPTORS: HighlightMethodDescriptors =
       method: "highlight.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

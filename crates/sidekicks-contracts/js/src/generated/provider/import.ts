@@ -204,21 +204,29 @@ export interface SessionImportMethodDescriptors {
     readonly method: "session.import.preview";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.import.start": {
     readonly method: "session.import.start";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.import.subscribe": {
     readonly method: "session.import.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.import.stop": {
     readonly method: "session.import.stop";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link SESSION_IMPORT_METHOD_DESCRIPTORS}. */
@@ -248,20 +256,28 @@ export const SESSION_IMPORT_METHOD_DESCRIPTORS: SessionImportMethodDescriptors =
       method: "session.import.preview",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.import.start": /* @__PURE__ */ Object.freeze({
       method: "session.import.start",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.import.subscribe": /* @__PURE__ */ Object.freeze({
       method: "session.import.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.import.stop": /* @__PURE__ */ Object.freeze({
       method: "session.import.stop",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

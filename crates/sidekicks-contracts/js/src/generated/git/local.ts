@@ -1,11 +1,23 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// What local git answers: a branch's ship facts, the review pane's diff, the ship acts with their preview and progress, Generate, and the git.settled payload.
+// Local Git facts, Review, ship actions, Generate and git.settled.
 
-import type { AgentId } from "../agent/definition.js";
+import type { AgentAccentHue, AgentDefinitionId, AgentId } from "../agent/definition.js";
+import type { ChildHandle } from "../agent/tree.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
-import type { GitObjectId } from "../repo/git-reads.js";
+import type { SubscriptionId } from "../jsonrpc/streaming.js";
+import type { ProviderId } from "../provider/id.js";
+import type { Sha256Hex } from "../release-manifest.js";
+import type {
+  GitDiffRange,
+  GitObjectId,
+  ProjectFileGap,
+  ReviewCheckout,
+  ReviewComparisonTag,
+  ReviewFileOffer,
+} from "../repo/git-reads.js";
+import type { ReviewBranch } from "../review-note.js";
 import type { RunId } from "../run/id.js";
 import type { SessionId } from "../session/id.js";
 import type { WorkflowNodeId } from "../workflow/definition/document.js";
@@ -14,8 +26,14 @@ import type { WorkflowRunEpoch, WorkflowRunPauseNumber } from "../workflow/run/s
 import type { ChangeRequestSummary, GitHostKind, ReviewSubmitVerdict } from "./hosting.js";
 import type { ChangeRequestNumber, GitShortObjectId, HostingAddress } from "./shared.js";
 
+/** Maximum checkpoints read into one active band at a time. */
+export const DIFF_BAND_BLOCKS = 128 as const;
+
+/** File metadata read together for a viewport. The byte limit can shorten the page. */
+export const DIFF_FILE_GROUP = 64 as const;
+
 /**
- * The id of one running or finished git act, which the daemon mints.
+ * One press, identified before submission so the same progress can be read on reconnect.
  */
 export type GitActId = string & { readonly __brand: "GitActId" };
 /**
@@ -61,7 +79,7 @@ export type WorkflowRunSnapshotPoint =
       epoch: WorkflowRunEpoch;
     };
 /**
- * `git.diff.read`, one arm per comparison.
+ * `git.diff.subscribe`, one arm per comparison.
  */
 export type GitDiffReadRequest =
   | {
@@ -70,6 +88,10 @@ export type GitDiffReadRequest =
        * The session.
        */
       sessionId: SessionId;
+      /**
+       * When navigating from a checked path, require its original checkout.
+       */
+      checkout?: ReviewCheckout;
     }
   | {
       scope: "branch";
@@ -81,6 +103,10 @@ export type GitDiffReadRequest =
        * The base.
        */
       base?: string;
+      /**
+       * An exact pair instead of one commit.
+       */
+      range?: GitDiffRange;
       /**
        * One commit of the branch.
        */
@@ -96,6 +122,14 @@ export type GitDiffReadRequest =
        * The change request.
        */
       changeRequestNumber: ChangeRequestNumber;
+      /**
+       * The selected repository and request, even if the branch changes.
+       */
+      requestUrl: HostingAddress;
+      /**
+       * An exact pair from this request instead of one commit.
+       */
+      range?: GitDiffRange;
       /**
        * One commit of the request.
        */
@@ -137,10 +171,6 @@ export type DiffFile =
        */
       path: string;
       /**
-       * An editor target on the session's disk, only for a present checkout file.
-       */
-      openPath?: string;
-      /**
        * Whether its mode changed.
        */
       modeChanged?: boolean;
@@ -161,10 +191,17 @@ export type DiffFile =
        */
       deletions: number;
       /**
-       * The unified patch, absent when `binary` or `unreadable` says why no lines are
-       * shown.
+       * Size of the selected unified patch, absent for binary or unreadable files.
        */
-      patch?: string;
+      patchBytes?: number;
+      /**
+       * Digest of the original bytes, including headers and newline markers.
+       */
+      patchDigest?: Sha256Hex;
+      /**
+       * The pinned source of unchanged lines in this file.
+       */
+      gap?: ProjectFileGap;
       /**
        * The blob before.
        */
@@ -194,10 +231,6 @@ export type DiffFile =
        */
       path: string;
       /**
-       * An editor target on the session's disk, only for a present checkout file.
-       */
-      openPath?: string;
-      /**
        * Whether its mode changed.
        */
       modeChanged?: boolean;
@@ -218,10 +251,17 @@ export type DiffFile =
        */
       deletions: number;
       /**
-       * The unified patch, absent when `binary` or `unreadable` says why no lines are
-       * shown.
+       * Size of the selected unified patch, absent for binary or unreadable files.
        */
-      patch?: string;
+      patchBytes?: number;
+      /**
+       * Digest of the original bytes, including headers and newline markers.
+       */
+      patchDigest?: Sha256Hex;
+      /**
+       * The pinned source of unchanged lines in this file.
+       */
+      gap?: ProjectFileGap;
       /**
        * The blob before.
        */
@@ -251,10 +291,6 @@ export type DiffFile =
        */
       path: string;
       /**
-       * An editor target on the session's disk, only for a present checkout file.
-       */
-      openPath?: string;
-      /**
        * Whether its mode changed.
        */
       modeChanged?: boolean;
@@ -275,10 +311,17 @@ export type DiffFile =
        */
       deletions: number;
       /**
-       * The unified patch, absent when `binary` or `unreadable` says why no lines are
-       * shown.
+       * Size of the selected unified patch, absent for binary or unreadable files.
        */
-      patch?: string;
+      patchBytes?: number;
+      /**
+       * Digest of the original bytes, including headers and newline markers.
+       */
+      patchDigest?: Sha256Hex;
+      /**
+       * The pinned source of unchanged lines in this file.
+       */
+      gap?: ProjectFileGap;
       /**
        * The blob before.
        */
@@ -308,10 +351,6 @@ export type DiffFile =
        */
       path: string;
       /**
-       * An editor target on the session's disk, only for a present checkout file.
-       */
-      openPath?: string;
-      /**
        * Whether its mode changed.
        */
       modeChanged?: boolean;
@@ -332,10 +371,17 @@ export type DiffFile =
        */
       deletions: number;
       /**
-       * The unified patch, absent when `binary` or `unreadable` says why no lines are
-       * shown.
+       * Size of the selected unified patch, absent for binary or unreadable files.
        */
-      patch?: string;
+      patchBytes?: number;
+      /**
+       * Digest of the original bytes, including headers and newline markers.
+       */
+      patchDigest?: Sha256Hex;
+      /**
+       * The pinned source of unchanged lines in this file.
+       */
+      gap?: ProjectFileGap;
       /**
        * The blob before.
        */
@@ -353,6 +399,233 @@ export type DiffFile =
        * the checkout by anyone else.
        */
       step?: DiffFileStep;
+    };
+/**
+ * A commit trailer resolved to a run in this repository's mount lineage.
+ */
+export type DiffCommitAgent =
+  | {
+      kind: "run";
+      /**
+       * The agent.
+       */
+      agentId: AgentId;
+      /**
+       * Its name.
+       */
+      name: string;
+      /**
+       * The saved definition it started from, where present.
+       */
+      definitionId?: AgentDefinitionId;
+      /**
+       * The hue chosen by that definition when the agent joined its session.
+       */
+      accentHue?: AgentAccentHue;
+    }
+  | {
+      kind: "providerChild";
+      /**
+       * The provider that started the helper.
+       */
+      providerName: ProviderId;
+      /**
+       * The role the helper started in, where its provider reported one.
+       */
+      name?: string;
+      /**
+       * Only the reviewing session can use its own helper's handle.
+       */
+      childHandle?: ChildHandle;
+    };
+/**
+ * A zero-based address in the selected comparison.
+ */
+export type GitDiffWindow =
+  | {
+      kind: "files";
+      /**
+       * Index of the first file.
+       */
+      start: number;
+      /**
+       * Requested number of consecutive files.
+       */
+      count: number;
+    }
+  | {
+      kind: "find";
+      /**
+       * The literal destination or deleted path.
+       */
+      path: string;
+    }
+  | {
+      kind: "editor";
+      /**
+       * Index of the selected file.
+       */
+      file: number;
+    }
+  | {
+      kind: "picture";
+      /**
+       * The immutable file ordinal.
+       */
+      file: number;
+      /**
+       * The original when true, the replacement otherwise.
+       */
+      before: boolean;
+      /**
+       * Remaining preview budget for encoded bytes and decoded pixels.
+       */
+      budget: number;
+      /**
+       * Byte offset on this side.
+       */
+      offset: number;
+    }
+  | {
+      kind: "commits";
+      /**
+       * Index of the first commit.
+       */
+      start: number;
+    }
+  | {
+      kind: "commitSubject";
+      /**
+       * Index of the selected commit.
+       */
+      commit: number;
+      /**
+       * Byte offset in its subject.
+       */
+      offset: number;
+      /**
+       * Requested bytes, also bounded by the page budget.
+       */
+      length: number;
+    }
+  | {
+      kind: "layout";
+      /**
+       * Global ordinal of the first band.
+       */
+      start: number;
+    }
+  | {
+      kind: "blocks";
+      /**
+       * Global ordinal of the first block.
+       */
+      start: number;
+      /**
+       * Requested number of consecutive blocks.
+       */
+      count: number;
+    }
+  | {
+      kind: "patch";
+      /**
+       * Index of the file.
+       */
+      file: number;
+      /**
+       * Byte offset within the complete unified patch for this file.
+       */
+      offset: number;
+      /**
+       * Maximum number of bytes to return, also limited by the page budget.
+       */
+      length: number;
+    };
+/**
+ * Advance by the returned entry or byte count, up to the selected total.
+ */
+export type GitDiffPageResponse =
+  | {
+      kind: "files";
+      /**
+       * Changed paths and their pinned sources.
+       */
+      files: DiffCatalogFile[];
+    }
+  | {
+      kind: "find";
+      /**
+       * Zero-based file ordinal when present.
+       */
+      file?: number;
+    }
+  | {
+      kind: "editor";
+      /**
+       * The selected checkout.
+       */
+      checkout: ReviewCheckout;
+      /**
+       * Editor target for the selected file.
+       */
+      openFile: ReviewFileOffer;
+    }
+  | {
+      kind: "picture";
+      /**
+       * Cost of the complete side, including its decoded pixels.
+       */
+      cost: number;
+      /**
+       * Total bytes of this side.
+       */
+      size: number;
+      /**
+       * The next bytes in order.
+       */
+      data: Uint8Array;
+    }
+  | {
+      kind: "pictureTooLarge";
+    }
+  | {
+      kind: "commits";
+      /**
+       * Commit headers.
+       */
+      commits: DiffCommit[];
+      /**
+       * Total byte length if only a prefix of the final subject fit.
+       */
+      subjectBytes?: number;
+    }
+  | {
+      kind: "commitSubject";
+      /**
+       * Unmodified subject bytes.
+       */
+      data: Uint8Array;
+    }
+  | {
+      kind: "layout";
+      /**
+       * Consecutive summaries in file order.
+       */
+      bands: DiffBand[];
+    }
+  | {
+      kind: "blocks";
+      /**
+       * Checkpoints in Git order.
+       */
+      blocks: DiffBlock[];
+    }
+  | {
+      kind: "patch";
+      /**
+       * Unmodified bytes at the requested offset.
+       */
+      data: Uint8Array;
     };
 /**
  * `git.action.preview`: one ship act with the values of its form. The preview and the
@@ -412,7 +685,11 @@ export type GitActionExecuteRequest =
        */
       formValues: CommitFormValues;
       /**
-       * Pins the preview's checkout, tip and arguments across the confirmation.
+       * The caller's id for this press, including a new id for an explicit retry.
+       */
+      actId: GitActId;
+      /**
+       * Pins the preview's checkout, tip, index and arguments across the confirmation.
        */
       previewKey: string;
       /**
@@ -427,7 +704,11 @@ export type GitActionExecuteRequest =
        */
       sessionId: SessionId;
       /**
-       * Pins the preview's checkout, tip and arguments across the confirmation.
+       * The caller's id for this press, including a new id for an explicit retry.
+       */
+      actId: GitActId;
+      /**
+       * Pins the preview's checkout, tip, index and arguments across the confirmation.
        */
       previewKey: string;
       /**
@@ -442,7 +723,11 @@ export type GitActionExecuteRequest =
        */
       sessionId: SessionId;
       /**
-       * Pins the preview's checkout, tip and arguments across the confirmation.
+       * The caller's id for this press, including a new id for an explicit retry.
+       */
+      actId: GitActId;
+      /**
+       * Pins the preview's checkout, tip, index and arguments across the confirmation.
        */
       previewKey: string;
       /**
@@ -461,7 +746,11 @@ export type GitActionExecuteRequest =
        */
       formValues: ChangeRequestFormValues;
       /**
-       * Pins the preview's checkout, tip and arguments across the confirmation.
+       * The caller's id for this press, including a new id for an explicit retry.
+       */
+      actId: GitActId;
+      /**
+       * Pins the preview's checkout, tip, index and arguments across the confirmation.
        */
       previewKey: string;
       /**
@@ -470,9 +759,8 @@ export type GitActionExecuteRequest =
       retryFromCommand?: GitActRetryPoint;
     };
 /**
- * The `git.settled` payload: one record per act that left or changed the session's branch, so its
- * conversation row survives a reload. `runId` marks an agent's commit (from its run trailer) or
- * opened request; a push carries none, because its row names the act and not the actor.
+ * A completed Git action in the conversation. The run identifies an agent's commit or
+ * opened request. A push names only the action.
  */
 export type GitSettledPayload =
   | {
@@ -576,6 +864,10 @@ export type GitSettledPayload =
        * The change request.
        */
       requestNumber: ChangeRequestNumber;
+      /**
+       * The canonical request page when the review recorded its repository.
+       */
+      requestUrl?: HostingAddress;
       /**
        * The verdict.
        */
@@ -703,20 +995,7 @@ export interface DiffFileStep {
   nodeName: string;
 }
 /**
- * The agent whose run made a commit, read from the commit's run trailer.
- */
-export interface DiffCommitAgent {
-  /**
-   * The agent.
-   */
-  agentId: AgentId;
-  /**
-   * Its name.
-   */
-  name: string;
-}
-/**
- * One commit on the branch comparison; a commit without an agent is the person's.
+ * A branch comparison commit. Commits without a resolved maker carry no mark.
  */
 export interface DiffCommit {
   /**
@@ -741,10 +1020,27 @@ export interface DiffCommit {
   agent?: DiffCommitAgent;
 }
 /**
- * The `git.diff.read` result, always the whole diff: the daemon never cuts a patch at a size.
+ * The selected comparison. Its subscription holds every file until cancellation.
  * `head` and `base` name the two ends. Branch and change request comparisons include commits.
  */
-export interface GitDiffReadResponse {
+export interface GitDiffFrame {
+  /**
+   * Ordered file, patch and commit identity for reconnecting a checkout comparison. Workflow
+   * snapshots have immutable endpoints and omit this digest.
+   */
+  contentDigest?: Sha256Hex;
+  /**
+   * Proof for a note in this exact comparison. Workflow snapshots do not offer notes.
+   */
+  comparisonTag?: ReviewComparisonTag;
+  /**
+   * The checkout that supplied the comparison, absent for workflow snapshots.
+   */
+  checkout?: ReviewCheckout;
+  /**
+   * The original branch and hosted remote for publishing a branch draft.
+   */
+  reviewBranch?: ReviewBranch;
   /**
    * The head end.
    */
@@ -766,17 +1062,195 @@ export interface GitDiffReadResponse {
    */
   base: string;
   /**
-   * The actual merge base or the selected commit's first parent.
+   * The exact base commit or tree used for this project comparison.
    */
   baseCommitId?: GitObjectId;
   /**
-   * The changed files.
+   * Number of changed files.
    */
-  files: DiffFile[];
+  fileCount: number;
   /**
-   * The branch's commits.
+   * Layout bands across all files, including closed ones.
    */
-  commits?: DiffCommit[];
+  bandCount: number;
+  /**
+   * Lines added in this selection.
+   */
+  additions: number;
+  /**
+   * Lines deleted in this selection.
+   */
+  deletions: number;
+  /**
+   * Number of commits on a branch or change request.
+   */
+  commitCount?: number;
+}
+/**
+ * A single path and its half-open layout span. Opening is a separate, checked action.
+ */
+export interface DiffCatalogFile {
+  /**
+   * The selected file without any absolute checkout path.
+   */
+  file: DiffFile;
+  /**
+   * Whether this file has a checked editor target.
+   */
+  editor: boolean;
+  /**
+   * Whether this row offers a picture read. The actual format is checked on open.
+   */
+  picture: boolean;
+  /**
+   * First global band ordinal.
+   */
+  firstBand: number;
+  /**
+   * Number of consecutive bands, zero for a file without a text layout.
+   */
+  bandCount: number;
+}
+/**
+ * Coordinates needed to skip a group of complete hunks or a run inside
+ * a larger hunk without reading the individual checkpoints.
+ */
+export interface DiffBand {
+  /**
+   * Zero-based file ordinal.
+   */
+  file: number;
+  /**
+   * First global checkpoint ordinal.
+   */
+  start: number;
+  /**
+   * Number of checkpoints. A single long line can span multiple pages.
+   */
+  count: number;
+  /**
+   * Original zero-based hunk number in the file.
+   */
+  hunk: number;
+  /**
+   * Number of distinct hunks.
+   */
+  hunks: number;
+  /**
+   * Number of gaps between these hunks, excluding any preceding gap.
+   */
+  gaps: number;
+  /**
+   * Original side cursor before this range.
+   */
+  oldStart: number;
+  /**
+   * Exclusive original side cursor.
+   */
+  oldEnd: number;
+  /**
+   * New side cursor before this range.
+   */
+  newStart: number;
+  /**
+   * Exclusive new side cursor.
+   */
+  newEnd: number;
+  /**
+   * Unified body rows, excluding continuations and gaps.
+   */
+  unified: number;
+  /**
+   * Paired body rows before continuations and cross-band replacements.
+   */
+  split: number;
+  /**
+   * Fragment counts for a run of long lines. Empty for ordinary blocks.
+   */
+  pieces: number[];
+  /**
+   * The new side identifies generated code.
+   */
+  generated: boolean;
+  /**
+   * The final body line has no terminating newline.
+   */
+  unterminated: boolean;
+}
+/**
+ * A bounded slice of one hunk, in patch order. Adjacent deletion and insertion
+ * groups can occupy several slices. A continued line repeats its coordinates.
+ */
+export interface DiffBlock {
+  /**
+   * Ordinal in the selection.
+   */
+  file: number;
+  /**
+   * Start in the file's unified patch.
+   */
+  offset: number;
+  /**
+   * Bytes of complete prefixed lines or one piece of unprefixed text.
+   */
+  length: number;
+  /**
+   * First old-side cursor, also for a pure insertion.
+   */
+  oldStart: number;
+  /**
+   * First new-side cursor, also for a pure removal.
+   */
+  newStart: number;
+  /**
+   * Number of old-side lines.
+   */
+  oldLines: number;
+  /**
+   * Number of new-side lines.
+   */
+  newLines: number;
+  /**
+   * Body rows before pairing or continuing long lines.
+   */
+  lines: number;
+  /**
+   * Rows after pairing within this block.
+   */
+  split: number;
+  /**
+   * Starts a real hunk, possibly after skipped context.
+   */
+  hunk: boolean;
+  /**
+   * The opening lines identify generated code.
+   */
+  generated: boolean;
+  /**
+   * The last line is marked as lacking its terminating newline.
+   */
+  unterminated: boolean;
+  /**
+   * For a piece, its UTF-16 offset in the logical line, starting at zero.
+   */
+  column?: number;
+}
+/**
+ * A page belongs to the connection and session which selected the comparison.
+ */
+export interface GitDiffPageRequest {
+  /**
+   * Session that admitted the read.
+   */
+  sessionId: SessionId;
+  /**
+   * Live subscription that owns the selected bytes.
+   */
+  subscriptionId: SubscriptionId;
+  /**
+   * Where to start.
+   */
+  window: GitDiffWindow;
 }
 /**
  * Selects whether the checkout's totals should carry a line for each changed file.
@@ -824,6 +1298,10 @@ export interface GitDiffSummaryResponse {
    * Changed files, including binary and unreadable files.
    */
   files: number;
+  /**
+   * The checkout to require when selecting one of the requested paths.
+   */
+  checkout?: ReviewCheckout;
   /**
    * The changed paths when requested.
    */
@@ -922,6 +1400,10 @@ export interface GitActionExecuteResponse {
  */
 export interface GitActionSubscribeRequest {
   /**
+   * The session that accepted the act.
+   */
+  sessionId: SessionId;
+  /**
    * The act.
    */
   actId: GitActId;
@@ -931,13 +1413,9 @@ export interface GitActionSubscribeRequest {
  */
 export interface GitActCommand {
   /**
-   * Its place, from 0.
+   * Its place in the exact preview, from 0. The pane keeps those labels.
    */
   index: number;
-  /**
-   * The command.
-   */
-  text: string;
   /**
    * Where it stands.
    */
@@ -1016,4 +1494,4 @@ export interface GitChangeRequestTextGenerateResponse {
   unreadPaths: string[];
 }
 
-export { validateGitSettledPayload } from "../checks/git/local.js";
+export { validateGitActId, validateGitSettledPayload } from "../checks/git/local.js";

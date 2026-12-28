@@ -8,6 +8,12 @@ import type { DeviceId } from "../trust-statement.js";
 /** The JSON-RPC method name of the negotiation handshake. */
 export const CONNECTION_INITIALIZE_METHOD = "connection.initialize" as const;
 
+/** How long a connecting client waits for the service's handshake reply. */
+export const HANDSHAKE_DEADLINE_MS = 10000 as const;
+
+/** The window to reopen a lost link for pending calls. */
+export const LINK_REOPEN_WINDOW_MS = 120000 as const;
+
 /** The longest a free-form negotiation string (`clientId`, a capability tag) may be. */
 export const NEGOTIATION_FIELD_MAX_LEN = 256 as const;
 
@@ -71,8 +77,8 @@ export type NegotiationIncompatibleReason =
 
 /**
  * The `connection.initialize` request, the first call on a connection: the client's preferred
- * version, its full supported set (by default `[protocolVersion]`), and the daemon's session token
- * read from its token file.
+ * version, its full supported set (by default `[protocolVersion]`) and the session token
+ * when local admission requires one.
  */
 export interface ConnectionInitializeRequest {
   /**
@@ -91,8 +97,8 @@ export interface ConnectionInitializeRequest {
    */
   clientId?: string;
   /**
-   * The session token the daemon wrote to its token file at this start; its absence is
-   * answered as a wrong one, `auth.token.invalid`.
+   * Local clients present the token for this daemon start unless admitted by signature.
+   * An authenticated remote channel must omit it. A violation returns `auth.token.invalid`.
    */
   sessionToken?: string;
   /**
@@ -137,3 +143,9 @@ export interface ConnectionInitializeResponse {
    */
   daemonSupportedProtocols?: ProtocolVersion[];
 }
+
+export {
+  validateConnectionInitializeResponse,
+  validateNegotiationIncompatibleReason,
+  validateProtocolVersion,
+} from "../checks/jsonrpc/negotiation.js";

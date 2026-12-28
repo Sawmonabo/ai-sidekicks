@@ -73,6 +73,20 @@ export type RepoMountHealth =
        */
       checkedAt: WireInstant;
     };
+/**
+ * The folder the session entered after a requested move.
+ */
+export type WorkspaceDestination =
+  | {
+      kind: "repoRoot";
+    }
+  | {
+      kind: "worktree";
+      /**
+       * The folder name at the time of the move.
+       */
+      name: string;
+    };
 
 /**
  * The `repoMount.health.changed` payload after a re-probe changed the verdict or a re-attach
@@ -123,6 +137,10 @@ export interface WorkspaceLifecyclePayload {
    * The envelope's actor, repeated; a system event sends `null` or leaves it out.
    */
   actor?: string | null;
+  /**
+   * Only on `workspace.prepared` when a requested move took effect.
+   */
+  movedTo?: WorkspaceDestination;
 }
 
 export {
@@ -130,6 +148,7 @@ export {
   validateRepoMountHealth,
   validateRepoMountHealthChangedPayload,
   validateRepoMountId,
+  validateWorkspaceDestination,
   validateWorkspaceId,
   validateWorkspaceLifecyclePayload,
   validateWorkspaceState,

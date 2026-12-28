@@ -7,7 +7,7 @@ import type { PendingReview } from "./git/hosting.js";
 import type { HostingAddress } from "./git/shared.js";
 import type { WireInstant } from "./internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse } from "./jsonrpc/streaming.js";
-import type { GitObjectId } from "./repo/git-reads.js";
+import type { GitObjectId, ReviewCheckout, ReviewComparisonTag } from "./repo/git-reads.js";
 import type { SessionId } from "./session/id.js";
 
 /**
@@ -32,13 +32,17 @@ export type ReviewNoteComparison =
        */
       scope: ReviewNoteScope;
       /**
-       * The comparison's base.
+       * The exact commit or tree that supplied the comparison's original side.
        */
-      base: string;
+      base: GitObjectId;
       /**
        * The head commit.
        */
       headCommitId: GitObjectId;
+      /**
+       * Present only on a local branch with a verified hosted remote.
+       */
+      branch?: ReviewBranch;
       /**
        * The hosting address the displayed request was read from.
        */
@@ -54,19 +58,32 @@ export type ReviewNoteComparison =
        */
       scope: ReviewNoteScope;
       /**
-       * The comparison's base.
+       * The exact commit or tree that supplied the comparison's original side.
        */
-      base: string;
+      base: GitObjectId;
       /**
-       * The working tree's blob.
+       * The working tree's blob, absent only for a deletion.
        */
-      workingTreeBlobId: GitObjectId;
+      workingTreeBlobId?: GitObjectId;
       /**
        * The pull request, in that scope.
        */
       requestNumber?: number;
     };
 
+/**
+ * The checkout branch and preferred host repository that supplied a branch draft.
+ */
+export interface ReviewBranch {
+  /**
+   * The canonical host and repository path.
+   */
+  repository: string;
+  /**
+   * The branch name as Git reported it.
+   */
+  name: string;
+}
 /**
  * One held note as the daemon holds it: where it sits, a one-line quote of its line, the
  * person's words, whether its line still exists in the diff, and when it was made and last
@@ -155,6 +172,14 @@ export interface SessionReviewNoteAddRequest {
    */
   sessionId: SessionId;
   /**
+   * The checkout that supplied the patch.
+   */
+  checkout: ReviewCheckout;
+  /**
+   * The service's authorization for this comparison in this checkout.
+   */
+  comparisonTag: ReviewComparisonTag;
+  /**
    * The note.
    */
   noteId: ReviewNoteId;
@@ -173,7 +198,25 @@ export interface SessionReviewNoteResponse {
   note: ReviewNote;
 }
 /**
- * `session.reviewNote.update`: replaces a held note's words.
+ * The version displayed when an edit, discard or handoff began. The words
+ * distinguish edits recorded in the same millisecond.
+ */
+export interface ReviewNoteVersion {
+  /**
+   * The note.
+   */
+  noteId: ReviewNoteId;
+  /**
+   * The displayed words.
+   */
+  body: string;
+  /**
+   * The last edit time from the held note.
+   */
+  updatedAt: WireInstant;
+}
+/**
+ * `session.reviewNote.update`: replaces the words of the note the person edited.
  */
 export interface SessionReviewNoteUpdateRequest {
   /**
@@ -181,9 +224,9 @@ export interface SessionReviewNoteUpdateRequest {
    */
   sessionId: SessionId;
   /**
-   * The note.
+   * The note when editing began.
    */
-  noteId: ReviewNoteId;
+  original: ReviewNoteVersion;
   /**
    * The new words.
    */
@@ -199,14 +242,14 @@ export interface SessionReviewNoteDeleteRequest {
    */
   sessionId: SessionId;
   /**
-   * The notes.
+   * Only unchanged notes from this confirmation or handoff are removed.
    *
    * @minItems 1
    */
-  noteIds: [ReviewNoteId, ...ReviewNoteId[]];
+  notes: [ReviewNoteVersion, ...ReviewNoteVersion[]];
 }
 /**
- * The notes a remove discarded; an id the session did not hold is left out.
+ * The notes actually discarded. Missing and changed notes are left out.
  */
 export interface SessionReviewNoteDeleteResponse {
   /**
@@ -244,21 +287,29 @@ export interface ReviewNoteMethodDescriptors {
     readonly method: "session.reviewNote.add";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.reviewNote.update": {
     readonly method: "session.reviewNote.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.reviewNote.delete": {
     readonly method: "session.reviewNote.delete";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.reviewNote.subscribe": {
     readonly method: "session.reviewNote.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link REVIEW_NOTE_METHOD_DESCRIPTORS}. */
@@ -288,20 +339,28 @@ export const REVIEW_NOTE_METHOD_DESCRIPTORS: ReviewNoteMethodDescriptors =
       method: "session.reviewNote.add",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.reviewNote.update": /* @__PURE__ */ Object.freeze({
       method: "session.reviewNote.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.reviewNote.delete": /* @__PURE__ */ Object.freeze({
       method: "session.reviewNote.delete",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.reviewNote.subscribe": /* @__PURE__ */ Object.freeze({
       method: "session.reviewNote.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

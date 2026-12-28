@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The one live stream the workflows screens read, `workflow.subscribe`: the hold on starting new runs, run, step and schedule changes, and a definition changed or removed, with its method table.
+// The workflows screens share `workflow.subscribe` for the hold on new runs and changes to runs, steps, webhooks, schedules and definitions.
 
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse } from "../jsonrpc/streaming.js";
@@ -19,9 +19,9 @@ import type { WorkflowStep } from "./run/step/record.js";
 export type WorkflowScheduleChange = "armed" | "disarmed" | "fired" | "skipped";
 /**
  * One `workflow.subscribe` frame: the hold first, then state frames (`newRunHold`, `run`, `step`,
- * `definition`, a schedule `armed` or `disarmed`), each its key's newest value, so a slow reader
- * may miss a state. A removal and a schedule `fired` or `skipped` are events, each sent and never
- * folded into a later one; there is no cursor and no dropped mark.
+ * `definition`, `webhookChanged`, a schedule `armed` or `disarmed`), each its key's newest value.
+ * A removal and a schedule `fired` or `skipped` are events, each sent and never folded into a
+ * later one. There is no cursor and no dropped mark.
  */
 export type WorkflowSubscribeNotification =
   | {
@@ -86,6 +86,13 @@ export type WorkflowSubscribeNotification =
       nextFireAt?: WireInstant;
     }
   | {
+      kind: "webhookChanged";
+      /**
+       * Present for that workflow's activity, absent for a change of the shared listener.
+       */
+      definitionId?: WorkflowDefinitionId;
+    }
+  | {
       kind: "definition";
       /**
        * The workflow.
@@ -106,7 +113,8 @@ export type WorkflowSubscribeNotification =
  */
 export interface WorkflowSubscribeRequest {
   /**
-   * The session whose runs it follows; absent for every run.
+   * Follow only this session's runs and the shared scheduler hold. Omit for machine-wide
+   * workflow changes, including definitions, webhooks and schedules.
    */
   sessionId?: SessionId;
   /**
@@ -121,6 +129,8 @@ export interface WorkflowSubscriptionMethodDescriptors {
     readonly method: "workflow.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link WORKFLOW_SUBSCRIPTION_METHOD_DESCRIPTORS}. */
@@ -138,5 +148,7 @@ export const WORKFLOW_SUBSCRIPTION_METHOD_DESCRIPTORS: WorkflowSubscriptionMetho
       method: "workflow.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

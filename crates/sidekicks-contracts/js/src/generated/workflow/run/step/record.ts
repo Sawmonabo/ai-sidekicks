@@ -6,17 +6,19 @@
 import type { AgentResolvedConfiguration } from "../../../agent/definition.js";
 import type { ArtifactId } from "../../../artifacts/id.js";
 import type { WireInstant } from "../../../internal/wire-scalars.js";
-import type { ProviderAccountId } from "../../../provider/account/record.js";
+import type { BillingMode, ProviderAccountId } from "../../../provider/account/record.js";
 import type { ProviderId } from "../../../provider/id.js";
 import type { QuestionId } from "../../../question.js";
 import type { PermissionLevel } from "../../../session/controls/methods.js";
 import type { UsdMicros } from "../../../session/cost.js";
+import type { DeviceId } from "../../../trust-statement.js";
 import type {
   WorkflowContentHash,
   WorkflowNodeId,
   WorkflowVersionId,
 } from "../../definition/document.js";
 import type { WorkflowItem, WorkflowStepError } from "../../definition/item.js";
+import type { WorkflowApprovalPurpose } from "../gate-resolution.js";
 import type { WorkflowRunId } from "../id.js";
 import type { WorkflowRunEpoch, WorkflowRunPauseNumber } from "../snapshot.js";
 
@@ -163,7 +165,15 @@ export type WorkflowStep =
        */
       source: (WorkflowStepSource | null)[];
       /**
-       * The version that computed a reused output. Other steps use their run's version.
+       * The workflow version pinned when the step was readied, even after a repair.
+       */
+      workflowVersionId: WorkflowVersionId;
+      /**
+       * Whether this execution still belongs to the run's current walk.
+       */
+      isActive: boolean;
+      /**
+       * The original version that computed a reused output.
        */
       reusedVersionId?: WorkflowVersionId;
       /**
@@ -199,7 +209,7 @@ export type WorkflowStep =
        */
       logRef: WorkflowPayloadRef;
       /**
-       * What it cost; absent where no provider was billed.
+       * What its requests cost, including partial work and later prices.
        */
       cost?: WorkflowCost;
       /**
@@ -281,7 +291,15 @@ export type WorkflowStep =
        */
       source: (WorkflowStepSource | null)[];
       /**
-       * The version that computed a reused output. Other steps use their run's version.
+       * The workflow version pinned when the step was readied, even after a repair.
+       */
+      workflowVersionId: WorkflowVersionId;
+      /**
+       * Whether this execution still belongs to the run's current walk.
+       */
+      isActive: boolean;
+      /**
+       * The original version that computed a reused output.
        */
       reusedVersionId?: WorkflowVersionId;
       /**
@@ -317,7 +335,7 @@ export type WorkflowStep =
        */
       logRef: WorkflowPayloadRef;
       /**
-       * What it cost; absent where no provider was billed.
+       * What its requests cost, including partial work and later prices.
        */
       cost?: WorkflowCost;
       /**
@@ -400,7 +418,15 @@ export type WorkflowStep =
            */
           source: (WorkflowStepSource | null)[];
           /**
-           * The version that computed a reused output. Other steps use their run's version.
+           * The workflow version pinned when the step was readied, even after a repair.
+           */
+          workflowVersionId: WorkflowVersionId;
+          /**
+           * Whether this execution still belongs to the run's current walk.
+           */
+          isActive: boolean;
+          /**
+           * The original version that computed a reused output.
            */
           reusedVersionId?: WorkflowVersionId;
           /**
@@ -436,7 +462,7 @@ export type WorkflowStep =
            */
           logRef: WorkflowPayloadRef;
           /**
-           * What it cost; absent where no provider was billed.
+           * What its requests cost, including partial work and later prices.
            */
           cost?: WorkflowCost;
           /**
@@ -515,7 +541,15 @@ export type WorkflowStep =
            */
           source: (WorkflowStepSource | null)[];
           /**
-           * The version that computed a reused output. Other steps use their run's version.
+           * The workflow version pinned when the step was readied, even after a repair.
+           */
+          workflowVersionId: WorkflowVersionId;
+          /**
+           * Whether this execution still belongs to the run's current walk.
+           */
+          isActive: boolean;
+          /**
+           * The original version that computed a reused output.
            */
           reusedVersionId?: WorkflowVersionId;
           /**
@@ -551,7 +585,7 @@ export type WorkflowStep =
            */
           logRef: WorkflowPayloadRef;
           /**
-           * What it cost; absent where no provider was billed.
+           * What its requests cost, including partial work and later prices.
            */
           cost?: WorkflowCost;
           /**
@@ -594,10 +628,6 @@ export type WorkflowStep =
            */
           waitDeadlineAt?: WireInstant;
           /**
-           * The question, once its card has been posted.
-           */
-          question?: WorkflowStepQuestion;
-          /**
            * Never present: a waiting step's process has not ended.
            */
           processExit?: never;
@@ -605,6 +635,10 @@ export type WorkflowStep =
            * Never present: nobody has answered a waiting step.
            */
           resolution?: never;
+          /**
+           * The question, once its card has been posted.
+           */
+          question?: WorkflowStepQuestion;
         }
       | {
           waitCause: "approval";
@@ -629,7 +663,15 @@ export type WorkflowStep =
            */
           source: (WorkflowStepSource | null)[];
           /**
-           * The version that computed a reused output. Other steps use their run's version.
+           * The workflow version pinned when the step was readied, even after a repair.
+           */
+          workflowVersionId: WorkflowVersionId;
+          /**
+           * Whether this execution still belongs to the run's current walk.
+           */
+          isActive: boolean;
+          /**
+           * The original version that computed a reused output.
            */
           reusedVersionId?: WorkflowVersionId;
           /**
@@ -665,7 +707,7 @@ export type WorkflowStep =
            */
           logRef: WorkflowPayloadRef;
           /**
-           * What it cost; absent where no provider was billed.
+           * What its requests cost, including partial work and later prices.
            */
           cost?: WorkflowCost;
           /**
@@ -696,10 +738,6 @@ export type WorkflowStep =
            */
           totalMemoryWaitMs: number;
           /**
-           * The prompt as evaluated for this wait.
-           */
-          prompt: string;
-          /**
            * Never present: only an account wait names an account.
            */
           waitAccount?: never;
@@ -712,10 +750,6 @@ export type WorkflowStep =
            */
           waitDeadlineAt?: WireInstant;
           /**
-           * Never present: only a chat reply holds a question.
-           */
-          question?: never;
-          /**
            * Never present: a waiting step's process has not ended.
            */
           processExit?: never;
@@ -723,6 +757,18 @@ export type WorkflowStep =
            * Never present: nobody has answered a waiting step.
            */
           resolution?: never;
+          /**
+           * The prompt as evaluated for this wait.
+           */
+          prompt: string;
+          /**
+           * The purpose declared by the approval step.
+           */
+          approvalPurpose: WorkflowApprovalPurpose;
+          /**
+           * Never present: only a chat reply holds a question.
+           */
+          question?: never;
         }
       | {
           waitCause: "form";
@@ -747,7 +793,15 @@ export type WorkflowStep =
            */
           source: (WorkflowStepSource | null)[];
           /**
-           * The version that computed a reused output. Other steps use their run's version.
+           * The workflow version pinned when the step was readied, even after a repair.
+           */
+          workflowVersionId: WorkflowVersionId;
+          /**
+           * Whether this execution still belongs to the run's current walk.
+           */
+          isActive: boolean;
+          /**
+           * The original version that computed a reused output.
            */
           reusedVersionId?: WorkflowVersionId;
           /**
@@ -783,7 +837,7 @@ export type WorkflowStep =
            */
           logRef: WorkflowPayloadRef;
           /**
-           * What it cost; absent where no provider was billed.
+           * What its requests cost, including partial work and later prices.
            */
           cost?: WorkflowCost;
           /**
@@ -814,10 +868,6 @@ export type WorkflowStep =
            */
           totalMemoryWaitMs: number;
           /**
-           * The prompt as evaluated for this wait.
-           */
-          prompt: string;
-          /**
            * Never present: only an account wait names an account.
            */
           waitAccount?: never;
@@ -830,10 +880,6 @@ export type WorkflowStep =
            */
           waitDeadlineAt?: WireInstant;
           /**
-           * Never present: only a chat reply holds a question.
-           */
-          question?: never;
-          /**
            * Never present: a waiting step's process has not ended.
            */
           processExit?: never;
@@ -841,6 +887,14 @@ export type WorkflowStep =
            * Never present: nobody has answered a waiting step.
            */
           resolution?: never;
+          /**
+           * The prompt as evaluated for this wait.
+           */
+          prompt: string;
+          /**
+           * Never present: only a chat reply holds a question.
+           */
+          question?: never;
         }
       | {
           waitCause: "chain";
@@ -865,7 +919,15 @@ export type WorkflowStep =
            */
           source: (WorkflowStepSource | null)[];
           /**
-           * The version that computed a reused output. Other steps use their run's version.
+           * The workflow version pinned when the step was readied, even after a repair.
+           */
+          workflowVersionId: WorkflowVersionId;
+          /**
+           * Whether this execution still belongs to the run's current walk.
+           */
+          isActive: boolean;
+          /**
+           * The original version that computed a reused output.
            */
           reusedVersionId?: WorkflowVersionId;
           /**
@@ -901,7 +963,7 @@ export type WorkflowStep =
            */
           logRef: WorkflowPayloadRef;
           /**
-           * What it cost; absent where no provider was billed.
+           * What its requests cost, including partial work and later prices.
            */
           cost?: WorkflowCost;
           /**
@@ -979,7 +1041,15 @@ export type WorkflowStep =
            */
           source: (WorkflowStepSource | null)[];
           /**
-           * The version that computed a reused output. Other steps use their run's version.
+           * The workflow version pinned when the step was readied, even after a repair.
+           */
+          workflowVersionId: WorkflowVersionId;
+          /**
+           * Whether this execution still belongs to the run's current walk.
+           */
+          isActive: boolean;
+          /**
+           * The original version that computed a reused output.
            */
           reusedVersionId?: WorkflowVersionId;
           /**
@@ -1015,7 +1085,7 @@ export type WorkflowStep =
            */
           logRef: WorkflowPayloadRef;
           /**
-           * What it cost; absent where no provider was billed.
+           * What its requests cost, including partial work and later prices.
            */
           cost?: WorkflowCost;
           /**
@@ -1096,7 +1166,15 @@ export type WorkflowStep =
        */
       source: (WorkflowStepSource | null)[];
       /**
-       * The version that computed a reused output. Other steps use their run's version.
+       * The workflow version pinned when the step was readied, even after a repair.
+       */
+      workflowVersionId: WorkflowVersionId;
+      /**
+       * Whether this execution still belongs to the run's current walk.
+       */
+      isActive: boolean;
+      /**
+       * The original version that computed a reused output.
        */
       reusedVersionId?: WorkflowVersionId;
       /**
@@ -1132,7 +1210,7 @@ export type WorkflowStep =
        */
       logRef: WorkflowPayloadRef;
       /**
-       * What it cost; absent where no provider was billed.
+       * What its requests cost, including partial work and later prices.
        */
       cost?: WorkflowCost;
       /**
@@ -1214,7 +1292,15 @@ export type WorkflowStep =
        */
       source: (WorkflowStepSource | null)[];
       /**
-       * The version that computed a reused output. Other steps use their run's version.
+       * The workflow version pinned when the step was readied, even after a repair.
+       */
+      workflowVersionId: WorkflowVersionId;
+      /**
+       * Whether this execution still belongs to the run's current walk.
+       */
+      isActive: boolean;
+      /**
+       * The original version that computed a reused output.
        */
       reusedVersionId?: WorkflowVersionId;
       /**
@@ -1250,7 +1336,7 @@ export type WorkflowStep =
        */
       logRef: WorkflowPayloadRef;
       /**
-       * What it cost; absent where no provider was billed.
+       * What its requests cost, including partial work and later prices.
        */
       cost?: WorkflowCost;
       /**
@@ -1332,7 +1418,15 @@ export type WorkflowStep =
        */
       source: (WorkflowStepSource | null)[];
       /**
-       * The version that computed a reused output. Other steps use their run's version.
+       * The workflow version pinned when the step was readied, even after a repair.
+       */
+      workflowVersionId: WorkflowVersionId;
+      /**
+       * Whether this execution still belongs to the run's current walk.
+       */
+      isActive: boolean;
+      /**
+       * The original version that computed a reused output.
        */
       reusedVersionId?: WorkflowVersionId;
       /**
@@ -1368,7 +1462,7 @@ export type WorkflowStep =
        */
       logRef: WorkflowPayloadRef;
       /**
-       * What it cost; absent where no provider was billed.
+       * What its requests cost, including partial work and later prices.
        */
       cost?: WorkflowCost;
       /**
@@ -1450,7 +1544,15 @@ export type WorkflowStep =
        */
       source: (WorkflowStepSource | null)[];
       /**
-       * The version that computed a reused output. Other steps use their run's version.
+       * The workflow version pinned when the step was readied, even after a repair.
+       */
+      workflowVersionId: WorkflowVersionId;
+      /**
+       * Whether this execution still belongs to the run's current walk.
+       */
+      isActive: boolean;
+      /**
+       * The original version that computed a reused output.
        */
       reusedVersionId?: WorkflowVersionId;
       /**
@@ -1486,7 +1588,7 @@ export type WorkflowStep =
        */
       logRef: WorkflowPayloadRef;
       /**
-       * What it cost; absent where no provider was billed.
+       * What its requests cost, including partial work and later prices.
        */
       cost?: WorkflowCost;
       /**
@@ -1568,7 +1670,15 @@ export type WorkflowStep =
        */
       source: (WorkflowStepSource | null)[];
       /**
-       * The version that computed a reused output. Other steps use their run's version.
+       * The workflow version pinned when the step was readied, even after a repair.
+       */
+      workflowVersionId: WorkflowVersionId;
+      /**
+       * Whether this execution still belongs to the run's current walk.
+       */
+      isActive: boolean;
+      /**
+       * The original version that computed a reused output.
        */
       reusedVersionId?: WorkflowVersionId;
       /**
@@ -1604,7 +1714,7 @@ export type WorkflowStep =
        */
       logRef: WorkflowPayloadRef;
       /**
-       * What it cost; absent where no provider was billed.
+       * What its requests cost, including partial work and later prices.
        */
       cost?: WorkflowCost;
       /**
@@ -1686,7 +1796,15 @@ export type WorkflowStep =
        */
       source: (WorkflowStepSource | null)[];
       /**
-       * The version that computed a reused output. Other steps use their run's version.
+       * The workflow version pinned when the step was readied, even after a repair.
+       */
+      workflowVersionId: WorkflowVersionId;
+      /**
+       * Whether this execution still belongs to the run's current walk.
+       */
+      isActive: boolean;
+      /**
+       * The original version that computed a reused output.
        */
       reusedVersionId?: WorkflowVersionId;
       /**
@@ -1722,7 +1840,7 @@ export type WorkflowStep =
        */
       logRef: WorkflowPayloadRef;
       /**
-       * What it cost; absent where no provider was billed.
+       * What its requests cost, including partial work and later prices.
        */
       cost?: WorkflowCost;
       /**
@@ -1783,18 +1901,61 @@ export type WorkflowStep =
     };
 
 /**
- * What a step or a run cost, in whole micro-dollars, and the account that paid. Present only where
- * a provider was billed; a step that spent nothing carries none.
+ * Priced and unpriced requests are disjoint. Each figure is absent until at least one
+ * request contributes to it.
+ */
+export interface WorkflowSpend {
+  /**
+   * Sum of the committed prices, before rounding.
+   */
+  usdMicros: UsdMicros | null;
+  /**
+   * Input and output tokens still awaiting a price.
+   */
+  unpricedTokens: number | null;
+}
+/**
+ * One account's share, retained even after the account is removed.
+ */
+export interface WorkflowPayerCost {
+  /**
+   * The payer recorded on the original requests.
+   */
+  providerAccountId: ProviderAccountId;
+  /**
+   * This account's requests only.
+   */
+  spend: WorkflowSpend;
+}
+/**
+ * Accounts with the same declared billing mode at the time of this read or receipt.
+ */
+export interface WorkflowModeCost {
+  /**
+   * Undeclared and removed accounts have unknown billing.
+   */
+  billingMode: BillingMode;
+  /**
+   * Sum across these payers.
+   */
+  total: WorkflowSpend;
+  /**
+   * The original payers in order of first use.
+   */
+  payers: WorkflowPayerCost[];
+}
+/**
+ * The cost of a step or run, absent when nothing was spent.
  */
 export interface WorkflowCost {
   /**
-   * The cost.
+   * Sum across all modes.
    */
-  usdMicros: UsdMicros;
+  total: WorkflowSpend;
   /**
-   * The account that paid.
+   * Each mode with the payers that contributed to it.
    */
-  providerAccountId: ProviderAccountId;
+  modes: WorkflowModeCost[];
 }
 /**
  * A wait names its account by provider and label while the account is still registered.
@@ -1865,6 +2026,10 @@ export interface WorkflowStepResolution {
    */
   at: WireInstant;
   /**
+   * The connection whose answer settled the step's wait, where recorded.
+   */
+  deviceId?: DeviceId;
+  /**
    * The words the person typed on the `Decline`'s `why not` line; present only on a `declined`
    * resolution whose Decline carried words.
    */
@@ -1895,7 +2060,10 @@ export interface WorkflowStepKey {
 
 export {
   validateWorkflowCost,
+  validateWorkflowModeCost,
+  validateWorkflowPayerCost,
   validateWorkflowPayloadRef,
+  validateWorkflowSpend,
   validateWorkflowSpentAccount,
   validateWorkflowStep,
   validateWorkflowStepKey,

@@ -427,41 +427,57 @@ export interface WorkflowStepMethodDescriptors {
     readonly method: "workflow.step.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.step.tabArtifact.create": {
     readonly method: "workflow.step.tabArtifact.create";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.step.output.list": {
     readonly method: "workflow.step.output.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.gate.resolve": {
     readonly method: "workflow.gate.resolve";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.humanForm.read": {
     readonly method: "workflow.humanForm.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.humanForm.draft.update": {
     readonly method: "workflow.humanForm.draft.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.humanForm.submit": {
     readonly method: "workflow.humanForm.submit";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.fixSession.create": {
     readonly method: "workflow.fixSession.create";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link WORKFLOW_STEP_METHOD_DESCRIPTORS}. */
@@ -506,40 +522,56 @@ export const WORKFLOW_STEP_METHOD_DESCRIPTORS: WorkflowStepMethodDescriptors =
       method: "workflow.step.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.step.tabArtifact.create": /* @__PURE__ */ Object.freeze({
       method: "workflow.step.tabArtifact.create",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.step.output.list": /* @__PURE__ */ Object.freeze({
       method: "workflow.step.output.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.gate.resolve": /* @__PURE__ */ Object.freeze({
       method: "workflow.gate.resolve",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.humanForm.read": /* @__PURE__ */ Object.freeze({
       method: "workflow.humanForm.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.humanForm.draft.update": /* @__PURE__ */ Object.freeze({
       method: "workflow.humanForm.draft.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.humanForm.submit": /* @__PURE__ */ Object.freeze({
       method: "workflow.humanForm.submit",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.fixSession.create": /* @__PURE__ */ Object.freeze({
       method: "workflow.fixSession.create",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

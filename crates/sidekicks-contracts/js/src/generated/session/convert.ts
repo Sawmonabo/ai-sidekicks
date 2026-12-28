@@ -3,6 +3,7 @@
 
 // Converting a chat to a project: the request, the copy's outcome, the `session.converted` payload, the read of the files the copy skipped, and the details of a refused or incomplete conversion.
 
+import type { ArtifactId } from "../artifacts/id.js";
 import type { Place } from "../place.js";
 import type { RepoMountId } from "../repo/mount.js";
 import type { SessionId } from "./id.js";
@@ -102,6 +103,10 @@ export interface SessionConvertSkippedFile {
    * Why it was not copied.
    */
   reason: SessionConvertSkipReason;
+  /**
+   * The preserved file in the chat folder, absent for links and files without a saved version.
+   */
+  artifactId?: ArtifactId;
 }
 /**
  * How many of the workspace's files were copied into the repository and how many were not. A
@@ -137,6 +142,10 @@ export interface SessionConvertedPayload {
    * Files not copied.
    */
   skippedCount: number;
+  /**
+   * Which files stayed behind, only when the conversion skipped some files.
+   */
+  note?: string;
 }
 /**
  * The `session.conversion.skippedFile.list` input: the converted session and, past the first page,

@@ -8,9 +8,16 @@ import type { WorkflowDefinitionId } from "./definition/document.js";
 import type { WorkflowRunId } from "./run/id.js";
 
 /**
- * The workflow whose kept values to list or clear.
+ * One write of one kept value. Replacing a value always assigns a fresh revision.
  */
-export interface WorkflowKeptValueRequest {
+export type WorkflowKeptValueRevisionId = string & {
+  readonly __brand: "WorkflowKeptValueRevisionId";
+};
+
+/**
+ * The workflow whose kept values to list.
+ */
+export interface WorkflowKeptValueListRequest {
   /**
    * The workflow.
    */
@@ -20,6 +27,10 @@ export interface WorkflowKeptValueRequest {
  * One value a workflow keeps: its name, the value, the run that kept it and when.
  */
 export interface WorkflowKeptValue {
+  /**
+   * Identifies the exact value and provenance presented for review.
+   */
+  revisionId: WorkflowKeptValueRevisionId;
   /**
    * The name later runs read it by.
    */
@@ -47,6 +58,19 @@ export interface WorkflowKeptValueListResponse {
   values: WorkflowKeptValue[];
 }
 /**
+ * Clears only the exact set presented by the list the person confirmed.
+ */
+export interface WorkflowKeptValueClearRequest {
+  /**
+   * The workflow.
+   */
+  definitionId: WorkflowDefinitionId;
+  /**
+   * Every reviewed revision in the list's name order.
+   */
+  expectedRevisionIds: WorkflowKeptValueRevisionId[];
+}
+/**
  * The `workflow.keptValue.clear` result: how many kept values went.
  */
 export interface WorkflowKeptValueClearResponse {
@@ -66,21 +90,25 @@ export interface WorkflowKeptValueMethodDescriptors {
     readonly method: "workflow.keptValue.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.keptValue.clear": {
     readonly method: "workflow.keptValue.clear";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link WORKFLOW_KEPT_VALUE_METHOD_DESCRIPTORS}. */
 export interface WorkflowKeptValueMethodTypes {
   readonly "workflow.keptValue.list": {
-    readonly params: WorkflowKeptValueRequest;
+    readonly params: WorkflowKeptValueListRequest;
     readonly result: WorkflowKeptValueListResponse;
   };
   readonly "workflow.keptValue.clear": {
-    readonly params: WorkflowKeptValueRequest;
+    readonly params: WorkflowKeptValueClearRequest;
     readonly result: WorkflowKeptValueClearResponse;
   };
 }
@@ -91,10 +119,14 @@ export const WORKFLOW_KEPT_VALUE_METHOD_DESCRIPTORS: WorkflowKeptValueMethodDesc
       method: "workflow.keptValue.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.keptValue.clear": /* @__PURE__ */ Object.freeze({
       method: "workflow.keptValue.clear",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

@@ -6,6 +6,7 @@
 import type { SubscribeAcknowledgmentResponse } from "../jsonrpc/streaming.js";
 import type { KeychainRefusalCause } from "../keychain.js";
 import type { EmptyPayload } from "../method-descriptor.js";
+import type { ProviderSignOutOutcome } from "../provider/account/methods.js";
 import type { ProviderAccountId } from "../provider/account/record.js";
 import type { ProviderId } from "../provider/id.js";
 
@@ -68,13 +69,11 @@ export type DataExportProgress =
       path: string;
     };
 /**
- * Why the erase left an account signed in with its provider: no registered provider runs its
- * sign-out (`noProvider`), the provider's own sign-out failed or was refused (`refused`), or it
- * did not end within its bound (`timedOut`).
+ * Why an erase could not finish a provider sign-out or cleanup.
  */
-export type DataEraseSignOutFailure = "noProvider" | "refused" | "timedOut";
+export type DataEraseSignOutFailure = "noProvider" | "failed" | "timedOut";
 /**
- * How an account the erase left signed in stood on the account list: listed there (`listed`),
+ * How an account stood on the account list before erase: listed there (`listed`),
  * removed from it, its home kept (`removed`), or minted by a sign-in that did not finish, so it
  * never reached the list (`signInUnfinished`).
  */
@@ -147,10 +146,9 @@ export interface DaemonDataStoreUnavailableDetails {
   cause: KeychainRefusalCause;
 }
 /**
- * An account the erase could not sign out, which stays signed in with its provider once its home
- * is deleted.
+ * One incomplete account operation, including a confirmed logout followed by failed cleanup.
  */
-export interface DataEraseSignedInAccount {
+export interface DataEraseAccountFailure {
   /**
    * The account.
    */
@@ -164,7 +162,11 @@ export interface DataEraseSignedInAccount {
    */
   listing: DataEraseAccountListing;
   /**
-   * Why it was not signed out.
+   * Whether the provider signed out before the failure.
+   */
+  signOutOutcome: ProviderSignOutOutcome;
+  /**
+   * What interrupted sign-out or cleanup.
    */
   cause: DataEraseSignOutFailure;
 }
@@ -174,13 +176,11 @@ export interface DataEraseSignedInAccount {
  */
 export interface DaemonDataEraseResponse {
   /**
-   * Each account left signed in with its provider, with why; empty when every one signed out.
+   * Each account whose sign-out or cleanup failed.
    */
-  signedInAccounts: DataEraseSignedInAccount[];
+  accountFailures: DataEraseAccountFailure[];
   /**
-   * Whether the account list could not all be read: none was signed out where it could not be
-   * read at all, and a row naming no valid account or provider id was left signed in while the
-   * rest were signed out.
+   * Whether the service could not identify all the accounts to sign out.
    */
   isAccountListUnread: boolean;
   /**
@@ -200,21 +200,29 @@ export interface DaemonDataMethodDescriptors {
     readonly method: "daemon.dataExport.start";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "daemon.dataExport.subscribe": {
     readonly method: "daemon.dataExport.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "daemon.dataExport.cancel": {
     readonly method: "daemon.dataExport.cancel";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "daemon.data.erase": {
     readonly method: "daemon.data.erase";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link DAEMON_DATA_METHOD_DESCRIPTORS}. */
@@ -247,20 +255,28 @@ export const DAEMON_DATA_METHOD_DESCRIPTORS: DaemonDataMethodDescriptors =
       method: "daemon.dataExport.start",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "daemon.dataExport.subscribe": /* @__PURE__ */ Object.freeze({
       method: "daemon.dataExport.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "daemon.dataExport.cancel": /* @__PURE__ */ Object.freeze({
       method: "daemon.dataExport.cancel",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "daemon.data.erase": /* @__PURE__ */ Object.freeze({
       method: "daemon.data.erase",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

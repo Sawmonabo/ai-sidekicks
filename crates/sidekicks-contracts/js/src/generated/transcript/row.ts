@@ -357,8 +357,8 @@ export interface UnseenMarker {
   fromSequence: number;
 }
 /**
- * One file whose patch a tool call's row left out, and the patch's size in bytes;
- * `transcript.patch.list` fetches every left-out patch of the call in one read.
+ * One file a completion names and the UTF-8 size of its patch.
+ * `transcript.patch.list` pages the call's files in this order.
  */
 export interface TranscriptOmittedPatch {
   /**

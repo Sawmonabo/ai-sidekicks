@@ -77,21 +77,29 @@ export interface SessionGroupMethodDescriptors {
     readonly method: "session.group.create";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.group.move": {
     readonly method: "session.group.move";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.group.rename": {
     readonly method: "session.group.rename";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.group.ungroup": {
     readonly method: "session.group.ungroup";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link SESSION_GROUP_METHOD_DESCRIPTORS}. */
@@ -120,20 +128,28 @@ export const SESSION_GROUP_METHOD_DESCRIPTORS: SessionGroupMethodDescriptors =
       method: "session.group.create",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.group.move": /* @__PURE__ */ Object.freeze({
       method: "session.group.move",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.group.rename": /* @__PURE__ */ Object.freeze({
       method: "session.group.rename",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.group.ungroup": /* @__PURE__ */ Object.freeze({
       method: "session.group.ungroup",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

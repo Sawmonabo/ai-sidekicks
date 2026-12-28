@@ -5,6 +5,7 @@
 
 import type { SubscribeAcknowledgmentResponse } from "./jsonrpc/streaming.js";
 import type { ToolCallId } from "./provider/tool-call.js";
+import type { RunId } from "./run/id.js";
 import type { SessionId } from "./session/id.js";
 
 /**
@@ -24,16 +25,45 @@ export interface AgentToolCallStatusSubscribeRequest {
   sessionId: SessionId;
 }
 /**
+ * One invocation, including the task id it uses when handed off. Several servers in
+ * the same run can receive the same provider call id.
+ */
+export interface ToolCallStatusKey {
+  /**
+   * The original run, including a helper's own child run when it made the call.
+   */
+  runId: RunId;
+  /**
+   * The provider's id on the opening row.
+   */
+  toolCallId: ToolCallId;
+  /**
+   * The transcript handoff id, never the server's remote task handle.
+   */
+  taskId: string;
+  /**
+   * The server the provider called, when known before handoff.
+   */
+  openingServer?: string;
+  /**
+   * The exact provider name from the invocation while the server label is pending.
+   */
+  openingToolName?: string;
+}
+/**
  * One tool call's status line.
  */
 export interface ToolCallStatusUpdate {
   /**
-   * The tool call.
+   * The call this line belongs to.
    */
-  toolCallId: ToolCallId;
+  call: ToolCallStatusKey;
   /**
-   * The call's newest status line, or `null` once the call closed, after which the key sends
-   * nothing more.
+   * True for a held line replayed to a new subscriber.
+   */
+  isReplay: boolean;
+  /**
+   * The call's newest status line, or `null` to clear it.
    */
   status: string | null;
 }
@@ -44,6 +74,8 @@ export interface ToolCallStatusMethodDescriptors {
     readonly method: "agent.toolCall.status.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link TOOL_CALL_STATUS_METHOD_DESCRIPTORS}. */
@@ -61,5 +93,7 @@ export const TOOL_CALL_STATUS_METHOD_DESCRIPTORS: ToolCallStatusMethodDescriptor
       method: "agent.toolCall.status.subscribe",
       procedureType: "subscription",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

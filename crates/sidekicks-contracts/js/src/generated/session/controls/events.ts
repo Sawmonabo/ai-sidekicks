@@ -5,12 +5,20 @@
 
 import type { AgentId } from "../../agent/definition.js";
 import type { ApprovalCategory, RememberedScope } from "../../approval.js";
+import type { ChangeRequestIdentity } from "../../git/hosting.js";
 import type { WireInstant } from "../../internal/wire-scalars.js";
-import type { VoiceMode } from "../../machine/settings.js";
+import type { LastLeadModel, VoiceMode } from "../../machine/settings.js";
 import type { DistroName, Place } from "../../place.js";
+import type {
+  ProviderUsageAccount,
+  ProviderWorkspaceEmailKind,
+} from "../../provider/account/methods.js";
+import type { ProviderOutputSpeedLevel } from "../../provider/driver/output-speed.js";
 import type { ProviderId } from "../../provider/id.js";
+import type { Sha256Hex } from "../../release-manifest.js";
 import type { RunId } from "../../run/id.js";
 import type { ProviderTurnId } from "../../turn.js";
+import type { VoiceKind } from "../../voice.js";
 import type { TokensPerRun, UsdMicros } from "../cost.js";
 import type { SessionId } from "../id.js";
 import type {
@@ -31,9 +39,37 @@ export type ProviderWarningSource = "warning" | "deprecation" | "refusal";
  */
 export type MainCheckoutOperation = "merge" | "rebase" | "bisect" | "cherryPick" | "revert";
 /**
- * The `session.notice.posted` payload. Its kinds are a closed set, each drawn as one plain
- * sentence; `settingsIgnored` takes one shape per kind of report: a file and a line, or a file and
- * a key, each where known.
+ * The answer to the specific lower-credit suggestion shown after a lead turn.
+ */
+export type LowerCreditChoice = "switch" | "keep" | "never";
+/**
+ * A press opens a browser destination or uses the same account actions as the usage controls.
+ */
+export type UsageLimitTarget =
+  | {
+      action: "open";
+      /**
+       * A checked browser destination.
+       */
+      address: string;
+    }
+  | {
+      action: "notify";
+      /**
+       * Which provider email the person selected.
+       */
+      kind: ProviderWorkspaceEmailKind;
+    }
+  | {
+      action: "reset";
+    };
+/**
+ * A pending move never proves that the provider accepted the destination.
+ */
+export type UsagePhase = "accepting" | "leaving" | "temporary" | "returning";
+/**
+ * The `session.notice.posted` payload. A `settingsIgnored` report names a file and either a line
+ * or a key, each where known.
  */
 export type SessionNoticePostedPayload =
   | {
@@ -106,6 +142,28 @@ export type SessionNoticePostedPayload =
     }
   | (
       | {
+          kind: "requestUpdated";
+          /**
+           * The session watching the request.
+           */
+          sessionId: SessionId;
+          /**
+           * Opens this exact request even after a branch change.
+           */
+          request: ChangeRequestIdentity;
+          /**
+           * The host-specific label and change counts, with no external discussion text.
+           */
+          summary: string;
+        }
+      | {
+          kind: "unpricedPermissionChecks";
+          /**
+           * The session in which the checks ran.
+           */
+          sessionId: SessionId;
+        }
+      | {
           kind: "toolMemoryCapReached";
           /**
            * The session running the tool.
@@ -142,7 +200,7 @@ export type SessionNoticePostedPayload =
            */
           sessionId: SessionId;
           /**
-           * The result, including a refusal in the service's words.
+           * The confirmation of the change.
            */
           message: string;
         }
@@ -178,6 +236,10 @@ export type SessionNoticePostedPayload =
            */
           sessionId: SessionId;
           /**
+           * The operation this session is ready for.
+           */
+          voiceKind: VoiceKind;
+          /**
            * How the person speaks: held while talking, or tapped to start and stop.
            */
           mode: VoiceMode;
@@ -188,6 +250,21 @@ export type SessionNoticePostedPayload =
            * The session.
            */
           sessionId: SessionId;
+        }
+      | {
+          kind: "goalRead";
+          /**
+           * The session.
+           */
+          sessionId: SessionId;
+          /**
+           * The agent whose conversation answered.
+           */
+          agentId: AgentId;
+          /**
+           * The provider's current status and objective, or its report of no goal.
+           */
+          output: string;
         }
       | {
           kind: "goalNotMet";
@@ -222,7 +299,7 @@ export type SessionNoticePostedPayload =
            */
           source: ProviderWarningSource;
           /**
-           * The provider's words, absent only on a refusal it gave none for.
+           * The warning or the driver's explanation, absent on a refusal without words.
            */
           text?: string;
           /**
@@ -278,10 +355,6 @@ export type SessionNoticePostedPayload =
            * The version it runs.
            */
           toVersion: string;
-          /**
-           * The provider's official release notes for this build.
-           */
-          releaseNotesAddress: string;
         }
       | {
           kind: "providerRestarted";
@@ -344,15 +417,95 @@ export type SessionNoticePostedPayload =
           isEndUnread?: boolean;
         })
       | {
-          kind: "fastOutputUnavailable";
+          kind: "usageModelSwitched";
+          /**
+           * The session that changed.
+           */
+          sessionId: SessionId;
+          /**
+           * The visible receipt. It has no actions of its own.
+           */
+          switched: UsageModelSwitch;
+        }
+      | {
+          kind: "usageNoticeChanged";
+          /**
+           * The session that owns both the card and its retained model.
+           */
+          sessionId: SessionId;
+          /**
+           * The latest notice state, including an unfinished settings update.
+           */
+          notice: UsageNotice;
+          /**
+           * A fork preserves prior receipts but takes no action on a copied notice.
+           */
+          inheritedFromParent?: true;
+        }
+      | {
+          kind: "lowerCreditModelAnswered";
+          /**
+           * The session in which the person answered.
+           */
+          sessionId: SessionId;
+          /**
+           * The offer this answer belongs to.
+           */
+          sourceDigest: Sha256Hex;
+          /**
+           * The accepted choice. A switch requires a provider confirmation.
+           */
+          choice: LowerCreditChoice;
+        }
+      | {
+          kind: "lowerCreditModelOffered";
+          /**
+           * The session receiving the suggestion.
+           */
+          sessionId: SessionId;
+          /**
+           * The lead run whose turn ended.
+           */
+          runId: RunId;
+          /**
+           * The provider's target model.
+           */
+          modelId: string;
+          /**
+           * The name in the provider's model list.
+           */
+          displayName: string;
+          /**
+           * The target model's default reasoning effort.
+           */
+          defaultEffort: string;
+          /**
+           * Identifies the original lead revision and payer without disclosing account details.
+           */
+          sourceDigest: Sha256Hex;
+          /**
+           * A fork preserves this row only as history. Its lead can receive its own offer.
+           */
+          inheritedFromParent?: true;
+        }
+      | {
+          kind: "outputSpeedUnavailable";
           /**
            * The session.
            */
           sessionId: SessionId;
           /**
-           * The run that asked for fast output.
+           * The run whose speed changed.
            */
           runId: RunId;
+          /**
+           * The requested level.
+           */
+          requested: ProviderOutputSpeedLevel;
+          /**
+           * The provider's actual reading, including an unrecognized state.
+           */
+          declared: ProviderOutputSpeedLevel;
           /**
            * The provider's reason, where it sent one.
            */
@@ -612,6 +765,138 @@ export interface RunSafetyBufferingUpdatedPayload {
   fasterModel?: string;
 }
 /**
+ * A visible provider label and the action behind it.
+ */
+export interface UsageLimitAction {
+  /**
+   * Verbatim button label.
+   */
+  label: string;
+  /**
+   * What a press requests.
+   */
+  target: UsageLimitTarget;
+}
+/**
+ * The latest session remedy. Dismissing the card does not release the model to restore.
+ */
+export interface UsageNotice {
+  /**
+   * The original login for workspace and reset actions.
+   */
+  account: ProviderUsageAccount;
+  /**
+   * A backend occurrence can update its words without offering the same decision twice.
+   */
+  occurrence: Sha256Hex;
+  /**
+   * Absent once the banner has settled.
+   */
+  card?: UsageLimitCard;
+  /**
+   * Kept until a confirmed return or a superseding manual selection.
+   */
+  route?: UsageRoute;
+}
+/**
+ * The exact model, effort and window on both sides of an automatic switch.
+ */
+export interface UsageRoute {
+  /**
+   * The person's prior choice.
+   */
+  ordinary: LastLeadModel;
+  /**
+   * The confirmed catalog destination.
+   */
+  temporary: LastLeadModel;
+  /**
+   * The destination name for the next confirmed receipt.
+   */
+  displayName: string;
+  /**
+   * Whether an interrupted settings update needs reconciliation.
+   */
+  phase: UsagePhase;
+}
+/**
+ * A single historical receipt, written with the binding it describes.
+ */
+export interface UsageModelSwitch {
+  /**
+   * The provider's name for the newly selected model.
+   */
+  displayName: string;
+  /**
+   * True when ordinary usage returned.
+   */
+  restored: boolean;
+}
+/**
+ * The provider's text and offered actions, without its private response or raw action names.
+ */
+export interface UsageLimitCard {
+  /**
+   * The provider's title. A time placeholder is filled in the machine's clock.
+   */
+  title: string;
+  /**
+   * The provider can leave the explanation empty.
+   */
+  description: string;
+  /**
+   * The instant for the provider's time placeholder, when known.
+   */
+  resetsAt?: WireInstant;
+  /**
+   * Only provider-supported actions, in the order offered.
+   *
+   * @maxItems 8
+   */
+  actions:
+    | []
+    | [UsageLimitAction]
+    | [UsageLimitAction, UsageLimitAction]
+    | [UsageLimitAction, UsageLimitAction, UsageLimitAction]
+    | [UsageLimitAction, UsageLimitAction, UsageLimitAction, UsageLimitAction]
+    | [UsageLimitAction, UsageLimitAction, UsageLimitAction, UsageLimitAction, UsageLimitAction]
+    | [
+        UsageLimitAction,
+        UsageLimitAction,
+        UsageLimitAction,
+        UsageLimitAction,
+        UsageLimitAction,
+        UsageLimitAction,
+      ]
+    | [
+        UsageLimitAction,
+        UsageLimitAction,
+        UsageLimitAction,
+        UsageLimitAction,
+        UsageLimitAction,
+        UsageLimitAction,
+        UsageLimitAction,
+      ]
+    | [
+        UsageLimitAction,
+        UsageLimitAction,
+        UsageLimitAction,
+        UsageLimitAction,
+        UsageLimitAction,
+        UsageLimitAction,
+        UsageLimitAction,
+        UsageLimitAction,
+      ];
+  /**
+   * A new turn retires a dismissible notice.
+   */
+  dismissOnTurn: boolean;
+  /**
+   * Whether the person can continue on the provider's automatic model.
+   */
+  canContinue: boolean;
+}
+/**
  * The `approval.reviewer.flagged` payload: a warning or a required review from the provider's own
  * reviewer, drawn as one row in the provider's words. `eventId` names the item the flag is about;
  * `text` is the words the row shows.
@@ -689,6 +974,7 @@ export {
   validateAgentRunStepLimitReachedPayload,
   validateAgentRunTokenLimitReachedPayload,
   validateApprovalReviewerFlaggedPayload,
+  validateLowerCreditChoice,
   validateMainCheckoutOperation,
   validateModerationReviewSignal,
   validateProviderWarningSource,
@@ -700,4 +986,11 @@ export {
   validateSessionSpendLimitReachedPayload,
   validateSessionWaitingChange,
   validateSessionWaitingChangesChangedPayload,
+  validateUsageLimitAction,
+  validateUsageLimitCard,
+  validateUsageLimitTarget,
+  validateUsageModelSwitch,
+  validateUsageNotice,
+  validateUsagePhase,
+  validateUsageRoute,
 } from "../../checks/session/controls/events.js";

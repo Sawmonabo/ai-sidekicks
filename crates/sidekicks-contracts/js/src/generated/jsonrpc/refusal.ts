@@ -66,6 +66,8 @@ export const REFUSAL_CODE_CATEGORIES = {
   "auth.token.expired": "unauthenticated",
   "auth.token.invalid": "unauthenticated",
   "channel.decryptionFailed": "aborted",
+  "channel.directPath.alreadyDirect": "failedPrecondition",
+  "channel.directPath.offerInvalid": "invalidArgument",
   "channel.noCommonProfile": "unimplemented",
   "cloud.accountNotEntitled": "permissionDenied",
   "cloud.githubRemoteRequired": "failedPrecondition",
@@ -85,6 +87,7 @@ export const REFUSAL_CODE_CATEGORIES = {
   "connection.version.ceilingExceeded": "failedPrecondition",
   "connection.version.floorExceeded": "failedPrecondition",
   "connection.version.mismatch": "failedPrecondition",
+  "daemon.backup.folderRefused": "failedPrecondition",
   "daemon.backup.notFound": "notFound",
   "daemon.data.eraseRunning": "failedPrecondition",
   "daemon.data.storeUnavailable": "unavailable",
@@ -96,6 +99,8 @@ export const REFUSAL_CODE_CATEGORIES = {
   "daemon.limitExceeded": "resourceExhausted",
   "daemon.repairing": "unavailable",
   "daemon.writeRefused": "unavailable",
+  "device.link.expired": "failedPrecondition",
+  "device.push.refused": "failedPrecondition",
   "device.statement.notFound": "notFound",
   "device.statement.refused": "invalidArgument",
   "git.action.unavailable": "failedPrecondition",
@@ -103,10 +108,17 @@ export const REFUSAL_CODE_CATEGORIES = {
   "git.generateRefused": "failedPrecondition",
   "git.host.invalid": "invalidArgument",
   "git.readFailed": "internal",
+  "git.review.notFound": "notFound",
   "highlight.readReplaced": "canceled",
+  "machine.editorList.unavailable": "unavailable",
   "machine.folder.topLevel.notOffered": "invalidArgument",
   "machine.keyChanged": "alreadyExists",
   "machine.permissionDenied": "permissionDenied",
+  "machine.remoteControl.off": "failedPrecondition",
+  "machine.remoteControl.onlyAtThisComputer": "permissionDenied",
+  "machine.remoteControl.unavailable": "unavailable",
+  "machine.wakeHelper.cleanupFailed": "failedPrecondition",
+  "machine.wakeHelper.installFailed": "failedPrecondition",
   "mcp.bindingStoreUnavailable": "unavailable",
   "mcp.registry.noNetwork": "unavailable",
   "mcp.server.blockedByPolicy": "permissionDenied",
@@ -130,7 +142,10 @@ export const REFUSAL_CODE_CATEGORIES = {
   "preview.page.notFound": "notFound",
   "preview.pageHost.alreadyHeld": "failedPrecondition",
   "preview.port.notShared": "permissionDenied",
+  "preview.port.unreachable": "unavailable",
   "preview.portShare.alreadyExists": "alreadyExists",
+  "preview.portTunnel.closed": "notFound",
+  "preview.portTunnel.offsetInvalid": "failedPrecondition",
   "project.branchPattern.refused": "invalidArgument",
   "project.clone.idempotencyConflict": "invalidArgument",
   "project.clone.refused": "invalidArgument",
@@ -171,6 +186,7 @@ export const REFUSAL_CODE_CATEGORIES = {
   "provider.standingRule.uneditable": "failedPrecondition",
   "provider.timeout": "deadlineExceeded",
   "provider.unavailable": "unavailable",
+  "provider.updateOfferChanged": "failedPrecondition",
   "question.answerInvalid": "invalidArgument",
   "question.answersIncomplete": "invalidArgument",
   "question.notClosable": "failedPrecondition",
@@ -232,6 +248,7 @@ export const REFUSAL_CODE_CATEGORIES = {
   "session.reviewNote.notFound": "notFound",
   "session.search.cursorUnresolvable": "invalidArgument",
   "session.sideQuestion.refused": "failedPrecondition",
+  "session.tag.limitReached": "resourceExhausted",
   "session.workingFolder.identityMismatch": "failedPrecondition",
   "session.workingFolder.missing": "failedPrecondition",
   "session.worktree.branchGone": "failedPrecondition",
@@ -265,8 +282,10 @@ export const REFUSAL_CODE_CATEGORIES = {
   "workflow.definition.importSchemaUnknown": "invalidArgument",
   "workflow.definition.notFound": "notFound",
   "workflow.definition.refused": "invalidArgument",
+  "workflow.draft.changed": "aborted",
   "workflow.humanForm.revisionStale": "aborted",
   "workflow.invalidTransition": "failedPrecondition",
+  "workflow.keptValue.changed": "aborted",
   "workflow.node.notFound": "notFound",
   "workflow.run.handleUndeclared": "failedPrecondition",
   "workflow.run.idempotencyConflict": "invalidArgument",
@@ -301,6 +320,7 @@ export const REFUSAL_CODE_CATEGORIES = {
   "workflow.version.notFound": "notFound",
   "workflow.version.stale": "aborted",
   "workflow.webhookToken.mismatch": "unauthenticated",
+  "workflow.webhookToken.stale": "aborted",
   "workspace.branchNameRequired": "invalidArgument",
   "workspace.executionRoot.unresolved": "failedPrecondition",
   "workspace.modeUnsupported": "invalidArgument",
@@ -376,6 +396,8 @@ export type RefusalCode =
   | "auth.token.expired"
   | "auth.token.invalid"
   | "channel.decryptionFailed"
+  | "channel.directPath.alreadyDirect"
+  | "channel.directPath.offerInvalid"
   | "channel.noCommonProfile"
   | "cloud.accountNotEntitled"
   | "cloud.githubRemoteRequired"
@@ -395,6 +417,7 @@ export type RefusalCode =
   | "connection.version.ceilingExceeded"
   | "connection.version.floorExceeded"
   | "connection.version.mismatch"
+  | "daemon.backup.folderRefused"
   | "daemon.backup.notFound"
   | "daemon.data.eraseRunning"
   | "daemon.data.storeUnavailable"
@@ -406,6 +429,8 @@ export type RefusalCode =
   | "daemon.limitExceeded"
   | "daemon.repairing"
   | "daemon.writeRefused"
+  | "device.link.expired"
+  | "device.push.refused"
   | "device.statement.notFound"
   | "device.statement.refused"
   | "git.action.unavailable"
@@ -413,10 +438,17 @@ export type RefusalCode =
   | "git.generateRefused"
   | "git.host.invalid"
   | "git.readFailed"
+  | "git.review.notFound"
   | "highlight.readReplaced"
   | "machine.folder.topLevel.notOffered"
+  | "machine.editorList.unavailable"
   | "machine.keyChanged"
   | "machine.permissionDenied"
+  | "machine.remoteControl.off"
+  | "machine.remoteControl.onlyAtThisComputer"
+  | "machine.remoteControl.unavailable"
+  | "machine.wakeHelper.installFailed"
+  | "machine.wakeHelper.cleanupFailed"
   | "mcp.bindingStoreUnavailable"
   | "mcp.registry.noNetwork"
   | "mcp.server.blockedByPolicy"
@@ -441,6 +473,9 @@ export type RefusalCode =
   | "preview.page.notFound"
   | "preview.port.notShared"
   | "preview.portShare.alreadyExists"
+  | "preview.portTunnel.closed"
+  | "preview.portTunnel.offsetInvalid"
+  | "preview.port.unreachable"
   | "project.branchPattern.refused"
   | "project.clone.idempotencyConflict"
   | "project.clone.refused"
@@ -481,6 +516,7 @@ export type RefusalCode =
   | "provider.standingRule.uneditable"
   | "provider.timeout"
   | "provider.unavailable"
+  | "provider.updateOfferChanged"
   | "question.answerInvalid"
   | "question.answersIncomplete"
   | "question.notClosable"
@@ -542,6 +578,7 @@ export type RefusalCode =
   | "session.reviewNote.notFound"
   | "session.search.cursorUnresolvable"
   | "session.sideQuestion.refused"
+  | "session.tag.limitReached"
   | "session.workingFolder.identityMismatch"
   | "session.workingFolder.missing"
   | "session.worktree.branchGone"
@@ -575,8 +612,10 @@ export type RefusalCode =
   | "workflow.definition.importSchemaUnknown"
   | "workflow.definition.notFound"
   | "workflow.definition.refused"
+  | "workflow.draft.changed"
   | "workflow.humanForm.revisionStale"
   | "workflow.invalidTransition"
+  | "workflow.keptValue.changed"
   | "workflow.node.notFound"
   | "workflow.run.handleUndeclared"
   | "workflow.run.idempotencyConflict"
@@ -611,6 +650,7 @@ export type RefusalCode =
   | "workflow.version.notFound"
   | "workflow.version.stale"
   | "workflow.webhookToken.mismatch"
+  | "workflow.webhookToken.stale"
   | "workspace.branchNameRequired"
   | "workspace.executionRoot.unresolved"
   | "workspace.modeUnsupported"
@@ -648,3 +688,8 @@ export type KnownRefusalCategory =
  * text of one a newer build sends, so a newer daemon's refusal is still read as a refusal.
  */
 export type RefusalCategory = KnownRefusalCategory | string;
+
+export {
+  validateKnownRefusalCategory,
+  validateRefusalCategory,
+} from "../checks/jsonrpc/refusal.js";

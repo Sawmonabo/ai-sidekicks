@@ -4,9 +4,10 @@
 // `daemon.status.read`: the service's own facts in one reply, and `daemon.crashReport.list`: the crash reports this machine keeps.
 
 import type { AccountSignOutCause } from "../account/sign-in.js";
+import type { ChannelPath } from "../channel/direct-path.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { EmptyPayload } from "../method-descriptor.js";
-import type { DistroName } from "../place.js";
+import type { DistroName, PlacedPath } from "../place.js";
 import type { ProcessIdentity } from "../process-identity.js";
 import type { ProviderWakeHelperState } from "../provider/account/methods.js";
 import type { ReleaseVersion } from "../release-manifest.js";
@@ -252,9 +253,13 @@ export interface DaemonRelayDevice {
    */
   name: string;
   /**
-   * Whether it is connected.
+   * Whether the device is connected to the relay.
    */
   connected: boolean;
+  /**
+   * The active channel's path, absent only when the device holds no channel.
+   */
+  path?: ChannelPath;
   /**
    * How long ago the last frame went out; absent when none has.
    */
@@ -284,6 +289,10 @@ export interface DaemonRelayStatus {
    * The pinned relay presented a key other than the one pinned when it was linked.
    */
   pinRefused: boolean;
+  /**
+   * This signed-in computer's active connection is waiting for an explicit reconnect.
+   */
+  displaced: boolean;
 }
 /**
  * A distribution that went back to its previous runtime after an upgrade failed.
@@ -340,6 +349,19 @@ export interface DaemonMachineKey {
   cause?: DaemonMachineKeyCause;
 }
 /**
+ * Distinct workspace folders held by the service, in place and path order.
+ */
+export interface DaemonWorkspaceStatus {
+  /**
+   * Each live checkout or root on an attached mount, once per place.
+   */
+  folders: PlacedPath[];
+  /**
+   * Additional distinct folders beyond the space in this reply.
+   */
+  omittedCount: number;
+}
+/**
  * Everything a status reader prints, in one reply.
  */
 export interface DaemonStatusReadResponse {
@@ -352,6 +374,11 @@ export interface DaemonStatusReadResponse {
    * ends it and never a process that took over its id.
    */
   processIdentity: ProcessIdentity;
+  /**
+   * The mapped executable's file identity on systems where containment prevents
+   * the client from inspecting it. Absent when unavailable.
+   */
+  processImage?: string;
   /**
    * The service's own version.
    */
@@ -376,6 +403,10 @@ export interface DaemonStatusReadResponse {
    * The data directory this service holds; a second service cannot hold it.
    */
   dataDirectory: string;
+  /**
+   * The service's workspace reading, empty when it holds none and `null` when unavailable.
+   */
+  workspaces: DaemonWorkspaceStatus | null;
   /**
    * The processor reading, or `null` when it could not be taken at this call.
    */
@@ -418,7 +449,7 @@ export interface DaemonStatusReadResponse {
   appToolsFailure?: string;
   /**
    * The machine's one wake helper, `installed`, `turnedOff` or `missing`: present on a system
-   * that uses the helper while any account's wake switch is on, and absent on one with no
+   * that uses the helper while the wake switch is on, and absent on one with no
    * helper.
    */
   wakeHelper?: ProviderWakeHelperState;
@@ -510,11 +541,15 @@ export interface DaemonStatusMethodDescriptors {
     readonly method: "daemon.status.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "daemon.crashReport.list": {
     readonly method: "daemon.crashReport.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link DAEMON_STATUS_METHOD_DESCRIPTORS}. */
@@ -535,10 +570,14 @@ export const DAEMON_STATUS_METHOD_DESCRIPTORS: DaemonStatusMethodDescriptors =
       method: "daemon.status.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "daemon.crashReport.list": /* @__PURE__ */ Object.freeze({
       method: "daemon.crashReport.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

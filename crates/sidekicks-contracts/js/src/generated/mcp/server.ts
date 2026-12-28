@@ -8,6 +8,7 @@ import type { PlacedPath, WslPlace } from "../place.js";
 import type { ProviderAccountId } from "../provider/account/record.js";
 import type { RuntimeBindingId } from "../provider/driver/runtime-binding.js";
 import type { ProviderId } from "../provider/id.js";
+import type { Sha256Hex } from "../release-manifest.js";
 import type { SessionId } from "../session/id.js";
 
 /**
@@ -203,7 +204,8 @@ export type McpServerBindingRef =
        */
       provider: ProviderId;
       /**
-       * The plugin's name.
+       * The provider's plugin identity. Codex includes the marketplace and,
+       * for a remote plugin, its remote id. Claude Code uses its plugin name.
        */
       scopeRef: string;
       /**
@@ -312,7 +314,8 @@ export type McpServerConfigChangedNotice =
        */
       provider: ProviderId;
       /**
-       * The plugin's name.
+       * The provider's plugin identity. Codex includes the marketplace and,
+       * for a remote plugin, its remote id. Claude Code uses its plugin name.
        */
       scopeRef: string;
       /**
@@ -848,16 +851,14 @@ export type McpAnsweredInventoryEntry =
        */
       observedAt?: WireInstant;
       /**
-       * Why the server reads `failed` where a read outside every session decided it:
-       * the machine probe's reading, in the provider's words or the daemon's line where
-       * the provider gave none, or the provider's own verdict on the plugin that
-       * declares the server, read with the provider's plugin list. Present only while
-       * one of those decides a `failed` status, with no credential, address query or
-       * file path in it.
+       * Why the server reads `failed`, from the deciding stdio leg, the machine
+       * probe or the provider's verdict on the plugin that declares the server.
+       * Present only while that reading decides the failure, with no credential,
+       * address query or file path in it.
        */
       failureReason?: string;
       /**
-       * Whether the service holds a sign-in at this server's current address.
+       * The provider's reported state or the service's held sign-in.
        */
       isSignedIn: boolean;
       /**
@@ -873,6 +874,10 @@ export type McpAnsweredInventoryEntry =
        */
       displayName?: string;
       /**
+       * The owning plugin's readable name and marketplace, separate from its binding.
+       */
+      pluginLabel?: string;
+      /**
        * Whether write-only arguments were withheld from the declaration.
        */
       hasSecretArgs: boolean;
@@ -881,9 +886,17 @@ export type McpAnsweredInventoryEntry =
        */
       canSignIn: boolean;
       /**
+       * Whether this read identifies an existing grant that can be revoked.
+       */
+      canSignOut: boolean;
+      /**
        * Whether the provider runs the sign-in in its own service.
        */
       signInByProvider: boolean;
+      /**
+       * Opaque comparison of the binding, sign-in owner and target, echoed by its actions.
+       */
+      observedSignIn?: Sha256Hex;
       /**
        * Each of the provider's policies that keeps the server out of sessions.
        */
@@ -973,16 +986,14 @@ export type McpAnsweredInventoryEntry =
        */
       observedAt?: WireInstant;
       /**
-       * Why the server reads `failed` where a read outside every session decided it:
-       * the machine probe's reading, in the provider's words or the daemon's line where
-       * the provider gave none, or the provider's own verdict on the plugin that
-       * declares the server, read with the provider's plugin list. Present only while
-       * one of those decides a `failed` status, with no credential, address query or
-       * file path in it.
+       * Why the server reads `failed`, from the deciding stdio leg, the machine
+       * probe or the provider's verdict on the plugin that declares the server.
+       * Present only while that reading decides the failure, with no credential,
+       * address query or file path in it.
        */
       failureReason?: string;
       /**
-       * Whether the service holds a sign-in at this server's current address.
+       * The provider's reported state or the service's held sign-in.
        */
       isSignedIn: boolean;
       /**
@@ -998,6 +1009,10 @@ export type McpAnsweredInventoryEntry =
        */
       displayName?: string;
       /**
+       * The owning plugin's readable name and marketplace, separate from its binding.
+       */
+      pluginLabel?: string;
+      /**
        * Whether write-only arguments were withheld from the declaration.
        */
       hasSecretArgs: boolean;
@@ -1006,9 +1021,17 @@ export type McpAnsweredInventoryEntry =
        */
       canSignIn: boolean;
       /**
+       * Whether this read identifies an existing grant that can be revoked.
+       */
+      canSignOut: boolean;
+      /**
        * Whether the provider runs the sign-in in its own service.
        */
       signInByProvider: boolean;
+      /**
+       * Opaque comparison of the binding, sign-in owner and target, echoed by its actions.
+       */
+      observedSignIn?: Sha256Hex;
       /**
        * Each of the provider's policies that keeps the server out of sessions.
        */
@@ -1098,16 +1121,14 @@ export type McpAnsweredInventoryEntry =
        */
       observedAt?: WireInstant;
       /**
-       * Why the server reads `failed` where a read outside every session decided it:
-       * the machine probe's reading, in the provider's words or the daemon's line where
-       * the provider gave none, or the provider's own verdict on the plugin that
-       * declares the server, read with the provider's plugin list. Present only while
-       * one of those decides a `failed` status, with no credential, address query or
-       * file path in it.
+       * Why the server reads `failed`, from the deciding stdio leg, the machine
+       * probe or the provider's verdict on the plugin that declares the server.
+       * Present only while that reading decides the failure, with no credential,
+       * address query or file path in it.
        */
       failureReason?: string;
       /**
-       * Whether the service holds a sign-in at this server's current address.
+       * The provider's reported state or the service's held sign-in.
        */
       isSignedIn: boolean;
       /**
@@ -1123,6 +1144,10 @@ export type McpAnsweredInventoryEntry =
        */
       displayName?: string;
       /**
+       * The owning plugin's readable name and marketplace, separate from its binding.
+       */
+      pluginLabel?: string;
+      /**
        * Whether write-only arguments were withheld from the declaration.
        */
       hasSecretArgs: boolean;
@@ -1131,9 +1156,17 @@ export type McpAnsweredInventoryEntry =
        */
       canSignIn: boolean;
       /**
+       * Whether this read identifies an existing grant that can be revoked.
+       */
+      canSignOut: boolean;
+      /**
        * Whether the provider runs the sign-in in its own service.
        */
       signInByProvider: boolean;
+      /**
+       * Opaque comparison of the binding, sign-in owner and target, echoed by its actions.
+       */
+      observedSignIn?: Sha256Hex;
       /**
        * Each of the provider's policies that keeps the server out of sessions.
        */
@@ -1190,7 +1223,8 @@ export type McpAnsweredInventoryEntry =
        */
       provider: ProviderId;
       /**
-       * The plugin's name.
+       * The provider's plugin identity. Codex includes the marketplace and,
+       * for a remote plugin, its remote id. Claude Code uses its plugin name.
        */
       scopeRef: string;
       /**
@@ -1219,16 +1253,14 @@ export type McpAnsweredInventoryEntry =
        */
       observedAt?: WireInstant;
       /**
-       * Why the server reads `failed` where a read outside every session decided it:
-       * the machine probe's reading, in the provider's words or the daemon's line where
-       * the provider gave none, or the provider's own verdict on the plugin that
-       * declares the server, read with the provider's plugin list. Present only while
-       * one of those decides a `failed` status, with no credential, address query or
-       * file path in it.
+       * Why the server reads `failed`, from the deciding stdio leg, the machine
+       * probe or the provider's verdict on the plugin that declares the server.
+       * Present only while that reading decides the failure, with no credential,
+       * address query or file path in it.
        */
       failureReason?: string;
       /**
-       * Whether the service holds a sign-in at this server's current address.
+       * The provider's reported state or the service's held sign-in.
        */
       isSignedIn: boolean;
       /**
@@ -1244,6 +1276,10 @@ export type McpAnsweredInventoryEntry =
        */
       displayName?: string;
       /**
+       * The owning plugin's readable name and marketplace, separate from its binding.
+       */
+      pluginLabel?: string;
+      /**
        * Whether write-only arguments were withheld from the declaration.
        */
       hasSecretArgs: boolean;
@@ -1252,9 +1288,17 @@ export type McpAnsweredInventoryEntry =
        */
       canSignIn: boolean;
       /**
+       * Whether this read identifies an existing grant that can be revoked.
+       */
+      canSignOut: boolean;
+      /**
        * Whether the provider runs the sign-in in its own service.
        */
       signInByProvider: boolean;
+      /**
+       * Opaque comparison of the binding, sign-in owner and target, echoed by its actions.
+       */
+      observedSignIn?: Sha256Hex;
       /**
        * Each of the provider's policies that keeps the server out of sessions.
        */
@@ -1340,16 +1384,14 @@ export type McpAnsweredInventoryEntry =
        */
       observedAt?: WireInstant;
       /**
-       * Why the server reads `failed` where a read outside every session decided it:
-       * the machine probe's reading, in the provider's words or the daemon's line where
-       * the provider gave none, or the provider's own verdict on the plugin that
-       * declares the server, read with the provider's plugin list. Present only while
-       * one of those decides a `failed` status, with no credential, address query or
-       * file path in it.
+       * Why the server reads `failed`, from the deciding stdio leg, the machine
+       * probe or the provider's verdict on the plugin that declares the server.
+       * Present only while that reading decides the failure, with no credential,
+       * address query or file path in it.
        */
       failureReason?: string;
       /**
-       * Whether the service holds a sign-in at this server's current address.
+       * The provider's reported state or the service's held sign-in.
        */
       isSignedIn: boolean;
       /**
@@ -1365,6 +1407,10 @@ export type McpAnsweredInventoryEntry =
        */
       displayName?: string;
       /**
+       * The owning plugin's readable name and marketplace, separate from its binding.
+       */
+      pluginLabel?: string;
+      /**
        * Whether write-only arguments were withheld from the declaration.
        */
       hasSecretArgs: boolean;
@@ -1373,9 +1419,17 @@ export type McpAnsweredInventoryEntry =
        */
       canSignIn: boolean;
       /**
+       * Whether this read identifies an existing grant that can be revoked.
+       */
+      canSignOut: boolean;
+      /**
        * Whether the provider runs the sign-in in its own service.
        */
       signInByProvider: boolean;
+      /**
+       * Opaque comparison of the binding, sign-in owner and target, echoed by its actions.
+       */
+      observedSignIn?: Sha256Hex;
       /**
        * Each of the provider's policies that keeps the server out of sessions.
        */
@@ -1457,16 +1511,14 @@ export type McpAnsweredInventoryEntry =
        */
       observedAt?: WireInstant;
       /**
-       * Why the server reads `failed` where a read outside every session decided it:
-       * the machine probe's reading, in the provider's words or the daemon's line where
-       * the provider gave none, or the provider's own verdict on the plugin that
-       * declares the server, read with the provider's plugin list. Present only while
-       * one of those decides a `failed` status, with no credential, address query or
-       * file path in it.
+       * Why the server reads `failed`, from the deciding stdio leg, the machine
+       * probe or the provider's verdict on the plugin that declares the server.
+       * Present only while that reading decides the failure, with no credential,
+       * address query or file path in it.
        */
       failureReason?: string;
       /**
-       * Whether the service holds a sign-in at this server's current address.
+       * The provider's reported state or the service's held sign-in.
        */
       isSignedIn: boolean;
       /**
@@ -1482,6 +1534,10 @@ export type McpAnsweredInventoryEntry =
        */
       displayName?: string;
       /**
+       * The owning plugin's readable name and marketplace, separate from its binding.
+       */
+      pluginLabel?: string;
+      /**
        * Whether write-only arguments were withheld from the declaration.
        */
       hasSecretArgs: boolean;
@@ -1490,9 +1546,17 @@ export type McpAnsweredInventoryEntry =
        */
       canSignIn: boolean;
       /**
+       * Whether this read identifies an existing grant that can be revoked.
+       */
+      canSignOut: boolean;
+      /**
        * Whether the provider runs the sign-in in its own service.
        */
       signInByProvider: boolean;
+      /**
+       * Opaque comparison of the binding, sign-in owner and target, echoed by its actions.
+       */
+      observedSignIn?: Sha256Hex;
       /**
        * Each of the provider's policies that keeps the server out of sessions.
        */
@@ -1580,16 +1644,14 @@ export type McpStoreUnavailableInventoryEntry =
        */
       observedAt?: WireInstant;
       /**
-       * Why the server reads `failed` where a read outside every session decided it:
-       * the machine probe's reading, in the provider's words or the daemon's line where
-       * the provider gave none, or the provider's own verdict on the plugin that
-       * declares the server, read with the provider's plugin list. Present only while
-       * one of those decides a `failed` status, with no credential, address query or
-       * file path in it.
+       * Why the server reads `failed`, from the deciding stdio leg, the machine
+       * probe or the provider's verdict on the plugin that declares the server.
+       * Present only while that reading decides the failure, with no credential,
+       * address query or file path in it.
        */
       failureReason?: string;
       /**
-       * Whether the service holds a sign-in at this server's current address.
+       * The provider's reported state or the service's held sign-in.
        */
       isSignedIn: boolean;
       /**
@@ -1605,6 +1667,10 @@ export type McpStoreUnavailableInventoryEntry =
        */
       displayName?: string;
       /**
+       * The owning plugin's readable name and marketplace, separate from its binding.
+       */
+      pluginLabel?: string;
+      /**
        * Whether write-only arguments were withheld from the declaration.
        */
       hasSecretArgs: boolean;
@@ -1613,9 +1679,17 @@ export type McpStoreUnavailableInventoryEntry =
        */
       canSignIn: boolean;
       /**
+       * Whether this read identifies an existing grant that can be revoked.
+       */
+      canSignOut: boolean;
+      /**
        * Whether the provider runs the sign-in in its own service.
        */
       signInByProvider: boolean;
+      /**
+       * Opaque comparison of the binding, sign-in owner and target, echoed by its actions.
+       */
+      observedSignIn?: Sha256Hex;
       /**
        * Each of the provider's policies that keeps the server out of sessions.
        */
@@ -1702,16 +1776,14 @@ export type McpStoreUnavailableInventoryEntry =
        */
       observedAt?: WireInstant;
       /**
-       * Why the server reads `failed` where a read outside every session decided it:
-       * the machine probe's reading, in the provider's words or the daemon's line where
-       * the provider gave none, or the provider's own verdict on the plugin that
-       * declares the server, read with the provider's plugin list. Present only while
-       * one of those decides a `failed` status, with no credential, address query or
-       * file path in it.
+       * Why the server reads `failed`, from the deciding stdio leg, the machine
+       * probe or the provider's verdict on the plugin that declares the server.
+       * Present only while that reading decides the failure, with no credential,
+       * address query or file path in it.
        */
       failureReason?: string;
       /**
-       * Whether the service holds a sign-in at this server's current address.
+       * The provider's reported state or the service's held sign-in.
        */
       isSignedIn: boolean;
       /**
@@ -1727,6 +1799,10 @@ export type McpStoreUnavailableInventoryEntry =
        */
       displayName?: string;
       /**
+       * The owning plugin's readable name and marketplace, separate from its binding.
+       */
+      pluginLabel?: string;
+      /**
        * Whether write-only arguments were withheld from the declaration.
        */
       hasSecretArgs: boolean;
@@ -1735,9 +1811,17 @@ export type McpStoreUnavailableInventoryEntry =
        */
       canSignIn: boolean;
       /**
+       * Whether this read identifies an existing grant that can be revoked.
+       */
+      canSignOut: boolean;
+      /**
        * Whether the provider runs the sign-in in its own service.
        */
       signInByProvider: boolean;
+      /**
+       * Opaque comparison of the binding, sign-in owner and target, echoed by its actions.
+       */
+      observedSignIn?: Sha256Hex;
       /**
        * Each of the provider's policies that keeps the server out of sessions.
        */
@@ -1824,16 +1908,14 @@ export type McpStoreUnavailableInventoryEntry =
        */
       observedAt?: WireInstant;
       /**
-       * Why the server reads `failed` where a read outside every session decided it:
-       * the machine probe's reading, in the provider's words or the daemon's line where
-       * the provider gave none, or the provider's own verdict on the plugin that
-       * declares the server, read with the provider's plugin list. Present only while
-       * one of those decides a `failed` status, with no credential, address query or
-       * file path in it.
+       * Why the server reads `failed`, from the deciding stdio leg, the machine
+       * probe or the provider's verdict on the plugin that declares the server.
+       * Present only while that reading decides the failure, with no credential,
+       * address query or file path in it.
        */
       failureReason?: string;
       /**
-       * Whether the service holds a sign-in at this server's current address.
+       * The provider's reported state or the service's held sign-in.
        */
       isSignedIn: boolean;
       /**
@@ -1849,6 +1931,10 @@ export type McpStoreUnavailableInventoryEntry =
        */
       displayName?: string;
       /**
+       * The owning plugin's readable name and marketplace, separate from its binding.
+       */
+      pluginLabel?: string;
+      /**
        * Whether write-only arguments were withheld from the declaration.
        */
       hasSecretArgs: boolean;
@@ -1857,9 +1943,17 @@ export type McpStoreUnavailableInventoryEntry =
        */
       canSignIn: boolean;
       /**
+       * Whether this read identifies an existing grant that can be revoked.
+       */
+      canSignOut: boolean;
+      /**
        * Whether the provider runs the sign-in in its own service.
        */
       signInByProvider: boolean;
+      /**
+       * Opaque comparison of the binding, sign-in owner and target, echoed by its actions.
+       */
+      observedSignIn?: Sha256Hex;
       /**
        * Each of the provider's policies that keeps the server out of sessions.
        */
@@ -1913,7 +2007,8 @@ export type McpStoreUnavailableInventoryEntry =
        */
       provider: ProviderId;
       /**
-       * The plugin's name.
+       * The provider's plugin identity. Codex includes the marketplace and,
+       * for a remote plugin, its remote id. Claude Code uses its plugin name.
        */
       scopeRef: string;
       /**
@@ -1942,16 +2037,14 @@ export type McpStoreUnavailableInventoryEntry =
        */
       observedAt?: WireInstant;
       /**
-       * Why the server reads `failed` where a read outside every session decided it:
-       * the machine probe's reading, in the provider's words or the daemon's line where
-       * the provider gave none, or the provider's own verdict on the plugin that
-       * declares the server, read with the provider's plugin list. Present only while
-       * one of those decides a `failed` status, with no credential, address query or
-       * file path in it.
+       * Why the server reads `failed`, from the deciding stdio leg, the machine
+       * probe or the provider's verdict on the plugin that declares the server.
+       * Present only while that reading decides the failure, with no credential,
+       * address query or file path in it.
        */
       failureReason?: string;
       /**
-       * Whether the service holds a sign-in at this server's current address.
+       * The provider's reported state or the service's held sign-in.
        */
       isSignedIn: boolean;
       /**
@@ -1967,6 +2060,10 @@ export type McpStoreUnavailableInventoryEntry =
        */
       displayName?: string;
       /**
+       * The owning plugin's readable name and marketplace, separate from its binding.
+       */
+      pluginLabel?: string;
+      /**
        * Whether write-only arguments were withheld from the declaration.
        */
       hasSecretArgs: boolean;
@@ -1975,9 +2072,17 @@ export type McpStoreUnavailableInventoryEntry =
        */
       canSignIn: boolean;
       /**
+       * Whether this read identifies an existing grant that can be revoked.
+       */
+      canSignOut: boolean;
+      /**
        * Whether the provider runs the sign-in in its own service.
        */
       signInByProvider: boolean;
+      /**
+       * Opaque comparison of the binding, sign-in owner and target, echoed by its actions.
+       */
+      observedSignIn?: Sha256Hex;
       /**
        * Each of the provider's policies that keeps the server out of sessions.
        */
@@ -2060,16 +2165,14 @@ export type McpStoreUnavailableInventoryEntry =
        */
       observedAt?: WireInstant;
       /**
-       * Why the server reads `failed` where a read outside every session decided it:
-       * the machine probe's reading, in the provider's words or the daemon's line where
-       * the provider gave none, or the provider's own verdict on the plugin that
-       * declares the server, read with the provider's plugin list. Present only while
-       * one of those decides a `failed` status, with no credential, address query or
-       * file path in it.
+       * Why the server reads `failed`, from the deciding stdio leg, the machine
+       * probe or the provider's verdict on the plugin that declares the server.
+       * Present only while that reading decides the failure, with no credential,
+       * address query or file path in it.
        */
       failureReason?: string;
       /**
-       * Whether the service holds a sign-in at this server's current address.
+       * The provider's reported state or the service's held sign-in.
        */
       isSignedIn: boolean;
       /**
@@ -2085,6 +2188,10 @@ export type McpStoreUnavailableInventoryEntry =
        */
       displayName?: string;
       /**
+       * The owning plugin's readable name and marketplace, separate from its binding.
+       */
+      pluginLabel?: string;
+      /**
        * Whether write-only arguments were withheld from the declaration.
        */
       hasSecretArgs: boolean;
@@ -2093,9 +2200,17 @@ export type McpStoreUnavailableInventoryEntry =
        */
       canSignIn: boolean;
       /**
+       * Whether this read identifies an existing grant that can be revoked.
+       */
+      canSignOut: boolean;
+      /**
        * Whether the provider runs the sign-in in its own service.
        */
       signInByProvider: boolean;
+      /**
+       * Opaque comparison of the binding, sign-in owner and target, echoed by its actions.
+       */
+      observedSignIn?: Sha256Hex;
       /**
        * Each of the provider's policies that keeps the server out of sessions.
        */
@@ -2174,16 +2289,14 @@ export type McpStoreUnavailableInventoryEntry =
        */
       observedAt?: WireInstant;
       /**
-       * Why the server reads `failed` where a read outside every session decided it:
-       * the machine probe's reading, in the provider's words or the daemon's line where
-       * the provider gave none, or the provider's own verdict on the plugin that
-       * declares the server, read with the provider's plugin list. Present only while
-       * one of those decides a `failed` status, with no credential, address query or
-       * file path in it.
+       * Why the server reads `failed`, from the deciding stdio leg, the machine
+       * probe or the provider's verdict on the plugin that declares the server.
+       * Present only while that reading decides the failure, with no credential,
+       * address query or file path in it.
        */
       failureReason?: string;
       /**
-       * Whether the service holds a sign-in at this server's current address.
+       * The provider's reported state or the service's held sign-in.
        */
       isSignedIn: boolean;
       /**
@@ -2199,6 +2312,10 @@ export type McpStoreUnavailableInventoryEntry =
        */
       displayName?: string;
       /**
+       * The owning plugin's readable name and marketplace, separate from its binding.
+       */
+      pluginLabel?: string;
+      /**
        * Whether write-only arguments were withheld from the declaration.
        */
       hasSecretArgs: boolean;
@@ -2207,9 +2324,17 @@ export type McpStoreUnavailableInventoryEntry =
        */
       canSignIn: boolean;
       /**
+       * Whether this read identifies an existing grant that can be revoked.
+       */
+      canSignOut: boolean;
+      /**
        * Whether the provider runs the sign-in in its own service.
        */
       signInByProvider: boolean;
+      /**
+       * Opaque comparison of the binding, sign-in owner and target, echoed by its actions.
+       */
+      observedSignIn?: Sha256Hex;
       /**
        * Each of the provider's policies that keeps the server out of sessions.
        */
@@ -2585,9 +2710,9 @@ export type McpServerDeleteRequest =
       clientIdempotencyKey: string;
     };
 /**
- * Turns one binding on or off. A connector or an organization's server is switched for one
- * project, `projectRoot`, by the daemon's own switch, never in the provider's config; every
- * other binding is switched where it applies and takes no `projectRoot`.
+ * Turns one binding on or off. A connector or an organization's server names
+ * `projectRoot`. The provider keeps that project's switch where supported, otherwise
+ * the daemon does. Other bindings apply in their own scope and take no `projectRoot`.
  */
 export type McpServerEnabledUpdateRequest =
   | {
@@ -2682,7 +2807,8 @@ export type McpServerEnabledUpdateRequest =
        */
       provider: ProviderId;
       /**
-       * The plugin's name.
+       * The provider's plugin identity. Codex includes the marketplace and,
+       * for a remote plugin, its remote id. Claude Code uses its plugin name.
        */
       scopeRef: string;
       /**
@@ -2844,7 +2970,8 @@ export type McpToolOverrideUpdateRequest =
        */
       provider: ProviderId;
       /**
-       * The plugin's name.
+       * The provider's plugin identity. Codex includes the marketplace and,
+       * for a remote plugin, its remote id. Claude Code uses its plugin name.
        */
       scopeRef: string;
       /**
@@ -2999,7 +3126,8 @@ export type McpToolOverrideClearRequest =
        */
       provider: ProviderId;
       /**
-       * The plugin's name.
+       * The provider's plugin identity. Codex includes the marketplace and,
+       * for a remote plugin, its remote id. Claude Code uses its plugin name.
        */
       scopeRef: string;
       /**
@@ -3070,7 +3198,7 @@ export type McpToolOverrideClearRequest =
       facet: McpToolOverrideFacet;
     };
 /**
- * A keyed command on one binding with nothing else to say: starting the daemon's sign-in.
+ * Starts a sign-in on one binding.
  */
 export type McpServerSignInRequest =
   | {
@@ -3087,6 +3215,10 @@ export type McpServerSignInRequest =
        * The press's key; a retry reuses it.
        */
       clientIdempotencyKey: string;
+      /**
+       * The displayed sign-in owner and target. A direct command resolves both on invocation.
+       */
+      observedSignIn?: Sha256Hex;
     }
   | {
       scope: "project";
@@ -3110,6 +3242,10 @@ export type McpServerSignInRequest =
        * The press's key; a retry reuses it.
        */
       clientIdempotencyKey: string;
+      /**
+       * The displayed sign-in owner and target. A direct command resolves both on invocation.
+       */
+      observedSignIn?: Sha256Hex;
     }
   | {
       scope: "local";
@@ -3133,6 +3269,10 @@ export type McpServerSignInRequest =
        * The press's key; a retry reuses it.
        */
       clientIdempotencyKey: string;
+      /**
+       * The displayed sign-in owner and target. A direct command resolves both on invocation.
+       */
+      observedSignIn?: Sha256Hex;
     }
   | {
       scope: "plugin";
@@ -3141,7 +3281,8 @@ export type McpServerSignInRequest =
        */
       provider: ProviderId;
       /**
-       * The plugin's name.
+       * The provider's plugin identity. Codex includes the marketplace and,
+       * for a remote plugin, its remote id. Claude Code uses its plugin name.
        */
       scopeRef: string;
       /**
@@ -3152,6 +3293,10 @@ export type McpServerSignInRequest =
        * The press's key; a retry reuses it.
        */
       clientIdempotencyKey: string;
+      /**
+       * The displayed sign-in owner and target. A direct command resolves both on invocation.
+       */
+      observedSignIn?: Sha256Hex;
     }
   | {
       scope: "connector";
@@ -3171,6 +3316,10 @@ export type McpServerSignInRequest =
        * The press's key; a retry reuses it.
        */
       clientIdempotencyKey: string;
+      /**
+       * The displayed sign-in owner and target. A direct command resolves both on invocation.
+       */
+      observedSignIn?: Sha256Hex;
     }
   | {
       scope: "managed";
@@ -3186,10 +3335,14 @@ export type McpServerSignInRequest =
        * The press's key; a retry reuses it.
        */
       clientIdempotencyKey: string;
+      /**
+       * The displayed sign-in owner and target. A direct command resolves both on invocation.
+       */
+      observedSignIn?: Sha256Hex;
     };
 /**
- * Signs out of the server at the address the binding's entry declares: the one sign-in every
- * binding at that address shares.
+ * Removes the selected account's native grant or the shared grant for the
+ * binding's complete server address, according to the provider's route.
  */
 export type McpServerSignOutRequest =
   | {
@@ -3206,6 +3359,10 @@ export type McpServerSignOutRequest =
        * The press's key; a retry reuses it.
        */
       clientIdempotencyKey: string;
+      /**
+       * The displayed sign-in owner and target. A direct command resolves both on invocation.
+       */
+      observedSignIn?: Sha256Hex;
     }
   | {
       scope: "project";
@@ -3229,6 +3386,10 @@ export type McpServerSignOutRequest =
        * The press's key; a retry reuses it.
        */
       clientIdempotencyKey: string;
+      /**
+       * The displayed sign-in owner and target. A direct command resolves both on invocation.
+       */
+      observedSignIn?: Sha256Hex;
     }
   | {
       scope: "local";
@@ -3252,6 +3413,10 @@ export type McpServerSignOutRequest =
        * The press's key; a retry reuses it.
        */
       clientIdempotencyKey: string;
+      /**
+       * The displayed sign-in owner and target. A direct command resolves both on invocation.
+       */
+      observedSignIn?: Sha256Hex;
     }
   | {
       scope: "plugin";
@@ -3260,7 +3425,8 @@ export type McpServerSignOutRequest =
        */
       provider: ProviderId;
       /**
-       * The plugin's name.
+       * The provider's plugin identity. Codex includes the marketplace and,
+       * for a remote plugin, its remote id. Claude Code uses its plugin name.
        */
       scopeRef: string;
       /**
@@ -3271,6 +3437,10 @@ export type McpServerSignOutRequest =
        * The press's key; a retry reuses it.
        */
       clientIdempotencyKey: string;
+      /**
+       * The displayed sign-in owner and target. A direct command resolves both on invocation.
+       */
+      observedSignIn?: Sha256Hex;
     }
   | {
       scope: "connector";
@@ -3290,6 +3460,10 @@ export type McpServerSignOutRequest =
        * The press's key; a retry reuses it.
        */
       clientIdempotencyKey: string;
+      /**
+       * The displayed sign-in owner and target. A direct command resolves both on invocation.
+       */
+      observedSignIn?: Sha256Hex;
     }
   | {
       scope: "managed";
@@ -3305,6 +3479,10 @@ export type McpServerSignOutRequest =
        * The press's key; a retry reuses it.
        */
       clientIdempotencyKey: string;
+      /**
+       * The displayed sign-in owner and target. A direct command resolves both on invocation.
+       */
+      observedSignIn?: Sha256Hex;
     };
 /**
  * Asks the provider to open a binding's connection again. It carries no key: it writes
@@ -3392,7 +3570,8 @@ export type McpServerReconnectRequest =
        */
       provider: ProviderId;
       /**
-       * The plugin's name.
+       * The provider's plugin identity. Codex includes the marketplace and,
+       * for a remote plugin, its remote id. Claude Code uses its plugin name.
        */
       scopeRef: string;
       /**
@@ -3531,9 +3710,17 @@ export interface McpManagedLayer {
  */
 export interface McpToolReading {
   /**
-   * The tool.
+   * The original name used for dispatch and overrides.
    */
   toolName: string;
+  /**
+   * The same PascalCase word a call uses when the tool's own name yields one.
+   */
+  toolWord?: string;
+  /**
+   * The server's title for this tool, in its original casing, when listed.
+   */
+  title?: string;
   /**
    * Whether the server's latest tool list includes this tool. Settings retains unlisted tools
    * with a saved override so the person can still clear it.
@@ -4024,9 +4211,8 @@ export interface McpServerMutationResponse {
    */
   liveResults?: McpLiveApplicationResult[];
   /**
-   * Present when the provider holds the change but its running service did not reload it, so
-   * the change applies at that service's next start; it says why, with no config value or file
-   * path.
+   * Explains a failed or unconfirmed reload after a saved change.
+   * Contains no configuration value or file path.
    */
   reloadFailure?: string;
 }
@@ -4045,9 +4231,8 @@ export interface McpServerDeleteResponse {
    */
   liveResults?: McpLiveApplicationResult[];
   /**
-   * Present when the provider holds the change but its running service did not reload it, so
-   * the change applies at that service's next start; it says why, with no config value or file
-   * path.
+   * Explains a failed or unconfirmed reload after a saved change.
+   * Contains no configuration value or file path.
    */
   reloadFailure?: string;
 }
@@ -4063,6 +4248,11 @@ export interface McpToolOverrideMutationResponse {
    * Each touched facet's grade.
    */
   applied: McpToolOverrideApplication;
+  /**
+   * Explains a failed or unconfirmed reload after a native tool setting was saved.
+   * Absent when the change needs no reload.
+   */
+  reloadFailure?: string;
 }
 /**
  * What starting a sign-in answers with: the sign-in page's address for the client to open. A

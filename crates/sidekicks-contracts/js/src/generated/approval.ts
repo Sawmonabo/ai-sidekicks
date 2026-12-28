@@ -11,8 +11,10 @@ import type { ToolCallActionKind, ToolCallId } from "./provider/tool-call.js";
 import type { Sha256Hex } from "./release-manifest.js";
 import type { RunId } from "./run/id.js";
 import type { SessionId } from "./session/id.js";
+import type { TerminalDirection } from "./terminal.js";
 import type { DeviceId } from "./trust-statement.js";
 import type { WorkflowNodeId } from "./workflow/definition/document.js";
+import type { WorkflowApprovalPurpose } from "./workflow/run/gate-resolution.js";
 import type { WorkflowRunId } from "./workflow/run/id.js";
 
 /** Every approval category, for the category each agent tool carries. */
@@ -23,6 +25,21 @@ export const APPROVAL_CATEGORIES = [
   "destructiveGit",
   "gate",
 ] as const;
+
+/** The ask no longer exists. */
+export const APPROVAL_NOT_FOUND_CODE = "approval.notFound" as const;
+
+/** Another answer has already settled this ask. */
+export const APPROVAL_ALREADY_RESOLVED_CODE = "approval.alreadyResolved" as const;
+
+/** The ask was canceled before this answer reached it. */
+export const APPROVAL_REQUEST_CANCELED_CODE = "approval.requestCanceled" as const;
+
+/** The card cannot take this answer and remains open. */
+export const APPROVAL_RESOLUTION_INVALID_CODE = "approval.resolutionInvalid" as const;
+
+/** On an answer, the provider took the decision but could not keep its rule. */
+export const APPROVAL_RULE_NOT_KEPT_CODE = "approval.rule.notKept" as const;
 
 /**
  * The daemon-minted id of one ask.
@@ -64,6 +81,10 @@ export type ApprovalHolder =
       nodeId?: WorkflowNodeId;
     };
 /**
+ * How a provider asks for a corrected subject when it must decline the original call.
+ */
+export type ApprovalEditFollowUp = "checkAgain" | "matchApproved";
+/**
  * What an ask is about. A plan, an agent's question and a tool server's question are not asks:
  * each is its own record, so none is a category here.
  */
@@ -94,10 +115,7 @@ export type RememberedScopeKind = "session" | "project";
  */
 export type RememberedRuleSense = "allow" | "block";
 /**
- * Why `approval.resolutionInvalid` refused an answer: a block on an ask that is not a network
- * request, a rule the ask does not offer, a rule over other words than the subject the card named,
- * a scope other than the one asked, a correction on an ask whose command or path cannot be
- * corrected, or a correction and a rule together.
+ * Why the answer does not fit its approval request.
  */
 export type ApprovalResolutionInvalidReason =
   | "blockOutsideNetworkAccess"
@@ -105,7 +123,16 @@ export type ApprovalResolutionInvalidReason =
   | "subjectMismatch"
   | "effectiveScopeBroader"
   | "editNotOffered"
+  | "editedCommandBlocked"
   | "editWithRule";
+/**
+ * Why a rule requested with an accepted answer could not be fully applied.
+ */
+export type ApprovalRuleSaveFailure =
+  | "providerSaveFailed"
+  | "recordingFailed"
+  | "rollbackFailed"
+  | "updateFailed";
 /**
  * Why `approval.requestCanceled` refused a create: the run ended or the session closed.
  */
@@ -127,9 +154,7 @@ export type ApprovalResolveRequest =
        */
       approvalRequestId: ApprovalRequestId;
       /**
-       * Minted by the answering client and echoed on the resolution event, so the
-       * device that settled the ask draws nothing and every other device draws that it
-       * was answered elsewhere.
+       * Client id echoed on the resolution event.
        */
       clientResolutionId: string;
       /**
@@ -143,10 +168,13 @@ export type ApprovalResolveRequest =
         [k: string]: unknown | undefined;
       };
       /**
-       * The command or path as the person changed it on the card before approving: what goes
-       * back to the provider and what the row records as having run.
+       * The requested replacement. Execution is recorded by the tool's own events.
        */
       editedAction?: string;
+      /**
+       * The person's one-time choice for a terminal request.
+       */
+      terminal?: TerminalDirection;
       /**
        * Never present: only a decline carries a reason.
        */
@@ -163,9 +191,7 @@ export type ApprovalResolveRequest =
        */
       approvalRequestId: ApprovalRequestId;
       /**
-       * Minted by the answering client and echoed on the resolution event, so the
-       * device that settled the ask draws nothing and every other device draws that it
-       * was answered elsewhere.
+       * Client id echoed on the resolution event.
        */
       clientResolutionId: string;
       /**
@@ -186,6 +212,10 @@ export type ApprovalResolveRequest =
        * Never present: only an approval carries an edited action.
        */
       editedAction?: never;
+      /**
+       * A decline grants no terminal access.
+       */
+      terminal?: never;
       /**
        * The rule to remember, a block; absent for a one-time answer.
        */
@@ -221,29 +251,33 @@ export type ApprovalProjectionRow =
        */
       scope: string;
       /**
-       * What it would touch, as the provider described it, the action aside, which
-       * `action` carries.
+       * The request's remaining details after projecting the typed fields.
        */
       resourceDescriptor: {
         [k: string]: unknown | undefined;
       };
       /**
+       * The purpose declared by a workflow approval step.
+       */
+      approvalPurpose?: WorkflowApprovalPurpose;
+      /**
+       * A request for one terminal operation, including the choice once approved.
+       */
+      terminal?: TerminalDirection;
+      /**
        * The words on the standing allow for this session.
        */
       subject: string;
       /**
-       * The provider's own line saying why this action stopped, control characters and
-       * escape codes stripped; absent where the provider sent none.
+       * The provider's reason, without control characters or escape codes.
        */
       reason?: string;
       /**
-       * What the ask would do and to what, whole, which the card shows in its
-       * fixed-width block; absent on a workflow gate's ask, which holds no action.
+       * The complete proposed action, absent on a workflow gate.
        */
       action?: ApprovalAction;
       /**
-       * The held tool call's id, where the provider named one, as the call's own
-       * transcript row carries it.
+       * The held tool call's id, where the provider named one.
        */
       toolCallId?: ToolCallId;
       /**
@@ -252,9 +286,7 @@ export type ApprovalProjectionRow =
        */
       standingAllowOffered: boolean;
       /**
-       * Whether that standing allow may also be written for the whole project: false
-       * on a chat, which has no project, and on a workflow command step's ask, which no
-       * provider relayed.
+       * Whether a standing allow may also cover the project.
        */
       projectScopeOffered: boolean;
       /**
@@ -314,29 +346,33 @@ export type ApprovalProjectionRow =
        */
       scope: string;
       /**
-       * What it would touch, as the provider described it, the action aside, which
-       * `action` carries.
+       * The request's remaining details after projecting the typed fields.
        */
       resourceDescriptor: {
         [k: string]: unknown | undefined;
       };
       /**
+       * The purpose declared by a workflow approval step.
+       */
+      approvalPurpose?: WorkflowApprovalPurpose;
+      /**
+       * A request for one terminal operation, including the choice once approved.
+       */
+      terminal?: TerminalDirection;
+      /**
        * The words on the standing allow for this session.
        */
       subject: string;
       /**
-       * The provider's own line saying why this action stopped, control characters and
-       * escape codes stripped; absent where the provider sent none.
+       * The provider's reason, without control characters or escape codes.
        */
       reason?: string;
       /**
-       * What the ask would do and to what, whole, which the card shows in its
-       * fixed-width block; absent on a workflow gate's ask, which holds no action.
+       * The complete proposed action, absent on a workflow gate.
        */
       action?: ApprovalAction;
       /**
-       * The held tool call's id, where the provider named one, as the call's own
-       * transcript row carries it.
+       * The held tool call's id, where the provider named one.
        */
       toolCallId?: ToolCallId;
       /**
@@ -345,9 +381,7 @@ export type ApprovalProjectionRow =
        */
       standingAllowOffered: boolean;
       /**
-       * Whether that standing allow may also be written for the whole project: false
-       * on a chat, which has no project, and on a workflow command step's ask, which no
-       * provider relayed.
+       * Whether a standing allow may also cover the project.
        */
       projectScopeOffered: boolean;
       /**
@@ -407,29 +441,33 @@ export type ApprovalProjectionRow =
        */
       scope: string;
       /**
-       * What it would touch, as the provider described it, the action aside, which
-       * `action` carries.
+       * The request's remaining details after projecting the typed fields.
        */
       resourceDescriptor: {
         [k: string]: unknown | undefined;
       };
       /**
+       * The purpose declared by a workflow approval step.
+       */
+      approvalPurpose?: WorkflowApprovalPurpose;
+      /**
+       * A request for one terminal operation, including the choice once approved.
+       */
+      terminal?: TerminalDirection;
+      /**
        * The words on the standing allow for this session.
        */
       subject: string;
       /**
-       * The provider's own line saying why this action stopped, control characters and
-       * escape codes stripped; absent where the provider sent none.
+       * The provider's reason, without control characters or escape codes.
        */
       reason?: string;
       /**
-       * What the ask would do and to what, whole, which the card shows in its
-       * fixed-width block; absent on a workflow gate's ask, which holds no action.
+       * The complete proposed action, absent on a workflow gate.
        */
       action?: ApprovalAction;
       /**
-       * The held tool call's id, where the provider named one, as the call's own
-       * transcript row carries it.
+       * The held tool call's id, where the provider named one.
        */
       toolCallId?: ToolCallId;
       /**
@@ -438,9 +476,7 @@ export type ApprovalProjectionRow =
        */
       standingAllowOffered: boolean;
       /**
-       * Whether that standing allow may also be written for the whole project: false
-       * on a chat, which has no project, and on a workflow command step's ask, which no
-       * provider relayed.
+       * Whether a standing allow may also cover the project.
        */
       projectScopeOffered: boolean;
       /**
@@ -500,29 +536,33 @@ export type ApprovalProjectionRow =
        */
       scope: string;
       /**
-       * What it would touch, as the provider described it, the action aside, which
-       * `action` carries.
+       * The request's remaining details after projecting the typed fields.
        */
       resourceDescriptor: {
         [k: string]: unknown | undefined;
       };
       /**
+       * The purpose declared by a workflow approval step.
+       */
+      approvalPurpose?: WorkflowApprovalPurpose;
+      /**
+       * A request for one terminal operation, including the choice once approved.
+       */
+      terminal?: TerminalDirection;
+      /**
        * The words on the standing allow for this session.
        */
       subject: string;
       /**
-       * The provider's own line saying why this action stopped, control characters and
-       * escape codes stripped; absent where the provider sent none.
+       * The provider's reason, without control characters or escape codes.
        */
       reason?: string;
       /**
-       * What the ask would do and to what, whole, which the card shows in its
-       * fixed-width block; absent on a workflow gate's ask, which holds no action.
+       * The complete proposed action, absent on a workflow gate.
        */
       action?: ApprovalAction;
       /**
-       * The held tool call's id, where the provider named one, as the call's own
-       * transcript row carries it.
+       * The held tool call's id, where the provider named one.
        */
       toolCallId?: ToolCallId;
       /**
@@ -531,9 +571,7 @@ export type ApprovalProjectionRow =
        */
       standingAllowOffered: boolean;
       /**
-       * Whether that standing allow may also be written for the whole project: false
-       * on a chat, which has no project, and on a workflow command step's ask, which no
-       * provider relayed.
+       * Whether a standing allow may also cover the project.
        */
       projectScopeOffered: boolean;
       /**
@@ -587,6 +625,10 @@ export interface ApprovalAction {
    * pattern, then the folder it searches where the provider named one.
    */
   targets: string[];
+  /**
+   * The tool word used in the transcript. The literal target still governs authorization.
+   */
+  toolWord?: string;
   /**
    * The binding reported for this tool call. Absent for tools outside server governance.
    */
@@ -698,6 +740,14 @@ export interface RememberedRule {
    */
   scope: RememberedScope;
   /**
+   * The server the person authorized, kept separate from the literal scope pattern.
+   */
+  toolServer?: McpServerBindingRef;
+  /**
+   * The tool word used in the transcript. The literal target still governs authorization.
+   */
+  toolWord?: string;
+  /**
    * When it was granted.
    */
   grantedAt: WireInstant;
@@ -739,10 +789,7 @@ export interface ApprovalRuleRevokeResponse {
   invalidationTrigger: "explicit";
 }
 /**
- * `approval.denial.override`: allows once an action the provider's own reviewer blocked. The
- * daemon tells the agent it may retry that one action, by each provider's own means; the agent
- * decides whether to retry. A press on a block already allowed is answered with the settled
- * override and sends nothing a second time.
+ * Allow one retry of an action blocked by the provider’s reviewer.
  */
 export interface ApprovalDenialOverrideRequest {
   /**
@@ -870,9 +917,14 @@ export interface ApprovalResolvedPayload {
    */
   declineReason?: string;
   /**
-   * The corrected command or path, which is what runs; only on `approval.approved`.
+   * The command or path the person requested on `approval.approved`. The original ask's
+   * descriptor says whether the provider needs a new call for the replacement.
    */
   editedAction?: string;
+  /**
+   * Which terminal and output the person chose for this one call.
+   */
+  terminal?: TerminalDirection;
 }
 /**
  * The `approval.canceled` payload: the ask ended unanswered with its run, its session, its
@@ -1054,26 +1106,36 @@ export interface ApprovalMethodDescriptors {
     readonly method: "approval.resolve";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "approval.list": {
     readonly method: "approval.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "approval.rule.list": {
     readonly method: "approval.rule.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "approval.rule.revoke": {
     readonly method: "approval.rule.revoke";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "approval.denial.override": {
     readonly method: "approval.denial.override";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link APPROVAL_METHOD_DESCRIPTORS}. */
@@ -1106,26 +1168,36 @@ export const APPROVAL_METHOD_DESCRIPTORS: ApprovalMethodDescriptors = /* @__PURE
       method: "approval.resolve",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "approval.list": /* @__PURE__ */ Object.freeze({
       method: "approval.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "approval.rule.list": /* @__PURE__ */ Object.freeze({
       method: "approval.rule.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "approval.rule.revoke": /* @__PURE__ */ Object.freeze({
       method: "approval.rule.revoke",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "approval.denial.override": /* @__PURE__ */ Object.freeze({
       method: "approval.denial.override",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   },
 );

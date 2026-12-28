@@ -518,36 +518,50 @@ export interface WorkflowRunControlMethodDescriptors {
     readonly method: "workflow.run.start";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.run.cancel": {
     readonly method: "workflow.run.cancel";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.run.resume": {
     readonly method: "workflow.run.resume";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.run.retry": {
     readonly method: "workflow.run.retry";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.run.rerun": {
     readonly method: "workflow.run.rerun";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.node.execute": {
     readonly method: "workflow.node.execute";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.results.post": {
     readonly method: "workflow.results.post";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link WORKFLOW_RUN_CONTROL_METHOD_DESCRIPTORS}. */
@@ -588,35 +602,49 @@ export const WORKFLOW_RUN_CONTROL_METHOD_DESCRIPTORS: WorkflowRunControlMethodDe
       method: "workflow.run.start",
       procedureType: "mutation",
       mutating: true,
+      keyed: true,
+      takesCallSlot: true,
     }),
     "workflow.run.cancel": /* @__PURE__ */ Object.freeze({
       method: "workflow.run.cancel",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.run.resume": /* @__PURE__ */ Object.freeze({
       method: "workflow.run.resume",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.run.retry": /* @__PURE__ */ Object.freeze({
       method: "workflow.run.retry",
       procedureType: "mutation",
       mutating: true,
+      keyed: true,
+      takesCallSlot: true,
     }),
     "workflow.run.rerun": /* @__PURE__ */ Object.freeze({
       method: "workflow.run.rerun",
       procedureType: "mutation",
       mutating: true,
+      keyed: true,
+      takesCallSlot: true,
     }),
     "workflow.node.execute": /* @__PURE__ */ Object.freeze({
       method: "workflow.node.execute",
       procedureType: "mutation",
       mutating: true,
+      keyed: true,
+      takesCallSlot: true,
     }),
     "workflow.results.post": /* @__PURE__ */ Object.freeze({
       method: "workflow.results.post",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

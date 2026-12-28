@@ -5,6 +5,7 @@
 
 import type { CredentialGeneration, ProviderAccountId } from "../provider/account/record.js";
 import type { ProviderUsageLimitResetBoundary } from "../provider/driver/usage-limit.js";
+import type { ProviderId } from "../provider/id.js";
 
 /**
  * Who ended a refused turn: the provider, whose cause the driver normalized, or the app's own
@@ -22,10 +23,14 @@ export type TooLongTurnCutFailureCause =
   | "turnUnnamed"
   | "requestFailed";
 /**
+ * Whose account reached a workspace spending cap or ran out of workspace credits.
+ */
+export type UsageWorkspaceRole = "owner" | "member";
+/**
  * Why a run failed, on `agent.run.failed`, discriminated on `cause`: the refusal, the provider's
  * usage limit, the provider's spent retries, a setup gate's failure, a turn too long for the
- * context window, no flex capacity for a turn on flex, or a helper's lead's process ending. A
- * reload redraws the run's last row from this cause alone.
+ * context window, no flex capacity for a turn on flex, a failed model retry, or a helper's
+ * lead's process ending. A failed model retry draws its intervention's receipt.
  */
 export type RunFailureCause =
   | {
@@ -66,16 +71,50 @@ export type RunFailureCause =
        */
       credentialGeneration: CredentialGeneration;
       /**
+       * An explicit workspace usage limit. Absent for an ordinary plan limit.
+       */
+      workspaceRole?: UsageWorkspaceRole;
+      /**
        * When the spent window resets; absent when no reset instant was known.
        */
       resetBoundary?: ProviderUsageLimitResetBoundary;
     }
   | {
-      cause: "retriesExhausted";
+      cause: "workspaceCreditsDepleted";
       /**
        * Always `provider`.
        */
       origin: "provider";
+      /**
+       * The payer on the request that failed.
+       */
+      providerAccountId: ProviderAccountId;
+      /**
+       * The credential that received the notice.
+       */
+      credentialGeneration: CredentialGeneration;
+      /**
+       * The provider's distinction between owners and members.
+       */
+      workspaceRole: UsageWorkspaceRole;
+    }
+  | {
+      cause: "retriesExhausted";
+      /**
+       * The provider that exhausted its retries, preserved even if the session moves.
+       */
+      provider: ProviderId;
+      /**
+       * Always `provider`.
+       */
+      origin: "provider";
+    }
+  | {
+      cause: "fasterModelRetryFailed";
+      /**
+       * Always `daemon`.
+       */
+      origin: "daemon";
     }
   | {
       cause: "setupFailed";
@@ -113,6 +152,14 @@ export type RunFailureCause =
   | {
       cause: "flexCapacityUnavailable";
       /**
+       * The tier that was unavailable, used to retry the original request.
+       */
+      outputSpeed: string;
+      /**
+       * The provider's ordinary tier, offered for one turn only.
+       */
+      standardOutputSpeed: string;
+      /**
        * Always `provider`.
        */
       origin: "provider";
@@ -145,4 +192,5 @@ export {
   validateRunRefusedOrigin,
   validateTooLongTurnCutFailure,
   validateTooLongTurnCutFailureCause,
+  validateUsageWorkspaceRole,
 } from "../checks/run/failure-cause.js";

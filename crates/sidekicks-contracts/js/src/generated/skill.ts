@@ -119,7 +119,7 @@ export type SkillWriteRefusedReason =
   | "notOrphaned";
 
 /**
- * Whether a skill is on one provider.
+ * One switch the person changes in a preview or save.
  */
 export interface SkillProviderAvailability {
   /**
@@ -130,6 +130,23 @@ export interface SkillProviderAvailability {
    * Whether the skill is on it.
    */
   available: boolean;
+}
+/**
+ * A provider's effective setting and whether it came from a switch on this folder.
+ */
+export interface SkillProviderStatus {
+  /**
+   * The provider.
+   */
+  provider: ProviderId;
+  /**
+   * Whether the skill is on it.
+   */
+  available: boolean;
+  /**
+   * The person set this switch, even if it now matches the origin default.
+   */
+  explicit: boolean;
 }
 /**
  * What a person types to call a skill on one provider, in that provider's own form.
@@ -228,7 +245,7 @@ export interface SkillListEntry {
   /**
    * Which providers it reaches.
    */
-  availability: SkillProviderAvailability[];
+  availability: SkillProviderStatus[];
   /**
    * What a person types to call it.
    */
@@ -523,10 +540,10 @@ export interface SkillAvailabilityUpdateResponse {
   /**
    * The availability.
    */
-  availability: SkillProviderAvailability[];
+  availability: SkillProviderStatus[];
 }
 /**
- * `skill.scan`: the scan a widening runs: the folder, and the provider it is widened onto.
+ * `skill.scan`: preview the saved folder with any unsaved edits applied in memory.
  */
 export interface SkillScanRequest {
   /**
@@ -537,6 +554,26 @@ export interface SkillScanRequest {
    * The provider it is widened onto.
    */
   provider: ProviderId;
+  /**
+   * The listed revision the edits apply to.
+   */
+  expectedRevision: string;
+  /**
+   * The supporting files changed, added or renamed in the editor.
+   */
+  files: SkillFileChange[];
+  /**
+   * The listed files omitted from this draft.
+   */
+  removedPaths: string[];
+  /**
+   * A changed description, otherwise keep the saved front matter.
+   */
+  description?: string;
+  /**
+   * The edited body of `SKILL.md`, otherwise read it from disk.
+   */
+  body?: string;
 }
 /**
  * One tool of another provider that a file names: its name as words in sentence case, never its
@@ -641,51 +678,71 @@ export interface SkillMethodDescriptors {
     readonly method: "skill.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "skill.subscribe": {
     readonly method: "skill.subscribe";
     readonly procedureType: "subscription";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "skill.file.read": {
     readonly method: "skill.file.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "skill.create": {
     readonly method: "skill.create";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "skill.update": {
     readonly method: "skill.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "skill.callForm.read": {
     readonly method: "skill.callForm.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "skill.availability.update": {
     readonly method: "skill.availability.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "skill.scan": {
     readonly method: "skill.scan";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "skill.record.reattach": {
     readonly method: "skill.record.reattach";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "skill.record.discard": {
     readonly method: "skill.record.discard";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link SKILL_METHOD_DESCRIPTORS}. */
@@ -735,50 +792,70 @@ export const SKILL_METHOD_DESCRIPTORS: SkillMethodDescriptors = /* @__PURE__ */ 
     method: "skill.list",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "skill.subscribe": /* @__PURE__ */ Object.freeze({
     method: "skill.subscribe",
     procedureType: "subscription",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "skill.file.read": /* @__PURE__ */ Object.freeze({
     method: "skill.file.read",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "skill.create": /* @__PURE__ */ Object.freeze({
     method: "skill.create",
     procedureType: "mutation",
     mutating: true,
+    keyed: true,
+    takesCallSlot: true,
   }),
   "skill.update": /* @__PURE__ */ Object.freeze({
     method: "skill.update",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "skill.callForm.read": /* @__PURE__ */ Object.freeze({
     method: "skill.callForm.read",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "skill.availability.update": /* @__PURE__ */ Object.freeze({
     method: "skill.availability.update",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "skill.scan": /* @__PURE__ */ Object.freeze({
     method: "skill.scan",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "skill.record.reattach": /* @__PURE__ */ Object.freeze({
     method: "skill.record.reattach",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
   "skill.record.discard": /* @__PURE__ */ Object.freeze({
     method: "skill.record.discard",
     procedureType: "mutation",
     mutating: true,
+    keyed: false,
+    takesCallSlot: true,
   }),
 });

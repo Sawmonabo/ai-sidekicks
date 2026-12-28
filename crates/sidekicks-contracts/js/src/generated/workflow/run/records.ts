@@ -7,6 +7,7 @@ import type { ApprovalDecision } from "../../approval.js";
 import type { WireInstant } from "../../internal/wire-scalars.js";
 import type { EmptyPayload } from "../../method-descriptor.js";
 import type { SessionId } from "../../session/id.js";
+import type { DeviceId } from "../../trust-statement.js";
 import type {
   WorkflowDefinitionId,
   WorkflowEdgeId,
@@ -27,7 +28,12 @@ import type {
 } from "./retention.js";
 import type { WorkflowRunEpoch } from "./snapshot.js";
 import type { WorkflowCost, WorkflowStep } from "./step/record.js";
-import type { WorkflowRunMode, WorkflowStartedBy, WorkflowTriggerKind } from "./trigger.js";
+import type {
+  WorkflowMissedFire,
+  WorkflowRunMode,
+  WorkflowStartedBy,
+  WorkflowTriggerKind,
+} from "./trigger.js";
 
 /**
  * `Delete run` on a new, running or waiting run or a run parked on a failed or stopped step,
@@ -60,6 +66,10 @@ export type WorkflowChainQuestion =
        * When it was answered.
        */
       answeredAt: WireInstant;
+      /**
+       * The answering device when the committed gate receipt has been read.
+       */
+      deviceId?: DeviceId;
     };
 /**
  * The end snapshot a finished run's `Open in Review` compares with its start: pinned to the
@@ -116,6 +126,10 @@ export type WorkflowRun =
        */
       triggerKind: WorkflowTriggerKind;
       /**
+       * The missed schedule occurrence recorded on this run's trigger.
+       */
+      missedFire?: WorkflowMissedFire;
+      /**
        * Who or what started it.
        */
       startedBy: WorkflowStartedBy;
@@ -167,6 +181,10 @@ export type WorkflowRun =
        * The kind of trigger node that started it.
        */
       triggerKind: WorkflowTriggerKind;
+      /**
+       * The missed schedule occurrence recorded on this run's trigger.
+       */
+      missedFire?: WorkflowMissedFire;
       /**
        * Who or what started it.
        */
@@ -220,6 +238,10 @@ export type WorkflowRun =
        */
       triggerKind: WorkflowTriggerKind;
       /**
+       * The missed schedule occurrence recorded on this run's trigger.
+       */
+      missedFire?: WorkflowMissedFire;
+      /**
        * Who or what started it.
        */
       startedBy: WorkflowStartedBy;
@@ -271,6 +293,10 @@ export type WorkflowRun =
        * The kind of trigger node that started it.
        */
       triggerKind: WorkflowTriggerKind;
+      /**
+       * The missed schedule occurrence recorded on this run's trigger.
+       */
+      missedFire?: WorkflowMissedFire;
       /**
        * Who or what started it.
        */
@@ -324,6 +350,10 @@ export type WorkflowRun =
        */
       triggerKind: WorkflowTriggerKind;
       /**
+       * The missed schedule occurrence recorded on this run's trigger.
+       */
+      missedFire?: WorkflowMissedFire;
+      /**
        * Who or what started it.
        */
       startedBy: WorkflowStartedBy;
@@ -375,6 +405,10 @@ export type WorkflowRun =
        * The kind of trigger node that started it.
        */
       triggerKind: WorkflowTriggerKind;
+      /**
+       * The missed schedule occurrence recorded on this run's trigger.
+       */
+      missedFire?: WorkflowMissedFire;
       /**
        * Who or what started it.
        */
@@ -428,6 +462,10 @@ export type WorkflowRun =
        */
       triggerKind: WorkflowTriggerKind;
       /**
+       * The missed schedule occurrence recorded on this run's trigger.
+       */
+      missedFire?: WorkflowMissedFire;
+      /**
        * Who or what started it.
        */
       startedBy: WorkflowStartedBy;
@@ -479,6 +517,10 @@ export type WorkflowRun =
        * The kind of trigger node that started it.
        */
       triggerKind: WorkflowTriggerKind;
+      /**
+       * The missed schedule occurrence recorded on this run's trigger.
+       */
+      missedFire?: WorkflowMissedFire;
       /**
        * Who or what started it.
        */
@@ -539,6 +581,10 @@ export type WorkflowRunReadResponse =
        */
       triggerKind: WorkflowTriggerKind;
       /**
+       * The missed schedule occurrence recorded on this run's trigger.
+       */
+      missedFire?: WorkflowMissedFire;
+      /**
        * Who or what started it.
        */
       startedBy: WorkflowStartedBy;
@@ -575,7 +621,7 @@ export type WorkflowRunReadResponse =
        */
       steps: WorkflowStep[];
       /**
-       * Summed from the steps' stored amounts; absent where no provider was billed.
+       * Summed from the requests of every step, including failed attempts.
        */
       cost?: WorkflowCost;
       /**
@@ -631,6 +677,10 @@ export type WorkflowRunReadResponse =
        */
       triggerKind: WorkflowTriggerKind;
       /**
+       * The missed schedule occurrence recorded on this run's trigger.
+       */
+      missedFire?: WorkflowMissedFire;
+      /**
        * Who or what started it.
        */
       startedBy: WorkflowStartedBy;
@@ -667,7 +717,7 @@ export type WorkflowRunReadResponse =
        */
       steps: WorkflowStep[];
       /**
-       * Summed from the steps' stored amounts; absent where no provider was billed.
+       * Summed from the requests of every step, including failed attempts.
        */
       cost?: WorkflowCost;
       /**
@@ -723,6 +773,10 @@ export type WorkflowRunReadResponse =
        */
       triggerKind: WorkflowTriggerKind;
       /**
+       * The missed schedule occurrence recorded on this run's trigger.
+       */
+      missedFire?: WorkflowMissedFire;
+      /**
        * Who or what started it.
        */
       startedBy: WorkflowStartedBy;
@@ -759,7 +813,7 @@ export type WorkflowRunReadResponse =
        */
       steps: WorkflowStep[];
       /**
-       * Summed from the steps' stored amounts; absent where no provider was billed.
+       * Summed from the requests of every step, including failed attempts.
        */
       cost?: WorkflowCost;
       /**
@@ -815,6 +869,10 @@ export type WorkflowRunReadResponse =
        */
       triggerKind: WorkflowTriggerKind;
       /**
+       * The missed schedule occurrence recorded on this run's trigger.
+       */
+      missedFire?: WorkflowMissedFire;
+      /**
        * Who or what started it.
        */
       startedBy: WorkflowStartedBy;
@@ -851,7 +909,7 @@ export type WorkflowRunReadResponse =
        */
       steps: WorkflowStep[];
       /**
-       * Summed from the steps' stored amounts; absent where no provider was billed.
+       * Summed from the requests of every step, including failed attempts.
        */
       cost?: WorkflowCost;
       /**
@@ -907,6 +965,10 @@ export type WorkflowRunReadResponse =
        */
       triggerKind: WorkflowTriggerKind;
       /**
+       * The missed schedule occurrence recorded on this run's trigger.
+       */
+      missedFire?: WorkflowMissedFire;
+      /**
        * Who or what started it.
        */
       startedBy: WorkflowStartedBy;
@@ -943,7 +1005,7 @@ export type WorkflowRunReadResponse =
        */
       steps: WorkflowStep[];
       /**
-       * Summed from the steps' stored amounts; absent where no provider was billed.
+       * Summed from the requests of every step, including failed attempts.
        */
       cost?: WorkflowCost;
       /**
@@ -999,6 +1061,10 @@ export type WorkflowRunReadResponse =
        */
       triggerKind: WorkflowTriggerKind;
       /**
+       * The missed schedule occurrence recorded on this run's trigger.
+       */
+      missedFire?: WorkflowMissedFire;
+      /**
        * Who or what started it.
        */
       startedBy: WorkflowStartedBy;
@@ -1035,7 +1101,7 @@ export type WorkflowRunReadResponse =
        */
       steps: WorkflowStep[];
       /**
-       * Summed from the steps' stored amounts; absent where no provider was billed.
+       * Summed from the requests of every step, including failed attempts.
        */
       cost?: WorkflowCost;
       /**
@@ -1091,6 +1157,10 @@ export type WorkflowRunReadResponse =
        */
       triggerKind: WorkflowTriggerKind;
       /**
+       * The missed schedule occurrence recorded on this run's trigger.
+       */
+      missedFire?: WorkflowMissedFire;
+      /**
        * Who or what started it.
        */
       startedBy: WorkflowStartedBy;
@@ -1127,7 +1197,7 @@ export type WorkflowRunReadResponse =
        */
       steps: WorkflowStep[];
       /**
-       * Summed from the steps' stored amounts; absent where no provider was billed.
+       * Summed from the requests of every step, including failed attempts.
        */
       cost?: WorkflowCost;
       /**
@@ -1183,6 +1253,10 @@ export type WorkflowRunReadResponse =
        */
       triggerKind: WorkflowTriggerKind;
       /**
+       * The missed schedule occurrence recorded on this run's trigger.
+       */
+      missedFire?: WorkflowMissedFire;
+      /**
        * Who or what started it.
        */
       startedBy: WorkflowStartedBy;
@@ -1219,7 +1293,7 @@ export type WorkflowRunReadResponse =
        */
       steps: WorkflowStep[];
       /**
-       * Summed from the steps' stored amounts; absent where no provider was billed.
+       * Summed from the requests of every step, including failed attempts.
        */
       cost?: WorkflowCost;
       /**
@@ -1331,41 +1405,57 @@ export interface WorkflowRunRecordMethodDescriptors {
     readonly method: "workflow.run.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.run.list": {
     readonly method: "workflow.run.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.run.delete": {
     readonly method: "workflow.run.delete";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.run.purge.preview": {
     readonly method: "workflow.run.purge.preview";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.run.purge": {
     readonly method: "workflow.run.purge";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.run.keep.update": {
     readonly method: "workflow.run.keep.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.run.attention.list": {
     readonly method: "workflow.run.attention.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "workflow.newRunHold.update": {
     readonly method: "workflow.newRunHold.update";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: false;
   };
 }
 /** The params, result and emission types of each method of {@link WORKFLOW_RUN_RECORD_METHOD_DESCRIPTORS}. */
@@ -1413,40 +1503,56 @@ export const WORKFLOW_RUN_RECORD_METHOD_DESCRIPTORS: WorkflowRunRecordMethodDesc
       method: "workflow.run.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.run.list": /* @__PURE__ */ Object.freeze({
       method: "workflow.run.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.run.delete": /* @__PURE__ */ Object.freeze({
       method: "workflow.run.delete",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.run.purge.preview": /* @__PURE__ */ Object.freeze({
       method: "workflow.run.purge.preview",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.run.purge": /* @__PURE__ */ Object.freeze({
       method: "workflow.run.purge",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.run.keep.update": /* @__PURE__ */ Object.freeze({
       method: "workflow.run.keep.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.run.attention.list": /* @__PURE__ */ Object.freeze({
       method: "workflow.run.attention.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "workflow.newRunHold.update": /* @__PURE__ */ Object.freeze({
       method: "workflow.newRunHold.update",
       procedureType: "mutation",
       mutating: true,
+      keyed: false,
+      takesCallSlot: false,
     }),
   });

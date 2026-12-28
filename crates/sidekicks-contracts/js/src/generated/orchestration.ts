@@ -423,6 +423,10 @@ export interface AgentChildRunLinkListResponse {
    */
   children: ChildRunLink[];
   /**
+   * The list's stop targets in dispatch order, including held helpers eligible for a final stop.
+   */
+  stopTargets: RunId[];
+  /**
    * The badge's figures.
    */
   counts: ChildRunCounts;
@@ -452,21 +456,29 @@ export interface OrchestrationMethodDescriptors {
     readonly method: "agent.run.create";
     readonly procedureType: "mutation";
     readonly mutating: true;
+    readonly keyed: true;
+    readonly takesCallSlot: true;
   };
   readonly "agent.childRunLink.list": {
     readonly method: "agent.childRunLink.list";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.budget.read": {
     readonly method: "session.budget.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
   readonly "session.costReceipt.read": {
     readonly method: "session.costReceipt.read";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link ORCHESTRATION_METHOD_DESCRIPTORS}. */
@@ -498,20 +510,28 @@ export const ORCHESTRATION_METHOD_DESCRIPTORS: OrchestrationMethodDescriptors =
       method: "agent.run.create",
       procedureType: "mutation",
       mutating: true,
+      keyed: true,
+      takesCallSlot: true,
     }),
     "agent.childRunLink.list": /* @__PURE__ */ Object.freeze({
       method: "agent.childRunLink.list",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.budget.read": /* @__PURE__ */ Object.freeze({
       method: "session.budget.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
     "session.costReceipt.read": /* @__PURE__ */ Object.freeze({
       method: "session.costReceipt.read",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

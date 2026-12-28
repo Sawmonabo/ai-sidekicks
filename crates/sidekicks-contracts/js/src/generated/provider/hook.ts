@@ -45,6 +45,8 @@ export interface ProviderHookMethodDescriptors {
     readonly method: "provider.hook.call";
     readonly procedureType: "query";
     readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
   };
 }
 /** The params, result and emission types of each method of {@link PROVIDER_HOOK_METHOD_DESCRIPTORS}. */
@@ -64,5 +66,7 @@ export const PROVIDER_HOOK_METHOD_DESCRIPTORS: ProviderHookMethodDescriptors =
       method: "provider.hook.call",
       procedureType: "query",
       mutating: false,
+      keyed: false,
+      takesCallSlot: true,
     }),
   });

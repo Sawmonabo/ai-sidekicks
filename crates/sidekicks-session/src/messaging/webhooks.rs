@@ -8,10 +8,9 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::provider::account::record::{CredentialGeneration, ProviderAccountId};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::queue::QueueItemId;
-use sidekicks_contracts::session::controls::methods::SessionWebhook;
+use sidekicks_contracts::session::controls::methods::{SessionWebhook, SessionWebhookEvents};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::SessionWebhookId;
-use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::text_column;
@@ -51,7 +50,7 @@ pub struct Subscription {
     /// Label supplied by the person.
     pub source: FreeFormText<64>,
     /// Exact names allowed at creation.
-    pub events: UniqueList<FreeFormText<64>, 1, 16>,
+    pub events: SessionWebhookEvents,
     /// The original authorized destination.
     pub target: WebhookTarget,
 }
