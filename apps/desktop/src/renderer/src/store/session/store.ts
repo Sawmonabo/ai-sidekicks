@@ -66,7 +66,7 @@ import { EntryCaret } from "./entry-caret.js";
 import { ComposerRequests } from "./composer-requests.js";
 import { SentMessages } from "./sent-messages.js";
 import { HeldValues } from "./held-values.js";
-import { hasTemporaryChanges, temporaryWords } from "../drafts.js";
+import { hasTemporaryChanges, temporaryWords, type UnsentScope } from "../drafts.js";
 import { toReadableStore, type ReadableStore } from "../readable-store.js";
 import { RepairReplay } from "./repair-replay.js";
 import {
@@ -175,9 +175,8 @@ export class SessionStore {
     );
   }
 
-  public unsentText(): string[] {
-    const edit = this.composerRequests.editSnapshot();
-    const words = temporaryWords(this.heldValues, edit?.hasChanges() ? edit.held : undefined);
+  public unsentText(scope: UnsentScope = "all"): string[] {
+    const words = temporaryWords(this.heldValues, this.composerRequests.editSnapshot(), scope);
     for (const child of this.#children.values()) words.push(...child.unsentText());
     return words;
   }

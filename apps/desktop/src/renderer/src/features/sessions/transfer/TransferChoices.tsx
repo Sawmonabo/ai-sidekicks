@@ -4,6 +4,9 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { SessionTransferStartRequest } from "@ai-sidekicks/contracts/session/transfer";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { UnsentText } from "#renderer/components/UnsentText/UnsentText.js";
+import { temporaryInput } from "#renderer/store/drafts.js";
+import { useOpenSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
@@ -30,6 +33,7 @@ export function TransferChoices({
 }): React.JSX.Element {
   const actions = useSessionActions();
   const { bridge } = actions;
+  const session = useOpenSessionStore(actions.sessionStoreRegistry, sessionId);
   const action = useTransferAction(sessionId);
   const clock = useClock();
   const { intent, change } = choices;
@@ -73,7 +77,10 @@ export function TransferChoices({
           ),
         };
       }
-      if (store?.hasTemporaryInput()) {
+      if (
+        store !== latest.actions.sessionStoreRegistry.peek(sessionId) ||
+        store?.hasTemporaryInput()
+      ) {
         return {
           status: "refused",
           refusal: refuse("sessions", "session-input-pending", "Check unsaved input and try again"),
@@ -140,6 +147,7 @@ export function TransferChoices({
           ))}
         </select>
       </label>
+      {session && <UnsentText edits={temporaryInput(session.heldValues).recovery} />}
       {!source.remoteControl ? (
         <span className="meridian-form__blocked">Turn on Remote Control on {source.name}</span>
       ) : (

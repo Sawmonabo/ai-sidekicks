@@ -1,36 +1,45 @@
-import { useState } from "react";
 import type {
   GitActionPreviewRequest,
   GitBranchContextReadResponse,
-  GitCommitMessageGenerateResponse,
 } from "@ai-sidekicks/contracts/git/local";
 import type { RepoMountId } from "@ai-sidekicks/contracts/repo/mount";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import { useGenerateText } from "../hooks/useGenerateText.js";
+import { useShipDraft, type ShipFormAction } from "../hooks/useShipDraft.js";
 import { RequestOptions } from "./RequestOptions.js";
 
 interface ShipFormProps {
   readonly bridge: PlatformBridge;
   readonly sessionId: SessionId;
+  readonly session: SessionStore;
+  readonly worktreeName: string | undefined;
+  readonly host: GitBranchContextReadResponse["hostKind"];
   readonly repoMountId: RepoMountId;
   readonly context: GitBranchContextReadResponse;
-  readonly act: "commit" | "openChangeRequest";
+  readonly act: ShipFormAction;
   readonly hidden: boolean;
   readonly isCurrent: boolean;
   readonly waitReason: string | undefined;
-  readonly submit: (request: GitActionPreviewRequest | undefined) => React.JSX.Element;
+  readonly submit: (
+    request: GitActionPreviewRequest | undefined,
+    confirmed: () => void,
+  ) => React.JSX.Element;
   readonly cancel: () => void;
 }
 
 const SUBJECT_GUIDE = 72;
 
-/** Keep edits local to the open form, including suggestions the reader rewrites. */
+/** Restore edits only to their original checkout and action. */
 export function ShipForm({
   bridge,
   sessionId,
+  session,
+  worktreeName,
+  host,
   repoMountId,
   act,
   context,
@@ -41,18 +50,16 @@ export function ShipForm({
   cancel,
 }: ShipFormProps): React.JSX.Element {
   const isCommit = act === "commit";
-  const [draft, setDraft] = useState<GitCommitMessageGenerateResponse>(() => ({
-    subject: isCommit ? "" : context.proposedTitle,
-    body: isCommit ? "" : context.proposedDescription,
-    unreadPaths: [],
-  }));
-  const { subject, body, unreadPaths } = draft;
-  const [options, setOptions] = useState({
-    base: context.baseBranch,
-    draft: false,
-    reviewers: [] as string[],
-    labels: [] as string[],
-  });
+  const { fields, write, discard } = useShipDraft(
+    session,
+    repoMountId,
+    worktreeName,
+    context,
+    act,
+    host,
+  );
+  const { message, options } = fields;
+  const { subject, body, unreadPaths } = message;
   const { generate, isGenerating, failure } = useGenerateText(
     bridge,
     sessionId,
@@ -61,7 +68,7 @@ export function ShipForm({
   const length = Array.from(subject).length;
   const count = context.uncommittedFileCount;
   const request: GitActionPreviewRequest | undefined =
-    subject.trim() === "" || isGenerating
+    subject.trim() === "" || isGenerating || fields.reviewerInput || fields.labelInput
       ? undefined
       : isCommit
         ? { act, sessionId, formValues: { subject, body } }
@@ -87,7 +94,9 @@ export function ShipForm({
             className="meridian-form__input"
             value={subject}
             disabled={isGenerating}
-            onChange={(event) => setDraft({ ...draft, subject: event.currentTarget.value })}
+            onChange={(event) =>
+              write({ message: { ...message, subject: event.currentTarget.value } })
+            }
           />
         </label>
         <label className="meridian-form__field">
@@ -96,7 +105,9 @@ export function ShipForm({
             className="meridian-form__input"
             value={body}
             disabled={isGenerating}
-            onChange={(event) => setDraft({ ...draft, body: event.currentTarget.value })}
+            onChange={(event) =>
+              write({ message: { ...message, body: event.currentTarget.value } })
+            }
           />
         </label>
         {failure !== undefined && <div data-state="failed">{failure}</div>}
@@ -112,8 +123,8 @@ export function ShipForm({
               bridge={bridge}
               sessionId={sessionId}
               repoMountId={repoMountId}
-              options={options}
-              change={setOptions}
+              fields={fields}
+              change={write}
             />
           </fieldset>
         )}
@@ -125,16 +136,23 @@ export function ShipForm({
               disabled={!isCurrent || isGenerating}
               aria-disabled={waitReason !== undefined}
               onClick={() => {
-                if (waitReason === undefined) generate(setDraft);
+                if (waitReason === undefined) generate((message) => write({ message }));
               }}
             >
               {isGenerating ? "Generating…" : "Generate"}
             </button>
           </HoverLabel>
-          <button type="button" className="meridian-clickable-word" onClick={cancel}>
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            onClick={() => {
+              discard();
+              cancel();
+            }}
+          >
             Cancel
           </button>
-          {!hidden && submit(request)}
+          {!hidden && submit(request, discard)}
         </div>
       </div>
     </div>

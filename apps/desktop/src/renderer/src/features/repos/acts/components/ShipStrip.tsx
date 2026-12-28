@@ -15,6 +15,8 @@ import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButt
 import { requestLabel, requestWords } from "#renderer/lib/change-request.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
+import type { ShipFormAction } from "../hooks/useShipDraft.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { useBranchContext } from "#renderer/services/daemon/session/hooks/useBranchContext.js";
 import { usePreview, useShipAction } from "../hooks/useShipAction.js";
@@ -23,12 +25,13 @@ import { ShipForm } from "./ShipForm.js";
 interface ShipStripProps {
   readonly bridge: PlatformBridge;
   readonly sessionId: SessionId;
+  readonly session: SessionStore;
+  readonly worktreeName: string | undefined;
   readonly isLive: boolean;
   readonly repoMountId: RepoMountId;
   readonly branch: ReturnType<typeof useBranchContext>;
 }
 
-type FormAction = "commit" | "openChangeRequest";
 type Action = GitActionPreviewRequest["act"];
 type Progress = ReturnType<typeof useShipAction>;
 const WAIT_REASON = "Wait for the run to finish";
@@ -37,6 +40,8 @@ const WAIT_REASON = "Wait for the run to finish";
 export function ShipStrip({
   bridge,
   sessionId,
+  session,
+  worktreeName,
   repoMountId,
   isLive,
   branch: { read, state },
@@ -98,12 +103,17 @@ export function ShipStrip({
     pull: "Pull",
     openChangeRequest: "Open " + requestName,
   };
-  const startForm = (act: FormAction) => {
+  const startForm = (act: ShipFormAction) => {
     progress.close();
     if (act === "commit") setCommitHead(headBranch);
     else if (hostKind) setProposal({ head: headBranch, host: hostKind });
   };
-  const actionButton = (act: Action, isPrimary: boolean, values?: GitActionPreviewRequest) => (
+  const actionButton = (
+    act: Action,
+    isPrimary: boolean,
+    values?: GitActionPreviewRequest,
+    confirmed?: () => void,
+  ) => (
     <ShipButton
       key={act}
       bridge={bridge}
@@ -113,6 +123,7 @@ export function ShipStrip({
       isCurrent={isCurrent && (act !== "openChangeRequest" || canOpen)}
       waitReason={waitReason}
       progress={progress}
+      confirmed={confirmed}
       request={act === "push" || act === "pull" ? { act, sessionId } : values}
       open={
         (act === "commit" && !committing) || (act === "openChangeRequest" && !drafting)
@@ -121,9 +132,12 @@ export function ShipStrip({
       }
     />
   );
-  const form = (act: FormAction) => (
+  const form = (act: ShipFormAction) => (
     <ShipForm
-      key={JSON.stringify([headBranch, act])}
+      key={JSON.stringify([headBranch, act, act === "commit" ? undefined : proposal?.host])}
+      session={session}
+      worktreeName={worktreeName}
+      host={act === "commit" ? undefined : proposal?.host}
       bridge={bridge}
       sessionId={sessionId}
       repoMountId={repoMountId}
@@ -132,7 +146,7 @@ export function ShipStrip({
       hidden={progress.active || Boolean(failure) || (act === "openChangeRequest" && committing)}
       isCurrent={isCurrent}
       waitReason={waitReason}
-      submit={(request) => actionButton(act, true, request)}
+      submit={(request, confirmed) => actionButton(act, true, request, confirmed)}
       cancel={() => {
         progress.close();
         if (act === "commit") setCommitHead(undefined);
@@ -257,6 +271,7 @@ function ShipButton({
   request,
   open,
   progress,
+  confirmed,
 }: {
   readonly bridge: PlatformBridge;
   readonly context: GitBranchContextReadResponse;
@@ -267,6 +282,7 @@ function ShipButton({
   readonly request: GitActionPreviewRequest | undefined;
   readonly open: (() => void) | undefined;
   readonly progress: Progress;
+  readonly confirmed: (() => void) | undefined;
 }): React.JSX.Element {
   const { preview, failure, retry } = usePreview(bridge, context, isCurrent ? request : undefined);
   const canOpen = open !== undefined;
@@ -283,7 +299,11 @@ function ShipButton({
             if (waiting) return;
             if (canOpen) open();
             else if (request !== undefined && preview !== undefined)
-              progress.execute({ ...request, previewKey: preview.previewKey }, preview.commands);
+              progress.execute(
+                { ...request, previewKey: preview.previewKey },
+                preview.commands,
+                confirmed,
+              );
           }}
         >
           {label}

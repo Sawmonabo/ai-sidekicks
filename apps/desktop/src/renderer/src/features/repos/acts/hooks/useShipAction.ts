@@ -70,7 +70,11 @@ export function useShipAction(
   sessionId: SessionId,
   settled: (completed?: GitActionPreviewRequest["act"]) => void,
 ): {
-  readonly execute: (request: Submission, commands: GitActionPreviewResponse["commands"]) => void;
+  readonly execute: (
+    request: Submission,
+    commands: GitActionPreviewResponse["commands"],
+    confirmed?: () => void,
+  ) => void;
   readonly commands: GitActionPreviewResponse["commands"] | undefined;
   readonly active: boolean;
   readonly act: GitActionPreviewRequest["act"] | undefined;
@@ -113,6 +117,7 @@ export function useShipAction(
         const success = progress.commands.every((command) => command.state === "done");
         settled(success ? started.request.act : undefined);
         if (success) {
+          started.confirmed?.();
           controller.clearAct();
           setFrame(undefined);
         }
@@ -120,7 +125,11 @@ export function useShipAction(
     });
   }, [bridge, controller, started, failed, sessionId, settled, revision]);
 
-  function execute(request: Submission, commands: GitActionPreviewResponse["commands"]): void {
+  function execute(
+    request: Submission,
+    commands: GitActionPreviewResponse["commands"],
+    confirmed?: () => void,
+  ): void {
     setFrame(undefined);
     setStreamFailed(false);
     const actId = heldIdAsWireId<GitActId>(crypto.randomUUID());
@@ -130,7 +139,7 @@ export function useShipAction(
         // Follow the reserved id even if the acknowledgement never made it back.
         return answerLost(reply) ? commands : unwrapDaemonReply(reply).commands;
       },
-      (labels) => ({ status: "started", actId, request, commands: labels }),
+      (labels) => ({ status: "started", actId, request, commands: labels, confirmed }),
     );
   }
 
@@ -152,6 +161,7 @@ export function useShipAction(
                 retryFromCommand: { actId: started.actId, commandIndex: failed.index },
               },
               started.commands,
+              started.confirmed,
             ),
     follow: () => setRevision((n) => n + 1),
     close: () => {
@@ -170,4 +180,5 @@ interface Started {
   readonly request: Submission;
   readonly commands: GitActionPreviewResponse["commands"];
   readonly actId: GitActId;
+  readonly confirmed: (() => void) | undefined;
 }

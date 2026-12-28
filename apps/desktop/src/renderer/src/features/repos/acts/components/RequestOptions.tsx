@@ -1,5 +1,5 @@
 import { useId, useState } from "react";
-import type { ChangeRequestFormValues } from "@ai-sidekicks/contracts/git/local";
+import type { RequestFields } from "../hooks/useShipDraft.js";
 import type { RepoMountId } from "@ai-sidekicks/contracts/repo/mount";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
@@ -13,14 +13,14 @@ export function RequestOptions({
   bridge,
   sessionId,
   repoMountId,
-  options,
+  fields: { options, reviewerInput, labelInput },
   change,
 }: {
   readonly bridge: PlatformBridge;
   readonly sessionId: SessionId;
   readonly repoMountId: RepoMountId;
-  readonly options: Options;
-  readonly change: (options: Options) => void;
+  readonly fields: RequestFields;
+  readonly change: (fields: Partial<RequestFields>) => void;
 }): React.JSX.Element {
   const reviewers = useChoices(
     bridge,
@@ -43,13 +43,15 @@ export function RequestOptions({
           base={options.base}
           bridge={bridge}
           repoMountId={repoMountId}
-          change={(base) => change({ ...options, base })}
+          change={(base) => change({ options: { ...options, base } })}
         />
         <label>
           <input
             type="checkbox"
             checked={options.draft}
-            onChange={(event) => change({ ...options, draft: event.currentTarget.checked })}
+            onChange={(event) =>
+              change({ options: { ...options, draft: event.currentTarget.checked } })
+            }
           />{" "}
           Open as draft
         </label>
@@ -58,21 +60,23 @@ export function RequestOptions({
         label="Reviewers"
         choices={reviewers.choices}
         selected={options.reviewers}
-        change={(reviewers) => change({ ...options, reviewers })}
+        typed={reviewerInput}
+        type={(reviewerInput) => change({ reviewerInput })}
+        change={(reviewers) => change({ options: { ...options, reviewers }, reviewerInput: "" })}
       />
       {reviewers.failure}
       <Selections
         label="Labels"
         choices={labels.choices}
         selected={options.labels}
-        change={(labels) => change({ ...options, labels })}
+        typed={labelInput}
+        type={(labelInput) => change({ labelInput })}
+        change={(labels) => change({ options: { ...options, labels }, labelInput: "" })}
       />
       {labels.failure}
     </>
   );
 }
-
-type Options = Omit<ChangeRequestFormValues, "title" | "description">;
 
 function useChoices<T>(
   bridge: PlatformBridge,
@@ -105,19 +109,22 @@ function Selections({
   label,
   choices,
   selected,
+  typed,
+  type,
   change,
 }: {
   readonly label: string;
   readonly choices: readonly string[] | undefined;
   readonly selected: readonly string[];
+  readonly typed: string;
+  readonly type: (text: string) => void;
   readonly change: (next: string[]) => void;
 }): React.JSX.Element {
   const list = useId();
-  const [typed, setTyped] = useState("");
   function add(value: string): void {
     const item = value.trim();
     if (item !== "" && !selected.includes(item)) change([...selected, item]);
-    setTyped("");
+    else if (typed) type("");
   }
   return (
     <div className="meridian-ship__line">
@@ -127,7 +134,7 @@ function Selections({
           className="meridian-form__input"
           list={list}
           value={typed}
-          onChange={(event) => setTyped(event.currentTarget.value)}
+          onChange={(event) => type(event.currentTarget.value)}
           onBlur={() => add(typed)}
           onKeyDown={(event) => {
             if (event.nativeEvent.isComposing) return;

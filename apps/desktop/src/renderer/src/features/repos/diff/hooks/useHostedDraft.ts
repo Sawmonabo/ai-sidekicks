@@ -3,7 +3,9 @@ import {
   GIT_REVIEW_NOT_FOUND_CODE,
   type GitReviewSubmitRequest,
   type GitReviewSubmitResponse,
+  type GitReviewThreadReplyResponse,
   type ReviewResolution,
+  type ReviewThread,
 } from "@ai-sidekicks/contracts/git/hosting";
 import type { ReviewNote } from "@ai-sidekicks/contracts/review-note";
 import { connectionPreventedSend } from "#renderer/lib/code-words.js";
@@ -26,13 +28,57 @@ export interface ReviewAttempt {
 const DRAFTS = new HeldValueKey<HostedDrafts>();
 
 /** Unsent summaries and replies stay with the session even when a thread moves off a line. */
-export function useHostedDraft(session: SessionStore, key: string) {
+export function useHostedDraft(
+  review: HostedReview,
+  thread?: ReviewThread,
+): {
+  readonly key: string;
+  readonly body: string | undefined;
+  readonly sending: boolean;
+  readonly write: (next: string | undefined) => void;
+  readonly sendReply: (send: (reply: ReplyAttempt) => ReplyResult) => ReplyResult;
+} {
+  const { session, request } = review;
+  const key = draftKey(request, thread?.threadId);
   const drafts = hostedDrafts(session);
   const current = useSyncExternalStore(drafts.subscribe, () => drafts.words.get(key));
+  const label = [
+    thread ? "Reply" : "Review summary",
+    thread?.path,
+    request.url,
+    request.viewerLogin,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   return {
-    body: current,
+    key,
+    body: current?.body,
+    sending: current?.sending === true,
     write: (next: string | undefined) => {
-      if (drafts.words.get(key) === current) drafts.write(key, next);
+      if (!current?.sending && drafts.words.get(key) === current)
+        drafts.write(key, next === undefined ? undefined : { ...current, label, body: next });
+    },
+    sendReply: async (send) => {
+      if (
+        !thread ||
+        !review.writable ||
+        !current?.body.trim() ||
+        current.sending ||
+        drafts.words.get(key) !== current
+      )
+        return inProgress();
+      // Preserve the original reply anchor through an uncertain result and a remount.
+      const { body, attempt } = current;
+      const afterCommentId =
+        attempt?.body === body
+          ? attempt.afterCommentId
+          : (thread.comments.at(-1) ?? thread.comments[0]).commentId;
+      const pending = { ...current, attempt: { body, afterCommentId }, sending: true };
+      drafts.write(key, pending);
+      const result = await send(pending.attempt);
+      if (drafts.words.get(key) === pending)
+        drafts.write(key, result.status === "served" ? undefined : { ...pending, sending: false });
+      return result;
     },
   };
 }
@@ -103,6 +149,13 @@ export function draftKey(
   ]);
 }
 
+interface ReplyAttempt {
+  readonly body: string;
+  readonly afterCommentId: ReviewThread["comments"][number]["commentId"];
+}
+
+type ReplyResult = Promise<DaemonReply<GitReviewThreadReplyResponse>>;
+
 function inProgress(): DaemonReply<never> {
   return {
     status: "refused",
@@ -139,26 +192,58 @@ function recoverSummary(
   const key = draftKey(request);
   const current = drafts.words.get(key);
   // A second window may have started a new summary before the host confirmed this one.
-  if (current === undefined || current === request.body)
-    drafts.write(key, posted ? undefined : request.body);
+  if (posted && current?.body === request.body) drafts.write(key, undefined);
+  else if (!posted && current === undefined && request.body)
+    drafts.write(key, {
+      body: request.body,
+      label: [
+        "Review summary",
+        request.requestUrl,
+        drafts.find(request)?.submission?.viewer ?? request.reviewContext.viewerId,
+      ].join(" · "),
+    });
   drafts.finish(request);
 }
 
 function hostedDrafts(session: SessionStore): HostedDrafts {
   return session.heldValues.valueOf(DRAFTS, () => {
     const drafts = new HostedDrafts();
-    temporaryInput(session.heldValues).edits.push(() => [...drafts.words.values()].filter(Boolean));
+    temporaryInput(session.heldValues).recovery.register(drafts.unsent, drafts.subscribe);
     return drafts;
   });
 }
 
+interface HostedDraft {
+  readonly body: string;
+  readonly label: string;
+  readonly sending?: boolean;
+  readonly attempt?: ReplyAttempt;
+}
+
 class HostedDrafts {
   #attempts: readonly (ReviewAttempt & { readonly interrupted: boolean })[] = [];
-  public readonly words = new Map<string, string>();
+  public readonly words = new Map<string, HostedDraft>();
   readonly #changes = new Emitter<void>("hosted review drafts");
   public readonly subscribe = (notify: () => void): (() => void) => this.#changes.subscribe(notify);
 
   public readonly snapshot = () => this.#attempts;
+  public readonly unsent = () =>
+    [...this.words].flatMap(([key, draft]) => {
+      if (!draft.body) return [];
+      const blocked = () =>
+        draft.sending || this.#attempts.some(({ request }) => draftKey(request) === key);
+      return [
+        {
+          text: draft.body,
+          label: draft.label,
+          ...(!blocked() && {
+            discard: () => {
+              if (this.words.get(key) === draft && !blocked()) this.write(key, undefined);
+            },
+          }),
+        },
+      ];
+    });
 
   public find(request: GitReviewSubmitRequest) {
     return this.#attempts.find((item) => item.request.requestUrl === request.requestUrl);
@@ -181,7 +266,7 @@ class HostedDrafts {
     this.#changes.emit();
   }
 
-  public write(key: string, next: string | undefined): void {
+  public write(key: string, next: HostedDraft | undefined): void {
     if (this.words.get(key) === next) return;
     if (next === undefined) this.words.delete(key);
     else this.words.set(key, next);

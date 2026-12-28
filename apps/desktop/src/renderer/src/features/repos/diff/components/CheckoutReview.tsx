@@ -6,6 +6,8 @@ import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { UnsentText } from "#renderer/components/UnsentText/UnsentText.js";
+import { temporaryInput } from "#renderer/store/drafts.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { requestRepository, requestWords } from "#renderer/lib/change-request.js";
 import {
@@ -370,6 +372,7 @@ export function CheckoutReview({
         )}
       </div>
       <div className="meridian-review__facts" data-notes={showNotes}>
+        <UnsentText edits={temporaryInput(session.heldValues).recovery} />
         <ReviewRecovery
           review={review}
           submissions={pendingReviews}
@@ -682,9 +685,11 @@ export function CheckoutReview({
           }}
         />
       )}
-      {canEdit && repoMountId && (
+      {canEdit && repoMountId && entry?.shape === "project" && (
         <ShipStrip
-          key={JSON.stringify([sessionId, repoMountId])}
+          key={JSON.stringify([sessionId, repoMountId, entry.worktreeName])}
+          session={session}
+          worktreeName={entry.worktreeName}
           bridge={bridge}
           sessionId={sessionId}
           repoMountId={repoMountId}

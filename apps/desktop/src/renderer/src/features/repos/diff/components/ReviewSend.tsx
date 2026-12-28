@@ -8,7 +8,7 @@ import { refusedActWords } from "#renderer/lib/code-words.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { reviewNoteVersion } from "#renderer/services/daemon/session/review-note.js";
 import { useDraftSaveLine } from "#renderer/store/session/hooks/useDraftSaveLine.js";
-import { draftKey, submitReview, useHostedDraft } from "../hooks/useHostedDraft.js";
+import { submitReview, useHostedDraft } from "../hooks/useHostedDraft.js";
 import { useNotesTransfer, useReviewAct } from "../hooks/useReviewAct.js";
 import {
   noteLocation,
@@ -142,10 +142,7 @@ export function ReviewSend({
     JSON.stringify([target.headCommitId, target.reviewContext, olderCommit]),
     () => VERDICTS[0],
   );
-  const { body: summary = "", write: setSummary } = useHostedDraft(
-    review.session,
-    draftKey(target),
-  );
+  const { body: summary = "", write: setSummary } = useHostedDraft(review);
   const [result, setResult] = useState<SubmittedReview>();
   const { pending, reading, run } = useReviewAct(review.session, target.requestUrl);
   const busy = pending || awaitingConfirmation;

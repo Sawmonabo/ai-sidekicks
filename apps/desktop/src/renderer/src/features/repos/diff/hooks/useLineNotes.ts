@@ -32,10 +32,7 @@ export function useLineNotes(
     () =>
       session?.heldValues.valueOf(DRAFT, () => {
         const line = new LineDraft();
-        temporaryInput(session.heldValues).edits.push(() => {
-          const body = line.snapshot()?.body;
-          return body ? [body] : [];
-        });
+        temporaryInput(session.heldValues).recovery.register(line.unsent, line.subscribe);
         return line;
       }) ?? new LineDraft(),
     [session],
@@ -56,11 +53,6 @@ export function useLineNotes(
         draft.checkout.workspaceId !== checkout.workspaceId ||
         draft.checkout.version !== checkout.version ||
         (!pending && !failure && !matchesNoteAnchor(diff, review.comparison, draftFile, draft)));
-    const replace = (next: Draft | undefined): ReviewNoteId | undefined => {
-      if (owner.controller.snapshot.status === "sending" || owner.snapshot() !== draft) return;
-      act.clear();
-      return owner.replace(draft, next);
-    };
     return {
       draft,
       detached,
@@ -75,7 +67,7 @@ export function useLineNotes(
             }
           : undefined,
       write: (body) => {
-        if (draft) replace(body === undefined ? undefined : { ...draft, body });
+        if (draft) owner.edit(draft, body === undefined ? undefined : { ...draft, body });
       },
       act,
       canAdd: (file) =>
@@ -90,7 +82,7 @@ export function useLineNotes(
         if (draft || !diff || !review?.session.canEdit || !checkout || !comparisonTag) return;
         const anchor = noteAnchor(diff, review.comparison, file);
         if (!anchor) return;
-        return replace({
+        return owner.edit(draft, {
           sessionId: review.session.sessionId,
           checkout,
           noteId: heldIdAsWireId<ReviewNoteId>(crypto.randomUUID()),
@@ -153,6 +145,29 @@ class LineDraft {
 
   public readonly snapshot = (): Draft | undefined => this.#draft;
   public readonly subscribe = (notify: () => void): (() => void) => this.#changes.subscribe(notify);
+  public readonly unsent = () => {
+    const draft = this.#draft;
+    if (!draft?.body) return [];
+    return [
+      {
+        text: draft.body,
+        label: `Note · ${draft.path}:${draft.line}`,
+        ...(this.controller.snapshot.status !== "sending" && {
+          discard: () => this.edit(draft, undefined),
+        }),
+      },
+    ];
+  };
+
+  public constructor() {
+    this.controller.subscribe(() => this.#changes.emit());
+  }
+
+  public edit(expected: Draft | undefined, next: Draft | undefined): ReviewNoteId | undefined {
+    if (this.controller.snapshot.status === "sending" || this.#draft !== expected) return;
+    this.controller.clearAct();
+    return this.replace(expected, next);
+  }
 
   public replace(expected: Draft | undefined, next: Draft | undefined): ReviewNoteId | undefined {
     if (this.#draft !== expected) return;

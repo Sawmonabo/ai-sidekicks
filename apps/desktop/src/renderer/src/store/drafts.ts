@@ -1,7 +1,29 @@
 // The console shares its editing buffers across windows. New picks and unanswered starts survive
 // an empty line and leave with the view's draft at promotion or eviction.
 
+import type { UnsentEdit } from "#renderer/components/UnsentText/UnsentText.js";
+import { Emitter } from "#renderer/lib/emitter.js";
+import type { DraftEdit } from "./session/composer-requests.js";
 import { HeldValueKey, HeldValues } from "./session/held-values.js";
+
+/** Read the editors' own drafts, including while no pane can edit their original targets. */
+class RecoverableEdits {
+  readonly #readers: (() => UnsentEdit[])[] = [];
+  readonly #changes = new Emitter<void>("recoverable edits");
+  #snapshot: readonly UnsentEdit[] | undefined;
+
+  public readonly subscribe = (notify: () => void): (() => void) => this.#changes.subscribe(notify);
+  public readonly snapshot = (): readonly UnsentEdit[] =>
+    (this.#snapshot ??= this.#readers.flatMap((read) => read()));
+
+  public register(read: () => UnsentEdit[], subscribe: (notify: () => void) => void): void {
+    this.#readers.push(read);
+    subscribe(() => {
+      this.#snapshot = undefined;
+      this.#changes.emit();
+    });
+  }
+}
 
 /** Input beyond the line itself, such as files still being copied into a draft. */
 interface TemporaryInput {
@@ -9,6 +31,7 @@ interface TemporaryInput {
   hasChanges?: () => boolean;
   /** Each session-owned editor registers once when its held value is created. */
   readonly edits: (() => readonly string[])[];
+  readonly recovery: RecoverableEdits;
   draft?: () => string | undefined;
 }
 
@@ -38,6 +61,9 @@ export interface DraftStoreOptions {
    */
   readonly maximumDraftCount: number;
 }
+
+/** A frozen session shows recoverable drafts separately with their own discard actions. */
+export type UnsentScope = "all" | "copyOnly";
 
 /** In-memory editing buffers. A mounted session saves its line through the daemon. */
 export class DraftStore {
@@ -225,16 +251,23 @@ export class DraftStore {
 
 /** The composer and its session or new pick own the same pending input across views. */
 export function temporaryInput(values: HeldValues): TemporaryInput {
-  return values.valueOf(TEMPORARY_INPUT, () => ({ edits: [] }));
+  return values.valueOf(TEMPORARY_INPUT, () => ({ edits: [], recovery: new RecoverableEdits() }));
 }
 
 /** Read the original buffers in this view, even after a move unmounts the editors. */
-export function temporaryWords(values: HeldValues, edit?: HeldValues): string[] {
-  const { edits, draft } = temporaryInput(values);
+export function temporaryWords(
+  values: HeldValues,
+  edit: DraftEdit | undefined,
+  scope: UnsentScope,
+): string[] {
+  const { edits, draft, recovery } = temporaryInput(values);
   const words = edits.flatMap((read) => read());
+  if (scope === "all") {
+    for (const item of recovery.snapshot()) words.push(item.text);
+  }
   const line = draft?.();
   if (line) words.push(line);
-  const editedLine = edit && temporaryInput(edit).draft?.();
+  const editedLine = edit?.hasChanges() && temporaryInput(edit.held).draft?.();
   if (editedLine) words.push(editedLine);
   return words.filter(Boolean);
 }
@@ -243,6 +276,8 @@ export function temporaryWords(values: HeldValues, edit?: HeldValues): string[] 
 export function hasTemporaryChanges(values: HeldValues, hasDraft?: () => boolean): boolean {
   const input = temporaryInput(values);
   return (
-    input.edits.some((read) => read().length > 0) || (input.hasChanges?.() ?? hasDraft?.() ?? false)
+    input.recovery.snapshot().length > 0 ||
+    input.edits.some((read) => read().length > 0) ||
+    (input.hasChanges?.() ?? hasDraft?.() ?? false)
   );
 }
