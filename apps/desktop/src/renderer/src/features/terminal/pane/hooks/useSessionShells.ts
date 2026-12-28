@@ -162,7 +162,7 @@ export function useSessionShells(
     const other = terminals?.find((shell) => shell.terminalId !== activeTerminalId);
     const focus = reserveFocus();
     if (other === undefined) {
-      requestShell(focus, { splitFrom: activeTerminalId });
+      requestShell(focus, { splitFrom: tabIdOf(terminals, activeTerminalId) });
       return;
     }
     newestOpen.current = undefined;
@@ -213,7 +213,10 @@ export function useSessionShells(
         ? frame.terminals.filter((shell) => !endedOnArrival.has(shell.terminalId))
         : frame.terminals;
       if (newestOpen.current) {
-        for (const shell of terminals) newestOpen.current.add(shell.terminalId);
+        for (const shell of terminals) {
+          newestOpen.current.add(shell.terminalId);
+          if (shell.restoredTabId !== undefined) newestOpen.current.add(shell.restoredTabId);
+        }
       }
       const deliberateOpen = isFirstRead && !isPassive && requested === undefined;
       const focus = deliberateOpen ? visitFocus.current : undefined;
@@ -433,20 +436,19 @@ function isHeldByAnotherDevice(
   );
 }
 
-// The shown tabs kept to those the list has, with the active one added last if it is new.
+// A restored split can introduce both processes in the same list, before either body is shown.
 function withActiveShellShown(
   state: SessionShellsState,
   previous: TerminalId | undefined,
 ): SessionShellsState {
   const { terminals, activeTerminalId, shownTerminalIds } = state;
-  const listed =
-    terminals === undefined
-      ? shownTerminalIds
-      : shownTerminalIds.filter((shown) => terminals.some((shell) => shell.terminalId === shown));
-  const shown =
-    activeTerminalId === undefined || listed.includes(activeTerminalId)
-      ? listed
-      : [...listed, activeTerminalId];
+  const listed = terminals && new Set(terminals.map((shell) => shell.terminalId));
+  const shown = shownTerminalIds.filter((id) => !listed || listed.has(id));
+  for (const id of state.split ?? []) {
+    if (listed?.has(id) && !shown.includes(id)) shown.push(id);
+  }
+  if (activeTerminalId !== undefined && !shown.includes(activeTerminalId))
+    shown.push(activeTerminalId);
   const isUnchanged =
     shown.length === shownTerminalIds.length &&
     shown.every((terminalId, index) => terminalId === shownTerminalIds[index]);
@@ -463,6 +465,15 @@ function withActiveShellShown(
     : { ...state, split, shownTerminalIds: isUnchanged ? shownTerminalIds : shown };
 }
 
+// Open replies can name the original tab after its replacement has already been listed.
+function listedTerminalId(
+  terminals: readonly TerminalListEntry[] | undefined,
+  tab: TerminalId,
+): TerminalId | undefined {
+  return terminals?.find((shell) => shell.terminalId === tab || shell.restoredTabId === tab)
+    ?.terminalId;
+}
+
 function afterOpen(
   current: SessionShellsState,
   terminalId: TerminalId,
@@ -470,14 +481,14 @@ function afterOpen(
   splitFrom?: TerminalId,
   wasListed = false,
 ): SessionShellsState {
-  const listed = current.terminals?.find(
-    (shell) => shell.terminalId === terminalId || shell.restoredTabId === terminalId,
-  );
-  if (listed) {
-    return { ...current, ...shownAfterOpen(listed.terminalId, splitFrom), focus };
+  const listed = listedTerminalId(current.terminals, terminalId);
+  const source =
+    splitFrom === undefined ? undefined : listedTerminalId(current.terminals, splitFrom);
+  if (listed !== undefined) {
+    return { ...current, ...shownAfterOpen(listed, source), focus };
   }
   if (wasListed) return { ...current, focus: current.focus ?? focus };
-  return { ...current, awaitedTerminalId: terminalId, splitFrom, focus };
+  return { ...current, awaitedTerminalId: terminalId, splitFrom: source ?? splitFrom, focus };
 }
 
 function shownAfterOpen(
@@ -501,15 +512,17 @@ function restoreLayout(
   if (!terminals.some((entry) => entry.restoredTabId !== undefined)) return current;
   const idNow = (id: TerminalId): TerminalId => {
     const tab = tabIdOf(current.terminals, id);
-    return terminals.find((entry) => entry.restoredTabId === tab)?.terminalId ?? id;
+    return listedTerminalId(terminals, tab) ?? id;
   };
   const { activeTerminalId, awaitedTerminalId, split, splitFrom } = current;
   const active = activeTerminalId === undefined ? undefined : idNow(activeTerminalId);
   const awaited = awaitedTerminalId === undefined ? undefined : idNow(awaitedTerminalId);
+  const source = splitFrom === undefined ? undefined : idNow(splitFrom);
   const pair: ShellPair | undefined = split && [idNow(split[0]), idNow(split[1])];
   if (
     active === activeTerminalId &&
     awaited === awaitedTerminalId &&
+    source === splitFrom &&
     pair?.[0] === split?.[0] &&
     pair?.[1] === split?.[1]
   ) {
@@ -519,9 +532,8 @@ function restoreLayout(
     ...current,
     activeTerminalId: active,
     awaitedTerminalId: awaited,
-    splitFrom: splitFrom === undefined ? undefined : idNow(splitFrom),
+    splitFrom: source,
     split: pair,
-    shownTerminalIds: pair ?? [],
   };
 }
 
