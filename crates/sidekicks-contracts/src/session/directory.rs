@@ -535,9 +535,9 @@ pub struct SessionPendingWorkingFolderChangedPayload {
     #[schemars(with = "crate::wire::NullableSchema<SessionPendingWorkingFolder>")]
     pub pending_working_folder: Option<SessionPendingWorkingFolder>,
     /// The move the run boundary dropped because the tree it went to was removed or deleted
-    /// outside the app, present only on such a drop, whose `pendingWorkingFolder` is `null`; a
-    /// removal through the app reports its clear in `session.sweptToCheckout`'s
-    /// `pendingMoveCleared` instead.
+    /// outside the app, present only on such a drop, whose `pendingWorkingFolder` is `null`.
+    /// An in-app removal also reports the clear in `session.sweptToCheckout` when it moves
+    /// this session back to the repository root.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

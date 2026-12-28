@@ -1,6 +1,6 @@
 //! The sweep out of a removed tree: every session standing in it, on any mount of its repository,
-//! moved to its own mount's checkout and every pending move into it cleared, one
-//! `session.sweptToCheckout` per session either touched, naming the mount the session works on.
+//! moved to its own mount's checkout and every pending move into it cleared. Only sessions that
+//! moved receive `session.sweptToCheckout`, naming the mount the session works on.
 //! A session whose own workspace has a run still bound in the tree, by the one test the tree's
 //! removal refuses on, is passed over until that run's end, which sweeps it.
 //!
@@ -19,6 +19,7 @@ use futures::future::BoxFuture;
 use notify::Watcher;
 use rusqlite::{OptionalExtension, named_params};
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::{RepoMountId, WorkspaceId, WorkspaceState};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::True;
@@ -26,7 +27,8 @@ use sidekicks_contracts::worktree::events::SessionSweptToCheckoutPayload;
 use sidekicks_contracts::worktree::lifecycle::{WorktreeId, WorktreeState};
 use sidekicks_std::settle_all::settle_all;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::database::statement::place_value;
+use sidekicks_store::database::stored_column::{place_column, text_column};
 use sidekicks_store::events::session::appender::{SessionEventEmitError, SessionEventLinkage};
 use sidekicks_workspace::execution_root::WorkspacePreparationHold;
 use sidekicks_workspace::git::worktree::occupancy::{
@@ -38,9 +40,6 @@ use sidekicks_workspace::git::worktree::rows::read_unreleased_runs;
 
 use super::pending::{CLEAR_INDEX, PendingClear, PendingClearCause};
 use super::{SessionSweepFailure, SessionWorkingFolderError, SessionWorkingFolders, canonical};
-use sidekicks_contracts::place::Place;
-use sidekicks_store::database::statement::place_value;
-use sidekicks_store::database::stored_column::place_column;
 
 // Every pending move, with the mount of the session's own workspace it moves, whose row goes only
 // with its session or its managed mount's last holder.
@@ -116,11 +115,11 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         let mut outcomes = Vec::new();
         for workspace in standing {
             if bound.contains(&workspace.workspace_id) {
-                // Its pending move to the tree is cleared with its sweep, in one event.
+                // Its pending move to the tree is cleared with its sweep, in one write.
                 pending_sessions.remove(&workspace.session_id);
                 continue;
             }
-            let is_pending_cleared = pending_sessions.remove(&workspace.session_id).is_some();
+            let had_pending = pending_sessions.remove(&workspace.session_id).is_some();
             let session_id = workspace.session_id;
             let swept = self
                 .sweep_session(
@@ -133,7 +132,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
                         workspace_id: workspace.workspace_id,
                         held,
                     }),
-                    is_pending_cleared,
+                    had_pending,
                 )
                 .await;
             outcomes.push(swept.map_err(|failure| sweep_failure(session_id, failure)));
@@ -193,17 +192,14 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             .await
     }
 
-    // Moves the session's workspace to the checkout `moved` names, when it still stands in the
-    // exact tree under its hold, then records its sweep as `swept_on` names it,
-    // clearing its pending move into the tree when `is_pending_cleared` and the move still waits
-    // there; a move a request replaced since the sweep read it is left to that request, and so is a
-    // session that moved out.
+    // Recheck occupancy under the workspace hold. A session that already left the tree
+    // can still have a pending move into it, as can a session that never stood there.
     async fn sweep_session(
         &self,
         sweep: &WorktreeSweep,
         swept_on: SweptOn,
         moved: Option<SweptMove<'_, '_>>,
-        is_pending_cleared: bool,
+        had_pending: bool,
     ) -> Result<(), SessionWorkingFolderError> {
         let is_moved = match moved {
             Some(moved) => {
@@ -221,30 +217,35 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             }
             None => false,
         };
-        let mut clear = None;
-        if is_pending_cleared {
-            // A requested alias may be gone or point elsewhere now. The guarded
-            // clear still names the exact original checkout and request.
-            if let Some(Some(pending)) = self.read_pending(swept_on.session_id).await?
-                && pending.tree == Some(sweep.worktree_id)
-            {
-                clear = Some(PendingClear::of(
-                    swept_on.session_id,
-                    &pending,
-                    PendingClearCause::Unnamed,
-                )?);
+        // A requested alias may be gone or point elsewhere now. The guarded
+        // clear still names the exact original checkout and request.
+        let session_id = swept_on.session_id;
+        let pending = if had_pending {
+            self.read_pending(session_id)
+                .await?
+                .flatten()
+                .filter(|pending| pending.tree == Some(sweep.worktree_id))
+        } else {
+            None
+        };
+        if !is_moved {
+            // Only the destination was removed. The session still works where it was.
+            if let Some(pending) = pending {
+                self.clear_pending(session_id, &pending, PendingClearCause::Unnamed)
+                    .await?;
             }
-        }
-        if !is_moved && clear.is_none() {
             return Ok(());
         }
-        let is_clearing = clear.is_some();
+        let clear = pending
+            .as_ref()
+            .map(|pending| PendingClear::of(session_id, pending, PendingClearCause::Unnamed))
+            .transpose()?;
         match self.record_sweep(sweep, swept_on, clear).await {
-            Err(error) if is_clearing && error.refused_statement_index() == Some(CLEAR_INDEX) => {
-                if is_moved {
-                    self.record_sweep(sweep, swept_on, None).await?;
-                }
-                Ok(())
+            Err(error)
+                if pending.is_some() && error.refused_statement_index() == Some(CLEAR_INDEX) =>
+            {
+                // A newer request won the clear. The move itself still happened.
+                Ok(self.record_sweep(sweep, swept_on, None).await?)
             }
             recorded => Ok(recorded?),
         }

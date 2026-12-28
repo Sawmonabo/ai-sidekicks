@@ -154,9 +154,9 @@ pub struct WorktreeSweep {
 /// Moves every session out of a removed tree.
 pub trait WorktreeSessionSweep: Send + Sync {
     /// Moves every session standing in the swept folder to the repository's own checkout, clears
-    /// every pending move to it, and records one `session.sweptToCheckout` per session. It runs
-    /// while the folder's opens are held, so it never waits on an open in the folder. Fails with
-    /// the move's failure; a later sweep of the same tree finishes it.
+    /// every pending move to it, and records one `session.sweptToCheckout` per session moved.
+    /// It runs while the folder's opens are held, so it never waits on an open in the folder.
+    /// Fails with the move's failure. A later sweep of the same tree finishes it.
     fn sweep_to_repo_root<'a>(
         &'a self,
         sweep: &'a WorktreeSweep,

@@ -354,7 +354,7 @@ interface SessionWorkingFolderUpdateResponse {
 // session.pendingWorkingFolder.changed payload. Appended in the same write as every change to the
 // session's pending move: a request that leaves it pending or replaces it, the re-target that
 // cancels it, the run boundary that applies or drops it, a tree followed to its new folder, and a
-// worktree removal that clears it (beside that session's `session.sweptToCheckout`). A request
+// removal that clears it (with `session.sweptToCheckout` only if the session moves). A request
 // that leaves the waiting folder as it is appends nothing. It carries the value `session.read`
 // returns after the change, so the composer strip's `<current> → <target> when this run ends` and
 // the switcher row's `switching when this run ends` follow one value on every window and device.

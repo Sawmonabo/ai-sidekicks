@@ -201,8 +201,7 @@ impl WorktreeEventEmitter {
     }
 
     /// Appends `session.sweptToCheckout`: a removal moved the session back to the repository's
-    /// checkout, or cleared its pending move into the removed tree. Fails as
-    /// [`SessionEventEmitError`] says.
+    /// checkout. Fails as [`SessionEventEmitError`] says.
     pub async fn emit_session_swept_to_checkout(
         &self,
         payload: SessionSweptToCheckoutPayload,

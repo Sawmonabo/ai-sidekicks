@@ -2,8 +2,7 @@
 //! with the `session.pendingWorkingFolder.changed` that carries the move waiting after it, so every
 //! window of the session follows the row. A write that changes nothing appends nothing, and nor
 //! does one that changes only the workspace a move waiting at the same folder was asked for, which
-//! no event carries. A clear because the move's tree was removed or deleted since names the move in
-//! its one event.
+//! no event carries. When a run boundary finds the tree gone, the clear names the dropped move.
 
 use std::borrow::Cow;
 
@@ -94,7 +93,7 @@ pub(super) struct PendingMove {
 /// Why a move as read is cleared, which the clear's event says.
 #[derive(Clone, Copy)]
 pub(super) enum PendingClearCause {
-    /// No cause the event names: the move was taken, or the sweep's own event names its tree.
+    /// The move was taken, or a removal through the app cleared it.
     Unnamed,
     /// The tree the move went to was removed or deleted outside the app since it was asked for.
     TreeRemoved,
