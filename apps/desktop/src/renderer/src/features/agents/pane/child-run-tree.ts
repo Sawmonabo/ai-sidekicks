@@ -26,20 +26,7 @@ export function childRunTreeRows(
     const run = keyOf(child);
     const key = by === "run" ? run : child.childHandle;
     aliases.set(run, key);
-    const previous = entries.get(key);
-    // Keep a working run ahead of its queued successors and a canceled later task.
-    // Once the conversation rests, show its last result in the original position.
-    if (
-      previous === undefined ||
-      isRunSettled(previous.state) ||
-      (!isRunSettled(child.state) &&
-        (failures?.has(child.childRunId) ||
-          (previous.state === RUN_INITIAL_STATE &&
-            child.state !== RUN_INITIAL_STATE &&
-            !failures?.has(previous.childRunId))))
-    ) {
-      entries.set(key, child);
-    }
+    includeRun(entries, key, child, failures);
   }
   const keys = new Set(entries.keys());
   const childrenByParentKey = new Map<string, ChildRunLink[]>();
@@ -79,6 +66,21 @@ export function childRunTreeRows(
   return rows;
 }
 
+/** Group turns only after matching the dispatcher. A later turn can have a different parent. */
+export function siblingRuns(
+  rows: readonly ChildRunTreeRow[],
+  parentKey: string,
+  failures: ReadonlyMap<string, string>,
+): readonly ChildRunLink[] {
+  const siblings = new Map<string, ChildRunLink>();
+  for (const row of rows) {
+    if (row.parentKey === parentKey) {
+      includeRun(siblings, row.link.childHandle, row.link, failures);
+    }
+  }
+  return [...siblings.values()];
+}
+
 /** A tree member's key: an agent by its id, a provider's helper by its run and handle. */
 export function memberKeyOf(member: AgentTreeMember): string {
   return member.kind === "providerChild"
@@ -89,6 +91,28 @@ export function memberKeyOf(member: AgentTreeMember): string {
 /** The member key of the child a link draws, matching `memberKeyOf`. */
 export function linkMemberKeyOf(link: ChildRunLink): string {
   return link.kind === "run" ? `agent:${link.agentId}` : `helper:${link.runId}:${link.childHandle}`;
+}
+
+// Keep a working run ahead of its queued successors and a canceled later task.
+// Once the conversation rests, show its last result in the original position.
+function includeRun(
+  entries: Map<string, ChildRunLink>,
+  key: string,
+  child: ChildRunLink,
+  failures: ReadonlyMap<string, string> | undefined,
+): void {
+  const previous = entries.get(key);
+  if (
+    previous === undefined ||
+    isRunSettled(previous.state) ||
+    (!isRunSettled(child.state) &&
+      (failures?.has(child.childRunId) ||
+        (previous.state === RUN_INITIAL_STATE &&
+          child.state !== RUN_INITIAL_STATE &&
+          !failures?.has(previous.childRunId))))
+  ) {
+    entries.set(key, child);
+  }
 }
 
 function parentKeyOf(link: ChildRunLink): string {

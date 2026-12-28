@@ -51,7 +51,7 @@ import { ApprovalSession } from "#renderer/store/session/approval.js";
 import { findComposerRenderers } from "#renderer/registries/composer/registry.js";
 import { stopsFor } from "#renderer/store/session/stops.js";
 import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
-import { childRunTreeRows, type ChildRunTreeRow } from "../child-run-tree.js";
+import { childRunTreeRows, siblingRuns, type ChildRunTreeRow } from "../child-run-tree.js";
 import { type AgentsPaneModels } from "../models.js";
 
 /** What the list reads from and acts through: the session's models, its bridge and the stop. */
@@ -249,7 +249,7 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
       heading={name == null || failed ? undefined : `${title} › ${name}`}
       actions={
         shown === undefined || failed ? null : (
-          <SiblingNavigation row={shown} rows={agents} onOpen={open} />
+          <SiblingNavigation row={shown} rows={rows} stopFailures={stopFailures} onOpen={open} />
         )
       }
     >
@@ -283,12 +283,15 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
 function SiblingNavigation(props: {
   readonly row: ChildRunTreeRow;
   readonly rows: readonly ChildRunTreeRow[];
+  readonly stopFailures: ReadonlyMap<string, string>;
   readonly onOpen: (link?: ChildRunLink) => void;
 }): React.JSX.Element {
-  const { row, rows, onOpen } = props;
-  const selected = rows.find(({ link }) => link.childHandle === row.link.childHandle)!;
-  const siblings = rows.filter((sibling) => sibling.parentKey === selected.parentKey);
-  const place = siblings.indexOf(selected);
+  const { row, rows, stopFailures, onOpen } = props;
+  const siblings = useMemo(
+    () => siblingRuns(rows, row.parentKey, stopFailures),
+    [rows, row.parentKey, stopFailures],
+  );
+  const place = siblings.findIndex((sibling) => sibling.childHandle === row.link.childHandle);
   const before = siblings[place - 1];
   const after = siblings[place + 1];
   return (
@@ -304,7 +307,7 @@ function SiblingNavigation(props: {
           type="button"
           className="meridian-pane__control"
           aria-label="Previous sidekick"
-          onClick={() => onOpen(before.link)}
+          onClick={() => onOpen(before)}
         >
           <Glyph name="chevron-left" />
         </button>
@@ -314,7 +317,7 @@ function SiblingNavigation(props: {
           type="button"
           className="meridian-pane__control"
           aria-label="Next sidekick"
-          onClick={() => onOpen(after.link)}
+          onClick={() => onOpen(after)}
         >
           <Glyph name="chevron-right" />
         </button>
