@@ -137,9 +137,7 @@ pub fn observe_manual_stop(
     run: &DaemonRunFolder,
     previous: Option<&str>,
 ) -> io::Result<Option<String>> {
-    let current = read_manual_stop(run)?
-        .map(|(_, nonce)| nonce)
-        .unwrap_or_default();
+    let current = read_manual_stop(run)?.map_or_default(|(_, nonce)| nonce);
     Ok(match previous {
         Some(known) if !current.is_empty() && current != known => None,
         Some(known) => Some(known.to_owned()),

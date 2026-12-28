@@ -117,7 +117,7 @@ impl DaemonInstance {
         on_state: ThreadsafeFunction<Value, (), Value, napi::Status, false>,
         last_stop: Option<String>,
     ) -> napi::Result<AsyncBlock<ConnectOutcome>> {
-        self.open(&env, presents_token, on_state, None, last_stop)
+        self.open(env, presents_token, on_state, None, last_stop)
     }
 
     /// Waits for a starting daemon's handshake, doubling pauses from 50 ms to 1 s while no
@@ -133,13 +133,7 @@ impl DaemonInstance {
         on_repairing: ThreadsafeFunction<Value, (), Value, napi::Status, false>,
         last_stop: Option<String>,
     ) -> napi::Result<AsyncBlock<ConnectOutcome>> {
-        self.open(
-            &env,
-            presents_token,
-            on_state,
-            Some(on_repairing),
-            last_stop,
-        )
+        self.open(env, presents_token, on_state, Some(on_repairing), last_stop)
     }
 
     /// Invalidates a pending handshake and prevents stale retries from claiming a later start.
@@ -158,7 +152,7 @@ impl DaemonInstance {
 
     fn open(
         &self,
-        env: &Env,
+        env: Env,
         presents_token: bool,
         on_state: ThreadsafeFunction<Value, (), Value, napi::Status, false>,
         on_repairing: Option<ThreadsafeFunction<Value, (), Value, napi::Status, false>>,
@@ -205,7 +199,7 @@ impl DaemonInstance {
                 Err(error) => connect_failed(&error),
             })
         })
-        .build(env)
+        .build(&env)
     }
 
     /// Ends the daemon through the shared client. It flushes, sends `request`, waits for the

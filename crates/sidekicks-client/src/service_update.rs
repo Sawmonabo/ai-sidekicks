@@ -146,7 +146,7 @@ impl ServiceUpdate {
             .https_only(true)
             .redirect(Policy::limited(5))
             .read_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(15 * 60))
+            .timeout(Duration::from_mins(15))
             .build()
             .map_err(UpdateError::Request)?;
         let response = client
@@ -164,9 +164,23 @@ impl ServiceUpdate {
                     too_large @ CappedBodyError::TooLarge { .. } => too_large,
                 })
             })?;
-        let manifest: ReleaseManifest =
-            serde_json::from_slice(&bytes).map_err(|_| UpdateError::Manifest)?;
-        manifest.validate().map_err(|_| UpdateError::Manifest)?;
+        // The parser and validation errors can quote the feed's download URLs.
+        let manifest: ReleaseManifest = serde_json::from_slice(&bytes).map_err(|error| {
+            tracing::debug!(
+                category = ?error.classify(),
+                line = error.line(),
+                column = error.column(),
+                "Could not parse the service release manifest"
+            );
+            UpdateError::Manifest
+        })?;
+        manifest.validate().map_err(|report| {
+            tracing::debug!(
+                violations = report.iter().count(),
+                "The service release manifest failed validation"
+            );
+            UpdateError::Manifest
+        })?;
         let select = |target: String| {
             manifest
                 .artifacts
@@ -372,7 +386,13 @@ pub async fn ready_service(
         }
     })
     .await
-    .map_err(|_| UpdateError::NotReady)?
+    .map_err(|error| {
+        tracing::debug!(
+            error = &error as &dyn std::error::Error,
+            "The service was not ready before the handshake deadline"
+        );
+        UpdateError::NotReady
+    })?
 }
 
 impl PreparedUpdate {

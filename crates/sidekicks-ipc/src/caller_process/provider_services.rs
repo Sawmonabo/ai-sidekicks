@@ -4,6 +4,7 @@
 //! them is refused as one the daemon started is.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -66,6 +67,7 @@ impl<Owner> ServiceDial<Owner> {
 pub struct ProviderHookOrigin {
     provider: ProviderId,
     connections: Vec<ProviderServiceConnectionId>,
+    /// The host supplies the guest's distribution independently of the hook payload.
     #[serde(skip)]
     pub(crate) place: Option<WslPlace>,
 }
@@ -223,13 +225,18 @@ impl ProviderServiceProcesses {
                 return Err(HoldServingError::WrongListener);
             }
         }
-        let serving = holds.entry(peer.process.id()).or_insert(Serving {
-            provider: provider.clone(),
-            connections: Vec::new(),
-        });
-        if serving.provider != provider {
-            return Err(HoldServingError::WrongProvider);
-        }
+        let serving = match holds.entry(peer.process.id()) {
+            Entry::Occupied(entry) => {
+                if entry.get().provider != provider {
+                    return Err(HoldServingError::WrongProvider);
+                }
+                entry.into_mut()
+            }
+            Entry::Vacant(entry) => entry.insert(Serving {
+                provider,
+                connections: Vec::new(),
+            }),
+        };
         serving.connections.push(Arc::clone(&peer));
         Ok(ProviderServiceHold {
             holds: Arc::clone(&self.holds),

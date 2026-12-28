@@ -563,14 +563,19 @@ pub async fn wait_for_daemon_erase(process_identity_json: String) -> DaemonEndin
         };
         tokio::time::timeout(ERASE_EXIT_WAIT, process.wait_for_end())
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "The erase is still running."))
-            .and_then(std::convert::identity)
+            .unwrap_or_else(|_elapsed| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "The erase is still running.",
+                ))
+            })
             .map_err(|error| ending_error(&DaemonEndingError::Wait(error)))?;
         Ok(DaemonEnded::Exited)
     };
     ending_outcome(exited.await, None)
 }
 
+/// Pin only the recorded service process. Return a wire error for an unreadable identity or pin.
 fn daemon_process(identity_json: &str) -> Result<Option<PinnedProcess>, Value> {
     let identity = serde_json::from_str::<ProcessIdentity>(identity_json)
         .map_err(|error| ending_error(&DaemonEndingError::Identity(error)))?;

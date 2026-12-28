@@ -665,7 +665,9 @@ impl QueuedWrite {
                 key,
                 is_plain: false,
             } => Some((&self.pane, key)),
-            _ => None,
+            QueuedText::Keys(_)
+            | QueuedText::Signal { is_plain: true, .. }
+            | QueuedText::Paste { .. } => None,
         }
     }
 }

@@ -54,6 +54,7 @@ enum CallSlot {
 }
 
 /// What to do if a caller withdraws after its request has left.
+#[derive(Clone, Copy)]
 pub(super) enum Withdrawal {
     /// Request cancellation and leave the reply available to the caller.
     Cancel,
@@ -367,7 +368,7 @@ impl ClientShared {
             let answer = match answer {
                 Answer::Call(reply) => Answer::Current(reply),
                 Answer::Subscribe(reply) => Answer::CurrentSubscribe(reply),
-                other => other,
+                Answer::Current(_) | Answer::CurrentSubscribe(_) | Answer::Detached(_) => answer,
             };
             (answer, Some(&selection.link), Some(route))
         } else {
@@ -530,7 +531,7 @@ impl ClientShared {
         };
         match call.answer {
             Answer::Call(sender) | Answer::Current(sender) => {
-                deliver(sender, outcome.map_err(ClientError::Remote))
+                deliver(sender, outcome.map_err(ClientError::Remote));
             }
             Answer::Subscribe(sender) | Answer::CurrentSubscribe(sender) => {
                 let opened = outcome
@@ -617,8 +618,9 @@ impl ClientShared {
         }
         drop(state);
         notify();
-        for call in failed {
-            call.answer.fail(ClientError::link_down(fault.clone()));
+        let faults = std::iter::repeat_n(fault, failed.len());
+        for (call, fault) in failed.into_iter().zip(faults) {
+            call.answer.fail(ClientError::link_down(fault));
         }
     }
 

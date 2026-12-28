@@ -354,7 +354,13 @@ async fn end_reached_daemon(
         read_process_identity(&client, Some(&link)),
     )
     .await
-    .map_err(|_| ClientError::not_connected(LinkFault::Silent))??;
+    .map_err(|error| {
+        tracing::debug!(
+            error = &error as &dyn std::error::Error,
+            "The service did not confirm its identity before shutdown"
+        );
+        ClientError::not_connected(LinkFault::Silent)
+    })??;
     if let Some(selected) = &terms.selected {
         require_process(&identity, selected)?;
     }

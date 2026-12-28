@@ -276,11 +276,16 @@ fn sanitize_members(
         }
         *budget -= 1;
         let redacts_child_paths = redacts_paths && path_kept_member != Some(key.as_str());
-        let child = match child {
-            Value::String(words) if depth == 0 && key == "providerFailureDetail" => Value::String(
-                sanitize_failure_reason(&words, PROVIDER_FAILURE_DETAIL_MAX_LEN),
-            ),
-            child => sanitize_value(child, depth + 1, budget, redacts_child_paths),
+        let child = if depth == 0
+            && key == "providerFailureDetail"
+            && let Value::String(words) = child
+        {
+            Value::String(sanitize_failure_reason(
+                &words,
+                PROVIDER_FAILURE_DETAIL_MAX_LEN,
+            ))
+        } else {
+            sanitize_value(child, depth + 1, budget, redacts_child_paths)
         };
         kept.insert(key, child);
         kept_count += 1;

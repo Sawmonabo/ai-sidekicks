@@ -29,6 +29,7 @@ pub struct MachineSelectionOutcome {
 }
 
 impl DaemonClient {
+    /// Keep the local connection or the selected machine's subscription alive until close.
     pub(super) fn new(
         client: JsonRpcClient,
         connection: Option<DaemonConnection>,
@@ -55,8 +56,13 @@ impl DaemonClient {
         request: Value,
         on_state: ThreadsafeFunction<Value, (), Value, napi::Status, false>,
     ) -> napi::Result<MachineSelectionOutcome> {
-        let request: MachineConnectionSubscribeRequest = serde_json::from_value(request)
-            .map_err(|_| napi::Error::from_reason("the machine selection is malformed"))?;
+        // A decode error can quote the supplied account or machine identity.
+        let Ok(request) = serde_json::from_value::<MachineConnectionSubscribeRequest>(request)
+        else {
+            return Err(napi::Error::from_reason(
+                "the machine selection is malformed",
+            ));
+        };
         let stop = CancellationToken::new();
         let mut selected = match self.client.select_machine(&request, stop.clone()).await {
             Err(error) => {
