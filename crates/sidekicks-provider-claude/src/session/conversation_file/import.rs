@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -39,6 +40,16 @@ use crate::delivery::messages::ClaudeMessageFrame;
 use crate::lifecycle::ClaudeDriver;
 use crate::plugins::command::guest_plugin_folder;
 use crate::run::routes::ClaudeBoundRun;
+
+/// A response can carry usage even when a redacted block produces no transcript row.
+pub(super) enum ResponseMatch {
+    /// Not an original model response in this conversation.
+    Ignored,
+    /// At least one row of this response already appears in the desktop record.
+    Shared,
+    /// No row of this response matched a desktop anchor.
+    Unmatched,
+}
 
 impl ConversationReader for ClaudeDriver {
     fn returned_history(&self) -> Option<&dyn ReturnedHistory> {
@@ -484,6 +495,7 @@ async fn read_header(
     Ok(Some((directory.ok_or(io::ErrorKind::InvalidData)?, title)))
 }
 
+/// Map one entry and identify any original model response for usage accounting.
 pub(super) fn append_entry(
     entry: &ConversationEntry,
     text: &str,
@@ -491,11 +503,11 @@ pub(super) fn append_entry(
     turns: &mut Vec<ImportedTurn>,
     mapper: &mut Option<ClaudeRecordRows>,
     mut positions: Option<&mut Positions<'_>>,
-) -> Result<bool, DriverError> {
+) -> Result<ResponseMatch, DriverError> {
     let timestamp = entry.timestamp();
     let at = timestamp.and_then(WireInstant::from_timestamp);
     if entry.links.is_compact_summary == Some(true) {
-        return Ok(false);
+        return Ok(ResponseMatch::Ignored);
     }
     if entry.is_system_prompt()
         && let Some(positions) = positions.as_deref_mut()
@@ -509,16 +521,16 @@ pub(super) fn append_entry(
             && positions.opening(entry).is_some()
         {
             discard_fragments(turns);
-            return Ok(false);
+            return Ok(ResponseMatch::Ignored);
         }
         let Some(recorded) = recorded_prompt(entry, text)? else {
-            return Ok(false);
+            return Ok(ResponseMatch::Ignored);
         };
         if let Some(positions) = positions
             && positions.comparison.imported_prompt(&recorded)
         {
             discard_fragments(turns);
-            return Ok(false);
+            return Ok(ResponseMatch::Ignored);
         }
         if prompt || turns.is_empty() {
             open_turn(session_id, turns, mapper, at);
@@ -528,14 +540,14 @@ pub(super) fn append_entry(
             .expect("the turn has been opened")
             .rows
             .push(ImportedRow::Prompt(recorded));
-        return Ok(true);
+        return Ok(ResponseMatch::Ignored);
     }
     if !matches!(entry.entry_type.as_deref(), Some("assistant" | "user")) {
-        return Ok(false);
+        return Ok(ResponseMatch::Ignored);
     }
     let mut frame: ClaudeMessageFrame = serde_json::from_str(text).map_err(internal)?;
     if frame.is_synthetic() || frame.is_meta() {
-        return Ok(false);
+        return Ok(ResponseMatch::Ignored);
     }
     if turns.is_empty() {
         open_turn(session_id, turns, mapper, at.clone());
@@ -546,9 +558,10 @@ pub(super) fn append_entry(
         timestamp,
         positions.as_deref_mut(),
     )?;
-    let mut added = false;
+    let mut agreement = ResponseMatch::Unmatched;
     for row in rows {
         if row.shared {
+            agreement = ResponseMatch::Shared;
             if positions
                 .as_ref()
                 .is_some_and(|positions| !positions.comparison.diverged())
@@ -561,10 +574,15 @@ pub(super) fn append_entry(
                 turn.occurred_at.clone_from(&at);
             }
             turn.record(row.draft, at.clone());
-            added = true;
         }
     }
-    Ok(added)
+    if entry.entry_type.as_deref() != Some("assistant")
+        || entry.forked_from.is_some()
+        || frame.is_written_by_claude_code()
+    {
+        return Ok(ResponseMatch::Ignored);
+    }
+    Ok(agreement)
 }
 
 // An agreed entry retires only provisional thinking. Never discard

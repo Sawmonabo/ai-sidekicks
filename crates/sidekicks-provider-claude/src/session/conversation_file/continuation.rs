@@ -1,7 +1,7 @@
 //! Take back a released conversation. Compare only its surviving branch and
 //! map the missing turns through the same historical mapper as an import.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -16,7 +16,7 @@ use sidekicks_std::file::run_on_blocking_thread;
 use tokio::io::AsyncReadExt as _;
 
 use super::chain::{ChainLinks, OrderedRead, scan};
-use super::import::append_entry;
+use super::import::{ResponseMatch, append_entry};
 use super::record::Positions;
 use super::{ConversationEntry, find_claude_conversation_file};
 use crate::DESCRIPTOR;
@@ -147,19 +147,25 @@ impl ReturnedHistory for ClaudeDriver {
             }
             let mut hash = blake3::Hasher::new();
             hash.update(reference.text().as_str().as_bytes());
-            let mut kept_previous = request.previous.is_none();
+            let mut previous_tip = None;
             for row in &active.rows {
                 hash.update(row.digest.as_bytes());
-                kept_previous |= request
-                    .previous
-                    .is_some_and(|saved| hash.finalize().to_hex().as_str() == saved);
+                if previous_tip.is_none()
+                    && request
+                        .previous
+                        .is_some_and(|saved| hash.finalize().to_hex().as_str() == saved)
+                {
+                    previous_tip = Some(row.id.as_str());
+                }
             }
+            let kept_previous = request.previous.is_none() || previous_tip.is_some();
             let tip = hash.finalize().to_hex().to_string();
             let mut positions = Positions::new(RecordComparison::new(request.anchors));
             let mut turns = Vec::new();
             let mut rows = None;
-            let mut usage = HashMap::<String, UsageAxisCounts>::new();
-            let mut prefix = HashSet::new();
+            // None marks an entire response already covered by a prior import
+            // or an agreed row, even if that fragment carried no usage itself.
+            let mut usage = HashMap::<String, Option<UsageAxisCounts>>::new();
             // Map the complete surviving chain in order. The terminal can
             // finish an existing call in a user frame or an assistant block.
             let mut ordered = OrderedRead::default();
@@ -168,7 +174,7 @@ impl ReturnedHistory for ClaudeDriver {
                     let mut error = None;
                     ordered
                         .take(&active, entry, text, |entry, text| {
-                            let added = match append_entry(
+                            let agreement = match append_entry(
                                 &entry,
                                 text,
                                 request.session_id,
@@ -176,23 +182,32 @@ impl ReturnedHistory for ClaudeDriver {
                                 &mut rows,
                                 Some(&mut positions),
                             ) {
-                                Ok(added) => added,
+                                Ok(agreement) => agreement,
                                 Err(cause) => {
                                     error = Some(cause);
                                     return Ok(false);
                                 }
                             };
-                            if entry.forked_from.is_none()
-                                && entry.entry_type.as_deref() == Some("assistant")
-                                && let Some(reading) = ClaudeStreamFrameRead::read(text)
-                                    .and_then(|frame| frame.message_usage())
-                            {
-                                if !added {
-                                    usage.remove(&reading.message_id);
-                                    prefix.insert(reading.message_id);
-                                } else if !prefix.contains(&reading.message_id) {
-                                    let count = usage.entry(reading.message_id).or_default();
-                                    *count = count.larger(reading.counts);
+                            let imported = previous_tip.is_some();
+                            if previous_tip == entry.uuid.as_deref() {
+                                previous_tip = None;
+                            }
+                            match agreement {
+                                ResponseMatch::Ignored => {}
+                                ResponseMatch::Unmatched if !imported => {
+                                    if let Some(reading) = ClaudeStreamFrameRead::read(text)
+                                        .and_then(|frame| frame.message_usage())
+                                        && let Some(count) = usage
+                                            .entry(reading.message_id)
+                                            .or_insert(Some(UsageAxisCounts::default()))
+                                    {
+                                        *count = count.larger(reading.counts);
+                                    }
+                                }
+                                ResponseMatch::Shared | ResponseMatch::Unmatched => {
+                                    if let Some(id) = entry.message.and_then(|message| message.id) {
+                                        usage.insert(id, None);
+                                    }
                                 }
                             }
                             Ok(true)
@@ -225,6 +240,7 @@ impl ReturnedHistory for ClaudeDriver {
                 through,
                 usage: usage
                     .into_values()
+                    .flatten()
                     .fold(UsageAxisCounts::default(), UsageAxisCounts::added),
                 kept_previous,
                 turns,
