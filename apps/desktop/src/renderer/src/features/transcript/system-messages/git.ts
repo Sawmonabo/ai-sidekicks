@@ -1,6 +1,6 @@
 import type { GitSettledPayload } from "@ai-sidekicks/contracts/git/local";
 
-import { requestWords } from "#renderer/lib/change-request.js";
+import { requestLabel } from "#renderer/lib/change-request.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import type { SystemMessageContent } from "./content.js";
 
@@ -26,8 +26,7 @@ export function gitSystemMessage(row: ProjectedTranscriptRow): SystemMessageCont
     case "pullRequestOpened":
     case "reviewPosted": {
       const { hostKind, requestNumber: number, requestUrl: url } = payload;
-      const { short, prefix } = requestWords(hostKind);
-      const request = `${short} ${prefix}${number}`;
+      const request = requestLabel(hostKind, number);
       const label =
         payload.cause === "pullRequestOpened"
           ? `${request} opened`

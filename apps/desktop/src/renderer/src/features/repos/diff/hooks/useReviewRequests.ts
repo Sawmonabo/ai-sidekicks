@@ -17,7 +17,6 @@ export function useReviewRequests(
   saved: ChangeRequestIdentity | undefined,
   relationships: ReturnType<typeof useRequestLinks>,
   mount: string | undefined,
-  canEdit: boolean,
 ) {
   const { bridge, session, sessionId } = review;
   const { comparison, selectedRequest, showNotes } = checkout;
@@ -77,7 +76,7 @@ export function useReviewRequests(
       request,
       identity: selected,
       currentBranch,
-      writable: canEdit && !!host.readAt && !host.failed && (currentBranch || !!link),
+      writable: review.canEdit && !!host.readAt && !host.failed && (currentBranch || !!link),
     };
   return {
     host,

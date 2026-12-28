@@ -10,7 +10,7 @@ import type {
 } from "@ai-sidekicks/contracts/git/links";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { requestWords } from "#renderer/lib/change-request.js";
+import { requestLabel } from "#renderer/lib/change-request.js";
 import { failedActWords } from "#renderer/lib/code-words.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { actionFailure } from "../../acts/failure.js";
@@ -40,7 +40,6 @@ export function RequestPreferences({
   const { bridge, session, sessionId } = review;
   const { pending, reading, run, clear } = useReviewAct(session, request.url);
   const [action, setAction] = useState("");
-  const words = requestWords(request.hostKind);
   function configure(change: ChangeRequestPreference): void {
     setAction(change.kind === "watch" ? "change watch" : "change worktree cleanup");
     run(
@@ -162,8 +161,7 @@ export function RequestPreferences({
               );
             }}
           >
-            Link {words.short} {words.prefix}
-            {request.number}
+            Link {requestLabel(request.hostKind, request.number)}
           </button>
         )}
       </div>

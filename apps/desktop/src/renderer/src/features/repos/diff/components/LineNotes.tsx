@@ -93,6 +93,7 @@ export function LineNotes({
               <textarea
                 aria-label="Review note"
                 value={editing.body}
+                readOnly={!review.session.canEdit}
                 disabled={act.pending}
                 className="meridian-form__input"
                 ref={input}
@@ -102,7 +103,7 @@ export function LineNotes({
                 <button
                   type="submit"
                   className="meridian-clickable-word"
-                  disabled={act.pending || !editing.body.trim()}
+                  disabled={!review.session.canEdit || act.pending || !editing.body.trim()}
                 >
                   Add note
                 </button>

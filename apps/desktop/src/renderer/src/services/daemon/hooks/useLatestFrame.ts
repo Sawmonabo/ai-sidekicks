@@ -1,12 +1,12 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 
 import type { WORKTREE_COPY_STREAM, WORKTREE_SETUP_STREAM } from "#shared/daemon/streams.js";
 import type { DaemonWirePayload, DaemonWireRequest } from "#shared/preload-api.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 
 import type { PlatformBridge } from "../../platform/bridge.js";
-import { useClock } from "../../platform/hooks/useClock.js";
-import { openLatestFrame, type FrameReply } from "../latest-frame.js";
+import { useBridgeClock, useClock } from "../../platform/hooks/useClock.js";
+import { openLatestFrame, type FrameReply, type SharedFrames } from "../latest-frame.js";
 
 /** Follow a stream whose newest frame replaces the whole reading, for one stable request. */
 export function useLatestFrame<
@@ -35,6 +35,36 @@ export function useLatestFrame<
     retry:
       value?.status === "refused" && value.retryStanding === "spent"
         ? () => setAttempt((current) => current + 1)
+        : undefined,
+  };
+}
+
+/** Join the same current reading and retry budget as the other views of a stable subject. */
+export function useSharedFrame<Subject, Frame>(
+  bridge: PlatformBridge | undefined,
+  feeds: SharedFrames<Subject, Frame>,
+  subject: Subject | undefined,
+) {
+  const clock = useBridgeClock();
+  const watch = useCallback(
+    (notify: () => void) =>
+      !bridge || subject === undefined
+        ? () => undefined
+        : feeds.watch(bridge, subject, notify, clock),
+    [bridge, clock, feeds, subject],
+  );
+  const reading = useSyncExternalStore(watch, () =>
+    !bridge || subject === undefined ? undefined : feeds.snapshot(bridge, subject),
+  );
+  const failure = reading?.reply.status === "refused" ? reading.reply : undefined;
+  return {
+    frame: reading?.frame,
+    failure,
+    retry:
+      bridge && subject !== undefined && failure?.retryStanding === "spent"
+        ? () => {
+            if (feeds.snapshot(bridge, subject) === reading) feeds.reread(bridge, subject);
+          }
         : undefined,
   };
 }

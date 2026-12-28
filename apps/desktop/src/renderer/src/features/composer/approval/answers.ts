@@ -141,13 +141,13 @@ class ApprovalAnswers {
   public constructor(session: SessionStore | undefined) {
     this.#session = session;
     if (session) {
-      temporaryInput(session.heldValues).hasApprovalInput = () => {
+      temporaryInput(session.heldValues).edits.push(() => {
         for (const [id, draft] of this.#drafts) {
           const { editedAction, declineReason } = draft.read();
           if ((editedAction !== undefined || declineReason) && this.isPending(id)) return true;
         }
         return false;
-      };
+      });
     }
   }
 

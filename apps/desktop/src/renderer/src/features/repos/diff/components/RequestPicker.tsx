@@ -19,7 +19,6 @@ export function RequestPicker({
   choices,
   linking,
   setLinking,
-  canEdit,
   refresh,
 }: {
   readonly review: ReviewSession;
@@ -27,9 +26,9 @@ export function RequestPicker({
   readonly choices: ReturnType<typeof useReviewRequests>;
   readonly linking: boolean;
   readonly setLinking: (value: boolean) => void;
-  readonly canEdit: boolean;
   readonly refresh: () => void;
 }): React.JSX.Element {
+  const { canEdit } = review;
   const { selected, choose, others, branchKind, branchUrls } = choices;
   const observe = useRowVisibility(".meridian-review__facts");
   const unlinked = selected && !choices.link && !branchUrls.has(selected.url);

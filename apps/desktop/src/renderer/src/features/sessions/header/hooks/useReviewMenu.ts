@@ -4,11 +4,12 @@ import type { ReviewMenu } from "../panes.js";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
-import { requestIdentity, requestWords } from "#renderer/lib/change-request.js";
+import { requestIdentity, requestLabel } from "#renderer/lib/change-request.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { useWorkingChanges } from "#renderer/services/daemon/session/hooks/useWorkingChanges.js";
 import { useChangeRequests } from "#renderer/services/daemon/session/hooks/useChangeRequests.js";
 import { openReview } from "#renderer/services/daemon/session/open-changes.js";
+import { reviewMountId } from "#renderer/services/daemon/session/review-opening.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
 import { projectOfSession } from "#renderer/store/projects/list.js";
@@ -48,12 +49,8 @@ export function useReviewMenu(
   }, [current, sessionId, store]);
   const { isCommandTarget } = useSessionViews();
   const scope = useReadScope(store ?? frame, isCommandTarget ? sessionId : undefined);
-  const host = useChangeRequests(
-    bridge,
-    sessionId,
-    project?.vcsType === "git" ? project.repoMountId : undefined,
-    "summary",
-  );
+  const mount = reviewMountId(entry, project);
+  const host = useChangeRequests(bridge, sessionId, mount, "summary");
   const newest = requestIdentity(
     host.hostKind,
     host.requests?.find((request) => request.state === "open"),
@@ -67,7 +64,7 @@ export function useReviewMenu(
         ? undefined
         : summary === undefined
           ? (failure ?? "Loading…")
-          : summary.files === 0 && project?.vcsType !== "git"
+          : summary.files === 0 && mount === undefined
             ? "Nothing changed in this worktree yet."
             : undefined;
   const open = useCallback(
@@ -125,7 +122,6 @@ export function useReviewMenu(
     if (pane) layout.close(pane.paneId);
     else void open("resume");
   }, [reason, retry, layout, open, canReview]);
-  const words = requestWords(host.hostKind);
   return useMemo(
     () => ({
       button,
@@ -134,10 +130,10 @@ export function useReviewMenu(
       failure: failure ? { label: failure, retry: retry ? toggle : undefined } : undefined,
       run: toggle,
       request: newest && {
-        label: `${words.short} ${words.prefix}${newest.number}`,
+        label: requestLabel(newest.hostKind, newest.number),
         open: () => void open({ request: newest }),
       },
     }),
-    [summary, reason, failure, retry, toggle, newest, words.short, words.prefix, open],
+    [summary, reason, failure, retry, toggle, newest, open],
   );
 }

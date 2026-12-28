@@ -7,6 +7,7 @@ import { Emitter } from "#renderer/lib/emitter.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
+import { temporaryInput } from "#renderer/store/drafts.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import { ActController } from "../../acts/controller.js";
 import type { DiffFile, DiffModel } from "../model.js";
@@ -28,7 +29,12 @@ export function useLineNotes(
 ): LineEditor {
   const session = review?.session.session;
   const owner = useMemo(
-    () => session?.heldValues.valueOf(DRAFT, () => new LineDraft()) ?? new LineDraft(),
+    () =>
+      session?.heldValues.valueOf(DRAFT, () => {
+        const line = new LineDraft();
+        temporaryInput(session.heldValues).edits.push(() => !!line.snapshot()?.body);
+        return line;
+      }) ?? new LineDraft(),
     [session],
   );
   const draft = useSyncExternalStore(owner.subscribe, owner.snapshot);
@@ -72,13 +78,13 @@ export function useLineNotes(
       canAdd: (file) =>
         !!(
           diff &&
-          review &&
+          review?.session.canEdit &&
           checkout &&
           comparisonTag &&
           noteAnchor(diff, review.comparison, file)
         ),
       begin: (file, line) => {
-        if (draft || !diff || !review || !checkout || !comparisonTag) return;
+        if (draft || !diff || !review?.session.canEdit || !checkout || !comparisonTag) return;
         const anchor = noteAnchor(diff, review.comparison, file);
         if (!anchor) return;
         return replace({
@@ -95,7 +101,7 @@ export function useLineNotes(
       },
       save: () => {
         if (
-          !review ||
+          !review?.session.canEdit ||
           !comparisonTag ||
           detached ||
           pending ||

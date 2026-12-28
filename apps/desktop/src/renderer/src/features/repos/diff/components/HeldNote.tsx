@@ -18,7 +18,7 @@ export function HeldNote({
   readonly jump?: (note: ReviewNote) => void;
   readonly removed?: boolean;
 }): React.JSX.Element {
-  const { bridge, sessionId, held } = review;
+  const { bridge, sessionId, held, canEdit } = review;
   const { noteId } = note;
   const edit = held.edits.get(noteId);
   const { pending, reading, run, clear } = useReviewAct(bridge, noteId);
@@ -44,13 +44,14 @@ export function HeldNote({
         <textarea
           className="meridian-form__input"
           value={edit.body}
+          readOnly={!canEdit}
           aria-label="Edit note"
           onChange={(event) => held.edit(edit.original, event.currentTarget.value)}
           disabled={pending}
         />
       )}
       <div className="meridian-review__line">
-        {edit !== undefined && !removed && (
+        {canEdit && edit !== undefined && !removed && (
           <button
             type="button"
             className="meridian-clickable-word"
@@ -73,7 +74,7 @@ export function HeldNote({
         <button
           type="button"
           className="meridian-clickable-word"
-          disabled={pending}
+          disabled={pending || (!canEdit && !edit)}
           onClick={() => {
             clear();
             held.edit(note, edit === undefined ? note.body : undefined);
@@ -81,7 +82,7 @@ export function HeldNote({
         >
           {edit === undefined ? "Edit" : "Cancel"}
         </button>
-        {!removed && (
+        {canEdit && !removed && (
           <button
             type="button"
             className="meridian-clickable-word"

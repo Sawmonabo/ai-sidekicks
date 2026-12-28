@@ -101,6 +101,7 @@ export function ReviewThreadCard({
           <textarea
             aria-label="Reply"
             value={reply}
+            readOnly={!review.canEdit}
             disabled={pending}
             className="meridian-form__input"
             onChange={(event) => setReply(event.currentTarget.value)}

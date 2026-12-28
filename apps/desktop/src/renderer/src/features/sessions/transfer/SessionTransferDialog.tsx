@@ -43,10 +43,12 @@ function TransferSession({
   const { bridge } = useSessionActions();
   const clock = useClock();
   const { source, destinations } = useTransferMachines(bridge);
-  const { status, failure, retry } = useTransferStatus(bridge, row.sessionId);
+  const { status, operation, machine, failure, retry } = useTransferStatus(
+    bridge,
+    row.sessionId,
+    destinations,
+  );
   const [previous, setPrevious] = useState<SessionTransferId>();
-  const operation = status?.operation;
-  const machine = destinations.find((entry) => entry.machineId === operation?.machineId);
   const showing =
     operation && (operation.transferId !== previous || !canStartAnother(operation) || row.frozen);
   const choosing =

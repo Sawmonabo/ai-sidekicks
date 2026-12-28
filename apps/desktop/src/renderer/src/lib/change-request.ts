@@ -18,6 +18,12 @@ export function requestWords(kind: GitHostKind | undefined): {
     : { name: "Pull request", short: "PR", prefix: "#", service: "GitHub" };
 }
 
+/** The same short identifier follows a request from a menu to its receipt. */
+export function requestLabel(kind: GitHostKind | undefined, number: number): string {
+  const { short, prefix } = requestWords(kind);
+  return `${short} ${prefix}${number}`;
+}
+
 /** A branch shortcut only opens a request the hosting reader identified in full. */
 export function requestIdentity(
   hostKind: GitHostKind | undefined,

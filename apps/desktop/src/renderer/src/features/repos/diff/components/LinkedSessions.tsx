@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { requestRepository, requestWords } from "#renderer/lib/change-request.js";
+import { requestLabel, requestRepository } from "#renderer/lib/change-request.js";
 import { failedActWords } from "#renderer/lib/code-words.js";
 import { placedPath } from "#renderer/lib/place.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
@@ -176,8 +176,7 @@ function DraftChoice({
       ? targets[0]
       : targets.find((target) => target.project.repoMountId === mount);
   const isolated = !selected?.atHead || !boundMount || selected.project.repoMountId !== boundMount;
-  const words = requestWords(identity.hostKind);
-  const label = words.short + " " + words.prefix + identity.number;
+  const label = requestLabel(identity.hostKind, identity.number);
   return (
     <section className="meridian-review-links">
       <h3 className="meridian-review__heading">

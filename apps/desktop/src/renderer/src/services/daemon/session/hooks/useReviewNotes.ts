@@ -3,13 +3,12 @@ import type { ReviewNote, ReviewNoteId, ReviewNoteSet } from "@ai-sidekicks/cont
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import { REVIEW_NOTE_STREAM } from "#shared/daemon/streams.js";
-import type { Clock } from "#renderer/lib/clock.js";
 import { Emitter } from "#renderer/lib/emitter.js";
-import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
+import { useSharedFrame } from "#renderer/services/daemon/hooks/useLatestFrame.js";
+import { latestFrames } from "#renderer/services/daemon/latest-frame.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
-import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
+import { temporaryInput } from "#renderer/store/drafts.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 
@@ -31,15 +30,24 @@ export function useReviewNotes(
   session: SessionStore | undefined,
   bridge: PlatformBridge | undefined,
 ): HeldReviewNotes {
-  const clock = useBridgeClock();
-  const feed =
-    session && bridge
-      ? session.heldValues.valueOf(
-          NOTES,
-          () => new ReviewNotes(bridge, heldIdAsWireId<SessionId>(session.sessionId), clock),
-        )
-      : undefined;
-  return useSyncExternalStore(feed?.subscribe ?? idle, feed?.snapshot ?? empty);
+  const id = session && heldIdAsWireId<SessionId>(session.sessionId);
+  const { frame, failure, retry } = useSharedFrame(bridge, notes, id);
+  const owner = session?.heldValues.valueOf(EDITS, () => {
+    const edits = new NoteEdits();
+    temporaryInput(session.heldValues).edits.push(edits.hasChanges);
+    return edits;
+  });
+  const edits = useSyncExternalStore(owner?.subscribe ?? idle, owner?.snapshot ?? empty);
+  return {
+    notes: frame?.notes ?? NO_NOTES,
+    pendingReviews: frame?.pendingReviews ?? [],
+    failed: !!failure,
+    ready: !!frame && !failure,
+    retry,
+    edits,
+    edit: owner?.edit ?? (() => undefined),
+    finishEdit: owner?.finish ?? (() => undefined),
+  };
 }
 
 interface NoteEdit {
@@ -47,19 +55,12 @@ interface NoteEdit {
   readonly body: string;
 }
 
-const NOTES = new HeldValueKey<ReviewNotes>();
-const EMPTY: HeldReviewNotes = {
-  notes: [],
-  pendingReviews: [],
-  ready: false,
-  failed: false,
-  retry: undefined,
-  edits: new Map(),
-  edit: () => undefined,
-  finishEdit: () => undefined,
-};
+const notes = latestFrames(REVIEW_NOTE_STREAM, (sessionId: SessionId) => ({ sessionId }));
+const EDITS = new HeldValueKey<NoteEdits>();
+const NO_NOTES: readonly ReviewNote[] = [];
+const EMPTY: ReadonlyMap<ReviewNoteId, NoteEdit> = new Map();
 
-function empty(): HeldReviewNotes {
+function empty(): ReadonlyMap<ReviewNoteId, NoteEdit> {
   return EMPTY;
 }
 
@@ -67,94 +68,30 @@ function idle(): () => void {
   return () => undefined;
 }
 
-class ReviewNotes {
-  readonly #changes = new Emitter<void>("held review notes");
-  readonly #bridge: PlatformBridge;
-  readonly #sessionId: SessionId;
-  readonly #clock: Clock;
-  #release: (() => void) | undefined;
-  #held: HeldReviewNotes = EMPTY;
+/** Local edits stay with the session even after the last reader has left. */
+class NoteEdits {
+  readonly #changes = new Emitter<void>("held review note edits");
+  #edits = EMPTY;
 
-  public readonly snapshot = (): HeldReviewNotes => this.#held;
+  public readonly snapshot = (): ReadonlyMap<ReviewNoteId, NoteEdit> => this.#edits;
+  public readonly subscribe = (notify: () => void): (() => void) => this.#changes.subscribe(notify);
 
-  public readonly subscribe = (listener: () => void): (() => void) => {
-    const unsubscribe = this.#changes.subscribe(listener);
-    if (!this.#release) this.#open();
-    return () => {
-      unsubscribe();
-      if (!this.#changes.hasSinks) {
-        this.#release?.();
-        this.#release = undefined;
-        this.#held = { ...EMPTY, edits: this.#held.edits };
-      }
-    };
+  public readonly hasChanges = (): boolean => {
+    for (const edit of this.#edits.values()) {
+      if (edit.body !== edit.original.body) return true;
+    }
+    return false;
   };
 
-  readonly #edit = (note: ReviewNote, body: string | undefined): void => {
-    const edits = new Map(this.#held.edits);
+  public readonly edit = (note: ReviewNote, body: string | undefined): void => {
+    const edits = new Map(this.#edits);
     if (body === undefined) edits.delete(note.noteId);
     else edits.set(note.noteId, { original: note, body });
-    this.#held = { ...this.#held, edits };
+    this.#edits = edits;
     this.#changes.emit();
   };
 
-  readonly #finishEdit = (edit: NoteEdit): void => {
-    if (this.#held.edits.get(edit.original.noteId) === edit) {
-      this.#edit(edit.original, undefined);
-    }
+  public readonly finish = (edit: NoteEdit): void => {
+    if (this.#edits.get(edit.original.noteId) === edit) this.edit(edit.original, undefined);
   };
-
-  public constructor(bridge: PlatformBridge, sessionId: SessionId, clock: Clock) {
-    this.#bridge = bridge;
-    this.#sessionId = sessionId;
-    this.#clock = clock;
-  }
-
-  #open(): void {
-    this.#release?.();
-    const retries = new ReadRetries(this.#clock);
-    const retry = () => {
-      if (this.#held.retry !== retry || !this.#changes.hasSinks) return;
-      this.#held = { ...this.#held, retry: undefined };
-      this.#changes.emit();
-      this.#open();
-    };
-    this.#release = openReopeningSubscription<ReviewNoteSet>({
-      signal: this.#bridge.transportReconnect,
-      subject: REVIEW_NOTE_STREAM,
-      firstOpenFailure: "refuseAndRetry",
-      clock: this.#clock,
-      retries,
-      open: (deliver, ended) =>
-        this.#bridge.daemon.subscribe(
-          REVIEW_NOTE_STREAM,
-          { sessionId: this.#sessionId },
-          deliver,
-          ended,
-        ),
-      onFrame: ({ notes, pendingReviews }) => {
-        this.#held = {
-          notes,
-          pendingReviews,
-          failed: false,
-          ready: true,
-          retry: undefined,
-          edits: this.#held.edits,
-          edit: this.#edit,
-          finishEdit: this.#finishEdit,
-        };
-        this.#changes.emit();
-      },
-      onReopenRefusal: (refusal) => {
-        if (refusal === undefined && !this.#held.failed) return;
-        this.#held = {
-          ...this.#held,
-          failed: true,
-          ready: false,
-          retry: refusal && retries.standing === "spent" ? retry : undefined,
-        };
-        this.#changes.emit();
-      },
-    });
-  }
 }

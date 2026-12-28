@@ -31,6 +31,7 @@ export interface ReviewSession {
   readonly session: SessionStore;
   readonly sessionId: SessionId;
   readonly isLive: boolean;
+  readonly canEdit: boolean;
   readonly held: HeldReviewNotes;
 }
 

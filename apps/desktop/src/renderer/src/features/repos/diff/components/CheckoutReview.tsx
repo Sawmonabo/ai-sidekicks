@@ -84,7 +84,8 @@ export function CheckoutReview({
       return current !== undefined && isLiveRunState(current);
     });
   const held = useReviewNotes(session, bridge);
-  const review: ReviewSession = { bridge, session, sessionId, isLive, held };
+  const canEdit = !!entry && canEditSession(entry);
+  const review: ReviewSession = { bridge, session, sessionId, isLive, held, canEdit };
   const restored =
     view.restoredReview?.repoMountId === repoMountId ? view.restoredReview : undefined;
   const branch = useBranchContext(
@@ -113,7 +114,6 @@ export function CheckoutReview({
   );
   const { links } = relationships;
   const [linking, setLinking] = useState(false);
-  const canEdit = !!entry && canEditSession(entry);
   const scope = opening?.["scope"];
   const restoringBranch = scope === "branch" || scope === "changeRequest";
   const {
@@ -171,7 +171,6 @@ export function CheckoutReview({
     restoredRequest,
     relationships,
     repoMountId,
-    canEdit,
   );
   const { host, hosted, selected, count, link } = choices;
   const request = hosted?.request;
@@ -218,11 +217,7 @@ export function CheckoutReview({
           wrongRequest)));
   function checked(outcome: RecoveredReview): void {
     record(outcome);
-    recoverSummary(
-      session,
-      outcome.request,
-      outcome.response.summaryPosted ? undefined : outcome.request.body,
-    );
+    recoverSummary(session, outcome.request, outcome.response.summaryPosted);
   }
   const outdated =
     request &&
@@ -457,7 +452,6 @@ export function CheckoutReview({
             links={links}
             linking={linking}
             setLinking={setLinking}
-            canEdit={canEdit}
             refresh={relationships.refresh}
           />
         )}
@@ -546,7 +540,7 @@ export function CheckoutReview({
                 </div>
               );
             })}
-            {held.ready && !pendingReviews.some((entry) => entry.noteIds.length > 0) && (
+            {canEdit && held.ready && !pendingReviews.some((entry) => entry.noteIds.length > 0) && (
               <SteerWithNotes review={review} />
             )}
           </>
@@ -645,7 +639,7 @@ export function CheckoutReview({
           }}
         />
       )}
-      {repoMountId && (
+      {canEdit && repoMountId && (
         <ShipStrip
           key={JSON.stringify([sessionId, repoMountId])}
           bridge={bridge}

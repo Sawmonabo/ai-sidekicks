@@ -11,7 +11,7 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
-import { requestWords } from "#renderer/lib/change-request.js";
+import { requestLabel, requestWords } from "#renderer/lib/change-request.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -176,8 +176,7 @@ function branchActions(context: GitBranchContextReadResponse): {
     unpushedCommitCount,
     hostKind,
   } = context;
-  const words = requestWords(hostKind);
-  const request = words.name.toLowerCase();
+  const request = requestWords(hostKind).name.toLowerCase();
   if (pendingOperation !== undefined)
     return {
       request,
@@ -211,7 +210,7 @@ function branchActions(context: GitBranchContextReadResponse): {
     );
   else if (primary === "push") facts.push("Everything committed · not pushed");
   else if (primary === "openChangeRequest") facts.push(`Pushed · no ${request}`);
-  if (existing !== undefined) facts.push(`${words.short} ${words.prefix}${existing.number} open`);
+  if (existing !== undefined) facts.push(`${requestLabel(hostKind, existing.number)} open`);
   return {
     request,
     sentence: facts.join(" · ") || "Everything committed",

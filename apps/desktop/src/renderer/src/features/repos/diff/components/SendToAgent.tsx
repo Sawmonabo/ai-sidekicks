@@ -28,7 +28,7 @@ export function SendToAgent({
           type="button"
           className="meridian-clickable-word"
           aria-disabled={isLive}
-          disabled={pending}
+          disabled={pending || !review.canEdit}
           onClick={() => {
             if (isLive) return;
             const words = content();

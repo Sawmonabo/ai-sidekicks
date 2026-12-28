@@ -49,7 +49,7 @@ export function ReviewRecovery({
           key={submission.request.clientIdempotencyKey}
           submission={submission}
           notes={notes}
-          pending={pending}
+          pending={pending || !review.canEdit}
           check={(resolution) => {
             const { request } = submission;
             run(

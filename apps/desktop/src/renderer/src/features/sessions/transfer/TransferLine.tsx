@@ -21,10 +21,12 @@ export function TransferLine({
   const { destinations } = useTransferMachines(bridge);
   const { sessionId } = row;
   const enabled = row.frozen || (destinations.length > 0 && canInspectTransfer(row));
-  const { status, failure, retry } = useTransferStatus(bridge, enabled ? sessionId : undefined);
+  const { status, operation, machine, failure, retry } = useTransferStatus(
+    bridge,
+    enabled ? sessionId : undefined,
+    destinations,
+  );
   const [dismissed, dismiss] = useState<SessionTransferId>();
-  const operation = status?.operation;
-  const machine = destinations.find((entry) => entry.machineId === operation?.machineId);
   const shown = operation && operation.phase !== "canceled" && dismissed !== operation.transferId;
   const hidden =
     (!shown && !row.frozen && !failure) ||

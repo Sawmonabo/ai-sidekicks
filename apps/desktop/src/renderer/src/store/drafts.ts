@@ -7,8 +7,8 @@ import { HeldValueKey, HeldValues } from "./session/held-values.js";
 interface TemporaryInput {
   isSending?: () => boolean;
   hasChanges?: () => boolean;
-  hasGoalEdit?: () => boolean;
-  hasApprovalInput?: () => boolean;
+  /** Each session-owned editor registers once when its held value is created. */
+  readonly edits: (() => boolean)[];
 }
 
 const TEMPORARY_INPUT = new HeldValueKey<TemporaryInput>();
@@ -224,15 +224,13 @@ export class DraftStore {
 
 /** The composer and its session or new pick own the same pending input across views. */
 export function temporaryInput(values: HeldValues): TemporaryInput {
-  return values.valueOf(TEMPORARY_INPUT, () => ({}));
+  return values.valueOf(TEMPORARY_INPUT, () => ({ edits: [] }));
 }
 
-/** Approval and goal edits stay with the draft even while the composer is unmounted. */
+/** Check unsaved input even after its pane or composer has been unmounted. */
 export function hasTemporaryChanges(values: HeldValues, hasDraft?: () => boolean): boolean {
   const input = temporaryInput(values);
   return (
-    input.hasApprovalInput?.() ||
-    input.hasGoalEdit?.() ||
-    (input.hasChanges?.() ?? hasDraft?.() ?? false)
+    input.edits.some((changed) => changed()) || (input.hasChanges?.() ?? hasDraft?.() ?? false)
   );
 }

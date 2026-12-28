@@ -20,6 +20,18 @@ export type FrameRefusal = Extract<DaemonReply<never>, { status: "refused" }> & 
 /** A complete frame or the refusal from observing it. */
 export type FrameReply<Value> = Extract<DaemonReply<Value>, { status: "served" }> | FrameRefusal;
 
+/** A synchronous snapshot for views and a replaying subscription for imperative callers. */
+export interface SharedFrames<Subject, Frame> {
+  watch(
+    bridge: PlatformBridge,
+    subject: Subject,
+    receive: (reply: FrameReply<Frame>) => void,
+    clock?: Clock,
+  ): Unsubscribe;
+  snapshot(bridge: PlatformBridge, subject: Subject): Reading<Frame> | undefined;
+  reread(bridge: PlatformBridge, subject: Subject): void;
+}
+
 /** Single reader and shared feeds use the same reconnect and first-read budget. A complete
  * one-shot reply ends the read, even if completion immediately follows the delivery. */
 export function openLatestFrame<Stream extends DaemonWireTopic>(
@@ -59,30 +71,42 @@ export function openLatestFrame<Stream extends DaemonWireTopic>(
   });
 }
 
-/** Share one replaying operation per bridge and key, dropping it with its last reader. */
-export function latestFramesById<Stream extends DaemonWireTopic, Id extends string>(
+/** Share one replaying operation per bridge and subject, dropping it with its last reader. */
+export function latestFrames<Stream extends DaemonWireTopic, Subject>(
   stream: Stream,
-  request: (id: Id) => DaemonWireRequest<Stream>,
-) {
-  type Reading = FrameReply<DaemonWirePayload<Stream>>;
-  const feeds = new BridgeFeeds(() => new Map<Id, LatestFeed<Reading>>());
+  request: (subject: Subject) => DaemonWireRequest<Stream>,
+): SharedFrames<Subject, DaemonWirePayload<Stream>> {
+  type Frame = DaemonWirePayload<Stream>;
+  const feeds = new BridgeFeeds(() => new Map<string, LatestFeed<Reading<Frame>>>());
   return {
-    watch(bridge: PlatformBridge, id: Id, receive: (reading: Reading) => void): Unsubscribe {
+    watch(bridge, subject, receive, clock) {
       const shared = feeds.feedFor(bridge);
-      const feed =
+      const id = JSON.stringify(subject);
+      const feed: LatestFeed<Reading<Frame>> =
         shared.get(id) ??
-        new LatestFeed<Reading>((publish) =>
-          openLatestFrame(bridge, new RealClock(), stream, request(id), publish),
+        new LatestFeed<Reading<Frame>>((publish) =>
+          openLatestFrame(bridge, clock ?? new RealClock(), stream, request(subject), (reply) =>
+            publish({ reply, frame: reply.status === "served" ? reply.value : feed.state?.frame }),
+          ),
         );
       shared.set(id, feed);
-      const release = feed.follow(receive);
+      const release = feed.follow(({ reply }) => receive(reply));
       return () => {
         release();
         if (!feed.hasReaders && shared.get(id) === feed) shared.delete(id);
       };
     },
-    reread(bridge: PlatformBridge, id: Id): void {
-      feeds.feedFor(bridge).get(id)?.reread();
+    snapshot(bridge, subject) {
+      return feeds.feedFor(bridge).get(JSON.stringify(subject))?.state;
+    },
+    reread(bridge, subject) {
+      feeds.feedFor(bridge).get(JSON.stringify(subject))?.reread();
     },
   };
+}
+
+/** A transport failure retains the last frame for display. Only a new frame clears it. */
+interface Reading<Value> {
+  readonly frame: Value | undefined;
+  readonly reply: FrameReply<Value>;
 }
