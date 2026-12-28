@@ -13,7 +13,9 @@ use sidekicks_contracts::session::transfer::{
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::registry::{CallOrigin, HandlerError};
-use sidekicks_session::links::recorded::acknowledge_copy_statement;
+use sidekicks_session::links::recorded::{
+    acknowledge_copy_statement, discard_purged_peers_statement,
+};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
@@ -274,6 +276,7 @@ impl SessionTransfers {
         let mut writes = vec![op.advance(Phase::Complete)];
         if op.plan.mode == Mode::Copy {
             writes.push(acknowledge_copy_statement(op.destination, session));
+            writes.push(discard_purged_peers_statement(session));
         }
         self.write(session, writes).await?;
         self.forks
@@ -327,6 +330,7 @@ impl SessionTransfers {
     ) -> Result<(), HandlerError> {
         let readers = self.readers.clone();
         let list = self.list_feed.clone();
+        let related = self.forks.related_ranking.clone();
         let schedule = self.wake.clone();
         let wake = self.watch_wake.clone();
         let switch = self.account_switch.clone();
@@ -340,6 +344,7 @@ impl SessionTransfers {
                         notice.changes.send_replace(());
                     }
                     list.refresh([session]);
+                    related.refresh_details(session);
                     wake.notify_one();
                     runtime.spawn(async move { switch.follow_after_thaw(session) });
                     schedule.send_replace(());

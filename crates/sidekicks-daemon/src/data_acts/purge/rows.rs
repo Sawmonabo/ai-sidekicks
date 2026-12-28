@@ -244,7 +244,8 @@ static GONE_WORKTREE_PREDICATE: LazyLock<String> = LazyLock::new(|| {
 
 static GONE_WORKTREE_CANDIDATES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT id, state, fs_root, (SELECT place FROM repo_mounts WHERE id = worktrees.repo_mount_id)
+        "SELECT id, state, fs_root,
+                (SELECT place FROM repo_mounts WHERE id = worktrees.repo_mount_id)
          FROM worktrees WHERE {}",
         *GONE_WORKTREE_PREDICATE
     )

@@ -3,8 +3,8 @@
 //! the two sessions it joins and their neighbors: no other session's two-step walk crosses a
 //! changed share. A round reads and scores its sessions in one read on the blocking pool, so it
 //! never holds the runtime's workers. A follower of a session's list holds a count raised whenever
-//! the list may read differently and reads the newest list then. A rename raises the counts of the
-//! lists that show the renamed session, since an entry reads its name from the session's row.
+//! the list may read differently and reads the newest list then. Names and unlink permissions
+//! are read live, so renames and transfers refresh lists without changing scores.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -132,7 +132,7 @@ impl From<SessionRelatedReadError> for HandlerError {
     }
 }
 
-// Why a re-score round, or the read of the lists that show a renamed session, failed.
+// Why a re-score round or a read of the lists to refresh failed.
 #[derive(Debug, thiserror::Error)]
 enum RescoringError {
     #[error("a read of session links failed")]
@@ -153,8 +153,8 @@ pub struct SessionRelatedRanking {
     writer: Arc<DatabaseWriter>,
     /// Sessions whose links changed since the task last took them.
     changed: PendingSessions,
-    /// Renamed sessions whose showing lists the task has yet to raise.
-    renamed: PendingSessions,
+    /// Sessions whose names or write permissions changed.
+    details: PendingSessions,
     // Only sessions someone followed at the last `follow` or raise have an entry.
     followed: Mutex<HashMap<SessionId, watch::Sender<u64>>>,
 }
@@ -194,7 +194,7 @@ impl SessionRelatedRanking {
             reads,
             writer,
             changed: PendingSessions::default(),
-            renamed: PendingSessions::default(),
+            details: PendingSessions::default(),
             followed: Mutex::new(HashMap::new()),
         }
     }
@@ -205,7 +205,7 @@ impl SessionRelatedRanking {
         // Runs on the writer's pump, so it only names the session for the task.
         let attachment = followers.follow_all(move |event| {
             if event.envelope.event_type() == SessionEventType::SessionRenamed {
-                ranking.renamed.add(event.envelope.session_id());
+                ranking.refresh_details(event.envelope.session_id());
             } else if event.envelope.event_type() == SessionEventType::SessionCreated
                 && let Some(parent) = event.envelope.payload().get("parent")
             {
@@ -236,6 +236,12 @@ impl SessionRelatedRanking {
         }
     }
 
+    /// Refresh lists after a committed rename or transfer phase change. Either end of a
+    /// link becoming read-only changes whether it can be removed from either list.
+    pub fn refresh_details(&self, session_id: SessionId) {
+        self.details.add(session_id);
+    }
+
     /// The session's related sessions, most relevant first, each with the strongest link the pair
     /// shares. Fails with `session.notFound` for a session the daemon has no record of, and as the
     /// read fails.
@@ -260,7 +266,7 @@ impl SessionRelatedRanking {
     }
 
     /// The count of `session_id`'s list, raised each time the list may read differently: after a
-    /// re-score of it stores, and after a session it shows is renamed. The follower reads the
+    /// re-score is stored or a name or permission changes. The follower reads the
     /// newest list with [`SessionRelatedRanking::read`] after subscribing and whenever the count
     /// moves. Each call first drops every count no receiver reads any more.
     pub fn follow(&self, session_id: &SessionId) -> watch::Receiver<u64> {
@@ -325,19 +331,18 @@ impl SessionRelatedRanking {
         Ok(())
     }
 
-    // Each followed list that shows a renamed session is the list of a session linked to it. A
-    // failed read is logged, leaves the renamed sessions waiting for the retry and fails with its
-    // cause.
-    async fn raise_lists_showing(&self, renamed: HashSet<SessionId>) -> Result<(), RescoringError> {
+    // Refresh both ends of each link. A failed read leaves the sessions waiting for retry.
+    async fn raise_lists_showing(&self, updates: HashSet<SessionId>) -> Result<(), RescoringError> {
         if !self.is_any_followed() {
             return Ok(());
         }
-        let reading = renamed.clone();
+        let reading = updates.clone();
         let linked = self
             .reads
             .read(ReadLength::Short, move |connection| {
                 let mut linked = HashSet::new();
                 for session_id in &reading {
+                    linked.insert(*session_id);
                     for link in link_ends_of(connection, session_id)? {
                         linked.insert(link.other_session_id);
                     }
@@ -353,24 +358,23 @@ impl SessionRelatedRanking {
             Err(error) => {
                 tracing::warn!(
                     error = &error as &(dyn Error + 'static),
-                    "related_sessions_rename_raise_failed"
+                    "related_sessions_refresh_failed"
                 );
-                for session_id in renamed {
-                    self.renamed.add(session_id);
+                for session_id in updates {
+                    self.details.add(session_id);
                 }
                 Err(error)
             }
         }
     }
 
-    // Raises the lists showing the renames waiting, then scores a round, whether or not the raise
-    // failed; answers each step's result, each failure logged and its sessions kept waiting.
+    // Refreshes lists and scores a round independently. Each failure keeps its sessions waiting.
     async fn raise_and_rescore(
         &self,
         queue: &mut RescoreQueue,
     ) -> (Result<(), RescoringError>, Result<(), RescoringError>) {
-        let raised = match self.renamed.take().now_or_never() {
-            Some(renamed) => self.raise_lists_showing(renamed).await,
+        let raised = match self.details.take().now_or_never() {
+            Some(updates) => self.raise_lists_showing(updates).await,
             None => Ok(()),
         };
         let rescored = self.rescore_round(queue).await;
@@ -399,9 +403,8 @@ impl SessionRelatedRanking {
         !followed.is_empty()
     }
 
-    // Waits out `wait` before a retry, raising renamed lists meanwhile unless the raise has failed;
-    // a link change retries at once. A failed raise leaves its renames for the retry, so none is
-    // taken again before it. False once stopped.
+    // A link change retries at once. During the wait, refresh lists unless that step failed
+    // and must also wait for retry. False once stopped.
     async fn wait_to_retry(
         &self,
         wait: Duration,
@@ -420,8 +423,8 @@ impl SessionRelatedRanking {
                     queue.changed.extend(changed);
                     return true;
                 }
-                renamed = self.renamed.take(), if is_raising => {
-                    is_raising = self.raise_lists_showing(renamed).await.is_ok();
+                updates = self.details.take(), if is_raising => {
+                    is_raising = self.raise_lists_showing(updates).await.is_ok();
                 }
             }
         }
@@ -433,7 +436,7 @@ impl SessionRelatedRanking {
     }
 }
 
-// No caller waits on a round or on the raise a rename asks for, so a failed one, logged where it
+// No caller waits on a round or on a refresh, so a failed one, logged where it
 // failed, is retried after the daemon's retry waits, its sessions kept waiting, or sooner with the
 // next link change.
 async fn rescore_until_stopped(ranking: Arc<SessionRelatedRanking>, stop: CancellationToken) {
@@ -448,8 +451,8 @@ async fn rescore_until_stopped(ranking: Arc<SessionRelatedRanking>, stop: Cancel
                     queue.changed.extend(changed);
                     continue;
                 }
-                renamed = ranking.renamed.take() => {
-                    (ranking.raise_lists_showing(renamed).await, Ok(()))
+                updates = ranking.details.take() => {
+                    (ranking.raise_lists_showing(updates).await, Ok(()))
                 }
             }
         } else {

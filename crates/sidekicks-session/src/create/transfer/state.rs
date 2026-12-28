@@ -26,6 +26,7 @@ use sidekicks_workspace::run_setup_gates::execution_root::pending_request_head;
 use super::{TransferError, TransferIds, changed};
 use crate::agent_tree::{agent_queue_handle, child_queue_agent};
 use crate::draft_store::read_held_draft;
+use crate::links::recorded::discard_purged_peers_statement;
 use crate::related::ranking::link_ends_of;
 use crate::review_note::store::{insert_note, portable_notes};
 
@@ -288,6 +289,9 @@ impl SessionStateCapture {
                 ]),
                 expected_row_count: Some(1),
             });
+        }
+        if !seen.is_empty() || ids.copying() {
+            statements.push(discard_purged_peers_statement(session));
         }
         Ok(statements)
     }
