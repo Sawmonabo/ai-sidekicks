@@ -25,10 +25,12 @@ use sidekicks_recovery::database_file::{
 use sidekicks_std::file::manifest::manifest_reader;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::scheduler::budget::run_blocking;
+use sidekicks_store::data_folder::transfer::{BackupHold, BackupOwners};
 use sidekicks_store::database::sibling_path;
 
 use super::{
-    BACKUP_FILE_MODE, BACKUP_LOCK_FILE_NAME, BackupRunError, BackupScan, at, visit_backups,
+    BACKUP_FILE_MODE, BACKUP_LOCK_FILE_NAME, BackupDeps, BackupRunError, BackupScan, at,
+    visit_backups,
 };
 use crate::daemon::backup::generations::{BackupGeneration, backups_to_prune};
 
@@ -57,6 +59,7 @@ pub(in crate::daemon::backup) struct WritingBackup {
 pub(in crate::daemon::backup) struct CheckedCopy {
     /// The active generation, including its lock.
     pub(in crate::daemon::backup) active: Arc<WritingBackup>,
+    owners: BackupOwners,
     files: CopyFiles,
 }
 
@@ -216,12 +219,14 @@ impl CheckedCopy {
         active: Arc<WritingBackup>,
         database: FileFacts,
         home: &Path,
+        owners: BackupOwners,
     ) -> io::Result<Arc<Self>> {
         active.verify()?;
         let bytes = serde_json::to_vec(home).map_err(io::Error::other)?;
         let home = write_record(&active.folder, BACKUP_HOME_FILE_NAME, &bytes)?;
         let copy = Arc::new(Self {
             active,
+            owners,
             files: CopyFiles { database, home },
         });
         copy.verify()?;
@@ -239,8 +244,23 @@ impl CheckedCopy {
         self.files.database.size
     }
 
+    /// Bind the check to the same copied database before mirroring and at publication.
+    pub(super) async fn hold_owners(
+        &self,
+        deps: &BackupDeps,
+    ) -> Result<BackupHold, BackupRunError> {
+        deps.move_marker
+            .hold_for_backup(&deps.reads, &self.owners)
+            .await
+            .map_err(BackupRunError::Unusable)
+    }
+
     /// Publish the manifest last and verify the complete generation.
-    pub(super) fn publish(&self, manifest: &BackupManifest) -> io::Result<Arc<Publication>> {
+    pub(super) fn publish(
+        &self,
+        manifest: &BackupManifest,
+        _hold: BackupHold,
+    ) -> io::Result<Arc<Publication>> {
         self.verify()?;
         let folder = &self.active.folder;
         let bytes = serde_json::to_vec(manifest).map_err(io::Error::other)?;

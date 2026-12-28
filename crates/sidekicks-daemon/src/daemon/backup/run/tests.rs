@@ -18,6 +18,8 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::{JobCondition, Scheduler};
 use sidekicks_store::backup_mirror::MirrorRoot;
 use sidekicks_store::data_folder::data_folder;
+use sidekicks_store::data_folder::lock::DataFolderAccess;
+use sidekicks_store::data_folder::transfer::MoveMarker;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::wal_truncation::WriteAheadLogTruncation;
 use sidekicks_store::database::writer::test_file::TestDatabase;
@@ -55,7 +57,10 @@ pub(crate) fn test_backups(
             [mint_uuid_v7().to_string(), mint_uuid_v7().to_string()],
         )
         .expect("the test writes this machine's row");
+    let data = data_folder(&home_folder);
+    fs::create_dir_all(&data).expect("the test creates the data folder");
     Backups::new(BackupDeps {
+        move_marker: MoveMarker::new(DataFolderAccess::for_test(&data)),
         spawner: test_git_runner().spawner().clone(),
         writer: Arc::clone(&log.writer),
         event_log: Arc::clone(&log.service),

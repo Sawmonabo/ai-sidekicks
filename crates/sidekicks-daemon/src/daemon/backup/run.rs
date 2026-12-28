@@ -49,6 +49,7 @@ use sidekicks_store::backup_mirror::{
     MirrorRoot, mirror_roots, prepare_mirror_folder,
 };
 use sidekicks_store::data_folder::data_folder;
+use sidekicks_store::data_folder::transfer::MoveMarker;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -128,6 +129,8 @@ pub(crate) type MirrorRootsReader = Arc<
 
 /// What the runs read and write through.
 pub(crate) struct BackupDeps {
+    /// Serializes the final manifest with local changes of session ownership.
+    pub(crate) move_marker: MoveMarker,
     /// The daemon's channels to the distributions where sessions work.
     pub(crate) spawner: sidekicks_platforms::Spawner,
     /// The writer whose connection copies the database.
@@ -515,6 +518,9 @@ impl Backups {
             run_blocking(move || check_and_place(checking, &home, &staged, held))
                 .await
                 .map_err(BackupRunError::Interrupted)??;
+        // Reconcile interrupted moves before touching the mirror. Let moves
+        // proceed during the copy, then check this same database again.
+        drop(checked.hold_owners(&self.deps).await?);
         let total_bytes = SafeInt::new(checked.size())
             .ok_or_else(|| at(&active.folder)(io::ErrorKind::FileTooLarge.into()))?;
         let roots = (self.deps.read_mirror_roots)(Arc::clone(&sources))
@@ -590,7 +596,11 @@ impl Backups {
             computer_name,
             distribution_parts,
         };
-        let published = run_blocking(move || checked.publish(&manifest))
+        let hold = checked.hold_owners(&self.deps).await?;
+        if stop.is_cancelled() {
+            return Ok(None);
+        }
+        let published = run_blocking(move || checked.publish(&manifest, hold))
             .await
             .map_err(BackupRunError::Interrupted)?
             .map_err(at(&active.folder))?;
@@ -792,7 +802,7 @@ fn check_and_place(
         )));
     }
     let data = data_folder(home);
-    verify_backup_snapshot(&data, &connection).map_err(BackupRunError::Unusable)?;
+    let owners = verify_backup_snapshot(&connection).map_err(BackupRunError::Unusable)?;
     let database = folder.join(BACKUP_DATABASE_FILE_NAME);
     let sources =
         MirrorSources::read(&data, &database, &connection).map_err(BackupRunError::MirrorRoots)?;
@@ -816,7 +826,7 @@ fn check_and_place(
             "the checked database changed",
         )));
     }
-    let copy = CheckedCopy::finish(active, placed, home).map_err(at(&database))?;
+    let copy = CheckedCopy::finish(active, placed, home, owners).map_err(at(&database))?;
     // Keep the first selection through reading the previous listing and
     // updating the mirror. A later preparation cannot grant a new owner.
     let mirror = prepare_mirror_folder(&copy.active.destination().join(MIRROR_FOLDER_NAME))

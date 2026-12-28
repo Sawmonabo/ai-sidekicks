@@ -8,7 +8,7 @@ use std::path::Path;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, Row, params_from_iter};
 use sidekicks_store::data_folder::removal::RemovalRoot;
-use sidekicks_store::data_folder::transfer::{stage_evidence, verify_settled_snapshot};
+use sidekicks_store::data_folder::transfer::{BackupOwners, stage_evidence};
 
 type Failure = Box<dyn Error + Send + Sync>;
 
@@ -126,12 +126,12 @@ fn reconcile(live: Option<&Connection>, staged: &Connection) -> Result<(), Failu
 
 /// A published copy must be usable without this installation's transfer folders.
 /// Check the completed SQLite snapshot, even when a transfer has since finished.
-pub fn verify_backup_snapshot(data: &Path, db: &Connection) -> Result<(), Failure> {
+pub fn verify_backup_snapshot(db: &Connection) -> Result<BackupOwners, Failure> {
     super::verify_restore_database(db)?;
     if pending(db)? {
         return Err("A session transfer is in progress. Back up again when it finishes".into());
     }
-    verify_settled_snapshot(&RemovalRoot::open(data)?, db)
+    Ok(BackupOwners::capture(db)?)
 }
 
 fn pending(db: &Connection) -> rusqlite::Result<bool> {

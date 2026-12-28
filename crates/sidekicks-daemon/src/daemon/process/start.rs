@@ -113,7 +113,7 @@ impl DaemonProcess {
         let removal_root = data_folder_lock.root().clone();
         let secrets_folder = data_folder_lock.downgrade();
         let move_marker =
-            sidekicks_store::data_folder::transfer::MoveMarker::new(&data_folder_lock);
+            sidekicks_store::data_folder::transfer::MoveMarker::new(data_folder_lock.downgrade());
         self.data_folder_lock = Some(data_folder_lock);
         if let Some(taken_in_orphans) = taken_in_orphans {
             taken_in_orphans
@@ -368,6 +368,7 @@ impl DaemonProcess {
                 .map_err(DaemonStartError::ToolServer)?;
         }
         let backups = Backups::new(BackupDeps {
+            move_marker: move_marker.clone(),
             spawner: self.spawner.clone(),
             writer: Arc::clone(&writer),
             event_log: Arc::clone(&event_log),
