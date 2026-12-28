@@ -2,7 +2,17 @@ import { settingsControlAnchor } from "#renderer/features/settings/control/ancho
 import { MCP_CONTROLS } from "./controls.js";
 import "./McpServersPage.css";
 
-import { Fragment, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import {
+  Fragment,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 
 import type {
   McpProviderReadFailure,
@@ -115,7 +125,7 @@ export function McpServersPage(props: {
   // The selected server's binding key, the first server's until a person picks another; a
   // selection whose server leaves the inventory selects nothing.
   const [selectedKey, setSelectedKey] = useState<string | undefined>(undefined);
-  // No key within the bridge: the binding is the key inside the map.
+  // Each control owns a key within this bridge's visit.
   const { value: outcomes, publish: publishOutcomes } = useSubjectScopedState<
     ReadonlyMap<string, McpMutationOutcome>
   >(bridge, undefined, () => new Map());
@@ -133,11 +143,49 @@ export function McpServersPage(props: {
     retry: readAgain,
     signIns,
   } = inventory;
+  const servers = state.kind === "loaded" ? state.value.servers : NO_SERVERS;
+  // Settings keeps the inventory open even after leaving this page. Only a mounted
+  // action that still matches the latest inventory can hand off to the browser.
+  const activeSignIns = useRef<ReadonlySet<string>>(new Set());
+  const currentSignInKey = useCallback(
+    (id: McpServerBindingId) => {
+      const latest = inventoryRead.state;
+      if (inventoryRead.isDisposed || latest.kind !== "loaded") return undefined;
+      const key = signInOutcomeKeyOf(
+        latest.value.servers.find((entry) => entry.serverBindingId === id),
+      );
+      return key !== undefined && activeSignIns.current.has(key) ? key : undefined;
+    },
+    [inventoryRead],
+  );
+
+  // Retire superseded attempts, including browser links, even if the same owner later returns.
+  useLayoutEffect(() => {
+    const previous = activeSignIns.current;
+    const current = new Set(servers.map(signInOutcomeKeyOf).filter((key) => key !== undefined));
+    activeSignIns.current = current;
+    publishOutcomes((held) => {
+      let next: Map<string, McpMutationOutcome> | undefined;
+      for (const key of previous) {
+        if (current.has(key) || !held.has(key)) continue;
+        next ??= new Map(held);
+        next.delete(key);
+      }
+      return next ?? held;
+    });
+  }, [servers, publishOutcomes]);
+  useLayoutEffect(
+    () => () => {
+      activeSignIns.current = new Set();
+    },
+    [],
+  );
   useEffect(
     () =>
       signIns.subscribe(({ serverBindingId, clientIdempotencyKey, outcome, failureReason }) => {
+        const key = currentSignInKey(serverBindingId);
+        if (key === undefined) return;
         publishOutcomes((held) => {
-          const key = signInOutcomeKeyOf(serverBindingId);
           const current = held.get(key);
           if (
             current?.kind !== "signInPageOpened" &&
@@ -160,7 +208,7 @@ export function McpServersPage(props: {
           return next;
         });
       }),
-    [signIns, publishOutcomes],
+    [signIns, currentSignInKey, publishOutcomes],
   );
 
   // The update form: two presses settling in one tick would each write the map they read at
@@ -252,7 +300,8 @@ export function McpServersPage(props: {
   };
   // The service answers the sign-in page's address and the system browser is handed it; the
   // sign-in itself then finishes in the browser, outside this press.
-  const changeSignIn = (entry: McpServerInventoryEntry): void => {
+  const changeSignIn = (entry: McpServerInventoryEntry, key: string): void => {
+    if (currentSignInKey(entry.serverBindingId) !== key) return;
     const binding = bindingOf(entry);
     const clientIdempotencyKey = mintKey();
     const request = {
@@ -260,7 +309,6 @@ export function McpServersPage(props: {
       ...(entry.observedSignIn === undefined ? {} : { observedSignIn: entry.observedSignIn }),
       clientIdempotencyKey,
     };
-    const key = signInOutcomeKeyOf(entry.serverBindingId);
     if (entry.isSignedIn) {
       sendChange(key, binding, async () => {
         await operations.sendSignOut(request);
@@ -273,7 +321,11 @@ export function McpServersPage(props: {
       binding,
       async (isCurrent) => {
         const { authorizationUrl } = await operations.sendSignIn(request);
-        if (authorizationUrl === undefined || !isCurrent()) {
+        if (
+          authorizationUrl === undefined ||
+          !isCurrent() ||
+          currentSignInKey(entry.serverBindingId) !== key
+        ) {
           // A replay has no address. A superseded press no longer owns its page.
           return { kind: "settled", binding, settlement: { grades: [], liveResults: undefined } };
         }
@@ -359,7 +411,6 @@ export function McpServersPage(props: {
     }));
   };
 
-  const servers = state.kind === "loaded" ? state.value.servers : NO_SERVERS;
   const showPending = useIsPastDelay(
     state.kind === "not-loaded" ? clock : undefined,
     LOADING_NOTICE_DELAY_MS,
@@ -414,6 +465,7 @@ export function McpServersPage(props: {
     setSelectedKey(mcpBindingKeyOf(firstServer));
   }
   const selected = servers.find((entry) => mcpBindingKeyOf(entry) === selectedKey);
+  const signInKey = signInOutcomeKeyOf(selected);
   const nowMilliseconds = useRelativeTimesNow(clock, observedStampsOf(servers, selected));
   const editKey = structuralKey([selectedKey ?? "", "edit"]);
   const inventoryTarget = {
@@ -641,12 +693,15 @@ export function McpServersPage(props: {
                 : (outcomes.get(projectSwitchOutcomeKeyOf(selected, project)) ?? IDLE_MCP_MUTATION)
             }
             onSetEnabledIn={setEnabledIn}
-            signInOutcome={
-              selected === undefined
-                ? IDLE_MCP_MUTATION
-                : (outcomes.get(signInOutcomeKeyOf(selected.serverBindingId)) ?? IDLE_MCP_MUTATION)
+            signIn={
+              selected && signInKey !== undefined
+                ? {
+                    key: signInKey,
+                    outcome: outcomes.get(signInKey) ?? IDLE_MCP_MUTATION,
+                    change: () => changeSignIn(selected, signInKey),
+                  }
+                : undefined
             }
-            onChangeSignIn={changeSignIn}
             reconnectOutcome={
               selected === undefined
                 ? IDLE_MCP_MUTATION
@@ -723,9 +778,14 @@ function reconnectOutcomeKeyOf(binding: McpServerBindingRef): string {
   return structuralKey([mcpBindingKeyOf(binding), "reconnect"]);
 }
 
-/** The ledger key of one binding's sign-in. */
-function signInOutcomeKeyOf(id: McpServerBindingId): string {
-  return structuralKey([id, "signIn"]);
+/** A refusal or authorization address belongs to the observed owner and the original action. */
+function signInOutcomeKeyOf(entry: McpServerInventoryEntry | undefined): string | undefined {
+  if (!entry || !(entry.isSignedIn ? entry.canSignOut : entry.canSignIn)) return undefined;
+  return structuralKey([
+    entry.serverBindingId,
+    entry.observedSignIn ?? "",
+    entry.isSignedIn ? "signOut" : "signIn",
+  ]);
 }
 
 /** The ledger key of one facet of one tool on one binding. */

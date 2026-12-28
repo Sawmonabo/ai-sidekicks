@@ -66,9 +66,14 @@ export function ServerDetail(props: {
     project: ProjectListEntry,
     enabled: boolean,
   ) => void;
-  /** The outcome of `Sign in to this server`. */
-  readonly signInOutcome: McpMutationOutcome;
-  readonly onChangeSignIn: (entry: McpServerInventoryEntry) => void;
+  /** The available action and its outcome for this sign-in owner. */
+  readonly signIn:
+    | {
+        readonly key: string;
+        readonly outcome: McpMutationOutcome;
+        readonly change: () => void;
+      }
+    | undefined;
   /** The outcome of `Reconnect`. */
   readonly reconnectOutcome: McpMutationOutcome;
   readonly onReconnect: (binding: McpServerBindingRef) => void;
@@ -107,8 +112,7 @@ export function ServerDetail(props: {
     onReadAgain,
     projectSwitchOutcomeFor,
     onSetEnabledIn,
-    signInOutcome,
-    onChangeSignIn,
+    signIn,
     reconnectOutcome,
     onReconnect,
     removalOutcome,
@@ -143,7 +147,6 @@ export function ServerDetail(props: {
       : undefined;
   const { enabled } = entry;
   const displayName = entry.displayName ?? entry.serverName;
-  const canChangeSignIn = entry.isSignedIn ? entry.canSignOut : entry.canSignIn;
   const isFailed = entry.status === "failed";
   return (
     <section className="meridian-mcp__detail" aria-label="Selected server">
@@ -267,19 +270,18 @@ export function ServerDetail(props: {
         </div>
       )}
 
-      {canChangeSignIn ? (
-        <div className="meridian-mcp__detail-block">
+      {signIn && (
+        <div key={signIn.key} className="meridian-mcp__detail-block">
           {entry.signInByProvider && !entry.proofOfPossessionRequired && (
             <p className="meridian-settings-page__aside">
-              An organization policy has {props.providerName} connect to this server itself, so{" "}
-              {props.providerName} keeps its own sign-in
+              {props.providerName} keeps its own sign-in for this server
             </p>
           )}
           <button
             type="button"
             className="meridian-settings-page__action meridian-action-button"
-            disabled={signInOutcome.kind === "sending"}
-            onClick={() => onChangeSignIn(entry)}
+            disabled={signIn.outcome.kind === "sending"}
+            onClick={signIn.change}
           >
             {entry.isSignedIn
               ? "Sign out of this server"
@@ -288,24 +290,18 @@ export function ServerDetail(props: {
                 : "Sign in to this server"}
           </button>
           <MutationOutcomeLine
-            outcome={
-              entry.isSignedIn &&
-              (signInOutcome.kind === "signInPageOpened" ||
-                signInOutcome.kind === "browserUnavailable")
-                ? { kind: "idle" }
-                : signInOutcome
-            }
+            outcome={signIn.outcome}
             sessionDirectory={sessionDirectory}
             clock={clock}
             refusalLineFor={entry.isSignedIn ? signOutRefusalLine : signInRefusalLine}
             onTryAgain={
-              signInOutcome.kind === "refused" && isSignInUnsupported(signInOutcome.refusal)
+              signIn.outcome.kind === "refused" && isSignInUnsupported(signIn.outcome.refusal)
                 ? undefined
-                : () => onChangeSignIn(entry)
+                : signIn.change
             }
           />
         </div>
-      ) : null}
+      )}
 
       <div className="meridian-mcp__detail-block">
         <h4 className="meridian-settings-page__section-head">Configuration</h4>
