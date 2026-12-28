@@ -65,9 +65,10 @@ pub(super) fn register(
             let browser = Arc::clone(&service);
             async move {
                 let feed = browser
-                    .screencast(viewer(&context)?, request)
+                    .screencast(viewer(&context)?, request, &context.cancellation)
                     .await
-                    .map_err(failure)?;
+                    .map_err(failure)?
+                    .ok_or(HandlerError::Canceled)?;
                 let feed: Box<dyn Feed<Emission = PreviewScreencastElement>> =
                     Box::new(Pictures(feed));
                 Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))

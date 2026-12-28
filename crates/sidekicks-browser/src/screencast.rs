@@ -52,37 +52,63 @@ pub struct EditRefused;
 impl<L: PageLink + 'static> Browser<L> {
     /// Start a viewer on an existing tab, restoring a released one through its normal owner.
     /// A sessionless view must have been opened by this same authenticated peer.
+    /// Returns `None` if the request is canceled during setup.
     pub async fn screencast(
         &self,
         viewer: Viewer,
         request: PreviewScreencastSubscribeRequest,
-    ) -> Result<Subscription> {
-        let id = &request.page_id;
-        if let Some(session_id) = request.session_id {
+        cancel: &CancellationToken,
+    ) -> Result<Option<Subscription>> {
+        let result = if let Some(session_id) = request.session_id {
             let session = self.inner.pages.session(session_id).await?;
-            let mut live = session.live.lock().await;
-            let frame = session.list();
-            let tab = &frame.pages[pages::index(&frame, id)?];
-            let host = self
-                .inner
-                .relay
-                .link
-                .page_lifetime(self.inner.relay.link.transport_id())?;
-            let page = self
-                .ensure(&session, &mut live, tab, None, false, None)
-                .await?;
-            page.events()
-                .cast
-                .subscribe(viewer, request, host, self.staging())
-                .await
+            let browser = self.clone();
+            let stop = cancel.child_token();
+            let _cancel_on_drop = stop.clone().drop_guard();
+            // The registry can drop the request during a restore write. Once admitted,
+            // finish publication or cleanup under the same lock before another tab command.
+            tokio::spawn(async move {
+                let Some(mut live) = stop.run_until_cancelled(session.live.lock()).await else {
+                    return Ok(None);
+                };
+                let frame = session.list();
+                let tab = &frame.pages[pages::index(&frame, &request.page_id)?];
+                let link = &browser.inner.relay.link;
+                let host = link.page_lifetime(link.transport_id())?;
+                if stop.is_cancelled() {
+                    return Ok(None);
+                }
+                let page = browser
+                    .ensure(&session, &mut live, tab, None, false, None)
+                    .await?;
+                if host.is_cancelled() {
+                    return Err(Refusal::NoPage.into());
+                }
+                // Register under the lock too. Dropping a pending subscription removes
+                // only its own watcher, even if a replacement has already arrived.
+                let subscribe =
+                    page.events()
+                        .cast
+                        .subscribe(viewer, request, host, browser.staging());
+                stop.run_until_cancelled(subscribe).await.transpose()
+            })
+            .await?
         } else {
-            let entry = self.inner.data.sign_in(id, &viewer).await?;
+            let entry = self.inner.data.sign_in(&request.page_id, &viewer).await?;
             let page = entry.lock().await;
             let page = page.as_ref().ok_or(Refusal::NoPage)?;
-            page.events()
-                .cast
-                .subscribe(viewer, request, page.connection.lifetime(), self.staging())
-                .await
+            let subscribe = page.events().cast.subscribe(
+                viewer,
+                request,
+                page.connection.lifetime(),
+                self.staging(),
+            );
+            cancel.run_until_cancelled(subscribe).await.transpose()
+        };
+        // Setup may finish while cancellation is waking the subscribing task.
+        if cancel.is_cancelled() {
+            Ok(None)
+        } else {
+            result
         }
     }
 
