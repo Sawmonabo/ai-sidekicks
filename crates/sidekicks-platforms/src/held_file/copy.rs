@@ -20,6 +20,21 @@ impl HeldTemporary {
         folder: &Path,
         original: Option<&File>,
     ) -> io::Result<Self> {
+        Self::open_copy(parent, folder, original, false)
+    }
+
+    /// Reserve a locked copy outside the final directory. On Windows the
+    /// temporary itself must be private even if its parent is shared.
+    pub fn create_private_copy(parent: &HeldFolder, folder: &Path) -> io::Result<Self> {
+        Self::open_copy(parent, folder, None, true)
+    }
+
+    fn open_copy(
+        parent: &HeldFolder,
+        folder: &Path,
+        original: Option<&File>,
+        private: bool,
+    ) -> io::Result<Self> {
         let name = crate::regular_write::staging_name()?;
         let path = folder.join(&name);
         let access = TemporaryAccess::Mode(0o600);
@@ -30,6 +45,9 @@ impl HeldTemporary {
         let (parent, file, path) = {
             use nix::fcntl::OFlag;
             use nix::sys::stat::Mode;
+
+            // Both modes always use a private directory on POSIX.
+            let _ = private;
 
             if let Some(file) = original
                 && parent.replacement_access(file)?.is_none()
@@ -58,7 +76,16 @@ impl HeldTemporary {
         #[cfg(target_os = "windows")]
         let (parent, file) = (
             destination,
-            parent.create_copy_child(folder, Path::new(&name), original)?,
+            if private {
+                parent.create_temporary_child(
+                    folder,
+                    Path::new(&name),
+                    TemporaryAccess::Private,
+                    true,
+                )?
+            } else {
+                parent.create_copy_child(folder, Path::new(&name), original)?
+            },
         );
         // Even a failed first stat can leave a provably empty entry to retire.
         let facts = crate::file_facts_of(&file);
@@ -134,6 +161,49 @@ impl HeldTemporary {
             let mut copy = self;
             copy.publish_new_while(target, ready)
         }
+    }
+
+    /// Move a completed copy between selected parents on one volume. Fail
+    /// on a displaced file, an occupied target or a failed check. Keep the
+    /// receipt responsible for an interrupted move until both parents flush.
+    pub fn move_copy_while(
+        self,
+        source: &HeldFolder,
+        destination: &HeldFolder,
+        path: &Path,
+        ready: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<crate::FileFacts> {
+        if !matches!(self.cleanup, Cleanup::Keep) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let entry = self.copy_entry()?.0.to_owned();
+        let parent = entry.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        source.require_named_entry(parent)?;
+        let file = crate::retain_file_attributes(&self.file)?;
+        #[cfg(unix)]
+        self.parent.move_regular_file_while(
+            self.folder(),
+            self.name(),
+            &file,
+            destination,
+            path,
+            ready,
+        )?;
+        #[cfg(target_os = "windows")]
+        {
+            // Release the writer before acquiring DELETE through the selected file.
+            self.keep();
+            let name = Path::new(entry.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+            source.move_regular_file_while(parent, name, &file, destination, path, ready)?;
+        }
+        destination.flush(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        #[cfg(unix)]
+        {
+            self.parent.flush(self.folder())?;
+            self.parent.remove_copy_stage(source, self.folder())?;
+        }
+        source.flush(parent)?;
+        crate::file_facts_of(&file)
     }
 
     /// Apply the saved permissions on the locked stage only. Refuse changes

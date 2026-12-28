@@ -238,6 +238,17 @@ impl HeldFolder {
         }
     }
 
+    /// The parent must exclude other writers. The final descriptor-relative
+    /// rmdir refuses new contents without leaving a second child on disk.
+    pub(crate) fn unlink_empty_child(
+        &self,
+        name: &std::ffi::OsStr,
+        child: &Self,
+    ) -> io::Result<()> {
+        verify_record_access(&self.folder)?;
+        unlink_entry(&self.folder, name, &child.folder, UnlinkatFlags::RemoveDir)
+    }
+
     /// Dispose of an empty locked copy stage through its original parent.
     /// Fail if it moved, lost privacy or gained any child.
     pub(crate) fn remove_copy_stage(&self, destination: &Self, path: &Path) -> io::Result<()> {

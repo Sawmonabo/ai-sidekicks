@@ -38,7 +38,7 @@ impl Repository {
             if files::open(local, Path::new(RECEIPT))?.is_some() {
                 return Ok::<_, TransferError>(None);
             }
-            let stage = StagedFolder::create(&parent, true)?;
+            let stage = StagedFolder::create(&parent)?;
             Ok(Some(stage))
         })
         .await??;
@@ -51,6 +51,9 @@ impl Repository {
             let selected = HeldFolder::open(&stage.path)?;
             selected.require_identity(&stage.path, stage.identity)?;
             let repository = Self::read(&stage.path, true)?;
+            if serde_json::to_vec(&repository)?.len() > journal::CHAT_LIMIT {
+                return Err(TransferError::Unsupported);
+            }
             selected.flush(&stage.path)?;
             Ok(Some((stage, repository)))
         })
@@ -120,20 +123,39 @@ impl Repository {
         {
             return Ok(());
         }
-        let remaining = Self::read(root, false)?;
+        let mut remaining = Self::read(root, false)?;
         if remaining
-            .files
+            .folders
             .iter()
-            .any(|(key, entry)| self.files.get(key) != Some(entry))
-            || remaining
-                .folders
-                .iter()
-                .any(|(key, identity)| self.folders.get(key) != Some(identity))
+            .any(|(key, identity)| self.folders.get(key) != Some(identity))
         {
             return Err(TransferError::Conflict);
         }
-        for (key, (saved, _)) in &remaining.files {
-            journal::remove_file(&selection, &root.join(key), *saved)?;
+        // An interrupted rename may have changed both the name and ctime.
+        // Validate the whole listing before resuming any removal.
+        for (key, (saved, digest)) in &self.files {
+            let folder = key.parent().ok_or(TransferError::Invalid)?;
+            let path = root.join(folder);
+            let Some(parent) = selection.folder_if_present(&path)? else {
+                continue;
+            };
+            let name = Path::new(key.file_name().ok_or(TransferError::Invalid)?);
+            if let Some(actual) = parent.retiring_file_name(&path, name, *saved)?
+                && remaining
+                    .files
+                    .remove(&folder.join(actual))
+                    .as_ref()
+                    .map(|(_, hash)| hash)
+                    != Some(digest)
+            {
+                return Err(TransferError::Conflict);
+            }
+        }
+        if !remaining.files.is_empty() {
+            return Err(TransferError::Conflict);
+        }
+        for (key, (saved, digest)) in &self.files {
+            journal::remove_file(&selection, &root.join(key), *saved, digest)?;
         }
         for (key, identity) in remaining.folders.iter().rev() {
             let path = root.join(key);
@@ -141,7 +163,7 @@ impl Repository {
                 let parent = path.parent().ok_or(TransferError::Invalid)?;
                 let selected = selection.folder(parent)?;
                 held.require_identity(&path, *identity)?;
-                held.remove_empty(&path)?;
+                held.remove_empty_in(&selected, &path)?;
                 selected.flush(parent)?;
             }
         }

@@ -207,6 +207,18 @@ impl HeldFolder {
         remove_held_folder(self, path, FolderRemoval::EmptyOnly)
     }
 
+    /// Remove a selected empty child without creating a retirement directory
+    /// in a parent that must itself be removed on retry. Refuse an unsafe
+    /// parent, a changed entry or any contents.
+    pub fn remove_empty_in(&self, parent: &Self, path: &Path) -> io::Result<()> {
+        self.require_removable(path)?;
+        parent.require_named_entry(path.parent().ok_or(ErrorKind::InvalidInput)?)?;
+        #[cfg(unix)]
+        return parent.unlink_empty_child(path.file_name().ok_or(ErrorKind::InvalidInput)?, self);
+        #[cfg(target_os = "windows")]
+        self.remove_empty(path)
+    }
+
     /// Remove this directory and its contents without following links or crossing mounts.
     /// A changed root, a reserved child reappearing at its top level or any removal failure errs.
     pub fn remove_tree(&self, path: &Path, reserved_child: Option<&OsStr>) -> io::Result<()> {

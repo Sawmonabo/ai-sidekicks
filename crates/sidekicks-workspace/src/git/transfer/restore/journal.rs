@@ -1,22 +1,77 @@
 //! Record the exact entry before publishing its name. A completed checkpoint
 //! supersedes this log. A torn final line never authorized a publication.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{
-    CopyAccess, DirectoryIdentity, EntryIdentity, FileFacts, HeldFolder, create_new_file,
-    file_facts_of, file_mode_of, rename_without_replacing,
+    DirectoryIdentity, EntryIdentity, FileFacts, HeldFolder, create_new_file, file_facts_of,
+    file_mode_of, rename_without_replacing,
 };
 use sidekicks_std::file::clone_or_copy::CopyRoot;
 
-use super::{GIT_OUTPUT_MAX_BYTES, InstallationFiles, TransferError, files};
+use super::{
+    Content, GIT_OUTPUT_MAX_BYTES, InstallationFiles, Inventory, TransferError, WorkspacePayload,
+    files,
+};
 
 const LOG: &str = "workspace-progress";
+
+// The template-free repository has at most 128 short relative names.
+pub(super) const CHAT_LIMIT: usize = 128 * 2048;
+
+/// Reserve the larger of a checkpoint entry and its journal line, including
+/// escaped names. Count shared parent paths once. An oversized selection must
+/// be refused before publishing even the first file or creating a chat.
+pub(super) fn preflight(
+    target: &Path,
+    inventory: &Inventory,
+    payload: &WorkspacePayload,
+    chat: bool,
+) -> Result<(), TransferError> {
+    // Includes map separators, a full-width serialized FileFacts or directory
+    // generation (including its 32-byte handle), and publication framing.
+    const FILE: usize = 288;
+    const DIRECTORY: usize = 448;
+    // Two absolute names, the stage suffix, root, inventory and index proofs.
+    let stage = serde_json::to_vec(target)?.len() + 64;
+    let mut used = 4096 + 2 * stage + if chat { CHAT_LIMIT } else { 0 };
+    let mut parents = BTreeSet::new();
+    let mut reserve = |path: &Path, file: bool| -> Result<(), TransferError> {
+        if file {
+            used += FILE + serde_json::to_vec(path)?.len();
+        }
+        for directory in path.ancestors().skip(usize::from(file)) {
+            if directory.as_os_str().is_empty() || !parents.insert(directory.to_owned()) {
+                break;
+            }
+            used += DIRECTORY + stage + serde_json::to_vec(&target.join(directory))?.len();
+            if used > GIT_OUTPUT_MAX_BYTES {
+                return Err(TransferError::Unsupported);
+            }
+        }
+        if used > GIT_OUTPUT_MAX_BYTES {
+            return Err(TransferError::Unsupported);
+        }
+        Ok(())
+    };
+    for entry in &inventory.files {
+        super::super::payload::canceled(&payload.cancel)?;
+        if matches!(entry.content, Content::File { .. }) {
+            reserve(files::relative(&entry.path)?, true)?;
+        }
+    }
+    if let Some(path) = &inventory.execution {
+        reserve(files::relative(path)?, false)?;
+    }
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 enum Publication {
@@ -31,15 +86,13 @@ pub(super) struct StagedFolder {
 }
 
 impl StagedFolder {
-    pub(super) fn create(parent: &Path, private: bool) -> io::Result<Self> {
+    pub(super) fn create(parent: &Path) -> io::Result<Self> {
         let held = HeldFolder::open(parent)?;
         let name = format!(".incoming-{}", mint_uuid_v7());
         let path = parent.join(&name);
-        let child = if private {
-            held.create_held_private_child(parent, name.as_ref())?
-        } else {
-            held.create_held_child(parent, name.as_ref())?
-        };
+        // Rollback claims require an owner-controlled directory even on
+        // systems where ordinary directory creation allows group writes.
+        let child = held.create_held_private_child(parent, name.as_ref())?;
         let identity = DirectoryIdentity::read(&path)?;
         child.require_identity(&path, identity)?;
         held.flush(parent)?;
@@ -100,47 +153,27 @@ impl StagedFolder {
     }
 }
 
-/// Keep all partial writes outside both the working tree and Git's private
-/// record. A crash before the log is durable cannot introduce an unknown child
-/// in either. Only an exclusively opened, completed copy may enter the tree.
-pub(super) fn publish_file(
-    staging: &Path,
-    destination: &HeldFolder,
+pub(super) fn remove_file(
+    root: &CopyRoot,
     path: &Path,
-    mode: u32,
-    fill: impl FnOnce(&mut File) -> io::Result<()>,
-    check: impl Fn() -> io::Result<()>,
-) -> Result<FileFacts, TransferError> {
-    let parent = path.parent().ok_or(TransferError::Invalid)?;
-    let stage_parent = HeldFolder::open(staging)?;
-    let stage = StagedFolder::create(staging, true)?;
-    let held = HeldFolder::open(&stage.path)?;
-    held.require_identity(&stage.path, stage.identity)?;
-    let name = Path::new("contents");
-    let created = held
-        .copy_file_while(
-            &stage.path.join(name),
-            CopyAccess::Exact {
-                mode,
-                replacing: None,
-            },
-            None,
-            |_, _| Err(io::ErrorKind::Unsupported.into()),
-            |output, _| fill(output),
-            &check,
-        )
-        .map_err(io::Error::other)?
-        .ok_or(TransferError::Conflict)?;
-    held.move_regular_file_while(&stage.path, name, &created, destination, path, check)?;
-    let saved = file_facts_of(&created)?;
-    destination.flush(parent)?;
-    held.flush(&stage.path)?;
-    held.remove_empty(&stage.path)?;
-    stage_parent.flush(staging)?;
-    Ok(saved)
+    facts: FileFacts,
+    digest: &Sha256Hex,
+) -> io::Result<()> {
+    let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let Some(parent) = root.folder_if_present(folder)? else {
+        return Ok(());
+    };
+    let name = Path::new(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    parent.remove_retiring_file(folder, name, facts, |_, file, current| {
+        if files::digest(file.try_clone()?, current)? != *digest {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    })?;
+    parent.flush(folder)
 }
 
-pub(super) fn remove_file(root: &CopyRoot, path: &Path, facts: FileFacts) -> io::Result<()> {
+pub(super) fn remove_local(root: &CopyRoot, path: &Path, facts: FileFacts) -> io::Result<()> {
     let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let parent = root.folder(folder)?;
     root.remove_copy(path, facts)?;
@@ -211,7 +244,7 @@ impl InstallationFiles {
             self.root
                 .folder(directory.parent().ok_or(TransferError::Invalid)?)?;
             let staging = self.target.parent().ok_or(TransferError::Invalid)?;
-            let stage = StagedFolder::create(staging, false)?;
+            let stage = StagedFolder::create(staging)?;
             self.journal.append(
                 local,
                 &Publication::Folder(directory.to_owned(), stage.clone()),
@@ -282,7 +315,7 @@ impl InstallationFiles {
         drop(file);
         self.payload.check()?;
         self.receipt.write(&self.receipt_path, &self.payload)?;
-        remove_file(&CopyRoot::open(local)?, &local.join(LOG), facts)?;
+        remove_local(&CopyRoot::open(local)?, &local.join(LOG), facts)?;
         Ok(())
     }
 
@@ -298,7 +331,7 @@ impl InstallationFiles {
             if facts.identity != id {
                 return Err(TransferError::Conflict);
             }
-            remove_file(&CopyRoot::open(local)?, &local.join(LOG), facts)?;
+            remove_local(&CopyRoot::open(local)?, &local.join(LOG), facts)?;
         }
         Ok(())
     }
