@@ -258,16 +258,9 @@ const TURN_BOUNDARY_SWITCHES: ProviderSwitchBoundaries = ProviderSwitchBoundarie
     larger_window: AgentBindingSwitchBoundary::TurnBoundary,
 };
 
-// Letters, digits, hyphens and underscores, the whole name matched against the daemon's own
-// server names, so `sidekicks` is refused and `docs` taken.
-const STAND_IN_SERVER_NAMES: McpServerNameRule = McpServerNameRule::new(
-    is_stand_in_server_name_character,
-    "letters, digits, hyphens and underscores",
-    |name| Some(name),
-    &[],
-    &[],
-    DAEMON_TOOL_SERVER_NAMES,
-);
+// A stand-in routes tool calls by the whole server name.
+const STAND_IN_SERVER_NAMES: McpServerNameRule =
+    McpServerNameRule::new(|name| Some(name), &[], DAEMON_TOOL_SERVER_NAMES);
 
 /// The descriptor of the stand-in provider whose id is `provider_id`, `None` for any other id: the
 /// lookup a test hands a reader in place of the daemon's lookup of the real table.
@@ -304,10 +297,6 @@ fn first_release_notes_address(version: &str) -> String {
 
 fn second_release_notes_address(version: &str) -> String {
     format!("https://example.test/stand-in-b/releases/{version}")
-}
-
-fn is_stand_in_server_name_character(character: char) -> bool {
-    character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
 }
 
 fn stand_in_helper_mode_account_legs(

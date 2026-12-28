@@ -433,7 +433,7 @@ fn into_members(value: Value) -> Map<String, Value> {
 /// Whether Codex keeps this name for a server of its own.
 pub(super) fn is_kept_by_codex(name: &str) -> bool {
     McpServerName::new(name.to_owned()).is_ok_and(|name| {
-        CODEX_MCP_SERVER_NAMES.check(&name) == Err(McpServerNameRefusal::KeptByProvider)
+        CODEX_MCP_SERVER_NAMES.check_namespace(&name) == Err(McpServerNameRefusal::KeptByProvider)
     })
 }
 

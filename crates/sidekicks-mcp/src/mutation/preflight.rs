@@ -1,4 +1,4 @@
-//! The checks a mutation passes before anything is written or any driver is called: the name rule
+//! The checks a mutation passes before anything is written or any driver is called: the reserved namespaces
 //! and declared transports and members of the provider, and whether the provider's reading
 //! includes a binding a change addresses.
 
@@ -65,7 +65,7 @@ fn check_upsert(
     };
     descriptor
         .mcp_server_names
-        .check(binding.server_name())
+        .check_namespace(binding.server_name())
         .map_err(|refusal| config_invalid(&refusal.to_string()))?;
     config
         .check_declared(&descriptor.mcp_declaration())

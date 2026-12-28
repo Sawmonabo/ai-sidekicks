@@ -232,7 +232,7 @@ impl ConfigAccess<'_> {
         })
     }
 
-    /// Apply only the changed members. Before a provider removal, verify its original entry.
+    /// Edit existing entries only. Before a native add or removal, verify the original state.
     pub(super) async fn prepare(
         &self,
         binding: &McpServerBindingRef,
@@ -255,18 +255,16 @@ impl ConfigAccess<'_> {
             ));
         };
         let expected = digest(previous);
-        let operation = if let Some(desired) = desired {
+        let operation = if let (Some(desired), Some(previous)) = (desired, previous) {
             let mut changes = Vec::new();
             for (key, value) in desired.members() {
-                if previous.and_then(|members| members.get(key)) != Some(value) {
+                if previous.get(key) != Some(value) {
                     changes.push((key.clone(), Some(value.clone())));
                 }
             }
-            if let Some(previous) = previous {
-                for key in previous.keys() {
-                    if !desired.members().contains_key(key) {
-                        changes.push((key.clone(), None));
-                    }
+            for key in previous.keys() {
+                if !desired.members().contains_key(key) {
+                    changes.push((key.clone(), None));
                 }
             }
             Operation::Edit {

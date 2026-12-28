@@ -105,16 +105,31 @@ impl CodexDriver {
             }
             McpServerWrite::SetEnabled { binding, .. } => binding.clone(),
         };
-        if matches!(binding, McpServerBindingRef::Local { .. }) {
+        let adding = matches!(write, McpServerWrite::Upsert { .. })
+            && matches!(before.entry, McpServerObservedEntry::Absent);
+        let private = matches!(binding, McpServerBindingRef::Local { .. });
+        let guest = if private && !adding {
+            None
+        } else {
+            match self.registry.mcp_guest(&binding, None).await {
+                Ok(guest) => guest,
+                Err(error) => return McpServerWriteOutcome::refused_in_words(&error.to_string()),
+            }
+        };
+        if adding
+            && let Err(outcome) = self
+                .registry
+                .check_mcp_server_name(guest.as_ref(), binding.server_name())
+                .await
+        {
+            return outcome;
+        }
+        if private {
             return match self.ports.private_mcp_servers.require_port() {
                 Ok(store) => store.write(write, before).await,
                 Err(error) => McpServerWriteOutcome::refused_in_words(&error.to_string()),
             };
         }
-        let guest = match self.registry.mcp_guest(&binding, None).await {
-            Ok(guest) => guest,
-            Err(error) => return McpServerWriteOutcome::refused_in_words(&error.to_string()),
-        };
         let cwd = self.mcp_folder(&binding, guest.as_ref());
         let executed = async {
             let mut selected = self.registry.select_personal_folder(guest.as_ref()).await?;

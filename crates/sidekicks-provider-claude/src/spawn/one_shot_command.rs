@@ -55,8 +55,8 @@ pub(crate) enum ClaudeCommandInput<'a> {
     },
     /// Close stdin and keep the tail of stderr.
     KeepErrors,
-    /// Write a single JSON object to stdin without retaining errors.
-    Secrets(&'a [u8]),
+    /// Write JSON to stdin. A caller retaining diagnostics must redact submitted values.
+    Secrets { bytes: &'a [u8], keep_errors: bool },
 }
 
 /// How a one-shot command ended.
@@ -117,8 +117,8 @@ pub(crate) fn compose_claude_subcommand_settings(
 /// runs on `account_home`, in `working_folder`, in the build's environment alone, started on
 /// `spawner`'s thread as every child of the daemon starts, and reads its exit. Its output is read
 /// to its end, each chunk of its bytes handed to `take_output` as it arrives, where the caller
-/// gives one, and its error output is kept to its tail for `KeepErrors`; neither is
-/// read otherwise. A caller bounds the run by
+/// gives one. The input policy selects whether to retain the error tail.
+/// A caller bounds the run by
 /// dropping it, which kills the command. Fails as the settings copy cannot be read, the command
 /// cannot start or the wait for its exit fails.
 pub(crate) async fn run_claude_one_shot(
@@ -163,7 +163,14 @@ pub(crate) async fn run_claude_one_shot(
         }
     };
     let settings = compose_claude_subcommand_settings(executable, telemetry);
-    let keeps_errors = matches!(input, ClaudeCommandInput::KeepErrors);
+    let keeps_errors = matches!(
+        input,
+        ClaudeCommandInput::KeepErrors
+            | ClaudeCommandInput::Secrets {
+                keep_errors: true,
+                ..
+            }
+    );
     let mut sign_out = None;
     let mut login = None;
     let bytes = match input {
@@ -180,7 +187,7 @@ pub(crate) async fn run_claude_one_shot(
             sign_out = Some((folders, progress, temporary));
             None
         }
-        ClaudeCommandInput::Secrets(bytes) => Some(bytes),
+        ClaudeCommandInput::Secrets { bytes, .. } => Some(bytes),
     };
     let arguments = compose_claude_subcommand_arguments(&settings, arguments);
     if let Some(guest) = &executable.guest {
@@ -343,8 +350,13 @@ async fn finish_command(
     };
     let (status, sent, (), error_output) =
         tokio::join!(wait, send_input, read_output, read_error_output);
-    sent.map_err(ClaudeOneShotError::Wait)?;
     let status = status.map_err(ClaudeOneShotError::Wait)?;
+    // A name refusal can close stdin before reading a large declaration.
+    if let Err(error) = sent
+        && (status.exit_code == 0 || error.kind() != io::ErrorKind::BrokenPipe)
+    {
+        return Err(ClaudeOneShotError::Wait(error));
+    }
     Ok(ClaudeOneShotExit {
         exit: status,
         error_output,

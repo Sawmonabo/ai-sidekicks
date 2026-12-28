@@ -3,19 +3,31 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::mcp_server::write::{
+    McpServerWriteOutcome, McpServerWriteRefusal, McpWriteFailureWords,
+};
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_provider::wsl::{GuestHome, GuestTarget, account_guest};
 use sidekicks_std::file::run_on_blocking_thread;
 
+use tokio::time::Instant;
+
 use super::account_home_read::HeldServiceOnHome;
 use super::transient::TransientUse;
-use super::{CODEX_CAPABILITY_READ_FOLDER, CODEX_MCP_SIGN_IN_FOLDER, CodexServiceRegistry};
+use super::{
+    CODEX_CAPABILITY_READ_FOLDER, CODEX_MCP_SIGN_IN_FOLDER, CodexServiceRegistry,
+    home_exec_switches,
+};
 use crate::config_read::CODEX_CONFIG_FILE_NAME;
+use crate::service::command::{CodexCommandError, run_codex_command};
 use crate::service::home::{CodexHomeKind, CodexServiceHome};
+use crate::service::process::{LaunchFolders, ServiceLaunchCheck};
+use crate::service::supervisor::start::compose_codex_native_launch;
 use crate::service::supervisor::{CodexProgramResolver, CodexServiceDependencies};
 use crate::session::errors::CodexError;
 
@@ -65,17 +77,88 @@ impl CodexServiceRegistry {
     /// home or failed start. Releasing the hold stops the service before removing its folder.
     pub(crate) async fn capability_read_service(&self) -> Result<HeldServiceOnHome, DriverError> {
         let guest = self.passive_guest().await?;
-        let folder = ReadFolder::create(
-            self.data_folder(),
-            guest
-                .as_deref()
-                .map(|home| (home, &self.dependencies.spawner)),
-            &[CODEX_CAPABILITY_READ_FOLDER],
-        )
-        .await?;
+        let folder = self.capability_folder(guest.as_deref()).await?;
         self.hold_read_service(folder, guest.as_ref(), CodexHomeKind::CapabilityRead)
             .await
             .map_err(DriverError::from)
+    }
+
+    async fn capability_folder(
+        &self,
+        guest: Option<&GuestHome>,
+    ) -> Result<ReadFolder, DriverError> {
+        ReadFolder::create(
+            self.data_folder(),
+            guest.map(|home| (home, &self.dependencies.spawner)),
+            &[CODEX_CAPABILITY_READ_FOLDER],
+        )
+        .await
+    }
+
+    /// Ask the selected installation to add just the name and an inert stdio
+    /// declaration in its own temporary home. No project or account input is used.
+    pub(crate) async fn check_mcp_server_name(
+        &self,
+        guest: Option<&Arc<GuestHome>>,
+        name: &McpServerName,
+    ) -> Result<(), McpServerWriteOutcome> {
+        let deadline = Instant::now() + self.dependencies.startup_timeout;
+        let prepare = async {
+            let folder = self
+                .capability_folder(guest.map(Arc::as_ref))
+                .await
+                .map_err(CodexError::Driver)?;
+            let guest_dependencies = guest.map(|guest| {
+                self.distribution_dependencies(Arc::clone(guest), folder.path().to_owned(), None)
+            });
+            let dependencies = guest_dependencies.as_ref().unwrap_or(&self.dependencies);
+            let executable = dependencies
+                .scratch_program(folder.path())
+                .await
+                .map_err(CodexError::Driver)?;
+            let mut arguments = home_exec_switches(&CodexHomeKind::CapabilityRead);
+            arguments.extend(["mcp", "add"].map(str::to_owned));
+            // A leading dash belongs to the positional name, never to an option.
+            let name = name.as_str();
+            let values = if name.starts_with('-') {
+                ["--", name, "true"]
+            } else {
+                [name, "--", "true"]
+            };
+            arguments.extend(values.map(str::to_owned));
+            let mut launch =
+                compose_codex_native_launch(&dependencies.data_folder, &executable, arguments)
+                    .await?
+                    .launch;
+            launch.working_folder = folder.path().to_owned();
+            launch.check = Some(ServiceLaunchCheck {
+                folders: LaunchFolders::Read(folder.selection()),
+                withdrawing: dependencies.switching.withdrawing.clone(),
+                admission: None,
+            });
+            Ok::<_, CodexError>((folder, launch))
+        };
+        let (folder, launch) = prepare
+            .await
+            .map_err(|error| McpServerWriteOutcome::refused_in_words(&error.to_string()))?;
+        let reply = run_codex_command(&self.dependencies.spawner, launch, deadline, None).await;
+        folder
+            .verify()
+            .await
+            .map_err(|error| McpServerWriteOutcome::refused_in_words(&error.to_string()))?;
+        match reply {
+            Ok(_) => Ok(()),
+            Err(CodexCommandError::Refused { words, exit })
+                if matches!(*exit, CodexCommandError::Failed { .. }) =>
+            {
+                Err(McpServerWriteOutcome::Refused(
+                    McpServerWriteRefusal::EntryInvalid {
+                        words: McpWriteFailureWords::provider(&words),
+                    },
+                ))
+            }
+            Err(error) => Err(McpServerWriteOutcome::refused_in_words(&error.to_string())),
+        }
     }
 
     /// Start one isolated MCP login. Hold its exact private configuration through

@@ -1,9 +1,6 @@
-//! The write of one MCP server to the person's own Claude Code config at the binding's scope: an
-//! add or an update through the guarded edit of the entry, so no value sits on a command line, and
-//! a removal through `claude mcp remove`, which also clears the server's saved sign-in. Every
-//! command runs in the person's own environment, so it reads and writes the person's own files, in
-//! the project's root for a `project` or `local` binding. An add or an update is then read back
-//! with `claude mcp get`, Claude Code's own check, once the lock is released.
+//! Claude Code adds a server from stdin and removes it through its scoped command.
+//! Updates edit only changed members under the original selection. The read-back
+//! checks Claude Code's answer and the exact configuration selected for this write.
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -13,7 +10,7 @@ use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWr
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::write::{
-    McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome,
+    McpServerObserved, McpServerObservedEntry, McpServerWrite, McpServerWriteOutcome,
     McpServerWriteRefusal, McpWriteFailureWords,
 };
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
@@ -32,6 +29,9 @@ use crate::spawn::one_shot_command::{
 /// Claude Code's command group for its MCP servers.
 const MCP_COMMAND: &str = "mcp";
 
+/// The dash argument asks Claude Code to read the declaration from stdin.
+const ADD_COMMAND: &str = "add-json";
+
 /// The command that removes a server.
 const REMOVE_COMMAND: &str = "remove";
 
@@ -44,11 +44,9 @@ const SCOPE_FLAG: &str = "--scope";
 /// What the daemon's words for a write that no command could make begin with.
 const UNWRITTEN_CONTEXT: &str = "Claude Code's MCP config was not written";
 
-/// What one write does to Claude Code's config.
-enum ClaudeMcpChange<'write> {
-    /// Writes the entry, added where the config holds none or in place of the one observed.
-    Edit(&'write McpServerEntry),
-    /// Removes the server.
+enum ClaudeMcpAction<'a> {
+    Add(&'a [u8]),
+    Get,
     Remove,
 }
 
@@ -70,8 +68,8 @@ struct ClaudeMcpCommand<'write> {
     sources: &'write ClaudeSpawnSources,
     /// The person's Claude Code build, in the person's environment.
     executable: &'write ResolvedProviderExecutable,
-    /// The folder the command runs in.
-    working_folder: &'write Path,
+    /// The name, scope and folder checked before dispatch.
+    place: &'write ClaudeMcpWritePlace<'write>,
     /// When the write gives up on the command.
     deadline: Instant,
 }
@@ -154,9 +152,9 @@ impl ClaudeDriver {
         before: &McpServerObserved,
     ) -> McpServerWriteOutcome {
         let deadline = Instant::now() + CLAUDE_MCP_WRITE_TIMEOUT;
-        let (binding, change) = match write {
-            McpServerWrite::Upsert { binding, entry } => (binding, ClaudeMcpChange::Edit(entry)),
-            McpServerWrite::Remove { binding } => (binding, ClaudeMcpChange::Remove),
+        let (binding, desired) = match write {
+            McpServerWrite::Upsert { binding, entry } => (binding, Some(entry)),
+            McpServerWrite::Remove { binding } => (binding, None),
             // No switch is sent here: a project's goes through Claude Code's own project switch,
             // and one for every project stays the daemon's, so this refusal carries no words.
             McpServerWrite::SetEnabled { .. } => {
@@ -205,10 +203,9 @@ impl ClaudeDriver {
         let command = ClaudeMcpCommand {
             sources,
             executable: &executable,
-            working_folder: &place.working_folder,
+            place: &place,
             deadline,
         };
-        let server_name = place.server_name.as_str();
         let person = match ClaudePersonConfigFiles::for_process(
             sources,
             guest.as_deref(),
@@ -225,10 +222,6 @@ impl ClaudeDriver {
             person: &person,
         };
         let binding = binding.binding();
-        let desired = match change {
-            ClaudeMcpChange::Edit(entry) => Some(entry),
-            ClaudeMcpChange::Remove => None,
-        };
         let selected = match access.prepare(&binding, before, desired, deadline).await {
             Ok(selected) => selected,
             Err(outcome) => return outcome,
@@ -236,14 +229,29 @@ impl ClaudeDriver {
         let unknown = McpServerWriteOutcome::Unknown {
             reload_failure: None,
         };
-        if desired.is_some() {
-            if command.run(&[GET_COMMAND, server_name]).await.is_err() {
+        if let Some(entry) = desired {
+            if matches!(before.entry, McpServerObservedEntry::Absent) {
+                let bytes = match serde_json::to_vec(entry.members()) {
+                    Ok(bytes) => bytes,
+                    Err(error) => return refused_by_daemon(UNWRITTEN_CONTEXT, &error),
+                };
+                if let Err(outcome) = command.run(ClaudeMcpAction::Add(&bytes)).await {
+                    // Never settle a failure as a refusal if the entry could have landed.
+                    return match tokio::time::timeout_at(
+                        deadline,
+                        access.confirmed(&binding, selected, None),
+                    )
+                    .await
+                    {
+                        Ok(true) => outcome,
+                        Ok(false) | Err(_) => unknown,
+                    };
+                }
+            }
+            if command.run(ClaudeMcpAction::Get).await.is_err() {
                 return unknown;
             }
-        } else if let Err(outcome) = command
-            .run(&[REMOVE_COMMAND, server_name, SCOPE_FLAG, place.scope])
-            .await
-        {
+        } else if let Err(outcome) = command.run(ClaudeMcpAction::Remove).await {
             return outcome;
         }
         match tokio::time::timeout_at(deadline, access.confirmed(&binding, selected, desired)).await
@@ -297,12 +305,39 @@ impl<'binding> ClaudeMcpWritePlace<'binding> {
 }
 
 impl ClaudeMcpCommand<'_> {
-    /// Runs `claude mcp` with `arguments` and answers once it exited with code 0. Ends with the
+    /// Runs `claude mcp` for `action` and answers once it exited with code 0. Ends with the
     /// outcome the write takes otherwise: refused in the daemon's words where it cannot start, in
     /// its own error output's where it exits with a failure, and `Unknown` where a signal ends it,
     /// its wait fails or the deadline passes, which kills it.
-    async fn run(&self, arguments: &[&str]) -> Result<(), McpServerWriteOutcome> {
-        let arguments: Vec<&str> = [MCP_COMMAND].iter().chain(arguments).copied().collect();
+    async fn run(&self, action: ClaudeMcpAction<'_>) -> Result<(), McpServerWriteOutcome> {
+        let (command, input) = match action {
+            ClaudeMcpAction::Add(bytes) => (
+                ADD_COMMAND,
+                ClaudeCommandInput::Secrets {
+                    bytes,
+                    keep_errors: true,
+                },
+            ),
+            ClaudeMcpAction::Get => (GET_COMMAND, ClaudeCommandInput::KeepErrors),
+            ClaudeMcpAction::Remove => (REMOVE_COMMAND, ClaudeCommandInput::KeepErrors),
+        };
+        let mut arguments = vec![MCP_COMMAND, command];
+        let name = self.place.server_name.as_str();
+        let scope = [SCOPE_FLAG, self.place.scope];
+        // A leading dash must never let an untrusted name set command options.
+        if name.starts_with('-') {
+            if command != GET_COMMAND {
+                arguments.extend(scope);
+            }
+            arguments.push("--");
+        }
+        arguments.push(name);
+        if command == ADD_COMMAND {
+            arguments.push("-");
+        }
+        if !name.starts_with('-') && command != GET_COMMAND {
+            arguments.extend(scope);
+        }
         let ran = tokio::time::timeout_at(
             self.deadline,
             run_claude_one_shot(
@@ -310,9 +345,9 @@ impl ClaudeMcpCommand<'_> {
                 self.executable,
                 &arguments,
                 None,
-                self.working_folder,
+                &self.place.working_folder,
                 None,
-                ClaudeCommandInput::KeepErrors,
+                input,
             ),
         )
         .await;
@@ -400,7 +435,10 @@ mod tests {
                 format!(
                     "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$(pwd -P)\" \"$CLAUDE_CONFIG_DIR\" \"$*\" \
                      >> '{commands}'\n[ -e '{refuse}' ] && {{ printf '%s\\n' \
-                     'Error: invalid value \"SECRET-STRING\"' >&2; exit 1; }}\nexit 0\n",
+                     'Error: invalid value \"SECRET-STRING\"' >&2; exit 1; }}\n\
+                     if [ \"$4\" = add-json ]; then\n\
+                     {{ printf '%s' '{{\"mcpServers\":{{\"docs\":'; cat /dev/stdin; printf '%s' '}}}}'; }} \
+                     > \"$CLAUDE_CONFIG_DIR/.claude.json\"; fi\nexit 0\n",
                     commands = root.path().join("commands").display(),
                     refuse = root.path().join("refuse").display(),
                 ),
@@ -468,12 +506,8 @@ mod tests {
         }
     }
 
-    // An add edits the file of its scope, made where it is not there yet, and runs no command but
-    // the read-back, in the project's root for a `project` or `local` binding and in the home for
-    // a `user` one, under the person's own `CLAUDE_CONFIG_DIR`, so no value it carries reaches a
-    // command line. Killed by an add through a command, an entry written at another scope's place
-    // or at a `local` binding's root as given rather than resolved through its link, the home as a
-    // project write's folder, the environment cleared of the person's variable, and no read-back.
+    // The provider receives the declaration only on stdin. Its read-back and the
+    // selected file must agree before an add can be acknowledged.
     #[rstest]
     #[case::user("user")]
     #[tokio::test]
@@ -506,7 +540,11 @@ mod tests {
         );
         let folder = stand_in.folder(if scope == "user" { "home" } else { "project" });
         let commands = stand_in.commands().await;
-        assert_eq!(commands, stand_in.command_line(&folder, "get docs"));
+        assert_eq!(
+            commands,
+            stand_in.command_line(&folder, "add-json docs - --scope user")
+                + &stand_in.command_line(&folder, "get docs")
+        );
         assert!(!commands.contains("SECRET-VALUE"));
         let (file, expected) = match scope {
             "user" => (

@@ -566,10 +566,13 @@ interface McpLiveApplicationResult {
 // as its `mcp_toggle`, with no row in a session's list. On the three writable scopes,
 // upsertServer, removeServer and setEnabled write the provider's own configuration, each provider
 // through its own mechanism:
-// Claude Code adds and updates by a guarded edit of the entry (`mcpServers` in `~/.claude.json`
+// Claude Code adds with `claude mcp add-json <name> - --scope <scope>` and the entry on
+// stdin. An update uses a guarded edit of the entry (`mcpServers` in `~/.claude.json`
 // under Claude Code's own lock, the project's entry there for `local`, `<project>/.mcp.json` for
 // `project`), read back with `claude mcp get`, and removes through `claude mcp remove --scope
-// <scope>`; Codex `user` writes through one `config/batchWrite` of
+// <scope>`. Before adding a Codex server at any scope, the driver checks its name
+// with `codex mcp add` in an isolated home using only an inert stdio command.
+// Codex `user` writes through one `config/batchWrite` of
 // field-granular key paths under the version the daemon read before it, then
 // `config/mcpServer/reload`; Codex `project` is a format-preserving edit of
 // `<project>/.codex/config.toml` written to a temporary file and renamed into place only while the
