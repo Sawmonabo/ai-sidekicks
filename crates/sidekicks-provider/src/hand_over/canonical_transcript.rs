@@ -400,11 +400,12 @@ impl TranscriptEventKind {
 /// What the fold hands on as it reads: a turn opening, then each of its segments, in log order. A
 /// turn ends where the next one opens or the run's rows end.
 pub(crate) enum TurnFoldStep {
-    /// A turn opened at the row at `position`.
+    /// A turn opened before its first segment.
     TurnOpened {
         /// Who writes it.
         role: CanonicalTranscriptRole,
-        /// The sequence of the row that opened it.
+        /// The opening row for the whole-run test projection.
+        #[cfg(test)]
         position: u64,
     },
     /// The open turn's next segment.
@@ -525,7 +526,12 @@ impl<'fold, 'reader> TurnFold<'fold, 'reader> {
         let Some(row) = self.read_row(position, &event, RowBody::of(content))? else {
             return Ok(());
         };
-        if let Some(segment) = self.enter(row, position, emit)? {
+        if let Some(segment) = self.enter(
+            row,
+            #[cfg(test)]
+            position,
+            emit,
+        )? {
             emit(TurnFoldStep::Segment(segment))?;
         }
         Ok(())
@@ -550,7 +556,12 @@ impl<'fold, 'reader> TurnFold<'fold, 'reader> {
             return Ok(None);
         };
         let is_body = matches!(row, RowFold::Append { is_body: true, .. });
-        let segment = self.enter(row, position, emit)?;
+        let segment = self.enter(
+            row,
+            #[cfg(test)]
+            position,
+            emit,
+        )?;
         if is_body {
             return Ok(segment);
         }
@@ -679,12 +690,11 @@ impl<'fold, 'reader> TurnFold<'fold, 'reader> {
 
     /// Applies `row` to the turn boundaries: a turn start or a change of author ends the open
     /// turn, even when the row adds nothing, so the agent turns on either side of an empty message
-    /// stay two turns; a row with a segment and no open turn opens one at `position`. Answers the
-    /// segment to add.
+    /// stay two turns. The first segment opens the new turn.
     fn enter<Error>(
         &mut self,
         row: RowFold,
-        position: u64,
+        #[cfg(test)] position: u64,
         emit: &mut impl FnMut(TurnFoldStep) -> Result<(), Error>,
     ) -> Result<Option<CanonicalTranscriptSegment>, Error> {
         let (role, segment) = match row {
@@ -702,7 +712,11 @@ impl<'fold, 'reader> TurnFold<'fold, 'reader> {
         };
         if self.open_role.is_none() {
             self.open_role = Some(role);
-            emit(TurnFoldStep::TurnOpened { role, position })?;
+            emit(TurnFoldStep::TurnOpened {
+                role,
+                #[cfg(test)]
+                position,
+            })?;
         }
         Ok(Some(segment))
     }

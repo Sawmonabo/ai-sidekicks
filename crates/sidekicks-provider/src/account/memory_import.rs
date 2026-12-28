@@ -411,7 +411,7 @@ async fn copy_stores(
                 }
                 continue;
             };
-            let check_source = || {
+            let check_source = || -> io::Result<()> {
                 check()?;
                 profile_hold.verify()?;
                 if let MemoryImportTarget::ProjectSummaries {

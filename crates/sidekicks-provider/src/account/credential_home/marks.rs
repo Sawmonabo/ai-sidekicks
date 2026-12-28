@@ -768,7 +768,7 @@ fn write_mark(
     create_missing_private_folders(&root)?;
     let held = HeldFolder::open(&root)?;
     let record = marked.record();
-    let check = || {
+    let check = || -> io::Result<()> {
         if matches!(record.state, State::Removed(_)) {
             if let Some(minted) = read_mark(data, MINTED_MARKS_FOLDER_NAME, account)? {
                 minted.check_removal(&record)?;

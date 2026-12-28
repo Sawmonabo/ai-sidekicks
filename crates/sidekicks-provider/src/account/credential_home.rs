@@ -707,7 +707,8 @@ pub async fn sign_out_homes<'legs>(
     lookup: impl Fn(&ProviderId) -> Option<HomeSignOutLegs<'legs>>,
     bound: Duration,
 ) -> Vec<HomeSignOutFailure> {
-    let sign_outs = accounts.into_iter().map(|account| async {
+    let lookup = &lookup;
+    let sign_outs = accounts.into_iter().map(|account| async move {
         let HomeSignOut {
             provider,
             account_id,

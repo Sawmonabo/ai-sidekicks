@@ -385,7 +385,7 @@ impl CloudStore {
                             "@session": session.text().as_str(),
                         },
                         environment,
-                    )?
+                    )
                     .optional()?;
                 let environments = reader
                     .prepare_cached(

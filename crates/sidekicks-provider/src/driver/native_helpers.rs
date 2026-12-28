@@ -581,7 +581,7 @@ impl HelperMessage {
                 words,
                 "\n\nSkill {} at {}",
                 skill.name.as_str(),
-                skill.path.as_str()
+                skill.folder_path.as_str()
             )
             .expect("writing a string is infallible");
         }
