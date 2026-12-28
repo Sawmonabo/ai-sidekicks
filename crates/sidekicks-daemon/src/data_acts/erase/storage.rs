@@ -38,9 +38,11 @@ use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::credential_store::ITEMS_FILE_NAME;
 use sidekicks_store::data_folder::lock::DataFolderLock;
 use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
+use sidekicks_store::data_folder::transfer::MOVE_MARKER;
 use sidekicks_store::data_folder::{
-    WORKFLOWS_FOLDER_NAME, agent_memory_folder, program_link_folder, project_memory_folder,
-    service_log_folder, session_packs_folder, session_storage_root, tools_folder,
+    TRANSFERS_FOLDER_NAME, WORKFLOWS_FOLDER_NAME, agent_memory_folder, program_link_folder,
+    project_memory_folder, service_log_folder, session_packs_folder, session_storage_root,
+    tools_folder,
 };
 use sidekicks_store::database::connection::writer_open::{
     DAEMON_DATABASE_FILE_NAME, SEARCH_INDEX_FOLDER_NAME,
@@ -98,6 +100,7 @@ fn folder_names() -> Vec<String> {
             SEARCH_INDEX_FOLDER_NAME,
             ARTIFACTS_FOLDER_NAME,
             RESTORED_CLONES_SEGMENT,
+            TRANSFERS_FOLDER_NAME,
             WORKFLOWS_FOLDER_NAME,
             CRASH_REPORTS_FOLDER_NAME,
             CRASH_DUMPS_FOLDER_NAME,
@@ -149,6 +152,8 @@ fn file_paths(data: &Path) -> Vec<PathBuf> {
         settings,
     ];
     files.extend(database_files(&database));
+    // An interrupted erase must not lose evidence before the database.
+    files.push(data.join(MOVE_MARKER));
     files
 }
 

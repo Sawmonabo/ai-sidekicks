@@ -122,6 +122,8 @@ pub(crate) struct MethodInputsStart<'start> {
     pub(crate) home_folder: &'start Path,
     /// The daemon's data folder.
     pub(crate) data_folder: &'start RemovalRoot,
+    /// Serializes the durable record written before transferring session ownership.
+    pub(crate) move_marker: sidekicks_store::data_folder::transfer::MoveMarker,
     /// The daemon's run folder.
     pub(crate) run_folder: &'start DaemonRunFolder,
     /// The daemon's own program.

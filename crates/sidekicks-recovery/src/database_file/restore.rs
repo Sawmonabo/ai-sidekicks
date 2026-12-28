@@ -40,7 +40,8 @@ use sidekicks_store::backup_mirror::{
     MirrorRoot, bring_level,
 };
 use sidekicks_store::data_folder::lock::{DataFolderLock, DataFolderLockError, HeldDataFolder};
-use sidekicks_store::data_folder::{data_folder, session_storage_root};
+use sidekicks_store::data_folder::transfer::MOVE_MARKER;
+use sidekicks_store::data_folder::{TRANSFERS_FOLDER_NAME, data_folder, session_storage_root};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::connection::setup::open_database_reader;
 use sidekicks_store::database::connection::writer_open::{
@@ -67,6 +68,7 @@ mod accounts;
 mod selection;
 pub mod source;
 mod transaction;
+pub(super) mod transfers;
 pub use accounts::RestoreAccount;
 pub use selection::{
     LiveDatabase, MACHINE_SETTINGS_ROOT, check_restore_destination, stage_settings,
@@ -360,8 +362,7 @@ async fn restore_locked<F: RestoreFiles>(
     let staged = staging.join(STAGED_DATABASE_FILE_NAME);
     let backup_folder = &source.folder;
     let manifest = &source.manifest;
-    let store = data_folder.join(DAEMON_DATABASE_FILE_NAME);
-    let (live, plans) = check_destination(&store, plans).await?;
+    let (live, plans) = check_destination(lock, plans).await?;
     let mut kept = check_kept_places(
         kept,
         &data_folder,
@@ -612,21 +613,25 @@ pub fn verify_restore_database(
     if foreign_keys_invalid {
         return Err("SQLite foreign key check failed".into());
     }
+    transfers::check_owners(connection)?;
     Ok(())
 }
 
 async fn check_destination(
-    store: &Path,
+    lock: &DataFolderLock,
     mut plans: BTreeMap<PathBuf, selection::Plan>,
 ) -> Result<(LiveDatabase, BTreeMap<PathBuf, selection::Plan>), RestoreError> {
-    let store = store.to_owned();
+    let root = lock.root().clone();
     tokio::task::spawn_blocking(move || {
-        let data = super::store_folder(&store);
+        let data = root.path();
+        let store = data.join(DAEMON_DATABASE_FILE_NAME);
         for path in super::database_files(&store) {
             check_restore_destination(data, &path, false)
                 .map_err(|source| RestoreError::Destination { path, source })?;
         }
         let live = LiveDatabase::open(data, &mut plans).map_err(RestoreError::Locations)?;
+        let staged = restore_staging_folder(data).join(STAGED_DATABASE_FILE_NAME);
+        transfers::prepare(&root, live.reader(), &staged).map_err(RestoreError::Locations)?;
         Ok((live, plans))
     })
     .await
@@ -699,6 +704,11 @@ async fn check_kept_places(
         .await
         .map_err(RestoreError::MirrorList)?;
     let index = data_folder.join(SEARCH_INDEX_FOLDER_NAME);
+    if paths_overlap(&backup, &data.join(TRANSFERS_FOLDER_NAME)) {
+        return Err(RestoreError::MirrorList(io::Error::other(
+            "Choose a backup outside the session transfer folder",
+        )));
+    }
     check_restore_path(data_folder, &index).map_err(RestoreError::MirrorList)?;
     if paths_overlap(&backup, &data.join(SEARCH_INDEX_FOLDER_NAME)) {
         return Err(RestoreError::MirrorList(io::Error::other(
@@ -797,6 +807,8 @@ fn is_protected_store_place(data_folder: &Path, place: &Path) -> bool {
     let database = rules.environment_name_key(DAEMON_DATABASE_FILE_NAME);
     name == rules.environment_name_key(DAEMON_LOCK_FILE_NAME)
         || name == rules.environment_name_key(DAEMON_PROCESS_ID_FILE_NAME)
+        || name == rules.environment_name_key(TRANSFERS_FOLDER_NAME)
+        || name == rules.environment_name_key(MOVE_MARKER)
         || name
             .strip_prefix(database.as_ref())
             .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(['-', '.']))

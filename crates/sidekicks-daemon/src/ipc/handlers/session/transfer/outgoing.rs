@@ -570,7 +570,17 @@ impl SessionTransfers {
                 check_live(grant, endpoint, cancel)?;
                 require_writable(client)?;
                 self.hosted
-                    .with_grant(grant, self.write(session, op.relinquish()))
+                    .with_grant(grant, async {
+                        if op.plan.mode == Mode::Move {
+                            self.move_marker
+                                .record(&self.reads, op.plan.transfer_id)
+                                .await
+                                .map_err(internal)?;
+                            check_live(grant, endpoint, cancel)?;
+                            require_writable(client)?;
+                        }
+                        self.write(session, op.relinquish()).await
+                    })
                     .await?;
                 op.phase = Phase::Opening;
             }

@@ -112,6 +112,8 @@ impl DaemonProcess {
         } = options;
         let removal_root = data_folder_lock.root().clone();
         let secrets_folder = data_folder_lock.downgrade();
+        let move_marker =
+            sidekicks_store::data_folder::transfer::MoveMarker::new(&data_folder_lock);
         self.data_folder_lock = Some(data_folder_lock);
         if let Some(taken_in_orphans) = taken_in_orphans {
             taken_in_orphans
@@ -440,6 +442,7 @@ impl DaemonProcess {
                 copier,
                 home_folder,
                 data_folder: &removal_root,
+                move_marker,
                 run_folder,
                 daemon_program,
                 process_identity,

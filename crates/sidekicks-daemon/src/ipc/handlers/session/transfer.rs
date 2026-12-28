@@ -33,6 +33,7 @@ use sidekicks_session::directory::list_feed::SessionListFeed;
 use sidekicks_shell::table::ShellTable;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::data_folder::removal::RemovalRoot;
+use sidekicks_store::data_folder::transfer::MoveMarker;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::followers::SessionEventFollowers;
@@ -70,6 +71,8 @@ pub(crate) struct TransferStart {
     pub(crate) hosted: Arc<HostedSignIn>,
     /// Private storage root held by this service.
     pub(crate) data_folder: RemovalRoot,
+    /// Preserve the latest move across offline database replacement.
+    pub(crate) move_marker: MoveMarker,
     /// Service shutdown.
     pub(crate) stop: CancellationToken,
     /// The queue and session transition.
@@ -99,6 +102,7 @@ pub(crate) struct SessionTransfers {
     control: Arc<RemoteControl>,
     hosted: Arc<HostedSignIn>,
     data_folder: RemovalRoot,
+    move_marker: MoveMarker,
     stop: CancellationToken,
     transition_lock: Arc<KeyedLock<SessionId>>,
     followers: Arc<SessionEventFollowers>,
@@ -130,6 +134,7 @@ pub(crate) fn register(
         control: start.control,
         hosted: start.hosted,
         data_folder: start.data_folder,
+        move_marker: start.move_marker,
         stop: start.stop,
         transition_lock: start.transition_lock,
         followers: start.followers,

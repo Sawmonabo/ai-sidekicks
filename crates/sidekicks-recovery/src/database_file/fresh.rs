@@ -17,6 +17,8 @@ use serde::de::DeserializeOwned;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_store::data_folder::removal::RemovalRoot;
+use sidekicks_store::data_folder::transfer::last_move;
 use sidekicks_store::database::schema::DatabaseSchema;
 use sidekicks_store::database::schema::recovery::ProjectionCursorState;
 use sidekicks_store::database::statement::DATABASE_NOW_SQL;
@@ -26,6 +28,7 @@ use tracing::{info, warn};
 
 use crate::database_file::aside_copy::database_file_name;
 use crate::database_file::check::SOUND_ROW;
+use crate::database_file::restore::transfers::OWNER_CONFLICT;
 use crate::database_file::sqlite_shell::{
     SqliteShell, SqliteShellRunError, SqliteShellScript, quote_sql_identifier, quote_sql_text,
 };
@@ -276,7 +279,11 @@ fn take_richer_sessions_sql() -> String {
     LEFT JOIN (SELECT session_id, COUNT(*) FILTER (WHERE json_valid(payload)) AS readable
                  FROM main.session_events GROUP BY session_id) AS fresh_counts
       ON fresh_counts.session_id = backup_counts.session_id
-   WHERE backup_counts.readable > COALESCE(fresh_counts.readable, 0);
+   WHERE backup_counts.readable > COALESCE(fresh_counts.readable, 0)
+     AND NOT EXISTS (SELECT 1 FROM main.session_frozen WHERE session_id=backup_counts.session_id)
+     AND NOT EXISTS (SELECT 1 FROM backup.session_frozen WHERE session_id=backup_counts.session_id)
+     AND (SELECT transfer_id FROM main.session_owners WHERE session_id=backup_counts.session_id)
+      IS (SELECT transfer_id FROM backup.session_owners WHERE session_id=backup_counts.session_id);
 BEGIN;
 DELETE FROM main.session_snapshots
   WHERE session_id IN (SELECT session_id FROM temp.richer_sessions);
@@ -477,13 +484,33 @@ async fn refuse_failed_integrity(
     preparation: &FreshFilePreparation<'_>,
     stop: &CancellationToken,
 ) -> Result<(), FreshFileError> {
-    let output = run_step(
-        preparation,
+    let data = store_folder(preparation.fresh_path).to_owned();
+    let marker = tokio::task::spawn_blocking(move || last_move(&RemovalRoot::open(&data)?))
+        .await
+        .map_err(FreshFileError::Interrupted)?
+        .map_err(|error| FreshFileError::Integrity(error.to_string()))?;
+    let mut script = format!(
         r#"PRAGMA integrity_check;
 SELECT printf('foreign key %d on %s (rowid %s) has no parent in %s',
               fkid, "table", quote(rowid), parent)
   FROM pragma_foreign_key_check LIMIT 1;
-"#,
+SELECT 'Session ownership records are incomplete' WHERE {OWNER_CONFLICT};
+"#
+    );
+    // Recovery uses this installation's own staging and may resume a pending move.
+    if let Some(id) = marker {
+        writeln!(
+            script,
+            "SELECT 'The last session move is missing' WHERE NOT EXISTS (
+            SELECT 1 FROM session_transfers WHERE id={} AND mode='move' AND incoming=0
+            AND phase IN ('checking','opening','complete','canceled','failed'));",
+            quote_sql_text(&id.to_string())
+        )
+        .expect("writing SQL to a string");
+    }
+    let output = run_step(
+        preparation,
+        &script,
         SqliteShellScript {
             step: CHECKING_INTEGRITY_STEP,
             is_read_only: true,
