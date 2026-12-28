@@ -111,6 +111,17 @@ pub enum ChatEntry {
     Relative(FilesystemPath),
 }
 
+/// The held chat folder and its ordered versions, including versions whose
+/// publication events belong to other sessions or disappeared during purge.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChatVersions {
+    /// The sender's current managed mount. The receiver chooses a fresh one.
+    pub mount: RepoMountId,
+    /// Binds the owners, paths, numbers, payloads and previews to this session.
+    pub digest: [u8; 32],
+}
+
 /// The transferable subset of an artifact. A receiving store always chooses its own paths.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,6 +136,8 @@ pub struct TransferAttachment {
     pub plan: Option<PlanId>,
     /// The version group relative to the selected chat working folder.
     pub workspace_path: Option<ChatEntry>,
+    /// One-based position on the original path. Ungrouped files have version one.
+    pub version: i64,
     /// Original PDF and page count for a generated preview.
     pub preview_of: Option<(ArtifactId, u32)>,
 }
@@ -137,7 +150,7 @@ pub struct TransferFiles {
     pub holds: Box<dyn Send>,
 }
 
-/// The content store selects only files named by this session's history and drafts.
+/// The content store selects this session's history, drafts and current chat versions.
 pub trait TransferAttachments: Send + Sync + 'static {
     /// Give the local fork its own references to the selected immutable payloads.
     fn inherit(
@@ -155,7 +168,16 @@ pub trait TransferAttachments: Send + Sync + 'static {
         folder: &SessionWorkingFolder,
         files: &AttachmentSelection,
         cancel: &CancellationToken,
-    ) -> Result<Vec<PathBuf>, TransferError>;
+    ) -> Result<(Vec<PathBuf>, Option<ChatVersions>), TransferError>;
+    /// Recheck shared history even when no events were appended to this session.
+    fn verify_versions(
+        &self,
+        reader: &Connection,
+        session: SessionId,
+        folder: &SessionWorkingFolder,
+        expected: Option<ChatVersions>,
+        cancel: &CancellationToken,
+    ) -> Result<(), TransferError>;
     /// Verify the selected files. Only activation may publish them in the local store.
     fn restore(
         &self,
@@ -164,7 +186,7 @@ pub trait TransferAttachments: Send + Sync + 'static {
         ids: &mut TransferIds,
         files: &AttachmentSelection,
         activate: bool,
-        chat: Option<RepoMountId>,
+        chat: Option<(RepoMountId, ChatVersions)>,
         cancel: &CancellationToken,
     ) -> Result<TransferFiles, TransferError>;
     /// Reuse the artifact owner's plan fold for historical proposals and decisions.
@@ -297,6 +319,7 @@ struct Capture {
     history: history::Inventory,
     native: Option<NativeHistory>,
     workspace: Option<sidekicks_contracts::release_manifest::Sha256Hex>,
+    versions: Option<ChatVersions>,
 }
 
 struct Source {
@@ -400,7 +423,7 @@ impl SessionForks {
                         anchor_cursor,
                     });
                 }
-                let files =
+                let (files, versions) =
                     store.capture(&snapshot, &attachments, session, &folder, &ids, &stop)?;
                 Ok(Source {
                     capture: Capture {
@@ -413,6 +436,7 @@ impl SessionForks {
                         history,
                         native: None,
                         workspace: None,
+                        versions,
                     },
                     folder,
                     native,
@@ -486,6 +510,8 @@ impl SessionForks {
         let session = plan.session_id;
         let path = root.clone();
         let selected = plan.clone();
+        let store = Arc::clone(&self.attachments);
+        let stop = cancel.clone();
         let damaged = Arc::clone(&self.read_damaged_from_sequence);
         let (folder, revision, source, history) = self
             .creation
@@ -515,6 +541,7 @@ impl SessionForks {
                     return Err(changed());
                 }
                 let folder = read_working_folder(&snapshot, &session).map_err(ForkError::from)?;
+                store.verify_versions(&snapshot, session, &folder, capture.versions, &stop)?;
                 let source = native_source(leg.binding, folder.place.clone())?;
                 if source.is_some() != capture.native.is_some() {
                     return Err(changed());

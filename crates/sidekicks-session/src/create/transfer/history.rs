@@ -645,7 +645,10 @@ pub(super) fn restore(
     }
     capture.state.attachments(&mut files.required);
     statements.extend(capture.state.restore(&mut ids)?);
-    let chat = plan.project_id.is_none().then_some(mount);
+    if plan.project_id.is_none() != capture.versions.is_some() {
+        return Err(changed());
+    }
+    let chat = capture.versions.map(|versions| (mount, versions));
     let files = attachments.restore(
         reader,
         &root.descendant(&root.path().join("attachments"))?,

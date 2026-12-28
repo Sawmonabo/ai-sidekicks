@@ -1,4 +1,4 @@
-//! Only manifests referenced by this conversation and their generated previews travel.
+//! Carry this conversation's references and the versions in its current shared chat folder.
 //! The receiver selects every payload by validated digest, never by a sender's path.
 
 use std::collections::{HashMap, HashSet};
@@ -15,19 +15,23 @@ use sidekicks_contracts::plan::PlanId;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_session::create::transfer::{
-    AttachmentSelection, ChatEntry, TransferAttachment as Attachment, TransferAttachments,
-    TransferError, TransferFiles, TransferIds, read_transfer_file, write_transfer_file,
+    AttachmentSelection, ChatEntry, ChatVersions, TransferAttachment as Attachment,
+    TransferAttachments, TransferError, TransferFiles, TransferIds, read_transfer_file,
+    write_transfer_file,
 };
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
-use sidekicks_store::database::stored_column::{optional_text_column, safe_int_column};
+use sidekicks_store::database::stored_column::{
+    optional_text_column, safe_int_column, text_column,
+};
 use sidekicks_store::database::writer::history::METADATA_BYTES;
 use sidekicks_store::events::projection::{SessionProjection, SessionProjectionFold};
 use sidekicks_workspace::folder::usage::earliest_live_holder_sql;
-use sidekicks_workspace::working_folder::SessionWorkingFolder;
+use sidekicks_workspace::working_folder::{SessionWorkingFolder, read_held_chat_folder};
 use tokio_util::sync::CancellationToken;
 
 use super::{ContentHash, OBJECTS, PayloadStore};
@@ -60,10 +64,11 @@ const NOT_STAGED: &str = "NOT EXISTS (SELECT 1 FROM session_staged_attachments A
 
 const FIELDS: &str = "refs.media_type,refs.pixel_width,refs.pixel_height,
     manifests.plan_id,manifests.first_page_of,manifests.page_count,
-    manifests.workspace_path,manifests.repo_mount_id";
+    manifests.workspace_path,manifests.repo_mount_id,manifests.session_id,manifests.version_number";
 
-fn read_row(row: &Row<'_>, session: SessionId) -> rusqlite::Result<Attachment> {
+fn read_row(row: &Row<'_>) -> rusqlite::Result<Attachment> {
     let offset = MANIFEST_COLUMN_COUNT;
+    let session = text_column(row, offset + 8, |text| SessionId::new(&text))?;
     let size = if row.get::<_, Option<i64>>(offset + 1)?.is_some() {
         Some(ArtifactPictureSize {
             width: safe_int_column(row, offset + 1)?,
@@ -81,6 +86,7 @@ fn read_row(row: &Row<'_>, session: SessionId) -> rusqlite::Result<Attachment> {
         preview_of: parent.zip(row.get(offset + 5)?),
         workspace_path: optional_text_column(row, offset + 6, FilesystemPath::new)?
             .map(ChatEntry::Relative),
+        version: row.get(offset + 9)?,
     })
 }
 
@@ -133,21 +139,50 @@ fn read(
     files: &AttachmentSelection,
     folder: Option<&SessionWorkingFolder>,
     cancel: &CancellationToken,
-) -> Result<Vec<Attachment>, TransferError> {
+) -> Result<(Vec<Attachment>, Option<ChatVersions>), TransferError> {
+    let chat = folder.filter(|folder| folder.shape == SessionShape::Chat);
+    let mount = if let Some(folder) = chat {
+        let mount = folder
+            .repository
+            .as_ref()
+            .ok_or_else(changed)?
+            .repo_mount_id;
+        if read_held_chat_folder(reader, &session, mount)?
+            .optional()?
+            .as_ref()
+            != Some(folder)
+        {
+            return Err(changed());
+        }
+        Some(mount)
+    } else {
+        None
+    };
+    // A publication proves ownership only within its own session. A version
+    // is selected separately by the current mount, even after purge moved it
+    // to a holder that never received the original publication event.
     let sql = format!(
         "WITH selected AS (
-            SELECT value FROM json_each(?1)
+            SELECT manifests.id FROM artifact_manifests manifests
+             WHERE manifests.session_id=?2 AND manifests.id IN (SELECT value FROM json_each(?1))
             UNION
             SELECT manifests.id FROM artifact_manifests manifests
              WHERE manifests.session_id=?2 AND manifests.id IN (SELECT value FROM json_each(?3))
+               AND (?4 IS NULL OR manifests.workspace_path IS NULL)
                AND {NOT_STAGED}
+            UNION
+            SELECT id FROM artifact_manifests
+             WHERE repo_mount_id=?4 AND workspace_path IS NOT NULL
         )
-            SELECT {MANIFEST_COLUMNS},{FIELDS}
+            SELECT {MANIFEST_COLUMNS},{FIELDS},
+                   ({NOT_STAGED} AND EXISTS (
+                      SELECT 1 FROM managed_folder_holds owner
+                       WHERE owner.repo_mount_id=?4 AND owner.state<>'reserved'
+                         AND owner.session_id=manifests.session_id))
             FROM artifact_manifests manifests
             LEFT JOIN artifact_payload_refs refs
               ON refs.manifest_id=manifests.id AND {PAYLOAD_MATCH}
-            WHERE manifests.session_id=?2
-              AND (manifests.id IN selected OR manifests.first_page_of IN selected)
+            WHERE manifests.id IN selected OR manifests.first_page_of IN selected
             ORDER BY manifests.first_page_of IS NOT NULL, manifests.workspace_path,
                      manifests.version_number, manifests.id"
     );
@@ -156,7 +191,8 @@ fn read(
     let mut input = query.query(params![
         serde_json::to_string(&files.required)?,
         session.to_string(),
-        serde_json::to_string(&files.published)?
+        serde_json::to_string(&files.published)?,
+        mount.map(|id| id.to_string())
     ])?;
     let mut rows = Vec::new();
     let mut remaining = METADATA_BYTES;
@@ -170,20 +206,24 @@ fn read(
                 remaining = remaining.checked_sub(text.len()).ok_or_else(too_large)?;
             }
         }
-        let mut item = read_row(row, session)?;
-        if folder.is_none() {
+        let mut item = read_row(row)?;
+        if chat.is_none() {
             // A local fork already holds the original folder. Its additional
             // publication reference must not count as another write.
             item.workspace_path = None;
+            item.version = 1;
         }
-        if let (Some(folder), Some(ChatEntry::Relative(path))) = (folder, &item.workspace_path) {
+        if let (Some(folder), Some(ChatEntry::Relative(path))) = (chat, &item.workspace_path) {
+            if !row.get::<_, bool>(MANIFEST_COLUMN_COUNT + 10)? {
+                return Err(changed());
+            }
             let mount: String = row.get(MANIFEST_COLUMN_COUNT + 7)?;
             item.workspace_path = relative_version(path, &mount, folder)?;
         }
         rows.push(item);
     }
-    inventory(&rows, session, files, cancel)?;
-    Ok(rows)
+    let versions = inventory(&rows, session, files, mount, cancel)?;
+    Ok((rows, versions))
 }
 
 // Returning to an earlier owner retains its immutable publication. On a new
@@ -196,7 +236,7 @@ fn existing(
 ) -> Result<bool, TransferError> {
     let session = row.manifest.session_id;
     let sql = format!(
-        "SELECT {MANIFEST_COLUMNS},{FIELDS},manifests.session_id,manifests.version_number FROM artifact_manifests manifests
+        "SELECT {MANIFEST_COLUMNS},{FIELDS} FROM artifact_manifests manifests
          LEFT JOIN artifact_payload_refs refs ON refs.manifest_id=manifests.id AND {PAYLOAD_MATCH}
          WHERE manifests.id=?"
     );
@@ -204,18 +244,15 @@ fn existing(
         .prepare_cached(&sql)?
         .query_row([row.manifest.id.to_string()], |stored| {
             Ok((
-                read_row(stored, session)?,
+                read_row(stored)?,
                 stored.get::<_, Option<String>>(MANIFEST_COLUMN_COUNT + 7)?,
-                stored.get::<_, String>(MANIFEST_COLUMN_COUNT + 8)?,
-                stored.get::<_, i64>(MANIFEST_COLUMN_COUNT + 9)?,
             ))
         })
         .optional()?;
-    let Some((old, mount, owner, version)) = previous else {
+    let Some((old, mount)) = previous else {
         return Ok(false);
     };
-    if owner != session.to_string()
-        || old.manifest != row.manifest
+    if old.manifest != row.manifest
         || old.size != row.size
         || old.plan != row.plan
         || old.preview_of != row.preview_of
@@ -224,6 +261,7 @@ fn existing(
         return Err(changed());
     }
     if let Some(new) = workspace {
+        let version = old.version;
         let new_mount = new.repo_mount_id.to_string();
         let Some(ChatEntry::Relative(path)) = old.workspace_path else {
             return Err(changed());
@@ -237,7 +275,7 @@ fn existing(
                       WHERE id=?3 AND session_id=?4 AND repo_mount_id=?5 AND workspace_path=?6 AND version_number=?7".into(),
                 bindings: StatementBindings::Positional(vec![
                     new_mount.into(), new.path.as_str().to_owned().into(), row.manifest.id.to_string().into(),
-                    owner.into(), mount.clone().into(), path.as_str().to_owned().into(), version.into(),
+                    session.to_string().into(), mount.clone().into(), path.as_str().to_owned().into(), version.into(),
                 ]),
                 expected_row_count: Some(1),
             });
@@ -311,7 +349,8 @@ impl TransferAttachments for PayloadStore {
         files: &AttachmentSelection,
     ) -> Result<Vec<WriteStatement>, TransferError> {
         let mut statements = Vec::new();
-        for row in read(reader, ids.source, files, None, &CancellationToken::new())? {
+        let (rows, _) = read(reader, ids.source, files, None, &CancellationToken::new())?;
+        for row in rows {
             let hash = hash(&row)?;
             let original = row.manifest.id;
             // No second blob copy. If the parent was purged or the attachment withdrawn
@@ -351,8 +390,8 @@ impl TransferAttachments for PayloadStore {
         folder: &SessionWorkingFolder,
         files: &AttachmentSelection,
         cancel: &CancellationToken,
-    ) -> Result<Vec<PathBuf>, TransferError> {
-        let rows = read(reader, session, files, Some(folder), cancel)?;
+    ) -> Result<(Vec<PathBuf>, Option<ChatVersions>), TransferError> {
+        let (rows, versions) = read(reader, session, files, Some(folder), cancel)?;
         write_transfer_file(root, "inventory", |file| {
             serde_json::to_writer(&mut *file, &rows)?;
             io::Write::flush(file)?;
@@ -381,7 +420,32 @@ impl TransferAttachments for PayloadStore {
             })?;
             paths.push(root.path().join(name));
         }
-        Ok(paths)
+        Ok((paths, versions))
+    }
+
+    fn verify_versions(
+        &self,
+        reader: &Connection,
+        session: SessionId,
+        folder: &SessionWorkingFolder,
+        expected: Option<ChatVersions>,
+        cancel: &CancellationToken,
+    ) -> Result<(), TransferError> {
+        if folder.shape == SessionShape::Chat {
+            let (_, actual) = read(
+                reader,
+                session,
+                &AttachmentSelection::default(),
+                Some(folder),
+                cancel,
+            )?;
+            if actual != expected {
+                return Err(changed());
+            }
+        } else if expected.is_some() {
+            return Err(changed());
+        }
+        Ok(())
     }
 
     fn restore(
@@ -391,21 +455,40 @@ impl TransferAttachments for PayloadStore {
         ids: &mut TransferIds,
         files: &AttachmentSelection,
         activate: bool,
-        chat: Option<RepoMountId>,
+        chat: Option<(RepoMountId, ChatVersions)>,
         cancel: &CancellationToken,
     ) -> Result<TransferFiles, TransferError> {
         check_cancel(cancel)?;
         let rows: Vec<Attachment> = read_transfer_file(root, "inventory")?;
-        inventory(&rows, ids.source, files, cancel)?;
+        let (destination, versions) = chat.unzip();
+        let mount = versions.as_ref().map(|versions| versions.mount);
+        if inventory(&rows, ids.source, files, mount, cancel)? != versions {
+            return Err(changed());
+        }
         let previews = rows
             .iter()
             .filter(|row| row.preview_of.is_some())
             .map(hash)
             .collect::<Result<HashSet<_>, _>>()?;
         let mut statements = Vec::new();
+        if let Some(mount) = destination {
+            // Numbering starts at one on the freshly reserved chat mount.
+            // Keep this true through the same commit that makes it current.
+            const EMPTY: &str = "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM artifact_manifests
+                     WHERE repo_mount_id=? AND workspace_path IS NOT NULL)";
+            if !reader.prepare(EMPTY)?.exists([mount.to_string()])? {
+                return Err(changed());
+            }
+            statements.push(WriteStatement {
+                sql: EMPTY.into(),
+                bindings: StatementBindings::Positional(vec![mount.to_string().into()]),
+                expected_row_count: Some(1),
+            });
+        }
         let mut holds = Vec::new();
         let mut verified = HashMap::<ContentHash, Payload>::new();
-        for row in rows {
+        let mut shared = HashMap::new();
+        for mut row in rows {
             check_cancel(cancel)?;
             let hash = hash(&row)?;
             let size = row.manifest.size.get();
@@ -438,7 +521,7 @@ impl TransferAttachments for PayloadStore {
                 }
                 verified.insert(hash.clone(), payload);
             }
-            let workspace = match (&row.workspace_path, &chat) {
+            let workspace = match (&row.workspace_path, &destination) {
                 (None, _) => None,
                 (Some(_), None) => return Err(changed()),
                 (Some(ChatEntry::Root), Some(_)) => None,
@@ -447,12 +530,33 @@ impl TransferAttachments for PayloadStore {
                     path: managed_name(path.as_str().to_owned()).ok_or_else(changed)?,
                 }),
             };
-            if ids.destination == ids.source
-                && existing(reader, &row, workspace.as_ref(), &mut statements)?
+            let original = row.manifest.id;
+            let id = if ids.destination != ids.source {
+                ArtifactId::new(&ids.map(original)).map_err(|_| changed())?
+            } else if row.workspace_path.is_some()
+                && !files.required.contains(&original)
+                && !files.published.contains(&original)
             {
-                continue;
-            }
-            let id = ArtifactId::new(&ids.map(row.manifest.id)).map_err(|_| changed())?;
+                // The session carries the folder's history but has no event
+                // naming this version. Never move a sibling's existing row
+                // when the session returns to a machine that still holds it.
+                let fresh = mint_artifact_id();
+                shared.insert(original, fresh);
+                fresh
+            } else if let Some((parent, _)) = &mut row.preview_of
+                && let Some(fresh) = shared.get(parent)
+            {
+                *parent = *fresh;
+                mint_artifact_id()
+            } else {
+                if row.manifest.session_id != ids.source {
+                    return Err(changed());
+                }
+                if existing(reader, &row, workspace.as_ref(), &mut statements)? {
+                    continue;
+                }
+                original
+            };
             append(&mut statements, row, id, hash, ids, workspace)?;
         }
         root.verify()?;

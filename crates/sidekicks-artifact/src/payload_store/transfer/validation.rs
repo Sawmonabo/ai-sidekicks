@@ -7,15 +7,17 @@ use std::io::{self, Seek as _};
 
 use file_format::FileFormat;
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::artifacts::manifest::{ArtifactType, Extensible};
 use sidekicks_contracts::artifacts::operations::ArtifactPictureSize;
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
 use sidekicks_contracts::preview::marks::{PreviewMark, PreviewRect};
 use sidekicks_contracts::preview::page::PreviewAddress;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::BoundedText;
-use sidekicks_session::create::transfer::{AttachmentSelection, TransferError};
+use sidekicks_session::create::transfer::{AttachmentSelection, ChatVersions, TransferError};
 use sidekicks_std::utf8_stream::Utf8Check;
 use tokio_util::sync::CancellationToken;
 
@@ -33,11 +35,15 @@ pub(super) fn inventory(
     rows: &[Attachment],
     session: SessionId,
     selected: &AttachmentSelection,
+    mount: Option<RepoMountId>,
     cancel: &CancellationToken,
-) -> Result<(), TransferError> {
+) -> Result<Option<ChatVersions>, TransferError> {
     let mut originals = HashMap::new();
     let mut previews = HashSet::new();
     let mut seen = HashSet::new();
+    let mut positions = HashMap::new();
+    let mut digest = Sha256::new();
+    digest.update(serde_json::to_vec(&(session, mount))?);
     for item in rows {
         check_cancel(cancel)?;
         let manifest = &item.manifest;
@@ -45,8 +51,10 @@ pub(super) fn inventory(
         let Extensible::Known(kind) = manifest.artifact_type else {
             return Err(changed());
         };
-        if manifest.session_id != session
-            || !seen.insert(id)
+        let referenced = selected.required.contains(&id) || selected.published.contains(&id);
+        if !seen.insert(id)
+            || (referenced && manifest.session_id != session)
+            || (item.workspace_path.is_none() && item.version != 1)
             || !manifest.rest.is_empty()
             || selected.workflow.contains(&id)
             || (kind == ArtifactType::WorkflowOutput
@@ -55,11 +63,12 @@ pub(super) fn inventory(
             return Err(changed());
         }
         metadata(item, kind, selected)?;
-        if let Some((parent, count)) = item.preview_of {
+        let version = if let Some((parent, count)) = item.preview_of {
             let original: &Attachment = *originals.get(&parent).ok_or_else(changed)?;
             if count == 0
                 || !previews.insert(parent)
-                || selected.published.contains(&id)
+                || referenced
+                || manifest.session_id != original.manifest.session_id
                 || kind != ArtifactType::Design
                 || original.media_type != FileFormat::PortableDocumentFormat.media_type()
                 || item.media_type != FileFormat::PortableNetworkGraphics.media_type()
@@ -71,11 +80,28 @@ pub(super) fn inventory(
             {
                 return Err(changed());
             }
+            original.workspace_path.is_some()
         } else {
-            if !selected.required.contains(&id) && !selected.published.contains(&id) {
+            if let Some(path) = &item.workspace_path {
+                let path = match path {
+                    ChatEntry::Relative(path) => Some(path.as_str()),
+                    ChatEntry::Root => None,
+                };
+                let number = positions.entry(path).or_insert(0_i64);
+                *number += 1;
+                if mount.is_none() || *number != item.version {
+                    return Err(changed());
+                }
+            } else if !referenced {
                 return Err(changed());
             }
             originals.insert(id, item);
+            item.workspace_path.is_some()
+        };
+        if version {
+            // Include only this mount's versions and their generated pages.
+            // The source can reproduce this receipt without replaying a sibling log.
+            digest.update(serde_json::to_vec(item)?);
         }
     }
     if !selected
@@ -85,7 +111,10 @@ pub(super) fn inventory(
     {
         return Err(changed());
     }
-    Ok(())
+    Ok(mount.map(|mount| ChatVersions {
+        mount,
+        digest: digest.finalize().into(),
+    }))
 }
 
 fn metadata(
@@ -140,7 +169,7 @@ fn metadata(
         return Err(changed());
     }
     if let Some(path) = &row.workspace_path {
-        if kind != ArtifactType::File || !daemon || manifest.run_id.is_some() {
+        if kind != ArtifactType::File || !daemon || manifest.run_id.is_some() || fields.len() != 2 {
             return Err(changed());
         }
         if let ChatEntry::Relative(path) = path {
