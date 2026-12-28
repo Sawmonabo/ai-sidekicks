@@ -232,8 +232,10 @@ impl RunRecovery {
             RunRecoveryChoice::HandOver => {
                 let position = answer.request();
                 let session_id = position.session_id;
-                let original = serde_json::to_value((&request, &device)).map_err(failed)?;
-                let digest = digest_canonical_json(&original).map_err(failed)?;
+                let digest = {
+                    let original = serde_json::to_value((request, device)).map_err(failed)?;
+                    digest_canonical_json(&original).map_err(failed)?
+                };
                 let sessions = &self.switches.sessions;
                 if sessions
                     .reconcile_hand_over(session_id, Some((&position, &digest)))
@@ -241,10 +243,13 @@ impl RunRecovery {
                     .map_err(failed)?
                     .is_none()
                 {
+                    // Keep the two bindings and their hold through settlement and delivery
+                    // without reserving space for them in every recovery answer.
                     let prepared = self
                         .switches
                         .recovery_brief(answer.question())
                         .await
+                        .map(Box::new)
                         .map_err(failed)?;
                     answer
                         .settle(&self.switches.providers, None)
