@@ -89,6 +89,9 @@ impl Serialize for StoredMachineSettings {
 /// Why the machine's settings file was refused whole.
 #[derive(Debug, thiserror::Error)]
 pub enum MachineSettingsFileFault {
+    /// Settings and account policies require named fields, including both opt-ins.
+    #[error("machine settings and account policies must be JSON objects")]
+    ExpectedObject,
     /// Its JSON does not match the file's shape: an unknown key or a value out of shape.
     #[error("the machine settings file does not match its shape")]
     Shape(#[from] serde_json::Error),
@@ -101,29 +104,32 @@ pub enum MachineSettingsFileFault {
 /// a value out of shape or a broken rule refuses the whole file with [`MachineSettingsFileFault`],
 /// which the service then repairs from the file's last good copy, or with the defaults.
 pub fn parse_machine_settings_file(
-    mut file: Value,
+    file: Value,
 ) -> Result<StoredMachineSettings, MachineSettingsFileFault> {
+    let Value::Object(mut stored) = file else {
+        return Err(MachineSettingsFileFault::ExpectedObject);
+    };
+    // Serde also accepts positional arrays for structs. Require explicit names for both opt-ins.
+    if let Some(Value::Array(policies)) = stored.get("accountSwitching")
+        && policies.iter().any(|policy| !policy.is_object())
+    {
+        return Err(MachineSettingsFileFault::ExpectedObject);
+    }
     // Take only the known disk members. The regular schema still rejects every unknown key.
-    let remote_approvals = file
-        .as_object_mut()
-        .and_then(|fields| fields.remove(REMOTE_CONTROL_APPROVALS_KEY))
+    let remote_approvals = stored
+        .remove(REMOTE_CONTROL_APPROVALS_KEY)
         .map(serde_json::from_value::<RemoteControlApprovals>)
         .transpose()?
         .unwrap_or_default();
-    let pending_lead_session = file
-        .as_object_mut()
-        .and_then(|fields| fields.remove(PENDING_LEAD_SESSION_KEY))
+    let pending_lead_session = stored
+        .remove(PENDING_LEAD_SESSION_KEY)
         .map(serde_json::from_value::<SessionId>)
         .transpose()?;
-    let settings: MachineSettings = if let Value::Object(stored) = file {
-        let mut merged = serde_json::to_value(MachineSettings::default())?;
-        if let Value::Object(defaults) = &mut merged {
-            over_defaults(defaults, stored);
-        }
-        serde_json::from_value(merged)?
-    } else {
-        serde_json::from_value(file)?
-    };
+    let mut merged = serde_json::to_value(MachineSettings::default())?;
+    if let Value::Object(defaults) = &mut merged {
+        over_defaults(defaults, stored);
+    }
+    let settings = serde_json::from_value(merged)?;
     garde::Validate::validate(&settings)?;
     Ok(StoredMachineSettings {
         settings,

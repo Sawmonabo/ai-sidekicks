@@ -9,7 +9,6 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use strum::VariantArray;
 
-use crate::agent::definition::binding::{AgentProviderBinding, ProviderToken};
 use crate::daemon::data::DAEMON_DATA_FOLDER_NAME;
 use crate::free_form_string::FilesystemPath;
 use crate::jsonrpc::refusal::RefusalCode;
@@ -18,26 +17,30 @@ use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::place::PlacedPath;
 use crate::project::ProjectId;
-use crate::provider::id::ProviderId;
 use crate::repo::mount::ExecutionMode;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::instant::WireInstant;
-use crate::wire::integer::{Port, SafeInt};
+use crate::wire::integer::Port;
+use crate::wire::list::unique_by;
 use crate::wire::record::Record;
 use crate::wire::text::{BoundedText, FreeFormText, NonEmptyText, NulFreeText, pattern_text};
 use crate::wire::{NullableSchema, nullable};
 
+mod accounts;
 mod approvals;
 mod file;
+mod models;
 mod notifications;
 mod provider;
 mod voice;
 
+pub use accounts::{AccountSwitchPolicy, AccountSwitchPreference};
 pub use approvals::{CommandApprovalSettings, GitApprovalSettings, SharedShellMode};
 pub use file::{
     DisplacedRelay, MachineSettingsFileFault, RemoteControlApprovals, RemoteControlOwner,
     StoredMachineSettings, parse_machine_settings_file,
 };
+pub use models::{CommitTextModel, LastLeadModel};
 pub use notifications::{MailboxChange, NotificationKind, NotificationSettingsChange};
 pub use provider::{
     ProviderCommandPath, ProviderCommandPathValues, ProviderCommandPaths, ProviderKnobValues,
@@ -119,6 +122,21 @@ ts_constants! {
     EMAIL_DIGEST_PERIODS = EmailDigestPeriod::VARIANTS;
     /// How the app handles commands an agent sends to a shared terminal.
     SHARED_SHELL_MODES = SharedShellMode::VARIANTS;
+    /// Lowest selectable percentage of a usage window.
+    pub const ACCOUNT_SWITCH_THRESHOLD_MIN: i64 = 50;
+    /// The window is exhausted at this percentage.
+    pub const ACCOUNT_SWITCH_THRESHOLD_MAX: i64 = 100;
+    /// The available choices for ordering eligible accounts.
+    ACCOUNT_SWITCH_PREFERENCES = AccountSwitchPreference::VARIANTS;
+    /// Choices for a provider without saved settings.
+    ACCOUNT_SWITCH_DEFAULTS = serde_json::json!({
+        "enabled": false,
+        "accounts": [],
+        "shortThreshold": ACCOUNT_SWITCH_THRESHOLD_MAX,
+        "weeklyThreshold": ACCOUNT_SWITCH_THRESHOLD_MAX,
+        "preference": AccountSwitchPreference::SoonestReset,
+        "autoContinue": false,
+    });
     /// Every [`VoiceMode`].
     VOICE_MODES = VoiceMode::VARIANTS;
     /// Every [`SettingsFileRepairCause`].
@@ -424,53 +442,6 @@ impl JsonSchema for BranchNamePattern {
     }
 }
 
-/// The lead's model and effort the person last picked, which a new session starts on while
-/// `newSessionCarriesLastModel` is on. The service writes it each time a pick moves it; `effort`
-/// `null` is the driver's default.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LastLeadModel {
-    /// The provider.
-    pub provider_name: ProviderId,
-    /// The model.
-    pub model_id: ProviderToken,
-    /// The effort, or `null` for the driver's default.
-    #[serde(deserialize_with = "nullable")]
-    #[schemars(with = "NullableSchema<ProviderToken>")]
-    pub effort: Option<ProviderToken>,
-    /// The picked larger window in tokens, absent for the model's default window.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "SafeInt<1>")]
-    pub larger_window: Option<SafeInt<1>>,
-}
-
-impl From<&AgentProviderBinding> for LastLeadModel {
-    fn from(binding: &AgentProviderBinding) -> Self {
-        Self {
-            provider_name: binding.provider_name.clone(),
-            model_id: binding.model_id.clone(),
-            effort: binding.effort.clone(),
-            larger_window: binding.larger_window,
-        }
-    }
-}
-
-/// The provider and model Generate writes its commit and pull-request text with.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CommitTextModel {
-    /// The provider.
-    pub provider: ProviderId,
-    /// The model.
-    pub model_id: ProviderToken,
-    /// Whether this is the larger of two catalog windows sharing the model id.
-    pub larger_window: bool,
-}
-
 /// Machine settings reject duplicate command paths for one place and duplicate switch rows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -490,6 +461,10 @@ pub struct MachineSettings {
     pub start_usage_windows_automatically: bool,
     /// Wake this computer for a reset while automatic window starts are on.
     pub wake_for_window_start: bool,
+    /// At most one account policy per provider, independent of scheduled maintenance.
+    #[schemars(extend("uniqueItemKey" = "provider"))]
+    #[garde(dive, custom(unique_by(|policy: &AccountSwitchPolicy| policy.provider.clone())))]
+    pub account_switching: Vec<AccountSwitchPolicy>,
     /// Hide lower-credit model suggestions across sessions and sign-ins.
     pub lower_credit_model_dismissed: bool,
     /// `Keep crash reports`.
@@ -570,6 +545,7 @@ impl Default for MachineSettings {
             keep_accounts_fresh: true,
             start_usage_windows_automatically: true,
             wake_for_window_start: false,
+            account_switching: Vec::new(),
             lower_credit_model_dismissed: false,
             keep_crash_reports: true,
             editor_id: None,
@@ -650,6 +626,8 @@ pub enum MachineSettingsChange {
     StartUsageWindowsAutomatically(bool),
     /// Wake this computer for a reset.
     WakeForWindowStart(bool),
+    /// Replace just this provider's switching and continuation choices.
+    AccountSwitching(#[garde(dive)] AccountSwitchPolicy),
     /// Hide or allow lower-credit model suggestions across the app.
     LowerCreditModelDismissed(bool),
     /// `Keep crash reports`.
@@ -757,6 +735,7 @@ pub struct SettingsFileRepair {
 #[garde(allow_unvalidated)]
 pub struct MachineSettingsReading {
     /// The settings.
+    #[garde(dive)]
     pub settings: MachineSettings,
     /// The repair the service made, until the next change is written.
     #[serde(
@@ -785,6 +764,7 @@ pub struct MachineSettingsUpdateRequest {
 #[garde(allow_unvalidated)]
 pub struct MachineSettingsUpdateResponse {
     /// The settings.
+    #[garde(dive)]
     pub settings: MachineSettings,
 }
 
@@ -880,6 +860,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SharedShellMode>(),
         Definition::read::<GitApprovalSettings>(),
         Definition::read::<CommandApprovalSettings>(),
+        Definition::read::<AccountSwitchPreference>(),
+        Definition::read::<AccountSwitchPolicy>(),
         Definition::read::<RemoteControlOwner>(),
         Definition::read::<DisplacedRelay>(),
         Definition::read::<RemoteControlApprovals>().checked(),

@@ -51,6 +51,7 @@
     "keepAccountsFresh": true,
     "startUsageWindowsAutomatically": true,
     "wakeForWindowStart": false,
+    "accountSwitching": [],
     "lowerCreditModelDismissed": false,
     "keepCrashReports": true,
     "editorId": null,

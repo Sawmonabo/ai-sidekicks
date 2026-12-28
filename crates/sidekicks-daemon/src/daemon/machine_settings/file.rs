@@ -4,7 +4,8 @@
 //! good copy beside it. A missing file gets the defaults without touching that copy or announcing
 //! a repair. A broken file, one that is not JSON or that the schema refuses, is kept
 //! beside it with `.bad` after its name, and the last good copy is put back in its place, or the
-//! defaults when the copy is missing or broken too. A repair always leaves Remote Control off.
+//! defaults when the copy is missing or broken too. A repair always leaves Remote Control,
+//! automatic account switching and automatic continuation off.
 //! Each reading names the repair source until the next change so the window can report it.
 //! An atomic replacement leaves either the broken file or the repaired one after a crash.
 //! A copy that is there but cannot be read is left as it stands. A repair whose writes fail still
@@ -17,6 +18,7 @@
 //! never interleaves with another and a new listener's first reading is never older than a change
 //! announced after it.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -33,6 +35,7 @@ use sidekicks_contracts::machine::settings::{
     SettingsFileRepairSource, StoredMachineSettings, VoiceSettingsChange,
     parse_machine_settings_file,
 };
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::stream::latest_value::{LatestValueOutlet, LatestValueOutlets};
@@ -104,6 +107,25 @@ struct Listeners {
     outlets: LatestValueOutlets<MachineSettingsReading>,
     /// All in-process readers share the latest successful reading.
     settings: Option<watch::Sender<MachineSettings>>,
+    /// A latest-value watch may coalesce off and on. Remember uninterrupted opt-ins separately.
+    auto_continue_epochs: BTreeMap<ProviderId, u64>,
+    latest_auto_continue_epoch: u64,
+}
+
+impl Listeners {
+    fn track_continuation(&mut self, settings: &MachineSettings) {
+        let previous = std::mem::take(&mut self.auto_continue_epochs);
+        for policy in &settings.account_switching {
+            if policy.auto_continue {
+                let epoch = previous.get(&policy.provider).copied().unwrap_or_else(|| {
+                    self.latest_auto_continue_epoch += 1;
+                    self.latest_auto_continue_epoch
+                });
+                self.auto_continue_epochs
+                    .insert(policy.provider.clone(), epoch);
+            }
+        }
+    }
 }
 
 /// The provider members of the settings file, the only ones a change through
@@ -250,11 +272,8 @@ impl MachineSettingsFile {
             .await
             .map_err(MachineSettingsFileError::BackupFolder)?;
         }
-        self.write_change(|stored| {
-            apply_change(stored, change)?;
-            Ok(true)
-        })
-        .await
+        self.write_change(|stored| apply_change(stored, change))
+            .await
     }
 
     /// Keeps an explicit pick. When only effort was picked, the first launch
@@ -296,10 +315,9 @@ impl MachineSettingsFile {
                 return Ok(false);
             }
             if pick.effort.is_some() {
-                apply_change(stored, MachineSettingsChange::LastLeadModel(Some(pick)))?;
-            } else {
-                stored.pending_lead_session = None;
+                return apply_change(stored, MachineSettingsChange::LastLeadModel(Some(pick)));
             }
+            stored.pending_lead_session = None;
             Ok(true)
         })
         .await?;
@@ -386,9 +404,24 @@ impl MachineSettingsFile {
             return Ok(sender.subscribe());
         }
         let reading = self.read_from_disk(&mut repair).await?.reading;
+        let mut listeners = self.lock_listeners();
+        listeners.track_continuation(&reading.settings);
         let (sender, settings) = watch::channel(reading.settings);
-        self.lock_listeners().settings = Some(sender);
+        listeners.settings = Some(sender);
         Ok(settings)
+    }
+
+    /// The current uninterrupted opt-in since the settings watch opened, or none when off.
+    pub(crate) fn auto_continue_epoch(&self, provider: &ProviderId) -> Option<u64> {
+        self.lock_listeners()
+            .auto_continue_epochs
+            .get(provider)
+            .copied()
+    }
+
+    /// The newest opt-in already seen when an interruption arrives, before resolving its provider.
+    pub(crate) fn latest_auto_continue_epoch(&self) -> u64 {
+        self.lock_listeners().latest_auto_continue_epoch
     }
 
     async fn read_from_disk(
@@ -445,6 +478,10 @@ impl MachineSettingsFile {
         // A failed copy write can leave a stale opt-in beside a newer, disabled file.
         settings.settings.remote_control = false;
         settings.remote_approvals.disable();
+        for policy in &mut settings.settings.account_switching {
+            policy.enabled = false;
+            policy.auto_continue = false;
+        }
         if let RepairWrite::Failed { is_first } = self
             .write_repair(Some(&file_text), &settings, should_write_copy)
             .await
@@ -632,9 +669,13 @@ impl MachineSettingsFile {
     }
 
     fn announce(&self, reading: &MachineSettingsReading) {
-        let listeners = self.lock_listeners();
-        listeners.outlets.send(reading);
-        if let Some(sender) = &listeners.settings {
+        let sender = {
+            let mut listeners = self.lock_listeners();
+            listeners.track_continuation(&reading.settings);
+            listeners.outlets.send(reading);
+            listeners.settings.clone()
+        };
+        if let Some(sender) = sender {
             sender.send_if_modified(|current| {
                 if *current == reading.settings {
                     return false;
@@ -693,11 +734,11 @@ fn reading_of(
     }
 }
 
-// Apply the change to the latest file under its lock. Only `update_provider` writes provider rows.
+// Apply the change to the latest file under its lock. Return false to skip an unchanged write.
 fn apply_change(
     stored: &mut StoredMachineSettings,
     change: MachineSettingsChange,
-) -> Result<(), MachineSettingsFileError> {
+) -> Result<bool, MachineSettingsFileError> {
     let settings = &mut stored.settings;
     match change {
         MachineSettingsChange::UpdatesAutomatic(value) => settings.updates_automatic = value,
@@ -721,6 +762,20 @@ fn apply_change(
             settings.start_usage_windows_automatically = value;
         }
         MachineSettingsChange::WakeForWindowStart(value) => settings.wake_for_window_start = value,
+        MachineSettingsChange::AccountSwitching(policy) => {
+            let policies = &mut settings.account_switching;
+            if let Some(existing) = policies
+                .iter_mut()
+                .find(|row| row.provider == policy.provider)
+            {
+                if *existing == policy {
+                    return Ok(false);
+                }
+                *existing = policy;
+            } else {
+                policies.push(policy);
+            }
+        }
         MachineSettingsChange::LowerCreditModelDismissed(value) => {
             settings.lower_credit_model_dismissed = value;
         }
@@ -791,7 +846,7 @@ fn apply_change(
             }
         },
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
