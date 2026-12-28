@@ -1,15 +1,14 @@
-import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
-import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { useContext, useId, useMemo, useState, type ReactNode } from "react";
-import type {
-  ProviderSection,
-  ProviderUpdateRequest,
-} from "@ai-sidekicks/contracts/provider/settings";
+import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type {
   ProviderAccount,
   ProviderReadiness,
 } from "@ai-sidekicks/contracts/provider/account/record";
-import type { ProviderRow } from "@ai-sidekicks/contracts/provider/declaration";
+import type {
+  ProviderRow,
+  ProviderSettingControl,
+  ProviderActionProgress,
+} from "@ai-sidekicks/contracts/provider/declaration";
 import type { VoiceListTarget } from "@ai-sidekicks/contracts/voice";
 import type { Place } from "@ai-sidekicks/contracts/place";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
@@ -18,7 +17,7 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { Switch } from "#renderer/components/Switch/Switch.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { distributionRefusal } from "#renderer/lib/place.js";
-import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
 import { settingsSelection, voiceSettingsTarget } from "#renderer/routing/readers.js";
 import { agentListFeedFor } from "#renderer/services/daemon/agent-list.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
@@ -28,7 +27,10 @@ import { useOpenSessionStore } from "#renderer/store/session/hooks/useOpenSessio
 import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgentList.js";
 import { findSessionLead } from "#renderer/store/agents/list.js";
 import type { SettingsPageContext } from "#renderer/features/settings/types.js";
-import { useStoppedDistributions } from "#renderer/store/providers/hooks/useProviderSections.js";
+import {
+  ProviderSectionsContext,
+  useStoppedDistributions,
+} from "#renderer/store/providers/hooks/useProviderSections.js";
 import { PreferenceToggleRow } from "#renderer/features/settings/components/PreferenceToggleRow.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { SettingsRouteContext } from "#renderer/features/settings/hooks/useSettingsControlLanding.js";
@@ -62,11 +64,10 @@ export function ProviderCommands({
   readonly readiness: ProviderReadiness | undefined;
 }): ReactNode {
   const stopped = useStoppedDistributions();
-  const owner = useOwnerWindow();
+  const providers = useContext(ProviderSectionsContext);
+  const isCurrent = () => providers?.state.status === "served" && providers.isCurrent?.() !== false;
   const bridge = usePlatformBridge();
-  const [saving, setSaving] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [failure, setFailure] = useState<ExtendedRefusal>();
   const { name, provider, places } = section;
   const controls = sectionControls(section);
   const route = useContext(SettingsRouteContext);
@@ -100,34 +101,12 @@ export function ProviderCommands({
   ]);
   const first = places[0];
   const state = installationState(section);
-  async function save(request: ProviderUpdateRequest): Promise<void> {
-    setFailure(undefined);
-    setSaving(true);
-    const reply =
-      "enabled" in request &&
-      section.rows.some(
-        (row) => row.kind === "action" && row.isTerminalPlugin && row.id === request.rowId,
-      )
-        ? await callDaemon(bridge, "provider.terminalPlugin.update", {
-            provider,
-            ...(request.place === undefined ? {} : { place: request.place }),
-            enabled: request.enabled,
-          })
-        : await pendingSaves.setting(
-            callDaemon(bridge, "provider.update", request),
-            (reply) => reply.status === "served",
-            owner,
-          );
-    setSaving(false);
-    if (reply.status === "refused") setFailure(reply.refusal);
-  }
-  const actions = {
-    section,
-    saving,
-    save: (request: ProviderUpdateRequest) => {
-      void save(request);
-    },
-  };
+  const availability = useRowEdit({
+    bridge,
+    key: JSON.stringify(["availability", provider]),
+    saved: section.availableForNewSessions,
+    isCurrent,
+  });
   return (
     <>
       <div className="meridian-provider-command">
@@ -144,11 +123,14 @@ export function ProviderCommands({
               descriptionLines={controls.available.hint ? [controls.available.hint] : []}
               checked={section.availableForNewSessions}
               checkedByDefault
-              isPending={state !== "installed" || saving}
+              isPending={state !== "installed" || availability.pending}
               onCheckedChange={(availableForNewSessions) =>
-                void save({ provider, availableForNewSessions })
+                availability.submit(() =>
+                  callDaemon(bridge, "provider.update", { provider, availableForNewSessions }),
+                )
               }
             />
+            <WriteFailure edit={availability} disabled={state !== "installed"} />
           </div>
         </div>
         {showsCommands(section) && (
@@ -185,7 +167,12 @@ export function ProviderCommands({
                         {label} · {installationWords(reading.installation.state)}
                       </span>
                     ) : (
-                      <CommandRow section={section} reading={reading} isStopped={isStopped} />
+                      <CommandRow
+                        isCurrent={isCurrent}
+                        section={section}
+                        reading={reading}
+                        isStopped={isStopped}
+                      />
                     )}
                   </div>
                 );
@@ -214,7 +201,7 @@ export function ProviderCommands({
                 )}
               </div>
               <div className="meridian-provider-command__field">
-                <DeclaredSetting {...actions} row={row} />
+                <DeclaredSetting section={section} row={row} isCurrent={isCurrent} />
               </div>
             </div>
           ))}
@@ -243,14 +230,6 @@ export function ProviderCommands({
             />
           ))}
         </ProviderDisclosure>
-        {failure !== undefined && (
-          <InlineRefusal
-            code={failure.code}
-            attempt={failure}
-            isQuiet
-            detail={distributionRefusal(failure) ?? refusedActWords("save", failure)}
-          />
-        )}
         <ProviderDisclosure control={controls.rules}>
           <ProviderRules key={ruleSources} section={section} />
         </ProviderDisclosure>
@@ -260,152 +239,132 @@ export function ProviderCommands({
   );
 }
 
-interface SettingsActions {
+interface Declaration {
   readonly section: ProviderSection;
-  readonly saving: boolean;
-  readonly save: (request: ProviderUpdateRequest) => void;
+  readonly isCurrent: () => boolean;
+  readonly row: ProviderRow;
 }
 
-function DeclaredSetting(props: SettingsActions & { readonly row: ProviderRow }): ReactNode {
-  const { section, row, saving, save } = props;
-  const command = { provider: section.provider, rowId: row.id };
+function DeclaredSetting(props: Declaration): ReactNode {
+  const { row } = props;
   if (row.kind === "status") {
     return <span className="meridian-settings-page__aside">{row.text}</span>;
   }
   if (row.kind === "action") {
-    return row.places.map(({ place, isDone, progress }) => {
-      const request = { ...command, ...(place === undefined ? {} : { place }) };
-      return (
-        <div key={placeName(place)} className="meridian-settings-page__actions">
-          <PlaceSwitch
-            {...props}
-            row={row}
-            place={place}
-            checked={isDone}
-            disabled={progress.state === "running"}
-            onChange={(enabled) => save({ ...request, enabled })}
-          />
-          {progress.state === "running" && (
-            <>
-              <AnnouncedLine
-                element="span"
-                words={progress.isDoing ? row.words.doing : row.words.undoing}
-                politeness="polite"
-                isBusy
-              />
-              {progress.canStop && (
-                <button
-                  type="button"
-                  className="meridian-clickable-word"
-                  disabled={saving}
-                  onClick={() => save({ ...request, stop: true })}
-                >
-                  Cancel
-                </button>
-              )}
-            </>
-          )}
-          {progress.state === "failed" && (
-            <div>
-              <AnnouncedLine
-                element="span"
-                politeness="assertive"
-                words={`${progress.isDoing ? row.words.doFailed : row.words.undoFailed}: ${progress.reason}`}
-              />{" "}
-              <TryAgainButton
-                disabled={
-                  saving || placeReading(section, place)?.installation?.state !== "installed"
-                }
-                onPress={() => save({ ...request, enabled: progress.isDoing })}
-              />
-            </div>
-          )}
-        </div>
-      );
-    });
+    return row.places.map(({ place, isDone, progress }) => (
+      <PlaceSwitch
+        key={placeName(place)}
+        {...props}
+        place={place}
+        checked={isDone}
+        progress={progress}
+      />
+    ));
   }
-  const { control } = row;
-  switch (control.control) {
-    case "choice": {
-      const selected = control.options.find((option) => option.value === control.value);
-      const description = selected?.unavailableReason ?? selected?.line;
-      return (
-        <>
-          <select
-            className="meridian-form__input"
-            aria-label={row.label}
-            value={control.value ?? ""}
-            disabled={saving}
-            onChange={(event) => save({ ...command, value: event.target.value || null })}
-          >
-            {selected === undefined &&
-              (control.value !== null || control.noneLabel === undefined) && (
-                <option hidden disabled value={control.value ?? ""}>
-                  {control.value}
-                </option>
-              )}
-            {control.options.map((option) => (
-              <option
-                key={option.value}
-                value={option.value}
-                title={option.unavailableReason ?? option.line}
-                disabled={option.unavailableReason !== undefined}
-              >
-                {option.label}
-              </option>
-            ))}
-            {control.noneLabel !== undefined && <option value="">{control.noneLabel}</option>}
-          </select>
-          {description && <p className="meridian-settings-page__aside">{description}</p>}
-        </>
-      );
-    }
-    case "text":
-      return (
-        <input
-          key={control.value ?? ""}
+  if (row.control.control === "switch") {
+    return row.control.places.map(({ place, enabled }) => (
+      <PlaceSwitch key={placeName(place)} {...props} place={place} checked={enabled} />
+    ));
+  }
+  return <ValueField {...props} control={row.control} />;
+}
+
+function ValueField({
+  section,
+  row,
+  isCurrent,
+  control,
+}: Declaration & {
+  readonly control: Exclude<ProviderSettingControl, { control: "switch" }>;
+}): ReactNode {
+  const bridge = usePlatformBridge();
+  const { provider } = section;
+  const edit = useRowEdit({
+    bridge,
+    isCurrent,
+    key: JSON.stringify(["declared", provider, row.id, control.control]),
+    saved: control.value,
+  });
+  const save = (value: string | null) => {
+    if (value === control.value) edit.clear();
+    else
+      edit.submit(() => callDaemon(bridge, "provider.update", { provider, rowId: row.id, value }));
+  };
+  if (control.control === "choice") {
+    const selected = control.options.find((option) => option.value === control.value);
+    const description = selected?.unavailableReason ?? selected?.line;
+    return (
+      <>
+        <select
           className="meridian-form__input"
           aria-label={row.label}
-          type="text"
-          defaultValue={control.value ?? ""}
-          disabled={saving}
-          onBlur={(event) => {
-            const value = event.target.value || null;
-            if (value !== control.value) save({ ...command, value });
-          }}
-        />
-      );
-    case "switch":
-      return control.places.map(({ place, enabled }) => (
-        <PlaceSwitch
-          key={placeName(place)}
-          {...props}
-          row={row}
-          place={place}
-          checked={enabled}
-          disabled={false}
-          onChange={(value) =>
-            save({ ...command, ...(place === undefined ? {} : { place }), value })
-          }
-        />
-      ));
+          value={control.value ?? ""}
+          disabled={edit.pending}
+          onChange={(event) => save(event.target.value || null)}
+        >
+          {selected === undefined &&
+            (control.value !== null || control.noneLabel === undefined) && (
+              <option hidden disabled value={control.value ?? ""}>
+                {control.value}
+              </option>
+            )}
+          {control.options.map((option) => (
+            <option
+              key={option.value}
+              value={option.value}
+              title={option.unavailableReason ?? option.line}
+              disabled={option.unavailableReason !== undefined}
+            >
+              {option.label}
+            </option>
+          ))}
+          {control.noneLabel !== undefined && <option value="">{control.noneLabel}</option>}
+        </select>
+        {description && <p className="meridian-settings-page__aside">{description}</p>}
+        <WriteFailure edit={edit} />
+      </>
+    );
   }
+  return (
+    <>
+      <input
+        className="meridian-form__input"
+        aria-label={row.label}
+        type="text"
+        value={edit.draft ?? control.value ?? ""}
+        disabled={edit.pending}
+        onChange={(event) => edit.setDraft(event.currentTarget.value)}
+        onBlur={() => {
+          if (edit.draft !== undefined) save(edit.draft || null);
+        }}
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) return;
+          if (event.key === "Escape" && edit.draft !== undefined) {
+            event.preventDefault();
+            event.stopPropagation();
+            edit.clear();
+          } else if (event.key === "Enter") {
+            event.preventDefault();
+            event.currentTarget.blur();
+          }
+        }}
+      />
+      <WriteFailure edit={edit} />
+    </>
+  );
 }
 
 function PlaceSwitch({
   section,
-  saving,
+  isCurrent,
   place,
   row,
   checked,
-  disabled,
-  onChange,
-}: SettingsActions & {
+  progress,
+}: Declaration & {
   readonly place: Place | undefined;
-  readonly row: ProviderRow;
   readonly checked: boolean;
-  readonly disabled: boolean;
-  readonly onChange: (enabled: boolean) => void;
+  readonly progress?: ProviderActionProgress;
 }): ReactNode {
   const switchId = useId();
   const label = placeName(place);
@@ -416,7 +375,28 @@ function PlaceSwitch({
     ? undefined
     : installationWords(reading?.isChecking ? "checking" : installation?.state);
   const reasonId = useId();
-  return (
+  const bridge = usePlatformBridge();
+  const { provider } = section;
+  const target = { provider, ...(place === undefined ? {} : { place }) };
+  const request = { ...target, rowId: row.id };
+  const edit = useRowEdit({
+    bridge,
+    isCurrent,
+    key: JSON.stringify(["declared", provider, row.id, row.kind, place]),
+    saved: row.kind === "action" ? [checked, row.isTerminalPlugin, progress] : checked,
+  });
+  const change = (enabled: boolean) => {
+    if (row.kind !== "action") {
+      edit.submit(() => callDaemon(bridge, "provider.update", { ...request, value: enabled }));
+    } else if (row.isTerminalPlugin) {
+      edit.submit(() =>
+        callDaemon(bridge, "provider.terminalPlugin.update", { ...target, enabled }),
+      );
+    } else {
+      edit.submit(() => callDaemon(bridge, "provider.update", { ...request, enabled }));
+    }
+  };
+  const toggle = (
     <div
       className="meridian-provider-command__switch"
       tabIndex={-1}
@@ -435,9 +415,77 @@ function PlaceSwitch({
         id={switchId}
         aria-describedby={why === undefined ? undefined : reasonId}
         checked={checked}
-        disabled={!canToggle || disabled || saving}
-        onCheckedChange={onChange}
+        disabled={!canToggle || progress?.state === "running" || edit.pending}
+        onCheckedChange={change}
       />
     </div>
+  );
+  return (
+    <>
+      {row.kind !== "action" ? (
+        toggle
+      ) : (
+        <div className="meridian-settings-page__actions">
+          {toggle}
+          {progress?.state === "running" && (
+            <>
+              <AnnouncedLine
+                element="span"
+                words={progress.isDoing ? row.words.doing : row.words.undoing}
+                politeness="polite"
+                isBusy
+              />
+              {progress.canStop && (
+                <button
+                  type="button"
+                  className="meridian-clickable-word"
+                  disabled={edit.pending}
+                  onClick={() =>
+                    edit.submit(() =>
+                      callDaemon(bridge, "provider.update", { ...request, stop: true }),
+                    )
+                  }
+                >
+                  Cancel
+                </button>
+              )}
+            </>
+          )}
+          {progress?.state === "failed" && !edit.refusal && (
+            <div>
+              <AnnouncedLine
+                element="span"
+                politeness="assertive"
+                words={`${progress.isDoing ? row.words.doFailed : row.words.undoFailed}: ${progress.reason}`}
+              />{" "}
+              <TryAgainButton
+                disabled={edit.pending || !canToggle}
+                onPress={() => change(progress.isDoing)}
+              />
+            </div>
+          )}
+        </div>
+      )}
+      <WriteFailure edit={edit} disabled={!canToggle || progress?.state === "running"} />
+    </>
+  );
+}
+
+function WriteFailure({
+  edit,
+  disabled,
+}: {
+  readonly edit: ReturnType<typeof useRowEdit>;
+  readonly disabled?: boolean;
+}): ReactNode {
+  const failure = edit.refusal;
+  if (!failure) return null;
+  return (
+    <InlineRefusal
+      code={failure.code}
+      attempt={failure}
+      detail={distributionRefusal(failure) ?? refusedActWords("save", failure)}
+      onTryAgain={disabled ? undefined : edit.retry}
+    />
   );
 }

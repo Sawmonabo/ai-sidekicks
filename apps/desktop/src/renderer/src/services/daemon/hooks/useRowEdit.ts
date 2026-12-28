@@ -1,23 +1,29 @@
-import { useState, useSyncExternalStore } from "react";
+import { deepEqual } from "@ai-sidekicks/contracts/schema-check";
+import { useLayoutEffect, useState, useSyncExternalStore } from "react";
 
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { Emitter } from "#renderer/lib/emitter.js";
+import { refuse } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { BridgeFeeds } from "../bridge-feeds.js";
 import type { DaemonReply } from "../reply.js";
 
-/** A setting keeps its last refused write across visits. Other actions belong to their mount. */
+/** A setting keeps its unfinished edit across visits. Other actions belong to their mount. */
 export function useRowEdit(setting?: {
   readonly bridge: PlatformBridge;
   readonly key: string;
+  /** The whole value this write replaces, from the owning feed. */
+  readonly saved: unknown;
   readonly isCurrent?: () => boolean;
   readonly onAccepted?: () => void;
 }): {
   readonly pending: boolean;
   readonly refusal: ExtendedRefusal | undefined;
   readonly retry: (() => void) | undefined;
+  readonly draft: string | undefined;
+  readonly setDraft: (value: string) => void;
   readonly clear: () => void;
   readonly submit: <T>(send: Send<T>, accepted?: (value: T) => void) => void;
 } {
@@ -25,31 +31,56 @@ export function useRowEdit(setting?: {
   const [local] = useState(() => new RowEdits());
   const edits = setting ? settings.feedFor(setting.bridge) : local;
   const key = setting?.key ?? "";
+  const saved = setting?.saved;
+  const signal = setting?.bridge.transportReconnect;
+  const connection = signal?.connection;
   const read = () => edits.read(key);
   const state = useSyncExternalStore(edits.subscribe, read, read);
+  const held = state === "pending" ? undefined : state;
+  // A fresh delivery of the same value can keep a retry. A new value retires it,
+  // even if the refusal came back after the delivery or while this page was away.
+  const stale = held !== undefined && !deepEqual(held.saved, saved);
+  const isCurrent = setting?.isCurrent;
+  useLayoutEffect(() => {
+    if (stale && isCurrent?.() !== false) edits.clear(key, held);
+  }, [edits, key, held, stale, isCurrent]);
   const submit = <T>(send: Send<T>, accepted?: (value: T) => void): void => {
-    if (setting?.isCurrent?.() === false) return;
-    void edits.submit(key, send, accepted ?? setting?.onAccepted, setting ? owner : undefined);
+    if (setting && (read() !== state || stale)) return;
+    const current =
+      signal?.connection === connection &&
+      signal?.reachability !== "unreachable" &&
+      isCurrent?.() !== false;
+    void edits.submit(
+      key,
+      send,
+      accepted ?? setting?.onAccepted,
+      setting && { owner, saved, current },
+    );
   };
-  const failure = state === "pending" ? undefined : state;
+  const edit = stale ? undefined : held;
+  const failure = edit && "refusal" in edit ? edit : undefined;
   const retry = failure?.send;
   return {
     pending: state === "pending",
     refusal: failure?.refusal,
-    clear: () => edits.clear(key, state),
+    draft: edit && "draft" in edit ? edit.draft : undefined,
+    setDraft: (draft) => edits.begin(key, { draft, saved }),
+    clear: () => edits.clear(key, held),
     submit,
-    retry:
-      retry &&
-      (() => {
-        if (read() === failure) submit(retry);
-      }),
+    retry: retry && (() => submit(retry)),
   };
 }
 
 type Send<T> = () => Promise<DaemonReply<T>>;
-type Edit = "pending" | { readonly refusal: ExtendedRefusal; readonly send?: Send<unknown> };
+type Draft = { readonly saved: unknown; readonly draft: string };
+type Failure = {
+  readonly saved: unknown;
+  readonly refusal: ExtendedRefusal;
+  readonly send?: Send<unknown>;
+};
+type Edit = "pending" | Draft | Failure;
 
-/** Only unsettled or refused rows need storage. The owning feed supplies committed values. */
+/** Only unfinished rows need storage. The owning feed supplies committed values. */
 class RowEdits {
   readonly #rows = new Map<string, Edit>();
   readonly #changes = new Emitter<void>("row edit");
@@ -68,30 +99,52 @@ class RowEdits {
     return this.#rows.get(key);
   }
 
-  clear(key: string, edit: Edit | undefined): void {
-    if (edit && edit !== "pending" && this.read(key) === edit) {
+  clear(key: string, edit: Draft | Failure | undefined): void {
+    if (edit && this.read(key) === edit) {
       this.#rows.delete(key);
       this.#changes.emit();
     }
+  }
+
+  begin(key: string, edit: Draft | "pending"): boolean {
+    if (this.#lifetime?.aborted || this.read(key) === "pending") return false;
+    this.#lifetime?.addEventListener("abort", this.#discard, { once: true });
+    this.#rows.set(key, edit);
+    this.#changes.emit();
+    return true;
   }
 
   async submit<T>(
     key: string,
     send: Send<T>,
     accepted: ((value: T) => void) | undefined,
-    owner: Window | undefined,
+    setting: { owner: Window; saved: unknown; current: boolean } | undefined,
   ): Promise<void> {
-    if (this.#lifetime?.aborted || this.read(key) === "pending") return;
-    this.#lifetime?.addEventListener("abort", this.#discard, { once: true });
-    this.#rows.set(key, "pending");
-    this.#changes.emit();
-    const reply = await (owner
-      ? pendingSaves.setting(send(), (reply) => reply.status === "served", owner)
-      : send());
+    if (!this.begin(key, "pending")) return;
+    // Blur can happen as the list goes stale. Keep the attempt and refuse a
+    // waiting close, without sending it against an unconfirmed value.
+    const write: Promise<DaemonReply<T>> =
+      setting && !setting.current
+        ? Promise.resolve({
+            status: "refused",
+            refusal: refuse(
+              "settings",
+              "setting-not-current",
+              "Couldn't save while Settings was refreshing.",
+            ),
+          })
+        : send();
+    const reply = await (setting
+      ? pendingSaves.setting(write, (reply) => reply.status === "served", setting.owner)
+      : write);
     if (this.#lifetime?.aborted) return;
     if (reply.status === "refused") {
       // Keep the request only. A retry belongs to the window pressing it.
-      this.#rows.set(key, { refusal: reply.refusal, ...(owner && { send }) });
+      this.#rows.set(key, {
+        saved: setting?.saved,
+        refusal: reply.refusal,
+        ...(setting && { send }),
+      });
     } else {
       this.#rows.delete(key);
     }

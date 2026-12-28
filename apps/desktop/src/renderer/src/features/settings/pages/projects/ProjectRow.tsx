@@ -41,11 +41,13 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
   const environment = useRowEdit({
     bridge,
     key: JSON.stringify(["environment", projectId, repoMountId]),
+    saved: project.environmentRows,
     isCurrent: props.isCurrent,
   });
   const branch = useRowEdit({
     bridge,
     key: JSON.stringify(["branch", projectId, repoMountId]),
+    saved: project.branchPattern,
     isCurrent: props.isCurrent,
   });
   const row = projectControls(project);

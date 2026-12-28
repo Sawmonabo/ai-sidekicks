@@ -1,4 +1,3 @@
-import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { useMemo, useState, type ReactNode } from "react";
@@ -28,7 +27,9 @@ export function CommandRow({
   section,
   reading,
   isStopped,
+  isCurrent,
 }: {
+  readonly isCurrent: () => boolean;
   readonly section: ProviderSection;
   readonly reading: ProviderPlaceReading;
   readonly isStopped: boolean;
@@ -54,12 +55,14 @@ export function CommandRow({
   const install = useInstallation(providerInstalls, request);
   const update = useInstallation(providerUpdates, request);
   const key = JSON.stringify(["provider.update", provider, place]);
-  const pathEdit = useRowEdit({ bridge, key, onAccepted: clearInterruptions });
-  const { value: draft, publish: setDraft } = useSubjectScopedState<string | undefined>(
+  const pathEdit = useRowEdit({
     bridge,
     key,
-    () => undefined,
-  );
+    saved: commandPath,
+    isCurrent,
+    onAccepted: clearInterruptions,
+  });
+  const { draft } = pathEdit;
   const [operation, setOperation] = useState<Operation>();
   const [failure, setFailure] = useState<{ action: string; refusal: ExtendedRefusal }>();
   const [confirmed, setConfirmed] = useState(false);
@@ -79,7 +82,6 @@ export function CommandRow({
   function savePath(): void {
     if (isBusy || !changed) return;
     const next = value.trim() === "" ? null : value;
-    setDraft(undefined);
     setConfirmed(false);
     setFailure(undefined);
     pathEdit.submit(() => callDaemon(bridge, "provider.update", { ...request, commandPath: next }));
@@ -157,14 +159,13 @@ export function CommandRow({
       spellCheck={false}
       disabled={isBusy}
       onChange={(event) => {
-        pathEdit.clear();
-        setDraft(event.target.value);
+        pathEdit.setDraft(event.target.value);
         setFailure(undefined);
         setConfirmed(false);
       }}
       onBlur={() => {
         if (changed) savePath();
-        else setDraft(undefined);
+        else if (draft !== undefined) pathEdit.clear();
       }}
       onKeyDown={(event) => {
         if (event.nativeEvent.isComposing) return;
@@ -175,7 +176,7 @@ export function CommandRow({
         if (event.key === "Escape" && draft !== undefined) {
           event.stopPropagation();
           event.preventDefault();
-          setDraft(undefined);
+          pathEdit.clear();
           setFailure(undefined);
         }
       }}

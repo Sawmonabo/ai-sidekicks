@@ -85,7 +85,11 @@ export function CloneFolder(props: {
         )}
       />
       {failure === undefined ? null : (
-        <FolderFailure failure={failure} retry={failure === failedRead ? retry : undefined} />
+        <FolderFailure
+          isQuiet
+          failure={failure}
+          retry={failure === failedRead ? retry : undefined}
+        />
       )}
     </>
   );
@@ -95,7 +99,9 @@ export function CloneFolder(props: {
 export function FolderFailure({
   failure,
   retry,
+  isQuiet,
 }: {
+  readonly isQuiet?: boolean;
   readonly failure: ExtendedRefusal;
   readonly retry?: (() => void) | undefined;
 }): ReactNode {
@@ -104,7 +110,7 @@ export function FolderFailure({
       <InlineRefusal
         code={failure.code}
         detail={distributionRefusal(failure) ?? failure.detail}
-        isQuiet
+        isQuiet={isQuiet}
         onTryAgain={retry}
         attempt={failure}
       />

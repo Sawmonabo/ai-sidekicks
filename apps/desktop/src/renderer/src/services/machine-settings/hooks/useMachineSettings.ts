@@ -112,7 +112,15 @@ function useBinding(
       void acquire()?.choose(member, value, ownerWindow);
     },
     retry: (member) => {
-      void acquire()?.retry(member, ownerWindow);
+      const failure = snapshot.refusalByMember.get(member);
+      if (
+        failure &&
+        store &&
+        store === acquire() &&
+        store.snapshot().refusalByMember.get(member) === failure
+      ) {
+        void store.retry(member, ownerWindow);
+      }
     },
     readAgain: () => {
       acquire()?.readAgain();

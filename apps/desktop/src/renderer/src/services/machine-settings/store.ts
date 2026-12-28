@@ -1,6 +1,7 @@
 // The store that folds the service's answers about the machine's settings file into a
 // snapshot; `holder.ts` owns its lifetime.
 
+import { deepEqual } from "@ai-sidekicks/contracts/schema-check";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import {
   MACHINE_WAKE_HELPER_CLEANUP_FAILED_CODE,
@@ -39,6 +40,13 @@ import {
  * a newer write's answer or a feed delivery is stale whichever member it was about.
  */
 const ANSWER_KEY = "answer";
+
+/** These Settings controls replace the entire saved value, including every environment row. */
+const PROJECT_SETTINGS: readonly MachineSettingsMember[] = [
+  "environmentRows",
+  "branchNamePattern",
+  "cloneFolder",
+];
 
 /** The subsystem a refused settings write names as its author. */
 const MACHINE_SETTINGS_WRITE_ORIGIN = "machine-settings-write";
@@ -93,6 +101,7 @@ export class MachineSettingsStore implements ReadTriggerTarget {
   #snapshot: MachineSettingsSnapshot = NOTHING_CHOSEN;
   #unsubscribe: Unsubscribe | undefined;
   #disposed = false;
+  #readingCurrent: (() => boolean) | undefined;
   /**
    * Whether a write's answer may still install; a later write or a feed delivery supersedes
    * it. Separate from the terminal disposed flag.
@@ -128,7 +137,17 @@ export class MachineSettingsStore implements ReadTriggerTarget {
     this.#unsubscribe = openReopeningSubscription({
       signal: this.#transportReconnect,
       subject: MACHINE_SETTINGS_STREAM,
-      open: (deliver, onEnded) => this.#machineSettings.subscribe(deliver, onEnded),
+      open: (deliver, onEnded, isCurrent) => {
+        return this.#machineSettings.subscribe((reading) => {
+          if (!isCurrent()) return;
+          const connection = this.#transportReconnect.connection;
+          this.#readingCurrent = () =>
+            isCurrent() &&
+            connection === this.#transportReconnect.connection &&
+            this.#transportReconnect.reachability !== "unreachable";
+          deliver(reading);
+        }, onEnded);
+      },
       onFrame: (reading: MachineSettingsReading) => {
         this.#install(reading);
       },
@@ -205,9 +224,14 @@ export class MachineSettingsStore implements ReadTriggerTarget {
       this.readAgain();
       return;
     }
-    if (change !== undefined) {
-      await this.#write(member, change, owner);
+    if (change === undefined) return;
+    if (PROJECT_SETTINGS.includes(member) && !this.#readingCurrent?.()) {
+      // Keep the refusal until the new stream confirms the value. A read
+      // never replays a write by itself.
+      this.readAgain();
+      return;
     }
+    await this.#write(member, change, owner);
   }
 
   async #write(
@@ -222,9 +246,12 @@ export class MachineSettingsStore implements ReadTriggerTarget {
     )
       return;
     const answer = this.#answers.supersedeAndClaim(this, ANSWER_KEY);
-    // A later successful enable in another window retires both install and cleanup retries.
-    const wakeAttempt =
-      member === "wakeForWindowStart" ? this.#answers.supersedeAndClaim(this, member) : undefined;
+    const projectSetting = PROJECT_SETTINGS.includes(member);
+    // A later edit or a newer saved value supersedes a delayed refusal.
+    const attempt =
+      member === "wakeForWindowStart" || projectSetting
+        ? this.#answers.supersedeAndClaim(this, member)
+        : undefined;
     this.#writesInFlight.set(member, (this.#writesInFlight.get(member) ?? 0) + 1);
     this.#refusedChanges.delete(member);
     this.#publish({
@@ -235,7 +262,11 @@ export class MachineSettingsStore implements ReadTriggerTarget {
     let written: MachineSettings | undefined;
     let refusal: MachineSettingsWriteRefusal | undefined;
     try {
-      written = await pendingSaves.writing(this.#machineSettings.write(change), undefined, owner);
+      const write =
+        projectSetting && !this.#readingCurrent?.()
+          ? Promise.reject(new Error(NOT_ANSWERING_MESSAGE))
+          : this.#machineSettings.write(change);
+      written = await pendingSaves.writing(write, undefined, owner);
     } catch (error) {
       const failure = normalizeWireRejection(
         MACHINE_SETTINGS_WRITE_ORIGIN,
@@ -261,7 +292,8 @@ export class MachineSettingsStore implements ReadTriggerTarget {
     if (
       !this.#disposed &&
       refusal?.code === MACHINE_WAKE_HELPER_CLEANUP_FAILED_CODE &&
-      wakeAttempt?.isCurrent &&
+      member === "wakeForWindowStart" &&
+      attempt?.isCurrent &&
       (await this.#wakeEnabledAfterCleanup())
     ) {
       refusal = undefined;
@@ -273,11 +305,11 @@ export class MachineSettingsStore implements ReadTriggerTarget {
     const reading =
       written !== undefined && answer.isCurrent ? { settings: written } : this.#snapshot.reading;
     answer.release();
-    if (wakeAttempt !== undefined && !wakeAttempt.isCurrent) {
+    if (attempt !== undefined && !attempt.isCurrent) {
       this.#publish({ ...this.#snapshot, pendingMembers: this.#pendingMembers() });
       return;
     }
-    wakeAttempt?.release();
+    attempt?.release();
     if (refusal !== undefined) {
       this.#refusedChanges.set(member, change);
     }
@@ -357,6 +389,21 @@ export class MachineSettingsStore implements ReadTriggerTarget {
   }
 
   #publish(next: MachineSettingsSnapshot): void {
+    let refusals: Map<MachineSettingsMember, MachineSettingsWriteRefusal> | undefined;
+    const retire = (member: MachineSettingsMember): void => {
+      this.#answers.supersede(this, member);
+      if (this.#refusedChanges.delete(member)) {
+        refusals ??= new Map(next.refusalByMember);
+        refusals.delete(member);
+      }
+    };
+    // Both a feed delivery and another write's answer replace the entire file.
+    if (next.reading !== this.#snapshot.reading) {
+      for (const member of PROJECT_SETTINGS) {
+        if (!deepEqual(next.reading?.settings[member], this.#snapshot.reading?.settings[member]))
+          retire(member);
+      }
+    }
     if (
       next.reading?.settings.wakeForWindowStart &&
       (!this.#snapshot.reading?.settings.wakeForWindowStart ||
@@ -364,14 +411,9 @@ export class MachineSettingsStore implements ReadTriggerTarget {
           next.refusalByMember.get("wakeForWindowStart")?.code ===
             MACHINE_WAKE_HELPER_CLEANUP_FAILED_CODE))
     ) {
-      this.#answers.supersede(this, "wakeForWindowStart");
-      this.#refusedChanges.delete("wakeForWindowStart");
-      const refusalByMember = new Map(next.refusalByMember);
-      refusalByMember.delete("wakeForWindowStart");
-      this.#snapshot = { ...next, refusalByMember };
-    } else {
-      this.#snapshot = next;
+      retire("wakeForWindowStart");
     }
+    this.#snapshot = refusals ? { ...next, refusalByMember: refusals } : next;
     this.#changes.emit();
   }
 }
