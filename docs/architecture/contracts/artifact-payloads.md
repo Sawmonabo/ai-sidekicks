@@ -5,14 +5,10 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 ## Plan-011 — Artifacts Files And Attachments
 
 ```ts
-// --- ArtifactManifest: the persisted manifest record — the OCI-inspired envelope (Spec-012
-//     §Interfaces And Contracts) plus the daemon-persisted `metadata` field (not in the spec envelope).
-//     Defined once here (the `ArtifactManifest` shape Plan-011 Task 1 mints in
-//     crates/sidekicks-contracts/src/artifacts/); ArtifactPublish returns it (Spec-012 §Interfaces And Contracts),
-//     ArtifactRead returns it plus a payload handle/inline (same spec section). 1:1 with the
-//     `artifact_manifests` row's wire-shareable fields; the row's grouping keys (a chat file's path and
-//     version number, a plan's record id) reach the wire on the list entry and the read facts instead.
-//     No manifest row is ever updated, so a manifest carries no state. ---
+// ArtifactPublish and ArtifactRead return the manifest defined in
+// crates/sidekicks-contracts/src/artifacts/. Its id, stored content and write time stay
+// fixed. The list and read facts describe the version and its place in the file history.
+// A session purge can transfer a shared file's ownership to another holder.
 
 // artifactType discriminator (Spec-012 §Interfaces And Contracts) — the five Spec-012 §Required
 // Behavior families (file, diff, summary, log, design) plus workflowOutput, the Spec-015 §Output
@@ -22,7 +18,7 @@ type ArtifactType = "file" | "diff" | "summary" | "log" | "design" | "workflowOu
 
 interface ArtifactManifest {
   id: ArtifactId;
-  sessionId: SessionId;
+  sessionId: SessionId; // current owner, which can differ from the viewing session
   runId?: RunId;
   createdBy?: string; // = SQLite `created_by` — the device the publishing request came from; absent when the daemon itself produced the artifact
   artifactType: ArtifactType; // discriminator — Spec-012 §Interfaces And Contracts (D-011-3: file|diff|summary|log|design|workflow_output)
@@ -56,15 +52,15 @@ interface ArtifactPublishResponse {
   manifest: ArtifactManifest; // embedded manifest metadata (Spec-012 §Interfaces And Contracts); manifest.id is the artifact id, manifest.digest the content hash — no resolvable-URL indirection (D-011-2)
 }
 
-// ArtifactRead — Spec-012 §Interfaces And Contracts: "must return manifest plus retrievable payload handle or inline content."
-// A chat's file is versioned: each write to the same path is a new version, its own manifest, kept with
-// the time it was written. `artifactId` names any version of the file, and `version` picks among the
-// file's versions, the newest when absent; on any other artifact the only version is 1. A picture's natural
-// size and a PDF's first page and page count are read with the manifest, for the quick look, so a reader
-// reserves a picture's place and draws a PDF's first page before any payload arrives.
+// To open a chat file, any version's id identifies its managed mount and path.
+// The read resolves a version within that group. Other artifacts have only version 1.
+// The viewer uses the picture dimensions and PDF preview facts before loading the original.
 interface ArtifactReadRequest {
   artifactId: ArtifactId;
-  version?: number; // counted from 1, oldest first; absent reads the newest
+  version?: number; // oldest is 1, omitted for the newest when opening a file
+  // A download supplies the viewing session on every read. It must also supply
+  // the displayed manifest.id and versionNumber as artifactId and version.
+  exportSessionId?: SessionId;
   // How much of the payload the read returns, one member so a window cannot sit beside a read that
   // declines the bytes:
   // - none: the handle only.
@@ -90,6 +86,7 @@ type ArtifactReadResponse =
     });
 interface ArtifactReadFacts {
   manifest: ArtifactManifest; // the version in view's own manifest, the same envelope ArtifactPublish embeds (Spec-012 §Interfaces And Contracts); its createdAt is when that version was written
+  workspacePath?: string; // relative to the managed chat folder
   versionNumber: number; // the version in view, counted from 1 and never above versionCount
   versionCount: number; // how many versions exist, which the file pane's stepper reads
   naturalSize?: { width: number; height: number }; // a picture only, in pixels, read from its header at ingest with its EXIF orientation applied, so it is the size the picture is drawn at
@@ -98,7 +95,7 @@ interface ArtifactReadFacts {
 
 // ArtifactList — the session's artifacts: every plan the agent finished and, on a chat session, every
 // file and folder of the chat folder it holds, whichever holder wrote them, each listed once; a file
-// entry's `manifest.sessionId` names the chat that recorded that version, which can differ from the
+// entry's `manifest.sessionId` names the current owner of that version, which can differ from the
 // session asked about. The inspector's `Artifacts` section and a chat's
 // files-written row both read it, and the section's count is the number of entries listed. A plan's
 // state word is its plan record's (the `plans` projection, moved only by the `plan.*` events), joined by
@@ -125,7 +122,7 @@ interface ArtifactListResponse {
   artifacts: ArtifactListEntry[];
 }
 
-// Save the resolved manifest even when a newer version has arrived.
+// The native save dialog grants a destination for the selected original.
 interface ArtifactExportRequest {
   sessionId: SessionId; // the viewing session, which can hold a shared chat folder
   artifactId: ArtifactId; // the selected original's manifest.id, including for a PDF
@@ -236,11 +233,15 @@ interface ArtifactIngestCompleteResponse {
 //     wired to deliver an attachment over an untyped arm. ---
 ```
 
-> **The artifact manifest envelope.** The ArtifactPublish/ArtifactRead pair composes a single named `ArtifactManifest` envelope ([Spec-012 §Interfaces And Contracts](../../specs/012-artifacts-files-and-attachments.md#interfaces-and-contracts)) instead of inlining and duplicating the fields — this is the `ArtifactManifest` shape Plan-011 Task 1 mints. `ArtifactPublishResponse` embeds `manifest: ArtifactManifest` per [Spec-012 §Interfaces And Contracts](../../specs/012-artifacts-files-and-attachments.md#interfaces-and-contracts) ("must return artifact id **and manifest metadata**"): the `ArtifactRead` clause grants handle/inline latitude to the **payload** on _Read_ only, never to the manifest, so both responses return the manifest metadata inline (D-011-2). `ArtifactReadResponse` is `manifest` + `payloadHandle?`/`payload?` ([Spec-012 §Interfaces And Contracts](../../specs/012-artifacts-files-and-attachments.md#interfaces-and-contracts)). The wire envelope mirrors the `artifact_manifests` row in [Local SQLite Schema](../schemas/local-sqlite-schema.md) 1:1: `digest`/`size` are **required** on the wire because a content-addressed manifest always carries both (I-011-1), and the at-rest `content_hash`/`size_bytes` columns are correspondingly **`NOT NULL`** — each producer (ArtifactIngest, ArtifactPublish) computes the SHA-256 + byte length from its own payload and inserts its manifest with both columns set in the same transaction as the payload-ref, and ArtifactIngest and ArtifactPublish are independent producers (the `artifactId` `ArtifactIngestCompleteResponse` returns resolves from the ingest-written manifest, not a later publish), so there is no payload-less manifest to reconcile (D-011-1). Producer inputs are closed too (D-011-2): `size`/`digest` stay server-derived from `payload`, and the file name rides in `metadata`. An artifact is never changed in place.
+> **The artifact manifest envelope.** The ArtifactPublish/ArtifactRead pair composes a single named `ArtifactManifest` envelope ([Spec-012 §Interfaces And Contracts](../../specs/012-artifacts-files-and-attachments.md#interfaces-and-contracts)) instead of inlining and duplicating the fields — this is the `ArtifactManifest` shape Plan-011 Task 1 mints. `ArtifactPublishResponse` embeds `manifest: ArtifactManifest` per [Spec-012 §Interfaces And Contracts](../../specs/012-artifacts-files-and-attachments.md#interfaces-and-contracts) ("must return artifact id **and manifest metadata**"): the `ArtifactRead` clause grants handle/inline latitude to the **payload** on _Read_ only, never to the manifest, so both responses return the manifest metadata inline (D-011-2). `ArtifactReadResponse` is `manifest` + `payloadHandle?`/`payload?` ([Spec-012 §Interfaces And Contracts](../../specs/012-artifacts-files-and-attachments.md#interfaces-and-contracts)). The wire envelope mirrors the `artifact_manifests` row in [Local SQLite Schema](../schemas/local-sqlite-schema.md) 1:1: `digest`/`size` are **required** on the wire because a content-addressed manifest always carries both (I-011-1), and the at-rest `content_hash`/`size_bytes` columns are correspondingly **`NOT NULL`** — each producer (ArtifactIngest, ArtifactPublish) computes the SHA-256 + byte length from its own payload and inserts its manifest with both columns set in the same transaction as the payload-ref, and ArtifactIngest and ArtifactPublish are independent producers (the `artifactId` `ArtifactIngestCompleteResponse` returns resolves from the ingest-written manifest, not a later publish), so there is no payload-less manifest to reconcile (D-011-1). Producer inputs are closed too (D-011-2): `size`/`digest` stay server-derived from `payload`, and the file name rides in `metadata`. The stored bytes, digest and size stay fixed if a purge reassigns a shared version to another session.
 
 **Plan artifacts and a chat's files.** Two console surfaces are projections of this manifest space and add no store of their own. **A finished plan** is written by the daemon as an artifact of its session in the existing summary family the moment the plan turn ends, keyed by its own stable id and carrying the plan's text as the agent wrote it; its manifest is written once and never changed; the plan's word — waiting, accepted, handed on, open — is the plan record's, which the list joins by the manifest's plan id, and a fresh session lists its seed plan, written there over the same bytes, as accepted; the plan reader renders the STORED text and never the provider's own plan file. The artifact survives a restart and is listed on the person's other devices, which is the whole reason the plan is an artifact rather than a rendering of a held request.
 
-**A chat session's files** share a version history across sessions that hold the same managed mount. Each path has its own sequence of manifests numbered from 1. A write with different bytes or a change between a file and a folder adds a manifest. Earlier versions remain available for the file pane to show and compare with their predecessors. Chat comparisons use only these saved versions. A folder manifest has media type `inode/directory` and an empty payload.
+**A chat session's files** share a version history across sessions that hold the same managed mount. Each path has its own sequence of manifests numbered from 1. Each verified file tool write adds a manifest, even for identical bytes. A watch report adds a manifest only for a new path, changed bytes or a switch between file and folder. After downtime the service can capture only the final state of each path. Earlier versions remain available for the file pane to show and compare with their predecessors. Chat comparisons use only these saved versions. A folder manifest has media type `inode/directory` and an empty payload.
+
+**Saving a copy.** A linked device calls `artifact.read` with `exportSessionId`. The service checks that the viewing session owns the selected original or holds its chat folder. An omitted version, an id that only names another version of the group, or loss of access returns `artifact.notFound`. Folders, generated PDF page images and staged pictures still open to covering cannot be exported. A PDF saves as the full original.
+
+The client checks the displayed manifest id, owner, digest, size and version on every range, starting at offset zero. Each range must contain the requested bytes up to the end, including an empty byte array for an empty file. After writing the last bytes, the client checks access and manifest identity again with `payloadSelection: { kind: "none" }` before starting the download. A later write can increase `versionCount` without changing the selection. A change of owner during a download stops it.
 
 A client publishes into this manifest space, and the session screen reads it, through these methods on the daemon JSON-RPC transport. `artifact.list` is read again on `artifact.published` rather than on a timer.
 

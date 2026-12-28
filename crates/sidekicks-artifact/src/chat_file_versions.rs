@@ -14,8 +14,9 @@
 //!   explains the difference, and nothing otherwise. A path's tool writes land in the order their
 //!   calls opened, and the watch's report of a path waits while a call on it is open, then reads
 //!   the disk.
-//! - A report whose bytes equal the path's newest version writes nothing, so a write a tool's call
-//!   already kept, a restore and a repeated report add no version.
+//! - Each verified tool write keeps its own version, even when consecutive writes have the same
+//!   bytes. A watch report only observes the current state. Repeated observations of the newest
+//!   version, including the restart walk, add nothing.
 //! - A folder has one empty manifest until the path becomes a file. A change of entry kind
 //!   always records a version, even when a file is empty.
 //! - A file gone when its report is read was removed after the write: it writes no version.
@@ -468,25 +469,17 @@ impl ChatFileVersions {
         }
     }
 
-    // Writes `write` as `key`'s next version on `session_id`, unless its bytes equal the newest
-    // one's, it is a folder already kept, or its file is gone.
+    // Each settled claim identifies one write. Only disk reports need to compare with the
+    // newest version to decide whether the write is already recorded.
     async fn record_version(
         &self,
         key: &WorkspacePath,
         session_id: SessionId,
         write: PathWrite,
     ) -> Result<(), ArtifactError> {
-        let newest = match self.read_newest_version(key).await {
-            Ok(version) => version,
-            Err(error) => {
-                return Err(match write {
-                    PathWrite::Spooled(file) => file.payload.spool.failed(error).await,
-                    _ => error,
-                });
-            }
-        };
         let (spooled, media_type) = match write {
             PathWrite::OnDisk(ManagedWorkspaceWriteKind::Folder) => {
+                let newest = self.read_newest_version(key).await?;
                 if matches!(newest, Some((_, ManagedWorkspaceWriteKind::Folder)))
                     || !is_reported_folder(
                         &self.spawner,
@@ -504,20 +497,23 @@ impl ChatFileVersions {
             }
             PathWrite::Spooled(file) => (*file, None),
             PathWrite::OnDisk(ManagedWorkspaceWriteKind::File) => {
+                let newest = self.read_newest_version(key).await?;
                 let Some(spooled) = self.spool_report(key).await? else {
                     return Ok(());
                 };
+                // A tool may have opened while the watch was copying the file. Its result
+                // must get the first chance to account for those bytes.
+                if self.hold_report(key, ManagedWorkspaceWriteKind::File)
+                    || matches!(newest, Some((hash, ManagedWorkspaceWriteKind::File))
+                        if hash == spooled.content_hash)
+                {
+                    spooled.payload.spool.discard().await?;
+                    return Ok(());
+                }
                 (spooled, None)
             }
             PathWrite::ToolResult(reader) => (self.spool(reader).await?, None),
         };
-        if media_type.is_none()
-            && matches!(newest, Some((hash, ManagedWorkspaceWriteKind::File))
-                if hash == spooled.content_hash)
-        {
-            spooled.payload.spool.discard().await?;
-            return Ok(());
-        }
         let spool = Arc::clone(&spooled.payload.spool);
         let manifest = PublishedManifest {
             artifact_id: mint_artifact_id(),

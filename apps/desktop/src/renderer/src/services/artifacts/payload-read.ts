@@ -51,7 +51,7 @@ export interface ArtifactPage {
       };
 }
 
-/** Compare the resolved original, including who recorded it in a shared chat folder. */
+/** A shared folder's original can change owners if a session is purged during the read. */
 export function matchesSelectedArtifact(
   reply: ArtifactReadResponse,
   expected: SelectedArtifact,

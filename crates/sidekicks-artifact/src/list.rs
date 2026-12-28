@@ -3,7 +3,7 @@
 //! versions it has. Any other artifact (an attachment, a client's log or diff) is no entry.
 //!
 //! A chat's files are those of the chat folder it holds, whichever holding chat wrote them, so
-//! every holder lists the same versions; each version's manifest names the chat that recorded it.
+//! every holder lists the same versions. Each manifest names its current owning session.
 //!
 //! A hand-off's seed lists as accepted using the destination's own hand-off row, even after
 //! a purge removes the planning session. Withdrawing the hand-off removes that entry.
@@ -41,8 +41,8 @@ static PLAN_ENTRIES_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// The newest version of each path of the chat folders the session holds, oldest path first, with
-// the chat that recorded it; the newest version's number is how many versions the path has.
+// The newest version of each path in the chat folders the session holds, with its current
+// owner. The newest version's number is how many versions the path has.
 static FILE_ENTRIES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {MANIFEST_COLUMNS}, manifests.workspace_path, manifests.version_number,

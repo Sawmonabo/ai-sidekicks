@@ -2,7 +2,11 @@
 
 The artifact tables belong to the daemon's [Local SQLite Schema](local-sqlite-schema.md). Each producer writes the [manifest](../contracts/api-payload-contracts.md) and its payload reference in one transaction. The required digest and size come from the stored bytes. File names live in `metadata`.
 
-Each chat write creates a new manifest for the same `(repo_mount_id, workspace_path)` with the next version number. A folder has a single manifest of type `inode/directory` over the empty payload. A plan has one manifest per proposal with its `plan_id` set. The list reads its state from the [plan record](local-sqlite-schema.md#approval-tables-plan-009). A new session's seed plan has its own manifest over the same bytes.
+Each `(repo_mount_id, workspace_path)` has one sequence of versions across all chats holding the managed folder. Each verified file tool write gets a distinct manifest, even when the manifests share one stored payload. A watch report advances the sequence only for a new path, changed bytes or a switch between file and folder. A folder uses `inode/directory` and the empty payload.
+
+Purging a session transfers its versions in a shared chat folder to the earliest surviving holder by updating `session_id`. The manifest ids, version numbers, timestamps and payload references stay intact. Purging the last holder removes the folder's versions.
+
+A plan has one manifest per proposal with its `plan_id` set. The list reads its state from the [plan record](local-sqlite-schema.md#approval-tables-plan-009). A new session's seed plan has its own manifest over the same bytes.
 
 A PDF preview has its own PNG payload and manifest. The daemon commits both pairs together and publishes one event for the PDF. A preview belongs to the same session as its PDF and follows that version through copying, rehoming and deletion. Exports and attachment resolution exclude generated pages. Each payload is reclaimed only when its last reference is gone. If drawing fails the PDF keeps its original bytes and has no preview row.
 

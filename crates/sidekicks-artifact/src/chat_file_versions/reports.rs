@@ -89,16 +89,24 @@ impl ChatFileVersions {
             return Ok(());
         };
         let _path_hold = self.path_lock.acquire(key.clone()).await;
-        {
-            let mut guard = self.lock_held_writes();
-            if let Some(held) = guard.paths.get_mut(&key) {
-                if held.report.replace(write.kind).is_none() {
-                    guard.progress.entry(write.distribution).or_default().due += 1;
-                }
-                return Ok(());
-            }
+        if self.hold_report(&key, write.kind) {
+            return Ok(());
         }
         self.record_disk(&key, write.kind).await
+    }
+
+    /// Defer a report behind the open calls on this path, counting it just once toward
+    /// the next watermark even if the watch reports the path again.
+    pub(super) fn hold_report(&self, key: &WorkspacePath, kind: ManagedWorkspaceWriteKind) -> bool {
+        let mut guard = self.lock_held_writes();
+        let Some(held) = guard.paths.get_mut(key) else {
+            return false;
+        };
+        if held.report.replace(kind).is_none() {
+            let place = distribution_place(key.0.place.as_ref()).cloned();
+            guard.progress.entry(place).or_default().due += 1;
+        }
+        true
     }
 
     /// Finish the disk read even after a failed claim. A failed disk read or write holds

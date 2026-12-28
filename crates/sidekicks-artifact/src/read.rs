@@ -1,9 +1,9 @@
 //! One artifact's read: the version in view, picked within its path's group when a chat wrote it,
 //! with how many versions the group has, a picture's size, and as much of its payload as the
-//! request picks. A path's group is its chat folder's, whichever holding chat wrote each version,
-//! and each version's manifest names the chat that recorded it. The id of any version names the
-//! group; a read with no version answers the newest. A plan or any artifact no chat wrote is
-//! version 1 of 1.
+//! request picks. Chats holding the same managed folder share one history per path.
+//! Each manifest names its current owner. A viewer can open the group with any version's id
+//! and omit the version to read the newest. A download requires the exact id and version.
+//! A plan or any artifact no chat wrote is version 1 of 1.
 
 use std::sync::LazyLock;
 
@@ -294,7 +294,7 @@ fn read_version(
         .optional()?)
 }
 
-// A version's manifest, under the session that recorded it, and its payload reference, read from a
+// A version's manifest, under its current owning session, and its payload reference, read from a
 // row of one of the version reads.
 fn read_stored_version(
     row: &rusqlite::Row<'_>,
