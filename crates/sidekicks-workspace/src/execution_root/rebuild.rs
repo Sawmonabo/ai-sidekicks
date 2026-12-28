@@ -16,6 +16,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use futures::TryFutureExt;
 use notify::Watcher;
 use rusqlite::named_params;
 use sidekicks_contracts::git::shared::GitRefName;
@@ -422,9 +423,9 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
                 let pending = rebuilt.pending.as_deref().ok_or_else(unverified)?;
                 (head.clone(), pending.clone())
             } else {
-                rebuild_tree(&self.git, input, async |old, made| {
+                rebuild_tree(&self.git, input, |old, made| {
                     let write = rebuilt.change(mount, old, Some(made), owner);
-                    self.writer.write(vec![write]).await.map(drop)
+                    self.writer.write(vec![write]).map_ok(drop)
                 })
                 .await
                 .map_err(ExecutionRootError::Rebuild)?

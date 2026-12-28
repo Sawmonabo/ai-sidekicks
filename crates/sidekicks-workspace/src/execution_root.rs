@@ -27,10 +27,11 @@ use rusqlite::named_params;
 use serde_json::{Value, json};
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::folders::{
     RepoMountOutsideTrustEnvelopeDetails, RepoMountOutsideTrustEnvelopeReason,
 };
-use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, WorkspaceId, WorkspaceState};
+use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceId, WorkspaceState};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::text::TextError;
 use sidekicks_contracts::worktree::lifecycle::{
@@ -74,7 +75,6 @@ use crate::service::{
     AttachedMount, WorkspaceRow, WorkspaceService, WorkspaceServiceError, wire_path,
 };
 use crate::trust_envelope::{is_contained_within, same_location};
-use sidekicks_contracts::place::Place;
 
 mod bind;
 mod bracket;

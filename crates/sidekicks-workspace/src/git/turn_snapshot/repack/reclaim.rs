@@ -675,7 +675,7 @@ impl ReclaimSelection {
 
         // Keep the matching index for as long as the data can need recovery.
         // Once the data goes, only orphan sidecars remain for a later pass.
-        let check = || {
+        let check = || -> io::Result<()> {
             self.verify()?;
             if SelectedFile::open(folder, &pack.name)?.is_some() {
                 return Err(io::ErrorKind::AlreadyExists.into());

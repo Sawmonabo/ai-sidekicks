@@ -13,7 +13,7 @@ use sidekicks_platforms::wsl::{self, WslStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use super::{Installation, TransferError, WorkspacePayload, capture, restore};
+use super::{Installation, TransferError, WorkspacePayload, restore};
 use crate::git::process::GitRunner;
 use crate::wsl::{Request, Work, mounted, require_absolute};
 
@@ -23,7 +23,7 @@ pub(crate) enum Task {
     /// Inspect a source.
     Preview(PathBuf, bool),
     /// Capture the approved selection into host storage.
-    Capture(PathBuf, capture::Input, PathBuf),
+    Capture(PathBuf, super::capture::Input, PathBuf),
     /// Verify the approved source before cutover.
     Fingerprint(PathBuf, bool),
     /// Restore the chosen state or undo a preparation.
@@ -52,7 +52,7 @@ pub(super) async fn capture(
     git: &GitRunner,
     guest: &WslPlace,
     root: &Path,
-    input: capture::Input,
+    input: super::capture::Input,
     selection: Option<&WorkspaceTransferSelection>,
     payload: &WorkspacePayload,
 ) -> Result<Sha256Hex, TransferError> {
@@ -216,7 +216,7 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
     match task {
         Task::Preview(root, is_git) => {
             require_absolute(&root)?;
-            let preview = capture::preview(git, &root, is_git)
+            let preview = super::capture::preview(git, &root, is_git)
                 .await
                 .map_err(io::Error::other)?;
             stream.reply(&preview).await
@@ -238,7 +238,7 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                 stream,
                 &cancel,
                 requests,
-                capture::freeze(git, &root, input, selection.as_ref(), &owner),
+                super::capture::freeze(git, &root, input, selection.as_ref(), &owner),
             )
             .await
         }
@@ -248,7 +248,7 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             complete(
                 stream,
                 &cancel,
-                capture::fingerprint(git, &root, is_git, selection.as_ref(), &cancel),
+                super::capture::fingerprint(git, &root, is_git, selection.as_ref(), &cancel),
             )
             .await
         }

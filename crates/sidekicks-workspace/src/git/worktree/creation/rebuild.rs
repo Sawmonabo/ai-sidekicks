@@ -253,11 +253,14 @@ pub(crate) struct Rebuild<'a> {
 /// Adds a private tree on the existing branch's commit and registers it *before*
 /// it can be moved or checked out. Fails on an unverified stale record, an
 /// occupied name, a changed mount, a lost registration or Git's own refusal.
-pub(crate) async fn rebuild_tree(
+pub(crate) async fn rebuild_tree<F>(
     git: &GitRunner,
     input: Rebuild<'_>,
-    register: impl AsyncFn(Option<&PendingRebuild>, &PendingRebuild) -> Result<(), WriteError>,
-) -> Result<(String, PendingRebuild), TreeRebuildError> {
+    register: impl Fn(Option<&PendingRebuild>, &PendingRebuild) -> F,
+) -> Result<(String, PendingRebuild), TreeRebuildError>
+where
+    F: Future<Output = Result<(), WriteError>> + Send,
+{
     let Rebuild {
         place,
         repository,

@@ -376,9 +376,9 @@ impl CarriedStash {
                 listing = Some(
                     entries
                         .strip_suffix(b"\0")
-                        .and_then(|entries| entries.strip_suffix(&line.message[..]))
+                        .and_then(|entries| entries.strip_suffix::<[u8]>(line.message))
                         .and_then(|entries| entries.strip_suffix(b"\0"))
-                        .and_then(|entries| entries.strip_suffix(&line.new_oid[..]))
+                        .and_then(|entries| entries.strip_suffix::<[u8]>(line.new_oid))
                         .ok_or_else(changed)?,
                 );
             }
