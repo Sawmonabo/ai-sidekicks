@@ -470,12 +470,19 @@ impl StepToolCaller for WorkflowTools {
             let dispatch = async move {
                 let _tracked = standing.track();
                 let check = inventory.hold_workflow_tool(target, &mut approval);
+                let grant = tool.connection.scope.workflow.as_ref();
                 let hold = match self
                     .before_dispatch(&standing, call, target.caller, check)
                     .await?
                 {
                     Break(end) => return Ok(Some(end)),
-                    Continue(Some(hold)) if tool.is_current(&standing) => hold,
+                    // An unrelated edit can advance the revision while approval waits.
+                    Continue(Some(hold))
+                        if tool.is_current(&standing)
+                            && grant.is_some_and(|grant| grant.renew(&approval)) =>
+                    {
+                        hold
+                    }
                     // Only this path can ask the step to prepare again. No receipt exists yet.
                     Continue(_) => return Ok(None),
                 };
