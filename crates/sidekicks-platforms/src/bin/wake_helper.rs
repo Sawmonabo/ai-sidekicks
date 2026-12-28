@@ -32,7 +32,7 @@ use message::{WakeRefusal, WakeReply, WakeRequest, seconds_since_1970};
 
 #[cfg(target_os = "linux")]
 #[path = "../wake_helper/bookings.rs"]
-mod bookings;
+pub mod bookings;
 #[cfg(target_os = "linux")]
 #[path = "../linux/wake_helper/program.rs"]
 mod program;
