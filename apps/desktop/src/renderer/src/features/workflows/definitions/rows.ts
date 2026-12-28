@@ -40,21 +40,6 @@ export function compareDefinitions(
   }
 }
 
-/** The first unused copy name, honoring the library's case-insensitive names. */
-export function workflowCopyName(
-  name: string,
-  definitions: readonly WorkflowDefinitionSummary[],
-): string {
-  const names = new Set(definitions.map((row) => row.name.toLowerCase()));
-  let copy = `${name} copy`;
-  let number = 2;
-  while (names.has(copy.toLowerCase())) {
-    copy = `${name} copy ${number}`;
-    number += 1;
-  }
-  return copy;
-}
-
 /** A fire follows the trigger's time zone. A local schedule follows the machine. */
 export function scheduledFire(instant: string, locale: string, timeZone: string): string {
   return formatZonedDateTime(instant, locale, timeZone === "Local" ? undefined : timeZone);

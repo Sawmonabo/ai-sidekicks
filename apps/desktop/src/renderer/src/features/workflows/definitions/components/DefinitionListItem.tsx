@@ -19,7 +19,11 @@ import {
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
+import {
+  abandonedReadRefusal,
+  callDaemon,
+  type DaemonReply,
+} from "#renderer/services/daemon/reply.js";
 import { WorkflowRefusal } from "../../components/WorkflowRefusal.js";
 import { useHeldDefinition, type HoldDefinition } from "../hooks/useDefinitionWindow.js";
 import { WorkflowPopover } from "../../components/WorkflowPopover.js";
@@ -29,7 +33,7 @@ import { useWorkflowStart } from "../../hooks/useWorkflowStart.js";
 import { useWorkflowCall } from "../../hooks/useWorkflowCall.js";
 import { nodeKindWords } from "../../words.js";
 import { RunNow } from "../../start/RunNow.js";
-import { scheduledFire, workflowCopyName } from "../rows.js";
+import { scheduledFire } from "../rows.js";
 import type { WorkflowFiles } from "../hooks/useWorkflowFiles.js";
 
 /** Edit the definition or operate on its current saved version. */
@@ -38,7 +42,6 @@ export function DefinitionListItem(props: {
   readonly measure: React.RefCallback<HTMLTableRowElement>;
   readonly hold: HoldDefinition;
   readonly definition: WorkflowDefinitionSummary;
-  readonly definitions: readonly WorkflowDefinitionSummary[];
   readonly now: number;
   readonly bridge: PlatformBridge;
   readonly files: WorkflowFiles;
@@ -54,12 +57,14 @@ export function DefinitionListItem(props: {
   const locale = useClockLocale();
   const announce = useAnnounce();
   const start = useWorkflowStart(bridge, props.openRun);
-  const duplicate = useWorkflowCall<symbol, WorkflowDefinitionCreateResponse>(
-    async () => {
+  const duplicate = useWorkflowCall(
+    async (connection: symbol): Promise<DaemonReply<WorkflowDefinitionCreateResponse>> => {
       const latest = await callDaemon(bridge, "workflow.definition.read", { definitionId: id });
+      if (connection !== bridge.transportReconnect.connection)
+        return { status: "refused", refusal: abandonedReadRefusal() };
       if (latest.status === "refused") return latest;
       return callDaemon(bridge, "workflow.definition.create", {
-        document: { ...latest.value.document, name: workflowCopyName(name, props.definitions) },
+        document: latest.value.document,
         origin: { kind: "duplicate", copiedVersionId: latest.value.workflowVersionId },
       });
     },

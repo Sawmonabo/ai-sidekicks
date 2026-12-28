@@ -206,7 +206,6 @@ export function WorkflowLibrary(props: {
                       measure={measure}
                       hold={hold}
                       definition={definition}
-                      definitions={definitions}
                       bridge={sources.bridge}
                       now={now}
                       openRun={screen.openRun}
