@@ -7,6 +7,7 @@ import {
   COMPACTION_LABEL,
   CONVERTED_TO_PROJECT_LABEL,
   CONVERSATION_RELOADED_LABEL,
+  CREATED_OFF_LABEL,
   FAST_OUTPUT_UNAVAILABLE_LABEL,
   OUTPUT_SPEED_CHANGED_LABEL,
   FORKED_FROM_LABEL,
@@ -23,8 +24,11 @@ import {
   GOAL_USAGE_LABEL,
   MAIN_CHECKOUT_OPERATION_LABEL,
   MODEL_SWITCHED_LABEL,
+  MOVED_TO_REPO_ROOT_LABEL,
+  MOVED_TO_WORKTREE_LABEL,
   PROVIDER_CRASH_LOOP_LABEL,
   PROVIDER_RESTARTED_LABEL,
+  REMOVED_LABEL,
   REVIEW_FINISHED_LABEL,
   REVIEW_REQUIRED_LABEL,
   REVIEW_STARTED_LABEL,
@@ -38,11 +42,17 @@ import {
   TURN_ENDED_LABEL,
   TURN_INTERRUPTED_LABEL,
   VOICE_ENDED_LABEL,
+  WORKTREE_LABEL,
   WORKTREE_REBUILT_LABEL,
   WSL_NOT_ANSWERING_LABEL,
 } from "@ai-sidekicks/contracts/transcript/search";
 import { voiceHint } from "#renderer/lib/voice.js";
-import type { SessionSweptToCheckoutPayload } from "@ai-sidekicks/contracts/worktree/events";
+import type { WorkspaceLifecyclePayload } from "@ai-sidekicks/contracts/repo/mount";
+import type {
+  SessionSweptToCheckoutPayload,
+  WorktreeBoundPayload,
+  WorktreeRetiredPayload,
+} from "@ai-sidekicks/contracts/worktree/events";
 import type { SessionExchangeEndedPayload } from "@ai-sidekicks/contracts/session/messaging";
 import {
   AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT,
@@ -181,6 +191,9 @@ export type SystemMessageKind =
   | "provider-crash-loop"
   | "settings-ignored"
   | "converted"
+  | "worktree-created"
+  | "working-folder-moved"
+  | "worktree-removed"
   | "swept-to-checkout"
   | "main-checkout-operation"
   | "worktree-rebuilt"
@@ -735,6 +748,39 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
       const copied = `${quantity(copiedCount, "file")} copied`;
       const skipped = skippedCount === 0 ? "" : ` · ${formatCount(skippedCount)} not copied`;
       return { label: `${CONVERTED_TO_PROJECT_LABEL} · ${copied}${skipped}`, conversion };
+    },
+  },
+  "worktree-created": {
+    // The earlier creation event reserves a name before Git tries it.
+    wireType: "worktree.bound",
+    tone: "quiet",
+    read: (row) => {
+      const { name, baseRef } = row.payload as unknown as WorktreeBoundPayload;
+      return { label: `${WORKTREE_LABEL} ${name} ${CREATED_OFF_LABEL} ${baseRef}` };
+    },
+  },
+  "working-folder-moved": {
+    wireType: "workspace.prepared",
+    tone: "quiet",
+    read: (row) => {
+      const { movedTo } = row.payload as unknown as WorkspaceLifecyclePayload;
+      if (!movedTo) return undefined;
+      return {
+        label:
+          movedTo.kind === "repoRoot"
+            ? MOVED_TO_REPO_ROOT_LABEL
+            : `${MOVED_TO_WORKTREE_LABEL} ${movedTo.name}`,
+      };
+    },
+  },
+  "worktree-removed": {
+    wireType: "worktree.retired",
+    tone: "quiet",
+    read: (row) => {
+      const { name } = row.payload as unknown as WorktreeRetiredPayload;
+      return name === undefined
+        ? undefined
+        : { label: `${WORKTREE_LABEL} ${name} ${REMOVED_LABEL}` };
     },
   },
   "swept-to-checkout": {

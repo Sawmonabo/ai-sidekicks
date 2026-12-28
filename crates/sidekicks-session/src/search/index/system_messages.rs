@@ -126,6 +126,28 @@ pub(super) fn message_text(
             }
             label
         }
+        SessionEventType::WorktreeBound => format!(
+            "{} {} {} {}",
+            words::WORKTREE_LABEL,
+            text("name")?,
+            words::CREATED_OFF_LABEL,
+            text("baseRef")?
+        ),
+        SessionEventType::WorkspacePrepared => match event["movedTo"]["kind"].as_str()? {
+            "worktree" => format!(
+                "{} {}",
+                words::MOVED_TO_WORKTREE_LABEL,
+                event["movedTo"]["name"].as_str()?
+            ),
+            "repoRoot" => words::MOVED_TO_REPO_ROOT_LABEL.into(),
+            _ => return None,
+        },
+        SessionEventType::WorktreeRetired => format!(
+            "{} {} {}",
+            words::WORKTREE_LABEL,
+            text("name")?,
+            words::REMOVED_LABEL
+        ),
         SessionEventType::SessionSweptToCheckout => words::SWEPT_TO_CHECKOUT_LABEL.into(),
         _ => return None,
     })

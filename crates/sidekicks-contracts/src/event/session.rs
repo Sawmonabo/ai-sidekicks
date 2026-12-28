@@ -121,8 +121,8 @@ use crate::workflow::run::step::events::{
     WorkflowStepSkippedPayload, WorkflowStepStartedPayload, WorkflowStepStoppedPayload,
 };
 use crate::worktree::events::{
-    SessionBranchChangedPayload, SessionSweptToCheckoutPayload, WorktreeCreatedPayload,
-    WorktreeRetiredPayload,
+    SessionBranchChangedPayload, SessionSweptToCheckoutPayload, WorktreeBoundPayload,
+    WorktreeCreatedPayload, WorktreeRetiredPayload,
 };
 use crate::worktree::lifecycle::WorktreeLifecyclePayload;
 
@@ -258,7 +258,7 @@ session_events! {
     /// Emitted with the worktree's record; carries the kept copy a put-back came from, if any.
     WorktreeCreated(WorktreeCreatedPayload) = "worktree.created",
     /// Emitted when the checkout is bound as an execution root.
-    WorktreeBound(WorktreeLifecyclePayload) = "worktree.bound",
+    WorktreeBound(WorktreeBoundPayload) = "worktree.bound",
     /// Emitted when uncommitted work was observed in the checkout.
     WorktreeDirtied(WorktreeLifecyclePayload) = "worktree.dirtied",
     /// Emitted when a dirty worktree's checkout reads clean again, its work committed or dropped.

@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use rusqlite::types::Value;
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::repo::mount::{
     ExecutionMode, RepoMountId, RepoMountState, WorkspaceId, WorkspaceState,
 };
@@ -200,7 +201,7 @@ static MOVE_LISTED_WORKTREES_SQL: LazyLock<String> = LazyLock::new(|| {
 // the same write so the events sent after it name exactly those.
 static SELECT_UNLISTED_WORKTREES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT id, created_by_session_id FROM worktrees
+        "SELECT id, created_by_session_id, fs_root FROM worktrees
   WHERE repo_mount_id = @repo_mount_id AND {}
   ORDER BY id",
         *LIVE_WORKTREE_STATE_PREDICATE
@@ -272,8 +273,8 @@ pub(super) struct ReattachBindings {
 pub(super) struct ReattachWritten {
     /// The workspaces moved, in creation order.
     pub(super) moved_workspaces: Vec<WorkspaceId>,
-    /// The trees retired, each with the session that made it.
-    pub(super) retired_worktrees: Vec<(WorktreeId, SessionId)>,
+    /// The trees retired, each with its original session and folder.
+    pub(super) retired_worktrees: Vec<(WorktreeId, SessionId, FilesystemPath)>,
     /// The new mount's project, as stored.
     pub(super) project_id: Option<String>,
 }
@@ -421,7 +422,8 @@ pub(super) fn read_written(
         .map(|row| {
             let worktree_id = returned_parsed(row, 0, WorktreeId::new)?;
             let session_id = returned_parsed(row, 1, SessionId::new)?;
-            Ok((worktree_id, session_id))
+            let folder = returned_parsed(row, 2, |path| FilesystemPath::new(path.to_owned()))?;
+            Ok((worktree_id, session_id, folder))
         })
         .collect::<Result<_, rusqlite::Error>>()?;
     let project_id = rows(INSERT_NEW_MOUNT_STATEMENT)

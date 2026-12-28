@@ -73,6 +73,9 @@ ts_constants! {
         SessionEventType::AgentTurnRerouted,
         SessionEventType::AgentRunRecoveryStepsAdded,
         SessionEventType::AgentRunFailed,
+        SessionEventType::WorktreeBound,
+        SessionEventType::WorkspacePrepared,
+        SessionEventType::WorktreeRetired,
         SessionEventType::SessionSweptToCheckout,
         SessionEventType::SessionConverted,
     ];
@@ -227,6 +230,16 @@ ts_constants! {
     pub const PROVIDER_RESTARTED_LABEL: &str = "Restarted";
     /// The provider crash loop line shared by the transcript and its search index.
     pub const PROVIDER_CRASH_LOOP_LABEL: &str = "Not restarted";
+    /// The conversation and search join these labels to the recorded worktree names.
+    pub const WORKTREE_LABEL: &str = "Worktree";
+    /// Between the new checkout's name and the ref it started from.
+    pub const CREATED_OFF_LABEL: &str = "created off";
+    /// After the retired checkout's name.
+    pub const REMOVED_LABEL: &str = "removed";
+    /// A requested move to another checkout.
+    pub const MOVED_TO_WORKTREE_LABEL: &str = "Moved to worktree";
+    /// A requested move to the project's own checkout.
+    pub const MOVED_TO_REPO_ROOT_LABEL: &str = "Moved to the repo root";
     /// The swept to checkout line shared by the transcript and its search index.
     pub const SWEPT_TO_CHECKOUT_LABEL: &str = "Worktree removed · Moved back to the repo root";
     /// The worktree rebuilt line shared by the transcript and its search index.

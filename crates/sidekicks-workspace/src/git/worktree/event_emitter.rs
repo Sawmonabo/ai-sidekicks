@@ -10,15 +10,17 @@
 //! - No caller gives a state: each event sets the one state it names, so a `worktree.retired`
 //!   carrying `dirty`, or any event carrying `failed`, cannot be written.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::repo::mount::{LifecycleActor, RepoMountId, WorkspaceId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_contracts::worktree::events::{
-    SessionBranchChangedPayload, SessionSweptToCheckoutPayload, WorktreeCreatedPayload,
-    WorktreeRetiredPayload,
+    SessionBranchChangedPayload, SessionSweptToCheckoutPayload, WorktreeBoundPayload,
+    WorktreeCreatedPayload, WorktreeRetiredPayload,
 };
 use sidekicks_contracts::worktree::lifecycle::{
     RemovedWorktreeId, WorktreeId, WorktreeLifecyclePayload, WorktreeState,
@@ -30,6 +32,8 @@ use sidekicks_store::events::session::appender::{
 };
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use uuid::Uuid;
+
+use super::reads::tree_name_of;
 
 /// What every worktree event names: the session whose log takes it, the tree, and who acted.
 #[derive(Clone, Debug)]
@@ -91,9 +95,11 @@ impl WorktreeEventEmitter {
         &self,
         input: EmitWorktreeEventInput,
         restored_from: Option<RemovedWorktreeId>,
+        folder: &Path,
+        base_ref: &GitRefName,
         mut linkage: SessionEventLinkage,
     ) -> Result<EventLogAppendReceipt, SessionEventEmitError> {
-        let (created, bound) = creation_drafts(input, restored_from)?;
+        let (created, bound) = creation_drafts(input, restored_from, folder, base_ref)?;
         linkage.preceding_events.push(created);
         self.append(bound, linkage).await
     }
@@ -103,10 +109,11 @@ impl WorktreeEventEmitter {
     pub(crate) async fn emit_worktree_bound(
         &self,
         input: EmitWorktreeEventInput,
+        folder: &Path,
+        base_ref: &GitRefName,
         linkage: SessionEventLinkage,
     ) -> Result<EventLogAppendReceipt, SessionEventEmitError> {
-        let payload = lifecycle_payload(WorktreeTransition::Bound, input);
-        let draft = SessionEventDraft::new(payload, SessionEvent::WorktreeBound)?;
+        let draft = bound_draft(input, folder, base_ref)?;
         self.append(draft, linkage).await
     }
 
@@ -164,6 +171,7 @@ impl WorktreeEventEmitter {
     pub(crate) async fn emit_worktree_retired(
         &self,
         input: EmitWorktreeEventInput,
+        folder: Option<&Path>,
         removed_worktree_id: Option<RemovedWorktreeId>,
         linkage: SessionEventLinkage,
     ) -> Result<EventLogAppendReceipt, SessionEventEmitError> {
@@ -176,6 +184,10 @@ impl WorktreeEventEmitter {
             actor,
         } = lifecycle_payload(WorktreeTransition::Retired, input);
         let payload = WorktreeRetiredPayload {
+            name: folder
+                .map(tree_name_of)
+                .transpose()
+                .map_err(SessionEventDraftError::from)?,
             session_id,
             repo_mount_id,
             workspace_id,
@@ -252,12 +264,37 @@ fn lifecycle_payload(
 pub(crate) fn creation_drafts(
     input: EmitWorktreeEventInput,
     restored_from: Option<RemovedWorktreeId>,
+    folder: &Path,
+    base_ref: &GitRefName,
 ) -> Result<(SessionEventDraft, SessionEventDraft), SessionEventDraftError> {
-    let bound = SessionEventDraft::new(
-        lifecycle_payload(WorktreeTransition::Bound, input.clone()),
-        SessionEvent::WorktreeBound,
-    )?;
+    let bound = bound_draft(input.clone(), folder, base_ref)?;
     Ok((created_draft(input, restored_from)?, bound))
+}
+
+fn bound_draft(
+    input: EmitWorktreeEventInput,
+    folder: &Path,
+    base_ref: &GitRefName,
+) -> Result<SessionEventDraft, SessionEventDraftError> {
+    let WorktreeLifecyclePayload {
+        session_id,
+        repo_mount_id,
+        workspace_id,
+        worktree_id,
+        state,
+        actor,
+    } = lifecycle_payload(WorktreeTransition::Bound, input);
+    let payload = WorktreeBoundPayload {
+        session_id,
+        repo_mount_id,
+        workspace_id,
+        worktree_id,
+        state,
+        actor,
+        name: tree_name_of(folder)?,
+        base_ref: base_ref.clone(),
+    };
+    SessionEventDraft::new(payload, SessionEvent::WorktreeBound)
 }
 
 fn created_draft(

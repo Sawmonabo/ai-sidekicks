@@ -405,7 +405,14 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         folder: &Path,
     ) -> Result<PreparedExecutionRoot, ExecutionRootError> {
         let admitted = self.admit_move_held(hold, folder).await?;
-        self.move_admitted(admitted, None).await
+        // The sweep records its own return to the checkout, with the removed tree's id.
+        self.run_bracket(
+            &admitted.workspace,
+            &admitted.mount,
+            BracketGate::Ungated,
+            admitted.materialization,
+        )
+        .await
     }
 
     /// Admits `folder`, any tree git lists for the held workspace's repository, as the move's
@@ -456,7 +463,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         self.run_bracket(
             &admitted.workspace,
             &admitted.mount,
-            BracketGate::Ungated(cancel_before_queue),
+            BracketGate::Move(cancel_before_queue),
             admitted.materialization,
         )
         .await

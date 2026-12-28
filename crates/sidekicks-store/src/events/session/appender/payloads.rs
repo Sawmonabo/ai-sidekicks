@@ -14,52 +14,35 @@ use sidekicks_contracts::session::controls::events::SessionSpendLimitReachedPayl
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::worktree::events::{
-    SessionBranchChangedPayload, SessionSweptToCheckoutPayload, WorktreeCreatedPayload,
-    WorktreeRetiredPayload,
+    SessionBranchChangedPayload, SessionSweptToCheckoutPayload, WorktreeBoundPayload,
+    WorktreeCreatedPayload, WorktreeRetiredPayload,
 };
 use sidekicks_contracts::worktree::lifecycle::WorktreeLifecyclePayload;
 
 use super::AppendedPayload;
 
-impl AppendedPayload for WorkspaceLifecyclePayload {
-    fn session_id(&self) -> &SessionId {
-        &self.session_id
-    }
+// Every lifecycle payload identifies its session and optionally names the actor.
+macro_rules! lifecycle_payloads {
+    ($($payload:ty),+ $(,)?) => {$(
+        impl AppendedPayload for $payload {
+            fn session_id(&self) -> &SessionId {
+                &self.session_id
+            }
 
-    fn actor(&self) -> Option<&LifecycleActor> {
-        self.actor.as_ref().and_then(Option::as_ref)
-    }
+            fn actor(&self) -> Option<&LifecycleActor> {
+                self.actor.as_ref().and_then(Option::as_ref)
+            }
+        }
+    )+};
 }
 
-impl AppendedPayload for WorktreeLifecyclePayload {
-    fn session_id(&self) -> &SessionId {
-        &self.session_id
-    }
-
-    fn actor(&self) -> Option<&LifecycleActor> {
-        self.actor.as_ref().and_then(Option::as_ref)
-    }
-}
-
-impl AppendedPayload for WorktreeCreatedPayload {
-    fn session_id(&self) -> &SessionId {
-        &self.session_id
-    }
-
-    fn actor(&self) -> Option<&LifecycleActor> {
-        self.actor.as_ref().and_then(Option::as_ref)
-    }
-}
-
-impl AppendedPayload for WorktreeRetiredPayload {
-    fn session_id(&self) -> &SessionId {
-        &self.session_id
-    }
-
-    fn actor(&self) -> Option<&LifecycleActor> {
-        self.actor.as_ref().and_then(Option::as_ref)
-    }
-}
+lifecycle_payloads!(
+    WorkspaceLifecyclePayload,
+    WorktreeLifecyclePayload,
+    WorktreeCreatedPayload,
+    WorktreeBoundPayload,
+    WorktreeRetiredPayload,
+);
 
 // A session record names no actor: the daemon writes it.
 impl AppendedPayload for SessionSweptToCheckoutPayload {

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use strum::{IntoStaticStr, VariantArray};
 
 use crate::event::version::EVENT_FIELD_MAX_LEN;
+use crate::free_form_string::FILE_PATH_MAX_LEN;
 use crate::internal::branded::branded_uuid_id;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::Never;
@@ -265,9 +266,27 @@ macro_rules! lifecycle_payload {
 
 pub(crate) use lifecycle_payload;
 
+/// The folder the session entered after a requested move.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum WorkspaceDestination {
+    /// The repository's own checkout.
+    RepoRoot,
+    /// A linked checkout, including a worktree created outside the app.
+    Worktree {
+        /// The folder name at the time of the move.
+        name: FreeFormText<FILE_PATH_MAX_LEN>,
+    },
+}
+
 lifecycle_payload! {
     /// The payload of a `workspace.*` lifecycle event.
-    pub struct WorkspaceLifecyclePayload(WorkspaceState) {}
+    pub struct WorkspaceLifecyclePayload(WorkspaceState) {
+        /// Only on `workspace.prepared` when a requested move took effect.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+        #[schemars(with = "WorkspaceDestination")]
+        pub moved_to: Option<WorkspaceDestination>,
+    }
 }
 
 /// The TypeScript module of a repository mount.
@@ -284,6 +303,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<VcsType>(),
         Definition::read::<RepoMountHealth>(),
         Definition::read::<RepoMountHealthChangedPayload>(),
+        Definition::read::<WorkspaceDestination>(),
         Definition::read::<WorkspaceLifecyclePayload>(),
     ],
     constants: &[],

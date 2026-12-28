@@ -13,8 +13,8 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::repo::mount::{
-    LifecycleActor, RepoMountHealth, RepoMountHealthChangedPayload, RepoMountId, WorkspaceId,
-    WorkspaceLifecyclePayload, WorkspaceState,
+    LifecycleActor, RepoMountHealth, RepoMountHealthChangedPayload, RepoMountId,
+    WorkspaceDestination, WorkspaceId, WorkspaceLifecyclePayload, WorkspaceState,
 };
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
@@ -48,9 +48,9 @@ pub struct WorkspaceEventEmitter {
 
 /// The workspace lifecycle events, each naming the one state its workspace is in after it.
 #[derive(Clone, Copy, Debug)]
-enum WorkspaceTransition {
+enum WorkspaceTransition<'a> {
     Preparing,
-    Prepared,
+    Prepared(Option<&'a WorkspaceDestination>),
     RootLost,
     Archived,
 }
@@ -79,9 +79,10 @@ impl WorkspaceEventEmitter {
     pub(crate) async fn emit_workspace_prepared(
         &self,
         input: EmitWorkspaceEventInput,
+        moved_to: Option<&WorkspaceDestination>,
         linkage: SessionEventLinkage,
     ) -> Result<EventLogAppendReceipt, SessionEventEmitError> {
-        self.append_workspace_event(WorkspaceTransition::Prepared, input, linkage)
+        self.append_workspace_event(WorkspaceTransition::Prepared(moved_to), input, linkage)
             .await
     }
 
@@ -182,7 +183,7 @@ impl WorkspaceEventEmitter {
         if is_run_owned {
             self.appender.append(notice, linkage).await?;
         } else {
-            let prepared = workspace_draft(WorkspaceTransition::Prepared, input)?;
+            let prepared = workspace_draft(WorkspaceTransition::Prepared(None), input)?;
             self.appender
                 .append_together(vec![
                     (prepared, linkage),
@@ -195,7 +196,7 @@ impl WorkspaceEventEmitter {
 
     async fn append_workspace_event(
         &self,
-        transition: WorkspaceTransition,
+        transition: WorkspaceTransition<'_>,
         input: EmitWorkspaceEventInput,
         linkage: SessionEventLinkage,
     ) -> Result<EventLogAppendReceipt, SessionEventEmitError> {
@@ -212,10 +213,14 @@ pub(crate) fn preparing_draft(
 }
 
 fn workspace_draft(
-    transition: WorkspaceTransition,
+    transition: WorkspaceTransition<'_>,
     input: EmitWorkspaceEventInput,
 ) -> Result<SessionEventDraft, SessionEventEmitError> {
     let payload = WorkspaceLifecyclePayload {
+        moved_to: match transition {
+            WorkspaceTransition::Prepared(destination) => destination.cloned(),
+            _ => None,
+        },
         session_id: input.session_id,
         repo_mount_id: input.repo_mount_id,
         workspace_id: Some(input.workspace_id),
@@ -227,11 +232,11 @@ fn workspace_draft(
     Ok(SessionEventDraft::new(payload, transition.event())?)
 }
 
-impl WorkspaceTransition {
+impl WorkspaceTransition<'_> {
     fn state(self) -> WorkspaceState {
         match self {
             Self::Preparing => WorkspaceState::Preparing,
-            Self::Prepared => WorkspaceState::Ready,
+            Self::Prepared(_) => WorkspaceState::Ready,
             Self::RootLost => WorkspaceState::RootLost,
             Self::Archived => WorkspaceState::Archived,
         }
@@ -240,7 +245,7 @@ impl WorkspaceTransition {
     fn event(self) -> fn(WorkspaceLifecyclePayload) -> SessionEvent {
         match self {
             Self::Preparing => SessionEvent::WorkspacePreparing,
-            Self::Prepared => SessionEvent::WorkspacePrepared,
+            Self::Prepared(_) => SessionEvent::WorkspacePrepared,
             Self::RootLost => SessionEvent::WorkspaceRootLost,
             Self::Archived => SessionEvent::WorkspaceArchived,
         }

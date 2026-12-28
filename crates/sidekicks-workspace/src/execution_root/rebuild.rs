@@ -345,7 +345,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             self.run_bracket(
                 &workspace,
                 &mount,
-                BracketGate::Ungated(None),
+                BracketGate::Ungated,
                 RootMaterialization::MovedBoundRoot(fs_root, None),
             )
             .await?;
@@ -365,7 +365,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         self.run_bracket(
             &workspace,
             &mount,
-            BracketGate::Ungated(None),
+            BracketGate::Ungated,
             RootMaterialization::RebuiltWorktree(rebuilt),
         )
         .await?;

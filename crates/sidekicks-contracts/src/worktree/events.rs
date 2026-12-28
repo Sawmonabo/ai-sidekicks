@@ -4,10 +4,12 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::free_form_string::FILE_PATH_MAX_LEN;
 use crate::git::shared::GitRefName;
 use crate::repo::mount::{RepoMountId, lifecycle_payload};
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule};
+use crate::wire::text::FreeFormText;
 use crate::wire::{NullableSchema, True, nullable};
 use crate::worktree::lifecycle::{RemovedWorktreeId, WorktreeId, WorktreeState};
 
@@ -27,9 +29,23 @@ lifecycle_payload! {
 }
 
 lifecycle_payload! {
+    /// The checkout Git actually made, including any suffix selected after a collision.
+    pub struct WorktreeBoundPayload(WorktreeState) {
+        /// The folder name at binding.
+        pub name: FreeFormText<FILE_PATH_MAX_LEN>,
+        /// The starting ref chosen for this checkout.
+        pub base_ref: GitRefName,
+    }
+}
+
+lifecycle_payload! {
     /// `worktree.retired`'s payload, naming the kept copy when the removal was a discard that kept
     /// one.
     pub struct WorktreeRetiredPayload(WorktreeState) {
+        /// The last folder name. Cleaning up a failed creation has no bound tree to remove.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+        #[schemars(with = "FreeFormText<FILE_PATH_MAX_LEN>")]
+        pub name: Option<FreeFormText<FILE_PATH_MAX_LEN>>,
         /// The kept copy.
         #[serde(
             default,
@@ -94,6 +110,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           retired, a session swept back to the repository root, and a session's branch changed.",
     definitions: &[
         Definition::read::<WorktreeCreatedPayload>(),
+        Definition::read::<WorktreeBoundPayload>(),
         Definition::read::<WorktreeRetiredPayload>(),
         Definition::read::<SessionSweptToCheckoutPayload>(),
         Definition::read::<SessionBranchChangedPayload>(),

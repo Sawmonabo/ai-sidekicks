@@ -292,16 +292,16 @@ Payload shape: `{sessionId, repoMountId?, workspaceId?, worktreeId?, state, acto
 | --- | --- |
 | `repoMount.health.changed` | The daemon sends `{repoMountId, health, replacedRepoMountId?}` on each session on the mount when its `RepoMountHealth` changes or a move or re-attach creates a mount. On that first verdict, `replacedRepoMountId` identifies the old mount for a session that moved with it, clearing the failed send's lost-folder line. |
 | `workspace.preparing` | A workspace is being prepared. |
-| `workspace.prepared` | A workspace has finished preparation and is ready for use. |
+| `workspace.prepared` | A workspace has finished preparation and is ready for use. A requested working-folder move carries the adopted destination in `movedTo` as `{kind: "repoRoot"}` or `{kind: "worktree", name}`. |
 | `workspace.rootLost` | A workspace's working root became unavailable. |
 | `workspace.archived` | A workspace has been archived. |
 | `worktree.created` | A git worktree's `creating` row was written within a workspace, before git first runs, or a worktree was put back from a kept copy (`restoredFrom`). |
-| `worktree.bound` | A git worktree has been checked out and is ready for use. |
+| `worktree.bound` | A Git worktree has been checked out and is ready for use. Its `name` and `baseRef` record the final folder name and resolved starting ref for the conversation. |
 | `worktree.dirtied` | A git worktree has uncommitted changes. |
 | `worktree.cleaned` | A dirty git worktree reads clean again, its changes committed or discarded, so it is `ready`. |
 | `worktree.merged` | A git worktree's branch has been integrated into its target branch, so the worktree can be retired. |
 | `worktree.reopened` | A merged git worktree's branch gains commits of its own again, so it is `ready`. |
-| `worktree.retired` | A git worktree has been retired and removed; a discard that kept the tree names the kept copy (`removedWorktreeId`). |
+| `worktree.retired` | A Git worktree has been retired. It carries the last folder `name` for a previously bound tree. A discard that kept the tree names the kept copy (`removedWorktreeId`). |
 | `session.branch.changed` | The branch of the folder this session works in changed outside the app, and the session's record follows it. |
 | `session.sweptToCheckout` | A worktree removal moved this session's working folder back to the repository root. |
 | `session.pendingWorkingFolder.changed` | The working-folder move this session holds for its run's end was left pending, replaced, canceled, applied, dropped, carried to a moved tree's new folder or cleared by a worktree removal; it carries the move that waits now, or none. |

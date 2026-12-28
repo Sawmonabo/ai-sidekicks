@@ -23,7 +23,7 @@ use sidekicks_contracts::method::Method;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::{UuidText, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 
 use crate::database::statement::WriteStatement;
 use crate::database::writer::WriteError;
@@ -84,6 +84,9 @@ pub(crate) struct StoredPatchPart {
 /// Why a typed event could not be drafted.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionEventDraftError {
+    /// A recorded value cannot be represented by its wire text type.
+    #[error("an event field failed its text check")]
+    Text(#[from] TextError),
     /// The event breaks one of its type's checks.
     #[error("the event breaks a check of its type")]
     Check(#[from] garde::Report),

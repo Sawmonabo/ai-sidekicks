@@ -464,8 +464,8 @@ impl WorktreeService {
                 created_by_session_id: restored.session_id,
                 created_by_run_id: None,
                 branch_name: restored.branch_name,
-                base_ref: restored.base_ref,
-                fs_root: restored.fs_root,
+                base_ref: restored.base_ref.clone(),
+                fs_root: restored.fs_root.clone(),
                 registration: Some(restored.registration),
                 now: now.clone(),
             }),
@@ -483,6 +483,8 @@ impl WorktreeService {
                     actor: None,
                 },
                 Some(restored.restored_from),
+                Path::new(restored.fs_root.as_str()),
+                &restored.base_ref,
                 SessionEventLinkage {
                     occurred_at: Some(now),
                     transactional_prelude: statements,
@@ -752,6 +754,7 @@ impl WorktreeService {
                     workspace_id: None,
                     actor: options.actor,
                 },
+                is_standing(row.state).then(|| Path::new(row.fs_root.as_str())),
                 options.removed_worktree_id,
                 SessionEventLinkage {
                     occurred_at: Some(now),

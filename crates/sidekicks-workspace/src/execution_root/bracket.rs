@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 
 use notify::Watcher;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::repo::mount::WorkspaceState;
+use sidekicks_contracts::repo::mount::{WorkspaceDestination, WorkspaceState};
 use sidekicks_contracts::worktree::lifecycle::BranchContextId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_std::cleanup_failures::CleanupFailures;
@@ -22,6 +22,7 @@ use sidekicks_store::events::log_service::admission::AppendCancellation;
 use super::bind::{MaterializedRoot, RootMaterialization, RootProvenance, last_error_detail};
 use super::{ExecutionRootError, ExecutionRootService, PreparedExecutionRoot};
 use crate::git::worktree::carry::{KeptStash, kept_stash_failure};
+use crate::git::worktree::reads::tree_name_of;
 use crate::git::worktree::rows::execution_inside_tree;
 use crate::git::worktree::tree_records::ownership::{RegistrationRead, read_registration};
 use crate::row_guards::{
@@ -30,6 +31,7 @@ use crate::row_guards::{
 };
 use crate::service::preparation::CompletedRootPreparation;
 use crate::service::{AttachedMount, WorkspaceRow};
+use crate::trust_envelope::same_location;
 
 // What a failure's cleanups name, as a log line says it.
 const PREPARATION_OPERATION: &str = "execution root preparation";
@@ -70,8 +72,10 @@ pub(super) enum BracketGate {
     /// A prepare: the workspace must take writes, or, inside a bracket already open, its mount
     /// must still be reachable and hold its repository.
     Gated(Option<AppendCancellation>),
-    /// A move, which is how a `rootLost` workspace leaves a folder that went away.
-    Ungated(Option<AppendCancellation>),
+    /// A requested move, including one waiting for a run to end.
+    Move(Option<AppendCancellation>),
+    /// A removal sweep or repair writes its own record.
+    Ungated,
 }
 
 impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
@@ -102,7 +106,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         // A first bind already opened the bracket. A subsequent selection
         // still records its own checkout before reading a branch or root.
         let preparing = workspace.state == WorkspaceState::Preparing;
-        let cancel_before_queue = match gate {
+        let (cancel_before_queue, moved_to) = match gate {
             BracketGate::Gated(cancel) => {
                 if preparing {
                     self.workspaces.assert_mount_healthy(workspace_id).await?;
@@ -118,9 +122,21 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
                     )
                     .into());
                 }
-                cancel
+                (cancel, None)
             }
-            BracketGate::Ungated(cancel) => cancel,
+            BracketGate::Move(cancel) => {
+                let (path, _) = selected.expect("an admitted move selects a checkout");
+                let destination =
+                    if same_location(workspace.place.as_ref(), path, &mount.canonical_root) {
+                        WorkspaceDestination::RepoRoot
+                    } else {
+                        WorkspaceDestination::Worktree {
+                            name: tree_name_of(path).map_err(ExecutionRootError::RootText)?,
+                        }
+                    };
+                (cancel, Some(destination))
+            }
+            BracketGate::Ungated => (None, None),
         };
         if !preparing || selected.is_some() {
             self.workspaces
@@ -153,6 +169,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             }
         };
         let completed = CompletedRootPreparation {
+            moved_to,
             mount,
             applied: materialized.carried_stash.as_ref(),
             rebuild: match &materialized.provenance {

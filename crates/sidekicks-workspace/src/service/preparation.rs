@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::{
-    ExecutionMode, RepoMountState, WorkspaceId, WorkspaceState,
+    ExecutionMode, RepoMountState, WorkspaceDestination, WorkspaceId, WorkspaceState,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
@@ -168,6 +168,8 @@ static MARK_ROOT_LOST_WITHOUT_DETAIL_SQL: LazyLock<String> =
 /// mode it was made in and, after a move, the folder now bound.
 #[derive(Clone, Debug)]
 pub(crate) struct CompletedRootPreparation<'a> {
+    /// An explicit session move committed with this preparation.
+    pub(crate) moved_to: Option<WorkspaceDestination>,
     /// The mount that admitted or provisioned this checkout.
     pub(crate) mount: &'a AttachedMount,
     /// When this call applied a stash, match the adoption against the in-memory result too.
@@ -446,7 +448,11 @@ impl WorkspaceService {
         } else {
             self.write_transition(row.is_run_owned, linkage, async |linkage| {
                 self.events
-                    .emit_workspace_prepared(event_input(&row), linkage)
+                    .emit_workspace_prepared(
+                        event_input(&row),
+                        completed.moved_to.as_ref(),
+                        linkage,
+                    )
                     .await
             })
             .await

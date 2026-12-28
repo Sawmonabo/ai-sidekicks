@@ -28,7 +28,7 @@
 
 use std::error::Error;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -537,7 +537,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             failures.push(RepoMountReattachFollowUpFailure::Captures(failure));
         }
         drop(reservation);
-        for (worktree_id, session_id) in written.retired_worktrees {
+        for (worktree_id, session_id, folder) in written.retired_worktrees {
             let retired = self
                 .worktree_events
                 .emit_worktree_retired(
@@ -549,6 +549,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                         workspace_id: None,
                         actor: None,
                     },
+                    Some(Path::new(folder.as_str())),
                     None,
                     SessionEventLinkage::default(),
                 )

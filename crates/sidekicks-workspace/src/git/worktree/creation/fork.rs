@@ -403,7 +403,15 @@ impl ForkWorktree {
         &self,
         appends: &mut Vec<(SessionEventDraft, SessionEventLinkage)>,
     ) -> Result<(), SessionEventDraftError> {
-        let (created, bound) = creation_drafts(event_input(&self.input, self.id()), None)?;
+        let (created, bound) = creation_drafts(
+            event_input(&self.input, self.id()),
+            None,
+            self.folder(),
+            self.input
+                .base_ref
+                .as_ref()
+                .expect("a fork starts from a selected commit"),
+        )?;
         appends.push((created, SessionEventLinkage::default()));
         appends.push((
             bound,

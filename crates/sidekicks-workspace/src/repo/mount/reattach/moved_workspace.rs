@@ -162,6 +162,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                     None
                 };
                 let completed = CompletedRootPreparation {
+                    moved_to: None,
                     applied: None,
                     mount: &mount,
                     tree: transferred.as_ref().and_then(|tree| {

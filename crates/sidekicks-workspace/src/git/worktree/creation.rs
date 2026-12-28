@@ -372,7 +372,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         };
         let attempt = self.deps.setup.creating(worktree_id);
         if let Err(failure) = self
-            .mark_ready(&input, &mount, &tree, carried.as_ref())
+            .mark_ready(&input, &mount, &tree, &base_ref, carried.as_ref())
             .await
         {
             // The tree that took the work is undone, so the stash is the only copy left.
@@ -618,6 +618,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         input: &CreateWorktreeInput,
         mount: &AttachedMountRow,
         tree: &MadeTree,
+        base_ref: &GitRefName,
         carried: Option<&CarriedStash>,
     ) -> Result<(), WorktreeCreationError> {
         let worktree_id = input.worktree_id;
@@ -639,6 +640,8 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             .events
             .emit_worktree_bound(
                 event_input(input, worktree_id),
+                &tree.name.folder_path,
+                base_ref,
                 SessionEventLinkage {
                     occurred_at: Some(now.clone()),
                     correlation_id: input.correlation_id.clone(),
