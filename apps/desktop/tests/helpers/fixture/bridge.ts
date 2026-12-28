@@ -9,7 +9,10 @@ import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
 import type { ServedDaemonCall, Unsubscribe } from "#shared/preload-api.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { Clock } from "#renderer/lib/clock.js";
-import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
+import {
+  createFixtureBridge,
+  type FixtureBridge,
+} from "#renderer/services/platform/bridge.fixture.js";
 import type { Scenario } from "#fixtures/scenario.js";
 import type { ScenarioEngine } from "#renderer/services/daemon/engine.fixture.js";
 import { SESSION_EVENT_STREAM } from "#shared/daemon/streams.js";
@@ -17,7 +20,7 @@ import { CONCURRENT_STREAMING_SCENARIO } from "#fixtures/scenarios/concurrent-st
 
 /** The fixture bridge and the engine driving its scenario. */
 export interface FixtureUnderTest {
-  readonly bridge: PlatformBridge;
+  readonly bridge: FixtureBridge["bridge"];
   readonly engine: ScenarioEngine;
 }
 
@@ -27,9 +30,13 @@ export interface RecordedDaemonCall {
   readonly params: unknown;
 }
 
+/** Overriding the daemon preserves the host capabilities supplied by the caller. */
+type DaemonOverride<Bridge extends PlatformBridge> = Omit<Bridge, "daemon"> &
+  Pick<PlatformBridge, "daemon">;
+
 /** A bridge whose call arm answers as the suite says, and the record of what it was asked. */
-export interface BridgeUnderTest {
-  readonly bridge: PlatformBridge;
+export interface BridgeUnderTest<Bridge extends PlatformBridge = PlatformBridge> {
+  readonly bridge: DaemonOverride<Bridge>;
   readonly calls: readonly RecordedDaemonCall[];
 }
 
@@ -108,10 +115,10 @@ export function subscribeToSessionStream(fixture: FixtureUnderTest): SessionStre
  * both. The answer is handed the wrapped bridge's own call, so a suite decides one method and
  * leaves the rest scripted by the scenario instead of hand-writing a stub for each.
  */
-export function withDaemonCall(
-  bridge: PlatformBridge,
+export function withDaemonCall<Bridge extends PlatformBridge>(
+  bridge: Bridge,
   answer: (call: RecordedDaemonCall, passThrough: () => Promise<unknown>) => Promise<unknown>,
-): BridgeUnderTest {
+): BridgeUnderTest<Bridge> {
   const calls: RecordedDaemonCall[] = [];
   // Bound before the spread so the pass-through reaches the wrapped bridge, not the new arm.
   const wrappedCall = bridge.daemon.call.bind(bridge.daemon) as (
@@ -145,8 +152,8 @@ export function withDaemonCall(
  * handler, request, end arm and stream name, so it can deliver what no scenario plays,
  * such as a frame carrying the daemon's drop mark, or end one stream as main would.
  */
-export function withDaemonSubscribe(
-  bridge: PlatformBridge,
+export function withDaemonSubscribe<Bridge extends PlatformBridge>(
+  bridge: Bridge,
   open: (
     passThrough: (deliver?: (payload: unknown) => void) => Unsubscribe,
     handler: (payload: unknown) => void,
@@ -154,7 +161,7 @@ export function withDaemonSubscribe(
     onEnded: ((end: DaemonSubscriptionEnd) => void) | undefined,
     event: string,
   ) => Unsubscribe,
-): PlatformBridge {
+): DaemonOverride<Bridge> {
   // Bound before the spread so the pass-through reaches the wrapped bridge, not the new arm.
   const wrappedSubscribe = bridge.daemon.subscribe.bind(bridge.daemon) as (
     event: string,
@@ -192,7 +199,7 @@ export function withDaemonSubscribe(
 }
 
 /** A bridge whose call arm answers as the suite says, and the engine playing its scenario. */
-export interface AnsweringBridge extends BridgeUnderTest {
+export interface AnsweringBridge extends BridgeUnderTest<FixtureBridge["bridge"]> {
   /** Its frozen clock is the one the window runs on. */
   readonly engine: ScenarioEngine;
 }
@@ -228,7 +235,7 @@ export function unscriptedScenario(id: string): Scenario {
 
 /** A bridge over a scenario that scripts nothing, the engine playing it, and its window's clock. */
 export interface BridgeOnClock {
-  readonly bridge: PlatformBridge;
+  readonly bridge: FixtureBridge["bridge"];
   readonly scenarioEngine: ScenarioEngine;
   /** The clock the window runs on: the one the case handed in, or the engine's frozen one. */
   readonly clock: Clock;

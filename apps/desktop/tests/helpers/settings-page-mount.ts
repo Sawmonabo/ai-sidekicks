@@ -3,11 +3,13 @@
 
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { AppearanceClient } from "#renderer/services/window/appearance-client.js";
-import { SessionStore } from "#renderer/store/session/store.js";
+import { SessionStoreRegistry } from "#renderer/store/session/registry.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import type { MainProcessState } from "#shared/daemon/status-topic.js";
 import { UNREPORTED_MAIN_PROCESS_STATE } from "#renderer/store/window/main-process-state.js";
 import type { SettingsPageContext } from "#renderer/features/settings/types.js";
 import type { UpdateReadingBinding } from "#renderer/store/update/hooks/useUpdateReading.js";
+import { offScreenRowLimit, openingPageLimit, readsNothing } from "./session/store/fixtures.js";
 import { UPDATE_NOT_READ } from "./update-reading.js";
 
 /**
@@ -47,6 +49,11 @@ export function settingsPageContextWith(
     selection: overrides.selection,
     retainedSessionId,
     retainedSessionStore: overrides.retainedSessionStore,
+    openSessions: new SessionStoreRegistry({
+      openingPageLimit,
+      offScreenRowLimit,
+      read: readsNothing,
+    }),
     mainProcessState: overrides.mainProcessState ?? UNREPORTED_MAIN_PROCESS_STATE,
     appearance: new AppearanceClient(bridge.window),
     updateReading: overrides.updateReading ?? UPDATE_NOT_READ,

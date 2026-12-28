@@ -4,7 +4,6 @@ import type { ProjectId } from "@ai-sidekicks/contracts/project";
 import type { FilePathRef, PickedFolder } from "#shared/preload-api.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 import { PlatformBridgeProvider } from "#renderer/services/platform/PlatformBridgeProvider.js";
-import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { WindowStore } from "#renderer/store/window/store.js";
 import { bridgeAnswering } from "#test/helpers/fixture/bridge.js";
 import { manualGate } from "#test/helpers/held-calls.js";
@@ -22,18 +21,15 @@ function mount(
   const frameStore = new WindowStore({ initialRoute: { kind: "workflows", tab: "runs" } });
   const openDraft = vi.fn();
   const openSession = vi.fn();
-  const picking = {
-    ...bridge,
-    native: {
-      ...bridge.native,
-      showOpenDialog: choose as PlatformBridge["native"]["showOpenDialog"],
-    },
-  };
+  vi.spyOn(bridge.native, "showOpenDialog").mockImplementation(({ purpose }) => {
+    if (purpose !== "pickFolder") throw new Error("Expected the folder picker");
+    return choose();
+  });
   render(
-    <PlatformBridgeProvider bridge={picking} clock={engine.clock}>
+    <PlatformBridgeProvider bridge={bridge} clock={engine.clock}>
       <LiveAnnouncerProvider clock={engine.clock}>
         <NewSessionControl
-          bridge={picking}
+          bridge={bridge}
           frameStore={frameStore}
           recentProjects={{
             entries: [{ ...PROJECT, folderPath: "/dev/Web", vcsType: "git" }],

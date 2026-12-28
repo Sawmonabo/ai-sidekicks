@@ -7,6 +7,11 @@ import { renderAppSettled, renderSettled } from "../helpers/app/harness.js";
 import { bridgeWrapper } from "../helpers/app/frame-fixtures.js";
 import { createFixture } from "../helpers/fixture/bridge.js";
 import { describeHorizontalOverflow } from "../helpers/horizontal-overflow.js";
+import {
+  offScreenRowLimit,
+  openingPageLimit,
+  readsNothing,
+} from "../helpers/session/store/fixtures.js";
 import { narrowTesterViewportTo, restoreTesterViewport } from "./reflow.js";
 import { CONCURRENT_STREAMING_SCENARIO_ID } from "#fixtures/scenarios/concurrent-streaming.js";
 import { installMeridianTokens } from "#renderer/app/token-installation.js";
@@ -16,6 +21,7 @@ import { sessionListEntry } from "#renderer/store/session/directory/state.test-s
 import { SessionRow } from "#renderer/features/sessions/components/SessionRow.js";
 import { SessionActionsContext } from "#renderer/features/sessions/hooks/useSessionActions.js";
 import { WindowedListRow } from "#renderer/components/WindowedListRow/WindowedListRow.js";
+import { SessionStoreRegistry } from "#renderer/store/session/registry.js";
 import { WindowStore } from "#renderer/store/window/store.js";
 // Imported for its side effect: the lazily-loaded settings chunk root imports the settings
 // stylesheets the settings case measures.
@@ -57,6 +63,11 @@ describe("reflow — the console at 320 CSS px", () => {
           value={{
             bridge,
             frameStore: new WindowStore(),
+            sessionStoreRegistry: new SessionStoreRegistry({
+              openingPageLimit,
+              offScreenRowLimit,
+              read: readsNothing,
+            }),
             edit: undefined,
             dragging: { current: undefined },
             setEdit: () => undefined,

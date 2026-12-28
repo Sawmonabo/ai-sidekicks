@@ -66,7 +66,7 @@ export interface FixtureBridgeOptions {
  * advances.
  */
 export interface FixtureBridge {
-  readonly bridge: PlatformBridge & Pick<PreloadApi, "update">;
+  readonly bridge: PlatformBridge & Pick<PreloadApi, "native" | "update">;
   readonly scenarioEngine: ScenarioEngine;
   /**
    * The pieces of the late copies the bridge holds, one for each clipboard, as main holds them,

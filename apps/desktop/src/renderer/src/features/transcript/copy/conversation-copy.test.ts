@@ -26,12 +26,14 @@ const ROW_TEXT: Readonly<Record<string, (fullBody: string | undefined) => Select
 
 const ROW_KEYS = Object.keys(ROW_TEXT);
 
+type ReadFullBody = NonNullable<ConversationCopyRows["fullBodyReads"]>["readFullBody"];
+
 /**
  * The rows above, none drawn, `output` reading its large body through `readFullBody`, each reply's
  * formatted flavor made by `worker`.
  */
 function rowsReading(
-  readFullBody: NonNullable<ConversationCopyRows["fullBodyReads"]>["readFullBody"],
+  readFullBody: ReadFullBody,
   worker: Pick<ConversationCopyRows["markdownWorker"], "html">,
 ): ConversationCopyRows {
   const position = { path: [], characterOffset: 0 };
@@ -62,13 +64,13 @@ afterEach(() => {
 
 describe("a copy built a slice at a time", () => {
   it("is the whole copy, its text handed over before the worker makes the replies", async () => {
-    const reads: string[] = [];
+    const reads: Parameters<ReadFullBody>[0][] = [];
     const workerTexts: string[] = [];
     const steps: string[] = [];
     const build = new ConversationCopyBuild(
       rowsReading(
-        async (rowId) => {
-          reads.push(rowId);
+        async (source) => {
+          reads.push(source);
           return {
             status: "served",
             value: { status: "available", body: LARGE_BODY, offset: 0, nextOffset: null },

@@ -53,10 +53,10 @@ export function quietTranscriptFixture(): FixtureBridge {
   return createFixtureBridge({
     scenario: {
       ...EMPTY_SESSION_SCENARIO,
-      replies: [
-        ...EMPTY_SESSION_SCENARIO.replies,
-        { call: "agent.queueItem.list", result: { items: [] } },
-      ],
+      replies: EMPTY_SESSION_SCENARIO.replies.concat({
+        call: "agent.queueItem.list",
+        result: { items: [] },
+      }),
     },
   });
 }

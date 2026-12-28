@@ -8,6 +8,7 @@ import {
   MACHINE_SETTINGS_DEFAULTS,
   type MachineSettings,
   type MachineSettingsChange,
+  validateMachineSettings,
 } from "@ai-sidekicks/contracts/machine/settings";
 
 import { ManualClock } from "#renderer/lib/clock.js";
@@ -27,7 +28,9 @@ function settingsFile(
     read: () => Promise.resolve({ settings: held }),
     write: (change) => {
       writes.push(change);
-      held = { ...held, ...change };
+      const updated = { ...held, ...change };
+      if (!validateMachineSettings(updated)) throw new Error("Expected complete machine settings");
+      held = updated;
       return Promise.resolve(held);
     },
     subscribe: (deliver) => {

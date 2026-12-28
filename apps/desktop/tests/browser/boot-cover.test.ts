@@ -18,7 +18,6 @@ import {
   type DaemonConnection,
   type MainProcessState,
 } from "#shared/daemon/status-topic.js";
-import type { DaemonWire } from "#shared/preload-api.js";
 import { FIRST_RUN_SCENARIO_ID } from "#fixtures/scenarios/first-run.js";
 import {
   SESSION_ID,
@@ -46,7 +45,7 @@ function standInForMain(scenarioId: string = FIRST_RUN_SCENARIO_ID): MainStandIn
       createBridge: () => {
         const composed = fixture.createBridge();
         const scenarioDaemon = composed.bridge.daemon;
-        const daemon: DaemonWire = {
+        const daemon: typeof scenarioDaemon = {
           ...scenarioDaemon,
           subscribe: (event, params, handler, onEnded) => {
             if (event !== DAEMON_STATUS_TOPIC) {
