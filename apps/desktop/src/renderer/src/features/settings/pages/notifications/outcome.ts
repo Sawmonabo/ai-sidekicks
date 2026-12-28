@@ -94,14 +94,14 @@ function failureReason(
         ? "Mail server refused sign-in · Organization may block sending from other apps"
         : `Mail server refused sign-in${smtp} · Use an app password for Gmail or iCloud`;
     case "notEncrypted":
-      return `Mail server refused encryption${smtp}`;
+      return `Couldn’t establish an encrypted connection${smtp}`;
     case "refused":
       if (web)
         return outcome.httpStatus === null
           ? "Address refused the message"
           : `Address refused the message · HTTP ${outcome.httpStatus}`;
       return outcome.stage === "address"
-        ? `Mail server refused this sender address${smtp}`
+        ? `Delivery refused before the message was sent${smtp}`
         : `Mail server refused the message${smtp}`;
     case "timedOut":
       return web ? "No response in 15 seconds" : "No response from mail server";
