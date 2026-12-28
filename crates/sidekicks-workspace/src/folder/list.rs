@@ -671,13 +671,9 @@ mod tests {
     use std::ffi::OsStr;
 
     use rstest::rstest;
-    use sidekicks_contracts::place::Place;
     use sidekicks_contracts::repo::folders::{
-        DistributionFile, MachineFolderListFolderRequest, MachineFolderListRequest,
-        MachineFolderListResponse, MachineFolderListTopResponse, MachineFolderNativePathResponse,
-        MachineFolderTopEntry,
+        MachineFolderListFolderRequest, MachineFolderListRequest, MachineFolderListResponse,
     };
-    use sidekicks_contracts::wire::True;
     use sidekicks_platforms::real_path;
     use sidekicks_std::file::bounded_read::stall_reads_of;
 
