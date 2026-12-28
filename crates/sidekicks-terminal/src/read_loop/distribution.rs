@@ -221,16 +221,15 @@ impl Terminals {
                         }
                     } => Some(result),
                 };
-                match result {
-                    Some(result) => result,
-                    None => {
-                        // The writer has dropped, so no more input can reach the helper.
-                        // Keep reading until its PTY closes, even with a paused subscriber.
-                        budget.close();
-                        tokio::time::timeout(CLOSE_BOUND, reports)
-                            .await
-                            .unwrap_or_else(|error| Err(error.into()))
-                    }
+                if let Some(result) = result {
+                    result
+                } else {
+                    // The writer has dropped, so no more input can reach the helper.
+                    // Keep reading until its PTY closes, even with a paused subscriber.
+                    budget.close();
+                    tokio::time::timeout(CLOSE_BOUND, reports)
+                        .await
+                        .unwrap_or_else(|error| Err(error.into()))
                 }
             };
             drop(pending);

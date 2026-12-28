@@ -101,7 +101,7 @@ impl CommandOutput {
         }
         let split = text.rfind('\n').map_or(0, |index| index + 1);
         self.reported = dropped + split;
-        self.partial_line = text[split..].to_owned();
+        text[split..].clone_into(&mut self.partial_line);
         CommandOutputRead {
             text,
             offset,

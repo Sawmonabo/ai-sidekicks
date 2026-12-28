@@ -120,7 +120,7 @@ fn shell_start(command: &ShellCommand) -> ShellStart {
     for (name, value) in &command.environment {
         match position_of_name.entry(PathRules::NATIVE.environment_name_key(name)) {
             Entry::Occupied(position) => {
-                environment[*position.get()] = (name.clone(), value.clone())
+                environment[*position.get()] = (name.clone(), value.clone());
             }
             Entry::Vacant(position) => {
                 position.insert(environment.len());

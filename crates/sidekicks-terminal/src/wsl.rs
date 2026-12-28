@@ -68,39 +68,61 @@ impl From<WslStream> for PtyStream {
 /// A request on an open terminal.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Command {
+    /// Queue the input bytes that follow this frame.
     Write {
+        /// Exact byte count to read before the next frame.
         length: usize,
+        /// The paste position and bracket mode needed to interrupt this write.
         part: Option<PastePart>,
+        /// For ordinary input, wait for the last byte to be written before acknowledging.
         wait_until_written: bool,
     },
+    /// Resize the PTY and its screen copy.
     Resize {
+        /// Height in character cells.
         rows: u16,
+        /// Width in character cells.
         columns: u16,
     },
+    /// Cut pending paste input if this key generates a signal. The caller sends the key separately.
     Cut(u8),
+    /// Pause output reads when true and resume them when false.
     Pause(bool),
+    /// Deliver a signal through the owner of the terminal's program.
     Signal(TerminalSignal),
+    /// Operate on the foreground job identified by the shell command number.
     Job(u64, Job),
+    /// Drop the observer only if this shell command is still current.
     Release(u64),
+    /// End the input stream and close the terminal.
     Close,
 }
 
 /// The response to one command. Output may arrive between requests and their answers.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Report {
+    /// The number of output bytes immediately following this frame.
     Output(usize),
+    /// The request ID and result of a foreground job operation.
     Job(u64, Result<JobAnswer, String>),
+    /// The request ID and outcome, including the paste decision for a cut.
     Answer(u64, Result<Option<PasteCut>, Failure>),
+    /// The terminal's final status after the last output frame.
     Exit(TerminalExit),
+    /// The owner closed the terminal on request.
     Closed,
 }
 
 /// Preserve interruptions and terminal closure separately from system errors.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Failure {
+    /// The terminal closed before the write.
     Closed,
+    /// The program or its input ended before the write.
     Ended,
+    /// An interrupt key cut this part of a paste.
     Interrupted,
+    /// The owner's description of another failure, including its causes.
     System(String),
 }
 
@@ -122,7 +144,14 @@ impl From<TerminalError> for Failure {
             TerminalError::Write(TerminalWriteError::Closed) => Self::Closed,
             TerminalError::Write(TerminalWriteError::Ended) => Self::Ended,
             TerminalError::Write(TerminalWriteError::PasteCut) => Self::Interrupted,
-            error => Self::System(describe_error(&error)),
+            TerminalError::Write(TerminalWriteError::Failed(_))
+            | TerminalError::UnknownTerminal(_)
+            | TerminalError::Draining
+            | TerminalError::Spawn(_)
+            | TerminalError::Resize(_)
+            | TerminalError::PasteCut(_)
+            | TerminalError::Kill(_)
+            | TerminalError::Close(_) => Self::System(describe_error(&error)),
         }
     }
 }
@@ -294,7 +323,7 @@ async fn apply(
                 terminals
                     .queue_paste_part(handle, bytes, part)?
                     .taken()
-                    .await?
+                    .await?;
             }
             Command::Write {
                 wait_until_written: true,

@@ -125,11 +125,13 @@ pub struct Terminals {
     drain_result: OnceCell<DrainResult>,
 }
 
-// The shell mode needs a live read loop and a place in the drain before the launch is sent.
-// Canceling that wait must end the process even if the mode already started its program.
+/// Ends a tracked shell if launch confirmation fails or the caller stops waiting.
 struct PendingLaunch<'a> {
+    /// The registry the shell joined before the launch frame was sent.
     live: &'a LiveTerminals,
+    /// Schedules cleanup if the launch future drops before confirmation.
     runtime: Handle,
+    /// Cleared when the caller takes ownership of the confirmed terminal.
     handle: Option<TerminalHandle>,
 }
 
@@ -250,6 +252,8 @@ impl Terminals {
         Ok(terminal)
     }
 
+    /// Register a started loop under the drain lock. If shutdown won the race, end the shell
+    /// and refuse the launch.
     fn track<L: ScreenListener>(
         &self,
         handle: TerminalHandle,
@@ -532,6 +536,7 @@ impl fmt::Display for TerminalHandle {
 }
 
 impl TerminalEntry {
+    /// The local process ID while this shell is still eligible to represent the person.
     fn person_process_id(&self) -> Option<u32> {
         if self.control.has_agent_input.load(Ordering::Acquire) {
             return None;
@@ -539,6 +544,7 @@ impl TerminalEntry {
         self.running_process_id()
     }
 
+    /// The local process ID, absent after exit or when the PTY belongs to another process.
     fn running_process_id(&self) -> Option<u32> {
         if self.control.has_child_exited() {
             return None;
@@ -546,6 +552,7 @@ impl TerminalEntry {
         self.control.process_id()
     }
 
+    /// Stop accepting input and schedule a kill for a shell whose caller never took ownership.
     fn end_unclaimed(self: Arc<Self>, runtime: &Handle, handle: TerminalHandle) {
         self.control.begin_close();
         runtime.spawn(async move {
@@ -559,6 +566,7 @@ impl TerminalEntry {
         });
     }
 
+    /// Deliver the signal through the PTY owner. Propagate delivery failures.
     async fn signal(self: &Arc<Self>, signal: TerminalSignal) -> Result<(), KillError> {
         if let Some(remote) = &self.control.remote {
             if self.control.has_child_exited() {

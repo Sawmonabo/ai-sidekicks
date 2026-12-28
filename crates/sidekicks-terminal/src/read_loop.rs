@@ -203,9 +203,9 @@ where
         read_loop.run(pty_slot).instrument(span),
     )?;
     Ok(StartedLoop {
-        output,
         control,
         screen,
+        output,
     })
 }
 

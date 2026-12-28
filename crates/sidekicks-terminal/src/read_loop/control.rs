@@ -88,10 +88,9 @@ pub struct WriteTaken {
 impl TerminalControl {
     /// Wakes the owner of the terminal master for a command operation.
     pub(crate) async fn foreground(&self, command: ForegroundCommand) -> io::Result<()> {
-        self.foreground
-            .send(command)
-            .await
-            .map_err(|_| loop_ended_error())?;
+        if self.foreground.send(command).await.is_err() {
+            return Err(loop_ended_error());
+        }
         self.waker.wake();
         Ok(())
     }
