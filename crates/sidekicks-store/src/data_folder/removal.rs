@@ -194,6 +194,7 @@ impl RemovalRoot {
 
 impl StoredTree {
     /// Bind this source and every selected descendant to the same capture ledger.
+    #[must_use]
     pub fn with_capture_space(mut self, space: CaptureSpace) -> Self {
         self.capture = Some(space);
         self
@@ -292,8 +293,8 @@ impl StoredTree {
         self.verify()?;
         let mut child = self.clone();
         let selected = child.selected.take().ok_or(io::ErrorKind::NotFound)?;
-        child.parents.push((child.path, selected));
-        child.path = path.to_owned();
+        let parent = std::mem::replace(&mut child.path, path.to_owned());
+        child.parents.push((parent, selected));
         child.finish_binding(Selection::Existing)
     }
 

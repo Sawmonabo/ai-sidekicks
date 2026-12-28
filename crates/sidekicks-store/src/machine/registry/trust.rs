@@ -15,6 +15,7 @@ use sidekicks_contracts::trust::canonical::statement_hash;
 use sidekicks_contracts::trust_statement::{
     TrustStatement, TrustStatementHash, TrustStatementKind,
 };
+use sidekicks_contracts::wire::id::UuidText;
 
 use super::MachineRegistry;
 use crate::database::connection::read_pool::{DatabaseReadError, ReadLength};
@@ -166,7 +167,7 @@ impl TrustedSuffix {
                 bindings: StatementBindings::Named(vec![
                     text_binding("@origin", origin.as_str()),
                     text_binding("@user", user.text().as_str()),
-                    nullable_text_binding("@owner", owner.as_ref().map(|id| id.as_str())),
+                    nullable_text_binding("@owner", owner.as_ref().map(UuidText::as_str)),
                     text_binding("@hash", hash.as_str()),
                     nullable_text_binding(
                         "@previous",

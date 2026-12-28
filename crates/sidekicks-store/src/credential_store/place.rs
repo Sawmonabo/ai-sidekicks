@@ -440,7 +440,9 @@ pub(super) async fn move_items(
     };
     let refusal = match failure {
         MoveRefusal::Unchanged(refusal) if !resumed => refusal,
-        other => return Err(MoveRefusal::Unresolved(other.into())),
+        MoveRefusal::Unchanged(refusal) | MoveRefusal::Unresolved(refusal) => {
+            return Err(MoveRefusal::Unresolved(refusal));
+        }
     };
     let reverse = async {
         items.verify_record(Some(&moving.snapshot)).await?;

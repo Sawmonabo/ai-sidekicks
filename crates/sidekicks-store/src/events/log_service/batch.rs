@@ -21,6 +21,8 @@ impl EventLogService {
         self.prepare_together(appends)?.await
     }
 
+    /// Refuse invalid or oversized batches before taking locks. Await the returned
+    /// future to queue the batch and receive its commit result.
     pub(crate) fn prepare_together(
         &self,
         appends: Vec<(UnsequencedEventEnvelope, EventLogAppendOptions)>,

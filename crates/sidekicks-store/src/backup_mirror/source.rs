@@ -39,6 +39,7 @@ const SWAP: &str = "swap-";
 const PREVIOUS: &str = "previous";
 const NEXT: &str = "next";
 
+#[derive(Clone, Copy)]
 pub(super) enum Destination<'a> {
     Mirror(&'a Path, &'a dyn Fn() -> io::Result<()>),
     Restore(&'a Path),
@@ -525,9 +526,9 @@ impl Leveling<'_> {
         let Some(session) = parts.next() else {
             return CloneBranch::Parent;
         };
-        if !session
+        if session
             .to_str()
-            .is_some_and(|name| SessionId::new(name).is_ok())
+            .is_none_or(|name| SessionId::new(name).is_err())
         {
             return CloneBranch::Other;
         }

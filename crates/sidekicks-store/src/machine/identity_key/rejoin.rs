@@ -12,7 +12,9 @@ use sidekicks_contracts::account::oauth::{
 use sidekicks_contracts::account::sign_in::AccountSelection;
 use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_contracts::device::{LinkPredecessor, PairingId};
-use sidekicks_contracts::trust_statement::{ChannelPublicKey, MachineIdentityKey, TrustStatement};
+use sidekicks_contracts::trust_statement::{
+    ChannelPublicKey, MachineIdentityKey, TrustStatement, TrustStatementHash,
+};
 use tokio::sync::MutexGuard;
 use x25519_dalek::StaticSecret;
 
@@ -307,7 +309,7 @@ impl MachineIdentity {
             RejoinRequest::SignIn => return Ok(staged.proposal(origin)),
             RejoinRequest::Link(id) if staged.previous.retained.is_some() => id,
             RejoinRequest::FirstRetired(id) if staged.previous.retained.is_none() => id,
-            _ => return Ok(None),
+            RejoinRequest::Link(_) | RejoinRequest::FirstRetired(_) => return Ok(None),
         };
         if staged.latest(origin).is_some() {
             return Ok(staged.proposal(origin));
@@ -383,7 +385,14 @@ impl MachineIdentity {
                     identity_key: identity_key.clone(),
                     channel_key: channel_key.clone(),
                 }),
-                _ => None,
+                TrustStatement::DeviceLinked { .. }
+                | TrustStatement::DeviceRenamed { .. }
+                | TrustStatement::DeviceRevoked { .. }
+                | TrustStatement::AccountPasskeyAdded { .. }
+                | TrustStatement::AccountPasskeyRemoved { .. }
+                | TrustStatement::MachineAdded { .. }
+                | TrustStatement::MachineRenamed { .. }
+                | TrustStatement::MachineRemoved { .. } => None,
             })
             .ok_or(IdentityKeyError::Changed)?;
         let candidate = staged
@@ -422,7 +431,10 @@ impl MachineIdentity {
             ),
             bindings: StatementBindings::Named(vec![
                 text_binding("@machine", store.machine_id.as_str()),
-                nullable_text_binding("@head", suffix.after.as_ref().map(|head| head.as_str())),
+                nullable_text_binding(
+                    "@head",
+                    suffix.after.as_ref().map(TrustStatementHash::as_str),
+                ),
                 text_binding("@origin", account.expected_relay_origin.as_str()),
                 text_binding("@user", account.expected_user_id.text().as_str()),
                 (

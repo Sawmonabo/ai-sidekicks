@@ -11,6 +11,7 @@ use sidekicks_contracts::account::sign_in::AccountSignOutCause;
 use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::id::UserId;
+use sidekicks_contracts::trust_statement::TrustStatementHash;
 use sidekicks_contracts::wire::id::IdError;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 
@@ -160,7 +161,7 @@ pub async fn record_hosted_sign_in(
     let mut bindings = identity_bindings(relay_origin, &user);
     bindings.push(nullable_text_binding(
         "@head",
-        trust.after.as_ref().map(|head| head.as_str()),
+        trust.after.as_ref().map(TrustStatementHash::as_str),
     ));
     bindings.push(nullable_text_binding(
         "@relaySpki",

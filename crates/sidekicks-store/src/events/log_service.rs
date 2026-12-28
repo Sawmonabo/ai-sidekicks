@@ -90,6 +90,7 @@ pub enum SessionWrite<'a> {
     Append(&'a str),
 }
 
+/// Check whether a session accepts a call before dispatch or an event before append.
 pub(crate) type SessionWriteCheck =
     dyn Fn(&SessionId, SessionWrite<'_>) -> Result<(), SessionAppendRefusal> + Send + Sync;
 

@@ -113,7 +113,15 @@ impl From<WriteError> for EventAppendError {
             WriteError::Failed(WriteJobFailure::EventRow(SessionEventInsertError::ReadOnly)) => {
                 Self::SessionWriteRefused(SessionAppendRefusal::ReadOnly)
             }
-            other => Self::Write(other),
+            WriteError::Refused { .. }
+            | WriteError::Failed(_)
+            | WriteError::BatchFailed(_)
+            | WriteError::TooLarge { .. }
+            | WriteError::HistoryTooLarge
+            | WriteError::Ended(_)
+            | WriteError::ClosedWhileHeld
+            | WriteError::ClosedAtDrainBound
+            | WriteError::Closed => Self::Write(error),
         }
     }
 }

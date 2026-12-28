@@ -55,13 +55,12 @@ impl MirrorDirectory {
     }
 
     fn destination(storage: &Path, path: &Path) -> io::Result<Self> {
-        let held = match HeldFolder::open_stored(storage, path).none_if_missing()? {
-            Some(held) => held,
-            None => {
-                let parent = path.parent().ok_or_else(changed)?;
-                let name = path.file_name().ok_or_else(changed)?;
-                HeldFolder::open_stored(storage, parent)?.create_held_private_child(parent, name)?
-            }
+        let held = if let Some(held) = HeldFolder::open_stored(storage, path).none_if_missing()? {
+            held
+        } else {
+            let parent = path.parent().ok_or_else(changed)?;
+            let name = path.file_name().ok_or_else(changed)?;
+            HeldFolder::open_stored(storage, parent)?.create_held_private_child(parent, name)?
         };
         Self::clones(storage, path, &held)
     }

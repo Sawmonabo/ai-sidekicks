@@ -88,6 +88,7 @@ fn decode(file: Option<&FileSnapshot>) -> io::Result<Evidence> {
         .map_err(io::Error::other)
 }
 
+#[derive(Clone, Copy)]
 enum OwnerSet<'a> {
     Moves,
     Projected(&'a Attempt),

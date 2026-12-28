@@ -523,7 +523,11 @@ fn level_with_git_folders(
         selection,
         session_clones: match origin {
             MirrorCopySource::Sessions(relative) => Some(relative),
-            _ => None,
+            MirrorCopySource::Place
+            | MirrorCopySource::Selected(_)
+            | MirrorCopySource::Folder(_)
+            | MirrorCopySource::RetainClones(_)
+            | MirrorCopySource::KeptAsIs => None,
         },
         stop,
         report: &mut *report,

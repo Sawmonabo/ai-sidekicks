@@ -77,10 +77,11 @@ fn value_bytes(value: &serde_json::Value) -> usize {
             size_of_val(values.as_slice()) + values.iter().map(value_bytes).sum::<usize>()
         }
         serde_json::Value::Object(map) => object_bytes(map),
-        _ => 0,
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => 0,
     }
 }
 
+/// Charge the history budget for object entries and their nested allocations.
 pub(crate) fn object_bytes(map: &serde_json::Map<String, serde_json::Value>) -> usize {
     map.iter()
         .map(|(key, value)| {
@@ -93,10 +94,11 @@ fn binding_bytes(value: &Value) -> usize {
     match value {
         Value::Text(text) => text.capacity(),
         Value::Blob(bytes) => bytes.capacity(),
-        _ => 0,
+        Value::Null | Value::Integer(_) | Value::Real(_) => 0,
     }
 }
 
+/// Charge the history budget for a statement, its owned SQL and its bound values.
 pub(crate) fn statement_bytes(statement: &WriteStatement) -> usize {
     let sql = match &statement.sql {
         Cow::Borrowed(_) => 0,
