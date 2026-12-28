@@ -349,6 +349,22 @@ impl Attempt {
             Event::ChannelBufferedAmountLow(id) if Some(id) == self.channel => {
                 return Some(PeerEvent::Writable);
             }
+            Event::ChannelClose(_)
+            | Event::ChannelBufferedAmountLow(_)
+            | Event::Closed
+            | Event::MediaAdded(_)
+            | Event::MediaData(_)
+            | Event::MediaChanged(_)
+            | Event::PeerStats(_)
+            | Event::MediaIngressStats(_)
+            | Event::MediaEgressStats(_)
+            | Event::EgressBitrateEstimate(_)
+            | Event::KeyframeRequest(_)
+            | Event::StreamPaused(_)
+            | Event::SenderFeedback(_)
+            | Event::RtpPacket(_)
+            | Event::AppSpecificFeedback(_)
+            | Event::RawPacket(_) => return None,
             _ => return None,
         };
         if let Some((local, remote, when)) = input {
@@ -363,6 +379,6 @@ pub(super) async fn loss(deadline: Option<Instant>) {
     if let Some(when) = deadline {
         sleep_until(when).await;
     } else {
-        pending().await
+        pending::<()>().await;
     }
 }

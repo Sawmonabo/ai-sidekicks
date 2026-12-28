@@ -19,6 +19,7 @@ use sidekicks_contracts::preview::staging::{
     PREVIEW_FILE_PART_MAX_BYTES, PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES, PreviewFilePart,
     PreviewSaveId, PreviewSaveReadResponse,
 };
+use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::attachment::parse_received;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{
@@ -65,11 +66,15 @@ struct Pending {
     file: Option<File>,
 }
 
-fn refused() -> DispatchError {
-    DispatchError::Refused(DomainError::new(
+fn unavailable() -> DomainError {
+    DomainError::new(
         "This page save is unavailable",
         RefusalCode::PreviewFilePathRefused,
-    ))
+    )
+}
+
+fn refused() -> DispatchError {
+    DispatchError::Refused(unavailable())
 }
 
 fn fault(error: impl std::error::Error + Send + Sync + 'static) -> DispatchError {
@@ -183,7 +188,10 @@ impl Capture {
         let view = self.view.upgrade().ok_or_else(refused)?;
         let next =
             parse_received::<Element>(reply.json.get().as_bytes(), reply.attachments.clone())
-                .map_err(|_| refused())?;
+                // Only the top-level message is guaranteed to omit the received value.
+                .map_err(|error| {
+                    DispatchError::Refused(unavailable().with_source(error.to_string()))
+                })?;
         match next {
             Element::Save {
                 ref page_id, size, ..
@@ -266,7 +274,9 @@ impl Capture {
                 })
                 .map(Some);
             }
-            _ => return Ok(Some(proxy::encode(reply))),
+            Element::Frame { .. } | Element::Menu { .. } | Element::FileChooser { .. } => {
+                return Ok(Some(proxy::encode(reply)));
+            }
         }
         if self
             .pending
@@ -315,7 +325,7 @@ impl Capture {
             return encode_checked(&Element::SaveCanceled {
                 page_id: target.page_id,
                 file_name: file_name.clone(),
-                on_this_computer: Some(Default::default()),
+                on_this_computer: Some(True::default()),
             });
         };
         let ready = Arc::new(Ready {

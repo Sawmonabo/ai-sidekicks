@@ -183,21 +183,18 @@ impl Transfer<'_> {
                         hold.discard();
                     }
                     let generation = Arc::clone(&pipe.generation);
-                    match Direct::begin(pipe, self.local, self.peer, self.role).await {
-                        Some(started) => {
-                            direct = Some(started);
-                            continue;
-                        }
-                        None => {
-                            let _closed = self
-                                .device
-                                .commands
-                                .send(Command::Discard(generation))
-                                .await;
-                            direct = None;
-                            continue;
-                        }
-                    }
+                    let Some(started) = Direct::begin(pipe, self.local, self.peer, self.role).await
+                    else {
+                        let _closed = self
+                            .device
+                            .commands
+                            .send(Command::Discard(generation))
+                            .await;
+                        direct = None;
+                        continue;
+                    };
+                    direct = Some(started);
+                    continue;
                 }
                 Event::Opening(None) => {
                     opening = false;

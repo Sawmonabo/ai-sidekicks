@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use super::{COOKIE, SharedPort, SharedPorts, empty};
 
 /// Require origin-form, the exact HTTPS host and a matching origin for writes
-/// and WebSockets. A navigation (including the initial redirect) may arrive
+/// and WebSocket upgrades. A navigation (including the initial redirect) may arrive
 /// from the web client. A sibling port is same-site but a different origin.
 pub(super) fn addressed_to(request: &Request<Incoming>, host: &str) -> bool {
     let headers = request.headers();

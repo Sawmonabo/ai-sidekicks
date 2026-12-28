@@ -1,5 +1,5 @@
 //! Use snow's ring acceleration and X25519 resolver. Signal a failed agreement on an
-//! all-zero result as WebCrypto does. Retire the held keys when snow drops each primitive.
+//! all-zero result as `WebCrypto` does. Retire the held keys when snow drops each primitive.
 
 use snow::Error;
 use snow::params::{CipherChoice, DHChoice, HashChoice};

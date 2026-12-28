@@ -138,6 +138,8 @@ async fn first_address(events: Receiver<HostnameResolutionEvent>) -> Option<IpAd
             | HostnameResolutionEvent::SearchStopped(_) => {
                 return None;
             }
+            HostnameResolutionEvent::SearchStarted(_)
+            | HostnameResolutionEvent::AddressesRemoved(..) => {}
             _ => {}
         }
     }

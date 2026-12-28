@@ -103,15 +103,19 @@ impl RemoteControl {
                 () = cancellation.cancelled() => return Err(HandlerError::Canceled),
                 () = grant.stop.cancelled() => return Err(denied()),
                 result = async {
-                    sender.send(request).await.map_err(|_|remote_off())?;
-                    match reply.await.map_err(|_|remote_off())?? {
+                    // The send error owns the rejected grant. Keep only its channel diagnostic.
+                    sender.send(request).await
+                        .map_err(|error| remote_off().with_source(error.to_string()))?;
+                    match reply.await.map_err(|error| remote_off().with_source(error))?? {
                         ClientAccess::Ready(client) => Ok(Some(client)),
                         ClientAccess::Draining(mut drained) => {
                             let _closed = drained.changed().await;
-                            Ok::<_,HandlerError>(None)
+                            Ok::<_, HandlerError>(None)
                         }
                     }
-                } => if let Some(client)=result? {return Ok(client)}
+                } => if let Some(client) = result? {
+                    return Ok(client);
+                }
             }
         }
     }

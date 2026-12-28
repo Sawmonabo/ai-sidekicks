@@ -27,6 +27,7 @@ pub(super) struct Remote {
     pub(super) creds: IceCreds,
 }
 
+#[derive(Clone, Copy)]
 enum Description<'a> {
     Offer(&'a SdpOffer),
     Answer(&'a SdpAnswer),

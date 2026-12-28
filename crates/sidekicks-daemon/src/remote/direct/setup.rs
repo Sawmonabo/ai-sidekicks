@@ -27,21 +27,25 @@ pub(crate) fn methods(commands: mpsc::Sender<Command>) -> MethodRegistry {
             let offers = offers.clone();
             async move {
                 let (reply, answer) = oneshot::channel();
-                offers
+                // Closing either channel ends this connection's subscription.
+                if offers
                     .send(Command::Subscribe { id, request, reply })
                     .await
-                    .map_err(|_| HandlerError::Canceled)?;
-                let states = answer
-                    .await
-                    .map_err(|_| HandlerError::Canceled)?
-                    .map_err(|code| {
-                        let message = if code == RefusalCode::ChannelDirectPathAlreadyDirect {
-                            "This connection is already using a direct path"
-                        } else {
-                            "The direct connection offer could not be accepted"
-                        };
-                        DomainError::new(message, code)
-                    })?;
+                    .is_err()
+                {
+                    return Err(HandlerError::Canceled);
+                }
+                let Ok(answer) = answer.await else {
+                    return Err(HandlerError::Canceled);
+                };
+                let states = answer.map_err(|code| {
+                    let message = if code == RefusalCode::ChannelDirectPathAlreadyDirect {
+                        "This connection is already using a direct path"
+                    } else {
+                        "The direct connection offer could not be accepted"
+                    };
+                    DomainError::new(message, code)
+                })?;
                 Ok((
                     SubscribeAcknowledgmentResponse {
                         subscription_id: id,
@@ -56,12 +60,13 @@ pub(crate) fn methods(commands: mpsc::Sender<Command>) -> MethodRegistry {
         .register::<ChannelDirectPathCandidateAdd, _>(move |request, context| {
             let commands = commands.clone();
             async move {
-                let sent = context
+                let Some(Ok(())) = context
                     .cancellation
                     .run_until_cancelled(commands.send(Command::Candidate(request)))
                     .await
-                    .ok_or(HandlerError::Canceled)?;
-                sent.map_err(|_| HandlerError::Canceled)?;
+                else {
+                    return Err(HandlerError::Canceled);
+                };
                 Ok(EmptyPayload {})
             }
             .boxed()

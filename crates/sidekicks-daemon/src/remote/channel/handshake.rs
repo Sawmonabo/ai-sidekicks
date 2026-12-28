@@ -23,6 +23,11 @@ pub(super) struct Binding {
 
 pub(super) struct Pending(Box<HandshakeState>);
 
+enum Role {
+    Initiator,
+    Responder,
+}
+
 impl Binding {
     pub(super) fn new(
         local: Arc<MachineIdentity>,
@@ -44,7 +49,7 @@ impl Binding {
     }
 
     pub(super) async fn begin(&self, kind: ChannelKind) -> Result<(Pending, Bytes), ChannelError> {
-        let mut handshake = self.build(|builder| builder.build_initiator()).await?;
+        let mut handshake = self.build(Role::Initiator).await?;
         let first = write(&mut handshake, kind)?;
         Ok((Pending(handshake), first))
     }
@@ -60,7 +65,7 @@ impl Binding {
         }
         let mut handshake = match pending {
             Some(Pending(handshake)) => handshake,
-            None => self.build(|builder| builder.build_responder()).await?,
+            None => self.build(Role::Responder).await?,
         };
         if handshake.read_message(&message[1..], &mut [])? != 0 {
             return Err(ChannelError::InvalidFrame);
@@ -73,10 +78,7 @@ impl Binding {
         Ok((handshake.into_transport_mode()?, answer))
     }
 
-    async fn build(
-        &self,
-        build: impl FnOnce(Builder<'_>) -> Result<HandshakeState, snow::Error>,
-    ) -> Result<Box<HandshakeState>, ChannelError> {
+    async fn build(&self, role: Role) -> Result<Box<HandshakeState>, ChannelError> {
         let params = self.profile.name().parse()?;
         let handshake = self
             .local
@@ -85,7 +87,11 @@ impl Binding {
                     .local_private_key(secret)?
                     .remote_public_key(&self.peer.key)?
                     .prologue(&self.prologue)?;
-                build(builder).map(Box::new)
+                match role {
+                    Role::Initiator => builder.build_initiator(),
+                    Role::Responder => builder.build_responder(),
+                }
+                .map(Box::new)
             })
             .await??;
         Ok(handshake)

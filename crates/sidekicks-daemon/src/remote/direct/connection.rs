@@ -145,7 +145,7 @@ impl Connection {
                     Some(command) => self.command(command).await?,
                     None => return Ok(()),
                 },
-                () = subscription_ended(&self.role), if self.channel.is_none() => {
+                () = subscription_ended(self.role.as_ref()), if self.channel.is_none() => {
                     self.end().await;
                     self.role = None;
                 }
@@ -394,7 +394,7 @@ impl Connection {
         }
         match &mut self.role {
             Some(Role::Answerer(sender)) => {
-                let candidates = self.peer.as_ref().map(Peer::candidates).unwrap_or_default();
+                let candidates = self.peer.as_ref().map_or_else(Vec::new, Peer::candidates);
                 sender.send_modify(|state| {
                     state.candidates = candidates;
                     state.restart_requests = SafeInt::new(state.restart_requests.get() + 1)
@@ -440,7 +440,7 @@ impl Connection {
     }
 
     fn publish_candidates(&self) {
-        let candidates = self.peer.as_ref().map(Peer::candidates).unwrap_or_default();
+        let candidates = self.peer.as_ref().map_or_else(Vec::new, Peer::candidates);
         match &self.role {
             Some(Role::Answerer(sender)) => {
                 sender.send_if_modified(|state| update(&mut state.candidates, candidates));
@@ -551,7 +551,7 @@ async fn next_write(channel: &mut Option<Channel>) -> Option<Write> {
     }
 }
 
-async fn subscription_ended(role: &Option<Role>) {
+async fn subscription_ended(role: Option<&Role>) {
     match role {
         Some(Role::Answerer(states)) => states.closed().await,
         Some(Role::Offerer { current, .. }) => current.closed().await,

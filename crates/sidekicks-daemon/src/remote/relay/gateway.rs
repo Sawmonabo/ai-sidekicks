@@ -207,14 +207,13 @@ impl Connections<'_> {
         let mut leg = None;
         let mut first = None;
         loop {
-            let mut current = match leg.take() {
-                Some(current) => current,
-                None => {
-                    let Some(next) = legs.recv().await else {
-                        return;
-                    };
-                    next
-                }
+            let mut current = if let Some(current) = leg.take() {
+                current
+            } else {
+                let Some(next) = legs.recv().await else {
+                    return;
+                };
+                next
             };
             if current.end.is_cancelled() {
                 first = None;
@@ -327,12 +326,13 @@ pub(super) fn writer(
         writes
             .send(Write { frame, sent })
             .await
-            .map_err(|_| closed())?;
-        receipt.await.map_err(|_| closed())?;
+            // Retain the channel diagnostic without holding the rejected frame.
+            .map_err(|error| closed(error.to_string()))?;
+        receipt.await.map_err(closed)?;
         Ok::<_, FramingError>(writes)
     }))
 }
 
-fn closed() -> FramingError {
-    FramingError::Io(io::ErrorKind::BrokenPipe.into())
+fn closed(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> FramingError {
+    FramingError::Io(io::Error::new(io::ErrorKind::BrokenPipe, cause))
 }

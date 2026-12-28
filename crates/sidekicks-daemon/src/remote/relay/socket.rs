@@ -74,11 +74,7 @@ pub(super) async fn dial(
             .headers()
             .get_all(header::SEC_WEBSOCKET_PROTOCOL)
             .iter();
-        if !echoed
-            .next()
-            .is_some_and(|value| value == RELAY_SUBPROTOCOL)
-            || echoed.next().is_some()
-        {
+        if echoed.next().is_none_or(|value| value != RELAY_SUBPROTOCOL) || echoed.next().is_some() {
             return Err(RelayError::Protocol);
         }
         Ok(socket)

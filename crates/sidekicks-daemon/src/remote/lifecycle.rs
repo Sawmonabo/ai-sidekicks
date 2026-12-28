@@ -175,7 +175,7 @@ impl RemoteControl {
                         }
                         let approvals = remote.file.remote_approvals().await?;
                         if approvals.active.as_ref() != Some(&grant.identity) {
-                            return Err(remote_off());
+                            return Err(remote_off().into());
                         }
                         remote
                             .file
@@ -289,7 +289,7 @@ impl RemoteControl {
     ) -> Result<MachineSettings, HandlerError> {
         let owner = &grant.identity;
         if changes.has_changed().unwrap_or(true) {
-            return Err(remote_off());
+            return Err(remote_off().into());
         }
         if cancellation.is_cancelled() {
             return Err(HandlerError::Canceled);
@@ -303,7 +303,7 @@ impl RemoteControl {
                 .map_err(approval_failure)?
             {
                 self.forget(owner).await?;
-                return Err(remote_off());
+                return Err(remote_off().into());
             }
             return self
                 .account
@@ -328,7 +328,7 @@ impl RemoteControl {
             .await?;
         let approved = tokio::select! {
             biased;
-            _ = changes.changed() => return Err(remote_off()),
+            _ = changes.changed() => return Err(remote_off().into()),
             () = cancellation.cancelled() => return Err(HandlerError::Canceled),
             result = self.account.update_permission(grant, true) => {
                 result.map_err(approval_failure)?
@@ -336,12 +336,12 @@ impl RemoteControl {
         };
         if !approved {
             self.forget(owner).await?;
-            return Err(remote_off());
+            return Err(remote_off().into());
         }
         self.account
             .with_grant(grant, async {
                 if changes.has_changed().unwrap_or(true) {
-                    return Err(remote_off());
+                    return Err(remote_off().into());
                 }
                 if cancellation.is_cancelled() {
                     return Err(HandlerError::Canceled);
@@ -404,7 +404,7 @@ impl RemoteControl {
                     .active(grant, devices, settings, services, stop, &mut refused)
                     .await;
                 drop(connected);
-                if outcome.as_ref().is_err_and(|error| is_off(error)) {
+                if outcome.as_ref().is_err_and(is_off) {
                     let _change = self.changes.lock().await;
                     // A newer explicit change owns the decision if it won the lock.
                     if changes.has_changed().unwrap_or(true) {
@@ -531,7 +531,7 @@ impl RemoteControl {
 
     async fn register(&self, grant: &RemoteGrant) -> Result<MachineIdentityKey, HandlerError> {
         if !self.account.read_permission(grant).await? {
-            return Err(remote_off());
+            return Err(remote_off().into());
         }
         self.account.register(grant).await
     }
@@ -872,12 +872,11 @@ fn is_off(error: &HandlerError) -> bool {
     )
 }
 
-pub(super) fn remote_off() -> HandlerError {
+pub(super) fn remote_off() -> DomainError {
     DomainError::new(
         "Remote Control is off",
         RefusalCode::MachineRemoteControlOff,
     )
-    .into()
 }
 
 fn approval_failure(error: HandlerError) -> HandlerError {

@@ -24,8 +24,6 @@ use tokio_util::sync::CancellationToken;
 use self::connection::Connection;
 use self::local_names::LocalNames;
 use self::peer::Peer;
-pub(crate) use self::setup::methods;
-pub(super) use self::setup::offer;
 use super::channel::Peer as AuthenticatedPeer;
 
 mod connection;
@@ -37,6 +35,9 @@ mod public_address;
 mod remote_candidates;
 mod setup;
 mod sockets;
+
+pub(crate) use self::setup::methods;
+pub(super) use self::setup::offer;
 
 /// Two computers may be connected in both directions. Each has its own RTC identity.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -67,20 +68,33 @@ pub(super) struct DevicePeer {
 
 /// Commands are serialized with the peer's own events, including the transition to direct.
 pub(crate) enum Command {
+    /// Answer a remote offer and publish candidate changes until the subscription ends.
     Subscribe {
+        /// Identifies this offer when later candidates arrive.
         id: SubscriptionId,
+        /// The peer's offer for this generation.
         request: ChannelDirectPathSubscribeRequest,
+        /// Returns the answer stream or the reason the offer was refused.
         reply: oneshot::Sender<Result<watch::Receiver<ChannelDirectPathState>, RefusalCode>>,
     },
+    /// Add a remote candidate to the named subscription.
     Candidate(ChannelDirectPathCandidateAddRequest),
+    /// Start sending local offers and their candidate updates.
     Offer(oneshot::Sender<watch::Receiver<LocalOffer>>),
+    /// Apply an answer or candidate update only to its original offer.
     Answer {
+        /// Local offer sequence, advanced on each restart.
         sequence: u64,
+        /// Remote subscription that supplied this answer.
         id: SubscriptionId,
+        /// Latest answer, candidates and restart requests.
         state: ChannelDirectPathState,
     },
+    /// Mark the named generation direct after both carriers agree on the boundary.
     CutOver(Arc<()>),
+    /// Close the current generation, retaining an established peer for a restart.
     End(Arc<()>),
+    /// Retire a failed generation and its peer so the identity cannot be reused.
     Discard(Arc<()>),
 }
 

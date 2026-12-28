@@ -1,6 +1,8 @@
 //! The local transport owns the selection. Pass only the requested operation
 //! over its authenticated channel. Each leg keeps its own ids and flow control.
 
+use std::sync::Arc;
+
 use futures::future::{BoxFuture, ready};
 use futures::{FutureExt as _, StreamExt as _};
 use sidekicks_client::error::{ClientError, LinkFault};
@@ -23,7 +25,6 @@ use sidekicks_ipc::registry::{
     DispatchError, EncodedFeed, EncodedValue, HandlerContext, Reply, Request, read_params,
 };
 use sidekicks_ipc::stream::feed::SendGate;
-use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use super::{State, View, saves};
@@ -66,7 +67,7 @@ fn eligible(method: &str) -> bool {
 
 pub(super) fn dispatch(
     view: &Arc<View>,
-    route: MachineRoute,
+    route: &MachineRoute,
     descriptor: &'static MethodDescriptor,
     request: Request,
     context: HandlerContext,
@@ -137,8 +138,8 @@ pub(super) fn dispatch(
                 acknowledgment: encode(ack),
                 feed: Box::new(Stream {
                     remote,
-                    stop,
                     capture,
+                    stop,
                 }),
             })
         }
@@ -220,6 +221,12 @@ pub(super) fn failure(error: &ClientError) -> DispatchError {
         ClientError::Remote(_) | ClientError::Unavailable { .. } => {
             DispatchError::Remote(Box::new(wire_error(error)))
         }
-        _ => DispatchError::Internal("The selected machine could not complete the request".into()),
+        ClientError::Reply { .. }
+        | ClientError::Request { .. }
+        | ClientError::RunFolder(_)
+        | ClientError::ScheduledService(_)
+        | ClientError::Token { .. } => {
+            DispatchError::Internal("The selected machine could not complete the request".into())
+        }
     }
 }

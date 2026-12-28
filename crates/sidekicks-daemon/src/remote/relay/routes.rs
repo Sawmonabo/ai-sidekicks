@@ -115,7 +115,7 @@ impl Routes {
                 self.web.remove(&route);
                 Some(Body::Close(None))
             }
-            Body::Open(peer) => self.open(route, peer),
+            Body::Open(peer) => self.open(route, &peer),
             Body::PortOpen(port) => self.open_web(route, port),
             Body::Close(_) => {
                 self.links.remove(&route);
@@ -156,15 +156,15 @@ impl Routes {
         self.links.remove(&route).map(|_| Body::Close(code))
     }
 
-    fn open(&mut self, route: Route, id: PeerId) -> Option<Body> {
+    fn open(&mut self, route: Route, id: &PeerId) -> Option<Body> {
         let peers = self.peers.borrow();
-        let peer = peers.get(&id).cloned();
+        let peer = peers.get(id).cloned();
         let Some(peer) = peer.filter(|peer| peer.id() != &self.local) else {
             return Some(Body::Close(None));
         };
         // Retire this relay leg. A working direct connection survives until
         // the replacement has authenticated and starts a new lane exchange.
-        self.links.retain(|_, link| link.peer.id() != &id);
+        self.links.retain(|_, link| link.peer.id() != id);
         self.devices.retain(&peers);
         let connection = self.devices.open(&peer);
         self.links.insert(

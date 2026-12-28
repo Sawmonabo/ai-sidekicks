@@ -53,7 +53,7 @@ impl MappingTarget {
         }
         let gateway = network.gateways.iter().find_map(|gateway| match *gateway {
             IpAddr::V4(address) if shares_subnet(network, base.ip(), *gateway) => Some(address),
-            _ => None,
+            IpAddr::V4(_) | IpAddr::V6(_) => None,
         })?;
         Some(Self {
             base,
@@ -248,7 +248,7 @@ impl Lease {
                     ROUTER_REQUEST,
                     gateway.remove_port(PortMappingProtocol::UDP, target.port.get()),
                 )
-                .await??
+                .await??;
             }
         }
         Ok(())

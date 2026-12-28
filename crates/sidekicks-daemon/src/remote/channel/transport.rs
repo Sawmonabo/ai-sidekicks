@@ -47,7 +47,6 @@ impl Transport {
         message.truncate(length);
         let first = message.first().ok_or(ChannelError::InvalidFrame)?;
         match ChannelKind::from_repr(*first) {
-            Some(ChannelKind::Handshake) => Err(ChannelError::InvalidFrame),
             Some(ChannelKind::Rekey) => {
                 if self.initiates() != self.pending.is_some() {
                     return Err(ChannelError::InvalidFrame);
@@ -65,7 +64,7 @@ impl Transport {
             Some(ChannelKind::CutOver) if message.len() == 1 => {
                 Ok(Received::Message(ChannelFrame::CutOver))
             }
-            Some(ChannelKind::CutOver) => Err(ChannelError::InvalidFrame),
+            Some(ChannelKind::Handshake | ChannelKind::CutOver) => Err(ChannelError::InvalidFrame),
             None => {
                 let frame = FrameCodec
                     .decode(&mut message)?

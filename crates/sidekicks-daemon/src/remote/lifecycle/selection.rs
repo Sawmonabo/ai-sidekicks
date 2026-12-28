@@ -159,7 +159,7 @@ pub(super) fn register(
     registry.route_machines(Box::new(move |route, descriptor, request, context| {
         let key = (context.transport_id, route.subscription_id);
         match lookup(&views, key) {
-            Ok(view) => proxy::dispatch(&view, route, descriptor, request, context),
+            Ok(view) => proxy::dispatch(&view, &route, descriptor, request, context),
             Err(error) => futures::future::ready(Err(error.into())).boxed(),
         }
     }));

@@ -217,7 +217,7 @@ pub(super) async fn connect(
                 if account.read_permission(grant).await? {
                     Ok(Disconnect::Retry)
                 } else {
-                    Err(remote_off())
+                    Err(remote_off().into())
                 }
             }
         }
