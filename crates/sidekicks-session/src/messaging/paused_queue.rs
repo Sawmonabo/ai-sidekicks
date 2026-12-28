@@ -2,6 +2,7 @@
 //! so attachments and message text stay out of it.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use futures::future::BoxFuture;
@@ -28,7 +29,7 @@ use sidekicks_store::events::session::read::readable_event_sql;
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 
 /// Reads for admission, a send, queue recovery and the receiver's original words.
-pub const PAUSED_QUEUE_STORE_STATEMENT_CAPACITY: usize = 14;
+pub const PAUSED_QUEUE_STORE_STATEMENT_CAPACITY: usize = 15;
 
 /// Purges both ends of a session's queue after its outstanding sends have been settled.
 pub const DELETE_SESSION_PAUSED_MESSAGES_SQL: &str = "DELETE FROM session_paused_message_queue
@@ -230,6 +231,43 @@ static OPEN: LazyLock<String> = LazyLock::new(|| {
         outside_skipped_ranges_sql("latest")
     )
 });
+
+/// The receiver's own events with a dispatch still outstanding. A crash can
+/// leave the attempt on the queue or transfer it to the open send. Neither
+/// establishes delivery without a matching item in the native conversation.
+pub(crate) fn dispatch_attempts(
+    reader: &Connection,
+    target: SessionId,
+    read_bound: i64,
+) -> rusqlite::Result<HashSet<String>> {
+    static ATTEMPTS: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT e.id {} AND q.target_session_id = ?1 AND q.attempts > 0
+               AND e.session_id = ?1 AND e.sequence < ?2
+               AND q.source_session_id = json_extract(e.payload, '$.sourceSessionId')
+             UNION ALL
+             SELECT latest.id {} AND q.target_session_id = ?1 AND q.attempts > 0
+               AND q.terminal_route IS NULL
+               AND original.session_id = ?1 AND latest.session_id = ?1
+               AND original.sequence <= latest.sequence AND latest.sequence < ?2
+               AND original.type = latest.type
+               AND q.message_id = original.correlation_id AND q.message_id = latest.correlation_id
+               AND q.message_id = json_extract(original.payload, '$.messageId')
+               AND q.source_session_id = json_extract(original.payload, '$.sourceSessionId')
+               AND q.source_session_id = json_extract(latest.payload, '$.sourceSessionId')
+               AND q.target_session_id = json_extract(original.payload, '$.targetSessionId')
+               AND json_extract(original.payload, '$.receiverConversation')
+                 = json_extract(latest.payload, '$.receiverConversation')",
+            *HELD, *OPEN,
+        )
+    });
+    reader
+        .prepare_cached(&ATTEMPTS)?
+        .query_map(params![target.text().as_str(), read_bound], |row| {
+            row.get(0)
+        })?
+        .collect()
+}
 
 /// Even when a skipped range hid an earlier arrival, its key stays reserved.
 pub fn has_message_key(

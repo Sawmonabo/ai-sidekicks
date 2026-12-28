@@ -41,6 +41,7 @@ use sidekicks_store::events::session::read::{SessionLogReadError, readable_event
 use self::events::{Pass, visit};
 use crate::agent_tree::read::{AgentTreeReadError, SessionTree};
 use crate::checkpoints::store::kept::{fork_checkpoints, read_provider_message_id};
+use crate::messaging::paused_queue::dispatch_attempts;
 use crate::run::agent::RunAgentReader;
 use crate::run::read::read_run_provider;
 use crate::transcript::tool::opening_sql;
@@ -317,7 +318,7 @@ impl ActivePrompts {
 /// the original local record and keep newly imported rows out of that agreement.
 #[derive(Default)]
 pub struct RecoveryPrefix {
-    /// Hosted deliveries with either a matching turn or an exact receiver address.
+    /// Hosted receipts and dispatches awaiting an exact native echo.
     pub received: MessageReceipts,
     added_steps: u64,
     terminal_tip: Option<String>,
@@ -539,6 +540,7 @@ pub fn read_conversation_anchors(
         Ok(())
     })?;
     let reads = RunTurnReads::new(reader, move |_| Some(head + 1));
+    let attempts = dispatch_attempts(reader, *session_id, head + 1)?;
     let mut attribution = SessionTurnAttribution::new(*session_id);
     let mut anchors = Vec::<ConversationAnchor>::new();
     let mut calls = HashMap::new();
@@ -594,27 +596,40 @@ pub fn read_conversation_anchors(
             else {
                 return Ok(());
             };
-            if message.target_session_id != *session_id
-                || message.is_terminal_target
-                || !matches!(
-                    message.state,
-                    SessionMessageState::Delivered | SessionMessageState::Replied
-                )
-            {
+            if message.target_session_id != *session_id || message.is_terminal_target {
                 return Ok(());
             }
-            // A reminder or webhook may have no turn record. Keep its exact
-            // address for the driver to check against the native thread.
-            if message.run_id.is_none() {
-                if message.receiver_run_id.is_none()
-                    && let Some(address) = message.receiver_conversation
-                    && let Ok(id) = QueueItemId::new(&message.message_id)
+            let confirmed = match message.state {
+                SessionMessageState::Delivered | SessionMessageState::Replied => true,
+                SessionMessageState::Queued | SessionMessageState::Sent
+                    if attempts.contains(event.id.as_str())
+                        && event.correlation_id.as_ref().map(|id| id.as_str())
+                            == Some(message.message_id.as_str()) =>
                 {
-                    prefix.received.addressed.insert((address, id));
+                    false
+                }
+                _ => return Ok(()),
+            };
+            // The native record can precede repair of the local delivery state.
+            // A claim identifies only an exact echo, never a delivery on its own.
+            let addressed = if !confirmed || message.run_id.is_none() {
+                let (Some(address), Ok(id)) = (
+                    message.receiver_conversation,
+                    QueueItemId::new(&message.message_id),
+                ) else {
+                    return Ok(());
+                };
+                Some((address, id))
+            } else {
+                None
+            };
+            if message.run_id.is_none() {
+                if message.receiver_run_id.is_none() {
+                    prefix.received.addressed.extend(addressed);
                 }
                 return Ok(());
             }
-            Some(message)
+            Some((message, addressed))
         } else {
             None
         };
@@ -649,13 +664,17 @@ pub fn read_conversation_anchors(
         if outside_record {
             return Ok(());
         }
-        if let Some(message) = receipt {
+        if let Some((message, addressed)) = receipt {
             if message.run_id == Some(stamp.run_id)
                 && message
                     .receiver_run_id
                     .is_none_or(|owner| owner == stamp.run_id)
             {
-                prefix.received.attributed.insert(message.message_id);
+                if let Some(input) = addressed {
+                    prefix.received.addressed.insert(input);
+                } else {
+                    prefix.received.attributed.insert(message.message_id);
+                }
             }
             return Ok(());
         }

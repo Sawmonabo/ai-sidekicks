@@ -30,14 +30,14 @@ pub struct ReadRecordParams {
     pub binding_id: RuntimeBindingId,
     /// The provider's helper conversation, absent on the lead.
     pub subagent_id: Option<SubagentId>,
-    /// Exact peer receipts already recorded on this conversation.
+    /// Session message receipts and outstanding handoffs to check against native echoes.
     pub received: Arc<MessageReceipts>,
     /// The session's anchors, oldest first.
     pub anchors: Arc<[ConversationAnchor]>,
 }
 
-/// The daemon's delivered messages. Receipts without a run still need the
-/// driver's exact native conversation before they can explain an input.
+/// The daemon's delivery evidence. An outstanding attempt or a receipt without
+/// a run needs the driver's exact native conversation before it can explain an input.
 #[derive(Debug, Default)]
 pub struct MessageReceipts {
     /// Already attributed to a surviving turn of the selected conversation.
@@ -47,7 +47,7 @@ pub struct MessageReceipts {
 }
 
 impl MessageReceipts {
-    /// Whether this echo has a receipt on the conversation being read.
+    /// Whether this native echo identifies one of the daemon's sends.
     pub fn contains(&self, conversation: SessionId, client: &str) -> bool {
         self.attributed.contains(client)
             || QueueItemId::new(client).is_ok_and(|id| self.addressed.contains(&(conversation, id)))

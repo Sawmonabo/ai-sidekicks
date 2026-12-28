@@ -53,20 +53,26 @@ impl Outcome {
             .and_then(|agreed| anchors.iter().position(|anchor| anchor == agreed))
             .map_or(0, |index| index + 1);
         let mut read_only = reading.provider_steps;
-        let prefix = read_only
-            .iter()
-            // Every imported step needs at least one row to identify it after a restart.
-            .take_while(|step| step.effect == StepEffect::ReadOnly && !step.rows.is_empty())
-            .count();
+        // Every imported step needs at least one row to identify it after a restart.
+        let automatic =
+            |step: &ProviderStep| step.effect == StepEffect::ReadOnly && !step.rows.is_empty();
+        let prefix = read_only.iter().take_while(|step| automatic(step)).count();
         let surplus = read_only.split_off(prefix);
         let missing_turns = SafeInt::<1>::new(reading.missing_turn_openings.len() as u64);
-        let question = if let Some(first) = surplus.first() {
-            let cut_before_cursor = first
-                .boundary
+        // Keep follows native order. For Undo, use the earliest affected local
+        // message. Its own call can return after a later provider-only prompt,
+        // so a cut before that message wins a tie with a cut after its turn.
+        let earliest = surplus
+            .iter()
+            .filter(|step| !automatic(step))
+            .map(|step| step.boundary)
+            .min_by_key(|point| (point.opening.or(point.previous), point.opening.is_none()));
+        let question = if let Some(boundary) = earliest {
+            let cut_before_cursor = boundary
                 .opening
                 .map(|sequence| encode_event_cursor(sequence).expect("a stored sequence"));
             let anchor_cursor =
-                encode_event_cursor(first.boundary.previous.unwrap_or(START_OF_LOG_POSITION))
+                encode_event_cursor(boundary.previous.unwrap_or(START_OF_LOG_POSITION))
                     .expect("a stored sequence or the start of the log");
             Some(RunRecoveryQuestion::ProviderAhead {
                 anchor_cursor,
