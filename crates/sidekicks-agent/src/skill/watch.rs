@@ -61,6 +61,7 @@ impl SkillLibrary {
         self.follow(&mut roots, place, true).await
     }
 
+    /// Activate the attached project's distribution, if any. Propagate lookup and startup errors.
     pub(crate) async fn project_place(
         &self,
         id: Option<ProjectId>,
@@ -82,6 +83,7 @@ impl SkillLibrary {
         Ok(place)
     }
 
+    /// A snapshot of the login homes for distributions in the registry.
     pub(crate) async fn guest_homes(&self) -> Vec<(WslPlace, PathBuf)> {
         self.guests
             .lock()
@@ -99,8 +101,7 @@ impl SkillLibrary {
                 .lock()
                 .await
                 .get(place)
-                .map(|guest| guest.plugins.roots())
-                .unwrap_or_default(),
+                .map_or_default(|guest| guest.plugins.roots()),
             None => self.plugins.roots().as_ref().clone(),
         }
     }
@@ -260,8 +261,7 @@ impl SkillLibrary {
             .await
             .get(place)
             .filter(|guest| guest.request.plugins == request.plugins)
-            .map(|guest| guest.plugins.clone())
-            .unwrap_or_default();
+            .map_or_default(|guest| guest.plugins.clone());
         self.read_installations(sources, &mut plugins).await;
         self.guests.lock().await.insert(
             place.clone(),
@@ -269,9 +269,9 @@ impl SkillLibrary {
                 home,
                 data,
                 mounted,
+                plugins,
                 watch,
                 request,
-                plugins,
             },
         );
         Ok(())
@@ -350,6 +350,8 @@ pub(super) async fn start(
         .map_err(internal)
 }
 
+/// Report guest roots and changes while the registry watch is live.
+/// Fail on invalid arguments, unavailable folders, watch failures or stream errors.
 pub(crate) async fn serve(
     spawner: &Spawner,
     arguments: serde_json::Value,

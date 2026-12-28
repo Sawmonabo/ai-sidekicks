@@ -47,7 +47,7 @@ pub async fn export_library(
     write: impl Fn(&Path, &[u8]) -> std::io::Result<()> + Send + Sync + 'static,
 ) -> Result<(), HandlerError> {
     let write = Arc::new(write);
-    let mut after = String::new();
+    let mut after = None;
     while !stop.is_cancelled() {
         let Some(mut saved) = AgentDefinitionStore::next_for_export(pool, after)
             .await
@@ -55,9 +55,9 @@ pub async fn export_library(
         else {
             break;
         };
-        after = saved.definition_id.text().as_str().to_owned();
+        after = Some(saved.definition_id);
         without_accounts(&mut saved.fields.bindings);
-        let name = PathBuf::from(format!("{after}.md"));
+        let name = PathBuf::from(format!("{}.md", saved.definition_id.text().as_str()));
         let write = Arc::clone(&write);
         let canceled = stop.clone();
         tokio::task::spawn_blocking(move || {

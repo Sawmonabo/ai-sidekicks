@@ -93,8 +93,11 @@ pub struct SkillLibraryStart {
 
 /// The snapshot used by the skills screen, queue admission and session packs.
 pub struct SkillLibrary {
+    /// Opens registry channels on the distribution that owns the files.
     pub(crate) spawner: Spawner,
+    /// Machine settings used to resolve distribution commands for plugin reads.
     pub(crate) settings: Arc<dyn sidekicks_workspace::machine_settings::MachineSettingsReader>,
+    /// The saved agent registry, linked after startup without keeping it alive.
     pub(crate) agents:
         std::sync::OnceLock<std::sync::Weak<crate::definition::registry::DefinitionRegistry>>,
     descriptors: crate::wsl::Descriptors,
@@ -293,7 +296,7 @@ impl SkillLibrary {
                             tracing::warn!(
                                 error = &error as &(dyn Error + 'static),
                                 "Cannot read the distribution's plugin settings"
-                            )
+                            );
                         }
                     }
                 }

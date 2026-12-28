@@ -16,7 +16,10 @@ use sidekicks_provider::driver::native_helpers::{
 };
 use sidekicks_std::yaml::{FrontMatterEdit, read_front_matter, split_front_matter};
 
-use super::{AgentFileChange, AgentFileRecord, AgentFileWriteError, load_failure, tool_list_value};
+use super::{
+    AgentFileChange, AgentFileRecord, AgentFileWriteError, FileIssue, KeyChange, load_failure,
+    tool_list_value,
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,7 +78,7 @@ pub fn read_claude_agent_file(
         .map_err(|failure| load_failure(provider, &failure.to_string()))?
         .ok_or_else(|| load_failure(provider, "The file has no front matter"))?;
     let read: ClaudeAgentFrontMatter = read_front_matter(front_matter.yaml)
-        .map_err(|failure| load_failure(provider, &failure.to_string()))?;
+        .map_err(|failure| load_failure(provider, &FileIssue::yaml(&failure).to_string()))?;
     let tool_allowlist = read
         .tools
         .map(|list| {
@@ -112,7 +115,9 @@ pub fn read_claude_agent_file(
         .filter(|_| !plugin)
         .map(serde_json::from_value)
         .transpose()
-        .map_err(|_| {
+        .map_err(|error| {
+            // Inline server declarations can contain credentials.
+            tracing::debug!(category = ?error.classify(), "Invalid agent server declarations");
             load_failure(
                 provider,
                 "The agent's mcpServers must be a list of names or server definitions.",
@@ -135,7 +140,10 @@ pub fn read_claude_agent_file(
         .filter(|_| !plugin)
         .map(serde_json::from_value)
         .transpose()
-        .map_err(|failure| load_failure(provider, &failure.to_string()))?;
+        .map_err(|error| {
+            tracing::debug!(category = ?error.classify(), "Invalid agent hooks");
+            load_failure(provider, "The agent's hooks are invalid.")
+        })?;
     AgentFileRecord {
         native: Some(NativeAgentOptions {
             access: AgentNativeAccess {
@@ -185,10 +193,7 @@ pub(in crate::definition) fn edit_claude_agent_file(
     text: &str,
     change: &AgentFileChange,
 ) -> Result<String, AgentFileWriteError> {
-    let record_failure = |failure: serde_json::Error| AgentFileWriteError::Record {
-        path: file_path.to_path_buf(),
-        failure,
-    };
+    let record_failure = |failure: serde_json::Error| AgentFileWriteError::new(file_path, failure);
     let mut edits = Vec::new();
     if let Some(name) = &change.name {
         edits.push(set_text("name", name.as_str()));
@@ -196,19 +201,19 @@ pub(in crate::definition) fn edit_claude_agent_file(
     if let Some(description) = &change.description {
         edits.push(set_text("description", description));
     }
-    if let Some(model) = &change.model {
+    if let KeyChange::Replace(model) = &change.model {
         edits.push(match model {
             Some(model) => set_text("model", model.as_str()),
             None => FrontMatterEdit::Remove { key: "model" },
         });
     }
-    if let Some(effort) = &change.effort {
+    if let KeyChange::Replace(effort) = &change.effort {
         edits.push(match effort {
             Some(effort) => set_text("effort", effort.as_str()),
             None => FrontMatterEdit::Remove { key: "effort" },
         });
     }
-    if let Some(tools) = &change.tool_allowlist {
+    if let KeyChange::Replace(tools) = &change.tool_allowlist {
         edits.push(match tools {
             Some(tools) => FrontMatterEdit::Set {
                 key: "tools",
@@ -217,7 +222,7 @@ pub(in crate::definition) fn edit_claude_agent_file(
             None => FrontMatterEdit::Remove { key: "tools" },
         });
     }
-    if let Some(hooks) = &change.hooks {
+    if let KeyChange::Replace(hooks) = &change.hooks {
         edits.push(match hooks {
             Some(hooks) => FrontMatterEdit::Set {
                 key: "hooks",
@@ -226,7 +231,7 @@ pub(in crate::definition) fn edit_claude_agent_file(
             None => FrontMatterEdit::Remove { key: "hooks" },
         });
     }
-    if let Some(memory) = &change.memory_scope {
+    if let KeyChange::Replace(memory) = &change.memory_scope {
         edits.push(match memory {
             Some(memory) => FrontMatterEdit::Set {
                 key: "memory",
@@ -235,12 +240,8 @@ pub(in crate::definition) fn edit_claude_agent_file(
             None => FrontMatterEdit::Remove { key: "memory" },
         });
     }
-    sidekicks_std::yaml::edit_front_matter(text, &edits, change.instructions.as_deref()).map_err(
-        |failure| AgentFileWriteError::FrontMatter {
-            path: file_path.to_path_buf(),
-            failure,
-        },
-    )
+    sidekicks_std::yaml::edit_front_matter(text, &edits, change.instructions.as_deref())
+        .map_err(|failure| AgentFileWriteError::new(file_path, failure))
 }
 
 fn set_text<'key>(key: &'key str, value: &str) -> FrontMatterEdit<'key> {

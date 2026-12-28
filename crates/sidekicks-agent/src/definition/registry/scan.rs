@@ -12,6 +12,7 @@ use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::wire::True;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::PathRules;
 
@@ -32,7 +33,7 @@ pub(in crate::definition) fn duplicate_name(row: &StoredDefinition) -> bool {
         .is_some_and(|error| error.reason.as_str() == DUPLICATE_NAME)
 }
 
-struct Revision {
+struct ScannedFile {
     place: DefinitionPlace,
     path: PathBuf,
     source_revision: Option<String>,
@@ -41,7 +42,7 @@ struct Revision {
     old: Option<StoredDefinition>,
 }
 
-impl Revision {
+impl ScannedFile {
     // Keep a readable holder of this folded name ahead of a new contender.
     // Repair fields retained from an unreadable file never reserve a name.
     fn keeps_name(&self) -> bool {
@@ -219,12 +220,14 @@ impl Root {
     }
 }
 
+/// The files to reread and the folders where earlier records still need individual checks.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Collected {
     files: Vec<PathBuf>,
     unavailable: Vec<PathBuf>,
 }
 
+/// Select changed files below one root, excluding paths held for recovery.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Collect {
     root: Root,
@@ -248,11 +251,14 @@ impl DefinitionRegistry {
         &self,
         row: &StoredDefinition,
     ) -> Result<(), HandlerError> {
-        let unreadable = || internal("The planning session's role file could not be read.");
         let text = self.selected_text(row).await?;
         // A role declaration can supply fields absent from a discovered file.
         let _: sidekicks_provider::driver::native_helpers::AgentRoleFile<String, Option<String>> =
-            toml_edit::de::from_str(&text).map_err(|_| unreadable())?;
+            toml_edit::de::from_str(&text).map_err(|error| {
+                // A TOML diagnostic can include the private source line.
+                tracing::debug!(span = ?error.span(), "Invalid planning role");
+                internal("The planning session's role file could not be read.")
+            })?;
         Ok(())
     }
 
@@ -343,6 +349,8 @@ impl DefinitionRegistry {
         Ok(roots)
     }
 
+    /// Reconcile changes and publish one snapshot. Fail on a read or write error.
+    /// A full host scan retries guest roots independently.
     pub(crate) async fn refresh(
         &self,
         distribution: Option<&WslPlace>,
@@ -507,7 +515,7 @@ impl DefinitionRegistry {
                 );
             }
         }
-        for plugin in self.library.plugin_roots(distribution).await.iter() {
+        for plugin in &self.library.plugin_roots(distribution).await {
             for path in &plugin.agents {
                 if withheld(path, &blocked, guest)
                     || (!changed.is_empty()
@@ -561,7 +569,7 @@ impl DefinitionRegistry {
                 .then_with(|| path_order(&left.path, &right.path))
         });
         let mut writes = Vec::new();
-        for Revision {
+        for ScannedFile {
             place,
             path,
             source_revision,
@@ -587,7 +595,7 @@ impl DefinitionRegistry {
             // A rejected file supplies no runnable configuration. Retain its provider's reason
             // and the fields needed for repair, even if another driver becomes available later.
             for error in &mut errors {
-                error.source_unavailable = Some(Default::default());
+                error.source_unavailable = Some(True::default());
             }
             if let Some(old) = old {
                 if old.fields == fields
@@ -642,7 +650,7 @@ impl DefinitionRegistry {
         path: PathBuf,
         old: Option<StoredDefinition>,
         plugin_provider: Option<&ProviderId>,
-    ) -> Result<Revision, HandlerError> {
+    ) -> Result<ScannedFile, HandlerError> {
         let (source_revision, text) = match self.read_source(base, folder, &path, &place).await {
             Ok(Some(source)) => (
                 Some(source.revision),
@@ -674,7 +682,7 @@ impl DefinitionRegistry {
                 (fields, errors)
             }
         };
-        Ok(Revision {
+        Ok(ScannedFile {
             place,
             path,
             source_revision,

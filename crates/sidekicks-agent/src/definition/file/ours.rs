@@ -21,7 +21,7 @@ use sidekicks_std::yaml::{
     FrontMatterEdit, edit_front_matter, parse_strict_data, split_front_matter,
 };
 
-use super::{AgentFileRecord, AgentFileWriteError, load_failure};
+use super::{AgentFileRecord, AgentFileWriteError, FileIssue, load_failure};
 
 /// The folder, under the home folder or a project, that holds this product's own agent files.
 const OWN_AGENTS_FOLDER: [&str; 2] = [".ai-sidekicks", "agents"];
@@ -117,7 +117,7 @@ pub fn read_own_agent_file(
         .map_err(|failure| fail_everywhere(failure.to_string()))?
         .ok_or_else(|| fail_everywhere("The file has no front matter".to_owned()))?;
     let read: OwnFrontMatter = parse_strict_data(front_matter.yaml)
-        .map_err(|failure| fail_everywhere(failure.to_string()))?;
+        .map_err(|failure| fail_everywhere(FileIssue::yaml(&failure).to_string()))?;
     let listed = |binding: OwnBinding| listed_binding(binding, running_providers);
     let bindings = AgentListedBindings {
         default: listed(read.bindings.default),
@@ -167,10 +167,6 @@ pub(in crate::definition) fn render_file(
     scope: AgentDefinitionScope,
     existing: &str,
 ) -> Result<String, AgentFileWriteError> {
-    let record_failure = |failure: serde_json::Error| AgentFileWriteError::Record {
-        path: file_path.to_path_buf(),
-        failure,
-    };
     let bindings = &record.bindings;
     let keeps_account = scope == AgentDefinitionScope::Global;
     let front_matter = OwnFrontMatter {
@@ -196,7 +192,7 @@ pub(in crate::definition) fn render_file(
     let mut members: serde_json::Map<String, serde_json::Value> =
         serde_json::to_value(&front_matter)
             .and_then(serde_json::from_value)
-            .map_err(record_failure)?;
+            .map_err(|failure| AgentFileWriteError::new(file_path, failure))?;
     let edits: Vec<FrontMatterEdit<'_>> = OWN_KEYS
         .iter()
         .map(|&key| match members.remove(key) {
@@ -204,12 +200,8 @@ pub(in crate::definition) fn render_file(
             None => FrontMatterEdit::Remove { key },
         })
         .collect();
-    edit_front_matter(existing, &edits, Some(&record.instructions)).map_err(|failure| {
-        AgentFileWriteError::FrontMatter {
-            path: file_path.to_path_buf(),
-            failure,
-        }
-    })
+    edit_front_matter(existing, &edits, Some(&record.instructions))
+        .map_err(|failure| AgentFileWriteError::new(file_path, failure))
 }
 
 fn listed_binding(

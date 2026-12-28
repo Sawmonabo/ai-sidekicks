@@ -246,6 +246,7 @@ impl ToolServerEntries {
     }
 
     /// Connects the admitted external entries through the daemon's MCP client.
+    #[must_use]
     pub fn with_proxy(mut self, proxy: Arc<dyn ToolServerProxy>) -> Self {
         self.proxy = Some(proxy);
         self
@@ -605,7 +606,7 @@ impl ToolServerClient {
             ClientClosesPlace::Adopted(adopted) => {
                 adopted.with_row(self.server.listing_tag, |row| {
                     row.closes = row.closes.wrapping_add(1);
-                })
+                });
             }
         }
         self.entry.stream_changes.notify_waiters();

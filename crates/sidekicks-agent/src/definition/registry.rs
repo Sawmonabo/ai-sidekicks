@@ -9,6 +9,7 @@ use sidekicks_contracts::agent::definition::{
 };
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::record::Record;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -16,6 +17,7 @@ use sidekicks_store::database::writer::DatabaseWriter;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+use super::file::AgentFileWriteError;
 use super::memory::memory_folder;
 use super::store::{
     AgentDefinitionStore, AgentDefinitionStoreError, DefinitionOrigin, StoredDefinition,
@@ -35,6 +37,10 @@ pub(crate) mod write;
 pub use transfer::export_library;
 
 type Entries = Arc<Vec<AgentDefinitionListEntry>>;
+
+#[derive(Debug, thiserror::Error)]
+#[error("The registry stopped.")]
+struct RegistryStopped(#[source] mpsc::error::SendError<ReloadReply>);
 
 /// The saved agents on this machine, using the skill library's home and project watch.
 pub struct DefinitionRegistry {
@@ -114,7 +120,7 @@ impl DefinitionRegistry {
         self.reloads
             .send(reply)
             .await
-            .map_err(|_| internal("The registry stopped."))?;
+            .map_err(|error| internal(RegistryStopped(error)))?;
         result.await.map_err(internal)?
     }
 
@@ -271,7 +277,7 @@ impl DefinitionRegistry {
             .transpose()?;
         Ok(AgentDefinitionListEntry {
             definition_id: row.definition_id,
-            call_forms: Default::default(),
+            call_forms: Record::default(),
             copy_name: None,
             name: fields.name,
             description: fields.description,
@@ -316,15 +322,23 @@ fn store_error(error: AgentDefinitionStoreError) -> HandlerError {
         AgentDefinitionStoreError::Canceled => HandlerError::Canceled,
         AgentDefinitionStoreError::Refused(refusal) => refused(refusal),
         AgentDefinitionStoreError::Database(_) | AgentDefinitionStoreError::Pool(_) => {
-            let unreadable = AgentDefinitionRefusal::Unreadable;
-            DomainError::new(unreadable.to_string(), unreadable.code())
-                .with_source(error)
-                .into()
+            unreadable(error)
         }
         AgentDefinitionStoreError::Write(_)
         | AgentDefinitionStoreError::Json(_)
         | AgentDefinitionStoreError::DeleteFile { .. } => internal(error),
     }
+}
+
+fn file_error(error: AgentFileWriteError) -> HandlerError {
+    unreadable(error.failure)
+}
+
+fn unreadable(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> HandlerError {
+    let refusal = AgentDefinitionRefusal::Unreadable;
+    DomainError::new(refusal.to_string(), refusal.code())
+        .with_source(source)
+        .into()
 }
 
 fn refused(refusal: AgentDefinitionRefusal) -> HandlerError {

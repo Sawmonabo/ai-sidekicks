@@ -27,6 +27,7 @@ use crate::library_writes::Operation;
 use crate::skill::SkillLibrary;
 use crate::wsl;
 
+/// The entry identity and content digest required before a staged file can be removed.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Staged {
     identity: EntryIdentity,
@@ -47,6 +48,7 @@ impl Staged {
     }
 }
 
+/// The original file and its private folder, replacement and access evidence.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Backup {
     pub(super) target: Staged,
@@ -55,28 +57,44 @@ pub(crate) struct Backup {
     pub(super) access: String,
 }
 
+/// The disk facts recorded before the host authorizes a change.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum Evidence {
+    /// A new entry can be removed only if it is still the staged file.
     Create {
+        /// The original parent directory identity.
         parent: EntryIdentity,
+        /// The staged entry authorized for publication.
         target: Staged,
     },
+    /// Recovery can restore the original or discard the verified backup.
     Replace {
+        /// The original parent directory identity.
         parent: EntryIdentity,
+        /// Identities and digests for the original and replacement.
         backup: Backup,
     },
+    /// Recovery checks whether the original entry survived an interrupted deletion.
     Delete {
+        /// The original parent directory identity.
         parent: EntryIdentity,
+        /// Fingerprint of the entry selected for deletion.
         revision: String,
+        /// The record to detach if the original file is gone.
         definition_id: AgentDefinitionId,
     },
 }
 
+/// The confirmed outcome of an edit or recovery on the owning disk.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Receipt {
+    /// Publication succeeded with this source revision.
     Published(String),
+    /// The selected source was removed and its directory flushed.
     Removed,
+    /// Recovery finished without requiring a record change.
     Settled,
+    /// The selected source is gone and its record must be orphaned.
     Detached,
 }
 
@@ -150,6 +168,7 @@ impl Approval {
         }
     }
 
+    /// Whether the caller has withdrawn approval.
     pub(crate) fn canceled(&self) -> bool {
         self.stop.is_cancelled()
     }
@@ -178,6 +197,8 @@ impl Approval {
         Ok(wsl::definition_owner(&self.id))
     }
 
+    /// Record any new evidence and verify the selected project and caller before proceeding.
+    /// Return false on cancellation or a changed mount. Propagate database failures.
     pub(crate) async fn check(&self, evidence: Option<Evidence>) -> Result<bool, HandlerError> {
         if self.canceled() {
             return Ok(false);

@@ -174,7 +174,12 @@ pub fn definition_tool_choices(
                 McpServerBindingRef::Plugin { scope_ref, .. } if native.is_some() => {
                     format!("{} · {}", name.as_str(), scope_ref.as_str())
                 }
-                _ => name.as_str().to_owned(),
+                McpServerBindingRef::User { .. }
+                | McpServerBindingRef::Project { .. }
+                | McpServerBindingRef::Local { .. }
+                | McpServerBindingRef::Plugin { .. }
+                | McpServerBindingRef::Connector { .. }
+                | McpServerBindingRef::Managed { .. } => name.as_str().to_owned(),
             };
             let (selector, alternate) = if native.is_some() {
                 let Some(pair) = driver

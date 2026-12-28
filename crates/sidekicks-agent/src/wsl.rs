@@ -34,20 +34,35 @@ impl<T: Serialize> Operation for Request<T> {
 /// Selects the registry operation and the frame sequence for its reply.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Kind {
+    /// Stream registry changes while the distribution is running.
     Watch,
+    /// Read the login home during explicit activation.
     Home,
+    /// Read skills and visibility settings for one disk.
     Skills,
+    /// Read a listed skill file.
     File,
+    /// Check draft skill contents for provider-specific references.
     Scan,
+    /// Validate a skill edit and plan any file changes.
     Prepare,
+    /// Reserve a private staging folder and report its identity.
     Reserve,
+    /// Stage skill files and return the evidence needed to publish them.
     Apply,
+    /// Publish the staged files and return the updated skill record.
     Publish,
+    /// Complete or roll back a skill write according to its durable disposition.
     Finish,
+    /// Check whether a selected path exists.
     Exists,
+    /// Collect changed agent files below one registry root.
     Definitions,
+    /// Read the selected agent file and its revision.
     ReadDefinition,
+    /// Apply or recover an agent file edit with approval from the host.
     Write,
+    /// Build the selected skills for a session.
     Pack,
 }
 

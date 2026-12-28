@@ -267,24 +267,21 @@ impl Visibility {
                 }
             };
             let settings = current.entry(change.provider).or_default();
-            match change.project {
-                Some((id, index)) => {
-                    let files = settings.projects.entry(id).or_default();
-                    let previous = if value == FileVisibility::default() {
-                        files.remove(&index)
-                    } else {
-                        files.insert(index, value)
-                    };
-                    let modified = previous.as_ref() != files.get(&index);
-                    if files.is_empty() {
-                        settings.projects.remove(&id);
-                    }
-                    changed |= modified;
+            if let Some((id, index)) = change.project {
+                let files = settings.projects.entry(id).or_default();
+                let previous = if value == FileVisibility::default() {
+                    files.remove(&index)
+                } else {
+                    files.insert(index, value)
+                };
+                let modified = previous.as_ref() != files.get(&index);
+                if files.is_empty() {
+                    settings.projects.remove(&id);
                 }
-                None => {
-                    changed |= settings.account != value;
-                    settings.account = value;
-                }
+                changed |= modified;
+            } else {
+                changed |= settings.account != value;
+                settings.account = value;
             }
         }
         disk.homes = homes;

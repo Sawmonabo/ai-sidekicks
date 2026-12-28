@@ -73,6 +73,7 @@ impl SkillLibrary {
     }
 }
 
+/// The selected skill, draft edits and call forms to check against a target provider.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Scan {
     request: SkillScanRequest,
@@ -84,6 +85,9 @@ impl Work for Scan {
     const KIND: wsl::Kind = wsl::Kind::Scan;
     type Output = SkillScanResponse;
     async fn run(self, providers: Descriptors) -> Result<Self::Output, HandlerError> {
+        // Bound concurrent matchers and whole-folder streaming buffers on the owning disk.
+        // A canceled request may leave a blocking read finishing its current folder.
+        static SCANS: Semaphore = Semaphore::const_new(2);
         let Self {
             entry,
             calls,
@@ -112,9 +116,6 @@ impl Work for Scan {
             }
         }
         vocabulary.extend(calls.into_iter().map(|call| (call, None)));
-        // Bound concurrent matchers and whole-folder streaming buffers on the owning disk.
-        // A canceled request may leave a blocking read finishing its current folder.
-        static SCANS: Semaphore = Semaphore::const_new(2);
         let permit = SCANS.acquire().await.map_err(internal)?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -179,9 +180,13 @@ impl Source<'_> {
                     let Some(offset) = keep_body_at else {
                         return Ok(());
                     };
-                    input
-                        .seek(SeekFrom::Start(offset))
-                        .map_err(|_| unreadable())?;
+                    input.seek(SeekFrom::Start(offset)).map_err(|error| {
+                        tracing::debug!(
+                            error = &error as &(dyn std::error::Error + 'static),
+                            "Could not seek to the retained skill body"
+                        );
+                        unreadable()
+                    })?;
                 }
                 read_chunks(input, consume)
             }
@@ -221,7 +226,7 @@ fn scan_files(
     for (path, source) in files {
         let mut scan = TextScan::default();
         let read = source.read(entry, request, |chunk| {
-            scan.add(chunk, matcher, vocabulary, false)
+            scan.add(chunk, matcher, vocabulary, false);
         });
         if let Err(error) = read {
             tracing::debug!(

@@ -401,7 +401,11 @@ impl Drop for OpenCall {
             return;
         }
         pending.remove(&self.id);
-        let sent = notice.map(|frame| self.incoming.try_send(frame));
+        let sent = notice.map(|frame| {
+            self.incoming
+                .try_send(frame)
+                .map_err(mpsc::TrySendError::into_send_error)
+        });
         drop(pending);
         let sent = match sent {
             Ok(result) => result,
@@ -415,7 +419,7 @@ impl Drop for OpenCall {
         };
         if let Err(error) = sent {
             tracing::debug!(
-                error = &error.into_send_error() as &(dyn Error + 'static),
+                error = &error as &(dyn Error + 'static),
                 "a dropped call's cancellation did not reach its server"
             );
         }

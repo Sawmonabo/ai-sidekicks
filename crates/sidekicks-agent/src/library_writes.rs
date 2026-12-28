@@ -19,9 +19,13 @@ pub(crate) fn statement(sql: &'static str, values: Vec<Value>) -> WriteStatement
     }
 }
 
+/// A file operation whose durable journal records how to recover after a restart.
 pub(crate) trait Operation: Serialize + DeserializeOwned + Send + 'static {
+    /// The library that owns these journal rows.
     const KIND: &'static str;
 
+    /// Read each operation id, journal and commit flag for this disk.
+    /// Fail if the database or a saved journal cannot be read.
     async fn pending(
         pool: &DatabaseReadPool,
         place: Option<&WslPlace>,
@@ -47,6 +51,7 @@ pub(crate) trait Operation: Serialize + DeserializeOwned + Send + 'static {
         .map_err(HandlerError::Internal)
     }
 
+    /// Reserve this id before changing files. Fail if encoding or insertion fails.
     async fn prepare(
         &self,
         writer: &DatabaseWriter,
@@ -88,6 +93,7 @@ pub(crate) trait Operation: Serialize + DeserializeOwned + Send + 'static {
         Ok(())
     }
 
+    /// Mark this operation committed in the transaction that writes its library record.
     fn commit(id: &str) -> WriteStatement {
         statement(
             "UPDATE library_writes SET committed=1 WHERE kind=? AND id=?",
@@ -95,6 +101,7 @@ pub(crate) trait Operation: Serialize + DeserializeOwned + Send + 'static {
         )
     }
 
+    /// Remove an operation that no longer needs recovery.
     fn forget(id: &str) -> WriteStatement {
         statement(
             "DELETE FROM library_writes WHERE kind=? AND id=?",

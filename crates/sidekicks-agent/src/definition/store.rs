@@ -18,7 +18,7 @@ use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::id::{UuidText, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_store::database::connection::read_pool::{
@@ -438,10 +438,12 @@ impl AgentDefinitionStore {
                     .await
                     .map_err(|error| match error {
                         HandlerError::Canceled => AgentDefinitionStoreError::Canceled,
-                        error => AgentDefinitionStoreError::DeleteFile {
-                            path: stored.source_path.clone(),
-                            failure: io::Error::other(error),
-                        },
+                        error @ (HandlerError::Refused(_) | HandlerError::Internal(_)) => {
+                            AgentDefinitionStoreError::DeleteFile {
+                                path: stored.source_path.clone(),
+                                failure: io::Error::other(error),
+                            }
+                        }
                     })?;
             if !matches!(removed, Some(Receipt::Removed)) {
                 return Err(stale().into());
@@ -567,15 +569,17 @@ impl AgentDefinitionStore {
     /// Reads a single portable record at a time so an export never holds the whole library.
     pub(super) async fn next_for_export(
         pool: &DatabaseReadPool,
-        after: String,
+        after: Option<AgentDefinitionId>,
     ) -> Result<Option<StoredDefinition>, AgentDefinitionStoreError> {
         pool.read(ReadLength::Short, move |connection| {
             let mut statement = connection.prepare(&format!(
                 "SELECT {DEFINITION_COLUMNS} FROM agent_definitions
                  WHERE id > ?1 AND {SETTLED} ORDER BY id LIMIT 1"
             ))?;
+            let after = after.map(|id| id.text());
+            let cursor = after.as_ref().map_or("", UuidText::as_str);
             Ok(statement
-                .query_row([after], read_definition_row)
+                .query_row([cursor], read_definition_row)
                 .optional()?)
         })
         .await

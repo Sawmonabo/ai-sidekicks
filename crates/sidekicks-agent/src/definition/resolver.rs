@@ -82,19 +82,18 @@ pub(super) async fn resolve_binding(
         None,
     )
     .await?;
-    let (model_id, default_window) = match requested_model {
-        Some(model) => (model, None),
-        None => {
-            let row = read_default_model(&provider_name, &models)?;
-            (
-                row.native_id().clone(),
-                if row.larger_window {
-                    row.context_window
-                } else {
-                    None
-                },
-            )
-        }
+    let (model_id, default_window) = if let Some(model) = requested_model {
+        (model, None)
+    } else {
+        let row = read_default_model(&provider_name, &models)?;
+        (
+            row.native_id().clone(),
+            if row.larger_window {
+                row.context_window
+            } else {
+                None
+            },
+        )
     };
     let larger_window = request
         .larger_window

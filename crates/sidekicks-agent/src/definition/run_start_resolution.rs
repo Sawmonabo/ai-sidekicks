@@ -428,8 +428,7 @@ pub async fn check_agent_tools<'a>(
     let callbacks = opening
         .callback_tools
         .as_ref()
-        .map(SessionCallbacks::allowed)
-        .unwrap_or_default();
+        .map_or_default(SessionCallbacks::allowed);
     let mut servers = Vec::new();
     if let Some(composed) = &opening.tool_servers {
         servers.extend(

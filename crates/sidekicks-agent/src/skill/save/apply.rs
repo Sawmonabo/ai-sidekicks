@@ -441,7 +441,7 @@ impl Journal {
     fn evidence(&self) -> io::Result<&Staged> {
         match &self.phase {
             Phase::Staged(staged) => Ok(staged),
-            _ => Err(io::ErrorKind::InvalidData.into()),
+            Phase::Empty | Phase::Reserved { .. } => Err(io::ErrorKind::InvalidData.into()),
         }
     }
 
@@ -576,7 +576,7 @@ impl Journal {
             } else if new.try_exists()? {
                 Some(select(&new, *folder)?)
             } else {
-                return self.remove_stage(held);
+                return self.remove_stage(&held);
             };
             for (file, digest) in files {
                 if file.try_exists()? {
@@ -587,7 +587,7 @@ impl Journal {
                 discard_parents(&new, files.iter().map(|(file, _)| file.clone()))?;
                 child.remove_empty(&new)?;
             }
-            return self.remove_stage(held);
+            return self.remove_stage(&held);
         }
         let staged = self.evidence()?;
         let temporary = select(&self.temporary, staged.temporary)?;
@@ -621,10 +621,10 @@ impl Journal {
                 }
             }
         }
-        self.remove_stage(temporary)
+        self.remove_stage(&temporary)
     }
 
-    fn remove_stage(&self, temporary: HeldFolder) -> io::Result<()> {
+    fn remove_stage(&self, temporary: &HeldFolder) -> io::Result<()> {
         temporary.remove_empty(&self.temporary)?;
         flush_folder(
             self.temporary

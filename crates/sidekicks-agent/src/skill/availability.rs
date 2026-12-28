@@ -91,7 +91,7 @@ impl SkillLibrary {
         self.reload(
             &mut roots,
             place.as_ref(),
-            Refresh::Files(vec![path.to_owned()]),
+            Refresh::Files(vec![path.clone()]),
         )
         .await?;
         let (_, mut record) = self.editable(request.skill_id).await?;
@@ -116,13 +116,13 @@ impl SkillLibrary {
                 )
             })?;
         let (_, replaced) = self.editable(target.skill_id).await?;
-        record.folder = path.to_owned();
+        record.folder = path;
         record.project = target.project_id;
         record.orphaned = false;
         self.writer
             .write(vec![
                 replaced.discard(),
-                RECORDS.reattach(record.id.text().as_str(), &path),
+                RECORDS.reattach(record.id.text().as_str(), &record.folder),
                 record.save(),
             ])
             .await

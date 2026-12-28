@@ -184,68 +184,60 @@ impl AgentToolServer {
                 }
             }
         }
-        let (browser, standing) = match tool {
-            Some(_) => {
-                let mut standing = caller.standing;
-                if (lifetime.execution == CallbackExecution::Settle
-                    || request.name.as_ref() == crate::tools::session::send::DESCRIPTION.name
-                    || request.name.as_ref() == crate::tools::session::start::DESCRIPTION.name)
-                    && let Some(native) = &caller.tool_call_id
-                {
-                    // A request number can repeat on a replacement MCP connection. Only the
-                    // driver's own call id names the same effect across lost replies.
-                    let mut hash = blake3::Hasher::new();
-                    if matches!(request.name.as_ref(), AGENT_RUN | AGENT_MESSAGE) {
-                        hash.update(b"sidekicks.bridge.send\0");
-                    } else {
-                        hash.update(b"sidekicks.callback\0");
-                        hash.update(route.descriptor.id.as_bytes());
-                        hash.update(b"\0");
-                    }
-                    hash.update(session_id.text().as_str().as_bytes());
-                    hash.update(caller.run_id.text().as_str().as_bytes());
-                    hash.update(native.as_str().as_bytes());
-                    let mut bytes = [0; 16];
-                    hash.finalize_xof().fill(&mut bytes);
-                    let id = uuid::Builder::from_custom_bytes(bytes).into_uuid();
-                    standing.native_request_key = Some(
-                        ClientUuid::new(id.to_string()).expect("a custom UUID is a client key"),
-                    );
-                }
-                let offered = self.session_tools;
-                let browser = self.entries.browser.clone();
-                let entry = Arc::downgrade(&route.entry);
-                let descriptor = route.descriptor;
-                let admitted = move |name: &str| {
-                    entry.upgrade().is_some_and(|entry| {
-                        entry.admits_callback(offered, browser.as_deref(), descriptor, name)
-                    })
-                };
-                standing.can_message_agents = if let Some(scope) = &mut standing.bridge_scope {
-                    let scope = Arc::make_mut(scope);
-                    scope.restrict_callbacks(&route.entry.bridge.callbacks, admitted);
-                    scope.allows_callback(AGENT_MESSAGE)
+        let (browser, standing) = if tool.is_some() {
+            let mut standing = caller.standing;
+            if (lifetime.execution == CallbackExecution::Settle
+                || request.name.as_ref() == crate::tools::session::send::DESCRIPTION.name
+                || request.name.as_ref() == crate::tools::session::start::DESCRIPTION.name)
+                && let Some(native) = &caller.tool_call_id
+            {
+                // A request number can repeat on a replacement MCP connection. Only the
+                // driver's own call id names the same effect across lost replies.
+                let mut hash = blake3::Hasher::new();
+                if matches!(request.name.as_ref(), AGENT_RUN | AGENT_MESSAGE) {
+                    hash.update(b"sidekicks.bridge.send\0");
                 } else {
-                    admitted(AGENT_MESSAGE)
-                };
-                (None, standing)
-            }
-            None => {
-                let (browser, standing) = context
-                    .ct
-                    .run_until_cancelled(self.resolve_browser_call(
-                        route,
-                        &request,
-                        caller.standing,
-                    ))
-                    .await
-                    .ok_or_else(canceled)??;
-                if !standing.is_current() {
-                    return Err(not_admitted());
+                    hash.update(b"sidekicks.callback\0");
+                    hash.update(route.descriptor.id.as_bytes());
+                    hash.update(b"\0");
                 }
-                route.check()?;
-                (Some(browser), standing)
+                hash.update(session_id.text().as_str().as_bytes());
+                hash.update(caller.run_id.text().as_str().as_bytes());
+                hash.update(native.as_str().as_bytes());
+                let mut bytes = [0; 16];
+                hash.finalize_xof().fill(&mut bytes);
+                let id = uuid::Builder::from_custom_bytes(bytes).into_uuid();
+                standing.native_request_key =
+                    Some(ClientUuid::new(id.to_string()).expect("a custom UUID is a client key"));
             }
+            let offered = self.session_tools;
+            let browser = self.entries.browser.clone();
+            let entry = Arc::downgrade(&route.entry);
+            let descriptor = route.descriptor;
+            let admitted = move |name: &str| {
+                entry.upgrade().is_some_and(|entry| {
+                    entry.admits_callback(offered, browser.as_deref(), descriptor, name)
+                })
+            };
+            standing.can_message_agents = if let Some(scope) = &mut standing.bridge_scope {
+                let scope = Arc::make_mut(scope);
+                scope.restrict_callbacks(&route.entry.bridge.callbacks, admitted);
+                scope.allows_callback(AGENT_MESSAGE)
+            } else {
+                admitted(AGENT_MESSAGE)
+            };
+            (None, standing)
+        } else {
+            let (browser, standing) = context
+                .ct
+                .run_until_cancelled(self.resolve_browser_call(route, &request, caller.standing))
+                .await
+                .ok_or_else(canceled)??;
+            if !standing.is_current() {
+                return Err(not_admitted());
+            }
+            route.check()?;
+            (Some(browser), standing)
         };
         let tool_name = FreeFormText::new(request.name.to_string())
             .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
@@ -257,53 +249,56 @@ impl AgentToolServer {
             // The browser checks the arguments against the current page's own schema.
             None => None,
         };
-        let result = match fault {
-            Some(fault) => {
-                self.host
-                    .refuse_invalid_arguments(
-                        session_id,
-                        caller.run_id,
-                        tool_name,
-                        tool_call_id,
-                        &fault,
-                    )
-                    .await
-            }
-            None => {
-                let entry = Arc::downgrade(&route.entry);
-                let server = route.path.server_name.clone();
-                let mut standing = standing
-                    .with_caller(
-                        lifetime.withdrawal.clone(),
-                        lifetime.disconnected.clone(),
-                        lifetime.execution,
-                    )
-                    .requiring(move || {
-                        entry
-                            .upgrade()
-                            .is_some_and(|entry| entry.is_current(&server))
-                    });
-                if let Some(enabled) = browser_admission {
-                    let mut enabled = enabled.ok_or_else(not_admitted)?;
-                    let original = enabled.clone();
-                    standing = standing
-                        .requiring(move || matches!(original.has_changed(), Ok(false)))
-                        .until(async move {
-                            let _ = enabled.changed().await;
-                        });
-                }
-                (route.entry.dispatcher())(CallbackToolInvocation {
-                    standing: Some(standing),
-                    terminal: None,
-                    browser,
-                    tool_name,
-                    arguments,
-                    tool_call_id,
+        let result = if let Some(fault) = fault {
+            self.host
+                .refuse_invalid_arguments(
                     session_id,
-                    run_id: caller.run_id,
-                })
+                    caller.run_id,
+                    tool_name,
+                    tool_call_id,
+                    &fault,
+                )
                 .await
+        } else {
+            let entry = Arc::downgrade(&route.entry);
+            let server = route.path.server_name.clone();
+            let mut standing = standing
+                .with_caller(
+                    lifetime.withdrawal.clone(),
+                    lifetime.disconnected.clone(),
+                    lifetime.execution,
+                )
+                .requiring(move || {
+                    entry
+                        .upgrade()
+                        .is_some_and(|entry| entry.is_current(&server))
+                });
+            if let Some(enabled) = browser_admission {
+                let mut enabled = enabled.ok_or_else(not_admitted)?;
+                let original = enabled.clone();
+                standing = standing
+                    .requiring(move || matches!(original.has_changed(), Ok(false)))
+                    .until(async move {
+                        // A change and a closed switch both end admission.
+                        if let Err(error) = enabled.changed().await {
+                            tracing::debug!(
+                                error = &error as &(dyn Error + 'static),
+                                "the browser tool switch closed"
+                            );
+                        }
+                    });
             }
+            (route.entry.dispatcher())(CallbackToolInvocation {
+                standing: Some(standing),
+                terminal: None,
+                browser,
+                tool_name,
+                arguments,
+                tool_call_id,
+                session_id,
+                run_id: caller.run_id,
+            })
+            .await
         };
         Ok(compose_call_result(result))
     }

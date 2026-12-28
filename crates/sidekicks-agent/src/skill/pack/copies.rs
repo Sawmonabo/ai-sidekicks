@@ -189,12 +189,13 @@ fn copy_skill(
 ) -> Result<(), CopyError> {
     let folder = skills.join(component(name).map_err(CopyError::Source)?);
     if let Err(error) = fs::create_dir(&folder) {
-        return Err(match error.kind() {
-            io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidFilename => {
-                CopyError::Source(error)
-            }
-            _ => CopyError::Publish(error),
-        });
+        if matches!(
+            error.kind(),
+            io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidFilename
+        ) {
+            return Err(CopyError::Source(error));
+        }
+        return Err(CopyError::Publish(error));
     }
     let result = copy_members(skill, name, &folder, mounted);
     if result.is_err() {

@@ -78,15 +78,23 @@ fn select(base: &Path, path: &Path) -> io::Result<Option<(HeldFolder, FileSnapsh
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) enum Edit {
+    /// Create a file or replace the exact revision selected by the editor.
     Publish {
+        /// Root that must still contain the selected folder.
         base: PathBuf,
+        /// Destination on the disk that owns the file.
         path: PathBuf,
+        /// Source bytes sent separately from the control frame.
         #[serde(skip)]
         text: String,
+        /// Required revision for replacement, absent for creation.
         expected: Option<String>,
+        /// Journal id used to identify the private backup.
         id: String,
     },
+    /// Remove only the selected file after recording its revision and definition id.
     Remove(PathBuf, PathBuf, String, AgentDefinitionId),
+    /// Settle a journaled operation according to the host database commit.
     Recover(PathBuf, PathBuf, String, Evidence, bool),
 }
 
@@ -313,7 +321,7 @@ fn create_parent(
     let mut held = HeldFolder::open_stored(base, base)?;
     for component in folder
         .strip_prefix(base)
-        .map_err(|_| io::ErrorKind::InvalidInput)?
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
         .components()
     {
         let child = current.join(component);

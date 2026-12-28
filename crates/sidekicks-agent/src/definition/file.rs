@@ -4,7 +4,8 @@
 //! place, only the keys a change names and never a key its provider does not read; a plugin's file
 //! has no writer.
 
-use std::path::PathBuf;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::agent::definition::binding::{
     AgentListedBindings, AgentListedProviderBinding, INHERIT_MODEL, ProviderToken,
@@ -18,7 +19,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText, NulFreeText, TextError};
 use sidekicks_provider::driver::native_helpers::NativeAgentOptions;
 use sidekicks_std::text_cut::cut_to_code_points;
-use sidekicks_std::yaml::FrontMatterEditError;
+use sidekicks_std::yaml::{FrontMatterEditError, FrontMatterError, YamlReadError};
 
 pub mod claude;
 pub mod codex;
@@ -101,8 +102,28 @@ pub(super) fn native_binding(
     }
 }
 
-/// The fields one edit changes: `None` leaves a field's key as the file has it, and an inner
-/// `None` takes the key out.
+/// A provider key can be left alone, removed or set to a value, including an empty list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) enum KeyChange<T> {
+    /// Preserve the original spelling and any comments.
+    #[default]
+    Keep,
+    /// Replace the key with the given value, removing it when absent.
+    Replace(Option<T>),
+}
+
+impl<T: Clone + PartialEq> KeyChange<T> {
+    /// Copy only a changed value into the edit.
+    pub(super) fn between(old: Option<&T>, new: Option<&T>) -> Self {
+        if old == new {
+            Self::Keep
+        } else {
+            Self::Replace(new.cloned())
+        }
+    }
+}
+
+/// The keys changed by one edit. Required fields stay unchanged when omitted.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct AgentFileChange {
     /// The new name.
@@ -112,47 +133,98 @@ pub(super) struct AgentFileChange {
     /// The new instructions.
     pub instructions: Option<String>,
     /// The new model.
-    pub model: Option<Option<ProviderToken>>,
+    pub model: KeyChange<ProviderToken>,
     /// The new effort.
-    pub effort: Option<Option<ProviderToken>>,
+    pub effort: KeyChange<ProviderToken>,
     /// The new tools.
-    pub tool_allowlist: Option<Option<Vec<ToolName>>>,
+    pub tool_allowlist: KeyChange<Vec<ToolName>>,
     /// The new hooks.
-    pub hooks: Option<Option<AgentHooks>>,
+    pub hooks: KeyChange<AgentHooks>,
     /// The new memory scope.
-    pub memory_scope: Option<Option<AgentMemoryScope>>,
+    pub memory_scope: KeyChange<AgentMemoryScope>,
 }
 
-/// Why an agent file could not be written.
+/// The selected file and the safe reason the editor could not write it.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum AgentFileWriteError {
-    /// The Markdown file's front matter could not be edited.
-    #[error("editing the front matter of {} failed", path.display())]
-    FrontMatter {
-        /// The file.
-        path: PathBuf,
-        /// The editor's failure.
-        #[source]
-        failure: FrontMatterEditError,
-    },
-    /// The role file is not TOML the editor can read.
-    #[error("editing the role file {} failed", path.display())]
-    RoleFile {
-        /// The file.
-        path: PathBuf,
-        /// The TOML editor's failure.
-        #[source]
-        failure: toml_edit::TomlError,
-    },
-    /// The record could not be put in the file's form.
-    #[error("writing the record of {} failed", path.display())]
-    Record {
-        /// The file.
-        path: PathBuf,
-        /// The serializer's failure.
-        #[source]
-        failure: serde_json::Error,
-    },
+#[error("Could not write the agent file {}", path.display())]
+pub(super) struct AgentFileWriteError {
+    path: PathBuf,
+    /// The cause a refusal may log without the selected path.
+    #[source]
+    pub(super) failure: FileIssue,
+}
+
+/// Parser messages and their source chains can quote private keys, values or entire lines.
+/// Retain only the category and any available position before listing, logging or exporting.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum FileIssue {
+    /// The role parser did not supply a position.
+    #[error("Invalid TOML role file.")]
+    Role,
+    /// Position in the original role file.
+    #[error("Invalid TOML role file at line {0}, column {1}.")]
+    RoleAt(usize, usize),
+    /// The YAML did not read and no position was available.
+    #[error("Invalid YAML front matter.")]
+    Yaml,
+    /// Position in the original Markdown file, including the opening fence.
+    #[error("Invalid YAML front matter at line {0}, column {1}.")]
+    YamlAt(u64, u64),
+    /// The opening fence has no matching closing fence.
+    #[error(transparent)]
+    Split(FrontMatterError),
+    /// The editor requires existing front matter.
+    #[error("The file has no front matter.")]
+    Missing,
+    /// The editor can only update keys in a mapping.
+    #[error("The front matter must be a mapping.")]
+    NotMapping,
+    /// Serialization failed before the editor could apply the new values.
+    #[error("The agent record could not be encoded ({0:?}).")]
+    Record(serde_json::error::Category),
+}
+
+impl AgentFileWriteError {
+    fn new(path: &Path, failure: impl Into<FileIssue>) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            failure: failure.into(),
+        }
+    }
+}
+
+impl FileIssue {
+    fn role(text: &str, span: Option<Range<usize>>) -> Self {
+        let Some(prefix) = span.and_then(|range| text.get(..range.start)) else {
+            return Self::Role;
+        };
+        let line = prefix.matches('\n').count() + 1;
+        let last = prefix.rsplit_once('\n').map_or(prefix, |(_, last)| last);
+        Self::RoleAt(line, last.chars().count() + 1)
+    }
+
+    fn yaml(error: &YamlReadError) -> Self {
+        error.failure.location().map_or(Self::Yaml, |location| {
+            Self::YamlAt(location.line() + 1, location.column())
+        })
+    }
+}
+
+impl From<serde_json::Error> for FileIssue {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Record(error.classify())
+    }
+}
+
+impl From<FrontMatterEditError> for FileIssue {
+    fn from(error: FrontMatterEditError) -> Self {
+        match error {
+            FrontMatterEditError::Split(failure) => Self::Split(failure),
+            FrontMatterEditError::Missing => Self::Missing,
+            FrontMatterEditError::Parse { .. } => Self::Yaml,
+            FrontMatterEditError::NotMapping => Self::NotMapping,
+        }
+    }
 }
 
 /// `provider`'s load failure with `reason`, cut to the reason's cap; a blank reason reads as the

@@ -48,7 +48,7 @@ impl ToolServerEntries {
                 map.insert(held, Arc::clone(&entry));
                 let prior = match opening {
                     ToolServerOpening::Adopt(previous) => Some(previous),
-                    _ => None,
+                    ToolServerOpening::New | ToolServerOpening::Rejoin(_) => None,
                 };
                 Box::new(move || {
                     if let Some(prior) = prior {

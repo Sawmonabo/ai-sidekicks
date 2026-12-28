@@ -12,11 +12,13 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::text_cut::cut_to_code_points;
 
 use super::scan::file_leaf;
-use super::{DefinitionRegistry, internal, refused};
+use super::{DefinitionRegistry, file_error, internal, refused};
 use crate::definition::file::claude::{edit_claude_agent_file, read_claude_agent_file};
 use crate::definition::file::codex::{edit_codex_role_file, read_codex_role_file};
 use crate::definition::file::ours::{read_own_agent_file, render_file};
-use crate::definition::file::{AgentFileChange, AgentFileRecord, load_failure, native_binding};
+use crate::definition::file::{
+    AgentFileChange, AgentFileRecord, KeyChange, load_failure, native_binding,
+};
 use crate::definition::store::{DefinitionOrigin, DefinitionPlace};
 use crate::errors::AgentDefinitionRefusal;
 
@@ -86,7 +88,7 @@ impl DefinitionRegistry {
                 .collect::<Vec<_>>()
         };
         let text = source.map_err(|error| failures(&error.to_string()))?;
-        let role = file_leaf(path, place).ends_with(".toml");
+        let role = is_role(path, place);
         let mut file = if let Some(provider) = provider {
             if role {
                 let name = file_name(path, place).map_err(|error| failures(&error.to_string()))?;
@@ -168,6 +170,11 @@ impl DefinitionRegistry {
     }
 }
 
+// Match the registered extension exactly, using the leaf on the file's own disk.
+fn is_role(path: &Path, place: &DefinitionPlace) -> bool {
+    matches!(file_leaf(path, place).rsplit_once('.'), Some((_, "toml")))
+}
+
 fn file_name(path: &Path, place: &DefinitionPlace) -> Result<ToolName, HandlerError> {
     let name = file_leaf(path, place);
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
@@ -198,41 +205,40 @@ pub(super) fn edited_file(
         };
         return render_file(path, new, scope, readable()?)
             .map(Some)
-            .map_err(|_| refused(AgentDefinitionRefusal::Unreadable));
+            .map_err(file_error);
     };
     let mut changes = AgentFileChange {
         name: (old.name != new.name).then(|| new.name.clone()),
         description: (old.description != new.description).then(|| new.description.clone()),
         instructions: (old.instructions != new.instructions).then(|| new.instructions.clone()),
-        hooks: (old.hooks != new.hooks).then(|| new.hooks.clone()),
-        memory_scope: (old.memory_scope != new.memory_scope).then_some(new.memory_scope),
-        tool_allowlist: (old.tool_allowlist != new.tool_allowlist)
-            .then(|| new.tool_allowlist.clone()),
         ..AgentFileChange::default()
     };
     if let Some((model, effort)) = native_settings(&new.bindings, provider) {
         let previous = native_settings(&old.bindings, provider);
-        changes.model = (previous.map(|pair| pair.0) != Some(model)).then(|| model.cloned());
-        changes.effort = (previous.map(|pair| pair.1) != Some(effort)).then(|| effort.cloned());
+        if previous.map(|pair| pair.0) != Some(model) {
+            changes.model = KeyChange::Replace(model.cloned());
+        }
+        if previous.map(|pair| pair.1) != Some(effort) {
+            changes.effort = KeyChange::Replace(effort.cloned());
+        }
     }
-    let role = file_leaf(path, place).ends_with(".toml");
-    if role {
-        changes.hooks = None;
-        changes.memory_scope = None;
-        changes.tool_allowlist = None;
+    let role = is_role(path, place);
+    if !role {
+        changes.hooks = KeyChange::between(old.hooks.as_ref(), new.hooks.as_ref());
+        changes.memory_scope =
+            KeyChange::between(old.memory_scope.as_ref(), new.memory_scope.as_ref());
+        changes.tool_allowlist =
+            KeyChange::between(old.tool_allowlist.as_ref(), new.tool_allowlist.as_ref());
     }
     if changes == AgentFileChange::default() {
         return Ok(None);
     }
-    if role {
+    let edited = if role {
         edit_codex_role_file(path, readable()?, &changes)
-            .map(Some)
-            .map_err(|_| refused(AgentDefinitionRefusal::Unreadable))
     } else {
         edit_claude_agent_file(path, readable()?, &changes)
-            .map(Some)
-            .map_err(|_| refused(AgentDefinitionRefusal::Unreadable))
-    }
+    };
+    edited.map(Some).map_err(file_error)
 }
 
 fn native_settings<'record>(

@@ -9,13 +9,14 @@ use sidekicks_contracts::agent::definition::requests::{
     AgentDefinitionSelection, AgentDefinitionUpdateRequest, AgentDefinitionUpdateResponse,
 };
 use sidekicks_contracts::agent::definition::{
-    AgentDefinitionId, AgentDefinitionScope, ProviderLoadErrors, ToolName,
+    AgentDefinitionId, AgentDefinitionScope, ProviderLoadError, ProviderLoadErrors, ToolName,
 };
 use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::wire::True;
+use sidekicks_contracts::wire::text::NulFreeText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{MAX_ATOMIC_FILE_NAME_BYTES, PathRules};
@@ -27,7 +28,7 @@ use super::files::edited_file;
 use super::recovery::Receipt;
 use super::scan::{Root, withheld};
 use super::source::{Edit, Read, Source};
-use super::{DefinitionRegistry, internal, refused, store_error};
+use super::{DefinitionRegistry, file_error, internal, refused, store_error, unreadable};
 use crate::definition::file::AgentFileRecord;
 use crate::definition::file::ours::{new_file, portable_native};
 use crate::definition::store::{
@@ -35,6 +36,15 @@ use crate::definition::store::{
 };
 use crate::errors::AgentDefinitionRefusal;
 use crate::wsl;
+
+// Keep provider diagnostics with the refusal without printing file contents in its message.
+#[derive(Debug, thiserror::Error)]
+#[error("The agent file failed to load (provider count {}).", .0.len())]
+struct LoadFailures(Vec<ProviderLoadError>);
+
+fn load_errors(errors: Vec<ProviderLoadError>) -> HandlerError {
+    unreadable(LoadFailures(errors))
+}
 
 pub(super) fn check(stop: &CancellationToken) -> Result<(), HandlerError> {
     if stop.is_cancelled() {
@@ -141,14 +151,12 @@ impl DefinitionRegistry {
         } else {
             AgentDefinitionScope::Global
         };
-        let text = new_file(path, fields, scope)
-            .map_err(|_| refused(AgentDefinitionRefusal::Unreadable))?;
+        let text = new_file(path, fields, scope).map_err(file_error)?;
         if text.len() > MAX_MESSAGE_BYTES
             || self
                 .read_fields(Ok(&text), path, place, None, Some(fields))
-                .as_ref()
-                .ok()
-                != Some(fields)
+                .map_err(load_errors)?
+                != *fields
         {
             return Err(refused(AgentDefinitionRefusal::Unreadable));
         }
@@ -219,18 +227,14 @@ impl DefinitionRegistry {
         let fields = AgentFileRecord {
             native,
             name: request.name,
-            description: request
-                .description
-                .map(|text| text.into_string())
-                .unwrap_or_default(),
+            description: request.description.map_or_default(NulFreeText::into_string),
             icon: request.icon.flatten(),
             accent_hue: request.accent_hue.flatten(),
             bindings: request.bindings.into(),
             instructions: request
                 .instructions
-                .map(|text| text.into_string())
-                .unwrap_or_default(),
-            goal: request.goal.flatten().map(|goal| goal.into_string()),
+                .map_or_default(NulFreeText::into_string),
+            goal: request.goal.flatten().map(NulFreeText::into_string),
             tool_allowlist,
             turn_cap: request.turn_cap.flatten(),
             hooks: request.hooks.flatten(),
@@ -374,7 +378,7 @@ impl DefinitionRegistry {
                     None,
                     None,
                 )
-                .map_err(|_| refused(AgentDefinitionRefusal::Unreadable))?;
+                .map_err(load_errors)?;
             if other.source_path.as_os_str() != path.as_os_str()
                 || other.created_at != other.updated_at
                 || other.fields != original
@@ -398,17 +402,15 @@ impl DefinitionRegistry {
             name: request.name.unwrap_or_else(|| old.name.clone()),
             description: request
                 .description
-                .map(|text| text.into_string())
-                .unwrap_or_else(|| old.description.clone()),
+                .map_or_else(|| old.description.clone(), NulFreeText::into_string),
             icon: request.icon.unwrap_or_else(|| old.icon.clone()),
             accent_hue: request.accent_hue.unwrap_or(old.accent_hue),
             instructions: request
                 .instructions
-                .map(|text| text.into_string())
-                .unwrap_or_else(|| old.instructions.clone()),
+                .map_or_else(|| old.instructions.clone(), NulFreeText::into_string),
             goal: request.goal.map_or_else(
                 || old.goal.clone(),
-                |goal| goal.map(|text| text.into_string()),
+                |goal| goal.map(NulFreeText::into_string),
             ),
             tool_allowlist: request
                 .tool_allowlist
@@ -441,7 +443,7 @@ impl DefinitionRegistry {
             }
             let reread = self
                 .read_fields(Ok(text), path, &row.place, None, Some(&fields))
-                .map_err(|_| refused(AgentDefinitionRefusal::Unreadable))?;
+                .map_err(load_errors)?;
             // The native editor removes an explicit inheritance key when the selected
             // model changes. Keep the parser's distinction between omission and inheritance.
             if let (Some(written), Some(read)) = (&mut fields.native, &reread.native) {

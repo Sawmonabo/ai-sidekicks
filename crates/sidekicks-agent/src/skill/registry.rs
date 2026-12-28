@@ -573,18 +573,17 @@ impl Discovery {
                 {
                     continue;
                 }
-                let mut record = match self.records.remove(&folder) {
-                    Some(existing) => existing,
-                    None => {
-                        let fresh = Record::new(
-                            folder.clone(),
-                            root.place.clone(),
-                            root.provider.clone(),
-                            root.project,
-                        );
-                        self.writes.push(fresh.clone());
-                        fresh
-                    }
+                let mut record = if let Some(existing) = self.records.remove(&folder) {
+                    existing
+                } else {
+                    let fresh = Record::new(
+                        folder.clone(),
+                        root.place.clone(),
+                        root.provider.clone(),
+                        root.project,
+                    );
+                    self.writes.push(fresh.clone());
+                    fresh
                 };
                 if record.orphaned
                     || record.project != root.project

@@ -9,10 +9,14 @@ use std::str::FromStr;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::agent::definition::{AgentNativeAccess, ProviderLoadError, ToolName};
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_provider::driver::native_helpers::{AgentRoleFile, NativeAgentOptions};
+use sidekicks_provider::driver::native_helpers::{
+    AgentRoleFile, HelperBehavior, NativeAgentOptions,
+};
 use toml_edit::{DocumentMut, Item, Value};
 
-use super::{AgentFileChange, AgentFileRecord, AgentFileWriteError, load_failure};
+use super::{
+    AgentFileChange, AgentFileRecord, AgentFileWriteError, FileIssue, KeyChange, load_failure,
+};
 
 /// Reads a Codex role file's text into the record, named `file_name` where the file names no
 /// agent; any failure, a missing `description` among them, is `provider`'s load failure alone.
@@ -21,8 +25,11 @@ pub fn read_codex_role_file(
     file_name: &ToolName,
     provider: &ProviderId,
 ) -> Result<AgentFileRecord, ProviderLoadError> {
-    let read: AgentRoleFile<ToolName, String> = toml_edit::de::from_str(text)
-        .map_err(|failure| load_failure(provider, &failure.to_string()))?;
+    let read: AgentRoleFile<ToolName, String> =
+        toml_edit::de::from_str(text).map_err(|failure| {
+            let issue = FileIssue::role(text, failure.span());
+            load_failure(provider, &issue.to_string())
+        })?;
     AgentFileRecord {
         // A copy can still defer its model to the role's provider.
         native: Some(NativeAgentOptions {
@@ -31,7 +38,7 @@ pub fn read_codex_role_file(
                 disallowed_tools: None,
                 max_turns: None,
             },
-            behavior: Default::default(),
+            behavior: HelperBehavior::default(),
             explicit_inherit: false,
             servers: None,
             has_inline_servers: false,
@@ -58,11 +65,10 @@ pub(in crate::definition) fn edit_codex_role_file(
     text: &str,
     change: &AgentFileChange,
 ) -> Result<String, AgentFileWriteError> {
-    let mut document =
-        DocumentMut::from_str(text).map_err(|failure| AgentFileWriteError::RoleFile {
-            path: file_path.to_path_buf(),
-            failure,
-        })?;
+    let mut document = DocumentMut::from_str(text).map_err(|failure| {
+        let issue = FileIssue::role(text, failure.span());
+        AgentFileWriteError::new(file_path, issue)
+    })?;
     if let Some(name) = &change.name {
         set_text(&mut document, "name", name.as_str());
     }
@@ -72,12 +78,8 @@ pub(in crate::definition) fn edit_codex_role_file(
     if let Some(instructions) = &change.instructions {
         set_text(&mut document, "developer_instructions", instructions);
     }
-    set_or_remove(&mut document, "model", change.model.as_ref());
-    set_or_remove(
-        &mut document,
-        "model_reasoning_effort",
-        change.effort.as_ref(),
-    );
+    set_or_remove(&mut document, "model", &change.model);
+    set_or_remove(&mut document, "model_reasoning_effort", &change.effort);
     Ok(document.to_string())
 }
 
@@ -98,11 +100,11 @@ fn set_text(document: &mut DocumentMut, key: &str, text: &str) {
     }
 }
 
-fn set_or_remove(document: &mut DocumentMut, key: &str, change: Option<&Option<ProviderToken>>) {
+fn set_or_remove(document: &mut DocumentMut, key: &str, change: &KeyChange<ProviderToken>) {
     match change {
-        None => {}
-        Some(Some(value)) => set_text(document, key, value.as_str()),
-        Some(None) => {
+        KeyChange::Keep => {}
+        KeyChange::Replace(Some(value)) => set_text(document, key, value.as_str()),
+        KeyChange::Replace(None) => {
             document.remove(key);
         }
     }

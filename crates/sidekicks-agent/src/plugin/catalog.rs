@@ -196,12 +196,12 @@ impl PluginLibrary {
         let provider = plugins(&driver)?;
         // A watcher may have invalidated both lists, or an idle cache may have expired
         // between pages. Recover the inventory before exposing another catalog page.
-        if !self
+        if self
             .pages
             .lock()
             .await
             .get(&id)
-            .is_some_and(|catalog| catalog.expires > Instant::now())
+            .is_none_or(|catalog| catalog.expires <= Instant::now())
         {
             self.inventory(&id, true).await?;
         }
@@ -380,8 +380,8 @@ impl Matches {
         }
         Self {
             query,
-            markets,
             rows,
+            markets,
             workspace,
             shared_with_me,
         }
