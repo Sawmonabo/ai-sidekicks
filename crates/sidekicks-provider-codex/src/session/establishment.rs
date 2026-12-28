@@ -773,10 +773,10 @@ impl CodexSessionEstablishment {
         }
     }
 
-    // The service of `home`, the switching home or `provider_account_id`'s own, started or joined;
-    // one its crash loop left down is started again first, as `session.restart` starts it. Fails as
-    // the home's resolve or the start does.
-    async fn start_service(
+    /// The service of `home`, the switching home or `provider_account_id`'s own, started or joined;
+    /// one its crash loop left down is started again first, as `session.restart` starts it. Fails as
+    /// the home's resolve or the start does.
+    pub(super) async fn start_service(
         &self,
         provider_account_id: &ProviderAccountId,
         home: CodexConversationHome,

@@ -137,6 +137,22 @@ pub(crate) async fn read_codex_account_state<'a>(
     Ok((account, reply.requires_openai_auth))
 }
 
+/// The provider's current history scope, read without refreshing the sign-in.
+/// Fail on transport errors. Missing identifiers cannot establish a restricted owner.
+pub(crate) async fn history_scope(
+    connection: &CodexAppServerConnection,
+) -> Result<(Option<String>, Option<String>), CodexError> {
+    let raw = request_account(connection.into(), false, CODEX_ACCOUNT_READ_TIMEOUT).await?;
+    let reply = read_codex_object::<AccountReadReply>(raw.get())
+        .ok_or_else(|| crate::transport::connection::unreadable_reply(ACCOUNT_READ_METHOD))?;
+    Ok((
+        reply.user_id,
+        reply
+            .workspace_routing
+            .and_then(|route| route.chatgpt_account_id),
+    ))
+}
+
 /// Identify the terminal account on a remote plugin listing without refreshing its login.
 /// A local plugin never depends on this reading.
 pub(crate) async fn plugin_account(

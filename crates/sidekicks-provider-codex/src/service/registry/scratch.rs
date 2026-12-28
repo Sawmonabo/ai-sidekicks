@@ -83,7 +83,9 @@ impl CodexServiceRegistry {
             .map_err(DriverError::from)
     }
 
-    async fn capability_folder(
+    /// Allocate an empty private home on the selected installation's disk.
+    /// Refuse a failed placement or a replaced temporary folder.
+    pub(crate) async fn capability_folder(
         &self,
         guest: Option<&GuestHome>,
     ) -> Result<ReadFolder, DriverError> {

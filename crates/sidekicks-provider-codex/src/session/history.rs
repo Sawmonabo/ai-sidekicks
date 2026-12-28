@@ -3,6 +3,7 @@
 
 mod import;
 mod receipts;
+mod transfer;
 
 pub(crate) use receipts::{find_codex_receipts, terminal_receipt};
 

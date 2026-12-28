@@ -55,6 +55,8 @@ tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+# Codex may store retained rollout prefixes as compressed JSONL.
+zstd.workspace = true
 
 [dev-dependencies]
 # The sockets served by Codex test fixtures.

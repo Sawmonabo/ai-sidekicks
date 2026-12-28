@@ -34,6 +34,7 @@ pub(crate) use continuation::send_history;
 pub(crate) mod cut_rows;
 pub(crate) mod forks;
 mod import;
+mod transfer;
 pub(crate) use import::{terminal_input, terminal_page};
 pub(crate) mod lines;
 pub(crate) mod peer_replies;

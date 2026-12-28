@@ -253,7 +253,8 @@ pub(crate) async fn helper_history(
     Ok(history)
 }
 
-async fn visit_turns(
+/// Read every turn and item in order. Reject missing pages or a changing head.
+pub(super) async fn visit_turns(
     connection: &CodexAppServerConnection,
     thread_id: &str,
     mut visit: impl AsyncFnMut(RecordedItems) -> Result<(), DriverError>,

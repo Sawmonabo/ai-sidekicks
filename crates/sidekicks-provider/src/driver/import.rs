@@ -1,6 +1,7 @@
 //! The provider's view of stored conversations. Only the driver knows its file layout and rows.
 
 pub mod terminal;
+pub mod transfer;
 
 use std::path::PathBuf;
 
@@ -224,6 +225,9 @@ pub trait ReturnedHistory: Send + Sync {
 
 /// A provider that can copy its existing local conversations.
 pub trait ConversationReader: Send + Sync {
+    /// The driver responsible for native history on both sides of a session transfer.
+    fn transfer(&self) -> &dyn transfer::ConversationTransfer;
+
     /// Shared services already own the current context.
     fn returned_history(&self) -> Option<&dyn ReturnedHistory> {
         None

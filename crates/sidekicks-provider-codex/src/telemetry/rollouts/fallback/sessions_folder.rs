@@ -20,6 +20,22 @@ pub(in crate::telemetry::rollouts) fn open_thread_rollout(
     path: &Path,
     thread_id: &str,
 ) -> io::Result<File> {
+    let (thread, _) = rollout_ids(home, path)?;
+    if thread != thread_id {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let relative = path.strip_prefix(home).map_err(io::Error::other)?;
+    let RegularFileOpen::Opened(file) = open_regular_file(home, relative)? else {
+        return Err(io::ErrorKind::InvalidData.into());
+    };
+    if file_facts_of(&file)?.link_count != 1 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
+}
+
+/// Decode a managed, uncompressed rollout path. A revert changes only the rollout ID.
+pub(crate) fn rollout_ids<'a>(home: &Path, path: &'a Path) -> io::Result<(&'a str, &'a str)> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
     let relative = path.strip_prefix(home).map_err(|_outside_home| invalid())?;
     let name = relative
@@ -37,7 +53,7 @@ pub(in crate::telemetry::rollouts) fn open_thread_rollout(
     // Reverted threads append the new rollout ID after their stable thread ID.
     let (thread, rollout) = ids.split_once('_').unwrap_or((ids, ids));
     let valid_id = |id: &str| id.len() == 36 && Uuid::try_parse(id).is_ok();
-    if thread != thread_id || !valid_id(thread) || !valid_id(rollout) {
+    if !valid_id(thread) || !valid_id(rollout) {
         return Err(invalid());
     }
     let folder = relative.parent().ok_or_else(invalid)?;
@@ -46,13 +62,7 @@ pub(in crate::telemetry::rollouts) fn open_thread_rollout(
     {
         return Err(invalid());
     }
-    let RegularFileOpen::Opened(file) = open_regular_file(home, relative)? else {
-        return Err(invalid());
-    };
-    if file_facts_of(&file)?.link_count != 1 {
-        return Err(invalid());
-    }
-    Ok(file)
+    Ok((thread, rollout))
 }
 
 // The rollout files under `sessions` written in day folders from the day before `since_ms`'s,

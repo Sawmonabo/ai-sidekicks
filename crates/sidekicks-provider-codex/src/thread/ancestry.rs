@@ -218,6 +218,8 @@ pub(crate) enum ThreadListing<'a> {
     Archived(&'a str),
     /// All sub-agent kinds.
     Helpers,
+    /// Only descendant helper threads, including those retired to the archive.
+    Descendants(&'a str, bool),
     /// The person's own conversations in one of the two stores.
     Interactive {
         /// Whether to list archived conversations.
@@ -234,10 +236,16 @@ pub(crate) async fn read_thread_list_page(
     let (source_kinds, archived, included_thread_ids) = match listing {
         ThreadListing::Archived(id) => (None, Some(true), Some(vec![id.to_owned()])),
         ThreadListing::Helpers => (Some(SUB_AGENT_SOURCE_KINDS.to_vec()), None, None),
+        ThreadListing::Descendants(_, archived) => {
+            (Some(SUB_AGENT_SOURCE_KINDS.to_vec()), Some(archived), None)
+        }
         ThreadListing::Interactive { archived } => (None, Some(archived), None),
     };
     let params = ThreadListParams {
-        ancestor_thread_id: None,
+        ancestor_thread_id: match listing {
+            ThreadListing::Descendants(id, _) => Some(id.to_owned()),
+            _ => None,
+        },
         archived,
         attached_to_thread_id: None,
         current_account_only: None,
@@ -247,7 +255,11 @@ pub(crate) async fn read_thread_list_page(
         include_attached_threads: None,
         included_thread_ids,
         limit: Some(THREAD_LIST_PAGE_LIMIT),
-        model_providers: matches!(listing, ThreadListing::Archived(_)).then(Vec::new),
+        model_providers: matches!(
+            listing,
+            ThreadListing::Archived(_) | ThreadListing::Descendants(..)
+        )
+        .then(Vec::new),
         originators: None,
         parent_thread_id: None,
         project_id: None,

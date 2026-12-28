@@ -48,6 +48,7 @@ pub(crate) use parents::AnonymousOrigin;
 use parents::ParentReads;
 use reading::read_followed;
 pub(super) use sessions_folder::open_thread_rollout;
+pub(crate) use sessions_folder::rollout_ids;
 
 mod named_threads;
 mod parents;
