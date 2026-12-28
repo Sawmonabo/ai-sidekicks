@@ -139,6 +139,7 @@ export class ComposerStaging {
   readonly #newStagingId: () => string;
   readonly #changes = new Emitter<void>("composer staging");
   #snapshot: ComposerStagingSnapshot = NOTHING_STAGING;
+  #countOwner: symbol | undefined;
   #picker: Promise<boolean> | undefined;
   #covering: Promise<boolean> | undefined;
   #destination: ComposerStaging | undefined;
@@ -519,6 +520,8 @@ export class ComposerStaging {
     offered: number,
     prepend = false,
   ): void {
+    const batch = Symbol();
+    this.#countOwner = batch;
     const picks = this.copy(files);
     const pending = this.#snapshot.pending;
     this.#publish({
@@ -563,10 +566,12 @@ export class ComposerStaging {
         }
       });
       const attached = prepared + added.length;
-      const count = pickCountOf(attached, offered - files.length + attached + failed.length);
-      if (done.size === 0 && (prepared === 0 || !count)) {
-        return;
-      }
+      // Older picks still own their chips and late failures. Only the latest owns the count.
+      const count =
+        this.#countOwner === batch
+          ? pickCountOf(attached, offered - files.length + attached + failed.length)
+          : this.#snapshot.pickCount;
+      if (done.size === 0 && (prepared === 0 || count === this.#snapshot.pickCount)) return;
       this.#publish({
         ...this.#snapshot,
         pending: this.#snapshot.pending.filter((pick) => !done.has(pick)),
