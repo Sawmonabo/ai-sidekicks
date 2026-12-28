@@ -19,7 +19,7 @@ use rusqlite::{OptionalExtension, Row};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::hosting::ChangeRequestIdentity;
-use sidekicks_contracts::git::shared::GitRefName;
+use sidekicks_contracts::git::shared::{GitRefName, HostHandle};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
@@ -152,6 +152,8 @@ pub(crate) enum RetiredSetup {
     Merged {
         digest: String,
         request: ChangeRequestIdentity,
+        identity: HostHandle,
+        viewer: HostHandle,
         head: GitObjectId,
     },
     /// The original contents could not be covered by a checkout digest at retirement.

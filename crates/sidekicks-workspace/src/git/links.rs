@@ -13,7 +13,7 @@ use sidekicks_contracts::git::hosting::{
     ChangeRequestDetail, ChangeRequestIdentity, ChangeRequestState,
 };
 use sidekicks_contracts::git::links::{
-    ChangeRequestLink, ChangeRequestSessions, RequestCleanup, RequestWatch,
+    ChangeRequestLink, ChangeRequestSessions, RequestCleanup, RequestCleanupResult, RequestWatch,
 };
 use sidekicks_contracts::git::local::GitSettledPayload;
 use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostHandle, HostingAddress};
@@ -230,21 +230,36 @@ impl PortableLink {
             self.link.merged = true;
             self.merged_head = Some(detail.head_commit_id.clone());
         }
+        self.stop_watching();
+    }
+
+    /// Withdraw delivery and its grant without revoking a separate cleanup preference.
+    pub fn stop_watching(&mut self) {
         self.link.watch = RequestWatch::Off;
         self.link.paused = false;
         self.position = watch::Position::default();
     }
 
+    /// Remove future permission. Keep the evidence needed to retry a started retirement.
+    pub fn revoke_cleanup(&mut self, choice: RequestCleanup) {
+        self.link.cleanup = choice;
+        if !matches!(
+            self.link.cleanup_result,
+            Some(RequestCleanupResult::Incomplete { .. })
+        ) {
+            self.link.cleanup_result = None;
+            self.cleanup_tree = None;
+            if self.link.watch == RequestWatch::Off {
+                self.viewer = None;
+            }
+        }
+    }
+
     /// Remove only this relationship. The historical opening remains available for navigation.
     pub fn unlink(&mut self) {
         self.linked = false;
-        self.link.cleanup_result = None;
-        self.link.watch = RequestWatch::Off;
-        self.link.paused = false;
-        self.link.cleanup = RequestCleanup::Ask;
-        self.cleanup_tree = None;
-        self.viewer = None;
-        self.position = watch::Position::default();
+        self.stop_watching();
+        self.revoke_cleanup(RequestCleanup::Ask);
     }
 }
 

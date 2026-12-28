@@ -168,6 +168,14 @@ impl Payload {
             None
         };
         verify()?;
+        // Host approval can wait on process checks and the retirement write.
+        // Check every checkout entry again on this disk before unlinking any.
+        if merged {
+            if Self::checkout(root)?.digest != self.digest {
+                return Err(changed());
+            }
+            cleanup.require_original(root, &self.folder, &record.folder)?;
+        }
         self.remove_children(root, |_| {
             source.require_linked_checkout(root)?;
             // An added lock or private ref changes its parent. No selected record

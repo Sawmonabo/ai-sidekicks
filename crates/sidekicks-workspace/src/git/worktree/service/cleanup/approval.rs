@@ -1,6 +1,7 @@
 //! The disk asks the request owner to check hosting after stopping Git's watcher,
-//! then to reserve retirement after the last full checkout read. Only a terminal
-//! reply settles a guest write. A caller timeout leaves its reservations in force.
+//! then to reserve retirement. The disk rechecks the checkout after approval.
+//! Only a terminal reply settles a guest write. A caller timeout leaves its
+//! reservations in force.
 
 use std::path::PathBuf;
 use std::time::Duration;

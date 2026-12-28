@@ -10,7 +10,9 @@ use sidekicks_contracts::git::hosting::{
     ChangeRequestDetail, ChangeRequestIdentity, ChangeRequestState,
 };
 use sidekicks_contracts::git::links::RequestCleanupResult;
+use sidekicks_contracts::git::shared::HostHandle;
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::RepoMountState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
@@ -122,48 +124,147 @@ pub async fn cleanup_tree(
         .await
 }
 
+// A retirement can outlive the link. Keep the original checkout even if
+// another request takes over the URL.
+struct Reservation {
+    tree: WorktreeId,
+    head: GitObjectId,
+    viewer: HostHandle,
+    folder: String,
+    place: Option<Place>,
+}
+
+impl Reservation {
+    async fn read(
+        reads: &DatabaseReadPool,
+        session: SessionId,
+        record: &PortableLink,
+    ) -> Result<Option<Self>, WorktreeServiceError> {
+        let Some(identity) = record.request_id.clone() else {
+            return Ok(None);
+        };
+        let request = record.link.request.clone();
+        let selected = record.cleanup_tree;
+        let confirmed = record.merged_head.clone();
+        reads
+            .read(ReadLength::Short, move |reader| {
+                let mut query = reader.prepare(
+                    "SELECT wt.id, wt.fs_root, mount.place, wt.retired_setup FROM worktrees wt
+                     JOIN repo_mounts mount ON mount.id=wt.repo_mount_id
+                     WHERE wt.created_by_session_id=?1 AND wt.cleaned_at IS NULL
+                       AND wt.cleanup_started_at IS NOT NULL
+                       AND json_extract(wt.retired_setup, '$.merged.request.url')=?2
+                       AND json_extract(wt.retired_setup, '$.merged.identity')=?3 LIMIT 2",
+                )?;
+                let mut rows = query.query(rusqlite::params![
+                    session.text().as_str(),
+                    request.url.0.as_str(),
+                    identity.as_str()
+                ])?;
+                let Some(row) = rows.next()? else {
+                    return Ok(None);
+                };
+                let setup: RetiredSetup = text_column(row, 3, |text| {
+                    serde_json::from_str(&text).map_err(StoredJsonFault::from)
+                })?;
+                let RetiredSetup::Merged {
+                    head,
+                    viewer,
+                    request: original,
+                    ..
+                } = setup
+                else {
+                    return Err(WorktreeServiceError::Folder(io::Error::other(
+                        "the worktree retirement does not identify a merge",
+                    )));
+                };
+                let selection = Self {
+                    tree: text_column(row, 0, |text| WorktreeId::new(&text))?,
+                    folder: row.get(1)?,
+                    place: place_column(row, 2)?,
+                    head,
+                    viewer,
+                };
+                if original != request
+                    || selected.is_some_and(|tree| tree != selection.tree)
+                    || confirmed.is_some_and(|head| head != selection.head)
+                    || rows.next()?.is_some()
+                {
+                    return Err(WorktreeServiceError::Folder(io::Error::other(
+                        "the original worktree retirement is ambiguous",
+                    )));
+                }
+                Ok(Some(selection))
+            })
+            .await
+    }
+
+    fn check_writes(&self, git: &GitRunner) -> io::Result<()> {
+        if distribution_place(self.place.as_ref()).is_some() {
+            let owner = stored_folder_key(self.place.as_ref(), Path::new(&self.folder));
+            wsl::check_writes(git.spawner(), Some(&owner))?;
+        }
+        Ok(())
+    }
+
+    fn incomplete(&self) -> RequestCleanupResult {
+        RequestCleanupResult::Incomplete {
+            reason: NonEmptyText::new(format!(
+                "Removal incomplete · Some files may be gone. Check {} and save your changes. \
+                 If retrying fails, finish removing the worktree in Git, then retry to confirm.",
+                self.folder
+            ))
+            .expect("a nonempty reason"),
+        }
+    }
+}
+
+/// Recover the original checkout and account after revocation or relinking.
+/// This only restores facts for an explicit retry. It grants no permission.
+/// Fails if the local retirement cannot be uniquely identified.
+pub async fn recover_retirement(
+    git: &GitRunner,
+    reads: &DatabaseReadPool,
+    session: SessionId,
+    record: &mut PortableLink,
+) -> Result<(), WorktreeServiceError> {
+    if let Some(reserved) = Reservation::read(reads, session, record).await? {
+        record.stop_watching();
+        record.link.cleanup_result = Some(if reserved.check_writes(git).is_ok() {
+            reserved.incomplete()
+        } else {
+            // Revocation is local even when the guest still owns a write.
+            RequestCleanupResult::Incomplete {
+                reason: NonEmptyText::new(format!(
+                    "Removal unconfirmed · WSL may still be working in {}. Retry when it finishes.",
+                    reserved.folder
+                ))
+                .expect("a nonempty reason"),
+            }
+        });
+        record.cleanup_tree = Some(reserved.tree);
+        record.viewer = Some(reserved.viewer);
+        record.merged_head = Some(reserved.head);
+        record.link.merged = true;
+    }
+    Ok(())
+}
+
 /// Never describe a started deletion as an intact worktree, even when hosting
 /// access was lost on restart. Fail if the reservation cannot be read.
 pub async fn held_result(
     git: &GitRunner,
     reads: &DatabaseReadPool,
+    session: SessionId,
     record: &PortableLink,
     reason: &'static str,
 ) -> Result<RequestCleanupResult, WorktreeServiceError> {
-    if let Some(tree) = record.cleanup_tree {
-        let request = record.link.request.url.0.as_str().to_owned();
-        let reserved = reads
-            .read(ReadLength::Short, move |reader| {
-                use rusqlite::OptionalExtension as _;
-                let mut statement = reader.prepare(
-                    "SELECT wt.fs_root, mount.place FROM worktrees wt
-                     JOIN repo_mounts mount ON mount.id=wt.repo_mount_id
-                     WHERE wt.id=?1 AND wt.cleaned_at IS NULL AND wt.cleanup_started_at IS NOT NULL
-                       AND json_extract(wt.retired_setup, '$.merged.request.url')=?2",
-                )?;
-                statement
-                    .query_row(rusqlite::params![tree.to_string(), request], |row| {
-                        Ok((row.get::<_, String>(0)?, place_column(row, 1)?))
-                    })
-                    .optional()
-                    .map_err(WorktreeServiceError::from)
-            })
-            .await?;
-        if let Some((folder, place)) = reserved {
-            if distribution_place(place.as_ref()).is_some() {
-                // A deadline can expire while the guest still removes files.
-                // Keep demand pending for the worker until that request settles.
-                let owner = stored_folder_key(place.as_ref(), Path::new(&folder));
-                wsl::check_writes(git.spawner(), Some(&owner))
-                    .map_err(WorktreeServiceError::Folder)?;
-            }
-            return Ok(RequestCleanupResult::Incomplete {
-                reason: NonEmptyText::new(format!(
-                    "Removal incomplete · Some files may be gone. Check {folder} and save your changes. \
-                     If retrying fails, finish removing the worktree in Git, then retry to confirm."
-                )).expect("a nonempty reason"),
-            });
-        }
+    if let Some(reserved) = Reservation::read(reads, session, record).await? {
+        // Keep demand pending for the worker until the guest settles.
+        reserved
+            .check_writes(git)
+            .map_err(WorktreeServiceError::Folder)?;
+        return Ok(reserved.incomplete());
     }
     Ok(RequestCleanupResult::Kept {
         reason: NonEmptyText::new(reason.into()).expect("a nonempty reason"),
@@ -205,7 +306,7 @@ impl WorktreeService {
         let mut updated = record.clone();
         if let Some(reason) = reason {
             updated.link.cleanup_result =
-                Some(held_result(&self.deps.git, &self.deps.reads, record, reason).await?);
+                Some(held_result(&self.deps.git, &self.deps.reads, session, record, reason).await?);
             statements.push(links::replace(session, record, &updated));
             self.deps.writer.write(statements).await?;
         } else {
@@ -327,12 +428,16 @@ impl WorktreeService {
             let RetiredSetup::Merged {
                 digest,
                 request: original,
+                identity,
+                viewer,
                 head,
             } = setup
             else {
                 return Ok(Some("Worktree kept · Different removal in progress"));
             };
             if original != *request
+                || identity != detail.review_context.request_id
+                || viewer != detail.review_context.viewer_id
                 || head != detail.head_commit_id
                 || saved.source.registered != registered
             {
@@ -460,6 +565,8 @@ impl WorktreeService {
             Some(RetiredSetup::Merged {
                 digest: digest.clone(),
                 request: request.clone(),
+                identity: detail.review_context.request_id.clone(),
+                viewer: detail.review_context.viewer_id.clone(),
                 head: detail.head_commit_id.clone(),
             })
         };

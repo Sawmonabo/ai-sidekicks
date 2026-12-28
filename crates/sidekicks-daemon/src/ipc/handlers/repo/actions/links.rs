@@ -36,7 +36,9 @@ use sidekicks_store::events::session::ownership::{writable, writable_statement};
 use sidekicks_workspace::git::links::{self, LinkError, PortableLink};
 use sidekicks_workspace::git::process::hosting::HostingError;
 use sidekicks_workspace::git::repository::request_project;
-use sidekicks_workspace::git::worktree::service::cleanup::merged::cleanup_tree;
+use sidekicks_workspace::git::worktree::service::cleanup::merged::{
+    cleanup_tree, held_result, recover_retirement,
+};
 use sidekicks_workspace::project::records::read_roots_on;
 
 use super::{Actions, read_failure, review::refusal, unavailable};
@@ -315,12 +317,11 @@ impl Actions {
             .record(session, &request)
             .await?
             .unwrap_or_else(|| PortableLink::new(request.clone()));
-        let observed = self
+        let observation = self
             .requests
-            .observe(&checkout, &request, previous.viewer.as_ref(), false)
-            .await
-            .detail
-            .map_err(refusal)?;
+            .observe(&checkout, &request, previous.viewer.as_ref(), true)
+            .await;
+        let observed = observation.detail.map_err(refusal)?;
         let mut updated = if previous.linked
             || previous.request_id.as_ref() == Some(&observed.review_context.request_id)
         {
@@ -333,7 +334,16 @@ impl Actions {
             return Err(unavailable("Request changed · Unlink before linking again"));
         }
         updated.linked = true;
-        updated.settle(&observed);
+        if !previous.linked || updated.cleanup_tree.is_none() {
+            recover_retirement(&self.git, &self.reads, session, &mut updated)
+                .await
+                .map_err(read_failure)?;
+        }
+        self.settle_request(session, &mut updated, &observed)
+            .await?;
+        if observation.changes.has_changed().unwrap_or(true) {
+            return Err(unavailable("Request changed · Link again"));
+        }
         self.save(session, &previous, &updated).await?;
         Ok(updated.link)
     }
@@ -350,6 +360,9 @@ impl Actions {
             .filter(|row| row.linked)
         {
             let mut updated = previous.clone();
+            recover_retirement(&self.git, &self.reads, session, &mut updated)
+                .await
+                .map_err(read_failure)?;
             updated.unlink();
             self.save(session, &previous, &updated).await?;
         }
@@ -373,9 +386,7 @@ impl Actions {
                 if previous.link.watch == RequestWatch::Off {
                     return Ok(previous.link);
                 }
-                updated.position = links::watch::Position::default();
-                updated.link.watch = RequestWatch::Off;
-                updated.link.paused = false;
+                updated.stop_watching();
             }
             ChangeRequestPreference::Watch {
                 review_context,
@@ -424,11 +435,11 @@ impl Actions {
                 if matches!(
                     previous.link.cleanup_result,
                     Some(RequestCleanupResult::Removed {})
-                ) || (previous.link.cleanup == value && previous.link.cleanup_result.is_none())
+                ) || (previous.link.cleanup == value
+                    && (value != RequestCleanup::Remove || previous.link.cleanup_result.is_none()))
                 {
                     return Ok(previous.link);
                 }
-                updated.cleanup_tree = None;
                 if value == RequestCleanup::Remove {
                     let checkout = self.checkout(session).await?;
                     let detail = self
@@ -439,10 +450,17 @@ impl Actions {
                         .map_err(refusal)?;
                     if let Some(expected) = review_context {
                         confirm_request(&mut updated, &detail, &expected)?;
-                    } else if previous.cleanup_tree.is_none() {
+                    } else if previous.cleanup_tree.is_none()
+                        || previous.link.cleanup != RequestCleanup::Remove
+                    {
                         return Err(unavailable("Reload the request before choosing removal"));
                     }
-                    if previous.cleanup_tree.is_some() && !previous.matches_request(&detail) {
+                    if updated.cleanup_tree.is_none() {
+                        recover_retirement(&self.git, &self.reads, session, &mut updated)
+                            .await
+                            .map_err(read_failure)?;
+                    }
+                    if updated.cleanup_tree.is_some() && !updated.matches_request(&detail) {
                         return Err(unavailable(
                             "Retry removal with the original hosting account",
                         ));
@@ -466,7 +484,7 @@ impl Actions {
                         return Err(unavailable("No matching managed worktree"));
                     }
                     // Retry the original consent only. A branch can be reused after a merge.
-                    if previous.merged_head.as_ref().is_some_and(|head| {
+                    if updated.merged_head.as_ref().is_some_and(|head| {
                         detail.state != ChangeRequestState::Merged || head != &detail.head_commit_id
                     }) {
                         return Err(unavailable("Merged commit changed"));
@@ -476,17 +494,22 @@ impl Actions {
                         session,
                         checkout.folder().0,
                         &detail,
-                        previous.cleanup_tree,
+                        updated.cleanup_tree,
                     )
                     .await
                     .map_err(read_failure)?
                     .ok_or_else(|| unavailable("No matching managed worktree"))?;
                     updated.cleanup_tree = Some(tree);
-                    updated.settle(&detail);
+                    self.settle_request(session, &mut updated, &detail).await?;
                     updated.viewer = Some(detail.review_context.viewer_id);
+                    updated.link.cleanup_result = None;
+                    updated.link.cleanup = value;
+                } else {
+                    recover_retirement(&self.git, &self.reads, session, &mut updated)
+                        .await
+                        .map_err(read_failure)?;
+                    updated.revoke_cleanup(value);
                 }
-                updated.link.cleanup_result = None;
-                updated.link.cleanup = value;
             }
         }
         self.save(session, &previous, &updated).await?;
@@ -540,10 +563,39 @@ impl Actions {
                 .filter(|row| row.linked)
         {
             let mut updated = previous.clone();
-            updated.settle(detail);
+            self.settle_request(session, &mut updated, detail).await?;
             if updated != previous {
                 self.save(session, &previous, &updated).await?;
             }
+        }
+        Ok(())
+    }
+
+    /// Settle a host observation without losing the first merge or pending removal.
+    /// Fails if the local outcome is still unknown.
+    pub(super) async fn settle_request(
+        &self,
+        session: SessionId,
+        record: &mut PortableLink,
+        detail: &ChangeRequestDetail,
+    ) -> Result<(), HandlerError> {
+        record.settle(detail);
+        if record.link.merged
+            && record.cleanup_pending()
+            && detail.state != ChangeRequestState::Merged
+            && record.matches_request(detail)
+        {
+            record.link.cleanup_result = Some(
+                held_result(
+                    &self.git,
+                    &self.reads,
+                    session,
+                    record,
+                    "Worktree kept · Couldn't confirm the merge",
+                )
+                .await
+                .map_err(read_failure)?,
+            );
         }
         Ok(())
     }

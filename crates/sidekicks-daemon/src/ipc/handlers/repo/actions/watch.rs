@@ -120,7 +120,11 @@ async fn observe(
     }
 }
 
-async fn pause(actions: &Actions, record: &mut PortableLink) -> Result<(), HandlerError> {
+async fn pause(
+    actions: &Actions,
+    session: SessionId,
+    record: &mut PortableLink,
+) -> Result<(), HandlerError> {
     if record.link.watch != RequestWatch::Off {
         record.link.paused = true;
         record.position.grant = None;
@@ -130,6 +134,7 @@ async fn pause(actions: &Actions, record: &mut PortableLink) -> Result<(), Handl
             held_result(
                 &actions.git,
                 &actions.reads,
+                session,
                 record,
                 "Worktree kept · Check repository access",
             )
@@ -158,9 +163,11 @@ pub(crate) async fn verify(
         if detail.state == ChangeRequestState::Open {
             return Ok(true);
         }
-        updated.settle(&detail);
+        actions
+            .settle_request(session, &mut updated, &detail)
+            .await?;
     } else {
-        pause(actions, &mut updated).await?;
+        pause(actions, session, &mut updated).await?;
     }
     let _transition = actions
         .transition_lock
@@ -277,7 +284,7 @@ impl Worker {
             changes,
         }) = observation?
         else {
-            pause(&self.actions, &mut updated).await?;
+            pause(&self.actions, session, &mut updated).await?;
             self.persist(session, &previous, &updated, None).await?;
             return Ok(None);
         };
@@ -294,8 +301,10 @@ impl Worker {
                         },
                     )));
                 }
-                if detail.state != ChangeRequestState::Open {
-                    updated.settle(&detail);
+                if previous.link.merged || detail.state != ChangeRequestState::Open {
+                    self.actions
+                        .settle_request(session, &mut updated, &detail)
+                        .await?;
                     if updated != previous {
                         self.persist(session, &previous, &updated, None).await?;
                     }

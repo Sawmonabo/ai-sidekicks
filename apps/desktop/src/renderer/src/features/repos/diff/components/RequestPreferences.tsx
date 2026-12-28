@@ -129,8 +129,8 @@ export function RequestPreferences({
                         }
                         disabled={
                           pending ||
-                          (link.cleanup === value && !link.cleanupResult) ||
-                          (value === "remove" && !state && !retryRemoval)
+                          (link.cleanup === value && (value !== "remove" || !retryRemoval)) ||
+                          (value === "remove" && !state && link.cleanup !== "remove")
                         }
                         onClick={() =>
                           configure({
