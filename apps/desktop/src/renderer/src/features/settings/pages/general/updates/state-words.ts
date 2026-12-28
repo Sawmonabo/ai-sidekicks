@@ -69,40 +69,40 @@ export function updatePathStepOf(
 }
 
 /**
- * The line each settled arm draws, as words and figures, which is also what a screen reader is
+ * The lines each settled arm draws, as words and figures, which are also what a screen reader is
  * told. The download's percent is drawn beside its line and never in it, so a push per percentage
  * point is not read out.
  */
-export function updateStateLine(
+export function updateStateLines(
   state: Exclude<UpdateState, { readonly status: "error" }>,
   runningVersion: string,
   clockLocale: string,
-): readonly FigureSentencePart[] {
+): readonly [UpdateLine, ...UpdateLine[]] {
   switch (state.status) {
-    case "unavailable":
-      return updateUnavailableLine(state.cannotUpdateItself);
+    case "unavailable": {
+      const guidance = updateUnavailableLine(state.cannotUpdateItself);
+      return state.rolledBackVersion === undefined
+        ? [guidance]
+        : [...rollbackLines(state.rolledBackVersion, runningVersion), guidance];
+    }
     case "idle":
-      return ["The newest version seen is ", figurePart("wire", runningVersion)];
+      return [["The newest version seen is ", figurePart("wire", runningVersion)]];
     case "checking":
-      return ["Checking for updates…"];
+      return [["Checking for updates…"]];
     case "available":
-      return availableReleaseLine(state, clockLocale);
+      return [availableReleaseLine(state, clockLocale)];
     case "downloading":
-      return ["Downloading…"];
+      return [["Downloading…"]];
     case "verifying":
-      return ["Checking the signature…"];
+      return [["Checking the signature…"]];
     case "ready":
-      return ["Ready to install · ", figurePart("wire", state.version)];
+      return [["Ready to install · ", figurePart("wire", state.version)]];
     case "waiting":
-      return [WAITING_FOR_WORK];
+      return [[WAITING_FOR_WORK]];
     case "restarting":
-      return ["Restarting…"];
+      return [["Restarting…"]];
     case "rolledBack":
-      return [
-        "Couldn't update to ",
-        figurePart("wire", state.version),
-        " · Background service didn't start",
-      ];
+      return rollbackLines(state.version, runningVersion);
   }
 }
 
@@ -140,6 +140,22 @@ export function lastCheckedLine(
       formatRelativeTime(lastCheckedAt, nowMilliseconds, clockLocale),
       formatZonedDateTime(lastCheckedAt, clockLocale),
     ),
+  ];
+}
+
+type UpdateLine = readonly FigureSentencePart[];
+
+function rollbackLines(
+  failedVersion: string,
+  runningVersion: string,
+): readonly [UpdateLine, UpdateLine] {
+  return [
+    [
+      "Couldn't update to ",
+      figurePart("wire", failedVersion),
+      " · Background service didn't start",
+    ],
+    ["Back on ", figurePart("wire", runningVersion)],
   ];
 }
 

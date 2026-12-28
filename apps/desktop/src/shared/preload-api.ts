@@ -243,7 +243,12 @@ export type UpdateFailedStep = "check" | "download" | "verify" | "restart";
  * The updater's own message stays in main's diagnostic log.
  */
 export type UpdateState = (
-  | { readonly status: "unavailable"; readonly cannotUpdateItself: UpdateSelfBlock }
+  | {
+      readonly status: "unavailable";
+      readonly cannotUpdateItself: UpdateSelfBlock;
+      /** The failed release, only after the previous app and service are back. */
+      readonly rolledBackVersion?: string;
+    }
   | { readonly status: "idle"; readonly lastCheckedAt?: string }
   | { readonly status: "checking" }
   | ((

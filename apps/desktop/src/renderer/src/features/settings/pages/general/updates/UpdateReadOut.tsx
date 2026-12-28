@@ -5,7 +5,6 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WirePercentFigure } from "#renderer/components/WireFigure/WirePercentFigure.js";
-import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import type { RouteNavigation } from "#renderer/components/RouteLink/RouteLink.js";
 import { WaitingWork } from "#renderer/components/WaitingWork/WaitingWork.js";
 import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
@@ -18,7 +17,7 @@ import {
   UPDATE_FAILED_DETAIL,
   UPDATE_PATH_STEPS,
   updatePathStepOf,
-  updateStateLine,
+  updateStateLines,
 } from "./state-words.js";
 
 /** The code the updater's reported failure rides on, for diagnostics. */
@@ -101,7 +100,8 @@ export function UpdateReadOut(props: {
       </>
     );
   }
-  const line = <FigureSentence parts={updateStateLine(state, props.runningVersion, clockLocale)} />;
+  const [headline, ...details] = updateStateLines(state, props.runningVersion, clockLocale);
+  const line = <FigureSentence parts={headline} />;
   const isBusy =
     state.status === "checking" || state.status === "verifying" || state.status === "restarting";
   return (
@@ -120,11 +120,11 @@ export function UpdateReadOut(props: {
           navigation={props.navigation}
         />
       )}
-      {state.status === "rolledBack" && (
-        <p className="meridian-settings-page__aside">
-          Back on <WireFigure value={props.runningVersion} />
+      {details.map((parts, index) => (
+        <p className="meridian-settings-page__aside" key={index}>
+          <FigureSentence parts={parts} />
         </p>
-      )}
+      ))}
       {lastCheckedAt === undefined ? null : (
         <p className="meridian-settings-page__aside">
           <FigureSentence parts={lastCheckedLine(lastCheckedAt, nowMilliseconds, clockLocale)} />

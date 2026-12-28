@@ -33,7 +33,7 @@ import {
   UPDATES_HEADING,
   updateControlFor,
 } from "../controls.js";
-import { updateStateLine } from "./state-words.js";
+import { updateStateLines } from "./state-words.js";
 import { UpdateReadOut } from "./UpdateReadOut.js";
 
 import "./UpdatesBlock.css";
@@ -250,5 +250,7 @@ function updateSettlementSentence(
   if (reading.kind === "failed" || reading.state.status === "error") {
     return null;
   }
-  return joinFigureSentence(updateStateLine(reading.state, runningVersion, clockLocale));
+  return updateStateLines(reading.state, runningVersion, clockLocale)
+    .map(joinFigureSentence)
+    .join(" · ");
 }

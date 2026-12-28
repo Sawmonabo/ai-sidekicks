@@ -427,7 +427,16 @@ export class AppUpdates {
   }
 
   #unavailable(): void {
-    this.#show({ status: "unavailable", cannotUpdateItself: this.#blocked ?? NO_UPDATER });
+    // Update eligibility does not invalidate a completed recovery for this installation.
+    const record = this.#record;
+    this.#show({
+      status: "unavailable",
+      cannotUpdateItself: this.#blocked ?? NO_UPDATER,
+      ...(!this.#recovering &&
+        record?.install?.phase === "rolledBack" && {
+          rolledBackVersion: record.latest.version,
+        }),
+    });
   }
 
   #show(state: UpdateState, release?: Release): void {
