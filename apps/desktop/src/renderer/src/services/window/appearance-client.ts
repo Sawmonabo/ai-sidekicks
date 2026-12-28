@@ -1,10 +1,10 @@
-// Main paints the scheme at the press and the other settings once written. All windows share the
-// same client, so a second choice while the file is being saved can build on the first one.
+// Windows share the device's applied appearance and a temporary transcript width during a drag.
 
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import {
   THEME_GROUNDS,
   type AppearanceChoice,
+  type AppearanceState,
   type PaintedAppearance,
 } from "#shared/appearance.js";
 import type { SchemePreference } from "#shared/color-scheme.js";
@@ -24,7 +24,7 @@ export class AppearanceClient {
   /** Keep main's actual deliveries separate from the width shown during a drag. */
   #painted: PaintedAppearance | undefined;
   #preview: { transcriptWidth: number } | undefined;
-  #pending: { choice: AppearanceChoice; painted: PaintedAppearance } | undefined;
+  #pendingScheme: { scheme: SchemePreference } | undefined;
   #isClosed = false;
 
   /** Starts hearing what main paints; `close` stops it. */
@@ -32,6 +32,7 @@ export class AppearanceClient {
     this.#members = members;
     this.#stopHearing = members.subscribeAppearance((painted) => {
       this.#painted = painted;
+      this.#pendingScheme = undefined;
       for (const waiting of this.#waitingForFirstDelivery) {
         waiting.resolve(painted);
       }
@@ -72,17 +73,18 @@ export class AppearanceClient {
     };
   }
 
-  /** Saves the change with its theme's two grounds. Rejects when main cannot save the file. */
+  /** Only explicit edits travel to the writer. A failed save rejects the call. */
   public async choose(change: Partial<AppearanceChoice>): Promise<void> {
     const painted = this.#painted ?? (await this.#current());
-    const choice = { ...this.#basis(painted), ...change };
-    this.#pending = { choice, painted };
+    const pending = change.scheme === undefined ? undefined : { scheme: change.scheme };
+    if (pending) this.#pendingScheme = pending;
     try {
-      await this.#members.setAppearance(choice, THEME_GROUNDS[choice.theme]);
+      await this.#members.setAppearance(
+        change,
+        THEME_GROUNDS[change.theme ?? painted.record.theme],
+      );
     } finally {
-      if (this.#pending?.choice === choice) {
-        this.#pending = undefined;
-      }
+      if (this.#pendingScheme === pending) this.#pendingScheme = undefined;
     }
   }
 
@@ -93,9 +95,15 @@ export class AppearanceClient {
 
   /** Asks main for the scheme after the one in force, in the cycle a person steps through. */
   public chooseNextScheme(): void {
-    this.#current()
-      .then((painted) => this.chooseScheme(nextSchemePreference(this.#basis(painted).scheme)))
-      .catch(recordRejectedScheme);
+    if (!this.#painted) {
+      this.#current()
+        .then(() => this.chooseNextScheme())
+        .catch(recordRejectedScheme);
+      return;
+    }
+    // A second press can precede main's first push. A View menu push takes precedence.
+    const scheme = this.#pendingScheme?.scheme ?? this.#painted.record.scheme;
+    this.chooseScheme(nextSchemePreference(scheme));
   }
 
   /** Whether `close` has run; a closed client hears nothing more and is not reopened. */
@@ -121,15 +129,6 @@ export class AppearanceClient {
     for (const listener of this.#listeners) listener(painted);
   }
 
-  // A View menu press takes precedence as soon as main publishes it. Before the next delivery,
-  // consecutive presses in the renderer build on one another, including scheme changes.
-  #basis(painted: PaintedAppearance): AppearanceChoice {
-    const pending = this.#pending;
-    const { theme, textSize, transcriptWidth } = pending?.choice ?? painted.record;
-    const scheme = pending?.painted === painted ? pending.choice.scheme : painted.record.scheme;
-    return { theme, textSize, transcriptWidth, scheme };
-  }
-
   /** What is painted now, waiting for main's first delivery when none was heard yet. */
   async #current(): Promise<PaintedAppearance> {
     if (this.#painted !== undefined) {
@@ -142,6 +141,18 @@ export class AppearanceClient {
       this.#waitingForFirstDelivery.add({ resolve, reject });
     });
   }
+}
+
+/** In-process bridges deliver the same initial record and subsequent changes as the preload. */
+export function localAppearanceMembers(state: AppearanceState): AppearanceMembers {
+  return {
+    setAppearance: (change, grounds) => state.choose(change, grounds),
+    subscribeAppearance: (listen) => {
+      const stop = state.subscribe(() => listen(state.painted));
+      listen(state.painted);
+      return stop;
+    },
+  };
 }
 
 function recordRejectedScheme(failure: unknown): void {

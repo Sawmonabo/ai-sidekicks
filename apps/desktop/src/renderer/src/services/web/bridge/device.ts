@@ -6,14 +6,14 @@ import {
   type MachineSettings,
   type MachineSettingsReading,
 } from "@ai-sidekicks/contracts/machine/settings";
-import {
-  DEFAULT_APPEARANCE_RECORD,
-  THEME_GROUNDS,
-  type PaintedAppearance,
-} from "#shared/appearance.js";
+import { AppearanceState, DEFAULT_APPEARANCE_RECORD, THEME_GROUNDS } from "#shared/appearance.js";
 import { isAppearanceChoice, isKeyboardMap } from "#shared/device-preferences.js";
 import type { PreloadApi } from "#shared/preload-api.js";
 import { isWireRecord } from "#renderer/lib/wire/record.js";
+import {
+  localAppearanceMembers,
+  type AppearanceMembers,
+} from "#renderer/services/window/appearance-client.js";
 import { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
 import type {
   PersistableValue,
@@ -25,29 +25,10 @@ import type { WebAccount } from "../account.js";
 export class DevicePreferences {
   readonly #store = UiStateStore.opening();
   readonly #lastKey: string;
-  readonly #appearanceListeners = new Set<(painted: PaintedAppearance) => void>();
   readonly #deviceChanges = new Set<() => void>();
-  #painted: PaintedAppearance = { record: DEFAULT_APPEARANCE_RECORD, schemeSaveFailure: null };
+  #appearance: AppearanceMembers | undefined;
   #screenReaderMode: boolean = MACHINE_SETTINGS_DEFAULTS.screenReaderMode;
   #keepCrashReports: boolean = MACHINE_SETTINGS_DEFAULTS.keepCrashReports;
-
-  readonly appearance: Pick<PreloadApi["window"], "subscribeAppearance" | "setAppearance"> = {
-    subscribeAppearance: (listen) => {
-      this.#appearanceListeners.add(listen);
-      listen(this.#painted);
-      return () => this.#appearanceListeners.delete(listen);
-    },
-    setAppearance: async (choice, grounds) => {
-      const next: PaintedAppearance = { record: { ...choice, grounds }, schemeSaveFailure: null };
-      this.#publish(next);
-      try {
-        await this.#write("appearance", "appearance", { ...choice });
-      } catch (error) {
-        if (this.#painted === next) this.#publish({ ...next, schemeSaveFailure: "unexplained" });
-        throw error;
-      }
-    },
-  };
 
   readonly keyboardMap: PreloadApi["keyboardMap"] = {
     read: async () => {
@@ -68,6 +49,12 @@ export class DevicePreferences {
     this.#lastKey = `machine:${account.deviceId}`;
   }
 
+  /** Every machine opened on this device uses the same appearance writer. */
+  get appearance(): AppearanceMembers {
+    if (!this.#appearance) throw new Error("Device preferences have not loaded.");
+    return this.#appearance;
+  }
+
   /** Read the device before the first frame. The verified machine list checks any saved id. */
   async load(): Promise<string | undefined> {
     const [last, appearance, reader, crashes] = await Promise.all(
@@ -76,11 +63,18 @@ export class DevicePreferences {
       ),
     );
     const choice = appearance?.value;
-    if (isAppearanceChoice(choice))
-      this.#painted = {
-        record: { ...choice, grounds: THEME_GROUNDS[choice.theme] },
-        schemeSaveFailure: null,
-      };
+    const record = isAppearanceChoice(choice)
+      ? { ...choice, grounds: THEME_GROUNDS[choice.theme] }
+      : DEFAULT_APPEARANCE_RECORD;
+    this.#appearance = localAppearanceMembers(
+      new AppearanceState(
+        { record },
+        {
+          write: ({ grounds: _grounds, ...saved }) =>
+            this.#write("appearance", "appearance", saved),
+        },
+      ),
+    );
     const mode = reader?.value;
     if (isWireRecord(mode) && typeof mode["enabled"] === "boolean")
       this.#screenReaderMode = mode["enabled"];
@@ -158,11 +152,6 @@ export class DevicePreferences {
   close(): void {
     this.#deviceChanges.clear();
     void this.#store.close();
-  }
-
-  #publish(painted: PaintedAppearance): void {
-    this.#painted = painted;
-    for (const listener of this.#appearanceListeners) listener(painted);
   }
 
   async #write(key: string, kind: PersistedValueClass, value: PersistableValue): Promise<void> {

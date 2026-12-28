@@ -213,9 +213,9 @@ describe("the window members", () => {
   it("write no appearance file for an appearance the schema refuses", async () => {
     const { windowBridge, main } = await connectWindowBridge();
 
-    await expect(
-      windowBridge.setAppearance({ ...CHOICE, textSize: 17 } as never, GROUNDS),
-    ).rejects.toThrow('"code": "invalid_value"');
+    await expect(windowBridge.setAppearance({ textSize: 17 } as never, GROUNDS)).rejects.toThrow(
+      '"code": "custom"',
+    );
 
     await expect(readFile(main.appearanceFilePath, "utf8")).rejects.toMatchObject({
       code: "ENOENT",

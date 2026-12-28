@@ -171,9 +171,10 @@ interface PlatformBridge {
   window: {
     // the window used last at the last quit, a new id on a first launch; the hidden console document opens it first and keys the kept layout by window ids
     readonly lastUsedWindowId: string;
-    // Main applies the scheme and paints first frames from the theme's grounds.
+    // Send one or more edited fields. Main applies the scheme immediately and uses the
+    // supplied grounds only with a theme change. Other edits take effect on a successful save.
     // A failed save rejects the call and leaves the scheme in effect.
-    setAppearance(choice: AppearanceChoice, grounds: AppearanceGrounds): Promise<void>;
+    setAppearance(choice: Partial<AppearanceChoice>, grounds: AppearanceGrounds): Promise<void>;
     // The current appearance on subscription and on every change, including a failure
     // to save the active scheme.
     subscribeAppearance(handler: (painted: PaintedAppearance) => void): Unsubscribe;

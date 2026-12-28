@@ -69,14 +69,14 @@ export const DEFAULT_APPEARANCE_RECORD: AppearanceRecord = {
 };
 
 /**
- * Why main could not save the color scheme in force: the person may not write the file, or a
- * failure with no cause in plain words.
+ * The device could not save the active color scheme because permission was denied or no
+ * clear cause was available.
  */
 export type SchemeSaveFailure = "noPermission" | "unexplained";
 
 /**
- * What every window paints and main pushes to it: the record in force, whose scheme moves at the
- * press, and why that scheme is not saved, `null` while the saved one is in force or none failed.
+ * The record every window paints and why its scheme is unsaved. The failure is `null`
+ * while the saved scheme is in force or no write has failed.
  */
 export interface PaintedAppearance {
   readonly record: AppearanceRecord;
@@ -90,6 +90,131 @@ export type AppearanceChoice = Pick<
   AppearanceRecord,
   "theme" | "scheme" | "textSize" | "transcriptWidth"
 >;
+
+interface AppearanceStorage {
+  readonly write: (record: AppearanceRecord) => Promise<void>;
+  readonly applyScheme?: () => void;
+  readonly schemeFailure?: (failure: unknown) => SchemeSaveFailure;
+}
+
+interface QueuedAppearance {
+  change: Partial<AppearanceRecord>;
+  readonly completion: PromiseWithResolvers<void>;
+}
+
+/**
+ * A device paints a scheme at the press and all other choices only after saving them.
+ * Changes during a write share one subsequent write, with the latest pick for each field.
+ */
+export class AppearanceState {
+  readonly #storage: AppearanceStorage;
+  readonly #listeners = new Set<() => void>();
+  #painted: PaintedAppearance;
+  #savedScheme: SchemePreference;
+  #queued: QueuedAppearance | undefined;
+  #isWriting = false;
+
+  public constructor(
+    initial: Pick<PaintedAppearance, "record" | "repair">,
+    storage: AppearanceStorage,
+  ) {
+    this.#storage = storage;
+    this.#savedScheme = initial.record.scheme;
+    this.#painted = { ...initial, schemeSaveFailure: null };
+  }
+
+  /** The record in force, excluding any temporary width preview. */
+  public get record(): AppearanceRecord {
+    return this.#painted.record;
+  }
+
+  /** The latest scheme picked, even if its write failed. */
+  public get scheme(): SchemePreference {
+    return this.record.scheme;
+  }
+
+  /** Stable until the applied record or its save status changes. */
+  public get painted(): PaintedAppearance {
+    return this.#painted;
+  }
+
+  /** Rejects when saving the edit fails. Only a theme change replaces its grounds. */
+  public choose(change: Partial<AppearanceChoice>, grounds: AppearanceGrounds): Promise<void> {
+    return this.#keep(change.theme === undefined ? change : { ...change, grounds });
+  }
+
+  /** The View menu changes only the scheme, preserving other pending edits. */
+  public chooseScheme(scheme: SchemePreference): Promise<void> {
+    return this.#keep({ scheme });
+  }
+
+  /** Listen for applied changes, including a change to the platform's scheme. */
+  public subscribe(listener: () => void): () => void {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  /** A failed listener must not interrupt the write or other listeners. */
+  protected notify(): void {
+    for (const listener of this.#listeners) {
+      try {
+        listener();
+      } catch (failure) {
+        queueMicrotask(() => {
+          throw failure;
+        });
+      }
+    }
+  }
+
+  #keep(change: Partial<AppearanceRecord>): Promise<void> {
+    const queued = (this.#queued ??= { change: {}, completion: Promise.withResolvers<void>() });
+    queued.change = { ...queued.change, ...change };
+    const { scheme } = change;
+    if (scheme !== undefined && scheme !== this.scheme) {
+      this.#painted = {
+        ...this.#painted,
+        record: { ...this.record, scheme },
+        schemeSaveFailure: scheme === this.#savedScheme ? null : this.#painted.schemeSaveFailure,
+      };
+      this.#storage.applyScheme?.();
+      this.notify();
+    }
+    if (!this.#isWriting) void this.#writeQueued();
+    return queued.completion.promise;
+  }
+
+  async #writeQueued(): Promise<void> {
+    this.#isWriting = true;
+    for (let next = this.#queued; next !== undefined; next = this.#queued) {
+      this.#queued = undefined;
+      // Build on the last successful write so a failed edit cannot ride on a later press.
+      const record = { ...this.record, ...next.change };
+      try {
+        await this.#storage.write(record);
+      } catch (failure) {
+        // A newer press has its own pending write. Its outcome is still unknown.
+        if (record.scheme !== this.#savedScheme && this.scheme === record.scheme) {
+          this.#painted = {
+            ...this.#painted,
+            schemeSaveFailure: this.#storage.schemeFailure?.(failure) ?? "unexplained",
+          };
+          this.notify();
+        }
+        next.completion.reject(failure);
+        continue;
+      }
+      // A successful write replaces any repair. A newer scheme stays in force.
+      this.#savedScheme = record.scheme;
+      this.#painted = { record: { ...record, scheme: this.scheme }, schemeSaveFailure: null };
+      next.completion.resolve();
+      this.notify();
+    }
+    this.#isWriting = false;
+  }
+}
 
 /**
  * The root-element attribute an explicit scheme choice is stamped on. Absent under `system`, so

@@ -10,7 +10,7 @@
 
 import type { AppFacts } from "#shared/app-facts.js";
 import { ClipboardPieces } from "#shared/clipboard-pieces.js";
-import { DEFAULT_APPEARANCE_RECORD, type PaintedAppearance } from "#shared/appearance.js";
+import { AppearanceState, DEFAULT_APPEARANCE_RECORD } from "#shared/appearance.js";
 import { editorEntriesOf } from "#shared/editor-catalog.js";
 import { consoleWindowId } from "#shared/window/frame-name.js";
 import type {
@@ -25,6 +25,7 @@ import { ClockLocale } from "./clock-locale.js";
 import { PendingClipboardCopies } from "./clipboard/pending-copies.js";
 import { FixtureBridgeError, refuseAbsentCapability } from "../daemon/refusal.fixture.js";
 import { TransportReconnectSignal } from "../transport/reconnect.js";
+import { localAppearanceMembers } from "../window/appearance-client.js";
 import { ScenarioEngine } from "../daemon/engine.fixture.js";
 import { createFixtureDaemon } from "../daemon/scenario/wire.fixture.js";
 import { INSTALLED_EDITOR_IDS } from "#fixtures/data/installed-editors.js";
@@ -79,11 +80,12 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
   const scenarioEngine = new ScenarioEngine({ scenario: options.scenario });
   const updaterState: UpdateState = options.scenario.updaterState ?? { status: "idle" };
   let keyboardMap: KeyboardMap = {};
-  let paintedAppearance: PaintedAppearance = {
-    record: DEFAULT_APPEARANCE_RECORD,
-    schemeSaveFailure: null,
-  };
-  const appearanceHandlers = new Set<(painted: PaintedAppearance) => void>();
+  const appearance = new AppearanceState(
+    { record: DEFAULT_APPEARANCE_RECORD },
+    {
+      write: async () => undefined,
+    },
+  );
   const clipboardPieces = new ClipboardPieces();
   // The late copy whose text the system clipboard holds, the one fact of a clipboard a fixture
   // keeps.
@@ -222,27 +224,7 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
     },
     window: {
       lastUsedWindowId: FIXTURE_WINDOW_ID,
-      setAppearance: async (choice, grounds): Promise<void> => {
-        const painted: PaintedAppearance = {
-          record: { ...choice, grounds },
-          schemeSaveFailure: null,
-        };
-        paintedAppearance = painted;
-        for (const handler of appearanceHandlers) {
-          handler(painted);
-        }
-      },
-      subscribeAppearance: (handler): Unsubscribe => {
-        // A wrapper per subscription, so the same function subscribed twice is two subscriptions.
-        const subscription = (painted: PaintedAppearance): void => {
-          handler(painted);
-        };
-        appearanceHandlers.add(subscription);
-        subscription(paintedAppearance);
-        return () => {
-          appearanceHandlers.delete(subscription);
-        };
-      },
+      ...localAppearanceMembers(appearance),
       setMinimumSize: async () => {
         // Nothing reads the floor back, and the harness sizes the fixture window itself.
       },

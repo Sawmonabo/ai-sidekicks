@@ -699,11 +699,11 @@ export interface PreloadApi {
      */
     readonly lastUsedWindowId: string;
     /**
-     * The appearance chosen and its theme's two grounds: main puts a new scheme in force at once,
-     * ticks the View menu, paints first frames from the grounds and keeps the record. Rejects when
-     * the record could not be saved; a new scheme stays in force all the same.
+     * Send only the chosen fields. Main applies a scheme immediately and uses the supplied
+     * grounds only with a theme change. A failed save rejects the call and leaves the scheme
+     * in force.
      */
-    setAppearance(choice: AppearanceChoice, grounds: AppearanceGrounds): Promise<void>;
+    setAppearance(choice: Partial<AppearanceChoice>, grounds: AppearanceGrounds): Promise<void>;
     /**
      * The appearance painted, with why its scheme was not saved, on every change; the first
      * delivery the one painted now.
