@@ -25,7 +25,7 @@ export function WindowCaption({
     });
   }, [bridge, windowId]);
 
-  // Only a lone Alt opens the menu. Chords, Alt-clicks and switching windows cancel it.
+  // Only a lone left Alt opens the menu. Chords, Alt-clicks and switching windows cancel it.
   useEffect(() => {
     let pending = false;
     const cancel = (): void => {
@@ -33,9 +33,8 @@ export function WindowCaption({
     };
     const inTerminal = (event: KeyboardEvent): boolean =>
       isTerminalTarget(event.target) || isTerminalTarget(owner.document.activeElement);
-    const menuKey = (event: KeyboardEvent): boolean =>
+    const plainAlt = (event: KeyboardEvent): boolean =>
       event.key === "Alt" &&
-      event.code !== "AltRight" &&
       !event.isComposing &&
       !event.getModifierState("AltGraph") &&
       !event.defaultPrevented &&
@@ -43,18 +42,19 @@ export function WindowCaption({
       !event.metaKey &&
       !event.shiftKey;
     const press = (event: KeyboardEvent): void => {
-      if (event.repeat) return;
-      pending = menuKey(event);
-      if (pending && inTerminal(event)) {
+      const alt = plainAlt(event);
+      if (alt && inTerminal(event)) {
         // Keep the native menu hidden too. The shell still gets the Alt-modified keys.
         event.preventDefault();
         cancel();
+      } else if (!event.repeat) {
+        pending = alt && event.code !== "AltRight";
       }
     };
     const release = (event: KeyboardEvent): void => {
-      if (menuKey(event)) {
+      if (plainAlt(event)) {
         if (inTerminal(event)) event.preventDefault();
-        else if (pending) showMenu();
+        else if (pending && event.code !== "AltRight") showMenu();
       }
       cancel();
     };
