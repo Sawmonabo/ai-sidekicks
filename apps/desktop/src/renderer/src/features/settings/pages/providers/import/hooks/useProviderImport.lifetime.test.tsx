@@ -97,7 +97,7 @@ describe("an import whose panel goes away", () => {
       stream.emit(WHILE_READING);
       await settle();
     });
-    expect(view.container.textContent).toContain("Importing from Claude Code… 12 read.");
+    expect(view.container.textContent).toContain("Importing from Claude Code… 12 read");
 
     // The disclosure moving, as the panel experiences it.
     view.rerender(<ImportHarness calls={calls} isPanelMounted={false} />);
@@ -115,7 +115,7 @@ describe("an import whose panel goes away", () => {
 
     // The same import, still being read and reporting what happened while the panel was
     // away; the control is still shut because the act still exists.
-    expect(view.container.textContent).toContain("Importing from Claude Code… 31 read.");
+    expect(view.container.textContent).toContain("Importing from Claude Code… 31 read");
     expect(importAction(view.container)?.disabled).toBe(true);
     // And nobody let go of the subscription on the way past.
     expect(stream.closeCount).toBe(0);

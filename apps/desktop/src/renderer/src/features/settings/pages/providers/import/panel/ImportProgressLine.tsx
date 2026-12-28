@@ -145,7 +145,7 @@ function rowSentence(
   if (isReading) {
     const words = importingWords(providerLabel);
     return newest?.kind === "progress"
-      ? [`${words} `, { wire: formatCount(newest.read) }, " read."]
+      ? [`${words} `, { wire: formatCount(newest.read) }, " read"]
       : [words];
   }
   if (newest?.kind !== "settled" || newest.settlement.outcome === "refused") {
@@ -281,15 +281,10 @@ function settledClauses(
           },
         ]),
   ];
-  // Each clause carries its own separator and the last the full stop, so a toned clause's hue
-  // reaches its separator and no element boundary falls inside the sentence's punctuation.
+  // Each clause carries its separator in the same tone.
   return clauses.map((clause, index) => ({
     ...clause,
-    parts: [
-      ...(index === 0 ? [] : [" · "]),
-      ...clause.parts,
-      ...(index === clauses.length - 1 ? ["."] : []),
-    ],
+    parts: index === 0 ? clause.parts : [" · ", ...clause.parts],
   }));
 }
 

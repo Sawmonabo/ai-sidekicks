@@ -41,7 +41,7 @@ const NOTHING_NEW: ProviderImportOutcome = {
   unreadableFiles: [],
 };
 
-const NOTHING_NEW_SENTENCE = "Nothing new to import from Codex · 4 already here.";
+const NOTHING_NEW_SENTENCE = "Nothing new to import from Codex · 4 already here";
 
 /** What each call received, in order. */
 interface SentRequests {
@@ -188,7 +188,7 @@ describe("one provider's import", () => {
 
     await emit(stream, { kind: "progress", provider: CLAUDE, importId: IMPORT_ID, read: 128 });
     await emit(stream, { kind: "progress", provider: CLAUDE, importId: IMPORT_ID, read: 256 });
-    expect(rowText()).toContain("Importing from Claude Code… 256 read.");
+    expect(rowText()).toContain("Importing from Claude Code… 256 read");
     // The bar measures nothing: the stream sent no total to measure against.
     expect(screen.getByRole("progressbar").hasAttribute("value")).toBe(false);
 
