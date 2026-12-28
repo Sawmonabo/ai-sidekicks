@@ -43,23 +43,26 @@ export function useRowEdit(setting?: {
   const held = state === "pending" ? undefined : state;
   // A fresh delivery of the same value can keep a retry. A new value retires it,
   // even if the refusal came back after the delivery or while this page was away.
-  const stale = held !== undefined && !("supersededDraft" in held) && !deepEqual(held.saved, saved);
+  const stale = held !== undefined && "saved" in held && !deepEqual(held.saved, saved);
   const isCurrent = setting?.isCurrent;
-  const supersededDraft =
+  const retained =
     held && "supersededDraft" in held
       ? held.supersededDraft
-      : stale && setting?.keepSupersededDraft && "draft" in held && held.draft !== saved
+      : stale && setting?.keepSupersededDraft && "draft" in held
         ? held.draft
         : undefined;
+  // A later delivery can satisfy even a superseded edit, including an empty field.
+  const fulfilled = retained !== undefined && retained === saved;
+  const supersededDraft = fulfilled ? undefined : retained;
   useLayoutEffect(() => {
-    if (!stale || isCurrent?.() === false || edits.read(key) !== held) return;
+    if ((!stale && !fulfilled) || isCurrent?.() === false || edits.read(key) !== held) return;
     if (supersededDraft !== undefined) {
       // Even if the original saved value returns later, this text is no longer active.
       edits.begin(key, { supersededDraft });
     } else edits.clear(key, held);
-  }, [edits, key, held, stale, isCurrent, supersededDraft]);
+  }, [edits, key, held, stale, fulfilled, isCurrent, supersededDraft]);
   const submit = <T>(send: Send<T>, accepted?: (value: T) => void): void => {
-    if (setting && (read() !== state || stale || supersededDraft !== undefined)) return;
+    if (setting && (read() !== state || stale || retained !== undefined)) return;
     const current =
       signal?.connection === connection &&
       signal?.reachability !== "unreachable" &&
