@@ -2,6 +2,7 @@
 //! private folder identity before opening a file or connecting to a socket.
 
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use napi::Env;
@@ -26,7 +27,9 @@ use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
 use sidekicks_contracts::jsonrpc::message::JsonRpcError;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
-use sidekicks_platforms::service::{scheduled_service, while_signed_out, withdraw_banner};
+use sidekicks_platforms::service::{
+    PackagedUpdate, packaged_service_update, scheduled_service, while_signed_out, withdraw_banner,
+};
 use sidekicks_platforms::{
     DaemonInstance as Instance, LoginAgentSelection, LoginService, ServiceOwner,
     SystemServiceOwner, service_registration,
@@ -55,6 +58,13 @@ pub enum LoginAgentAction {
     Start,
     /// Release the account for command-line changes.
     Release,
+}
+
+/// Instructions for a desktop managed by its external installer.
+#[napi(object, object_from_js = false)]
+pub struct InstallerUpdate {
+    /// Present only when the package manager has a known update command.
+    pub command: Option<String>,
 }
 
 // Keep the exact list inspected by main across consent and launch checks.
@@ -488,6 +498,24 @@ impl DaemonInstance {
                 )))
             })
     }
+}
+
+/// Check the bundled service before the app opens its own feed. Return null when the app
+/// owns updates. Reject a standalone path or a marker that cannot be read safely.
+#[napi]
+pub async fn read_installer_update(program: String) -> napi::Result<Option<InstallerUpdate>> {
+    blocking(move || {
+        let update =
+            packaged_service_update(Path::new(&program))?.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(match update {
+            PackagedUpdate::Desktop => None,
+            PackagedUpdate::PackageManager(command) => Some(InstallerUpdate {
+                command: Some(command.to_owned()),
+            }),
+            PackagedUpdate::Installer => Some(InstallerUpdate { command: None }),
+        })
+    })
+    .await
 }
 
 async fn blocking<T: Send + 'static>(

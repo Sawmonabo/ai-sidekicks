@@ -22,6 +22,7 @@ export function scriptedAddon(
       readServiceStatus: () => Promise.resolve(null),
       readManualStop: () => Promise.resolve(""),
     },
+    readInstallerUpdate: () => Promise.resolve(null),
     endDaemonProcess: () => Promise.reject(new Error(NO_ENDING)),
     waitForDaemonErase: () => Promise.reject(new Error(NO_ENDING)),
     readProcessIdentity: () => {

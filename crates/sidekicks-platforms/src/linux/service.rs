@@ -9,8 +9,8 @@ use crate::linux::service::manager::{Enablement, inspect, systemctl};
 use crate::linux::service::unit::{Directory, NAME, Unit, conflict, unit_contents};
 use crate::posix::executable_file::is_executable_file;
 use crate::service::{
-    SERVICE_DISABLED, ScheduledProcess, ScheduledService, ScheduledStartup, SelectedService,
-    WhileSignedOut,
+    PackagedUpdate, SERVICE_DISABLED, ScheduledProcess, ScheduledService, ScheduledStartup,
+    SelectedService, WhileSignedOut,
 };
 use crate::{ServiceOwner, real_path};
 
@@ -21,14 +21,14 @@ mod unit;
 #[derive(Debug)]
 pub(crate) struct UserService;
 
-/// Read the installed resources' package kind, never the current shell's environment.
-pub(crate) fn package_update(root: &Path) -> io::Result<Option<&'static str>> {
+/// Read only the installed resources' marker. Reject unsafe, unreadable or oversized entries.
+pub(crate) fn package_update(root: &Path) -> io::Result<PackagedUpdate> {
     use std::io::Read as _;
 
     let resources = root.join("resources");
     let folder = crate::HeldFolder::open_stored(root, &resources)?;
     let Some((file, _)) = folder.open_regular_file(&resources, Path::new("package-type"))? else {
-        return Ok(None);
+        return Ok(PackagedUpdate::Desktop);
     };
     let mut kind = String::new();
     file.take(65).read_to_string(&mut kind)?;
@@ -36,10 +36,10 @@ pub(crate) fn package_update(root: &Path) -> io::Result<Option<&'static str>> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(match kind.trim() {
-        "deb" => Some("Update with sudo apt update && sudo apt upgrade"),
-        "rpm" => Some("Update with sudo dnf upgrade"),
-        "AppImage" => None,
-        _ => Some("Update AI Sidekicks through its installer."),
+        "deb" => PackagedUpdate::PackageManager("sudo apt update && sudo apt upgrade"),
+        "rpm" => PackagedUpdate::PackageManager("sudo dnf upgrade"),
+        "AppImage" => PackagedUpdate::Desktop,
+        _ => PackagedUpdate::Installer,
     })
 }
 

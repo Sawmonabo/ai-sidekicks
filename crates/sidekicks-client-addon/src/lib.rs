@@ -51,7 +51,7 @@ mod daemon_requests;
 mod instance;
 mod machine;
 
-pub use instance::{DaemonInstance, LoginAgentAction};
+pub use instance::{DaemonInstance, InstallerUpdate, LoginAgentAction, read_installer_update};
 
 /// How long a quit, a stop or a restart waits for the daemon's answer to `daemon.flush`, in
 /// milliseconds, before it goes ahead without it.

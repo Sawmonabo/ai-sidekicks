@@ -87,6 +87,9 @@ export interface LoginAgent {
 /** The native relauncher waits for this desktop to exit. */
 export type RelaunchInstaller = (options?: RelaunchOptions) => void;
 
+/** Read the package that supplied this desktop's bundled service through the client helper. */
+export type ReadInstallerUpdate = () => ReturnType<ClientHelperProcess["readInstallerUpdate"]>;
+
 /** Apply an authenticated restore immediately after the supervisor confirms the service stopped. */
 export type PreparedRestore = () => void | Promise<void>;
 
@@ -128,7 +131,9 @@ export interface MainOperatingSystem
   /** How to locate the daemon and isolate its home before opening the profile. */
   readonly daemon: DaemonOperatingSystem;
   /** Check ownership and installation before opening the bundled update feed. */
-  readonly updateBlock?: () => Promise<UpdateSelfBlock | undefined>;
+  readonly updateBlock?: (
+    readInstaller: ReadInstallerUpdate | undefined,
+  ) => Promise<UpdateSelfBlock | undefined>;
   readonly installRecovery: InstallRecovery;
   /** Register only the installed desktop, never an isolated service or development run. */
   readonly loginAgent?: (

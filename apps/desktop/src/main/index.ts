@@ -38,6 +38,7 @@ import { listEditors } from "./bridge/native/editors/installed.js";
 import { PASTED_IMAGES_FOLDER_NAME, PastedImages } from "./bridge/native/file-intake.js";
 import { checkFixtureLaunchAgainstCatalog, parseFixtureLaunch } from "./fixture-launch.js";
 import { installApplicationMenu } from "./menu.js";
+import type { ReadInstallerUpdate } from "./operating-system/contract.js";
 import { selectMainOperatingSystem } from "./operating-system/selection.js";
 import { firstWindowContents } from "./probes/first-window-contents.js";
 import { startGcProbe } from "./probes/gc.js";
@@ -138,13 +139,16 @@ function ownProfile(): void {
   let log: Pick<MainDiagnosticLog, "write"> = STDERR_LOG;
   let windows: OpenWindows | undefined;
   let opening: Promise<AppUpdates> | undefined;
-  const updates = (): Promise<AppUpdates> => {
+  const updates = (readInstaller?: ReadInstallerUpdate): Promise<AppUpdates> => {
     opening ??= app.whenReady().then(() =>
-      AppUpdates.open({
-        system: operatingSystem,
-        log: { write: (entry) => log.write(entry) },
-        publish: (state) => windows?.announceUpdate(state),
-      }),
+      AppUpdates.open(
+        {
+          system: operatingSystem,
+          log: { write: (entry) => log.write(entry) },
+          publish: (state) => windows?.announceUpdate(state),
+        },
+        readInstaller,
+      ),
     );
     return opening;
   };
@@ -215,7 +219,7 @@ function startApplication(
   launchArguments: readonly string[],
   handleUpdate: (data: unknown) => boolean,
   afterUpdates: (done: () => void) => void,
-  openUpdates: () => Promise<AppUpdates>,
+  openUpdates: (readInstaller: ReadInstallerUpdate) => Promise<AppUpdates>,
   opened: (windows: OpenWindows, log: MainDiagnosticLog) => void,
 ): void {
   // Main's one log, handed to everything that writes it: two logs over one file could interleave a
@@ -479,7 +483,9 @@ function startApplication(
           });
         }
       }
-      const updates = await openUpdates();
+      const updates = await openUpdates(() =>
+        helperProcess.readInstallerUpdate(serviceProgram.command),
+      );
       let automatic = startup.updatesAutomatic;
       if (!isBannerOnly) updates.setAutomatic(automatic);
       const notifications = new NotificationFeed({

@@ -9,6 +9,7 @@ import type { MachineConnectionSubscribeRequest } from "@ai-sidekicks/contracts/
 import type {
   DaemonEndingOutcome,
   DaemonEndingRequest,
+  InstallerUpdate,
   LoginAgentAction,
 } from "@ai-sidekicks/client-sdk";
 import type { DaemonRepairingDetails } from "@ai-sidekicks/contracts/daemon/recovery";
@@ -85,6 +86,11 @@ export type ClientHelperServiceAsk =
       readonly lastStop: string | undefined;
     }
   | { readonly kind: "daemon.readStatusFile"; readonly askId: number }
+  | {
+      readonly kind: "daemon.readInstallerUpdate";
+      readonly askId: number;
+      readonly program: string;
+    }
   | { readonly kind: "daemon.setUpdateHold"; readonly askId: number; readonly acquire: boolean }
   | {
       readonly kind: "daemon.readManualStop";
@@ -149,6 +155,11 @@ export type ClientHelperServiceAnswer =
     }
   | { readonly kind: "banner.withdrawn"; readonly askId: number }
   | { readonly kind: "daemon.updateHoldSet"; readonly askId: number }
+  | {
+      readonly kind: "daemon.installerUpdate";
+      readonly askId: number;
+      readonly installer: InstallerUpdate | null;
+    }
   | { readonly kind: "daemon.ended"; readonly askId: number; readonly outcome: DaemonEndingOutcome }
   /** Answering the ask threw, with the failure's words. */
   | { readonly kind: "service.askFailed"; readonly askId: number; readonly error: string }

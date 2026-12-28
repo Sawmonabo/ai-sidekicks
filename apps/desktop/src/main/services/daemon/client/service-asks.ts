@@ -29,6 +29,12 @@ export async function answerServiceAsk(
           status: status ?? undefined,
         };
       }
+      case "daemon.readInstallerUpdate":
+        return {
+          kind: "daemon.installerUpdate",
+          askId: ask.askId,
+          installer: await addon.readInstallerUpdate(ask.program),
+        };
       case "daemon.readManualStop":
         return {
           kind: "daemon.manualStop",

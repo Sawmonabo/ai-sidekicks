@@ -1,7 +1,7 @@
 // What main takes from Linux.
 
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { release } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -11,7 +11,7 @@ import type { ColorScheme } from "#shared/color-scheme.js";
 import { linuxClipboardHost } from "../bridge/native/clipboard/linux.js";
 import { LinuxInstalledEditors } from "../bridge/native/editors/linux.js";
 import { isMissingPath } from "../services/missing-path.js";
-import { type MainOperatingSystem, WAKE_HELPER } from "./contract.js";
+import { type MainOperatingSystem, type ReadInstallerUpdate, WAKE_HELPER } from "./contract.js";
 import { DAEMON_OPERATING_SYSTEMS } from "./detached.js";
 import { pcMainOperatingSystem } from "./pc.js";
 import { installedAppImage, linuxInstallRecovery } from "./update/linux.js";
@@ -38,16 +38,16 @@ export const LINUX_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   ...(__TEST_TIER_BUILD__ ? { unobtrusiveWindows: { reveal: "inactive" } } : {}),
 };
 
-async function updateBlock(): ReturnType<NonNullable<MainOperatingSystem["updateBlock"]>> {
+async function updateBlock(
+  readInstaller: ReadInstallerUpdate | undefined,
+): ReturnType<NonNullable<MainOperatingSystem["updateBlock"]>> {
   // Package managers verify their own repository. Never invoke a standalone package installer.
-  try {
-    const kind = (await readFile(path.join(process.resourcesPath, "package-type"), "utf8")).trim();
-    if (kind === "deb")
-      return { kind: "packageManager", command: "sudo apt update && sudo apt upgrade" };
-    if (kind === "rpm") return { kind: "packageManager", command: "sudo dnf upgrade" };
-    if (kind !== "AppImage") return { kind: "noUpdater" };
-  } catch (error) {
-    if (!isMissingPath(error)) throw error;
+  if (!readInstaller) return { kind: "noUpdater" };
+  const installer = await readInstaller();
+  if (installer !== null) {
+    return installer.command
+      ? { kind: "packageManager", command: installer.command }
+      : { kind: "noUpdater" };
   }
   return (await installedAppImage()) ? undefined : { kind: "noUpdater" };
 }

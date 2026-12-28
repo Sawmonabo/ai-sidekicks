@@ -116,6 +116,7 @@ class ClientHelper {
         }
         return;
       case "daemon.readStatusFile":
+      case "daemon.readInstallerUpdate":
       case "daemon.readManualStop":
       case "daemon.startScheduled":
       case "daemon.setUpdateHold":

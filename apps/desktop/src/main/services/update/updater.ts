@@ -7,7 +7,11 @@ import type { AppUpdater, UpdateDownloadedEvent } from "electron-updater";
 import type { AppUpdateReply } from "@ai-sidekicks/contracts/release-manifest";
 import type { UpdateFailedStep, UpdateState } from "#shared/preload-api.js";
 import { describeFailure } from "#shared/failure-message.js";
-import { PendingRelaunch, type MainOperatingSystem } from "../../operating-system/contract.js";
+import {
+  PendingRelaunch,
+  type MainOperatingSystem,
+  type ReadInstallerUpdate,
+} from "../../operating-system/contract.js";
 import { checkDownload } from "../../operating-system/update/artifact.js";
 import type { MainDiagnosticLog } from "../diagnostic-log.js";
 import { isMissingPath } from "../missing-path.js";
@@ -50,13 +54,16 @@ export class AppUpdates {
   }
 
   /** Open only the installed distribution's updater. Local builds keep their unavailable state. */
-  public static async open(options: UpdateOptions): Promise<AppUpdates> {
+  public static async open(
+    options: UpdateOptions,
+    readInstaller: ReadInstallerUpdate | undefined,
+  ): Promise<AppUpdates> {
     const updates = new AppUpdates(options);
     try {
       const blocked =
         !app.isPackaged || app.commandLine.hasSwitch("user-data-dir")
           ? NO_UPDATER
-          : await options.system.updateBlock?.();
+          : await options.system.updateBlock?.(readInstaller);
       if (blocked !== undefined) {
         updates.#show({ status: "unavailable", cannotUpdateItself: blocked });
       } else {

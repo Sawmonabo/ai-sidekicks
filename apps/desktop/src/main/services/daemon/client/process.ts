@@ -10,6 +10,7 @@
 import type {
   DaemonEndingOutcome,
   DaemonEndingRequest,
+  InstallerUpdate,
   LoginAgentAction,
 } from "@ai-sidekicks/client-sdk";
 import type { MachineConnectionSubscribeRequest } from "@ai-sidekicks/contracts/machine/connection";
@@ -217,6 +218,7 @@ export class ClientHelperProcess implements MainDaemonClient {
   readonly #stopReads = new Map<number, PromiseWithResolvers<string | null>>();
   #lastStop: string | undefined;
   readonly #statusReads = new Map<number, PromiseWithResolvers<ServiceStatusFile | undefined>>();
+  readonly #installerReads = new Map<number, PromiseWithResolvers<InstallerUpdate | null>>();
   readonly #signedOutReads = new Map<number, PromiseWithResolvers<WhileSignedOut | undefined>>();
   readonly #completions = new Map<number, PromiseWithResolvers<void>>();
   /** The endings main asked for and the helper has yet to answer, by ask id. */
@@ -328,6 +330,15 @@ export class ClientHelperProcess implements MainDaemonClient {
     return this.#askService(this.#statusReads, (askId) => ({
       kind: "daemon.readStatusFile",
       askId,
+    }));
+  }
+
+  /** Determine the bundled service's update owner before connecting to any running service. */
+  public readInstallerUpdate(program: string): Promise<InstallerUpdate | null> {
+    return this.#askService(this.#installerReads, (askId) => ({
+      kind: "daemon.readInstallerUpdate",
+      askId,
+      program,
     }));
   }
 
@@ -701,6 +712,9 @@ export class ClientHelperProcess implements MainDaemonClient {
       case "daemon.statusFile":
         takeAsk(this.#statusReads, message.askId)?.resolve(message.status);
         return;
+      case "daemon.installerUpdate":
+        takeAsk(this.#installerReads, message.askId)?.resolve(message.installer);
+        return;
       case "daemon.signedOutStatus":
         takeAsk(this.#signedOutReads, message.askId)?.resolve(message.status);
         return;
@@ -723,6 +737,7 @@ export class ClientHelperProcess implements MainDaemonClient {
           takeAsk(this.#scheduledStarts, message.askId) ??
           takeAsk(this.#stopReads, message.askId) ??
           takeAsk(this.#statusReads, message.askId) ??
+          takeAsk(this.#installerReads, message.askId) ??
           takeAsk(this.#signedOutReads, message.askId) ??
           takeAsk(this.#completions, message.askId) ??
           takeAsk(this.#endings, message.askId) ??
@@ -802,6 +817,7 @@ export class ClientHelperProcess implements MainDaemonClient {
       ...this.#scheduledStarts.values(),
       ...this.#stopReads.values(),
       ...this.#statusReads.values(),
+      ...this.#installerReads.values(),
       ...this.#signedOutReads.values(),
       ...this.#completions.values(),
       ...this.#endings.values(),
@@ -811,6 +827,7 @@ export class ClientHelperProcess implements MainDaemonClient {
     this.#scheduledStarts.clear();
     this.#stopReads.clear();
     this.#statusReads.clear();
+    this.#installerReads.clear();
     this.#signedOutReads.clear();
     this.#completions.clear();
     this.#endings.clear();

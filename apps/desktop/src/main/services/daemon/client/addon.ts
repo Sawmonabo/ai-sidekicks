@@ -6,6 +6,7 @@ import type {
   DaemonClient,
   DaemonEndingOutcome,
   DaemonEndingRequest,
+  InstallerUpdate,
   LoginAgentAction,
 } from "@ai-sidekicks/client-sdk";
 import type { DaemonRepairingDetails } from "@ai-sidekicks/contracts/daemon/recovery";
@@ -72,6 +73,8 @@ export interface ClientHelperAddon {
     /** Returns null when no status exists. Rejects unsafe or unreadable records. */
     readServiceStatus(): Promise<unknown>;
   };
+  /** The installed package's update instructions, or null for the app's own updater. */
+  readInstallerUpdate(program: string): Promise<InstallerUpdate | null>;
   /** Takes the identity as the JSON the addon reads. */
   endDaemonProcess(
     processIdentityJson: string,

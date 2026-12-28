@@ -1,5 +1,6 @@
 //! Registration and startup on systems whose scheduler owns the service across login sessions.
 
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -21,6 +22,29 @@ pub const SERVICE_MISMATCH: &str = "The running background service does not matc
 /// The registration changed between selection and a guarded operation.
 pub(crate) const REGISTRATION_CHANGED: &str =
     "The background service registration changed. Try again.";
+
+/// Who updates an installed desktop and its bundled background service together.
+#[derive(Clone, Copy, Debug)]
+pub enum PackagedUpdate {
+    /// The app checks whether this installation supports its built-in updater.
+    Desktop,
+    /// The distribution updates the package through this command.
+    PackageManager(&'static str),
+    /// An installer owns this package but has no known update command.
+    Installer,
+}
+
+impl fmt::Display for PackagedUpdate {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Desktop => {
+                output.write_str("Update the app and its background service in Settings › General.")
+            }
+            Self::PackageManager(command) => write!(output, "Update with {command}"),
+            Self::Installer => output.write_str("Update AI Sidekicks through its installer."),
+        }
+    }
+}
 
 /// What the scheduler knows about the process, independently of the saved registration.
 #[derive(Debug)]
@@ -296,21 +320,16 @@ pub(crate) fn desktop_installation(program: &Path) -> Option<&Path> {
         .nth(Path::new(suffix).components().count())
 }
 
-/// The installer's update instructions for a packaged service. Standalone releases
-/// return none. Fail if the selected package marker cannot be read.
-pub fn packaged_service_update(program: &Path) -> io::Result<Option<&'static str>> {
-    let Some(root) = desktop_installation(program) else {
-        return Ok(None);
-    };
+/// The update owner for a packaged service, or none for a standalone release.
+/// Fail if the selected package marker cannot be read.
+pub fn packaged_service_update(program: &Path) -> io::Result<Option<PackagedUpdate>> {
+    let installation = desktop_installation(program);
     #[cfg(target_os = "linux")]
-    if let Some(command) = crate::linux::service::package_update(root)? {
-        return Ok(Some(command));
-    }
+    return installation
+        .map(crate::linux::service::package_update)
+        .transpose();
     #[cfg(not(target_os = "linux"))]
-    let _ = root;
-    Ok(Some(
-        "Update the app and its background service in Settings › General.",
-    ))
+    Ok(installation.map(|_| PackagedUpdate::Desktop))
 }
 
 /// This system's service scheduler, absent where the service starts another way.
