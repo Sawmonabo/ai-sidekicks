@@ -127,20 +127,17 @@ impl Pending {
 
 async fn first_address(events: Receiver<HostnameResolutionEvent>) -> Option<IpAddr> {
     while let Ok(event) = events.recv_async().await {
-        match event {
-            HostnameResolutionEvent::AddressesFound(_, addresses) => {
-                if addresses.len() != 1 {
-                    return None;
-                }
-                return addresses.iter().next().map(mdns_sd::ScopedIp::to_ip_addr);
-            }
-            HostnameResolutionEvent::SearchTimeout(_)
-            | HostnameResolutionEvent::SearchStopped(_) => {
+        if let HostnameResolutionEvent::AddressesFound(_, addresses) = event {
+            if addresses.len() != 1 {
                 return None;
             }
-            HostnameResolutionEvent::SearchStarted(_)
-            | HostnameResolutionEvent::AddressesRemoved(..) => {}
-            _ => {}
+            return addresses.iter().next().map(mdns_sd::ScopedIp::to_ip_addr);
+        }
+        if matches!(
+            event,
+            HostnameResolutionEvent::SearchTimeout(_) | HostnameResolutionEvent::SearchStopped(_)
+        ) {
+            return None;
         }
     }
     None

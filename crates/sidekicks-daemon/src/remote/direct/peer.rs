@@ -307,65 +307,54 @@ impl Attempt {
         event: Event,
         input: Option<(SocketAddr, SocketAddr, Instant)>,
     ) -> Option<PeerEvent> {
-        let event = match event {
-            Event::IceConnectionStateChange(state) => {
-                if state.is_disconnected() {
-                    return Some(PeerEvent::Ended);
-                }
-                if state.is_connected() {
-                    self.progress.connected();
-                }
+        if let Event::IceConnectionStateChange(state) = event {
+            if state.is_disconnected() {
+                return Some(PeerEvent::Ended);
+            }
+            if state.is_connected() {
+                self.progress.connected();
+            }
+            return None;
+        }
+        if let Event::ChannelClose(id) = event {
+            return (Some(id) == self.channel || Some(id) == self.opening)
+                .then_some(PeerEvent::Ended);
+        }
+        if let Event::ChannelBufferedAmountLow(id) = event {
+            return (Some(id) == self.channel).then_some(PeerEvent::Writable);
+        }
+
+        // Only a connection, an accepted channel or valid data confirms the input path.
+        let event = if matches!(event, Event::Connected) {
+            None
+        } else if let Event::ChannelOpen(id, _) = event {
+            if self.channel.is_some() || self.opening.is_some_and(|expected| expected != id) {
+                rtc.direct_api().close_data_channel(id);
                 return None;
             }
-            Event::Connected => None,
-            Event::ChannelOpen(id, _) => {
-                if self.channel.is_some() || self.opening.is_some_and(|expected| expected != id) {
-                    rtc.direct_api().close_data_channel(id);
-                    return None;
-                }
-                let mut channel = rtc.channel(id)?;
-                if !channel.config().is_some_and(|config| {
-                    config.ordered && config.reliability == Reliability::Reliable
-                }) {
-                    rtc.direct_api().close_data_channel(id);
-                    return Some(PeerEvent::Ended);
-                }
-                channel.set_buffered_amount_low_threshold(MAX_MESSAGE);
-                self.channel = Some(id);
-                self.opening = None;
-                Some(PeerEvent::Opened)
+            let mut channel = rtc.channel(id)?;
+            if !channel
+                .config()
+                .is_some_and(|config| config.ordered && config.reliability == Reliability::Reliable)
+            {
+                rtc.direct_api().close_data_channel(id);
+                return Some(PeerEvent::Ended);
             }
-            Event::ChannelData(data) if Some(data.id) != self.channel => {
+            channel.set_buffered_amount_low_threshold(MAX_MESSAGE);
+            self.channel = Some(id);
+            self.opening = None;
+            Some(PeerEvent::Opened)
+        } else if let Event::ChannelData(data) = event {
+            if Some(data.id) != self.channel {
                 rtc.direct_api().close_data_channel(data.id);
                 return None;
             }
-            Event::ChannelData(data) if data.binary && data.data.len() <= MAX_MESSAGE => {
-                Some(PeerEvent::Bytes(data.data))
-            }
-            Event::ChannelData(_) => return Some(PeerEvent::Ended),
-            Event::ChannelClose(id) if Some(id) == self.channel || Some(id) == self.opening => {
+            if !data.binary || data.data.len() > MAX_MESSAGE {
                 return Some(PeerEvent::Ended);
             }
-            Event::ChannelBufferedAmountLow(id) if Some(id) == self.channel => {
-                return Some(PeerEvent::Writable);
-            }
-            Event::ChannelClose(_)
-            | Event::ChannelBufferedAmountLow(_)
-            | Event::Closed
-            | Event::MediaAdded(_)
-            | Event::MediaData(_)
-            | Event::MediaChanged(_)
-            | Event::PeerStats(_)
-            | Event::MediaIngressStats(_)
-            | Event::MediaEgressStats(_)
-            | Event::EgressBitrateEstimate(_)
-            | Event::KeyframeRequest(_)
-            | Event::StreamPaused(_)
-            | Event::SenderFeedback(_)
-            | Event::RtpPacket(_)
-            | Event::AppSpecificFeedback(_)
-            | Event::RawPacket(_) => return None,
-            _ => return None,
+            Some(PeerEvent::Bytes(data.data))
+        } else {
+            return None;
         };
         if let Some((local, remote, when)) = input {
             self.progress.accepted(local, remote, when);
