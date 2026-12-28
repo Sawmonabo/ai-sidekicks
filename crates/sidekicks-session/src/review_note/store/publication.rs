@@ -12,6 +12,7 @@ use sidekicks_contracts::git::hosting::{
     GitReviewSubmitRequest, GitReviewSubmitResponse, ReviewNoteFailure,
 };
 use sidekicks_contracts::git::local::GitSettledPayload;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::repo::git_reads::{GitObjectId, PROJECT_FILE_GAP_PIECE_BYTES};
 use sidekicks_contracts::review_note::{
     CommittedReviewNoteComparison, ReviewNote, ReviewNoteComparison, ReviewNoteId, ReviewNoteScope,
@@ -21,12 +22,15 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::{StoredJsonFault, text_column};
+use sidekicks_store::database::stored_column::{
+    StoredJsonFault, optional_text_column, text_column,
+};
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
 };
@@ -97,12 +101,12 @@ impl SessionReviewNoteStore {
                 Ok(reader
                     .prepare_cached(
                         "SELECT request_digest, result FROM session_review_submissions
-                         WHERE session_id=? AND client_idempotency_key=? AND result IS NOT NULL",
+                         WHERE session_id=? AND client_idempotency_key=?",
                     )?
                     .query_row(params![session.text().as_str(), lookup.as_str()], |row| {
                         Ok((
                             row.get::<_, String>(0)?,
-                            text_column(row, 1, |text| {
+                            optional_text_column(row, 1, |text| {
                                 serde_json::from_str(&text).map_err(StoredJsonFault::from)
                             })?,
                         ))
@@ -114,7 +118,16 @@ impl SessionReviewNoteStore {
             if new.is_some_and(|request| digest(request) != original) {
                 return Err(unavailable("This review key was already used."));
             }
-            return Ok(ReviewAttempt::Completed(result));
+            if let Some(result) = result {
+                return Ok(ReviewAttempt::Completed(result));
+            }
+        } else if new.is_none() {
+            // Only a successful lookup of the exact key can release an uncertain submission.
+            return Err(DomainError::new(
+                "No record of this review. Check the draft before posting again.",
+                RefusalCode::GitReviewNotFound,
+            )
+            .into());
         }
         let publications = self.pending_reviews(session).await?;
         let stored = self.stored_notes(session).await?;
@@ -182,7 +195,7 @@ impl SessionReviewNoteStore {
             let (request, receipt) = publications
                 .into_iter()
                 .find(|(prior, _)| &prior.client_idempotency_key == key)
-                .ok_or_else(|| unavailable("This review is no longer pending."))?;
+                .ok_or_else(|| unavailable("Couldn’t verify the saved review."))?;
             let ids: HashSet<_> = receipt.note_ids().into_iter().collect();
             let mut notes = Vec::with_capacity(ids.len());
             for note in stored {

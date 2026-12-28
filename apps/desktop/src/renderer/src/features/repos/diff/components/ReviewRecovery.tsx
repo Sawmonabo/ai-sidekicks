@@ -9,7 +9,12 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { requestWords } from "#renderer/lib/change-request.js";
-import { checkReview, submitReview, type useReviewAttempts } from "../hooks/useHostedDraft.js";
+import {
+  checkReview,
+  submitReview,
+  type ReviewAttempt,
+  type useReviewAttempts,
+} from "../hooks/useHostedDraft.js";
 import { useReviewAct } from "../hooks/useReviewAct.js";
 import {
   noteLocation,
@@ -51,28 +56,29 @@ export function ReviewRecovery({
         ({ request }) => request.clientIdempotencyKey === attempt.request.clientIdempotencyKey,
       ),
   );
-  function check(request: GitReviewSubmitRequest, resolution?: ReviewResolution) {
-    const { clientIdempotencyKey } = request;
-    const saved = attempts.find(
-      (attempt) => attempt.request.clientIdempotencyKey === clientIdempotencyKey,
-    );
+  function check(attempt: ReviewAttempt, resolution?: ReviewResolution) {
     run(
-      () => checkReview(review, request, resolution),
-      (answer) => record({ request, ...submittedReview(answer, saved?.notes ?? notes) }),
+      () => checkReview(review, attempt, resolution),
+      (answer) => record({ request: attempt.request, ...submittedReview(answer, attempt.notes) }),
     );
   }
   return (
     <>
       {interrupted.map((attempt) => {
-        const { request, viewer } = attempt;
+        const { request, submission } = attempt;
         const disabled = pending || !review.canEdit;
         return (
           <div key={request.clientIdempotencyKey} className="meridian-review__card">
             Review not confirmed ·{" "}
             <HostingLink label={request.requestUrl} url={request.requestUrl} />
             <div>
-              <bdi>{viewer}</bdi> · <code>{request.headCommitId.slice(0, 8)}</code> ·{" "}
-              {attempt.verdictLabel}
+              <code>{request.headCommitId.slice(0, 8)}</code>
+              {submission && (
+                <>
+                  {" "}
+                  · <bdi>{submission.viewer}</bdi> · {submission.verdictLabel}
+                </>
+              )}
             </div>
             {request.body && <div className="meridian-review__words">{request.body}</div>}
             {attempt.notes.map((note) => (
@@ -85,23 +91,25 @@ export function ReviewRecovery({
                 type="button"
                 className="meridian-clickable-word"
                 disabled={disabled}
-                onClick={() => check(request)}
+                onClick={() => check(attempt)}
               >
                 Check previous review
               </button>
-              <button
-                type="button"
-                className="meridian-clickable-word"
-                disabled={disabled || !review.held.ready || !!review.held.edits.size}
-                onClick={() =>
-                  run(
-                    () => submitReview(review, attempt),
-                    (answer) => record({ request, ...submittedReview(answer, attempt.notes) }),
-                  )
-                }
-              >
-                Retry original review
-              </button>
+              {submission && (
+                <button
+                  type="button"
+                  className="meridian-clickable-word"
+                  disabled={disabled || !review.held.ready || !!review.held.edits.size}
+                  onClick={() =>
+                    run(
+                      () => submitReview(review, attempt),
+                      (answer) => record({ request, ...submittedReview(answer, attempt.notes) }),
+                    )
+                  }
+                >
+                  Retry original review
+                </button>
+              )}
             </div>
           </div>
         );
@@ -120,7 +128,17 @@ export function ReviewRecovery({
                 attempt.request.clientIdempotencyKey === submission.request.clientIdempotencyKey,
             )
           }
-          check={(resolution) => check(submission.request, resolution)}
+          check={(resolution) => {
+            const { request, noteIds } = submission;
+            const saved = attempts.find(
+              (item) => item.request.clientIdempotencyKey === request.clientIdempotencyKey,
+            );
+            const ids = new Set(noteIds);
+            check(
+              { request, notes: saved?.notes ?? notes.filter((note) => ids.has(note.noteId)) },
+              resolution,
+            );
+          }}
         />
       ))}
       {reading.status === "refused" && <InlineRefusal {...reading.refusal} />}

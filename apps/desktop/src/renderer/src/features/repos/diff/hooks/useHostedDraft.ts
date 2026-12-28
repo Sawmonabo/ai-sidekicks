@@ -1,10 +1,12 @@
 import { useSyncExternalStore } from "react";
-import type {
-  GitReviewSubmitRequest,
-  GitReviewSubmitResponse,
-  ReviewResolution,
+import {
+  GIT_REVIEW_NOT_FOUND_CODE,
+  type GitReviewSubmitRequest,
+  type GitReviewSubmitResponse,
+  type ReviewResolution,
 } from "@ai-sidekicks/contracts/git/hosting";
 import type { ReviewNote } from "@ai-sidekicks/contracts/review-note";
+import { connectionPreventedSend } from "#renderer/lib/code-words.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
 import { answerLost, callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { Emitter } from "#renderer/lib/emitter.js";
@@ -17,8 +19,8 @@ import type { HostedReview, ReviewSession, ReviewTarget } from "../review.js";
 export interface ReviewAttempt {
   readonly request: GitReviewSubmitRequest;
   readonly notes: readonly ReviewNote[];
-  readonly viewer: string;
-  readonly verdictLabel: string;
+  /** Only an original submission may be retried. Receipt checks never grant permission to post. */
+  readonly submission?: { readonly viewer: string; readonly verdictLabel: string };
 }
 
 const DRAFTS = new HeldValueKey<HostedDrafts>();
@@ -48,41 +50,44 @@ export async function submitReview(
 ): Promise<DaemonReply<GitReviewSubmitResponse>> {
   const { request } = attempt;
   const drafts = hostedDrafts(review.session);
-  const prior = drafts.snapshot().find((item) => item.request.requestUrl === request.requestUrl);
-  if (prior && (!prior.interrupted || prior !== attempt))
-    return {
-      status: "refused",
-      refusal: refuse("review", "review-pending", "Check the previous review before posting again"),
-    };
+  const prior = drafts.find(request);
+  if (!attempt.submission || (prior && (!prior.interrupted || prior !== attempt)))
+    return inProgress();
   drafts.track(attempt, false);
   const reply = await callDaemon(review.bridge, "git.review.submit", request);
-  // A refused retry may have reached a receipt that is still pending.
-  if (answerLost(reply) || (prior && reply.status === "refused")) {
-    const checked = await checkReview(review, request);
-    if (checked.status === "served") return checked;
-    if (answerLost(reply) || answerLost(checked)) {
-      drafts.track(attempt, true);
-      return checked;
-    }
+  if (reply.status === "served") {
+    recoverSummary(review.session, request, reply.value.summaryPosted);
+    return reply;
   }
-  if (reply.status === "served") recoverSummary(review.session, request, reply.value.summaryPosted);
-  else drafts.finish(request);
-  return reply;
+  if (!prior && connectionPreventedSend(reply.refusal.code, reply.refusal.reason)) {
+    drafts.finish(request);
+    return reply;
+  }
+  // A host refusal can follow a partial write. A failed lookup cannot disprove that write.
+  const checked = await readReceipt(review, attempt);
+  return checked.status === "refused" &&
+    checked.refusal.code === GIT_REVIEW_NOT_FOUND_CODE &&
+    !answerLost(reply)
+    ? reply
+    : checked;
 }
 
-/** Checking the receipt never submits another review. Settle even if the pane already closed. */
+/** Claim the key before checking. A live frame can drop a restored receipt before the reply. */
 export async function checkReview(
   review: ReviewSession,
-  request: GitReviewSubmitRequest,
+  attempt: ReviewAttempt,
   resolution?: ReviewResolution,
 ): Promise<DaemonReply<GitReviewSubmitResponse>> {
-  const reply = await callDaemon(review.bridge, "git.review.recover", {
-    sessionId: request.sessionId,
-    clientIdempotencyKey: request.clientIdempotencyKey,
-    ...(resolution === undefined ? {} : { resolution }),
-  });
-  if (reply.status === "served") recoverSummary(review.session, request, reply.value.summaryPosted);
-  return reply;
+  const drafts = hostedDrafts(review.session);
+  const prior = drafts.find(attempt.request);
+  if (
+    prior &&
+    (!prior.interrupted ||
+      prior.request.clientIdempotencyKey !== attempt.request.clientIdempotencyKey)
+  )
+    return inProgress();
+  drafts.track(attempt, false);
+  return readReceipt(review, attempt, resolution);
 }
 
 /** Never carry submitted or pending words over to a different review account. */
@@ -96,6 +101,32 @@ export function draftKey(
     request.reviewContext.viewerId,
     threadId,
   ]);
+}
+
+function inProgress(): DaemonReply<never> {
+  return {
+    status: "refused",
+    refusal: refuse("review", "review-pending", "Check the previous review before posting again"),
+  };
+}
+
+/** Resolve only a confirmed result or a successful search that found neither receipt nor result. */
+async function readReceipt(
+  review: ReviewSession,
+  attempt: ReviewAttempt,
+  resolution?: ReviewResolution,
+): Promise<DaemonReply<GitReviewSubmitResponse>> {
+  const { request } = attempt;
+  const reply = await callDaemon(review.bridge, "git.review.recover", {
+    sessionId: request.sessionId,
+    clientIdempotencyKey: request.clientIdempotencyKey,
+    ...(resolution === undefined ? {} : { resolution }),
+  });
+  if (reply.status === "served") recoverSummary(review.session, request, reply.value.summaryPosted);
+  else if (reply.refusal.code === GIT_REVIEW_NOT_FOUND_CODE)
+    recoverSummary(review.session, request, false);
+  else hostedDrafts(review.session).track(attempt, true);
+  return reply;
 }
 
 /** Recovery can complete while another request is on screen. */
@@ -128,6 +159,10 @@ class HostedDrafts {
   public readonly subscribe = (notify: () => void): (() => void) => this.#changes.subscribe(notify);
 
   public readonly snapshot = () => this.#attempts;
+
+  public find(request: GitReviewSubmitRequest) {
+    return this.#attempts.find((item) => item.request.requestUrl === request.requestUrl);
+  }
 
   public track(attempt: ReviewAttempt, interrupted: boolean): void {
     this.#attempts = [

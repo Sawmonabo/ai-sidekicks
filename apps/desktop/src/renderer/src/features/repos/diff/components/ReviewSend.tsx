@@ -228,8 +228,7 @@ export function ReviewSend({
                 clientIdempotencyKey: crypto.randomUUID(),
               },
               notes: selected,
-              viewer: request.viewerLogin,
-              verdictLabel,
+              submission: { viewer: request.viewerLogin, verdictLabel },
             };
             setResult(undefined);
             run(

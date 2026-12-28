@@ -221,7 +221,7 @@ methods! {
             mutating: true,
             params: GitReviewRecoverRequest,
             result: GitReviewSubmitResponse,
-            refusals: [SessionNotFound, GitActionUnavailable, GitReadFailed],
+            refusals: [SessionNotFound, GitActionUnavailable, GitReadFailed, GitReviewNotFound],
         },
         /// Resolves a review thread.
         GitReviewThreadResolve = mutation "git.reviewThread.resolve" {

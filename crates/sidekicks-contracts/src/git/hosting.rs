@@ -35,6 +35,8 @@ pub use thread::{
 ts_constants! {
     /// The longest host name DNS allows.
     pub const GIT_HOST_NAME_MAX_LEN: usize = 253;
+    /// Only this refusal proves that a review has no publication record.
+    GIT_REVIEW_NOT_FOUND_CODE = crate::jsonrpc::refusal::RefusalCode::GitReviewNotFound;
 }
 
 /// The hosting services served. A host is kept with the kind whose tool answered for it.

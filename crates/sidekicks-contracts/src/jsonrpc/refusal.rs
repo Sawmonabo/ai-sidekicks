@@ -1,7 +1,5 @@
-//! The refusal codes: every `data.type` a refusal carries, each with its category, the
-//! `data.category` a client acts on when it does not know the code, and the HTTP status a control
-//! plane route answers it with. TypeScript gets the codes as one string union and each code's
-//! category as a record.
+//! Refusal codes (`data.type`), fallback categories (`data.category`) and HTTP statuses.
+//! TypeScript gets a union of codes and a record of their categories.
 
 use serde::{Deserialize, Serialize};
 
@@ -293,6 +291,8 @@ refusal_codes! {
     /// A read the review pane depends on still failed after the daemon's one retry, so the pane
     /// shows its own error state and keeps what it already drew.
     GitReadFailed = "git.readFailed" (Internal, 500);
+    /// No pending publication or completed result exists for this session and review key.
+    GitReviewNotFound = "git.review.notFound" (NotFound, 404);
     /// A `highlight.read` that a newer read for the same block, on the same connection, replaced
     /// while it waited to be colored.
     HighlightReadReplaced = "highlight.readReplaced" (Canceled, 409);
