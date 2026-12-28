@@ -15,10 +15,12 @@ use sidekicks_provider::driver::mcp_server::write::{
     McpConfigSelection, McpServerEntry, McpServerObserved, McpServerObservedEntry,
     McpServerWriteOutcome, McpServerWriteRefusal, McpWriteFailureWords,
 };
+use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::file::real_location::resolve_real_path;
 use tokio::time::Instant;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::edit::{
     ClaudeEditTarget, ClaudeSwitchChange, edit_claude_mcp_entry, edit_claude_project_switch_offs,
@@ -170,6 +172,69 @@ pub(crate) struct ConfigAccess<'a> {
     pub(crate) guest: Option<&'a GuestHome>,
     /// The profile selected for this process.
     pub(crate) person: &'a ClaudePersonConfigFiles,
+}
+
+/// The exact entry expected at dispatch of an add or its read-back.
+pub(crate) struct CommandTarget<'a> {
+    /// The disk and profile of the command.
+    pub(super) access: &'a ConfigAccess<'a>,
+    /// Includes the original scope, project and name.
+    pub(super) binding: &'a McpServerBindingRef,
+    /// The profile fingerprint held by the pending mutation.
+    pub(super) selected: &'a str,
+    /// Absent for an add, the intended declaration for a read-back.
+    pub(super) expected: Option<&'a McpServerEntry>,
+}
+
+impl CommandTarget<'_> {
+    /// Confirm the same selection and entry before guest dispatch and again before
+    /// sending the declaration. Refuse a changed, redirected or unreadable entry.
+    pub(crate) async fn verify(&self) -> io::Result<()> {
+        if self
+            .access
+            .confirmed(self.binding, self.selected.to_owned(), self.expected)
+            .await
+        {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "The selected Claude Code configuration changed.",
+            ))
+        }
+    }
+
+    /// Hold the selected directory across the spawner queue and verify both the executable
+    /// and file on that thread. Reject an unselected program, changed destination or a
+    /// request whose deadline passed in the queue.
+    pub(crate) async fn native_check(
+        &self,
+        executable: &ResolvedProviderExecutable,
+    ) -> io::Result<(DropGuard, impl FnOnce() -> io::Result<()> + Send + use<>)> {
+        let launch = executable
+            .selection
+            .clone()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let program = executable.start.program.clone();
+        let spawner = self.access.sources.spawner.clone();
+        let target = select(
+            &self.access.sources.data_folder,
+            self.access.person,
+            self.binding,
+        )
+        .await?;
+        if selection(target.file()).await? != self.selected {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let cancel = CancellationToken::new();
+        Ok((cancel.clone().drop_guard(), move || {
+            launch.verify_native(&spawner, &crate::DESCRIPTOR, &program)?;
+            target.file().verify_now()?;
+            if cancel.is_cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        }))
+    }
 }
 
 impl ConfigAccess<'_> {

@@ -62,8 +62,8 @@ enum SubmittedScopes {
 
 /// The entry Claude Code holds for a binding once `config` is written over `before`: `before`'s
 /// members, the other transport's removed and `type` set where the transport changes, then each
-/// submitted member set or removed; an add holds the submitted members alone, with `type` left
-/// off a `stdio` entry as Claude Code's own add leaves it. Fails `Provider` over a switch, and
+/// submitted member set or removed. A new stdio entry keeps Claude Code's default empty
+/// argument list and implicit type. Fails `Provider` over a switch, and
 /// `EntryInvalid` for a member Claude Code does not read or a value that does not serialize.
 pub(crate) fn compose_claude_mcp_entry(
     config: &McpServerConfigInput,
@@ -104,6 +104,11 @@ pub(crate) fn compose_claude_mcp_entry(
     };
     for submitted_member in submitted.members {
         apply_submitted_member(&mut members, submitted_member);
+    }
+    if matches!(before, McpServerObservedEntry::Absent) && submitted.transport_type == STDIO_TYPE {
+        members
+            .entry(ARGS_MEMBER)
+            .or_insert_with(|| Value::Array(Vec::new()));
     }
     if let Some(scopes) = submitted.oauth_scopes {
         set_oauth_scopes(&mut members, scopes);

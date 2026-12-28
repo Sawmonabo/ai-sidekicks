@@ -8,17 +8,21 @@ use std::path::{Path, PathBuf};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWritableBindingRef};
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerObserved, McpServerObservedEntry, McpServerWrite, McpServerWriteOutcome,
     McpServerWriteRefusal, McpWriteFailureWords,
 };
+use sidekicks_provider::spawn_environment::remove_environment_names;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
+use sidekicks_std::output_tail::NO_OUTPUT;
 use tokio::time::Instant;
+use zeroize::Zeroizing;
 
 use super::edit::refused_by_daemon;
 use super::observe::observe_claude_mcp_server;
-use super::publication::ConfigAccess;
+use super::publication::{CommandTarget, ConfigAccess};
 use super::{ClaudePersonConfigFiles, is_refused};
 use crate::lifecycle::ClaudeDriver;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
@@ -45,8 +49,8 @@ const SCOPE_FLAG: &str = "--scope";
 const UNWRITTEN_CONTEXT: &str = "Claude Code's MCP config was not written";
 
 enum ClaudeMcpAction<'a> {
-    Add(&'a [u8]),
-    Get,
+    Add(&'a [u8], CommandTarget<'a>),
+    Get(CommandTarget<'a>),
     Remove,
 }
 
@@ -180,16 +184,29 @@ impl ClaudeDriver {
             },
             None => None,
         };
+        // A parent session marker can make add-json reject stdin. Keep the person's
+        // configuration folder and apply the same exclusions on the selected disk.
+        let (mut environment, rules) = guest.as_ref().map_or_else(
+            || {
+                (
+                    sources.base_environment.snapshot().to_vec(),
+                    PathRules::NATIVE,
+                )
+            },
+            |home| (home.environment.clone(), PathRules::Posix),
+        );
+        remove_environment_names(
+            &mut environment,
+            crate::DESCRIPTOR.withheld_environment_names,
+            rules,
+        );
         let executable = match self
             .launcher
             .resolve_session_build(
                 &sources.command_search,
                 &sources.home_folder,
                 guest.as_ref(),
-                guest.as_ref().map_or_else(
-                    || sources.base_environment.snapshot().to_vec(),
-                    |home| home.environment.clone(),
-                ),
+                environment,
             )
             .await
         {
@@ -230,12 +247,21 @@ impl ClaudeDriver {
             reload_failure: None,
         };
         if let Some(entry) = desired {
+            let target = |expected| CommandTarget {
+                access: &access,
+                binding: &binding,
+                selected: &selected,
+                expected,
+            };
             if matches!(before.entry, McpServerObservedEntry::Absent) {
                 let bytes = match serde_json::to_vec(entry.members()) {
-                    Ok(bytes) => bytes,
+                    Ok(bytes) => Zeroizing::new(bytes),
                     Err(error) => return refused_by_daemon(UNWRITTEN_CONTEXT, &error),
                 };
-                if let Err(outcome) = command.run(ClaudeMcpAction::Add(&bytes)).await {
+                if let Err(outcome) = command
+                    .run(ClaudeMcpAction::Add(&bytes, target(None)))
+                    .await
+                {
                     // Never settle a failure as a refusal if the entry could have landed.
                     return match tokio::time::timeout_at(
                         deadline,
@@ -248,7 +274,11 @@ impl ClaudeDriver {
                     };
                 }
             }
-            if command.run(ClaudeMcpAction::Get).await.is_err() {
+            if command
+                .run(ClaudeMcpAction::Get(target(Some(entry))))
+                .await
+                .is_err()
+            {
                 return unknown;
             }
         } else if let Err(outcome) = command.run(ClaudeMcpAction::Remove).await {
@@ -302,6 +332,38 @@ impl<'binding> ClaudeMcpWritePlace<'binding> {
             },
         }
     }
+
+    // The command saw the entire declaration. Never forward arbitrary stderr, even
+    // a fragment with no quotes. Accept only complete replies naming this binding.
+    fn add_refusal(&self, message: &str) -> McpWriteFailureWords {
+        let conflict = match self.scope {
+            "project" => " already exists in .mcp.json",
+            "local" => " already exists in local config",
+            "user" => " already exists in user config",
+            _ => return McpWriteFailureWords::service(""),
+        };
+        [
+            (
+                "Invalid name ",
+                ". Names can only contain letters, numbers, hyphens, and underscores.",
+            ),
+            (
+                "Cannot add MCP server \"",
+                "\": server is explicitly blocked by enterprise policy",
+            ),
+            (
+                "Cannot add MCP server \"",
+                "\": not allowed by enterprise policy",
+            ),
+            ("Cannot add MCP server \"", "\": this name is reserved."),
+            ("MCP server ", conflict),
+        ]
+        .into_iter()
+        .find_map(|(prefix, suffix)| {
+            McpWriteFailureWords::name_verdict(message, self.server_name, prefix, suffix)
+        })
+        .unwrap_or_else(|| McpWriteFailureWords::service(""))
+    }
 }
 
 impl ClaudeMcpCommand<'_> {
@@ -311,14 +373,20 @@ impl ClaudeMcpCommand<'_> {
     /// its wait fails or the deadline passes, which kills it.
     async fn run(&self, action: ClaudeMcpAction<'_>) -> Result<(), McpServerWriteOutcome> {
         let (command, input) = match action {
-            ClaudeMcpAction::Add(bytes) => (
+            ClaudeMcpAction::Add(bytes, target) => (
                 ADD_COMMAND,
-                ClaudeCommandInput::Secrets {
-                    bytes,
-                    keep_errors: true,
+                ClaudeCommandInput::Mcp {
+                    bytes: Some(bytes),
+                    target,
                 },
             ),
-            ClaudeMcpAction::Get => (GET_COMMAND, ClaudeCommandInput::KeepErrors),
+            ClaudeMcpAction::Get(target) => (
+                GET_COMMAND,
+                ClaudeCommandInput::Mcp {
+                    bytes: None,
+                    target,
+                },
+            ),
             ClaudeMcpAction::Remove => (REMOVE_COMMAND, ClaudeCommandInput::KeepErrors),
         };
         let mut arguments = vec![MCP_COMMAND, command];
@@ -381,11 +449,13 @@ impl ClaudeMcpCommand<'_> {
         if ended.is_success() {
             return Ok(());
         }
-        let error_output = ended.error_output.unwrap_or_default();
+        let words = match ended.error_output.as_deref() {
+            None | Some(NO_OUTPUT) => McpWriteFailureWords::service(""),
+            Some(message) if command == ADD_COMMAND => self.place.add_refusal(message),
+            Some(message) => McpWriteFailureWords::provider(message),
+        };
         Err(McpServerWriteOutcome::Refused(
-            McpServerWriteRefusal::Provider {
-                words: McpWriteFailureWords::provider(&error_output),
-            },
+            McpServerWriteRefusal::Provider { words },
         ))
     }
 }

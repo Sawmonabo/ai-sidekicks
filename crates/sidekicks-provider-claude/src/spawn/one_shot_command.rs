@@ -3,7 +3,7 @@
 //! kept on their account where they run on an account's home, with their exit read and, where
 //! asked, their output handed to the caller as it arrives and the tail of their error output.
 
-use std::future::{pending, ready};
+use std::future::pending;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
@@ -27,6 +27,7 @@ use super::command::compose_claude_command;
 use super::settings::ClaudeSpawnSettings;
 use super::settings::account_pins::read_account_telemetry;
 use crate::account::ClaudeProbeFolders;
+use crate::mcp::config::publication::CommandTarget;
 use crate::session::settings_file::ClaudeSettingsReadError;
 
 /// The longest one write of Claude Code's MCP config runs: the wait for Claude Code's lock and
@@ -37,8 +38,8 @@ pub(crate) const CLAUDE_MCP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// free to borrow the caller's own values for `'output`.
 pub(crate) type ClaudeOneShotOutputTaker<'output> = dyn FnMut(&[u8]) + Send + 'output;
 
-/// Standard input and error capture for a command. A command receiving sensitive
-/// answers can never have its diagnostics retained.
+/// Standard input and error capture for a command. Plugin answers discard diagnostics.
+/// An MCP addition can report only a complete refusal about the public server name.
 pub(crate) enum ClaudeCommandInput<'a> {
     /// Close stdin and discard errors.
     Closed,
@@ -55,8 +56,13 @@ pub(crate) enum ClaudeCommandInput<'a> {
     },
     /// Close stdin and keep the tail of stderr.
     KeepErrors,
-    /// Write JSON to stdin. A caller retaining diagnostics must redact submitted values.
-    Secrets { bytes: &'a [u8], keep_errors: bool },
+    /// Write secret answers on stdin and discard stderr.
+    Secrets(&'a [u8]),
+    /// Guard an MCP command and its executable. Only an add receives a declaration.
+    Mcp {
+        bytes: Option<&'a [u8]>,
+        target: CommandTarget<'a>,
+    },
 }
 
 /// How a one-shot command ended.
@@ -165,14 +171,11 @@ pub(crate) async fn run_claude_one_shot(
     let settings = compose_claude_subcommand_settings(executable, telemetry);
     let keeps_errors = matches!(
         input,
-        ClaudeCommandInput::KeepErrors
-            | ClaudeCommandInput::Secrets {
-                keep_errors: true,
-                ..
-            }
+        ClaudeCommandInput::KeepErrors | ClaudeCommandInput::Mcp { bytes: Some(_), .. }
     );
     let mut sign_out = None;
     let mut login = None;
+    let mut mcp = None;
     let bytes = match input {
         ClaudeCommandInput::Closed | ClaudeCommandInput::KeepErrors => None,
         ClaudeCommandInput::LoginStatus(selection) => {
@@ -187,7 +190,11 @@ pub(crate) async fn run_claude_one_shot(
             sign_out = Some((folders, progress, temporary));
             None
         }
-        ClaudeCommandInput::Secrets { bytes, .. } => Some(bytes),
+        ClaudeCommandInput::Secrets(bytes) => Some(bytes),
+        ClaudeCommandInput::Mcp { bytes, target } => {
+            mcp = Some(target);
+            bytes
+        }
     };
     let arguments = compose_claude_subcommand_arguments(&settings, arguments);
     if let Some(guest) = &executable.guest {
@@ -222,7 +229,12 @@ pub(crate) async fn run_claude_one_shot(
             command,
             None,
             check,
-            ready(Ok(())),
+            async {
+                if let Some(target) = &mcp {
+                    target.verify().await?;
+                }
+                Ok(())
+            },
             pending(),
         )
         .await
@@ -234,6 +246,7 @@ pub(crate) async fn run_claude_one_shot(
             keeps_errors.then_some(child.error),
             take_output,
             bytes,
+            mcp,
             async move { child.exit.await.map_err(io::Error::other)? },
         )
         .await;
@@ -270,11 +283,24 @@ pub(crate) async fn run_claude_one_shot(
     let (_guard, check) = login
         .map(|folders| folders.native_check(CancellationToken::new()))
         .unzip();
+    let (_mcp_guard, mcp_check) = match &mcp {
+        Some(target) => Some(
+            target
+                .native_check(executable)
+                .await
+                .map_err(ClaudeOneShotError::Start)?,
+        ),
+        None => None,
+    }
+    .unzip();
     let (spawned, refused) = spawner
         .run(move || {
             let mut refused = false;
             let child = wrap_child_command(command, daemon_pid).spawn_with(|native| {
                 if let Some(check) = check {
+                    check()?;
+                }
+                if let Some(check) = mcp_check {
                     check()?;
                 }
                 if let Some((folders, sender)) = dispatch {
@@ -301,6 +327,7 @@ pub(crate) async fn run_claude_one_shot(
         child.stderr().take(),
         take_output,
         bytes,
+        mcp,
         async move {
             child
                 .wait()
@@ -317,10 +344,16 @@ async fn finish_command(
     error_output: Option<impl tokio::io::AsyncRead + Unpin>,
     take_output: Option<&mut ClaudeOneShotOutputTaker<'_>>,
     bytes: Option<&[u8]>,
+    mcp: Option<CommandTarget<'_>>,
     wait: impl Future<Output = io::Result<ChildExit>>,
 ) -> Result<ClaudeOneShotExit, ClaudeOneShotError> {
+    let is_add = mcp.is_some() && bytes.is_some();
     let send_input = async move {
         if let (Some(mut stdin), Some(bytes)) = (stdin, bytes) {
+            if let Some(target) = mcp {
+                // Guest admission and both spawner queues may have waited after selection.
+                target.verify().await?;
+            }
             stdin.write_all(bytes).await?;
         }
         Ok::<(), io::Error>(())
@@ -340,12 +373,19 @@ async fn finish_command(
     let read_error_output = async {
         let error_output = error_output?;
         let mut tail = OutputTail::<ERROR_MESSAGE_MAX_LEN>::new();
+        let mut received = 0_usize;
         read_output_chunks(
             error_output,
             "a Claude Code command's error output",
-            |chunk| tail.push(chunk),
+            |chunk| {
+                received = received.saturating_add(chunk.len());
+                tail.push(chunk);
+            },
         )
         .await;
+        if is_add && received > ERROR_MESSAGE_MAX_LEN {
+            return None;
+        }
         Some(tail.into_text())
     };
     let (status, sent, (), error_output) =

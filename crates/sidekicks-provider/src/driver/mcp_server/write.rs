@@ -8,7 +8,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::inventory::McpToolOverride;
-use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpWritableBindingRef};
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWritableBindingRef};
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::sanitize_failure_reason;
@@ -190,6 +190,22 @@ impl McpWriteFailureWords {
             text: provider_words_without_values(words),
             is_from_provider: true,
         }
+    }
+
+    /// Keep a public server name, including the provider's quotation marks, only when
+    /// the entire refusal is a known sentence containing that exact name and no other data.
+    pub fn name_verdict(
+        words: &str,
+        name: &McpServerName,
+        prefix: &'static str,
+        suffix: &'static str,
+    ) -> Option<Self> {
+        let words = words.trim_end_matches(['\r', '\n']);
+        let echoed = words.strip_prefix(prefix)?.strip_suffix(suffix)?;
+        (echoed == name.as_str() && !echoed.contains(char::is_control)).then(|| Self {
+            text: sanitize_failure_reason(words, PROVIDER_FAILURE_DETAIL_MAX_LEN),
+            is_from_provider: true,
+        })
     }
 
     /// A failure the driver or service described itself, kept only in the diagnostic.

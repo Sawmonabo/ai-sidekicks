@@ -433,10 +433,7 @@ impl<'sources> Commands<'sources> {
                 self.account_home().await?,
                 &self.scratch,
                 None,
-                ClaudeCommandInput::Secrets {
-                    bytes: &values,
-                    keep_errors: false,
-                },
+                ClaudeCommandInput::Secrets(&values),
             ),
         )
         .await
