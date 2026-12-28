@@ -50,6 +50,18 @@ pub struct RunFolderIdentity {
     run: Option<DirectoryIdentity>,
 }
 
+fn require_descendant(parent: &Path, path: &Path) -> io::Result<()> {
+    let relative = path.strip_prefix(parent).map_err(io::Error::other)?;
+    if relative.file_name().is_none()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(())
+}
+
 impl RemovalRoot {
     /// Open the data folder itself. A missing or redirected root is an error.
     pub fn open(data: &Path) -> io::Result<Self> {
@@ -136,14 +148,7 @@ impl RemovalRoot {
     }
 
     fn bind(&self, path: &Path, selection: Selection) -> io::Result<StoredTree> {
-        let relative = path.strip_prefix(&self.path).map_err(io::Error::other)?;
-        if relative.file_name().is_none()
-            || relative
-                .components()
-                .any(|part| !matches!(part, Component::Normal(_)))
-        {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+        require_descendant(&self.path, path)?;
         self.verify()?;
         let tree = StoredTree {
             root: self.clone(),
@@ -220,13 +225,27 @@ impl StoredTree {
     /// Bind an existing descendant under this same owner. Fail for absent or
     /// changed owners, paths outside their tree and unsafe storage.
     pub fn descendant(&self, path: &Path) -> io::Result<Self> {
-        if !self.is_present() || !path.starts_with(&self.path) || path == self.path {
-            return Err(io::ErrorKind::InvalidInput.into());
+        require_descendant(&self.path, path)?;
+        self.verify()?;
+        let mut child = self.clone();
+        let selected = child.selected.take().ok_or(io::ErrorKind::NotFound)?;
+        child.parents.push((child.path, selected));
+        child.path = path.to_owned();
+        child.finish_binding(Selection::Existing)
+    }
+
+    /// Flush the selection and then each directory naming it, through the data root.
+    /// Fail if a flush fails or the held lineage no longer names these entries.
+    pub fn flush_ancestry(&self) -> io::Result<()> {
+        self.verify()?;
+        if let Some(folder) = &self.selected {
+            folder.flush(&self.path)?;
         }
-        self.verify()?;
-        let child = self.root.select(path)?;
-        self.verify()?;
-        Ok(child)
+        for (path, parent) in self.parents.iter().rev() {
+            parent.flush(path)?;
+        }
+        self.root.held.flush(self.root.path())?;
+        self.verify()
     }
 
     /// Return the selected directory for a relative operation. Fail on absence
@@ -310,6 +329,13 @@ impl StoredTree {
     pub fn remove(mut self) -> io::Result<()> {
         self.remove_selected()?;
         self.verify()
+    }
+
+    /// Remove only this selection and flush the parent entries before retiring its record.
+    /// Fail if the entry changed or removal or a directory flush failed.
+    pub fn remove_durable(mut self) -> io::Result<()> {
+        self.remove_selected()?;
+        self.flush_ancestry()
     }
 
     /// Remove a run's tree and the original runs folder if empty. Report

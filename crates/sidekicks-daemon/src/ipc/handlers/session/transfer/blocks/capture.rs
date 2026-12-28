@@ -4,7 +4,9 @@
 use std::io;
 use std::path::PathBuf;
 
+use sidekicks_artifact::admission::transfer_inventory_space;
 use sidekicks_artifact::payload_store::VerifiedChunks;
+use sidekicks_contracts::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::FreeFormText;
 use tokio::sync::mpsc;
@@ -47,6 +49,11 @@ pub(in super::super) async fn capture(
                 previous,
                 blocks: BoundedVec::new(blocks).ok_or_else(changed)?,
             })?;
+            let _reservation = service
+                .admission
+                .reserve_transfer(transfer_inventory_space(1))
+                .await
+                .map_err(internal)?;
             page.store(service).await?;
             previous = Some(page.key.digest);
             number = Number::new(number.get() + 1).ok_or_else(changed)?;
@@ -68,8 +75,12 @@ fn scan(
     cancel: &CancellationToken,
     sender: mpsc::Sender<Vec<Block>>,
 ) -> Result<(), HandlerError> {
+    if files.len() > super::MAX_LEAVES {
+        return Err(changed());
+    }
     let mut names = Vec::with_capacity(files.len());
     for file in files {
+        check_cancel(cancel)?;
         let relative = file.strip_prefix(root.path()).map_err(internal)?;
         if !storage::allowed(relative) {
             return Err(changed());
@@ -86,10 +97,13 @@ fn scan(
         return Err(changed());
     }
     let mut blocks = Vec::with_capacity(TRANSFER_PAGE_SIZE);
+    let mut remaining = super::MAX_LEAVES as u64;
     for payload in names {
         check_cancel(cancel)?;
         let selected = Payload::select(root, payload.as_str(), false)?;
         let (file, facts) = selected.read()?;
+        let leaves = facts.size.div_ceil(ARTIFACT_CHUNK_MAX_BYTES as u64).max(1);
+        remaining = remaining.checked_sub(leaves).ok_or_else(changed)?;
         let size = Number::new(facts.size).ok_or_else(changed)?;
         let mut index = Number::ZERO;
         let mut emit = |hash| {
@@ -118,7 +132,7 @@ fn scan(
     if !blocks.is_empty() {
         publish(&sender, &mut blocks).map_err(disk)?;
     }
-    root.held().map_err(disk)?.flush(root.path()).map_err(disk)
+    root.flush_ancestry().map_err(disk)
 }
 
 fn publish(sender: &mpsc::Sender<Vec<Block>>, blocks: &mut Vec<Block>) -> io::Result<()> {

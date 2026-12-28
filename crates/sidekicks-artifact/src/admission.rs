@@ -7,11 +7,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use sidekicks_contracts::session::transfer::blocks::TRANSFER_PAGE_SIZE;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 #[cfg(test)]
 use sidekicks_std::pause_point::PausePoint;
 use sidekicks_store::data_folder::removal::StoredTree;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::writer::repack::VolumeFreeBytesReader;
 use tokio::io::AsyncWriteExt as _;
 use tokio_util::task::TaskTracker;
@@ -30,6 +32,7 @@ pub struct UploadAdmission {
     read_volume_free_bytes: VolumeFreeBytesReader,
     ledger: KeyedLock<()>,
     open_uploads: OpenUploads,
+    transfers: Option<Arc<DatabaseReadPool>>,
     /// Where a test holds an admission between reading the open uploads and installing its own.
     #[cfg(test)]
     pub(crate) pause: PausePoint,
@@ -52,9 +55,52 @@ impl UploadAdmission {
             read_volume_free_bytes,
             ledger: KeyedLock::new(),
             open_uploads: Arc::default(),
+            transfers: None,
             #[cfg(test)]
             pause: PausePoint::default(),
         }
+    }
+
+    /// Include the daemon's durable transfer reservations at every admission, even after restart.
+    pub fn with_transfer_reservations(mut self, reads: Arc<DatabaseReadPool>) -> Self {
+        self.transfers = Some(reads);
+        self
+    }
+
+    /// Hold upload admission until a transfer's reservation is durable. Fails if these bytes
+    /// would spend another upload's room or the volume or reservation read failed.
+    pub async fn reserve_transfer(&self, bytes: u64) -> Result<KeyHold<'_, ()>, ArtifactError> {
+        let hold = self.ledger.acquire(()).await;
+        self.check_room(bytes, None, false).await?;
+        Ok(hold)
+    }
+
+    async fn transfer_reservations(&self) -> Result<u64, ArtifactError> {
+        let Some(reads) = &self.transfers else {
+            return Ok(0);
+        };
+        reads
+            .read(ReadLength::Short, |db| {
+                // The last page is accepted first and commits the extent of the inventory.
+                // Only a flushed, verified block releases its staging bytes.
+                let mut query = db.prepare_cached(
+                    "SELECT total,verified,COALESCE(
+                    (SELECT MAX(number)+1 FROM session_transfer_blocks WHERE transfer_id=t.id),0)
+                 FROM session_transfers t WHERE incoming=1 AND storage IS NOT NULL
+                   AND phase NOT IN ('complete','canceled','failed')",
+                )?;
+                let mut rows = query.query([])?;
+                let mut reserved = 0u64;
+                while let Some(row) = rows.next()? {
+                    reserved = reserved.saturating_add(transfer_space(
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                    ));
+                }
+                Ok(reserved)
+            })
+            .await
     }
 
     /// Admits an upload of `declared_size_bytes`, reserving that room until the returned upload
@@ -121,6 +167,7 @@ impl UploadAdmission {
                 .fold(0, u64::saturating_add);
             (open_uploads.len(), reserved_bytes)
         };
+        let reserved_bytes = reserved_bytes.saturating_add(self.transfer_reservations().await?);
         let spool = self.spool.clone();
         let read_volume_free_bytes = self.read_volume_free_bytes;
         let available_bytes = tokio::task::spawn_blocking(move || {
@@ -147,6 +194,22 @@ impl UploadAdmission {
     pub(crate) async fn hold_still(&self) -> KeyHold<'_, ()> {
         self.ledger.acquire(()).await
     }
+}
+
+/// Staging still to write, a second copy for publication and room for private directories.
+pub fn transfer_space(total: u64, verified: u64, pages: u64) -> u64 {
+    total
+        .saturating_sub(verified)
+        .saturating_add(total)
+        .saturating_add(64 * 1024)
+        .saturating_add(transfer_inventory_space(pages))
+}
+
+/// Charge every position, even an empty file, for allocation rounding in both trees and
+/// for the inventory, receipts and journal. Round a partial page up before any file is opened.
+pub fn transfer_inventory_space(pages: u64) -> u64 {
+    const BYTES_PER_POSITION: u64 = 3 * 4096;
+    pages.saturating_mul(TRANSFER_PAGE_SIZE as u64 * BYTES_PER_POSITION)
 }
 
 impl AdmittedUpload {

@@ -65,6 +65,8 @@ fn reconcile(
         // This also makes a prior write durable when its receipt was lost.
         payload.flush_staged(&file)?;
     }
+    // Include a payload directory that might have been created by an interrupted call.
+    root.flush_ancestry().map_err(disk)?;
     page.verified = verified;
     Ok(page)
 }
@@ -153,6 +155,7 @@ pub(super) async fn receive(
             payload.flush_staged(&file)?;
             page.verified |= 1i64 << index;
         }
+        root.flush_ancestry().map_err(disk)?;
         Ok::<_, HandlerError>(page)
     })
     .await
@@ -162,18 +165,37 @@ pub(super) async fn receive(
 }
 
 async fn record(service: &SessionTransfers, page: &Page) -> Result<(), HandlerError> {
+    let mut bytes = 0;
+    for (index, block) in page.blocks().iter().enumerate() {
+        if page.verified & (1i64 << index) != 0 {
+            bytes += files::extent(block)?.map_or(0, |range| range.len as u64);
+        }
+    }
+    // Damage can restore a missing range. Reclaim its reservation before acknowledging
+    // the new gaps, and publish both counters together with the durable positions.
+    let _reservation = if bytes < page.verified_bytes {
+        Some(
+            service
+                .admission
+                .reserve_transfer(page.verified_bytes - bytes)
+                .await
+                .map_err(internal)?,
+        )
+    } else {
+        None
+    };
+    let delta = i64::try_from(bytes).map_err(internal)?
+        - i64::try_from(page.verified_bytes).map_err(internal)?;
     service
         .writer
-        .write(vec![statement(
-            "UPDATE session_transfer_blocks SET verified=?
-             WHERE transfer_id=? AND number=? AND digest=?",
-            vec![
-                page.verified.into(),
-                page.key.transfer_id.to_string().into(),
-                i64::from(page.key.number).into(),
-                page.key.digest.as_str().to_owned().into(),
-            ],
-        )])
+        .write(vec![
+            page.receipt(bytes)?,
+            statement(
+                "UPDATE session_transfers SET verified=verified+?
+             WHERE id=? AND incoming=1 AND phase IN ('sending','checking')",
+                vec![delta.into(), page.key.transfer_id.to_string().into()],
+            ),
+        ])
         .await
         .map_err(internal)?;
     Ok(())

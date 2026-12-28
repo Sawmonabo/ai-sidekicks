@@ -36,6 +36,9 @@ pub(super) use inventory::{clear, verify};
 
 type Number = SafeInt<0>;
 
+/// Bound disk records, digest work and empty payloads independently of declared bytes.
+pub(super) const MAX_LEAVES: usize = 1 << 20;
+
 pub(super) fn register(
     registry: &mut MethodRegistryBuilder,
     transfers: Arc<SessionTransfers>,

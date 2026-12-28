@@ -6,5 +6,6 @@ CREATE TABLE session_transfer_blocks (
   digest      TEXT NOT NULL,
   inventory   TEXT NOT NULL CHECK(json_valid(inventory)),
   verified    INTEGER NOT NULL DEFAULT 0 CHECK(verified >= 0),
+  verified_bytes INTEGER NOT NULL DEFAULT 0 CHECK(verified_bytes >= 0),
   PRIMARY KEY (transfer_id, number)
 ) STRICT, WITHOUT ROWID;

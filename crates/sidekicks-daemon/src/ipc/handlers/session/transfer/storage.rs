@@ -2,15 +2,34 @@
 //! file, a repository root, or another operation's staging tree.
 
 use std::io;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
+use sidekicks_artifact::admission::transfer_space;
+use sidekicks_contracts::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::transfer::SessionTransferId;
+use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_provider::driver::import::transfer::MAX_NATIVE_FILES;
+use sidekicks_store::data_folder::TRANSFERS_FOLDER_NAME;
 use sidekicks_store::data_folder::removal::{RunFolderIdentity, StoredTree};
 
 use super::store::{Operation, statement};
-use super::{SessionTransfers, blocks, changed, internal, refuse};
+use super::{SessionTransfers, blocks, changed, internal};
+
+/// Local attempt and original directory lineage. A crash before the database accepts an
+/// attempt can leave only an empty folder. A retry never adopts it or removes an unknown tree.
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TransferStorage {
+    generation: UuidTextForm,
+    identity: RunFolderIdentity,
+}
+
+fn attempt(data: &Path, id: SessionTransferId, generation: UuidTextForm) -> PathBuf {
+    data.join(TRANSFERS_FOLDER_NAME)
+        .join(format!("{id}-{}", generation.text().as_str()))
+}
 
 pub(super) fn allowed(path: &Path) -> bool {
     let mut parts = path.components();
@@ -36,7 +55,7 @@ pub(super) fn allowed(path: &Path) -> bool {
         "native" => name.strip_prefix("native-").is_some_and(|number| {
             number
                 .parse::<usize>()
-                .is_ok_and(|index| index.to_string() == number)
+                .is_ok_and(|index| index < MAX_NATIVE_FILES && index.to_string() == number)
         }),
         "workspace" => {
             matches!(name, "inventory" | "index" | "history.pack")
@@ -53,24 +72,33 @@ impl SessionTransfers {
         if let Some(identity) = &op.storage {
             return self.selected(id, identity.clone()).await;
         }
+        if op.total.get() > blocks::MAX_LEAVES as u64 * ARTIFACT_CHUNK_MAX_BYTES as u64 {
+            return Err(changed());
+        }
+        let total = if op.incoming { op.total.get() } else { 0 };
+        let _reservation = self
+            .admission
+            .reserve_transfer(transfer_space(total, 0, 0))
+            .await
+            .map_err(internal)?;
         let folder = self.data_folder.clone();
-        let path = folder.path().join("transfers").join(id.to_string());
-        let required = op.total.get();
+        let generation = UuidTextForm::from(mint_uuid_v7());
+        let path = attempt(folder.path(), id, generation);
         let tree = folder.create_run(path).await.map_err(internal)?;
         let selected = tree.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let identity = selected.run_identity()?;
-            let space = sidekicks_platforms::volume_free_bytes(selected.path())?;
-            Ok::<_, io::Error>((identity, space))
-        })
-        .await
-        .map_err(internal)?;
         let save = async {
-            let (identity, space) = result.map_err(internal)?;
-            if space < required {
-                return Err(refuse("Free space on the receiving computer"));
-            }
-            let encoded = serde_json::to_string(&identity).map_err(internal)?;
+            let identity = tokio::task::spawn_blocking(move || {
+                selected.flush_ancestry()?;
+                selected.run_identity()
+            })
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
+            let storage = TransferStorage {
+                generation,
+                identity,
+            };
+            let encoded = serde_json::to_string(&storage).map_err(internal)?;
             self.writer
                 .write(vec![statement(
                     "UPDATE session_transfers SET storage=? WHERE id=? AND storage IS NULL
@@ -79,12 +107,12 @@ impl SessionTransfers {
                 )])
                 .await
                 .map_err(internal)?;
-            op.storage = Some(identity);
+            op.storage = Some(storage);
             Ok(())
         }
         .await;
         if let Err(error) = save {
-            tokio::task::spawn_blocking(move || tree.remove())
+            tokio::task::spawn_blocking(move || tree.remove_durable())
                 .await
                 .map_err(internal)?
                 .map_err(internal)?;
@@ -96,12 +124,12 @@ impl SessionTransfers {
     pub(super) async fn selected(
         &self,
         id: SessionTransferId,
-        identity: RunFolderIdentity,
+        storage: TransferStorage,
     ) -> Result<StoredTree, HandlerError> {
         let folder = self.data_folder.clone();
         tokio::task::spawn_blocking(move || {
-            let selected = folder.select(&folder.path().join("transfers").join(id.to_string()))?;
-            selected.require_run(&identity)?;
+            let selected = folder.select(&attempt(folder.path(), id, storage.generation))?;
+            selected.require_run(&storage.identity)?;
             if !selected.is_present() {
                 return Err(io::Error::from(io::ErrorKind::NotFound));
             }
@@ -119,24 +147,29 @@ impl SessionTransfers {
 
     pub(super) async fn clear(&self, op: &Operation) -> Result<(), HandlerError> {
         let id = op.plan.transfer_id;
-        let Some(identity) = op.storage.clone() else {
+        let Some(storage) = op.storage.clone() else {
             return Ok(());
         };
-        blocks::clear(self, &id).await?;
         let folder = self.data_folder.clone();
         tokio::task::spawn_blocking(move || {
-            let tree = folder.select(&folder.path().join("transfers").join(id.to_string()))?;
-            tree.require_run(&identity)?;
-            tree.remove()
+            let tree = folder.select(&attempt(folder.path(), id, storage.generation))?;
+            tree.require_run(&storage.identity)?;
+            tree.remove_durable()
         })
         .await
         .map_err(internal)?
         .map_err(internal)?;
         self.writer
-            .write(vec![statement(
-                "UPDATE session_transfers SET storage=NULL WHERE id=? AND storage IS NOT NULL",
-                vec![id.to_string().into()],
-            )])
+            .write(vec![
+                blocks::clear(&id),
+                statement(
+                    "UPDATE session_transfers SET storage=NULL WHERE id=? AND storage=?",
+                    vec![
+                        id.to_string().into(),
+                        serde_json::to_string(&op.storage).map_err(internal)?.into(),
+                    ],
+                ),
+            ])
             .await
             .map_err(internal)?;
         Ok(())

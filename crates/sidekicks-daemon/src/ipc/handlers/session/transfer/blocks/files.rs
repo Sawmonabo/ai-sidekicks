@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 
+use sha2::{Digest as _, Sha256};
 use sidekicks_artifact::payload_store::{ChunkRange, ContentHash, VerifiedChunks};
 use sidekicks_platforms::FileFacts;
 
@@ -25,6 +26,7 @@ pub(super) fn extent(block: &Block) -> Result<Option<ChunkRange>, HandlerError> 
     if block.size == Number::ZERO
         && block.index == Number::ZERO
         && block.whole.as_ref() == Some(&block.digest)
+        && raw_digest(&block.digest) == <[u8; 32]>::from(Sha256::digest([]))
     {
         return Ok(None);
     }
@@ -57,12 +59,9 @@ impl Payload {
             let child = root.path().join(parent);
             let mut folder = root.descendant(&child).map_err(disk)?;
             if create && !folder.is_present() {
-                let directory = root.held().map_err(disk)?;
-                directory
-                    .create_private_child(root.path(), parent.as_os_str())
-                    .map_err(disk)?;
-                directory.flush(root.path()).map_err(disk)?;
-                folder = root.descendant(&child).map_err(disk)?;
+                // Recreate an absent selection through its held parent. A competing
+                // creation fails verification and is never removed.
+                folder = folder.recreate().map_err(disk)?;
             }
             folder
         } else {
@@ -114,7 +113,8 @@ impl Payload {
         folder
             .verify_log_file(self.folder.path(), &self.name, file)
             .map_err(disk)?;
-        folder.flush(self.folder.path()).map_err(disk)
+        folder.flush(self.folder.path()).map_err(disk)?;
+        self.folder.verify().map_err(disk)
     }
 }
 

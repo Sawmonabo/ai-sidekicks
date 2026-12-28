@@ -28,6 +28,7 @@ pub(in super::super) async fn send(
 ) -> Result<(), HandlerError> {
     let mut reader = InventoryReader::open(service, *id).await?;
     let mut pages = 0;
+    let mut verified = 0u64;
     while let Some(page) = reader.next(service).await? {
         check_cancel(cancel)?;
         service.authorize_send(id).await?;
@@ -36,11 +37,14 @@ pub(in super::super) async fn send(
             .call_current::<SessionTransferInventory>(&page.inventory, cancel)
             .await
             .map_err(remote_error)?;
+        // Credit other pages until their own reconciliation proves a change.
+        verified = verified
+            .checked_add(page.verified_bytes)
+            .ok_or_else(changed)?;
         pages += 1;
     }
     // Authenticate the complete inventory before opening any receiver file. Then
     // fill it from the beginning, avoiding a first write far beyond EOF.
-    let mut verified = 0;
     for number in 0..pages {
         check_cancel(cancel)?;
         let number = Number::new(number).ok_or_else(changed)?;
@@ -53,9 +57,16 @@ pub(in super::super) async fn send(
             .call_current::<SessionTransferGaps>(&page.key, cancel)
             .await
             .map_err(remote_error)?;
-        let (present, batches) = repairs(&page, gaps)?;
-        verified += present;
-        service.progress(id, verified).await?;
+        let (mut present, batches) = repairs(&page, gaps)?;
+        let other = verified
+            .checked_sub(page.verified_bytes)
+            .ok_or_else(changed)?;
+        verified = other.checked_add(present).ok_or_else(changed)?;
+        if present != page.verified_bytes {
+            service
+                .progress(id, verified, page.receipt(present)?)
+                .await?;
+        }
         let page = &page;
         let mut pending = stream::iter(batches)
             .map(|range| async move {
@@ -83,8 +94,11 @@ pub(in super::super) async fn send(
             })
             .buffer_unordered(WINDOW);
         while let Some(sent) = pending.next().await {
-            verified += sent?;
-            service.progress(id, verified).await?;
+            present += sent?;
+            verified = other.checked_add(present).ok_or_else(changed)?;
+            service
+                .progress(id, verified, page.receipt(present)?)
+                .await?;
         }
     }
     Ok(())

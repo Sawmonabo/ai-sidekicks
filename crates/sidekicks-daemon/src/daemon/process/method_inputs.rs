@@ -687,6 +687,7 @@ pub(crate) async fn register_method_inputs(
             provider_sessions: Arc::clone(&session.provider_sessions),
             accounts: accounts.registry,
             shells: Arc::clone(&shells),
+            admission: Arc::clone(&artifacts.admission),
             watch_wake: Arc::clone(&actions.watch_wake),
         },
     )?;

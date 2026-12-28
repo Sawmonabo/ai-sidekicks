@@ -1,6 +1,8 @@
 //! A digest chain and adjacent positions prove the same complete selection on both ends.
 
 use rusqlite::OptionalExtension as _;
+use sidekicks_artifact::admission::transfer_inventory_space;
+use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::stored_column::{safe_int_column, text_column};
 
 use super::{
@@ -13,10 +15,19 @@ pub(super) struct Page {
     pub(super) inventory: Inventory,
     pub(super) key: SessionTransferPage,
     pub(super) verified: i64,
+    pub(super) verified_bytes: u64,
 }
 
 impl Page {
     pub(super) fn new(inventory: Inventory) -> Result<Self, HandlerError> {
+        let end = inventory
+            .number
+            .get()
+            .checked_mul(TRANSFER_PAGE_SIZE as u64)
+            .and_then(|start| start.checked_add(inventory.blocks.as_slice().len() as u64));
+        if end.is_none_or(|end| end > super::MAX_LEAVES as u64) {
+            return Err(changed());
+        }
         let key = SessionTransferPage {
             transfer_id: inventory.transfer_id,
             number: inventory.number,
@@ -26,6 +37,7 @@ impl Page {
             inventory,
             key,
             verified: 0,
+            verified_bytes: 0,
         })
     }
 
@@ -35,9 +47,7 @@ impl Page {
             .writer
             .write(vec![statement(
                 "INSERT INTO session_transfer_blocks(transfer_id,number,digest,inventory)
-                 VALUES(?,?,?,?) ON CONFLICT(transfer_id,number)
-                 DO UPDATE SET inventory=excluded.inventory
-                 WHERE digest=excluded.digest",
+                 VALUES(?,?,?,?)",
                 vec![
                     self.key.transfer_id.to_string().into(),
                     i64::from(self.key.number).into(),
@@ -50,6 +60,21 @@ impl Page {
         Ok(())
     }
 
+    pub(super) fn receipt(&self, bytes: u64) -> Result<WriteStatement, HandlerError> {
+        let bytes = Number::new(bytes).ok_or_else(changed)?;
+        Ok(statement(
+            "UPDATE session_transfer_blocks SET verified=?,verified_bytes=?
+             WHERE transfer_id=? AND number=? AND digest=?",
+            vec![
+                self.verified.into(),
+                i64::from(bytes).into(),
+                self.key.transfer_id.to_string().into(),
+                i64::from(self.key.number).into(),
+                self.key.digest.as_str().to_owned().into(),
+            ],
+        ))
+    }
+
     pub(super) async fn load(
         service: &SessionTransfers,
         id: SessionTransferId,
@@ -60,7 +85,7 @@ impl Page {
             .read(move |db| {
                 Ok(db
                     .query_row(
-                        "SELECT inventory,digest,verified FROM session_transfer_blocks
+                        "SELECT inventory,digest,verified,verified_bytes FROM session_transfer_blocks
                          WHERE transfer_id=?1 AND number=?2 AND
                          (NOT ?3 OR EXISTS(SELECT 1 FROM session_transfer_blocks
                                             WHERE transfer_id=?1 AND number=0))",
@@ -70,13 +95,14 @@ impl Page {
                                 text_column(row, 0, |s| serde_json::from_str::<Inventory>(&s))?,
                                 row.get::<_, String>(1)?,
                                 row.get::<_, i64>(2)?,
+                                safe_int_column::<0>(row, 3)?.get(),
                             ))
                         },
                     )
                     .optional()?)
             })
             .await?;
-        let Some((inventory, expected, verified)) = row else {
+        let Some((inventory, expected, verified, bytes)) = row else {
             return Ok(None);
         };
         let mut page = Self::new(inventory)?;
@@ -87,6 +113,7 @@ impl Page {
             return Err(changed());
         }
         page.verified = verified;
+        page.verified_bytes = bytes;
         Ok(Some(page))
     }
 
@@ -196,14 +223,33 @@ pub(super) async fn admit(
     inventory: Inventory,
     cancel: CancellationToken,
 ) -> Result<EmptyPayload, HandlerError> {
+    check_cancel(&cancel)?;
     let id = inventory.transfer_id;
-    let number = Number::new(inventory.number.get() + 1).ok_or_else(changed)?;
+    let page = Page::new(inventory)?;
+    if let Some(existing) = Page::load(service, id, page.key.number, false).await? {
+        if existing.key.digest != page.key.digest {
+            return Err(changed());
+        }
+        return Ok(EmptyPayload {});
+    }
+    let number = Number::new(page.key.number.get() + 1).ok_or_else(changed)?;
     let expected = match Page::load(service, id, number, false).await? {
         Some(next) => next.previous().ok_or_else(changed)?,
         None => reservation(service, id).await?,
     };
-    let page = Page::new(inventory)?;
     page.validate(&expected)?;
+    // The first accepted page fixes the page count via the reserved digest.
+    let _reservation = if expected.first.is_none() {
+        Some(
+            service
+                .admission
+                .reserve_transfer(transfer_inventory_space(number.get()))
+                .await
+                .map_err(internal)?,
+        )
+    } else {
+        None
+    };
     check_cancel(&cancel)?;
     page.store(service).await?;
     Ok(EmptyPayload {})
@@ -262,20 +308,18 @@ pub(in super::super) async fn verify(
     service: &SessionTransfers,
     id: &SessionTransferId,
     root: &StoredTree,
+    cancel: &CancellationToken,
 ) -> Result<(), HandlerError> {
+    check_cancel(cancel)?;
     let mut reader = InventoryReader::open(service, *id).await?;
     while let Some(page) = reader.next(service).await? {
         check_cancel(&service.stop)?;
+        check_cancel(cancel)?;
         if page.verified != ((1u64 << page.blocks().len()) - 1).cast_signed() {
             // A lost receipt must not discard an intact write. A real gap returns
             // the operation to delivery without retiring the rest of the capture.
-            let gaps = recovery::gaps(
-                service,
-                root.clone(),
-                page.key.clone(),
-                service.stop.clone(),
-            )
-            .await?;
+            let gaps =
+                recovery::gaps(service, root.clone(), page.key.clone(), cancel.clone()).await?;
             if !gaps.missing.as_slice().is_empty() {
                 return Err(internal(std::io::Error::from(
                     std::io::ErrorKind::UnexpectedEof,
@@ -283,7 +327,7 @@ pub(in super::super) async fn verify(
             }
         }
         let root = root.clone();
-        let stop = service.stop.clone();
+        let stop = cancel.clone();
         tokio::task::spawn_blocking(move || files::verify(&root, page.blocks(), &stop))
             .await
             .map_err(internal)??;
@@ -291,15 +335,11 @@ pub(in super::super) async fn verify(
     Ok(())
 }
 
-pub(in super::super) async fn clear(
-    service: &SessionTransfers,
-    id: &SessionTransferId,
-) -> Result<(), HandlerError> {
+pub(in super::super) fn clear(id: &SessionTransferId) -> WriteStatement {
     let mut delete = statement(
         "DELETE FROM session_transfer_blocks WHERE transfer_id=?",
         vec![id.to_string().into()],
     );
     delete.expected_row_count = None;
-    service.writer.write(vec![delete]).await.map_err(internal)?;
-    Ok(())
+    delete
 }

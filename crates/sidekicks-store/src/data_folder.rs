@@ -29,6 +29,9 @@ const PROGRAM_LINK_FOLDER_NAME: &str = "bin";
 // The folder in the data folder that holds each session's own storage folder.
 const SESSION_STORAGE_FOLDER_NAME: &str = "sessions";
 
+/// Private operation folders holding session transfer payloads.
+pub const TRANSFERS_FOLDER_NAME: &str = "transfers";
+
 /// The folder in the data folder that holds each workflow's runs' own folders.
 pub const WORKFLOWS_FOLDER_NAME: &str = "workflows";
 

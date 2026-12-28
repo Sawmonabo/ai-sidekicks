@@ -1,6 +1,7 @@
 //! The transfer row is the restart cursor. Every step compares its predecessor in the same
 //! transaction as the effect. A cancellation that wins the race invalidates cutover.
 
+use super::storage::TransferStorage;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, Row};
 use sidekicks_contracts::release_manifest::Sha256Hex;
@@ -13,7 +14,6 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_store::data_folder::removal::RunFolderIdentity;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::database::stored_column::{
@@ -64,7 +64,7 @@ pub(super) struct Operation {
     pub(super) total: SafeInt<0>,
     pub(super) retry: bool,
     pub(super) reason: Option<FreeFormText<1024>>,
-    pub(super) storage: Option<RunFolderIdentity>,
+    pub(super) storage: Option<TransferStorage>,
     pub(super) discard_pending: bool,
 }
 
@@ -323,20 +323,24 @@ impl SessionTransfers {
         &self,
         id: &SessionTransferId,
         verified: u64,
+        receipt: WriteStatement,
     ) -> Result<(), HandlerError> {
         let value = SafeInt::<0>::new(verified).ok_or_else(changed)?;
         let rows = self
             .writer
-            .write(vec![statement(
-                "UPDATE session_transfers SET verified=? WHERE id=?
+            .write(vec![
+                receipt,
+                statement(
+                    "UPDATE session_transfers SET verified=? WHERE id=?
                 AND phase IN ('sending','checking','opening')
                 AND incoming=0 AND retry=0 RETURNING session_id",
-                vec![i64::from(value).into(), id.to_string().into()],
-            )])
+                    vec![i64::from(value).into(), id.to_string().into()],
+                ),
+            ])
             .await
             .map_err(internal)?;
         let Some(Value::Text(session)) = rows
-            .first()
+            .last()
             .and_then(|entry| entry.rows.first())
             .and_then(|row| row.first())
         else {

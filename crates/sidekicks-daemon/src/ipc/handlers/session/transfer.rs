@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
+use sidekicks_artifact::admission::UploadAdmission;
 use sidekicks_client::error::ClientError;
 use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -80,6 +81,8 @@ pub(crate) struct TransferStart {
     pub(crate) accounts: Arc<ProviderAccountRegistry>,
     /// Keep a terminal with its original owner.
     pub(crate) shells: Arc<ShellTable>,
+    /// Reserve space in the same pool as other attachment uploads.
+    pub(crate) admission: Arc<UploadAdmission>,
     /// Reconsider eligible watches after a change of ownership.
     pub(crate) watch_wake: Arc<Notify>,
 }
@@ -99,6 +102,7 @@ pub(crate) struct SessionTransfers {
     provider_sessions: Arc<ProviderSessions>,
     accounts: Arc<ProviderAccountRegistry>,
     shells: Arc<ShellTable>,
+    admission: Arc<UploadAdmission>,
     watch_wake: Arc<Notify>,
     previews: Mutex<BTreeMap<SessionTransferId, preview::Offer>>,
     acceptance: Arc<KeyedLock<SessionTransferId>>,
@@ -128,6 +132,7 @@ pub(crate) fn register(
         provider_sessions: start.provider_sessions,
         accounts: start.accounts,
         shells: start.shells,
+        admission: start.admission,
         watch_wake: start.watch_wake,
         previews: Mutex::default(),
         acceptance: Arc::new(KeyedLock::new()),

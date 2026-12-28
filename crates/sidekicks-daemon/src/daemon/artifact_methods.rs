@@ -115,6 +115,8 @@ pub(crate) enum ArtifactMethodsError {
 
 /// The artifact store's background work, and its binding of a message's files to stored copies.
 pub(crate) struct ArtifactMethods {
+    /// Free space shared by uploads and resumable session transfers.
+    pub(crate) admission: Arc<UploadAdmission>,
     /// Binds the files a message carries to their stored copies, for the drivers to hand over.
     pub(crate) attachments: Arc<ArtifactAttachmentResolver>,
     /// Stores the daemon's own payloads, for the plan record and a chat's versions.
@@ -188,9 +190,13 @@ pub(crate) async fn register_artifact_methods(
     .map_err(ArtifactMethodsError::Interrupted)?
     .map_err(ArtifactMethodsError::PayloadStore)?;
     let memory_gate = memory_gate();
+    let admission = Arc::new(
+        UploadAdmission::new(spool, volume_free_bytes)
+            .with_transfer_reservations(Arc::clone(&deps.reads)),
+    );
     let pipeline = Arc::new(ArtifactPipeline::new(
         Arc::clone(&payloads),
-        Arc::new(UploadAdmission::new(spool, volume_free_bytes)),
+        Arc::clone(&admission),
         IngestWorker::new(
             deps.spawner,
             deps.daemon_program,
@@ -230,6 +236,7 @@ pub(crate) async fn register_artifact_methods(
         Arc::clone(&ingest),
     ));
     Ok(ArtifactMethods {
+        admission,
         publisher,
         attachments: Arc::new(ArtifactAttachmentResolver::new(
             Arc::clone(&deps.reads),
