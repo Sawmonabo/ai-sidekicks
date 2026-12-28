@@ -405,7 +405,9 @@ pub(crate) fn queued_answer_statements(
         ]
     } else if matches!(
         event_type,
-        SessionEventType::AgentQueueItemCanceled | SessionEventType::AgentQueueItemSuperseded
+        SessionEventType::AgentQueueItemCanceled
+            | SessionEventType::AgentQueueItemHandedBack
+            | SessionEventType::AgentQueueItemSuperseded
     ) {
         vec![item_statement(UNPAIR_ANSWER_ITEM_SQL)]
     } else {

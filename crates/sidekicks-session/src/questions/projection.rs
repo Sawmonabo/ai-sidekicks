@@ -32,7 +32,7 @@ const CLEAR_QUESTIONS_SQL: &str = "DELETE FROM questions WHERE session_id = ?";
 
 // Every type the fold reads: a record, its opening, its cancellation, a send that answers it, a
 // wait's question settled, and what becomes of a queued answer.
-const QUESTION_EVENT_TYPES: [SessionEventType; 8] = [
+const QUESTION_EVENT_TYPES: [SessionEventType; 9] = [
     SessionEventType::QuestionAsked,
     SessionEventType::QuestionOpened,
     SessionEventType::QuestionCanceled,
@@ -40,6 +40,7 @@ const QUESTION_EVENT_TYPES: [SessionEventType; 8] = [
     SessionEventType::UserMessageSent,
     SessionEventType::AgentQueueItemAdmitted,
     SessionEventType::AgentQueueItemCanceled,
+    SessionEventType::AgentQueueItemHandedBack,
     SessionEventType::AgentQueueItemSuperseded,
 ];
 

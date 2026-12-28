@@ -3,7 +3,8 @@
 //! server's form the person closed unanswered, the queued messages that answer one its agent does
 //! not wait for, and the reply kept while no provider request held its question.
 
-use sidekicks_contracts::question::QuestionResolveState;
+use sidekicks_contracts::question::{QuestionId, QuestionResolveState};
+use sidekicks_contracts::session::id::SessionId;
 
 pub(crate) mod answer_text;
 pub(crate) mod close;
@@ -20,6 +21,20 @@ pub(crate) mod waiting_for_run;
 pub mod waits;
 
 pub use resolve::check_queued_answer;
+
+/// A failed delivery may have happened before or after admission. The retry can
+/// answer only a still-open asynchronous question in this session.
+pub fn takes_queued_answer(
+    reader: &rusqlite::Connection,
+    session: SessionId,
+    id: QuestionId,
+) -> rusqlite::Result<bool> {
+    Ok(store::read_question(reader, &id)?.is_some_and(|question| {
+        question.session_id == session
+            && !question.is_agent_waiting
+            && question.state == schema::QuestionState::Open
+    }))
+}
 
 /// A settled question's state as the store writes it: answered, or ended unanswered: closed by the
 /// person, or canceled with the turn or the wait that held it.

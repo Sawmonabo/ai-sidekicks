@@ -98,6 +98,7 @@ export function QuestionProvider(props: {
               "approval.requested",
               "agent.queueItem.admitted",
               "agent.queueItem.canceled",
+              "agent.queueItem.handedBack",
               "agent.queueItem.superseded",
             ],
             refresh,

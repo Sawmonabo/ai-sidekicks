@@ -507,14 +507,22 @@ impl QueueSends {
                 if message.body.content != replaced.content {
                     return Err(not_own_words_refusal(replaces.id).into());
                 }
-                // Its question was marked answered by the first send's row, so the new row marks
-                // it no second time.
-                let body = QueueMessageBody {
-                    answers_question_id: None,
-                    picked_labels: None,
-                    followup: message.body.followup.clone(),
-                    ..replaced.clone()
-                };
+                let mut body = replaced.clone();
+                body.followup.clone_from(&message.body.followup);
+                if let Some(id) = body.answers_question_id
+                    && !self
+                        .deps
+                        .pool
+                        .read(ReadLength::Short, move |reader| {
+                            Ok::<_, QueueError>(sidekicks_session::questions::takes_queued_answer(
+                                reader, session_id, id,
+                            )?)
+                        })
+                        .await?
+                {
+                    body.answers_question_id = None;
+                    body.picked_labels = None;
+                }
                 let message = QueueSendMessage { body, ..message };
                 let item = QueueSendItem::person(message, device_id);
                 self.send(hold, item, Some(SendTarget::Retry(Box::new(replaces))))

@@ -203,8 +203,11 @@ class WindowAccumulation {
   readonly #sessionTools = new SessionToolRows(this.#rows, (position, row, source) =>
     this.#updateCall(position, row, source),
   );
-  readonly #questions = new Map<string, number>();
-  readonly #queuedAnswers = new Map<string, number>();
+  readonly #questions = new Map<
+    string,
+    { index: number; pending: Map<string, readonly string[]> }
+  >();
+  readonly #queuedAnswers = new Map<string, string>();
   readonly #workflowStarts = new Map<string, number>();
   readonly #callByApproval = new Map<
     string,
@@ -364,46 +367,51 @@ class WindowAccumulation {
     return parentKey;
   }
 
-  // The transcript window owns these indexes. A withdrawn pending answer reopens the
-  // question, while admission keeps the mark beside the original option.
+  // The first admission settles the question for all devices. Until then show the
+  // oldest pending reply and keep the others only while they can still be admitted.
   #pairQuestion(row: ProjectedTranscriptRow): void {
     if (row.type === "question.asked") {
       const payload = projectedPayload(row);
       const id = payload["questionId"];
       if (payload["isAgentWaiting"] === false && typeof id === "string")
-        this.#questions.set(id, this.#rows.length);
+        this.#questions.set(id, { index: this.#rows.length, pending: new Map() });
       return;
     }
     if (this.#questions.size === 0) return;
     const payload = projectedPayload(row);
     const item = payload["queueItemId"];
     if (typeof item !== "string") return;
-    if (row.type === "user.message.sent") {
-      const sent = payload as unknown as UserMessageSentPayload;
-      if (sent.answersQuestionId === undefined) return;
-      const index = this.#questions.get(sent.answersQuestionId);
-      if (index === undefined) return;
-      const asked = this.#rows.at(index);
-      if (asked === undefined) return;
-      this.#queuedAnswers.set(item, index);
-      this.#rows.set(index, { ...asked, pickedLabels: sent.pickedLabels ?? [] });
+    const sent =
+      row.type === "user.message.sent" ? (payload as unknown as UserMessageSentPayload) : undefined;
+    const id = sent === undefined ? this.#queuedAnswers.get(item) : sent.answersQuestionId;
+    if (id === undefined) return;
+    const question = this.#questions.get(id);
+    if (question === undefined) return;
+    const { index, pending } = question;
+    const asked = this.#rows.at(index);
+    if (asked === undefined) return;
+    if (sent !== undefined) {
+      this.#queuedAnswers.set(item, id);
+      pending.set(item, sent.pickedLabels ?? []);
     } else if (row.type === "agent.queueItem.admitted") {
-      // Retrying a failed delivery can supersede an already admitted message.
-      this.#queuedAnswers.delete(item);
+      const pickedLabels = pending.get(item);
+      if (pickedLabels === undefined) return;
+      for (const key of pending.keys()) this.#queuedAnswers.delete(key);
+      this.#questions.delete(id);
+      this.#rows.set(index, { ...asked, pickedLabels });
+      return;
     } else if (
       row.type === "agent.queueItem.canceled" ||
+      row.type === "agent.queueItem.handedBack" ||
       row.type === "agent.queueItem.superseded"
     ) {
-      const index = this.#queuedAnswers.get(item);
       this.#queuedAnswers.delete(item);
-      if (index !== undefined) {
-        const asked = this.#rows.at(index);
-        if (asked !== undefined) {
-          const { pickedLabels: _answer, ...rest } = asked;
-          this.#rows.set(index, rest);
-        }
-      }
-    }
+      pending.delete(item);
+    } else return;
+    const pickedLabels = pending.values().next().value;
+    if (pickedLabels === asked.pickedLabels) return;
+    const { pickedLabels: _previous, ...rest } = asked;
+    this.#rows.set(index, pickedLabels === undefined ? rest : { ...rest, pickedLabels });
   }
 
   // Only an automatic post replaces the progress row. An explicit request to post the same
