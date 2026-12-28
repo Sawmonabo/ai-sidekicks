@@ -10,6 +10,7 @@ use sidekicks_platforms::{BaseEnvironmentSource, Spawner, base_environment_sourc
 use sidekicks_std::child_run::run_child_to_end;
 use tokio::process::Command;
 
+/// Return the parent of the guest data folder for worktree storage. Fail if unavailable.
 pub(crate) fn home(spawner: &Spawner) -> io::Result<PathBuf> {
     sidekicks_platforms::wsl::guest_folders(spawner)?
         .data

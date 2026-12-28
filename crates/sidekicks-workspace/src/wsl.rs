@@ -11,6 +11,7 @@ use sidekicks_contracts::repo::folders::{
     MachineFolderListFolderRequest, RepoMountRootResolutionReason,
 };
 use sidekicks_contracts::repo::mount::VcsType;
+use sidekicks_contracts::wire::text::TextError;
 use sidekicks_platforms::wsl::{self, Operation, WslStream};
 use sidekicks_platforms::{PathRules, Spawner, distribution_of};
 use sidekicks_std::file::bounded_read::read_within_ceiling;
@@ -50,48 +51,85 @@ impl Operation for Request {
     const SERVICE: &'static str = "workspace";
 }
 
+/// The operation a workspace stream runs on the distribution's filesystem.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Work {
+    /// Run Git with the distribution's executable and login environment.
     Git(transport::Command),
+    /// Compare configured remotes locally so their URLs stay in the distribution.
     MatchRemotes(PathBuf, Option<crate::git::repository::RequestRepositories>),
+    /// Prepare a patch privately and publish it after the host confirms its checkpoint.
     PatchIndex(PathBuf),
+    /// Verify that no patch publisher still holds the checkout's index lock.
     PatchDrain(Box<CheckoutSource>),
+    /// Inspect, keep, restore or clean up a worktree and its registration.
     Copies(crate::git::worktree::copies::Task),
+    /// Preview, capture, verify or install a workspace transfer.
     Transfer(crate::git::transfer::distribution::Task),
+    /// Verify a checkout or manage the captures used for review and recovery.
     Snapshot(crate::git::turn_snapshot::distribution::Task),
+    /// Copy a setup file or run a setup command in a new worktree.
     Setup(crate::git::worktree::setup::distribution::Task),
+    /// Resolve every link in an existing path.
     RealPath(PathBuf),
+    /// Create a worktree or settle an interrupted creation on the same disk.
     Creation(crate::git::worktree::creation::disk::Task),
+    /// Relay Git's credential prompts to the host during a clone.
     Askpass,
+    /// Manage or watch the distribution's private session workspaces.
     Managed(crate::managed::Task),
+    /// Inspect a clone source or manage its staged destination.
     Clone(crate::clone::storage::Task),
+    /// Summarize or stream uncommitted changes, including untracked files.
     Changes(crate::git::diff::working::Query),
+    /// Check which checkout files can be offered to the editor from Review.
     ReviewFiles(PathBuf, Vec<FilesystemPath>),
+    /// Read a working file or a range of lines from a comparison.
     Document(Box<Document>),
+    /// Stream a working or original picture from a reviewed change.
     Picture(Box<crate::git::diff::document::picture::Query>),
+    /// Check the checkout identity and resolve any paths mentioned in a reply.
     ReplyPaths(
         PathBuf,
         PathBuf,
         bool,
         Option<sidekicks_contracts::transcript::path::TranscriptPathResolveRequest>,
     ),
+    /// Translate a path to Windows after resolving its existing prefix.
     Translate(PathBuf),
+    /// Read the distribution's current Windows drive aliases.
     DriveMounts,
+    /// Return the Windows path and login, rechecking a review target when supplied.
     NativePath(FilesystemPath, Option<Box<ReviewTarget>>),
+    /// List a folder using the distribution's login home for the default location.
     List(MachineFolderListFolderRequest),
+    /// Resolve the project root and identify its checkout when managed by Git.
     Resolve(PathBuf),
+    /// Read the common Git folder if the path is itself a working tree root.
     Repository(PathBuf),
+    /// Find the working tree root containing a folder.
     Tree(PathBuf),
+    /// List the repository's working trees, with links resolved.
     Trees(PathBuf),
+    /// Check for a Git entry even if it is unreadable or a dangling link.
     GitEntry(PathBuf),
+    /// Check that a directory can be opened for listing.
     Check(PathBuf),
+    /// Compute the canonical comparison key for a folder.
     Key(PathBuf),
+    /// Identify an entry without following its final symbolic link.
     Kind(PathBuf),
+    /// Check whether a worktree's private Git record prevents automatic cleanup.
     RecordBusy(PathBuf),
+    /// Verify that the selected execution folder belongs to the attached mount.
     Admit {
+        /// The mount root or its selected child for a received plain workspace.
         anchor: PathBuf,
+        /// Whether to check Git worktrees or admit only the anchor itself.
         vcs_type: VcsType,
+        /// The selected folder, defaulting to the anchor.
         directory: Option<PathBuf>,
+        /// Additional roots the daemon created for this mount.
         provenance_roots: Vec<PathBuf>,
     },
 }
@@ -115,13 +153,20 @@ pub async fn serve(
         Work::Creation(task) => {
             crate::git::worktree::creation::disk::serve(git, task, stream).await
         }
-        Work::Copies(task) => crate::git::worktree::copies::serve(git, task, stream).await,
+        Work::Copies(task) => {
+            Box::pin(crate::git::worktree::copies::serve(git, task, stream)).await
+        }
         Work::Setup(task) => {
             crate::git::worktree::setup::distribution::serve(git.spawner(), task, stream).await
         }
-        Work::Transfer(task) => crate::git::transfer::distribution::serve(git, task, stream).await,
+        Work::Transfer(task) => {
+            Box::pin(crate::git::transfer::distribution::serve(git, task, stream)).await
+        }
         Work::Snapshot(task) => {
-            crate::git::turn_snapshot::distribution::serve(git, task, stream).await
+            Box::pin(crate::git::turn_snapshot::distribution::serve(
+                git, task, stream,
+            ))
+            .await
         }
         Work::RealPath(path) => {
             require_absolute(&path)?;
@@ -262,6 +307,7 @@ pub async fn serve(
     }
 }
 
+/// Reject a relative path before it can resolve against the helper's working directory.
 pub(crate) fn require_absolute(path: &Path) -> io::Result<()> {
     if path.is_absolute() {
         Ok(())
@@ -273,6 +319,7 @@ pub(crate) fn require_absolute(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Return the guest's result or refusal, mapping transport failures to filesystem refusals.
 pub(crate) async fn repository<T: DeserializeOwned>(
     git: &GitRunner,
     place: &WslPlace,
@@ -283,6 +330,7 @@ pub(crate) async fn repository<T: DeserializeOwned>(
         .map_err(|error| refusal_of_filesystem_failure(&error))?
 }
 
+/// Resolve the registered spelling of a WSL 2 distribution. Refuse a failed lookup or WSL 1.
 pub(crate) async fn distribution(
     spawner: &Spawner,
     requested: &WslPlace,
@@ -348,7 +396,7 @@ pub fn placed_path(path: &Path) -> Result<PlacedPath, RepoRefusal> {
         (text.to_owned(), None)
     };
     Ok(PlacedPath {
-        path: FilesystemPath::new(value).map_err(|_| invalid_path())?,
+        path: FilesystemPath::new(value).map_err(invalid_path_text)?,
         place,
     })
 }
@@ -397,11 +445,19 @@ pub async fn locate(
             Ok((path, Some(Place::Wsl(place))))
         }
         None if PathRules::Windows.names_complete_location(&windows) => {
-            let drive = FilesystemPath::new(windows).map_err(|_| invalid_path())?;
+            let drive = FilesystemPath::new(windows).map_err(invalid_path_text)?;
             Ok((drive, native_place()))
         }
         _ => Err(invalid_path()),
     }
+}
+
+fn invalid_path_text(error: TextError) -> RepoRefusal {
+    tracing::debug!(
+        error = &error as &(dyn std::error::Error + 'static),
+        "workspace path cannot be represented on the wire"
+    );
+    invalid_path()
 }
 
 fn invalid_path() -> RepoRefusal {
