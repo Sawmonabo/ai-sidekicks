@@ -209,9 +209,11 @@ export class ComposerStaging {
   public transferTo(destination: ComposerStaging, includeRefusals = true): void {
     if (this.#covering !== undefined) {
       // A clone can finish during a cover. Its composer must not start copying the original.
+      const previous = destination.#latestPick;
       destination.#covering = this.#covering;
       void this.#covering.then(() => {
         destination.#covering = undefined;
+        if (destination.#latestPick !== previous) this.#latestPick = undefined;
         this.transferTo(destination, includeRefusals);
       });
       return;
@@ -294,16 +296,12 @@ export class ComposerStaging {
    * their causes. The refusal lines and the count an earlier pick left give way.
    */
   public stage(files: readonly OfferedFile[], unoffered: readonly UnofferedFile[] = []): void {
-    if (this.#discarded) {
-      return;
-    }
+    if (this.#discarded) return;
     if (this.#destination !== undefined) {
       this.#destination.stage(files, unoffered);
       return;
     }
-    if (files.length === 0 && unoffered.length === 0) {
-      return;
-    }
+    if (files.length === 0 && unoffered.length === 0) return;
     const offerRefusals = unoffered.map((file) => ({
       clientStagingId: this.#newStagingId(),
       name: file.name,
@@ -340,10 +338,13 @@ export class ComposerStaging {
   /** Transfer the picks to the pressed row. No completion can write them to the next line. */
   public takePending(): readonly PendingCopy[] {
     const { pending } = this.#snapshot;
-    if (pending.length > 0) {
-      this.#publish({ ...this.#snapshot, pending: [] });
-    }
+    if (pending.length > 0) this.#publish({ ...this.#snapshot, pending: [] });
     return pending;
+  }
+
+  /** Follow files taken by Send in case the row returns to the draft. */
+  public settledOnRow(id: string, parts: readonly CopyResult[]): void {
+    this.#latestPick?.settled(id, parts.map(rowFile));
   }
 
   /** Put picked files back ahead of later picks, copying when a session is available. */
@@ -443,9 +444,7 @@ export class ComposerStaging {
   /** Start just the copies that do not already have an outstanding request. */
   public copy(files: readonly PendingCopy[]): readonly PendingCopy[] {
     const missing = files.filter((file) => file.copy === undefined);
-    if (this.#calls === undefined || missing.length === 0) {
-      return files;
-    }
+    if (this.#calls === undefined || missing.length === 0) return files;
     const controllers = new Map(missing.map((file) => [file, new AbortController()]));
     const results = this.#add(this.#calls, controllers);
     return files.map((file) =>
@@ -539,9 +538,7 @@ export class ComposerStaging {
       refusals,
       pickerRefusal: undefined,
     });
-    if (picks.length === 0) {
-      return;
-    }
+    if (picks.length === 0) return;
     void Promise.all(
       picks.map(
         (pick) =>
@@ -785,6 +782,11 @@ export class ComposerStaging {
     this.#snapshot = { ...snapshot, pickCount: undefined };
     this.#changes.emit();
   }
+}
+
+/** What a pressed row keeps through a retry or an edit. */
+export function rowFile(part: CopyResult): SessionAttachmentSummary | PendingCopy {
+  return part.status === "staged" ? part.file : part.retry;
 }
 
 /**

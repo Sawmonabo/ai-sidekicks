@@ -29,11 +29,18 @@ export class LatestPick {
     this.#prepared.delete(id);
   }
 
-  /** A resource can return several parts, each with its own outcome. */
-  public settled(id: string, files: readonly { artifactId: ArtifactId }[], offered: number): void {
+  /** A failed part on a pressed row still belongs to its retry, even under a new ID. */
+  public settled(
+    id: string,
+    parts: readonly ({ artifactId: ArtifactId } | PickedFile)[],
+    offered = parts.length,
+  ): void {
     if (!this.#prepared.delete(id)) return;
-    for (const file of files) this.#settled.add(file.artifactId);
-    this.#refused += offered - files.length;
+    for (const part of parts) {
+      if ("artifactId" in part) this.#settled.add(part.artifactId);
+      else this.#prepared.set(part.clientStagingId, false);
+    }
+    this.#refused += offered - parts.length;
   }
 
   /** Follow an already copied image through a cover, in either reply order. */

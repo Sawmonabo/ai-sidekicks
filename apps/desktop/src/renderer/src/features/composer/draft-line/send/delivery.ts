@@ -25,6 +25,7 @@ import {
 import { selectTranscript } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import {
+  rowFile,
   stagingRefusalWords,
   type ComposerStaging,
   type PendingCopy,
@@ -127,7 +128,9 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
               if (copy === undefined) {
                 throw new Error("The session could not copy the file");
               }
-              return await copy;
+              const parts = await copy;
+              staging?.settledOnRow(file.clientStagingId, parts);
+              return parts;
             }),
           )
         ).flat();
@@ -148,9 +151,7 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
           };
         }
         if (failures.length > 0) {
-          const retries = settled.map((part) =>
-            part.status === "staged" ? part.file : part.retry,
-          );
+          const retries = settled.map(rowFile);
           const chips = (isCopying: boolean): SentFile[] => [
             ...taken.files.map(stagedChip),
             ...retries.map((file) =>
