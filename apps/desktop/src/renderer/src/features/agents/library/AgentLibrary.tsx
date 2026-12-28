@@ -5,6 +5,7 @@ import type {
   AgentDefinitionListEntry,
 } from "@ai-sidekicks/contracts/agent/definition";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
+import { catalogOpener, handleCatalogKey } from "#renderer/components/CatalogList/keys.js";
 import { CatalogList } from "#renderer/components/CatalogList/CatalogList.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -12,7 +13,7 @@ import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.
 import { useDestinationKeys } from "#renderer/store/window/hooks/useDestinationKeys.js";
 import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
-import { isEditableTarget } from "#renderer/lib/editable-target.js";
+import { isPlainEscape } from "#renderer/lib/editable-target.js";
 import { formatCount, quantity } from "#renderer/lib/wire/figures.js";
 import { useFolderPicker } from "#renderer/services/daemon/hooks/useFolderPicker.js";
 import { folderPathInput } from "#renderer/services/daemon/folder.js";
@@ -118,8 +119,7 @@ export function AgentLibrary(props: {
   useLayoutEffect(() => {
     if (props.returnTo === undefined || list === undefined) return;
     const index = live.findIndex((entry) => entry.definitionId === props.returnTo);
-    const target =
-      grid.current?.children[index]?.querySelector<HTMLButtonElement>("[data-open-agent]");
+    const target = catalogOpener(grid.current, index);
     if (target) {
       target.focus();
       props.onFocused();
@@ -130,62 +130,13 @@ export function AgentLibrary(props: {
     setAnchor(undefined);
   }
   useDestinationKeys(frameStore, (event) => {
-    if (event.ctrlKey || event.metaKey || event.shiftKey || busy) return;
-    if (event.key === "Escape" && selection !== undefined) {
+    if (busy) return;
+    if (isPlainEscape(event) && selection !== undefined) {
       event.preventDefault();
       leaveSelection();
       return;
     }
-    if (event.key === "/" && !isEditableTarget(event.target)) {
-      event.preventDefault();
-      search.current?.select();
-      return;
-    }
-    if (event.key !== "Home" && event.key !== "End" && !event.key.startsWith("Arrow")) return;
-    const rows = grid.current?.children;
-    if (!rows?.length) return;
-    const opener = (index: number) =>
-      rows[index]?.querySelector<HTMLButtonElement>("[data-open-agent]");
-    const fromSearch = event.target === search.current;
-    if (
-      fromSearch
-        ? event.key !== "ArrowUp" && event.key !== "ArrowDown"
-        : event.target !== opener(activeIndex)
-    )
-      return;
-    let next: number;
-    switch (event.key) {
-      case "Home":
-        next = 0;
-        break;
-      case "End":
-        next = rows.length - 1;
-        break;
-      case "ArrowUp":
-      case "ArrowDown": {
-        const up = event.key === "ArrowUp";
-        if (fromSearch) {
-          next = up ? rows.length - 1 : 0;
-          break;
-        }
-        const top = rows[0]?.getBoundingClientRect().top;
-        let columns = 1;
-        while (columns < rows.length && rows[columns]?.getBoundingClientRect().top === top)
-          columns++;
-        next = activeIndex + (up ? -columns : columns);
-        break;
-      }
-      case "ArrowLeft":
-        next = activeIndex - 1;
-        break;
-      case "ArrowRight":
-        next = activeIndex + 1;
-        break;
-      default:
-        return;
-    }
-    event.preventDefault();
-    opener(Math.min(rows.length - 1, Math.max(0, next)))?.focus();
+    handleCatalogKey(event, search.current, grid.current, activeIndex);
   });
 
   async function transfer(ids?: readonly AgentDefinitionId[]): Promise<void> {

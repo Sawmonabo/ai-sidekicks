@@ -99,7 +99,7 @@ export function AgentCard(props: {
             )}
             <button
               type="button"
-              data-open-agent={entry.definitionId}
+              data-catalog-open=""
               className="meridian-agent-card-open"
               tabIndex={props.active ? 0 : -1}
               aria-pressed={props.selected}

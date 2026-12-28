@@ -4,6 +4,7 @@ import type { SkillListEntry, SkillProviderAvailability } from "@ai-sidekicks/co
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
+import { handleCatalogKey } from "#renderer/components/CatalogList/keys.js";
 import { CatalogList } from "#renderer/components/CatalogList/CatalogList.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
@@ -15,7 +16,6 @@ import { lastPathSegment } from "#renderer/lib/path-segment.js";
 import { REFRESH_DEBOUNCE_MS } from "#renderer/lib/reads/refresh/caps.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
-import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { quantity } from "#renderer/lib/wire/figures.js";
 import { skillRoute } from "#renderer/routing/readers.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
@@ -74,26 +74,7 @@ export function SkillLibrary(props: {
   const live = matches.filter(({ skill }) => !skill.orphaned);
   const gone = matches.filter(({ skill }) => skill.orphaned);
   useDestinationKeys(frameStore, (event) => {
-    if (event.ctrlKey || event.metaKey || event.shiftKey) return;
-    if (event.key === "/" && !isEditableTarget(event.target)) {
-      event.preventDefault();
-      search.current?.select();
-      return;
-    }
-    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
-    const choices = rows.current?.querySelectorAll<HTMLButtonElement>("[data-open-skill]");
-    if (choices === undefined || choices.length === 0) return;
-    const index = [...choices].findIndex((choice) => choice === event.target);
-    if (index === -1 && event.target !== search.current) return;
-    event.preventDefault();
-    const step = event.key === "ArrowDown" ? 1 : -1;
-    const next =
-      index === -1
-        ? step === 1
-          ? 0
-          : choices.length - 1
-        : Math.max(0, Math.min(index + step, choices.length - 1));
-    choices[next]?.focus();
+    handleCatalogKey(event, search.current, rows.current);
   });
   return (
     <CatalogList
@@ -249,7 +230,12 @@ function SkillRow({
     <li ref={watch} className="meridian-skills-row">
       <SkillIcon icon={skill.icon} />
       <div className="meridian-skills-stack">
-        <button type="button" className="meridian-skills-open" data-open-skill="" onClick={onOpen}>
+        <button
+          type="button"
+          className="meridian-skills-open"
+          data-catalog-open=""
+          onClick={onOpen}
+        >
           <span className="meridian-skills-inline">
             <code>{folderName}</code>
             <span className="meridian-skills-origin">{origin}</span>
