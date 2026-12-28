@@ -82,10 +82,11 @@ impl Snapshots {
         let units = bytes.div_ceil(INDEX_UNIT);
         let current = held.as_ref().map_or(0, OwnedSemaphorePermit::num_permits);
         if units > current {
-            let amount = u32::try_from(units - current).map_err(|_| io::ErrorKind::StorageFull)?;
+            let amount = u32::try_from(units - current)
+                .map_err(|error| io::Error::new(io::ErrorKind::StorageFull, error))?;
             let permits = Arc::clone(budget)
                 .try_acquire_many_owned(amount)
-                .map_err(|_| io::ErrorKind::StorageFull)?;
+                .map_err(|error| io::Error::new(io::ErrorKind::StorageFull, error))?;
             reserve(held, permits);
         }
         Ok(())
@@ -111,8 +112,7 @@ impl Snapshots {
     pub(super) fn take(&self, key: &ProjectFileGapTag) -> Slot {
         lock(&self.entries)
             .pop(key)
-            .map(|(_, slot)| slot)
-            .unwrap_or_default()
+            .map_or_default(|(_, slot)| slot)
     }
 
     pub(super) fn retain(self: &Arc<Self>, key: ProjectFileGapTag, slot: Slot) {
@@ -323,7 +323,7 @@ impl Index {
                 let boundary = |at: u64| {
                     let mut pos = usize::try_from(at - left).expect("one piece fits");
                     while pos > 0 && bytes.get(pos).is_some_and(|byte| byte & 0xc0 == 0x80) {
-                        pos -= 1
+                        pos -= 1;
                     }
                     pos
                 };

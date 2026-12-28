@@ -58,9 +58,10 @@ impl Picture {
             let work = Request(Work::Picture(Box::new(query)));
             let mut stream = wsl::open(git.spawner(), distribution, &work).await?;
             let bound = GIT_COMMAND_TIMEOUT + wsl::CALL_DEADLINE;
-            timeout(bound, GitSpool::receive(git, &mut stream))
-                .await
-                .map_err(|_| GitError::TimedOut { timeout: bound })??
+            let Ok(received) = timeout(bound, GitSpool::receive(git, &mut stream)).await else {
+                return Err(GitError::TimedOut { timeout: bound }.into());
+            };
+            received?
         } else {
             query.local(git, data).await?
         };
@@ -139,6 +140,7 @@ impl io::Seek for PictureReader {
     }
 }
 
+/// Read a selected picture from Git. Fail on a read error, an empty blob or a mismatched id.
 pub(crate) async fn read_blob(
     git: &GitRunner,
     place: Option<&Place>,
@@ -163,13 +165,17 @@ async fn digest<D: Digest>(stored: &GitStorage) -> io::Result<String> {
     Ok(base16ct::lower::encode_string(&hash.finalize()))
 }
 
+/// The picture source selected by the service for a read inside WSL.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Query {
+    /// A checkout path checked against the original file offer on every read.
     Working(PathBuf, FilesystemPath, ReviewFileOffer),
+    /// A blob from the captured contents of a plain folder.
     Original(PathBuf, PlainCapture, GitObjectId),
 }
 
 impl Query {
+    /// Send the selected bytes to the host. Fail on stale files, read errors or transfer timeout.
     pub(crate) async fn serve(self, git: &GitRunner, mut stream: WslStream) -> io::Result<()> {
         let data = wsl::guest_folders(git.spawner())?;
         let spool = self

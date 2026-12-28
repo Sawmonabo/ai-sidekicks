@@ -219,6 +219,6 @@ pub(super) fn checkout_entry(root: &Path, path: &Path) -> io::Result<CheckoutEnt
             Err(error) if is_missing_entry(&error) => Ok(CheckoutEntry::Unavailable),
             Err(error) => Err(error),
         },
-        _ => Ok(CheckoutEntry::Unavailable),
+        CheckoutEntry::File(_) | CheckoutEntry::Unavailable => Ok(CheckoutEntry::Unavailable),
     }
 }

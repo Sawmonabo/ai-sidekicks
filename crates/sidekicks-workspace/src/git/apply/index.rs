@@ -189,6 +189,8 @@ impl Index {
     }
 }
 
+/// Confirm that publication has released the checkout's index lock before recovery.
+/// Fail if the checkout changed, work was cancelled or the lock cannot be taken and released.
 pub(crate) async fn drained(
     git: &GitRunner,
     source: &CheckoutSource,

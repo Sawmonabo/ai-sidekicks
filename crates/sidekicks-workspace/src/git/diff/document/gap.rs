@@ -149,11 +149,13 @@ async fn page(
                 |bytes| index.push(bytes, &git.snapshots),
             )
             .await?;
-        slot.set(Snapshot {
+        let snapshot = Snapshot {
             index: index.finish(),
             spool: Some(spool),
-        })
-        .map_err(|_| DiffError::Incomplete)?;
+        };
+        if slot.set(snapshot).is_err() {
+            return Err(DiffError::Incomplete);
+        }
     }
     let spool = slot
         .get()
@@ -220,8 +222,9 @@ fn read_working(
             // conversion could reproduce its Git contents. Do not run it.
             return Ok(ProjectFileReadResponse::Unavailable {});
         };
-        slot.set(Snapshot { index, spool: None })
-            .map_err(|_| io::ErrorKind::InvalidData)?;
+        if slot.set(Snapshot { index, spool: None }).is_err() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
     }
     let snapshot = slot.get().ok_or(io::ErrorKind::InvalidData)?;
     if snapshot.spool.is_some() {

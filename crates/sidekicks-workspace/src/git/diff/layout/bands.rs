@@ -71,7 +71,7 @@ impl Band {
             && (!block.hunk || self.kind == Kind::Whole)
     }
 
-    fn append(&mut self, unit: Unit) {
+    fn append(&mut self, unit: &Unit) {
         let block = unit.block;
         if block.hunk && self.count > 0 {
             self.hunks += 1;
@@ -118,7 +118,7 @@ struct Groups {
 }
 
 impl Groups {
-    async fn push(&mut self, unit: Unit, last: bool) -> Result<(), DiffError> {
+    async fn push(&mut self, unit: &Unit, last: bool) -> Result<(), DiffError> {
         let block = unit.block;
         let kind = if block.hunk && last && block.column.is_none() {
             Kind::Whole
@@ -130,7 +130,7 @@ impl Groups {
             Kind::Mixed
         };
         if let Some(current) = &mut self.current
-            && current.accepts(&unit, &kind)
+            && current.accepts(unit, &kind)
         {
             current.append(unit);
             return Ok(());
@@ -213,11 +213,11 @@ impl LayoutIndex {
                 count: 1,
             }) {
                 let last = block.hunk || previous.block.file != block.file;
-                groups.push(previous, last).await?;
+                groups.push(&previous, last).await?;
             }
         }
         if let Some(unit) = pending {
-            groups.push(unit, true).await?;
+            groups.push(&unit, true).await?;
         }
         groups.flush().await?;
         groups.through(files).await?;

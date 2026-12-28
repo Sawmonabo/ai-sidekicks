@@ -14,6 +14,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use super::catalog::index_word;
 use super::document::{Snapshots, note_excerpt};
 use super::{DiffError, Patch};
 use crate::git::process::{GitSpool, GitStorage};
@@ -357,10 +358,13 @@ impl Layout {
             let text = std::str::from_utf8(part)?;
             let (start, count) = text.split_once(',').unwrap_or((text, "1"));
             let integer = |value: &str| {
-                value
-                    .parse::<u32>()
-                    .map(|v| v as usize)
-                    .map_err(|_| DiffError::Incomplete)
+                value.parse::<u32>().map(|v| v as usize).map_err(|error| {
+                    tracing::debug!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "invalid line number or count in a Git hunk header"
+                    );
+                    DiffError::Incomplete
+                })
             };
             let count = integer(count)?;
             // In an empty range the header names the line before the cursor.
@@ -460,9 +464,9 @@ impl Layout {
                     &mut self.added
                 };
                 if let Some(last) = pending {
-                    last.extend(&block)
+                    last.extend(&block);
                 } else {
-                    *pending = Some(block)
+                    *pending = Some(block);
                 }
             }
         }
@@ -574,7 +578,9 @@ impl LayoutIndex {
         self.disk
             .bytes(start * WIDTH..end * WIDTH)
             .await?
-            .chunks_exact(WIDTH)
+            .as_chunks::<WIDTH>()
+            .0
+            .iter()
             .map(Block::decode)
             .collect()
     }
@@ -669,12 +675,11 @@ impl Block {
         .map(|value| (value as u64).to_be_bytes())
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self, DiffError> {
-        let mut words = bytes.chunks_exact(8);
+    fn decode(bytes: &[u8; WIDTH]) -> Result<Self, DiffError> {
+        let mut words = bytes.as_chunks::<8>().0.iter();
         let mut next = || {
-            let bytes = words.next().ok_or(DiffError::Incomplete)?;
-            let value = u64::from_be_bytes(bytes.try_into().expect("one complete index word"));
-            usize::try_from(value).map_err(|_| DiffError::Incomplete)
+            let word = words.next().ok_or(DiffError::Incomplete)?;
+            index_word(word)
         };
         let file = next()?;
         let offset = next()?;

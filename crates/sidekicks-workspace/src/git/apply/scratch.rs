@@ -172,7 +172,7 @@ pub(super) async fn merge(
         let keep = originals.contains_key(target)
             && sources
                 .get(target)
-                .is_none_or(|from| originals.get(from).is_some_and(|file| file.is_some()));
+                .is_none_or(|from| originals.get(from).is_some_and(Option::is_some));
         if !keep {
             skipped.insert(target.clone());
         }
@@ -270,7 +270,7 @@ pub(super) async fn merge(
         sources,
     };
     let (publication, changes, skipped) =
-        tokio::task::spawn_blocking(move || publication.plan(targets, skipped, after))
+        tokio::task::spawn_blocking(move || publication.plan(&targets, skipped, &after))
             .await
             .map_err(io::Error::other)??;
     if changes.is_empty() {
@@ -341,7 +341,7 @@ impl Scratch<'_> {
         root: &Path,
         names: &BTreeSet<FilesystemPath>,
     ) -> Result<BTreeSet<FilesystemPath>, PatchError> {
-        let input = join_nul_terminated_listing(names.iter().map(|path| path.as_str()));
+        let input = join_nul_terminated_listing(names.iter().map(FilesystemPath::as_str));
         let live = self
             .git
             .run(

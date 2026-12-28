@@ -532,7 +532,7 @@ pub(super) async fn working_blobs<'a>(
                 _ => input.push(byte),
             }
         }
-        input.extend([b'"', b'\n']);
+        input.extend_from_slice(b"\"\n");
     }
     if input.is_empty() {
         return Ok(Vec::new());

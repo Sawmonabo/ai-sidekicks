@@ -119,11 +119,13 @@ async fn check_paths(
     if let Some(distribution) = distribution_place(place) {
         let passive = matches!(
             request,
-            Some(TranscriptPathResolveRequest::Paths { literal: None, .. })
-                | Some(TranscriptPathResolveRequest::Artifact {
-                    action: SavedPathAction::Offer | SavedPathAction::Presence,
-                    ..
-                })
+            Some(
+                TranscriptPathResolveRequest::Paths { literal: None, .. }
+                    | TranscriptPathResolveRequest::Artifact {
+                        action: SavedPathAction::Offer | SavedPathAction::Presence,
+                        ..
+                    }
+            )
         );
         let work = Request(Work::ReplyPaths(
             root.to_owned(),
@@ -414,9 +416,12 @@ fn checkout_identity(root: &Path, folder: &Path) -> io::Result<Sha256Hex> {
             .comparable_components(path)
             .into_iter()
             .collect();
-        let text = name.into_os_string().into_string().map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "The folder name is not UTF-8")
-        })?;
+        let Ok(text) = name.into_os_string().into_string() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The folder name is not UTF-8",
+            ));
+        };
         let created = creation_time(&entry.metadata);
         Ok((text, entry.identity.to_string(), created))
     };
@@ -536,7 +541,7 @@ fn checked_file(
         }
         Err(error) if unavailable(&error) => return Ok(None),
         Err(error) => return Err(error),
-    };
+    }
     let relative = path
         .strip_prefix(root)
         .expect("the checked file is in the checkout");

@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use super::index::{Index, LiveIndex};
 use super::{PatchChange, PatchError, PatchFile};
 use crate::git::turn_snapshot::capture::LARGE_FILE_BYTES;
+use crate::git::turn_snapshot::command_capture::TreeEntry;
 use crate::git::turn_snapshot::folder_work::OwnerFolderWork;
 use crate::git::turn_snapshot::source::CheckoutSource;
 use crate::trust_envelope::checkout_path;
@@ -103,9 +104,9 @@ pub(super) async fn originals(
 impl Publication {
     pub(super) fn plan(
         self,
-        targets: BTreeSet<FilesystemPath>,
+        targets: &BTreeSet<FilesystemPath>,
         mut skipped: BTreeSet<FilesystemPath>,
-        index: Index,
+        index: &Index,
     ) -> Result<(Self, Vec<PatchChange>, BTreeSet<FilesystemPath>), PatchError> {
         let mut changes = Vec::new();
         for name in targets
@@ -122,7 +123,7 @@ impl Publication {
             ) {
                 (None, Ok(None)) if !conflict && before.is_some() => None,
                 (entry, Ok(Some(file)))
-                    if conflict || entry.is_some_and(|entry| entry.is_regular_file()) =>
+                    if conflict || entry.is_some_and(TreeEntry::is_regular_file) =>
                 {
                     // Copy sources were only read. Never schedule a replacement there.
                     if !targets.contains(name) {
@@ -209,7 +210,7 @@ impl Publication {
                         let snapshot = FileSnapshot::read_isolated(
                             &held,
                             &root.join(&relative),
-                            LARGE_FILE_BYTES as usize,
+                            usize::try_from(LARGE_FILE_BYTES).map_err(io::Error::other)?,
                         )?
                         .ok_or(io::ErrorKind::NotFound)?;
                         if file_facts_of(snapshot.file())? != facts
@@ -305,10 +306,7 @@ impl Publication {
             let mut missed = BTreeSet::new();
             let mut published = BTreeMap::new();
             for change in changes {
-                let targets = outgoing
-                    .get(&change.name)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
+                let targets = outgoing.get(&change.name).map_or_default(Vec::as_slice);
                 if !allowed()
                     || targets.iter().any(|target| missed.contains(*target))
                     || !self.write(&change, &published, targets, || {
@@ -324,7 +322,7 @@ impl Publication {
             lock.release()?;
             Ok::<_, io::Error>(missed)
         });
-        let (_, missed) = tokio::try_join!(consent, async { publish.await? })?;
+        let ((), missed) = tokio::try_join!(consent, async { publish.await? })?;
         Ok(missed)
     }
 

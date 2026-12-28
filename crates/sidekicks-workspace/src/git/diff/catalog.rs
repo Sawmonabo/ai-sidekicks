@@ -121,11 +121,11 @@ impl BandCatalog {
             .filter(|end| *end <= self.offsets.len() / width)
             .ok_or(DiffError::Incomplete)?;
         let bytes = self.offsets.bytes(start * width..end * width).await?;
-        let mut first = offset(&bytes)?;
+        let mut first = index_word(&bytes)?;
         bytes[width..]
             .chunks_exact(width)
             .map(|bytes| {
-                let last = offset(bytes)?;
+                let last = index_word(bytes)?;
                 if last < first || last > self.bands.count() {
                     return Err(DiffError::Incomplete);
                 }
@@ -501,11 +501,11 @@ impl<T: DeserializeOwned> Catalog<T> {
             .offsets
             .bytes(start * INDEX_BYTES..end * INDEX_BYTES + 8)
             .await?;
-        let first = offset(&bytes)?;
+        let first = index_word(&bytes)?;
         let mut ranges = Vec::new();
         let mut previous = 0;
-        for entry in bytes[8..].chunks_exact(INDEX_BYTES) {
-            let end = offset(&entry[16..])?
+        for entry in bytes[8..].as_chunks::<INDEX_BYTES>().0 {
+            let end = index_word(&entry[16..])?
                 .checked_sub(first)
                 .ok_or(DiffError::Incomplete)?;
             if end <= previous || end - previous > PAGE_MAX_BYTES - 2 {
@@ -540,7 +540,7 @@ impl<T: DeserializeOwned> Catalog<T> {
         }
         let start = file * INDEX_BYTES + 8;
         let bytes = self.offsets.bytes(start..start + 16).await?;
-        let span = offset(&bytes)?..offset(&bytes[8..])?;
+        let span = index_word(&bytes)?..index_word(&bytes[8..])?;
         if span.is_empty() || span.end > storage.len() {
             return Err(DiffError::Incomplete);
         }
@@ -548,7 +548,14 @@ impl<T: DeserializeOwned> Catalog<T> {
     }
 }
 
-fn offset(bytes: &[u8]) -> Result<usize, DiffError> {
-    let word = bytes[..8].try_into().expect("one complete disk offset");
-    usize::try_from(u64::from_be_bytes(word)).map_err(|_| DiffError::Incomplete)
+/// Read one big-endian index value. Reject a short word or a value too large for this host.
+pub(super) fn index_word(bytes: &[u8]) -> Result<usize, DiffError> {
+    let word = bytes.first_chunk().ok_or(DiffError::Incomplete)?;
+    usize::try_from(u64::from_be_bytes(*word)).map_err(|error| {
+        tracing::debug!(
+            error = &error as &(dyn std::error::Error + 'static),
+            "a diff index value exceeds the host's address range"
+        );
+        DiffError::Incomplete
+    })
 }
