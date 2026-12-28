@@ -73,6 +73,7 @@ CREATE TABLE device_notification_settings (
   trusted_by_statement  TEXT NOT NULL,
   settings              TEXT NOT NULL,
   after_version         INTEGER NOT NULL,
+  web_after_moment      TEXT,
   PRIMARY KEY (relay_origin, user_id, device_id),
   FOREIGN KEY (relay_origin, user_id, trusted_by_statement)
     REFERENCES trust_statements(relay_origin, user_id, statement_hash) ON DELETE CASCADE

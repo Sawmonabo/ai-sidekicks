@@ -134,7 +134,7 @@ class LiveBanners {
             kind: banner.kind,
             at: item.createdAt,
           },
-          banner.decision,
+          { decision: banner.decision, version: deviceVersion },
         );
       }
     }

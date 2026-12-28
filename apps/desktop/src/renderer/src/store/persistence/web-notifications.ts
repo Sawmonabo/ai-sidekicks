@@ -34,9 +34,8 @@ export interface NotificationRecord extends NotificationOwner {
 
 export interface MachineNotifications {
   count: number;
-  countVersion: number;
+  version: number;
   liveVersion: number;
-  active?: { version: number; tags: readonly string[] };
   decisions: Map<string, number>;
 }
 

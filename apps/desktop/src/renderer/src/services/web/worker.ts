@@ -79,14 +79,14 @@ async function receive(event: WorkerEvents["push"]): Promise<void> {
         !record.machines.has(machineId)
       )
         throw new Error("Unlinked machine");
-      await show(registration, record, notice, web.decision);
+      await show(registration, record, notice, web);
       // A browser push must always display. Failure of optional cleanup or the
       // badge API must not cause a second notification.
       await Promise.allSettled([
         closeResolved(registration, record, machineId, web),
         recordDelivery(record, machineId, web.version, notice.waitingCount, {
           tag: notice.collapseId,
-          web,
+          decision: web.decision,
         }),
       ]);
     });

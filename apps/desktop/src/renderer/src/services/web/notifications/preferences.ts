@@ -55,7 +55,7 @@ export async function linkedNotifications(account: WebAccount): Promise<Notifica
                 id,
                 active.machines.get(id) ?? {
                   count: 0,
-                  countVersion: 0,
+                  version: 0,
                   liveVersion: 0,
                   decisions: new Map<string, number>(),
                 },

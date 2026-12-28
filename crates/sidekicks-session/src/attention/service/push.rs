@@ -27,8 +27,8 @@ use crate::attention::retention::ENTRY_SEQUENCE;
 pub(in crate::attention) mod notices;
 mod receipts;
 
-/// Cursor, batch, recipients, current decision, count, active tags and each platform's receipts.
-pub(super) const STATEMENT_CAPACITY: usize = 8;
+/// Cursor, batch, recipients, current decision, count, active tags and iPhone withdrawals.
+pub(super) const STATEMENT_CAPACITY: usize = 7;
 
 /// One device's own keys and the approved notification to seal for it. Never logged.
 pub struct DevicePush {
@@ -190,6 +190,8 @@ impl AttentionService {
              VALUES (@origin, @user, @device, @link, @settings,
                      COALESCE((SELECT version FROM attention_versions WHERE scope_key = ''), 0))
              ON CONFLICT (relay_origin, user_id, device_id) DO UPDATE SET
+               web_after_moment = CASE WHEN trusted_by_statement = excluded.trusted_by_statement
+                                       THEN web_after_moment END,
                trusted_by_statement = excluded.trusted_by_statement,
                settings = excluded.settings, after_version = excluded.after_version",
                 bindings,

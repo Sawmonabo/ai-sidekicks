@@ -71,7 +71,7 @@ export async function show(
   registration: ServiceWorkerRegistration,
   record: NotificationRecord,
   notice: VisibleNotice,
-  decision: number,
+  { decision, version }: Pick<WebPushUpdate, "decision" | "version">,
 ): Promise<void> {
   const {
     sessionId,
@@ -105,14 +105,12 @@ export async function show(
   );
   const data: unknown = current?.data;
   const shown = isWireRecord(data) ? data["decision"] : undefined;
+  // A delayed push can outlive both its tag's recent history and the card.
+  // Multiple legitimate notifications can share the same machine snapshot.
   const stale =
     (typeof shown === "number" && shown >= decision) ||
     (machine.decisions.get(collapseId) ?? 0) >= decision ||
-    (notice.web && kind !== "notifyStep" && machine.liveVersion >= decision) ||
-    (kind === "waitingOnYou" &&
-      machine.active &&
-      machine.active.version >= decision &&
-      !machine.active.tags.includes(collapseId));
+    (kind !== "notifyStep" && version < machine.version);
   if (stale) {
     if (!notice.web) return;
     // A push must display even when its alert is obsolete. Refresh the newer
@@ -120,8 +118,11 @@ export async function show(
     if (current && typeof shown === "number" && shown >= decision) {
       await registration.showNotification(current.title, { tag: collapseId, data });
     } else {
+      const replace =
+        typeof registration.getNotifications === "function" &&
+        (!current || (typeof shown === "number" && shown < decision));
       await registration.showNotification("A session changed.", {
-        ...(typeof registration.getNotifications === "function" && !current && { tag: collapseId }),
+        ...(replace && { tag: collapseId }),
         data: { ...target, momentId, decision },
       });
     }
@@ -133,8 +134,7 @@ export async function show(
   );
 }
 
-/** Only a full read proves absence. Partial push evidence retires the
- * identified wait alone, never a later use of its tag. */
+/** Only the covered interval proves absence. A later use of a tag survives. */
 export async function closeResolved(
   registration: ServiceWorkerRegistration,
   record: NotificationRecord,
@@ -162,15 +162,15 @@ export async function closeResolved(
     if ("moments" in update) {
       if (typeof moment === "string" && update.moments.get(moment) !== waiting)
         notification.close();
-    } else if (waiting) {
-      const { waits } = update;
-      const resolved =
-        waits.type === "active"
-          ? !waits.collapseIds.some((tag) => tag === notification.tag)
-          : waits.receipts.some(
-              (wait) => wait.collapseId === notification.tag && wait.decision === decision,
-            );
-      if (resolved) notification.close();
+    } else if (waiting && typeof moment === "string") {
+      // Machine-minted moment ids are ASCII, so this matches SQLite's binary order.
+      const { after, through, collapseIds } = update.waits;
+      if (
+        (after === undefined || moment > after) &&
+        (through === undefined || moment <= through) &&
+        !collapseIds.some((tag) => tag === notification.tag)
+      )
+        notification.close();
     }
   }
 }
@@ -181,26 +181,19 @@ export async function recordDelivery(
   machineId: MachineId,
   version: number,
   count: number | undefined,
-  push?: { tag: string; web: WebPushUpdate },
+  push?: { tag: string; decision: number },
 ): Promise<void> {
   const record = await notificationRecord((record) => {
     if (!ownedBy(record, owner) || record.recipient.publicKey !== owner.recipient.publicKey)
       return record;
     const machine = record.machines.get(machineId);
     if (!machine) return record;
-    if (version >= machine.countVersion) {
+    if (version >= machine.version) {
       if (count !== undefined) machine.count = count;
-      machine.countVersion = version;
+      machine.version = version;
     }
     if (push) {
-      const { decision, waits } = push.web;
-      remember(machine, push.tag, decision);
-      if (waits.type === "active") {
-        if (!machine.active || version > machine.active.version)
-          machine.active = { version, tags: waits.collapseIds };
-      } else {
-        for (const wait of waits.receipts) remember(machine, wait.collapseId, wait.decision);
-      }
+      remember(machine, push.tag, push.decision);
     } else {
       machine.liveVersion = Math.max(version, machine.liveVersion);
     }
