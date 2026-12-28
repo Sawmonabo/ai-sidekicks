@@ -237,6 +237,7 @@ function CommandPicker(
         mention={{ draftKey, start: mention.start, pendingEntries: mentions.pendingEntries }}
         onPick={(entry) => {
           if (entry.source !== "argument") return;
+          if (entry.sessionId !== undefined && !mentions.sessionsAreCurrent()) return;
           const before = text.slice(0, mention.start) + entry.text + " ";
           const value = before + text.slice(mention.end);
           if (!insert(value)) return;

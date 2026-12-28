@@ -104,10 +104,9 @@ export class ComposerSendRouter {
     | ComposerRefusedResolution
     | { outcome: "queue"; request: Omit<AgentQueueItemCreateRequest, "sessionId"> } {
     const directory = body.includes("@") ? this.#calls.directory?.() : undefined;
-    if (
-      ((body.startsWith("@") && !opensWithFile(body)) || extras.recipients?.length) &&
-      directory?.status !== "served"
-    ) {
+    const canAddress =
+      extras.replacesQueueItemId === undefined && /^@\S/u.test(body) && !opensWithFile(body);
+    if (canAddress && directory?.status !== "served") {
       return {
         outcome: "refused",
         refusal: composerRefusal(
@@ -122,7 +121,7 @@ export class ComposerSendRouter {
     const addresses = addressMessage(
       body,
       directory ? sessionMentions(directory, sessionId) : [],
-      extras.replacesQueueItemId === undefined,
+      canAddress,
       extras,
     );
     if (addresses === "ambiguous" || addresses === "stale") {

@@ -67,8 +67,15 @@ export async function readSendReceipts(
 
 /** The send call over the daemon; a refused send rejects with the daemon's refusal. */
 export function sendCallsOver(bridge: PlatformBridge): ComposerSendCalls {
+  const feed = sessionDirectoryFeedFor(bridge);
   return {
-    directory: () => sessionDirectoryFeeds.stateOf(sessionDirectoryFeedFor(bridge)),
+    directory: () => {
+      const directory = sessionDirectoryFeeds.stateOf(feed);
+      // A reconnect can leave the last complete list on screen while its replacement loads.
+      return directory.status === "served" && !sessionDirectoryFeeds.isCurrent(feed, directory)
+        ? { status: "reading" }
+        : directory;
+    },
     queueCreate: async (request) =>
       unwrapDaemonReply(await callDaemon(bridge, "agent.queueItem.create", request)),
   };

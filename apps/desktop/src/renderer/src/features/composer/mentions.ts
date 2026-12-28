@@ -7,7 +7,6 @@ import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
 import {
   matchesMention,
   matchedMentions,
-  opensWithFile,
   sessionMention,
   type SessionMention as LiveSession,
 } from "#renderer/store/session/mentions.js";
@@ -46,8 +45,7 @@ function openingAddress(
   recipients: readonly SessionMention[],
 ): SessionMention | AddressRefusal | undefined {
   const [pick, other] = recipients;
-  if (!canAddress || !text.startsWith("@") || opensWithFile(text))
-    return pick ? "stale" : undefined;
+  if (!canAddress) return pick ? "stale" : undefined;
   // A pick fixes both the exact spelling and the endpoint, even when longer names also fit.
   if (pick) {
     if (
@@ -93,7 +91,6 @@ function currentMention(pick: SessionMention, live: ReadonlyMap<SessionId, LiveS
 // A pasted title may be longer than a surviving prefix. Check for an unconsumed ID
 // only on the opening line and before another mention.
 function hasUnresolvedAddress(text: string, best: SessionMention | undefined): boolean {
-  if (!/^@\S/u.test(text)) return false;
   const tail = text.slice(best?.text.length ?? 0);
   if (tail.startsWith(" ·")) return true;
   const [opening] = tail.split(/[\r\n]|\s@/u, 1);

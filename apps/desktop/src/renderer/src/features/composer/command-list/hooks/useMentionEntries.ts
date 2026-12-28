@@ -5,8 +5,10 @@ import { structuralKey } from "#renderer/lib/structural-key.js";
 import type { ProjectListState } from "#renderer/store/projects/list.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
+import { sessionDirectoryFeeds } from "#renderer/store/session/directory/feeds.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { heldIdAsWireId, readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
+import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { useSearchResults } from "#renderer/services/daemon/session/hooks/useSearchResults.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import {
@@ -45,7 +47,9 @@ export function useMentionEntries(
     draft === undefined ? undefined : draftFolderKey(draft, drafts),
   );
   if (query === undefined) return undefined;
-  const sessions = filesOnly ? [] : sessionMentions(directory, sender);
+  const feed = sessionDirectoryFeedFor(bridge);
+  const sessionsAreCurrent = () => sessionDirectoryFeeds.isCurrent(feed, directory);
+  const sessions = filesOnly || !sessionsAreCurrent() ? [] : sessionMentions(directory, sender);
   const entries: CommandListEntry[] = sessions
     .filter(({ name }) => query !== "" && name.toLowerCase().includes(query.toLowerCase()))
     .map(({ id, text, activity }) => ({
@@ -75,6 +79,7 @@ export function useMentionEntries(
   if (!search.searching) entries.push(...files);
   return {
     entries,
+    sessionsAreCurrent,
     pendingEntries: search.searching ? files : undefined,
     refusal: search.refusal,
     retry: search.retry,
@@ -108,6 +113,7 @@ function draftFolderKey(projectId: string, drafts: ProjectListState): string {
 
 interface MentionEntries {
   readonly entries: readonly CommandListEntry[];
+  readonly sessionsAreCurrent: () => boolean;
   readonly pendingEntries: readonly CommandListEntry[] | undefined;
   readonly status: string | undefined;
   readonly refusal: ExtendedRefusal | undefined;
