@@ -70,7 +70,7 @@ impl WakeHelper {
         exchange(connect(), WakeRequest::Book(seconds_since_1970(asked_at))).await
     }
 
-    /// Cancel only a wake the helper owns. Fails as [Self::book] does.
+    /// Cancel only a wake the helper owns. Fails as [`Self::book`] does.
     pub async fn cancel(&self, asked_at: SystemTime) -> Result<WakeReply, WakeHelperError> {
         exchange(connect(), WakeRequest::Cancel(seconds_since_1970(asked_at))).await
     }
@@ -147,7 +147,13 @@ async fn inventory() -> Result<Vec<SystemTime>, WakeHelperError> {
     }
     let mut resets = Vec::new();
     for field in fields {
-        let second = field.parse::<u64>().map_err(|_| invalid())?;
+        let second = field.parse::<u64>().map_err(|error| {
+            tracing::debug!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "the wake helper returned an invalid reset time"
+            );
+            invalid()
+        })?;
         resets.push(
             SystemTime::UNIX_EPOCH
                 .checked_add(Duration::from_secs(second))

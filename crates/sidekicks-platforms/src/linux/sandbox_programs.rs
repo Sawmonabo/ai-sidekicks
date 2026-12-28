@@ -32,7 +32,7 @@ fn digest(name: &str) -> io::Result<&'static str> {
         .ok_or_else(|| io::Error::other("missing sandbox program checksum"))
 }
 
-/// Restriction enabled means the administrator's path-specific AppArmor profile is needed.
+/// Restriction enabled means the administrator's path-specific `AppArmor` profile is needed.
 /// An absent switch is normal on kernels without this restriction.
 pub(crate) fn package(program: SandboxProgram) -> io::Result<Option<Package>> {
     let sha256 = digest(program.name())?;

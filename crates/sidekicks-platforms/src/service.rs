@@ -134,6 +134,7 @@ pub struct ScheduledStartup {
 /// launch guard and again against the registration that answers the handshake.
 #[derive(Clone, Debug)]
 pub struct SelectedService {
+    /// The expected registration owner when the scheduler rechecks the selection.
     pub(crate) owner: ServiceOwner,
     program: PathBuf,
     requested: Option<PathBuf>,
@@ -391,7 +392,7 @@ impl ServiceHold {
             });
         }
         #[cfg(not(windows))]
-        let _instance = instance;
+        let _ = instance;
         Ok(Some(Self {
             #[cfg(windows)]
             _mutex: None,
@@ -448,7 +449,7 @@ pub fn service_started(instance: &DaemonInstance) -> io::Result<()> {
         return crate::linux::service::manager::report_program();
     }
     #[cfg(not(any(windows, target_os = "linux")))]
-    let _instance = instance;
+    let _ = instance;
     Ok(())
 }
 

@@ -60,6 +60,8 @@ impl ProgramStart {
 }
 
 fn uses_env_node(build: &Path, expected: FileFacts) -> io::Result<bool> {
+    const HEADER_LIMIT: u64 = 256;
+
     let root = Path::new("/");
     let relative = build.strip_prefix(root).map_err(io::Error::other)?;
     let file = match open_regular_file(root, relative) {
@@ -72,7 +74,6 @@ fn uses_env_node(build: &Path, expected: FileFacts) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
         Err(error) => return Err(error),
     };
-    const HEADER_LIMIT: u64 = 256;
     let mut header = Vec::new();
     (&file).take(HEADER_LIMIT).read_to_end(&mut header)?;
     if file_facts_of(&file)? != expected {

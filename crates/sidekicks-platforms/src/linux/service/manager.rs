@@ -216,7 +216,7 @@ fn runtime_folder() -> io::Result<PathBuf> {
 }
 
 /// Checks where the manager actually searches before touching a unit or enabling lingering.
-/// A shell can set a different XDG_CONFIG_HOME. Read just UnitPath as a list, preserving spaces.
+/// A shell can set a different `XDG_CONFIG_HOME`. Read `UnitPath` as a list to preserve spaces.
 pub(super) fn require_search_path(path: &Path) -> io::Result<()> {
     let bus = runtime_folder()?.join("bus");
     let paths = Builder::new_current_thread()

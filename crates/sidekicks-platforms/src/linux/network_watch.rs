@@ -52,17 +52,18 @@ async fn default_gateways() -> io::Result<Vec<IpAddr>> {
 
 fn collect_gateways(attributes: &[RouteAttribute], gateways: &mut Vec<IpAddr>) {
     for attribute in attributes {
-        match attribute {
-            RouteAttribute::Gateway(RouteAddress::Inet(ip))
-            | RouteAttribute::Via(RouteVia::Inet(ip)) => gateways.push(IpAddr::V4(*ip)),
-            RouteAttribute::Gateway(RouteAddress::Inet6(ip))
-            | RouteAttribute::Via(RouteVia::Inet6(ip)) => gateways.push(IpAddr::V6(*ip)),
-            RouteAttribute::MultiPath(hops) => {
-                for hop in hops {
-                    collect_gateways(&hop.attributes, gateways);
-                }
+        if let RouteAttribute::Gateway(RouteAddress::Inet(ip))
+        | RouteAttribute::Via(RouteVia::Inet(ip)) = attribute
+        {
+            gateways.push(IpAddr::V4(*ip));
+        } else if let RouteAttribute::Gateway(RouteAddress::Inet6(ip))
+        | RouteAttribute::Via(RouteVia::Inet6(ip)) = attribute
+        {
+            gateways.push(IpAddr::V6(*ip));
+        } else if let RouteAttribute::MultiPath(hops) = attribute {
+            for hop in hops {
+                collect_gateways(&hop.attributes, gateways);
             }
-            _ => {}
         }
     }
 }

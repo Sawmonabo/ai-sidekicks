@@ -159,9 +159,10 @@ impl PathRules {
                 })
         });
         let filtered = std::env::join_paths(folders)
-            .map_err(|_| io::ErrorKind::InvalidInput)?
-            .into_string()
-            .map_err(|_| io::ErrorKind::InvalidData)?;
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let Ok(filtered) = filtered.into_string() else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
         if filtered.is_empty() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }

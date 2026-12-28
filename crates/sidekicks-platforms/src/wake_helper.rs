@@ -198,6 +198,7 @@ pub fn wake_helper() -> Option<WakeHelper> {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use tokio::net::UnixStream;
 
+/// Send a booking or cancellation. Fail on a socket error, timeout or unrecognized reply.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) async fn exchange(
     connect: impl Future<Output = io::Result<UnixStream>>,
@@ -211,6 +212,7 @@ pub(crate) async fn exchange(
         })
 }
 
+/// Send one request. Fail on timeout, I/O errors or a reply longer than `limit` bytes.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) async fn read_reply(
     connect: impl Future<Output = io::Result<UnixStream>>,

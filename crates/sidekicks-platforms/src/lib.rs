@@ -872,7 +872,7 @@ pub use windows::xdg_data_folders::XDG_DEFAULT_DATA_FOLDERS;
 pub use windows::{wake_watch::WakeWatch, wall_clock_timer::WallClockTimer};
 pub use wsl::{DistributionPath, distribution_of, drive_path_of};
 
-// The maximum key buffered before a command party starts reading its bootstrap pipe.
+/// Maximum key size in bytes buffered before a command party starts reading its bootstrap pipe.
 const COMMAND_PARTY_SECRET_LIMIT: usize = 256;
 
 /// The operating system running this program, in the spelling used on the wire.

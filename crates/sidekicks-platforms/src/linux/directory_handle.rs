@@ -60,7 +60,7 @@ pub(crate) fn open_directory_handle(directory: &File) -> io::Result<Option<[u8; 
             directory.as_raw_fd(),
             c"".as_ptr(),
             std::ptr::from_mut(&mut handle).cast(),
-            &mut mount,
+            &raw mut mount,
             libc::AT_EMPTY_PATH,
         )
     };
