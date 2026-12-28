@@ -211,7 +211,14 @@ impl SessionIdleSleep {
 }
 
 impl SessionScheduleStore for SessionIdleSleep {
+    fn hold_released(&self, session_id: SessionId) {
+        if let Some(entry) = lock(&self.sessions).get_mut(&session_id) {
+            entry.release = None;
+        }
+    }
+
     fn store_schedules(&self, session_id: SessionId) {
+        self.hold_released(session_id);
         // Once the idle sleep stopped, the daemon's stop stores each awake session's fires itself
         // just before the drivers shut down; they forget their sessions as they close, so a store
         // then would write each session's fires away.

@@ -16,7 +16,9 @@ use sidekicks_contracts::preview::page::PreviewAddress;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::wire::text::BoundedText;
+use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_session::create::transfer::{AttachmentSelection, ChatVersions, TransferError};
 use sidekicks_std::utf8_stream::Utf8Check;
 use tokio_util::sync::CancellationToken;
@@ -27,9 +29,35 @@ use crate::detection::detect_media_type;
 use crate::manifest_write::MEDIA_TYPE_MEMBER;
 use crate::picture_size::{inspect_picture, read_generated_png};
 use crate::plans::service::PLAN_MEDIA_TYPE;
+use crate::publish::produced_media_type;
 use crate::validation::{
     FILE_NAME_MEMBER, MARKS_MEMBER, keep_leading_bytes, media_type_of, normalize_file_name,
 };
+
+/// Automatic posts name the saved original. Explicit posts and subsequent transfers
+/// already have an independent reference without the step's ownership metadata.
+pub(super) fn detach_output(
+    row: &mut Attachment,
+    selected: &AttachmentSelection,
+) -> Result<(), TransferError> {
+    let manifest = &mut row.manifest;
+    if let Some((run, _)) = selected.posted.get(&manifest.id)
+        && let Some(output) = manifest.metadata.as_map().get("workflowOutput")
+    {
+        let step: WorkflowStepKey = serde_json::from_value(output.0.clone())?;
+        let mut fields = manifest.metadata.clone().into_map();
+        if step.workflow_run_id != *run
+            || fields
+                .remove("saved")
+                .is_none_or(|value| value.0 != Value::Bool(true))
+        {
+            return Err(changed());
+        }
+        fields.remove("workflowOutput");
+        manifest.metadata = JsonRecord::new(fields).expect("removing fields keeps a valid record");
+    }
+    Ok(())
+}
 
 pub(super) fn inventory(
     rows: &[Attachment],
@@ -56,9 +84,6 @@ pub(super) fn inventory(
             || (referenced && manifest.session_id != session)
             || (item.workspace_path.is_none() && item.version != 1)
             || !manifest.rest.is_empty()
-            || selected.workflow.contains(&id)
-            || (kind == ArtifactType::WorkflowOutput
-                && (manifest.created_by.is_none() || !selected.published.contains(&id)))
         {
             return Err(changed());
         }
@@ -130,6 +155,24 @@ fn metadata(
     }
     let file_name = text(FILE_NAME_MEMBER);
     let daemon = manifest.created_by.is_none();
+    if let Some((_, posted)) = selected.posted.get(&manifest.id) {
+        if !daemon
+            || kind != ArtifactType::WorkflowOutput
+            || manifest.run_id.is_some()
+            || row.plan.is_some()
+            || selected.published.contains(&manifest.id)
+            || fields.len() != 2
+            || file_name != Some(posted.file_name.as_str())
+            || row.media_type != posted.mime_type.as_str()
+            || manifest.size != posted.size
+        {
+            return Err(changed());
+        }
+    } else if kind == ArtifactType::WorkflowOutput
+        && (daemon || !selected.published.contains(&manifest.id))
+    {
+        return Err(changed());
+    }
     if daemon
         && ["workflowRunId", "workflowStep", "workflowOutput", "saved"]
             .iter()
@@ -303,10 +346,27 @@ impl Payload {
     }
 
     pub(super) fn check(&self, row: &Attachment) -> Result<(), TransferError> {
-        if row.manifest.size.get() != self.size || row.size != self.dimensions {
+        if row.manifest.size.get() != self.size {
             return Err(changed());
         }
         let media = row.media_type.as_str();
+        // The workflow publisher retains its own media type and does not attach
+        // dimensions, even for pictures. Generated PDF pages use the normal checks.
+        if row.manifest.artifact_type == Extensible::Known(ArtifactType::WorkflowOutput)
+            && row.manifest.created_by.is_none()
+        {
+            return if row.size.is_none()
+                && (!media.ends_with("charset=utf-8") || self.text)
+                && produced_media_type(self.format, media.to_owned()) == media
+            {
+                Ok(())
+            } else {
+                Err(changed())
+            };
+        }
+        if row.size != self.dimensions {
+            return Err(changed());
+        }
         let valid = if media == FOLDER_MEDIA_TYPE {
             self.size == 0
                 && row.manifest.artifact_type == Extensible::Known(ArtifactType::File)

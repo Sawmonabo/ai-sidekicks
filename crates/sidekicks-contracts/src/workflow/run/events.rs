@@ -9,6 +9,7 @@ use crate::provider::id::ProviderId;
 use crate::repo::mount::RepoMountId;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule};
+use crate::wire::True;
 use crate::wire::integer::SafeInt;
 use crate::wire::record::Record;
 use crate::wire::text::NonEmptyText;
@@ -604,6 +605,14 @@ pub struct WorkflowResultsPostedPayload {
     pub duration_ms: SafeInt<0>,
     /// Whether this completes a run in the conversation that asked for it.
     pub automatic: bool,
+    /// A copied result carries its files without a local workflow run to open.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "True")]
+    pub historical: Option<True>,
     /// Files saved by the run for the person, in creation order.
     pub files: Vec<WorkflowBinaryRef>,
     /// The run's summary, falling back to the cause of a failure.

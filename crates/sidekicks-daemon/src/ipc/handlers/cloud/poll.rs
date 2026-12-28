@@ -11,12 +11,16 @@ use sidekicks_contracts::cloud::{
     CloudTaskErrorState, CloudTaskFailed, CloudTaskId, CloudTaskKind, CloudTaskReported,
     CloudTaskState, CloudWork,
 };
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::cloud::store::{CloudStore, PendingTask, PollGroup};
 use sidekicks_provider::cloud::{CloudOperation, ProviderCloudTasks, TaskPage, TaskReport};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_std::scheduler::{JobCondition, ScheduledJobHandle, Scheduler};
-use sidekicks_store::events::session::appender::{SessionEventAppender, SessionEventLinkage};
+use sidekicks_store::events::log_service::{EventAppendError, SessionAppendRefusal};
+use sidekicks_store::events::session::appender::{
+    SessionEventAppendError, SessionEventAppender, SessionEventLinkage,
+};
 use tokio::sync::{Mutex, Notify, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -72,9 +76,9 @@ impl CloudPoller {
         })
     }
 
-    /// Re-arms only accounts and environments still waiting for a report.
-    pub(crate) async fn resume(self: &Arc<Self>) {
-        match self.store.groups().await {
+    /// Resume pending groups at startup or just those of a released session.
+    pub(crate) async fn resume(self: &Arc<Self>, session: Option<SessionId>) {
+        match self.store.groups(session).await {
             Ok(groups) => {
                 for group in groups {
                     self.arm(group).await;
@@ -261,10 +265,19 @@ impl CloudPoller {
                     }
                 }
                 let draft = update(task.session_id, reported(task, report))?;
-                self.appender
+                // A capture can win after the shared list started. Its release will rearm
+                // this group. The other sessions still need their own reports now.
+                match self
+                    .appender
                     .append(draft, SessionEventLinkage::default())
                     .await
-                    .map_err(internal)?;
+                {
+                    Ok(_)
+                    | Err(SessionEventAppendError::Append(
+                        EventAppendError::SessionWriteRefused(SessionAppendRefusal::ReadOnly),
+                    )) => {}
+                    Err(error) => return Err(internal(error)),
+                }
             }
         }
         Ok(if done { Follow::Done } else { Follow::Continue })

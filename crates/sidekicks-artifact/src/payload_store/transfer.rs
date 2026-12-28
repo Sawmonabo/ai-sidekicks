@@ -47,7 +47,7 @@ use crate::spool::Spool;
 
 mod validation;
 
-use validation::{Payload, inventory};
+use validation::{Payload, detach_output, inventory};
 
 fn changed() -> TransferError {
     TransferError::Refused("A session attachment changed or is unavailable")
@@ -207,6 +207,7 @@ fn read(
             }
         }
         let mut item = read_row(row)?;
+        detach_output(&mut item, files)?;
         if chat.is_none() {
             // A local fork already holds the original folder. Its additional
             // publication reference must not count as another write.
@@ -231,6 +232,7 @@ fn read(
 fn existing(
     reader: &Connection,
     row: &Attachment,
+    files: &AttachmentSelection,
     workspace: Option<&ChatFolderPath>,
     statements: &mut Vec<WriteStatement>,
 ) -> Result<bool, TransferError> {
@@ -249,9 +251,11 @@ fn existing(
             ))
         })
         .optional()?;
-    let Some((old, mount)) = previous else {
+    let Some((mut old, mount)) = previous else {
         return Ok(false);
     };
+    // The original host still owns the workflow behind an automatic post.
+    detach_output(&mut old, files)?;
     if old.manifest != row.manifest
         || old.size != row.size
         || old.plan != row.plan
@@ -552,7 +556,7 @@ impl TransferAttachments for PayloadStore {
                 if row.manifest.session_id != ids.source {
                     return Err(changed());
                 }
-                if existing(reader, &row, workspace.as_ref(), &mut statements)? {
+                if existing(reader, &row, files, workspace.as_ref(), &mut statements)? {
                     continue;
                 }
                 original

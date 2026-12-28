@@ -314,9 +314,12 @@ impl ArtifactPublishService {
     }
 }
 
-// A producer may supply a more specific type for its own text or binary data. The signature
-// alone routes a file to PDFium, even when a workflow step calls it something else.
-fn produced_media_type(format: Option<file_format::FileFormat>, declared: String) -> String {
+/// A producer may supply a more specific type for its own text or binary data. The signature
+/// alone routes a file to PDFium, even when a workflow step calls it something else.
+pub(crate) fn produced_media_type(
+    format: Option<file_format::FileFormat>,
+    declared: String,
+) -> String {
     let pdf = file_format::FileFormat::PortableDocumentFormat;
     if format == Some(pdf) || declared == pdf.media_type() {
         format

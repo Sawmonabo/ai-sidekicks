@@ -328,12 +328,21 @@ impl SessionTransfers {
         session: SessionId,
         statements: Vec<WriteStatement>,
     ) -> Result<(), HandlerError> {
+        self.write_releasing(session, statements, false).await
+    }
+
+    pub(super) async fn write_releasing(
+        &self,
+        session: SessionId,
+        statements: Vec<WriteStatement>,
+        release: bool,
+    ) -> Result<(), HandlerError> {
         let readers = self.readers.clone();
         let list = self.list_feed.clone();
         let related = self.forks.related_ranking.clone();
         let schedule = self.wake.clone();
         let wake = self.watch_wake.clone();
-        let switch = self.account_switch.clone();
+        let followers = self.released.clone();
         let runtime = tokio::runtime::Handle::current();
         self.writer
             .write_then(
@@ -346,7 +355,7 @@ impl SessionTransfers {
                     list.refresh([session]);
                     related.refresh_details(session);
                     wake.notify_one();
-                    runtime.spawn(async move { switch.follow_after_thaw(session) });
+                    runtime.spawn(followers.follow(session, release));
                     schedule.send_replace(());
                 }),
             )

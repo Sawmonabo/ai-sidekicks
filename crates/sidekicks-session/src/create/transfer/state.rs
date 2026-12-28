@@ -9,24 +9,29 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::artifacts::id::ArtifactId;
+use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::review_note::ReviewNote;
 use sidekicks_contracts::session::directory::SessionRequestHead;
 use sidekicks_contracts::session::draft::SessionDraft;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
+use sidekicks_contracts::session::transfer::{SessionTransferMode, SessionTransferPlan};
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{closed_word, safe_int_column, text_column};
+use sidekicks_store::database::writer::history::METADATA_BYTES;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_workspace::git::links::{self, PortableLink};
 use sidekicks_workspace::run_setup_gates::execution_root::pending_request_head;
+use tokio_util::sync::CancellationToken;
 
-use super::{TransferError, TransferIds, changed};
+use super::{TransferError, TransferIds, changed, check_cancel, files};
 use crate::agent_tree::{agent_queue_handle, child_queue_agent};
 use crate::draft_store::read_held_draft;
 use crate::links::recorded::discard_purged_peers_statement;
+use crate::messaging::reminders::{self, SessionReminder};
 use crate::related::ranking::link_ends_of;
 use crate::review_note::store::{insert_note, portable_notes};
 
@@ -38,6 +43,7 @@ pub(super) struct SessionStateCapture {
     drafts: Vec<Draft>,
     staged: Vec<Staged>,
     notes: Vec<ReviewNote>,
+    reminders: Vec<SessionReminder>,
     requests: Vec<PortableLink>,
     related: Vec<Relation>,
 }
@@ -73,9 +79,11 @@ struct Relation {
 impl SessionStateCapture {
     pub(super) fn read(
         reader: &Connection,
-        session: SessionId,
+        plan: &SessionTransferPlan,
         damage: &DamagedFromSequenceReader,
+        cancel: &CancellationToken,
     ) -> Result<Self, TransferError> {
+        let session = plan.session_id;
         let id = session.to_string();
         let pending = "SELECT 1 FROM session_review_submissions
                         WHERE session_id=? AND publication IS NOT NULL";
@@ -135,12 +143,25 @@ impl SessionStateCapture {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
+        let mut reminders = Vec::new();
+        if plan.mode == SessionTransferMode::Move {
+            let mut remaining = METADATA_BYTES;
+            reminders::visit_pending(reader, session, |reminder| {
+                check_cancel(cancel)?;
+                remaining = remaining
+                    .checked_sub(json_utf8_byte_length(&reminder)? + 1)
+                    .ok_or_else(files::too_large)?;
+                reminders.push(reminder);
+                Ok::<_, TransferError>(())
+            })?;
+        }
         Ok(Self {
             request_head: pending_request_head(reader, session)?,
             drafts,
             staged,
             related,
             notes: portable_notes(reader, &session)?,
+            reminders,
             requests: links::portable(reader, session, damage)?,
         })
     }
@@ -177,6 +198,37 @@ impl SessionStateCapture {
     ) -> Result<Vec<WriteStatement>, TransferError> {
         let session = ids.destination;
         let mut statements = links::restore(session, self.requests, ids.copying())?;
+        if !ids.copying() {
+            // Replace even with an empty schedule. A reminder left on this computer
+            // before the last move may have fired while another computer owned it.
+            statements.push(WriteStatement {
+                sql: Cow::Borrowed(reminders::DELETE_SESSION_REMINDERS_SQL),
+                bindings: StatementBindings::Named(vec![text_binding(
+                    "@sessionId",
+                    session.text().as_str(),
+                )]),
+                expected_row_count: None,
+            });
+        }
+        // The scheduling index compares stored timestamps as text.
+        let stored = |time: &WireInstant| {
+            time.timestamp()
+                .and_then(WireInstant::from_timestamp)
+                .as_ref()
+                == Some(time)
+        };
+        let mut reminder_ids = HashSet::new();
+        for reminder in self.reminders {
+            if ids.copying()
+                || reminder.session_id != session
+                || !reminder_ids.insert(reminder.id)
+                || !stored(&reminder.set_at)
+                || !stored(&reminder.due_at)
+            {
+                return Err(changed());
+            }
+            statements.push(reminder.insert());
+        }
         let now = WireInstant::now();
         for sql in [
             "DELETE FROM session_staged_attachments WHERE session_id=?",

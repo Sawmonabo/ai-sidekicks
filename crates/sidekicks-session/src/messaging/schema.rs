@@ -207,9 +207,9 @@ CREATE TABLE session_reminders (
   due_at      TEXT NOT NULL CHECK (length(CAST(due_at AS BLOB)) <= 24)
 ) STRICT;
 
--- The timer and overdue scan use this covering index. UTC milliseconds and the minted
--- UUID take 60 bytes together. The ID orders simultaneous reminders across page boundaries.
-CREATE INDEX idx_session_reminders_due ON session_reminders(due_at, id);
+-- The timer checks ownership without loading notes. The stored instant and the two
+-- UUIDs take 96 bytes. The reminder ID orders simultaneous notes across page boundaries.
+CREATE INDEX idx_session_reminders_due ON session_reminders(due_at, id, session_id);
 CREATE INDEX idx_session_reminders_session ON session_reminders(session_id);
 
 -- A tool outcome or a link to a posted result. Its summary and files stay in the event.

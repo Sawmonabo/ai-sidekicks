@@ -746,7 +746,7 @@ impl DaemonProcess {
         // After the pass, so no read or window start meets a run the last stop left live.
         provider_accounts.start(&followers).await?;
         self.provider_accounts = Some(provider_accounts);
-        inputs.cloud.poller.resume().await;
+        inputs.cloud.poller.resume(None).await;
         // After the pass too, so the repricing's start pass meets no run the last stop left live.
         self.pricing = Some(pricing.start(&self.work_stop, !is_isolated));
         // After the sweep, so a delivery the stop left pending is decided before it is sent.

@@ -25,6 +25,9 @@ use sidekicks_contracts::session::events::SessionCreatedParent;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{SessionShape, SessionState};
 use sidekicks_contracts::session::transfer::{SessionTransferMode, SessionTransferPlan};
+use sidekicks_contracts::workflow::definition::item::WorkflowBinaryRef;
+use sidekicks_contracts::workflow::run::events::WorkflowResultsPostedPayload;
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::import::transfer::{NativeGuard, NativeHistory, NativeSource};
@@ -195,15 +198,15 @@ pub trait TransferAttachments: Send + Sync + 'static {
 }
 
 /// A covered picture can leave a historical publication after its original bytes are
-/// withdrawn. A stored file on a message, plan or draft must always be present.
+/// withdrawn. A stored file on a message, result, plan or draft must always be present.
 #[derive(Default)]
 pub struct AttachmentSelection {
     /// Files required to read the conversation.
     pub required: HashSet<ArtifactId>,
     /// Other publications, restricted to the session's surviving manifests.
     pub published: HashSet<ArtifactId>,
-    /// Publications belonging to a workflow cannot be promoted into user publications.
-    pub workflow: HashSet<ArtifactId>,
+    /// Only saved files named by a results post belong to the conversation.
+    pub posted: HashMap<ArtifactId, (WorkflowRunId, WorkflowBinaryRef)>,
     /// File facts already displayed on sent messages.
     pub sent: HashMap<ArtifactId, SessionAttachmentSummary>,
     /// Seed artifact, plan and its original planning session. A hand-off
@@ -214,7 +217,7 @@ pub struct AttachmentSelection {
 }
 
 impl AttachmentSelection {
-    pub(super) fn include(&mut self, event: &SessionEvent) {
+    pub(super) fn include(&mut self, event: &SessionEvent) -> Result<(), TransferError> {
         match event {
             SessionEvent::UserMessageSent(sent) => {
                 for item in &sent.attachments {
@@ -244,17 +247,27 @@ impl AttachmentSelection {
                     ),
                 );
             }
+            SessionEvent::WorkflowResultsPosted(post) => {
+                for file in &post.files {
+                    self.required.insert(file.artifact_id);
+                    let (owner, first) = self
+                        .posted
+                        .entry(file.artifact_id)
+                        .or_insert_with(|| (post.workflow_run_id, file.clone()));
+                    if *owner != post.workflow_run_id || *first != *file {
+                        return Err(TransferError::Refused(
+                            "The workflow result files are inconsistent",
+                        ));
+                    }
+                }
+            }
             SessionEvent::ArtifactPublished(row) => {
-                let publications = if row.workflow_run_id.is_some() {
-                    &mut self.workflow
-                } else {
-                    &mut self.published
-                };
-                publications.extend(row.artifact_id);
-                publications.extend(row.diff_artifact_id);
+                self.published.extend(row.artifact_id);
+                self.published.extend(row.diff_artifact_id);
             }
             _ => {}
         }
+        Ok(())
     }
 }
 
@@ -268,6 +281,19 @@ pub struct TransferIds {
 }
 
 impl TransferIds {
+    /// Keep a posted result tied to its historical step parent and copied manifests.
+    pub(super) fn workflow_result(
+        &mut self,
+        post: &mut WorkflowResultsPostedPayload,
+    ) -> Result<(), TransferError> {
+        post.workflow_run_id =
+            WorkflowRunId::new(&self.map(post.workflow_run_id)).map_err(|_| changed())?;
+        for file in &mut post.files {
+            file.artifact_id = self.artifact(file.artifact_id)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn message(&mut self, body: &mut QueueItemBody) -> Result<(), TransferError> {
         if let QueueItemBody::Message(message) = body {
             if let Some(id) = &mut message.answers_question_id {
@@ -394,7 +420,7 @@ impl SessionForks {
                 let run = leg.binding.as_ref().map(|binding| binding.run_id);
                 let native = native_source(leg.binding, record.place)?;
                 let folder = read_working_folder(&snapshot, &session).map_err(ForkError::from)?;
-                let state = SessionStateCapture::read(&snapshot, session, &*damaged)?;
+                let state = SessionStateCapture::read(&snapshot, &selected, &*damaged, &stop)?;
                 let (mut lead, mut history, mut ids) = history::capture(
                     &snapshot,
                     &*damaged,
@@ -532,7 +558,8 @@ impl SessionForks {
                 let events = SessionEventReads::new(&snapshot, &*damaged);
                 if events.read_head(&session).map_err(ForkError::from)?
                     != Some(i64::from(selected.revision))
-                    || capture.state != SessionStateCapture::read(&snapshot, session, &*damaged)?
+                    || capture.state
+                        != SessionStateCapture::read(&snapshot, &selected, &*damaged, &stop)?
                     || capture.plan != selected
                 {
                     return Err(changed());

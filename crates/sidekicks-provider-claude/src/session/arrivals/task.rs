@@ -124,8 +124,7 @@ pub(crate) struct ClaudeSessionTaskServices {
     pub(crate) sources: Arc<ClaudeSpawnSources>,
     /// The copy kept before each edit a passed pre-tool hook lets run, once registered.
     pub(crate) edit_checkpoint: Arc<PortRegistration<Arc<dyn EditCheckpoint>>>,
-    /// The windows of the commands that run with no wrapper, opened at their pre-tool hooks and
-    /// closed at their post-tool hooks, with the notes of the shell calls the wrapper runs.
+    /// Hook windows for commands with no wrapper, and notes for wrapped shell calls.
     pub(crate) command_windows: Arc<ClaudeCommandWindows>,
     /// Which process runs each session, each removed at its exit.
     pub(crate) processes: Arc<ProviderProcessRegistry>,
@@ -318,18 +317,21 @@ impl ClaudeSessionTask {
             exports.streamed(holder, &reading.delta, is_reviewed);
         }
         let lead = routed.turn_at_read.lead.clone();
+        let had_background = self.stream.has_background_work();
         let after = services
             .delivery
             .take_frame(&self.stream, live, routed, is_reviewed)
             .await;
+        if had_background && !self.stream.has_background_work() {
+            services.idle_sleep.hold_released(session_id);
+        }
         if after.reports_billed_checks {
             exports.billed_checks(holder, &services.delivery);
         }
         if live.launch_held.has_pending_changes() {
             services.restarts.waiting_changes().report(live).await;
         }
-        // A command's hold let go with no turn of its own lets a move parked for the turn go; any
-        // other frame may end the last background work a relaunch owed from launch waits on.
+        // A command can release a turn without a result. Any frame can free a relaunch.
         if after.is_command_hold_released {
             services.restarts.start_moves_waiting_for_turn(live);
         } else {
@@ -758,11 +760,8 @@ impl ClaudeSessionTask {
         dispatch_delivery(&*start.dispatch, origin, delivery).await;
     }
 
-    // The process is gone: its MCP server leg ends, what it held is forgotten, its stream's last
-    // rows sent, its held tool-server calls settled, or only traced as the daemon stops, and its
-    // slot let go unless a close or rewind already took it; a compaction the session's own process
-    // ran answers that its binding is lost. An exit nothing asked for restarts the session; a
-    // rewind's fork that took the session keeps what it holds, its held calls included.
+    // Settle the final rows and held calls before releasing the slot or restarting.
+    // A rewind's fork keeps its calls. Daemon shutdown only traces held calls.
     async fn end(&self, end: &ClaudeProcessEnd) {
         let services = &self.services;
         let session_id = self.live.session_id;
@@ -825,6 +824,7 @@ impl ClaudeSessionTask {
             .forget_process(session_id)
             .await;
         services.requests.forget_session(session_id);
+        services.idle_sleep.hold_released(session_id);
         services.settlement.handshakes.forget_handshake(session_id);
         services.dialogs.forget_session(session_id);
         services.reviewer.forget_session(session_id);

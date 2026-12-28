@@ -25,6 +25,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::worktree::lifecycle::{WorktreeId, WorktreeRetireRequest};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_provider::cloud::store::PendingBringBack;
 use sidekicks_provider::cloud::{CloudOperation, ProviderCloudTasks};
 use sidekicks_session::checkpoints::after_images::{
     PendingPatchCopies, complete_patch, record_patch,
@@ -40,10 +41,11 @@ use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
 use sidekicks_store::database::writer::WriteError;
-use sidekicks_store::events::log_service::EventAppendError;
+use sidekicks_store::events::log_service::{EventAppendError, SessionAppendRefusal};
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventDraft, SessionEventLinkage,
 };
+use sidekicks_store::events::session::ownership::writable_through;
 use sidekicks_workspace::git::apply::CheckedPatch;
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork;
@@ -163,7 +165,12 @@ impl CloudMethods {
                 if request.attempt.is_some() {
                     return Err(apply_failed("A cloud conversation has no attempts."));
                 }
-                let _transition = self.active_session(session.session_id).await?;
+                let transition = self
+                    .bring_back
+                    .transition_lock
+                    .acquire(session.session_id)
+                    .await;
+                self.active_session(&transition).await?;
                 // A pull may have committed while this window waited for the session.
                 let (_, _, current) = self.work(request.task_id, WorkUse::Apply).await?;
                 if current != revision {
@@ -177,8 +184,13 @@ impl CloudMethods {
                 "Undo the last bring-back before applying another attempt.",
             ));
         }
+        let transition = self
+            .bring_back
+            .transition_lock
+            .acquire(task.session_id)
+            .await;
+        self.active_session(&transition).await?;
         let diff = self.attempt(account, &task, request).await?;
-        let _transition = self.active_session(task.session_id).await?;
         let folder = self.folder(task.session_id).await?;
         let repository = folder
             .repository
@@ -231,12 +243,18 @@ impl CloudMethods {
         Ok(CloudTaskApplyResponse::Task { bring_back })
     }
 
-    /// Protect the local effect and receipt from concurrent removal of the source session.
+    /// The same transition excludes capture and removal through the effect and its receipt.
     pub(super) async fn active_session(
         &self,
-        session: SessionId,
-    ) -> Result<KeyHold<'_, SessionId>, HandlerError> {
-        let hold = self.bring_back.transition_lock.acquire(session).await;
+        transition: &KeyHold<'_, SessionId>,
+    ) -> Result<(), HandlerError> {
+        let session = *transition.key();
+        if !writable_through::<CloudReadError>(&self.poller.store.reads, session)
+            .await
+            .map_err(internal)?
+        {
+            return Err(HandlerError::Refused(SessionAppendRefusal::ReadOnly.into()));
+        }
         let state = read_session_state_through::<CloudReadError>(&self.poller.store.reads, session)
             .await
             .map_err(internal)?;
@@ -252,16 +270,27 @@ impl CloudMethods {
             )
             .into());
         }
-        Ok(hold)
+        Ok(())
     }
 
     /// Resolve a startup claim without reapplying the patch. An unreadable
     /// checkout keeps its claim for a later recovery.
     pub(super) async fn recover_bring_back(
         &self,
-        claim: CloudTaskCheckpointedPayload,
+        id: PendingBringBack,
     ) -> Result<(), HandlerError> {
-        let _transition = self.active_session(claim.task.session_id).await?;
+        let transition = self.bring_back.transition_lock.acquire(id.session_id).await;
+        // Startup and a release can both discover the same claim. Only one can finish it.
+        let Some(claim) = self
+            .poller
+            .store
+            .pending_bring_back(id, Arc::clone(&self.read_bound))
+            .await
+            .map_err(internal)?
+        else {
+            return Ok(());
+        };
+        self.active_session(&transition).await?;
         let _copies = COPIES_LOCK.read(claim.task.session_id).await;
         self.finish(claim, None).await?;
         Ok(())

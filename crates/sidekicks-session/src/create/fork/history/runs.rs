@@ -31,14 +31,25 @@ pub(in crate::create) struct CopiedRuns {
     entries: BTreeMap<RunId, CopiedRun>,
     // Agent ancestry is fixed at birth. A later run may target an existing
     // agent from another branch without changing that ancestry.
-    agent_parents: HashMap<AgentId, Option<AgentId>>,
+    agent_parents: HashMap<AgentId, AgentParent>,
+    // Workflow ids share the parent column with runs but never name an agent run.
+    workflow_roots: HashSet<RunId>,
     children: HashMap<ChildHandle, (ProviderId, SubagentId)>,
     identities: HashSet<(ProviderId, SubagentId)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentParent {
+    Lead,
+    Workflow(RunId),
+    Agent(AgentId),
 }
 
 struct CopiedRun {
     agent: AgentId,
     parent: Option<RunId>,
+    // Includes a step called through the bridge and the helpers it started.
+    workflow: bool,
     previous_parent: Option<RunId>,
     child: Option<ChildHandle>,
     version: SafeInt<0>,
@@ -58,7 +69,7 @@ impl CopiedRuns {
         if !agent.ancestry.is_empty() || !self.agent_parents.is_empty() {
             return Err(invalid_tree());
         }
-        self.agent_parents.insert(agent.agent_id, None);
+        self.agent_parents.insert(agent.agent_id, AgentParent::Lead);
         Ok(())
     }
 
@@ -85,7 +96,10 @@ impl CopiedRuns {
             if expected != Some(*agent_id) {
                 return Err(invalid_tree());
             }
-            expected = *self.agent_parents.get(agent_id).ok_or_else(invalid_tree)?;
+            expected = match self.agent_parents.get(agent_id).ok_or_else(invalid_tree)? {
+                AgentParent::Lead | AgentParent::Workflow(_) => None,
+                AgentParent::Agent(id) => Some(*id),
+            };
         }
         if expected.is_some() {
             return Err(invalid_tree());
@@ -93,8 +107,8 @@ impl CopiedRuns {
         let original = self
             .agent_parents
             .entry(agent.agent_id)
-            .or_insert(Some(parent));
-        if *original != Some(parent) {
+            .or_insert(AgentParent::Agent(parent));
+        if *original != AgentParent::Agent(parent) {
             return Err(invalid_tree());
         }
         Ok(())
@@ -126,17 +140,12 @@ impl CopiedRuns {
 
     fn queue(&mut self, queued: &AgentRunQueuedPayload) -> Result<(), ForkError> {
         let parent = queued.parent_run_id();
-        if self.contains(queued.run_id()) {
+        if self.contains(queued.run_id()) || self.workflow_roots.contains(&queued.run_id()) {
             return Err(invalid_tree());
         }
-        let parent_agent = parent
-            .map(|id| {
-                self.entries
-                    .get(&id)
-                    .map(|run| run.agent)
-                    .ok_or_else(invalid_tree)
-            })
-            .transpose()?;
+        let parent_run = parent.and_then(|id| self.entries.get(&id));
+        let parent_agent = parent_run.map(|run| run.agent);
+        let mut workflow = parent_run.is_some_and(|run| run.workflow);
         let (agent, child) = match queued {
             AgentRunQueuedPayload::SessionAgent(start) => {
                 let owner = *self
@@ -148,7 +157,14 @@ impl CopiedRuns {
                     start.reached_by,
                     start.provider_child.as_deref(),
                 ) {
-                    (None, None, None) if owner.is_none() => None,
+                    (None, None, None) if parent.is_none() && owner == AgentParent::Lead => None,
+                    // A message to the step's agent retains its workflow parent.
+                    (None, Some(ChildRunProvenance::BridgeRun), None)
+                        if parent.map(AgentParent::Workflow) == Some(owner) =>
+                    {
+                        workflow = true;
+                        None
+                    }
                     (Some(_), Some(ChildRunProvenance::BridgeRun), None) => None,
                     (Some(agent), Some(ChildRunProvenance::ProviderSubagent), Some(child))
                         if agent == start.agent_id =>
@@ -161,14 +177,29 @@ impl CopiedRuns {
                 (start.agent_id, child)
             }
             AgentRunQueuedPayload::ResolvedAgent(start) => {
-                if start.reached_by != Some(ChildRunProvenance::BridgeRun) {
-                    return Err(invalid_tree());
+                let agent = &start.resolved_agent;
+                match start.reached_by {
+                    Some(ChildRunProvenance::WorkflowStep) => {
+                        workflow = true;
+                        let root = parent.ok_or_else(invalid_tree)?;
+                        if parent_agent.is_some()
+                            || root == start.run_id
+                            || !agent.ancestry.is_empty()
+                            || self.has_agent(agent.agent_id)
+                        {
+                            return Err(invalid_tree());
+                        }
+                        self.workflow_roots.insert(root);
+                        self.agent_parents
+                            .insert(agent.agent_id, AgentParent::Workflow(root));
+                    }
+                    Some(ChildRunProvenance::BridgeRun) => {
+                        workflow |= start.workflow.is_some();
+                        self.record_bridge(agent, parent_agent.ok_or_else(invalid_tree)?)?;
+                    }
+                    _ => return Err(invalid_tree()),
                 }
-                self.record_bridge(
-                    &start.resolved_agent,
-                    parent_agent.ok_or_else(invalid_tree)?,
-                )?;
-                (start.resolved_agent.agent_id, None)
+                (agent.agent_id, None)
             }
         };
         self.entries.insert(
@@ -176,6 +207,7 @@ impl CopiedRuns {
             CopiedRun {
                 agent,
                 parent,
+                workflow,
                 previous_parent: None,
                 child,
                 version: queued.run_version(),
@@ -194,10 +226,19 @@ impl CopiedRuns {
             if id == child {
                 return Err(invalid_tree());
             }
-            next = self.entries.get(&id).ok_or_else(invalid_tree)?.parent;
+            next = self
+                .entries
+                .get(&id)
+                .ok_or_else(invalid_tree)?
+                .parent
+                .filter(|id| !self.workflow_roots.contains(id));
         }
         let run = self.entries.get_mut(&child).ok_or_else(invalid_tree)?;
-        if run.parent.is_none() || run.previous_parent.is_some() {
+        if run
+            .parent
+            .is_none_or(|id| self.workflow_roots.contains(&id))
+            || run.previous_parent.is_some()
+        {
             return Err(invalid_tree());
         }
         run.previous_parent = run.parent.replace(parent);
@@ -206,6 +247,10 @@ impl CopiedRuns {
 
     pub(in crate::create) fn contains(&self, run: RunId) -> bool {
         self.entries.contains_key(&run)
+    }
+
+    pub(super) fn in_workflow(&self, run: RunId) -> bool {
+        self.entries.get(&run).is_some_and(|row| row.workflow)
     }
 
     pub(in crate::create) fn has_live(&self) -> bool {

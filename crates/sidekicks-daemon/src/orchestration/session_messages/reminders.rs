@@ -21,6 +21,7 @@ use sidekicks_session::messaging::SessionMessagingError;
 use sidekicks_session::messaging::paused_queue::{MessageSource, read_open_send};
 use sidekicks_std::scheduler::armed_instant::{ArmedInstant, InstantJob};
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::session::ownership::SESSION_WRITES;
 
 use super::SessionMessageService;
 use super::send::SessionSendError;
@@ -92,7 +93,7 @@ impl SessionMessageService {
             .await
     }
 
-    /// Refresh after a committed schedule change, including a session purge.
+    /// Refresh after a committed schedule, ownership change or session purge.
     pub(crate) async fn arm_reminders(self: &Arc<Self>) {
         let _arming = self.arming.lock().await;
         match self.reminders.earliest_due().await {
@@ -134,11 +135,15 @@ impl InstantJob for SessionMessageService {
                 if page.is_empty() {
                     break;
                 }
-                for key in &page {
+                after = page.last().cloned();
+                for key in page {
                     if self.stop.is_cancelled() {
                         return Ok(());
                     }
-                    let Some(due) = self.reminders.read(key.id).await? else {
+                    // Capture can start after the page read. Recheck the durable owner
+                    // under admission and keep the hold through receipt and removal.
+                    let _owner = SESSION_WRITES.read(key.session_id).await;
+                    let Some(due) = self.reminders.read(key).await? else {
                         continue;
                     };
                     let when = |time: &sidekicks_contracts::wire::instant::WireInstant| {
@@ -170,7 +175,6 @@ impl InstantJob for SessionMessageService {
                         }
                     }
                 }
-                after = page.into_iter().next_back();
             }
             if let Some(error) = failure {
                 return Err(error.into());

@@ -15,6 +15,7 @@ use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::value::RawValue;
+use sidekicks_contracts::cloud::CloudTaskStart;
 use sidekicks_contracts::daemon::lifecycle::{DaemonFlush, DaemonRestart, DaemonStop};
 use sidekicks_contracts::daemon::recovery::{
     DaemonWriteRefusedDetails, DaemonWriteRefusedRecovery,
@@ -122,9 +123,11 @@ impl RecoveryWriteGate {
         if !METHODS_TAKEN_BY_A_DAMAGED_SESSION.contains(&method) {
             refuse_call_naming_session(&self.status, &session_id, method)?;
         }
-        // Start takes the exclusive capture hold itself. Its retry must be able to read
-        // an operation already accepted, including after ownership has moved.
-        Ok((method != SessionTransferStart::DESCRIPTOR.method).then_some(session_id))
+        // These starts reconcile existing receipts even after a move. Both check ownership
+        // under the session transition before admitting any new work.
+        Ok((method != SessionTransferStart::DESCRIPTOR.method
+            && method != CloudTaskStart::DESCRIPTOR.method)
+            .then_some(session_id))
     }
 }
 

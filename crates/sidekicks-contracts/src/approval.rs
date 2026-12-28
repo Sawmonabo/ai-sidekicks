@@ -778,7 +778,12 @@ methods! {
             mutating: true,
             params: ApprovalRuleRevokeRequest,
             result: ApprovalRuleRevokeResponse,
-            refusals: [ApprovalRuleNotFound, ApprovalRuleAlreadyRevoked, ApprovalRuleNotKept],
+            refusals: [
+                ApprovalRuleNotFound,
+                ApprovalRuleAlreadyRevoked,
+                ApprovalRuleNotKept,
+                SessionChangeRefused,
+            ],
         },
         /// Allows once an action the provider's reviewer blocked.
         ApprovalDenialOverride = mutation "approval.denial.override" {

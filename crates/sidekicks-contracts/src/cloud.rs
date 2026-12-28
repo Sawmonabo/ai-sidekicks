@@ -147,7 +147,11 @@ macro_rules! cloud_task {
             /// The environment it runs in.
             pub environment: CloudEnvironmentLabel,
             /// The selected native environment when the list supplied its id.
-            #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
             #[schemars(with = "CloudEnvironmentLabel")]
             pub environment_id: Option<CloudEnvironmentLabel>,
             /// How many attempts it runs.
@@ -564,6 +568,7 @@ methods! {
             result: CloudTaskStartResponse,
             refusals: [
                 SessionNotFound,
+                SessionChangeRefused,
                 CloudTaskSessionKindUnsupported,
                 ProviderCapabilityUnsupported,
                 CloudAccountNotEntitled,
@@ -621,6 +626,7 @@ methods! {
             result: CloudTaskApplyResponse,
             refusals: [
                 CloudTaskNotFound,
+                SessionChangeRefused,
                 CloudTaskAttemptMissing,
                 CloudTaskNotReady,
                 CloudTaskApplyFailed,

@@ -384,6 +384,13 @@ impl ClaudeIdleSleep {
         lock(&self.sessions).remove(&session_id);
     }
 
+    /// A provider hold can end without writing a session event.
+    pub(crate) fn hold_released(&self, session_id: SessionId) {
+        if let Some(store) = self.schedule_stores.port() {
+            store.hold_released(session_id);
+        }
+    }
+
     // Has the idle sleep store the session's kept schedules once its fires changed, called with
     // the lock let go. With no store registered, as in the driver's own tests, the idle sleep's
     // next check stores them.
@@ -416,6 +423,7 @@ impl Drop for ClaudeSideQuestionHold {
         if let Some(session) = lock(&self.sleep.sessions).get_mut(&self.session_id) {
             session.side_questions = session.side_questions.saturating_sub(1);
         }
+        self.sleep.hold_released(self.session_id);
     }
 }
 

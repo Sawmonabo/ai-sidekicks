@@ -10,9 +10,11 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::idle_sleep::SessionSleepState;
 use sidekicks_std::keyed_lock::KeyHold;
+use tokio::sync::watch;
 use tokio::time::timeout;
 
 /// How long a start waits for its account before it gives back its turn and hands a free one on,
@@ -24,6 +26,14 @@ pub trait SessionProcessFollower: Send + Sync {
     /// `session_id`'s process opened or resumed: it is followed awake, its idle clock running
     /// once nothing holds it.
     fn follow_awake(&self, session_id: SessionId);
+
+    /// Observe work that needs this process without releasing it. Recheck on a change
+    /// or closure of the returned channel. Fails if the driver cannot read its holds.
+    fn release_hold<'a>(
+        &'a self,
+        session_id: SessionId,
+        driver: &'a dyn ProviderDriver,
+    ) -> BoxFuture<'a, Result<Option<watch::Receiver<()>>, DriverError>>;
 
     /// Under the caller's transition lock, release the exact process only if
     /// no work depends on it. A concurrent wake waits for the replacement opening.

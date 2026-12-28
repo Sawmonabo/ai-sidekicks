@@ -52,13 +52,13 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::session::pending::PendingSessions;
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
-use tokio::sync::{Notify, Semaphore, SetOnce, SetOnceError, oneshot};
+use tokio::sync::{Notify, Semaphore, SetOnce, SetOnceError, oneshot, watch};
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 
 use crate::driver_resolution::resolve_session_driver;
 use crate::idle_sleep::holds::{
-    HoldSources, LiveRunStates, SessionHolds, read_live_runs, read_session_holds,
+    HoldSources, LiveRunStates, SessionHolds, provider_busy, read_live_runs, read_session_holds,
 };
 use crate::idle_sleep::kept_schedules::{
     FIRE_MARGIN, delete_schedules_statement, drop_expired_jobs, holds_recurring_job, next_wake_at,
@@ -180,6 +180,8 @@ type WakeOutcome = Result<(), Arc<IdleSleepError>>;
 // One session as the idle sleep follows it.
 struct SessionSleep {
     phase: SleepPhase,
+    // Drop the sender to wake any transfer waiting for an in-memory hold.
+    release: Option<watch::Sender<()>>,
     // The holds the daemon's own parts took, each a `SleepHold`.
     registered_holds: usize,
     // The wake armed for the session's next timed fire while it sleeps.
@@ -236,8 +238,8 @@ enum StopOutcome {
     NeverSleeps,
 }
 
-/// A hold a part of the daemon keeps on a session's process, including a recording or call: while it lives the
-/// session never sleeps, and its drop starts the session's idle clock.
+/// A daemon operation such as a recording or call holds the session's process awake.
+/// Dropping the last hold starts the idle clock.
 pub struct SleepHold {
     idle_sleep: Weak<SessionIdleSleep>,
     session_id: SessionId,
@@ -521,6 +523,7 @@ impl SessionIdleSleep {
                 }
             };
             entry.deferred_runs = deferred_runs;
+            entry.release = None;
             let is_retried = holds_recurring_job(&entry.kept_schedules);
             let logged_failure = match &outcome {
                 Err(failure) if kept.is_empty() && !is_deferred && !is_stopped => (!is_retried
@@ -705,6 +708,7 @@ impl SessionSleep {
     fn unknown() -> Self {
         Self {
             phase: SleepPhase::Asleep,
+            release: None,
             registered_holds: 0,
             armed_wake: None,
             served_fire: None,
@@ -716,6 +720,12 @@ impl SessionSleep {
             resume_retry: ResumeRetry::default(),
             deferred_runs: None,
         }
+    }
+
+    fn follow_release(&mut self) -> watch::Receiver<()> {
+        self.release
+            .get_or_insert_with(|| watch::Sender::new(()))
+            .subscribe()
     }
 
     // Moves the sleeping session to waking with the `kept` triggers waiting on its one resume,
@@ -736,10 +746,11 @@ impl Drop for SleepHold {
         let mut sessions = lock(&idle_sleep.sessions);
         if let Some(entry) = sessions.get_mut(&self.session_id) {
             entry.registered_holds = entry.registered_holds.saturating_sub(1);
-            if entry.registered_holds == 0
-                && let SleepPhase::Awake { idle_since } = &mut entry.phase
-            {
-                *idle_since = Some(Instant::now());
+            if entry.registered_holds == 0 {
+                entry.release = None;
+                if let SleepPhase::Awake { idle_since } = &mut entry.phase {
+                    *idle_since = Some(Instant::now());
+                }
             }
         }
     }
@@ -760,6 +771,50 @@ impl SessionProcessFollower for SessionIdleSleep {
             entry.deferred_runs = None;
             entry.resume_retry = ResumeRetry::default();
         }
+    }
+
+    fn release_hold<'a>(
+        &'a self,
+        session_id: SessionId,
+        driver: &'a dyn ProviderDriver,
+    ) -> BoxFuture<'a, Result<Option<watch::Receiver<()>>, DriverError>> {
+        async move {
+            if let Some(commands) = self.deps.running_commands.command_hold(session_id) {
+                return Ok(Some(commands));
+            }
+            // A side question can run on a session that has no open process. Subscribe
+            // before the decisive read, without registering idle sessions on preview.
+            let changes = {
+                let mut sessions = lock(&self.sessions);
+                sessions.get_mut(&session_id).map(|entry| {
+                    let held = entry.registered_holds > 0
+                        || matches!(
+                            entry.phase,
+                            SleepPhase::Waking { .. } | SleepPhase::Stopping { .. }
+                        );
+                    (held, entry.follow_release())
+                })
+            };
+            let changes = match changes {
+                Some((true, release)) => return Ok(Some(release)),
+                Some((false, release)) => release,
+                None => {
+                    if !provider_busy(
+                        &driver.idle_sleep_holds(session_id).await?,
+                        Timestamp::now(),
+                    ) {
+                        return Ok(None);
+                    }
+                    lock(&self.sessions)
+                        .entry(session_id)
+                        .or_insert_with(SessionSleep::unknown)
+                        .follow_release()
+                }
+            };
+            let holds = driver.idle_sleep_holds(session_id).await?;
+            Ok(provider_busy(&holds, Timestamp::now()).then_some(changes))
+        }
+        .boxed()
     }
 
     fn release_idle_process<'a>(

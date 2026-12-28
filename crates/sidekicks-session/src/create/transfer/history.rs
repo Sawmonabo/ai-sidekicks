@@ -24,7 +24,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
-use sidekicks_contracts::run::queued::AgentRunQueuedPayload;
+use sidekicks_contracts::run::queued::{AgentRunQueuedPayload, ChildRunProvenance};
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{SessionMessageKind, SessionMessageOrigin};
@@ -59,8 +59,8 @@ use crate::agent_tree::projection::AgentTreeProjection;
 use crate::checkpoints::store::kept::read_provider_message_id;
 use crate::create::fork::ForkError;
 use crate::create::fork::history::{
-    CopiedRuns, HelperAliases, Requests, inherit_links, rebind_positions, rekey,
-    translate_helper_ids, visit_history,
+    CopiedRuns, HelperAliases, Requests, clean_agent, inherit_links, portable_workflow,
+    rebind_positions, rekey, strip_run_authority, translate_helper_ids, visit_history,
 };
 use crate::queue_store::{QueueItemBody, QueueItemReader, QueueMessageBody};
 use crate::run::conversation_anchors::ConversationRuns;
@@ -154,7 +154,7 @@ pub(super) fn capture(
                         if queued.parent_run_id().is_none()
                             && owners.is_some_and(|owners| owners.contains(queued.run_id()))
                 );
-                files.include(event);
+                files.include(event)?;
                 if let SessionEvent::UserMessageSent(sent) = event {
                     has_messages = true;
                     if let Some(item) = sent.queue_item_id {
@@ -269,29 +269,13 @@ fn clean_message(message: &mut QueueMessageBody) {
     message.agent_picks.clear();
 }
 
-fn clean_agent(agent: &mut AgentSubscribeEntry) {
-    agent.resolved_configuration = None;
-    agent.pending_switch = None;
-    agent.binding.provider_account_id = None;
-    agent.observed_options = None;
-    agent.observed_effort = None;
-    agent.observed_output_speed = None;
-}
-
 fn portable(event: &mut SessionEvent, session: SessionId) -> Result<bool, TransferError> {
     use SessionEvent as Event;
+    if !portable_workflow(event)? {
+        return Ok(false);
+    }
+    strip_run_authority(event);
     match event {
-        Event::AgentRunQueued(AgentRunQueuedPayload::SessionAgent(row)) => {
-            row.effective_run_config = None;
-        }
-        Event::AgentRunQueued(AgentRunQueuedPayload::ResolvedAgent(row)) => {
-            if row.workflow.is_some() {
-                return Err(changed());
-            }
-            row.effective_run_config = None;
-            clean_agent(&mut row.resolved_agent);
-        }
-        Event::AgentRunRunning(row) => row.execution_posture = None,
         Event::UserMessageSent(sent) => {
             sent.client_idempotency_key = None;
             if sent.cloud_task.is_some() {
@@ -303,7 +287,6 @@ fn portable(event: &mut SessionEvent, session: SessionId) -> Result<bool, Transf
         Event::PlanProposed(proposal) => {
             proposal.plan_file_path = None;
         }
-        Event::ArtifactPublished(row) if row.workflow_run_id.is_some() => return Ok(false),
         Event::SessionNoticePosted(SessionNoticePostedPayload::Notice(
             SessionNotice::RequestUpdated { request, .. },
         )) => {
@@ -476,7 +459,7 @@ pub(super) fn restore(
         if queued_message != row.message.is_some() {
             return Err(changed());
         }
-        files.include(&original_event);
+        files.include(&original_event)?;
         let inherited = retained.get(count);
         count += 1;
         let sequence = if let Some((_, sequence)) = inherited {
@@ -517,7 +500,7 @@ pub(super) fn restore(
             });
         }
         let mut event = SessionEvent::from_envelope(envelope).map_err(ForkError::from)?;
-        inherit_links(plan.session_id, envelope, &mut event, &mut ids.mapped)?;
+        inherit_links(envelope, &mut event, &mut ids)?;
         rebind_positions(&mut event, &mut ids, &sequences)?;
         if let SessionEvent::AgentRunQueued(queued) = &event {
             let owner = stored_runs
@@ -528,6 +511,13 @@ pub(super) fn restore(
             }
             match queued {
                 AgentRunQueuedPayload::ResolvedAgent(start) => {
+                    // A workflow parent must never bind to an unrelated local run.
+                    if start.reached_by == Some(ChildRunProvenance::WorkflowStep)
+                        && let Some(parent) = start.parent_run_id
+                        && stored_runs.read_run(&parent)?.is_some()
+                    {
+                        return Err(conflict());
+                    }
                     let agent = start.resolved_agent.agent_id;
                     if !runs.has_agent(agent) {
                         helpers::check_agent(reader, session, agent, inherited.is_some())?;

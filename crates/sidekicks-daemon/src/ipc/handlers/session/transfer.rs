@@ -2,7 +2,7 @@
 //! from a verified file receipt. It publishes the session only after the source cutover.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use futures::FutureExt as _;
 use sidekicks_artifact::admission::UploadAdmission;
@@ -41,6 +41,9 @@ use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::hosted_account::{HostedSignIn, RemoteGrant};
+use crate::ipc::handlers::cloud::CloudMethods;
+use crate::orchestration::account_switch::AccountSwitch;
+use crate::orchestration::session_messages::SessionMessageService;
 use crate::orchestration::session_messages::peers::Endpoint;
 use crate::remote::lifecycle::{RemoteControl, machine_denied as denied};
 
@@ -58,7 +61,11 @@ pub(crate) const SESSION_TRANSFER_STATEMENT_CAPACITY: usize = 7;
 /// Shared session services, using the same transition gate as every other writer.
 pub(crate) struct TransferStart {
     /// Resume deferred local account moves after a capture releases its source.
-    pub(crate) account_switch: Arc<crate::orchestration::account_switch::AccountSwitch>,
+    pub(crate) account_switch: Arc<AccountSwitch>,
+    /// Resume this computer's pending reports and interrupted patches on release.
+    pub(crate) cloud: Weak<CloudMethods>,
+    /// Rearm the existing reminder timer when delivery becomes possible again.
+    pub(crate) messages: Weak<SessionMessageService>,
     /// Native and local history publication.
     pub(crate) forks: Arc<SessionForks>,
     /// Session and operation snapshots.
@@ -95,7 +102,7 @@ pub(crate) struct TransferStart {
 
 /// Registered once. Only the enabled Remote Control lifetime drives outbound work.
 pub(crate) struct SessionTransfers {
-    account_switch: Arc<crate::orchestration::account_switch::AccountSwitch>,
+    released: ReleaseFollowers,
     reads: Arc<DatabaseReadPool>,
     writer: Arc<DatabaseWriter>,
     forks: Arc<SessionForks>,
@@ -126,13 +133,49 @@ struct Reader {
     depends_on_connection: bool,
 }
 
+// The writer publishes without waiting for any follower to query the database.
+#[derive(Clone)]
+struct ReleaseFollowers {
+    account_switch: Arc<AccountSwitch>,
+    cloud: Weak<CloudMethods>,
+    messages: Weak<SessionMessageService>,
+    stop: CancellationToken,
+}
+
+impl ReleaseFollowers {
+    async fn follow(self, session: SessionId, released: bool) {
+        // A completed move away also retires any deferred account choice.
+        self.account_switch.follow_after_thaw(session);
+        if !released || self.stop.is_cancelled() {
+            return;
+        }
+        tokio::join!(
+            async {
+                if let Some(messages) = self.messages.upgrade() {
+                    messages.arm_reminders().await;
+                }
+            },
+            async {
+                if let Some(cloud) = self.cloud.upgrade() {
+                    cloud.follow_after_thaw(session, &self.stop).await;
+                }
+            }
+        );
+    }
+}
+
 /// Register both public controls and the restricted peer methods. Fail on a duplicate.
 pub(crate) fn register(
     builder: &mut MethodRegistryBuilder,
     start: TransferStart,
 ) -> Result<(), RegistrationError> {
     let transfers = Arc::new(SessionTransfers {
-        account_switch: start.account_switch,
+        released: ReleaseFollowers {
+            account_switch: start.account_switch,
+            cloud: start.cloud,
+            messages: start.messages,
+            stop: start.stop.clone(),
+        },
         reads: start.reads,
         writer: start.writer,
         forks: start.forks,

@@ -24,7 +24,7 @@ use sidekicks_store::data_folder::transfer::MoveChange;
 use sidekicks_store::events::session::ownership::SESSION_WRITES;
 use tokio_util::sync::CancellationToken;
 
-use super::preview::Busy;
+use super::preview::{Busy, DELIVERIES_DRAINED};
 use super::storage::Allocation;
 use super::store::{Operation, phase, statement};
 use super::{
@@ -79,7 +79,8 @@ impl SessionTransfers {
                     let op = self.owned(request, &context).await?;
                     let session = op.plan.session_id;
                     if op.phase != Phase::Canceled {
-                        self.write(session, vec![op.cancel(None)]).await?;
+                        self.write_releasing(session, vec![op.cancel(None)], true)
+                            .await?;
                         if let Some(token) = lock(&self.running).get(&id) {
                             token.cancel();
                         }
@@ -242,7 +243,8 @@ impl SessionTransfers {
                 ],
             )
         };
-        self.write(current.plan.session_id, vec![save]).await?;
+        self.write_releasing(current.plan.session_id, vec![save], failed)
+            .await?;
         // A retry can commit before this task leaves the running set. Rescan
         // after releasing the slot even if that earlier wake was consumed.
         Ok(true)
@@ -306,7 +308,7 @@ impl SessionTransfers {
         let mut events = self.followers.change_count(&session);
         let mut refreshes = self.list_feed.refreshes();
         let mut terminals = self.shells.activity();
-        // Withdrawing a refused continuation can retire its release without an event.
+        // Receipt retirement and seed admission in the other session need no event here.
         let mut commits = self.writer.follow_commits();
         loop {
             check_live(grant, endpoint, cancel)?;
@@ -324,7 +326,7 @@ impl SessionTransfers {
             if matches!(source.waiting, Some(Busy::Reconciling)) {
                 return Err(refuse("Wait for terminal history to load and try again"));
             }
-            let Some(busy) = source.waiting else {
+            let Some(mut busy) = source.waiting else {
                 let Some(_admission) = admission else {
                     drop(hold);
                     // A waiting writer would refuse a continuation that still needs
@@ -340,6 +342,10 @@ impl SessionTransfers {
                     .await?;
                 op.plan.revision = source.revision;
                 let mut writes = op.admission();
+                writes.push(statement(
+                    &DELIVERIES_DRAINED,
+                    vec![session.to_string().into()],
+                ));
                 writes.push(statement(
                     "UPDATE session_transfers SET phase='preparing',reason=NULL,plan=?
                      WHERE id=? AND phase='waiting' AND retry=0",
@@ -370,12 +376,13 @@ impl SessionTransfers {
             }
             tokio::select! {
                 () = cancel.cancelled() => return Err(HandlerError::Canceled),
+                () = busy.process_released() => {}
                 result = events.changed() => result.map_err(internal)?,
                 result = refreshes.changed(), if matches!(busy, Busy::Delivery) =>
                     result.map_err(internal)?,
                 result = terminals.changed(), if matches!(busy, Busy::Terminal) =>
                     result.map_err(internal)?,
-                result = commits.changed(), if matches!(busy, Busy::Limit) =>
+                result = commits.changed(), if matches!(busy, Busy::Limit | Busy::Delivery) =>
                     result.map_err(internal)?,
                 result = self.provider_sessions.conversation_writer(session,WriterRead::AfterExit),
                     if matches!(busy, Busy::External) => {
@@ -445,7 +452,7 @@ impl SessionTransfers {
         let (total, inventory) = blocks::capture(self, &id, &root, files, cancel).await?;
         op.total = SafeInt::new(total).ok_or_else(changed)?;
         self.frozen(op).await?;
-        self.write(
+        self.write_releasing(
             session,
             vec![statement(
                 "UPDATE session_transfers SET phase='sending',total=?,inventory_digest=?
@@ -456,6 +463,7 @@ impl SessionTransfers {
                     id.to_string().into(),
                 ],
             )],
+            op.plan.mode == Mode::Copy,
         )
         .await?;
         op.phase = Phase::Sending;
@@ -622,7 +630,7 @@ impl SessionTransfers {
                         &self.reads,
                         &op.plan,
                         MoveChange::HandBack,
-                        self.write(session, op.hand_back()),
+                        self.write_releasing(session, op.hand_back(), op.plan.mode == Mode::Move),
                     )
                     .await
                     .map_err(internal)?

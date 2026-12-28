@@ -24,6 +24,7 @@ use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
+use tokio::sync::watch;
 
 use crate::provider_session::ProviderSessions;
 use crate::provider_session::errors::ProviderSessionError;
@@ -150,6 +151,21 @@ impl ProviderSessions {
             .process_follower
             .release_idle_process(hold, close)
             .await)
+    }
+
+    /// Read the actual process holds before offering or freezing a transfer. Fails
+    /// if the session's driver cannot be resolved or inspected.
+    pub async fn transfer_hold(
+        &self,
+        session_id: SessionId,
+        provider: &ProviderId,
+    ) -> Result<Option<watch::Receiver<()>>, ProviderSessionError> {
+        let driver = self.deps.providers.lookup(provider)?;
+        Ok(self
+            .deps
+            .process_follower
+            .release_hold(session_id, driver.as_ref())
+            .await?)
     }
 
     /// Release only this session's idle process. The caller already froze admission

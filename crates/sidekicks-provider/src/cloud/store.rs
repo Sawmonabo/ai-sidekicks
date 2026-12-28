@@ -27,6 +27,7 @@ use sidekicks_store::database::statement::place_value;
 use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, place_column, text_column,
 };
+use sidekicks_store::events::session::ownership::writable_sql;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 use sidekicks_workspace::project::records::session_project_sql;
@@ -41,7 +42,8 @@ pub const CLOUD_STORE_STATEMENT_CAPACITY: usize = 11;
 
 /// The checkpoints whose changes still belong to a session, including after partial Undo.
 pub const ACTIVE_BRING_BACKS: &str =
-    "SELECT session_id, json_extract(work, '$.bringBack.snapshotId') AS snapshot_id, retained_file_count
+    "SELECT session_id, json_extract(work, '$.bringBack.snapshotId') AS snapshot_id,
+            retained_file_count
      FROM cloud_tasks WHERE bring_back_claim IS NULL AND retained_file_count > 0";
 
 /// Pending versions may have been published but have no durable file result yet.
@@ -57,9 +59,13 @@ pub const BRING_BACK_SESSIONS: &str =
 #[derive(Clone, Copy)]
 pub struct BringBackCutoff(i64);
 
-/// One interrupted claim's event id, used to page without decoding other claims' plans.
+/// One interrupted claim, paged without decoding other claims' plans.
 #[derive(Clone)]
-pub struct PendingBringBack(String);
+pub struct PendingBringBack {
+    /// Take this session's transition before loading the plan.
+    pub session_id: SessionId,
+    revision: String,
+}
 
 static PROJECT_ENVIRONMENT: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -213,29 +219,42 @@ impl CloudStore {
             .await
     }
 
-    /// One page of interrupted applications. Fails on a database read error.
+    /// One page of local interrupted applications at startup or for a released session.
+    /// Fails on a database read error.
     pub async fn pending_bring_backs(
         &self,
         cutoff: BringBackCutoff,
         after: Option<PendingBringBack>,
+        session: Option<SessionId>,
     ) -> Result<Vec<PendingBringBack>, CloudReadError> {
+        static CLAIMS: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT c.revision, c.session_id FROM cloud_tasks c
+                 JOIN session_events e ON e.id = c.revision AND e.session_id = c.session_id
+                 WHERE c.bring_back_claim IS NOT NULL AND c.revision > ?1
+                   AND e.rowid < ?2 AND e.type = ?3
+                   AND (?4 IS NULL OR c.session_id = ?4) AND {}
+                 ORDER BY c.revision LIMIT 32",
+                writable_sql("c.session_id")
+            )
+        });
         self.reads
             .read(ReadLength::Short, move |reader| {
                 Ok(reader
-                    .prepare_cached(
-                        "SELECT c.revision FROM cloud_tasks c
-                         JOIN session_events e ON e.id = c.revision AND e.session_id = c.session_id
-                         WHERE c.bring_back_claim IS NOT NULL AND c.revision > ?
-                           AND e.rowid < ? AND e.type = ?
-                         ORDER BY c.revision LIMIT 32",
-                    )?
+                    .prepare_cached(&CLAIMS)?
                     .query_map(
                         params![
-                            after.map_or_else(String::new, |id| id.0),
+                            after.map_or_else(String::new, |id| id.revision),
                             cutoff.0,
-                            SessionEventType::CloudTaskCheckpointed.as_str()
+                            SessionEventType::CloudTaskCheckpointed.as_str(),
+                            session.map(|id| id.to_string()),
                         ],
-                        |row| row.get(0).map(PendingBringBack),
+                        |row| {
+                            Ok(PendingBringBack {
+                                revision: row.get(0)?,
+                                session_id: text_column(row, 1, |text| SessionId::new(&text))?,
+                            })
+                        },
                     )?
                     .collect::<rusqlite::Result<_>>()?)
             })
@@ -253,15 +272,16 @@ impl CloudStore {
             format!(
                 "SELECT c.session_id, e.payload, c.work, c.bring_back_claim, c.task_id
                  FROM cloud_tasks c JOIN session_events e ON e.id = c.revision
-                 WHERE c.revision = ? AND c.bring_back_claim IS NOT NULL
-                   AND e.session_id = c.session_id AND {}",
+                 WHERE c.revision = ? AND c.session_id = ? AND c.bring_back_claim IS NOT NULL
+                   AND e.session_id = c.session_id AND {} AND {}",
+                writable_sql("c.session_id"),
                 outside_skipped_ranges_sql("e")
             )
         });
         self.reads
             .read(ReadLength::Short, move |reader| {
                 let mut plan = reader.prepare_cached(&PLAN)?;
-                let mut rows = plan.query([id.0])?;
+                let mut rows = plan.query([id.revision, id.session_id.to_string()])?;
                 let Some(row) = rows.next()? else {
                     return Ok(None);
                 };
@@ -371,7 +391,8 @@ impl CloudStore {
                     .prepare_cached(
                         "SELECT DISTINCT json_extract(coalesce(work,submission), '$.environment'),
                                  json_extract(coalesce(work,submission), '$.environmentId')
-                         FROM cloud_tasks WHERE account_id = ? AND environment IS NOT NULL ORDER BY 1,2",
+                         FROM cloud_tasks WHERE account_id = ? AND environment IS NOT NULL
+                         ORDER BY 1,2",
                     )?
                     .query_map([account.as_str()], environment)?
                     .collect::<rusqlite::Result<_>>()?;
@@ -383,19 +404,28 @@ impl CloudStore {
             .await
     }
 
-    /// The poll jobs to resume at startup. Fails when the projection cannot be read.
-    pub async fn groups(&self) -> Result<Vec<PollGroup>, CloudReadError> {
+    /// The poll jobs to resume at startup or after a session becomes writable again.
+    /// Fails when the projection cannot be read.
+    pub async fn groups(
+        &self,
+        session: Option<SessionId>,
+    ) -> Result<Vec<PollGroup>, CloudReadError> {
+        static GROUPS: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT DISTINCT c.account_id, c.environment, s.place,
+                    json_extract(coalesce(c.submission, c.work), '$.provider')
+                 FROM cloud_tasks c JOIN sessions s ON s.id = c.session_id
+                 WHERE (c.state IS NULL OR c.state = 'pending')
+                    AND c.environment IS NOT NULL AND (?1 IS NULL OR c.session_id = ?1)
+                    AND {}",
+                writable_sql("c.session_id")
+            )
+        });
         self.reads
             .read(ReadLength::Short, move |reader| {
                 Ok(reader
-                    .prepare_cached(
-                        "SELECT DISTINCT c.account_id, c.environment, s.place,
-                            json_extract(coalesce(c.submission, c.work), '$.provider')
-                         FROM cloud_tasks c JOIN sessions s ON s.id = c.session_id
-                         WHERE (c.state IS NULL OR c.state = 'pending')
-                            AND c.environment IS NOT NULL",
-                    )?
-                    .query_map([], |row| {
+                    .prepare_cached(&GROUPS)?
+                    .query_map([session.map(|id| id.to_string())], |row| {
                         Ok(PollGroup {
                             account: text_column(row, 0, closed_word)?,
                             environment: text_column(row, 1, CloudEnvironmentLabel::new)?,
@@ -410,18 +440,22 @@ impl CloudStore {
 
     /// Tasks requiring a list on this tick. Fails when the projection cannot be read.
     pub async fn pending(&self, group: PollGroup) -> Result<Vec<PendingTask>, CloudReadError> {
+        static PENDING: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT c.task_id, c.session_id, c.work IS NULL,
+                    coalesce(c.submission, json_remove(c.work, '$.state', '$.bringBack',
+                        '$.taskId', '$.sessionId', '$.kind'))
+                 FROM cloud_tasks c JOIN sessions s ON s.id = c.session_id
+                 WHERE c.account_id = ? AND c.environment = ? AND s.place IS ?
+                    AND json_extract(coalesce(c.submission, c.work), '$.provider') = ?
+                    AND (c.state IS NULL OR c.state = 'pending') AND {}",
+                writable_sql("c.session_id")
+            )
+        });
         self.reads
             .read(ReadLength::Short, move |reader| {
                 Ok(reader
-                    .prepare_cached(
-                        "SELECT c.task_id, c.session_id, c.work IS NULL,
-                            coalesce(c.submission, json_remove(c.work, '$.state', '$.bringBack',
-                                '$.taskId', '$.sessionId', '$.kind'))
-                         FROM cloud_tasks c JOIN sessions s ON s.id = c.session_id
-                         WHERE c.account_id = ? AND c.environment = ? AND s.place IS ?
-                            AND json_extract(coalesce(c.submission, c.work), '$.provider') = ?
-                            AND (c.state IS NULL OR c.state = 'pending')",
-                    )?
+                    .prepare_cached(&PENDING)?
                     .query_map(
                         params![
                             group.account.as_str(),

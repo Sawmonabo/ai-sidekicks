@@ -71,9 +71,11 @@ export function RunActivity(props: WorkflowSessionProps): React.JSX.Element {
             <WireFigure value={formatUnitDuration(activity.posted.durationMs)} />
           </>
         )}
-        <button type="button" className="meridian-link-button" onClick={() => openRun(runId)}>
-          Open run
-        </button>
+        {activity.kind === "progress" || !activity.posted.historical ? (
+          <button type="button" className="meridian-link-button" onClick={() => openRun(runId)}>
+            Open run
+          </button>
+        ) : null}
       </div>
       {activity.kind === "result" ? (
         <>

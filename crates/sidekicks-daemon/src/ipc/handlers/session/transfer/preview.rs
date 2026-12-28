@@ -2,7 +2,7 @@
 //! the peer identity, source revision, selected account and destination checkout.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::byte_length::fits_response;
@@ -30,6 +30,7 @@ use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::registry::{HandlerContext, HandlerError};
 use sidekicks_provider::driver::session_messages::WriterRead;
+use sidekicks_session::create::hand_off::seed_not_admitted_sql;
 use sidekicks_session::messaging::paused_queue::{MessageSource, held_for, read_message_receipt};
 use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_session::queue_store::limits::PendingLimit;
@@ -43,9 +44,34 @@ use sidekicks_store::events::session::read::SessionEventReads;
 use sidekicks_workspace::clone::service::repository_key;
 use sidekicks_workspace::git::transfer;
 use sidekicks_workspace::working_folder::{SessionWorkingFolder, read_working_folder};
+use tokio::sync::watch;
 
 use super::store::{Operation, statement};
 use super::{Endpoint, SessionTransfers, changed, denied, digest, internal, refuse, remote_error};
+
+// Both sessions must stay writable through seed admission or withdrawal, even before
+// birth or after a failed send. The other receipts belong to the hosted caller alone.
+// A lead can finish its turn before a result is queued or retired, including on recovery.
+pub(super) static DELIVERIES_DRAINED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 WHERE NOT EXISTS (
+           SELECT 1 FROM session_hand_offs AS h
+           WHERE (h.planning_session_id=?1 OR h.session_id=?1) AND {}
+         ) AND NOT EXISTS (
+           SELECT 1 FROM session_waits WHERE session_id=?1 AND caller_run<>''
+         ) AND NOT EXISTS (
+           SELECT 1 FROM session_local_receipts
+           WHERE source_session_id=?1 AND question IS NOT NULL AND admitted=0
+             AND json_extract(question,'$.child')=0 AND json_extract(question,'$.terminal') IS NULL
+         ) AND NOT EXISTS (
+           SELECT 1 FROM command_receipts AS command JOIN runs ON runs.run_id=command.run_id
+           WHERE runs.session_id=?1 AND runs.parent_run_id IS NULL
+             AND command.started_at IS NOT NULL AND command.completed_at IS NULL
+             AND command.backgrounded=1 AND command.delivered=0 AND command.session_stopped=0
+         )",
+        seed_not_admitted_sql("h")
+    )
+});
 
 #[derive(Clone)]
 pub(super) struct Offer {
@@ -63,9 +89,8 @@ pub(super) struct Offer {
     deferrable: bool,
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum Busy {
-    Work,
+    Work(Option<watch::Receiver<()>>),
     Approval,
     Limit,
     Queued,
@@ -76,9 +101,18 @@ pub(super) enum Busy {
 }
 
 impl Busy {
-    pub(super) fn reason(self) -> &'static str {
+    pub(super) async fn process_released(&mut self) {
+        if let Self::Work(Some(release)) = self {
+            // The owner closes the channel when it releases the hold.
+            let _closed = release.changed().await;
+        } else {
+            std::future::pending().await
+        }
+    }
+
+    pub(super) fn reason(&self) -> &'static str {
         match self {
-            Self::Work => "Waiting for current work to finish",
+            Self::Work(_) => "Waiting for current work to finish",
             Self::Approval => "Waiting for approval",
             Self::Limit => "Waiting for a run to continue after a limit change",
             Self::Queued => "Waiting for queued messages",
@@ -305,9 +339,9 @@ impl SessionTransfers {
             return Err(changed());
         }
         if admission.is_none() {
-            source.waiting.get_or_insert(Busy::Work);
+            source.waiting.get_or_insert(Busy::Work(None));
         }
-        if let Some(reason) = source.waiting {
+        if let Some(reason) = &source.waiting {
             if !request.after_work {
                 return Err(refuse(reason.reason()));
             }
@@ -364,6 +398,12 @@ impl SessionTransfers {
             discard_pending: false,
         };
         let mut writes = op.admission();
+        if op.phase == Phase::Preparing {
+            writes.push(statement(
+                &DELIVERIES_DRAINED,
+                vec![session.to_string().into()],
+            ));
+        }
         writes.push(statement(
             "SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM session_transfers
                     WHERE session_id=?1 AND incoming=0
@@ -473,7 +513,7 @@ impl SessionTransfers {
                         .list_live_runs(Some(&id))?
                         .is_empty()
                 {
-                    Some(Busy::Work)
+                    Some(Busy::Work(None))
                 } else if queued {
                     Some(Busy::Queued)
                 } else if QueueItemReader::new(&reader)
@@ -500,6 +540,12 @@ impl SessionTransfers {
         if source.waiting.is_none() {
             if self.shells.occupies_session(&id) {
                 source.waiting = Some(Busy::Terminal);
+            } else if let Some(release) = self
+                .provider_sessions
+                .transfer_hold(id, &source.provider)
+                .await?
+            {
+                source.waiting = Some(Busy::Work(Some(release)));
             } else {
                 source.waiting = match self
                     .provider_sessions
@@ -688,6 +734,12 @@ fn pending_messages(
     reader: &rusqlite::Connection,
     session: SessionId,
 ) -> rusqlite::Result<Option<Busy>> {
+    if !reader
+        .prepare(&DELIVERIES_DRAINED)?
+        .exists([session.text().as_str()])?
+    {
+        return Ok(Some(Busy::Delivery));
+    }
     // Use the same live indices as delivery and withdrawal. A terminal address may
     // alias a session id without either end writing to this session's log.
     for message in held_for(reader, session, None)? {

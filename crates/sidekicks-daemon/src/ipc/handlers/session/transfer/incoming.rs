@@ -277,7 +277,11 @@ impl SessionTransfers {
                 // waits behind this operation and reads Complete without installing again.
                 // Match the start path's lock order. A concurrent switch either sees the
                 // published session, or finishes choosing the payer before activation.
-                let provider = self.account_switch.hold_transfer_activation(&op.plan).await;
+                let provider = self
+                    .released
+                    .account_switch
+                    .hold_transfer_activation(&op.plan)
+                    .await;
                 let session = self.transition_lock.acquire(op.destination).await;
                 check(&grant, &endpoint, &op)?;
                 let outcome = self
@@ -297,15 +301,26 @@ impl SessionTransfers {
                     .await?;
                 drop(session);
                 drop(provider);
+                // A lost reply can follow a committed activation. If even the receipt
+                // read fails, let the followers check durable ownership independently.
+                let released = outcome.is_ok()
+                    || match self.operation(id).await {
+                        Ok(current) => current.is_some_and(|op| op.phase == Phase::Complete),
+                        Err(error) => {
+                            super::outgoing::log_error(&error);
+                            true
+                        }
+                    };
+                if released {
+                    tokio::spawn(self.released.clone().follow(op.destination, true));
+                    self.notify(op.destination);
+                    self.watch_wake.notify_one();
+                    self.wake();
+                }
                 if let Err(error) = outcome {
                     check(&grant, &endpoint, &op)?;
                     return self.installation_error(&op, error).await;
                 }
-                // A return can also settle a previous outbound move on this computer.
-                self.account_switch.follow_after_thaw(op.destination);
-                self.notify(op.destination);
-                self.watch_wake.notify_one();
-                self.wake();
                 Ok(receipt(Phase::Complete))
             },
             |_| {},

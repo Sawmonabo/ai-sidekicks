@@ -52,6 +52,7 @@ use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::read::session_read_bound;
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::provider_session::ProviderSessionsDeps;
@@ -209,6 +210,14 @@ impl RecordedProcessFollowing {
 impl SessionProcessFollower for RecordedProcessFollowing {
     fn follow_awake(&self, session_id: SessionId) {
         lock(&self.followed).push(session_id);
+    }
+
+    fn release_hold<'a>(
+        &'a self,
+        _session_id: SessionId,
+        _driver: &'a dyn ProviderDriver,
+    ) -> BoxFuture<'a, Result<Option<watch::Receiver<()>>, DriverError>> {
+        std::future::ready(Ok(None)).boxed()
     }
 
     fn release_idle_process<'a>(

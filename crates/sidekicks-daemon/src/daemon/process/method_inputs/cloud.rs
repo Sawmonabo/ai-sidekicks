@@ -1,7 +1,7 @@
 //! The method inputs that cloud submissions, task lists and bring-backs share.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
 use sidekicks_provider::cloud::store::CloudStore;
@@ -85,6 +85,7 @@ impl CloudStart {
         );
         let methods = Arc::new(CloudMethods {
             poller,
+            recovery_cutoff: OnceLock::new(),
             writer: self.writer,
             read_bound: self.read_bound,
             starts: Arc::clone(starts),

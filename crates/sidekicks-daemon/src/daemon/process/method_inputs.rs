@@ -589,8 +589,7 @@ pub(crate) async fn register_method_inputs(
         stop_intent,
         mcp_dispatch: Arc::clone(&mcp_dispatch),
     })?;
-    let starts = &accounts.starts;
-    let creator = &worktree_creator;
+    let (creator, starts) = (&worktree_creator, &accounts.starts);
     let cloud = cloud.register(builder, &session, &workspace, creator, &imports, starts)?;
     let driver_methods = Arc::new(DriverMethodSources {
         pool: Arc::clone(&reads),
@@ -690,6 +689,8 @@ pub(crate) async fn register_method_inputs(
             provider_sessions: Arc::clone(&session.provider_sessions),
             accounts: accounts.registry,
             account_switch: Arc::clone(&accounts.methods.account_switch),
+            cloud: Arc::downgrade(&cloud),
+            messages: Arc::downgrade(&session_messages),
             shells: Arc::clone(&shells),
             admission: Arc::clone(&artifacts.admission),
             watch_wake: Arc::clone(&actions.watch_wake),

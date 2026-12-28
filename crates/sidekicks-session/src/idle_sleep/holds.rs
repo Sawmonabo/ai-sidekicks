@@ -11,7 +11,7 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::driver::contract::ProviderDriver;
-use sidekicks_provider::driver::idle_sleep::KeptSchedule;
+use sidekicks_provider::driver::idle_sleep::{IdleSleepHolds, KeptSchedule};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
 use crate::idle_sleep::IdleSleepError;
@@ -101,12 +101,7 @@ pub(super) async fn read_session_holds(
         )
         .await?;
     let process_busy = sources.running_commands.has_running_commands(session_id)
-        || provider_holds.open_requests > 0
-        || provider_holds.is_side_question_running
-        || provider_holds
-            .schedules
-            .iter()
-            .any(|schedule| holds_awake(schedule, now));
+        || provider_busy(&provider_holds, now);
     Ok(SessionHolds {
         is_held: process_busy
             || is_message_waiting
@@ -115,4 +110,13 @@ pub(super) async fn read_session_holds(
         has_runs: !runs.is_empty(),
         schedules: provider_holds.schedules,
     })
+}
+
+pub(super) fn provider_busy(holds: &IdleSleepHolds, now: Timestamp) -> bool {
+    holds.open_requests > 0
+        || holds.is_side_question_running
+        || holds
+            .schedules
+            .iter()
+            .any(|schedule| holds_awake(schedule, now))
 }

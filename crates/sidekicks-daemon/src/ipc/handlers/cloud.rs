@@ -2,7 +2,7 @@
 //! one records a person's message directly, bypassing the queue and the local agent.
 
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use futures::{FutureExt as _, StreamExt as _};
 use serde_json::json;
@@ -84,6 +84,8 @@ pub(crate) struct CloudMethods {
     pub(crate) terminal: CloudTerminal,
     /// The workspace and checkpoint services.
     pub(crate) bring_back: BringBack,
+    /// Only an uninterrupted startup pass can authorize reconciliation of older claims.
+    pub(crate) recovery_cutoff: OnceLock<BringBackCutoff>,
     /// The session's committed changes.
     pub(crate) followers: Arc<SessionEventFollowers>,
 }
@@ -274,48 +276,61 @@ impl CloudMethods {
         };
         match cutoff {
             Ok(cutoff) => {
-                let methods = Arc::clone(self);
-                let stop = stop.clone();
-                self.bring_back.folder_work.spawn(async move {
-                    tokio::select! {
-                        () = stop.cancelled() => {}
-                        result = methods.recover_claims(cutoff) => {
-                            if let Err(error) = result {
-                                recovery_read_failed(&error);
-                            }
-                        }
-                    }
-                });
+                self.recovery_cutoff.get_or_init(|| cutoff);
+                self.resume_claims(None, stop);
             }
             Err(error) => recovery_read_failed(&error),
         }
     }
 
-    async fn recover_claims(&self, cutoff: BringBackCutoff) -> Result<(), CloudReadError> {
+    /// Reconsider only the released session's own pending work, never imported history.
+    pub(crate) async fn follow_after_thaw(
+        self: &Arc<Self>,
+        session: SessionId,
+        stop: &CancellationToken,
+    ) {
+        self.resume_claims(Some(session), stop);
+        self.poller.resume(Some(session)).await;
+    }
+
+    fn resume_claims(self: &Arc<Self>, session: Option<SessionId>, stop: &CancellationToken) {
+        let Some(&cutoff) = self.recovery_cutoff.get() else {
+            return;
+        };
+        let methods = Arc::clone(self);
+        let stop = stop.clone();
+        self.bring_back.folder_work.spawn(async move {
+            tokio::select! {
+                () = stop.cancelled() => {}
+                result = methods.recover_claims(cutoff, session) => {
+                    if let Err(error) = result {
+                        recovery_read_failed(&error);
+                    }
+                }
+            }
+        });
+    }
+
+    async fn recover_claims(
+        &self,
+        cutoff: BringBackCutoff,
+        session: Option<SessionId>,
+    ) -> Result<(), CloudReadError> {
         let store = &self.poller.store;
         let mut after = None;
         loop {
-            let page = store.pending_bring_backs(cutoff, after).await?;
+            let page = store.pending_bring_backs(cutoff, after, session).await?;
             let Some(last) = page.last() else {
                 return Ok(());
             };
             after = Some(last.clone());
             futures::stream::iter(page)
                 .for_each_concurrent(4, |id| async move {
-                    match store
-                        .pending_bring_back(id, Arc::clone(&self.read_bound))
-                        .await
-                    {
-                        Ok(Some(claim)) => {
-                            if let Err(error) = self.recover_bring_back(claim).await {
-                                tracing::warn!(
-                                    error = &error as &(dyn Error + 'static),
-                                    "could not reconcile an interrupted cloud patch"
-                                );
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(error) => recovery_read_failed(&error),
+                    if let Err(error) = self.recover_bring_back(id).await {
+                        tracing::warn!(
+                            error = &error as &(dyn Error + 'static),
+                            "could not reconcile an interrupted cloud patch"
+                        );
                     }
                 })
                 .await;
@@ -591,10 +606,11 @@ impl CloudMethods {
             None
         };
         let _admission = self.begin_action()?;
-        let _transition = self.active_session(session).await?;
+        let transition = self.bring_back.transition_lock.acquire(session).await;
         if let Some(receipt) = send.prior(self).await? {
             return Ok(receipt);
         }
+        self.active_session(&transition).await?;
         if let Access::Allowed(destination) = &access
             && (self.folder(session).await? != destination.folder
                 || self

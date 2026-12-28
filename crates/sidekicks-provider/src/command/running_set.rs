@@ -1,8 +1,8 @@
 //! The commands each session's agents run, provider-neutral: one row per command the provider
 //! reports, in start order, paired with the wrapper that runs it where one does, so its output,
 //! input wait and askpass prompt reach its row. Every change reaches the session's subscribers as
-//! the whole set, a command's live output is kept within a session budget, and each command's ending is
-//! appended once, after its run if need be, on the binding of the run that started the command.
+//! the whole set. Live output stays within a session budget. Each command's ending is appended
+//! once, after its run if need be, on the binding of the run that started the command.
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -126,6 +126,9 @@ pub struct RunningCommandSets {
 
 struct SessionCommands {
     rows: Vec<CommandRow>,
+    // A transfer needs the ending in the transcript even after the live row goes.
+    pending_endings: usize,
+    drained: Option<watch::Sender<()>>,
     waits: waits::BridgeWaits,
     openings: openings::Openings,
     unpaired: Vec<UnpairedWrapper>,
@@ -276,12 +279,25 @@ impl RunningCommandSets {
         RunningCommandFeed::new(Arc::clone(&self.sessions), session_id, changed)
     }
 
-    /// Whether a command of `session_id` still runs: one the provider reported, or one whose
-    /// wrapper started before the provider named it.
+    /// Whether a command still owns the session, from an unnamed wrapper or a provider
+    /// report through appending the command's ending.
     pub fn has_running_commands(&self, session_id: SessionId) -> bool {
         self.lock()
             .get(&session_id)
-            .is_some_and(|commands| !commands.rows.is_empty() || !commands.unpaired.is_empty())
+            .is_some_and(SessionCommands::is_busy)
+    }
+
+    /// Watch through the last command, unnamed wrapper and ending. The channel closes
+    /// when they drain. Check again before releasing the process.
+    pub fn command_hold(&self, session_id: SessionId) -> Option<watch::Receiver<()>> {
+        let mut sessions = self.lock();
+        let commands = sessions.get_mut(&session_id)?;
+        commands.is_busy().then(|| {
+            commands
+                .drained
+                .get_or_insert_with(|| watch::Sender::new(()))
+                .subscribe()
+        })
     }
 
     /// Whether the original command is still held, including while an approval
@@ -414,7 +430,16 @@ impl RunningCommandSets {
         let summary = summary.filter(|_| row.shell.is_some() || ending == CommandEnding::Failed);
         let binding_id = row.start.binding_id;
         let endings = Arc::clone(&self.endings);
-        tokio::spawn(async move { endings.append(binding_id, payload, summary).await });
+        let sessions = Arc::clone(&self.sessions);
+        commands.pending_endings += 1;
+        tokio::spawn(async move {
+            endings.append(binding_id, payload, summary).await;
+            let mut sessions = lock(&sessions);
+            if let Some(commands) = sessions.get_mut(&session_id) {
+                commands.pending_endings -= 1;
+                SessionCommands::prune(&mut sessions, session_id);
+            }
+        });
     }
 }
 
@@ -733,6 +758,8 @@ impl Default for SessionCommands {
     fn default() -> Self {
         Self {
             rows: Vec::new(),
+            pending_endings: 0,
+            drained: None,
             waits: waits::BridgeWaits::default(),
             openings: openings::Openings::default(),
             unpaired: Vec::new(),
@@ -744,12 +771,18 @@ impl Default for SessionCommands {
 }
 
 impl SessionCommands {
+    fn is_busy(&self) -> bool {
+        !self.rows.is_empty() || !self.unpaired.is_empty() || self.pending_endings != 0
+    }
+
     // Remove the watch only after every owner has released the same session.
     fn prune(sessions: &mut HashMap<SessionId, Self>, session: SessionId) {
-        if sessions.get(&session).is_some_and(|commands| {
-            commands.rows.is_empty()
-                && commands.waits.is_empty()
-                && commands.unpaired.is_empty()
+        if sessions.get_mut(&session).is_some_and(|commands| {
+            if commands.is_busy() {
+                return false;
+            }
+            commands.drained = None;
+            commands.waits.is_empty()
                 && commands.apart_runs.is_empty()
                 && commands.openings.is_empty()
                 && commands.changed.receiver_count() == 0

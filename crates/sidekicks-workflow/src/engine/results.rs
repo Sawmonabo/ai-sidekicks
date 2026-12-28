@@ -290,6 +290,7 @@ impl RunResults {
             summary: self.summary,
             files: self.files,
             automatic,
+            historical: None,
         })
     }
 }

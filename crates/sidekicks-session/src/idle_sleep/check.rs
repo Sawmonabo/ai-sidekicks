@@ -199,12 +199,15 @@ impl SessionIdleSleep {
                 Some(SessionSleep {
                     phase: SleepPhase::Awake { idle_since },
                     registered_holds: 0,
+                    release,
                     ..
                 }) => {
                     if holds.is_held {
                         *idle_since = None;
                         false
                     } else {
+                        // Includes provider holds that expire without a session event.
+                        *release = None;
                         let since = *idle_since.get_or_insert(now);
                         now.duration_since(since) >= IDLE_LIMIT
                     }
@@ -374,6 +377,7 @@ impl SessionIdleSleep {
             let Some(entry) = sessions.get_mut(&session_id) else {
                 return false;
             };
+            entry.release = None;
             let next = match &stopped {
                 Ok(StopOutcome::Asleep) => SleepPhase::Asleep,
                 Ok(StopOutcome::Held) => SleepPhase::Awake { idle_since: None },

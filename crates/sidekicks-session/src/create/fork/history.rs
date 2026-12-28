@@ -12,12 +12,13 @@ use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::cloud::CloudTaskLink;
 use sidekicks_contracts::event::envelope::{
-    EventEnvelope, HydratedSessionEvent, HydratedSessionEventContent,
+    EventCategory, EventEnvelope, HydratedSessionEvent, HydratedSessionEventContent,
 };
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
+use sidekicks_contracts::run::queued::{AgentRunQueuedPayload, ChildRunProvenance};
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::event_cursor::{
     START_OF_LOG_POSITION, decode_event_cursor, encode_event_cursor,
@@ -31,6 +32,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::workflow::run::status::WorkflowRunStatus;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
@@ -259,7 +261,10 @@ impl Prefix {
     ) -> Result<(), ForkError> {
         let before = self.statements.len();
         let mut envelope = row.event;
-        let original = SessionEvent::from_envelope(&envelope)?;
+        let mut original = SessionEvent::from_envelope(&envelope)?;
+        if !portable_workflow(&mut original)? {
+            return Ok(());
+        }
         // The new session owns its name, workspace and lifecycle. Replaying the parent's moves
         // would also make the copy claim the parent's branch.
         if matches!(
@@ -319,14 +324,14 @@ impl Prefix {
         } else {
             None
         };
-        self.files.include(&original);
+        self.files.include(&original).map_err(attachment_error)?;
         self.aliases.translate(&original, &mut envelope.payload);
         rekey(&mut self.ids, &mut envelope.payload)?;
         remove_content_description(&mut envelope.payload);
         let parent = envelope.session_id;
         envelope.session_id = self.session_id;
         let mut event = SessionEvent::from_payload(kind, &envelope.payload)?;
-        inherit_links(parent, &mut envelope, &mut event, &mut self.ids.mapped)?;
+        inherit_links(&mut envelope, &mut event, &mut self.ids)?;
         if let SessionEvent::SessionNoticePosted(SessionNoticePostedPayload::Notice(
             SessionNotice::UsageNoticeChanged {
                 inherited_from_parent,
@@ -376,13 +381,22 @@ impl Prefix {
         self.sequences.insert(sequence, current);
         envelope.sequence = current;
         rebind_positions(&mut event, &mut self.ids, &self.sequences)?;
+        self.runs.observe(&event)?;
+        if matches!(
+            event,
+            SessionEvent::AgentRunQueued(_) | SessionEvent::AgentRunRunning(_)
+        ) && let Some(run) = event.run()
+            && self.runs.in_workflow(run.run_id)
+        {
+            strip_run_authority(&mut event);
+            envelope.payload = payload_members(&event)?;
+        }
         self.run_rows
             .apply(&envelope, &event, &mut self.statements)?;
         self.helpers
             .apply(&envelope, &event, &mut self.statements)?;
         self.requests
             .apply(&envelope, &event, &mut self.statements)?;
-        self.runs.observe(&event)?;
         let mut linkage = SessionEventLinkage {
             correlation_id: envelope.correlation_id,
             causation_id: envelope.causation_id,
@@ -538,13 +552,81 @@ pub(in crate::create) fn visit_history<E: From<ForkError>>(
     Ok(())
 }
 
+/// Leave the agent's identity and ancestry without a local account or pending switch.
+pub(in crate::create) fn clean_agent(agent: &mut AgentSubscribeEntry) {
+    agent.resolved_configuration = None;
+    agent.pending_switch = None;
+    agent.binding.provider_account_id = None;
+    agent.observed_options = None;
+    agent.observed_effort = None;
+    agent.observed_output_speed = None;
+}
+
+/// A copied step and its helpers must not supply the opening or the permission
+/// stamp used to admit a follow-up. Every cross-machine run has this restriction.
+pub(in crate::create) fn strip_run_authority(event: &mut SessionEvent) {
+    match event {
+        SessionEvent::AgentRunQueued(AgentRunQueuedPayload::SessionAgent(start)) => {
+            start.effective_run_config = None;
+        }
+        SessionEvent::AgentRunQueued(AgentRunQueuedPayload::ResolvedAgent(start)) => {
+            start.workflow = None;
+            start.effective_run_config = None;
+            clean_agent(&mut start.resolved_agent);
+        }
+        SessionEvent::AgentRunRunning(row) => row.execution_posture = None,
+        _ => {}
+    }
+}
+
+/// Keep agent history and posted results. The workflow owns its graph, waits
+/// and intermediate publications. Check the parent before stripping the opening.
+pub(in crate::create) fn portable_workflow(event: &mut SessionEvent) -> Result<bool, ForkError> {
+    match event {
+        SessionEvent::AgentRunQueued(AgentRunQueuedPayload::ResolvedAgent(start)) => {
+            if let Some(opening) = &start.workflow
+                && start.reached_by == Some(ChildRunProvenance::WorkflowStep)
+                && start.parent_run_id.is_none_or(|id| {
+                    id.text().as_str() != opening.step.workflow_run_id.text().as_str()
+                })
+            {
+                return Err(runs::invalid_tree());
+            }
+        }
+        SessionEvent::WorkflowResultsPosted(post) => {
+            if !matches!(
+                post.status,
+                WorkflowRunStatus::Succeeded
+                    | WorkflowRunStatus::Failed
+                    | WorkflowRunStatus::Canceled
+                    | WorkflowRunStatus::Crashed
+            ) {
+                return Err(refused("The workflow result is incomplete"));
+            }
+            // The receiving log decides whether a local run exists. Ignore this
+            // display bit when comparing a returning prefix to its original.
+            post.historical = None;
+        }
+        SessionEvent::ArtifactPublished(row) => return Ok(row.workflow_run_id.is_none()),
+        _ => {
+            return Ok(!matches!(
+                event.event_type().category(),
+                EventCategory::WorkflowLifecycle
+                    | EventCategory::WorkflowPhaseLifecycle
+                    | EventCategory::WorkflowParallelCoordination
+                    | EventCategory::WorkflowGateResolution
+            ));
+        }
+    }
+    Ok(true)
+}
+
 /// Keep historical delivery receipts together without dispatching their contents. A move
 /// retains its original endpoints. A copy rebinds only its own end of each conversation.
 pub(in crate::create) fn inherit_links(
-    parent: SessionId,
     envelope: &mut EventEnvelope,
     event: &mut SessionEvent,
-    ids: &mut HashMap<String, String>,
+    ids: &mut TransferIds,
 ) -> Result<(), ForkError> {
     if matches!(
         event,
@@ -556,19 +638,21 @@ pub(in crate::create) fn inherit_links(
             .causation_id
             .get_or_insert_with(|| envelope.id.clone());
     }
-    let session = envelope.session_id;
-    if session != parent
+    let parent = ids.source;
+    let session = ids.destination;
+    if let SessionEvent::WorkflowResultsPosted(post) = event {
+        ids.workflow_result(post).map_err(attachment_error)?;
+        post.historical = Some(True::default());
+        envelope.payload = payload_members(event)?;
+    } else if session != parent
         && let SessionEvent::SessionToolUpdated(update) = event
     {
         if let SessionToolUpdate::Message(message) = update {
             if message.target_session_id == parent {
                 message.target_session_id = session;
                 if let Some(run) = &mut message.receiver_run_id {
-                    let id = ids
-                        .entry(run.to_string())
-                        .or_insert_with(|| mint_uuid_v7().to_string());
-                    *run =
-                        RunId::new(id).map_err(|_| refused("The receiving run is unavailable"))?;
+                    *run = RunId::new(&ids.map(*run))
+                        .map_err(|_| refused("The receiving run is unavailable"))?;
                 }
             }
             if message.sender_origin == SessionMessageOrigin::Hosted
@@ -579,7 +663,7 @@ pub(in crate::create) fn inherit_links(
             envelope.correlation_id = Some(FreeFormText::new(message.message_id.clone())?);
             envelope.payload = payload_members(event)?;
         } else if let Some(link) = envelope.correlation_id.as_mut()
-            && let Some(message) = ids.get(link.as_str())
+            && let Some(message) = ids.mapped.get(link.as_str())
         {
             // A settled wait links its result to the earlier message.
             *link = FreeFormText::new(message.clone())?;
