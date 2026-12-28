@@ -18,6 +18,7 @@ use sidekicks_contracts::run::queue::{
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
 use sidekicks_provider::command::running_set::should_wait_for_child;
 use sidekicks_provider::driver::callback_tool::{CallbackToolResult, CallbackToolStanding};
@@ -33,7 +34,9 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::schema::RUN_TERMINAL_EVENT_TYPES_SQL;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::{closed_word, optional_text_column};
+use sidekicks_store::database::stored_column::{
+    closed_word, optional_safe_int_column, optional_text_column,
+};
 use sidekicks_store::database::writer::WriteError;
 use sidekicks_store::events::session::read::readable_event_sql;
 use tokio::time::Instant;
@@ -96,12 +99,22 @@ static CLAIM_STEER: LazyLock<String> = LazyLock::new(|| {
 
 // An interrupt that finds a run already ended can still record a verdict. Only one
 // issued against the preceding version and resolved before this end can explain it.
+// A continued run can have an older answer. Select its last turn before the interruption
+// and never fall back to an earlier turn if the opening is unreadable.
 static READ_OUTPUT: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT h.closed_at IS NOT NULL, json_extract(ended.payload, '$.providerFailureDetail'),
        json_extract(ended.payload, '$.trigger'), json_extract(ended.payload, '$.previousState'),
        COUNT(i.id) = 1 AND i.device_id IS NOT NULL,
-       COUNT(i.id) = 1 AND json_type(i.payload, '$.undoKey') IS NOT NULL
+       COUNT(i.id) = 1 AND json_type(i.payload, '$.undoKey') IS NOT NULL,
+       CASE WHEN ended.type = '{interrupted}' THEN (
+         SELECT CASE WHEN {readable_start} THEN started.turn_number END
+           FROM session_events AS started
+          WHERE started.session_id = ended.session_id AND started.run_id = ended.run_id
+            AND started.category = '{lifecycle}' AND started.type = '{started}'
+            AND started.sequence < ended.sequence
+          ORDER BY started.turn_number DESC LIMIT 1
+       ) END
      FROM agent_bridge_handles AS h
      LEFT JOIN session_events AS ended ON ended.session_id = h.session_id
        AND ended.run_id = @run_id AND ended.run_version = @version
@@ -118,6 +131,8 @@ static READ_OUTPUT: LazyLock<String> = LazyLock::new(|| {
         lifecycle = EventCategory::RunLifecycle.as_str(),
         terminal = *RUN_TERMINAL_EVENT_TYPES_SQL,
         interrupted = SessionEventType::AgentRunInterrupted.as_str(),
+        started = SessionEventType::AgentTurnStarted.as_str(),
+        readable_start = readable_event_sql("started"),
         readable_end = readable_event_sql("ended"),
         interrupt = <&'static str>::from(InterventionType::Interrupt),
         applied = SessionEventType::AgentInterventionApplied.as_str(),
@@ -131,6 +146,11 @@ static READ_OUTPUT: LazyLock<String> = LazyLock::new(|| {
 pub(super) struct WaitDeadline {
     poll_until: Instant,
     answer_by: Instant,
+}
+
+struct StopReason {
+    words: &'static str,
+    report_turn: Option<SafeInt<1>>,
 }
 
 impl WaitDeadline {
@@ -444,12 +464,15 @@ impl AgentBridge {
                 && QueueItemReader::new(&snapshot)
                     .bridge_task(&session, &run)?
                     .is_some_and(|task| task.output_schema.is_some());
-            let output = if state == RunState::WaitingForInput || stopped.is_some() {
+            let report_turn = stopped.as_ref().and_then(|stop| stop.report_turn);
+            let output = if state == RunState::WaitingForInput
+                || (stopped.is_some() && report_turn.is_none())
+            {
                 None
             } else if structured {
                 read_run_structured_output(&snapshot, &session, run, bound)?
             } else {
-                read_run_final_message(&snapshot, &session, run, None, bound)?
+                read_run_final_message(&snapshot, &session, run, report_turn, bound)?
             };
             snapshot.commit()?;
             Ok(Some((state, output, failure, stopped, structured)))
@@ -482,10 +505,15 @@ impl AgentBridge {
                 "{label} failed: {}. Output so far:\n{output}",
                 failure.as_deref().unwrap_or("the provider stopped")
             ),
-            RunState::Interrupted | RunState::Stopped => format!(
-                "{label} {}. It keeps its conversation.",
-                stopped.expect("each stopped or interrupted run has a status")
-            ),
+            RunState::Interrupted | RunState::Stopped => {
+                let stop = stopped.expect("each stopped or interrupted run has a status");
+                let mut status = format!("{label} {}. It keeps its conversation.", stop.words);
+                if !output.trim().is_empty() {
+                    status.push('\n');
+                    status.push_str(&output);
+                }
+                status
+            }
             RunState::Queued
             | RunState::Starting
             | RunState::Running
@@ -499,10 +527,14 @@ impl AgentBridge {
     }
 }
 
-fn stop_reason(row: &rusqlite::Row<'_>, state: RunState) -> rusqlite::Result<Option<&'static str>> {
-    let reason = match state {
+fn stop_reason(row: &rusqlite::Row<'_>, state: RunState) -> rusqlite::Result<Option<StopReason>> {
+    let mut report_turn = None;
+    let words = match state {
         RunState::Interrupted => match optional_text_column(row, 2, closed_word)? {
-            Some(InterruptReason::StepLimit) => "was interrupted at its step limit",
+            Some(InterruptReason::StepLimit) => {
+                report_turn = optional_safe_int_column(row, 6)?;
+                "was interrupted at its step limit"
+            }
             Some(InterruptReason::SpendLimit) => "was interrupted at the spend limit",
             Some(InterruptReason::WorkflowPhaseCanceled) => {
                 "was interrupted when its workflow phase was canceled"
@@ -538,5 +570,5 @@ fn stop_reason(row: &rusqlite::Row<'_>, state: RunState) -> rusqlite::Result<Opt
         | RunState::Completed
         | RunState::Failed => return Ok(None),
     };
-    Ok(Some(reason))
+    Ok(Some(StopReason { words, report_turn }))
 }
