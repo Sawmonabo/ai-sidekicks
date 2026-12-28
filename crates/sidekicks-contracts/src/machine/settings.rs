@@ -114,6 +114,8 @@ ts_constants! {
     PROJECT_BRANCH_PATTERN_REFUSED_CODE = RefusalCode::ProjectBranchPatternRefused;
     /// A saved wake opt-out whose cleanup can be retried even while window starts are paused.
     MACHINE_WAKE_HELPER_CLEANUP_FAILED_CODE = RefusalCode::MachineWakeHelperCleanupFailed;
+    /// The caller must review the provider's latest account choices before editing again.
+    MACHINE_ACCOUNT_SWITCHING_CHANGED_CODE = RefusalCode::MachineAccountSwitchingChanged;
     /// The placeholder a branch-name pattern holds exactly once: the tail of the session's title.
     pub const BRANCH_NAME_TITLE_PLACEHOLDER: &str = "{title}";
     /// Every notification switch in display order on each channel.
@@ -613,7 +615,7 @@ pub enum BackupSettingsChange {
 
 /// Change one member. Backup, notification and voice controls change independently.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub enum MachineSettingsChange {
     /// `Check for updates automatically`.
@@ -627,7 +629,16 @@ pub enum MachineSettingsChange {
     /// Wake this computer for a reset.
     WakeForWindowStart(bool),
     /// Replace just this provider's switching and continuation choices.
-    AccountSwitching(#[garde(dive)] AccountSwitchPolicy),
+    AccountSwitching {
+        /// The policy the person edited, or `null` if none was saved.
+        #[serde(deserialize_with = "nullable")]
+        #[schemars(with = "NullableSchema<AccountSwitchPolicy>")]
+        #[garde(dive)]
+        expected: Option<AccountSwitchPolicy>,
+        /// The new policy for this provider.
+        #[garde(dive)]
+        policy: AccountSwitchPolicy,
+    },
     /// Hide or allow lower-credit model suggestions across the app.
     LowerCreditModelDismissed(bool),
     /// `Keep crash reports`.
@@ -706,7 +717,7 @@ pub enum SettingsFileRepairCause {
 )]
 #[serde(rename_all = "camelCase")]
 pub enum SettingsFileRepairSource {
-    /// The last good copy. Machine settings restored from it leave Remote Control off.
+    /// The last good copy, with Remote Control, automatic switching and auto-continue off.
     LastGoodCopy,
     /// The defaults, since the last good copy was missing or could not be read either.
     Defaults,
@@ -787,6 +798,7 @@ methods! {
                 AccountNotSignedIn,
                 AttentionDeliveryNotConfigured,
                 DaemonBackupFolderRefused,
+                MachineAccountSwitchingChanged,
                 MachineKeyChanged,
                 MachinePermissionDenied,
                 MachineRemoteControlOff,

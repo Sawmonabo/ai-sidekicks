@@ -28,12 +28,12 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::machine::settings::{
-    BackupSettingsChange, BranchNamePattern, LastLeadModel, MACHINE_SETTINGS_FILE_PATH_SEGMENTS,
-    MachineSettings, MachineSettingsChange, MachineSettingsReading, NotificationSettingsChange,
-    ProjectBranchPatternRefusedDetails, ProviderCommandPathValues, ProviderKnobValues,
-    ProviderSettingValues, RemoteControlApprovals, SettingsFileRepair, SettingsFileRepairCause,
-    SettingsFileRepairSource, StoredMachineSettings, VoiceSettingsChange,
-    parse_machine_settings_file,
+    AccountSwitchPolicy, BackupSettingsChange, BranchNamePattern, LastLeadModel,
+    MACHINE_SETTINGS_FILE_PATH_SEGMENTS, MachineSettings, MachineSettingsChange,
+    MachineSettingsReading, NotificationSettingsChange, ProjectBranchPatternRefusedDetails,
+    ProviderCommandPathValues, ProviderKnobValues, ProviderSettingValues, RemoteControlApprovals,
+    SettingsFileRepair, SettingsFileRepairCause, SettingsFileRepairSource, StoredMachineSettings,
+    VoiceSettingsChange, parse_machine_settings_file,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
@@ -65,6 +65,9 @@ pub(crate) enum MachineSettingsFileError {
     /// Another window selected a different recipient or transport.
     #[error("the mailbox changed")]
     MailboxChanged,
+    /// The provider's account choices changed after the edit began.
+    #[error("the account switching policy changed")]
+    AccountSwitchingChanged,
     /// The file could not be read.
     #[error("the machine settings file could not be read")]
     Read(#[source] io::Error),
@@ -199,6 +202,25 @@ impl MachineSettingsFile {
         Ok(self.read_from_disk(&mut repair).await?.reading)
     }
 
+    /// Commit the account selection while its policy still matches the file. Returns `None` if
+    /// the policy changed and fails as [`Self::read`] does. Only the registry write runs under
+    /// the settings lock. The caller must keep any further settings reads outside `commit`.
+    pub(crate) async fn commit_if_policy_matches<T>(
+        &self,
+        expected: &AccountSwitchPolicy,
+        commit: impl Future<Output = T>,
+    ) -> Result<Option<T>, MachineSettingsFileError> {
+        let mut repair = self.repair.lock().await;
+        let settings = self.read_from_disk(&mut repair).await?.reading.settings;
+        if settings.account_switch_policy(&expected.provider) != Some(expected) {
+            return Ok(None);
+        }
+        drop(settings);
+        let committed = commit.await;
+        drop(repair);
+        Ok(Some(committed))
+    }
+
     /// Read the private owners under the same repair lock as every settings update.
     /// Fails as [`Self::read`] does.
     pub(crate) async fn remote_approvals(
@@ -245,7 +267,7 @@ impl MachineSettingsFile {
     }
 
     /// Writes `change` over the file as it stands, clears the repair and tells every listener.
-    /// Fails on a changed mailbox, a refused backup folder or branch pattern, with
+    /// Fails on a changed mailbox or account policy, a refused backup folder or branch pattern, with
     /// [`MachineSettingsFileError::Folder`] or [`MachineSettingsFileError::Write`] when the change
     /// cannot be written, or when a broken file a repair could not keep cannot be kept now, and as
     /// [`Self::read`] does.
@@ -762,12 +784,15 @@ fn apply_change(
             settings.start_usage_windows_automatically = value;
         }
         MachineSettingsChange::WakeForWindowStart(value) => settings.wake_for_window_start = value,
-        MachineSettingsChange::AccountSwitching(policy) => {
+        MachineSettingsChange::AccountSwitching { expected, policy } => {
             let policies = &mut settings.account_switching;
-            if let Some(existing) = policies
+            let existing = policies
                 .iter_mut()
-                .find(|row| row.provider == policy.provider)
-            {
+                .find(|row| row.provider == policy.provider);
+            if existing.as_deref() != expected.as_ref() {
+                return Err(MachineSettingsFileError::AccountSwitchingChanged);
+            }
+            if let Some(existing) = existing {
                 if *existing == policy {
                     return Ok(false);
                 }

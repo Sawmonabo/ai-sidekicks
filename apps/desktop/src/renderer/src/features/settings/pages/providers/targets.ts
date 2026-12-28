@@ -12,6 +12,8 @@ import type {
 } from "@ai-sidekicks/contracts/provider/declaration";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
+import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
+import { formatCount } from "#renderer/lib/wire/figures.js";
 import { listedAccountRegistry } from "#renderer/store/provider-accounts/fold.js";
 import { commandControlId, renewalControlId, voiceControlId } from "#renderer/routing/readers.js";
 import type { SettingsControl, SettingsControlWith } from "../../types.js";
@@ -152,11 +154,49 @@ export function importControl(provider: ProviderId, heading: string): Required<S
 /** Heading shared by the registry and the list in each section. */
 export const ACCOUNT_HEADING = "Accounts";
 
+/** Distinguish identical names in registry order, before the switching picker reorders them. */
+export function sectionAccounts(
+  accounts: readonly ListedProviderAccount[],
+  provider: ProviderId,
+): ListedProviderAccount[] {
+  const listed = accounts.filter((account) => account.provider === provider);
+  const counts = new Map<string, number>();
+  const repeated = new Set<string>();
+  for (const { label } of listed) {
+    if (counts.has(label)) repeated.add(label);
+    counts.set(label, 0);
+  }
+  if (!repeated.size) return listed;
+  return listed.map((account) => {
+    const { label } = account;
+    if (!repeated.has(label)) return account;
+    const position = (counts.get(label) ?? 0) + 1;
+    counts.set(label, position);
+    return { ...account, label: `${label} · Account ${formatCount(position)}` };
+  });
+}
+
+/** Keep the switch findable even when its account moves in the preference order. */
+export function switchingAccountControl(
+  account: ListedProviderAccount,
+  group: SettingsControlWith<"heading">,
+): SettingsControl {
+  return {
+    id: `switch-account-${account.accountId}`,
+    label: account.label,
+    heading: `${group.heading} › ${group.label}`,
+  };
+}
+
 /** One searchable group per provider, separate from selecting an account now. */
-export function accountSwitchControls({ provider, name }: ProviderSection, accountCount: number) {
+export function accountSwitchControls(
+  { provider, name }: ProviderSection,
+  accounts: readonly ListedProviderAccount[],
+) {
+  const available = accounts.filter((account) => showsUsageControls(account, false));
   const panel = { id: `switching-${provider}`, label: "Account switching", heading: name };
   const heading = `${name} › ${panel.label}`;
-  return {
+  const controls = {
     panel,
     enabled: {
       id: `switch-automatically-${provider}`,
@@ -168,16 +208,16 @@ export function accountSwitchControls({ provider, name }: ProviderSection, accou
       id: `switch-accounts-${provider}`,
       label: "Accounts to use",
       hint:
-        accountCount === 0
+        available.length === 0
           ? "Sign in to two accounts with usage windows to switch automatically"
-          : accountCount === 1
+          : available.length === 1
             ? "Sign in to another account with usage windows to switch automatically"
             : "Include the default and at least one other account",
       heading,
     },
+    preference: { id: `switch-preference-${provider}`, label: "Prefer", heading },
     shortThreshold: { id: `switch-short-${provider}`, label: "Short window usage", heading },
     weeklyThreshold: { id: `switch-weekly-${provider}`, label: "Weekly usage", heading },
-    preference: { id: `switch-preference-${provider}`, label: "Prefer", heading },
     autoContinue: {
       id: `continue-automatically-${provider}`,
       label: "Continue chats automatically",
@@ -185,6 +225,7 @@ export function accountSwitchControls({ provider, name }: ProviderSection, accou
       heading,
     },
   } satisfies Record<string, SettingsControl>;
+  return { controls, available };
 }
 
 /** Prompt on the masked field for a new or replacement token. */
@@ -347,12 +388,8 @@ function controlsForSection(
     importControl(section.provider, section.name),
   );
   if (!registry) return result;
-  let hasAccounts = false;
-  let switchingCount = 0;
-  for (const account of registry.accounts) {
-    if (account.provider !== section.provider) continue;
-    hasAccounts = true;
-    if (showsUsageControls(account, false)) switchingCount++;
+  const accounts = sectionAccounts(registry.accounts, section.provider);
+  for (const account of accounts) {
     const { accountId, label } = account;
     const heading = `${section.name} › ${ACCOUNT_HEADING}`;
     result.push({ id: accountId, label, heading });
@@ -373,10 +410,18 @@ function controlsForSection(
     actions.push(rows.remove);
     for (const action of actions) result.push({ ...action, heading: `${heading} › ${label}` });
   }
+  const {
+    available,
+    controls: { panel, enabled, accounts: group, ...remaining },
+  } = accountSwitchControls(section, accounts);
   result.push(
-    registrationControl(section, hasAccounts),
+    registrationControl(section, accounts.length > 0),
     tokenControl(section.provider, section.name),
-    ...Object.values(accountSwitchControls(section, switchingCount)),
+    panel,
+    enabled,
+    group,
+    ...available.map((account) => switchingAccountControl(account, group)),
+    ...Object.values(remaining),
   );
   return result;
 }

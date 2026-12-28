@@ -123,7 +123,7 @@ pub(crate) fn register_machine_settings_methods(
                     }
                     MachineSettingsChange::UpdatesAutomatic(_)
                     | MachineSettingsChange::ProviderUpdatesAutomatic(_)
-                    | MachineSettingsChange::AccountSwitching(_)
+                    | MachineSettingsChange::AccountSwitching { .. }
                     | MachineSettingsChange::LowerCreditModelDismissed(_)
                     | MachineSettingsChange::KeepCrashReports(_)
                     | MachineSettingsChange::EditorId(_)
@@ -186,6 +186,13 @@ pub(crate) fn machine_pattern_refusal(projects: Arc<ProjectService>) -> FindBran
 impl From<MachineSettingsFileError> for HandlerError {
     /// Name edits needing fresh input and keep operating system details in the log.
     fn from(error: MachineSettingsFileError) -> Self {
+        if matches!(error, MachineSettingsFileError::AccountSwitchingChanged) {
+            return DomainError::new(
+                "Account settings changed · review the latest choices",
+                RefusalCode::MachineAccountSwitchingChanged,
+            )
+            .into();
+        }
         if matches!(error, MachineSettingsFileError::MailboxChanged) {
             return DomainError::new(
                 "Mailbox changed · review the address and server",

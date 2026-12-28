@@ -288,14 +288,14 @@ refusal_codes! {
     GitGenerateRefused = "git.generateRefused" (FailedPrecondition, 409);
     /// A host the person tried to add was not added, and nothing is saved.
     GitHostInvalid = "git.host.invalid" (InvalidArgument, 422);
-    /// A read the review pane depends on still failed after the daemon's one retry, so the pane
-    /// shows its own error state and keeps what it already drew.
+    /// The review pane keeps its last view and reports a read failure after one retry.
     GitReadFailed = "git.readFailed" (Internal, 500);
     /// No pending publication or completed result exists for this session and review key.
     GitReviewNotFound = "git.review.notFound" (NotFound, 404);
-    /// A `highlight.read` that a newer read for the same block, on the same connection, replaced
-    /// while it waited to be colored.
+    /// A newer read replaced a queued `highlight.read` for the same block on this connection.
     HighlightReadReplaced = "highlight.readReplaced" (Canceled, 409);
+    /// The provider's account policy changed since the caller read it.
+    MachineAccountSwitchingChanged = "machine.accountSwitching.changed" (Aborted, 409);
     /// Only Windows offers `machine.folder.list {top: true}` for drives and distributions.
     MachineFolderTopLevelNotOffered = "machine.folder.topLevel.notOffered" (InvalidArgument, 422);
     /// The computer's desktop could not supply its editor choices.

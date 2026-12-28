@@ -23,6 +23,9 @@ import type { Refusal } from "#renderer/lib/refusal/contract.js";
  */
 export type MachineSettingsMember = keyof MachineSettingsChanges;
 
+/** Each provider's switching policy is edited independently, including refusals and retry. */
+export type MachineSettingKey = Exclude<MachineSettingsMember, "accountSwitching"> | PolicyKey;
+
 /** The value each control sends. Backup, notifications and voice carry the edited field. */
 export type MachineSettingsChanges = {
   [Change in MachineSettingsChange as keyof Change]: Change[keyof Change];
@@ -35,7 +38,7 @@ export type NotificationField =
 
 /** A refusal follows the control that sent the change even after the page reopens. */
 export interface MachineSettingsWriteRefusal extends Refusal {
-  readonly accountSwitching?: AccountSwitchPolicy;
+  readonly accountSwitching?: MachineSettingsChanges["accountSwitching"];
   readonly backupField?: keyof MachineSettings["backup"];
   readonly notificationField?: NotificationField;
   readonly notificationKind?: NotificationKind;
@@ -47,9 +50,9 @@ export interface MachineSettingsSnapshot {
   /** The service's last answer, or `undefined` before its feed first delivered. */
   readonly reading: MachineSettingsReading | undefined;
   /** Every member whose write is in flight; a set, since two quick writes are independent. */
-  readonly pendingMembers: ReadonlySet<MachineSettingsMember>;
+  readonly pendingMembers: ReadonlySet<MachineSettingKey>;
   /** The refusal each member's last write was answered with, dropped when it is written again. */
-  readonly refusalByMember: ReadonlyMap<MachineSettingsMember, MachineSettingsWriteRefusal>;
+  readonly refusalByMember: ReadonlyMap<MachineSettingKey, MachineSettingsWriteRefusal>;
   /** Why the feed could not be opened, until it opens again or delivers. */
   readonly readRefusal: Refusal | undefined;
   /**
@@ -75,3 +78,28 @@ export const NOTHING_CHOSEN: MachineSettingsSnapshot = {
 export function effectiveSettings(snapshot: MachineSettingsSnapshot): MachineSettings {
   return snapshot.reading?.settings ?? MACHINE_SETTINGS_DEFAULTS;
 }
+
+/** The row key for one provider in the settings file. */
+export function accountSwitchingKey(provider: AccountSwitchPolicy["provider"]): PolicyKey {
+  return `${POLICY_PREFIX}${provider}`;
+}
+
+/** Whether this edit replaces one provider policy. */
+export function isPolicyKey(key: MachineSettingKey): key is PolicyKey {
+  return key.startsWith(POLICY_PREFIX);
+}
+
+/** The saved value a stale editor or a standing retry would replace. */
+export function savedSetting(
+  reading: MachineSettingsReading | undefined,
+  key: MachineSettingKey,
+): unknown {
+  return isPolicyKey(key)
+    ? reading?.settings.accountSwitching.find(
+        (policy) => accountSwitchingKey(policy.provider) === key,
+      )
+    : reading?.settings[key];
+}
+
+const POLICY_PREFIX = "accountSwitching:";
+type PolicyKey = `${typeof POLICY_PREFIX}${AccountSwitchPolicy["provider"]}`;

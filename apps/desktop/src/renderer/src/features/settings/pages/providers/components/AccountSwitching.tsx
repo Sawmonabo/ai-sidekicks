@@ -5,6 +5,7 @@ import {
   ACCOUNT_SWITCH_PREFERENCES,
   ACCOUNT_SWITCH_THRESHOLD_MAX,
   ACCOUNT_SWITCH_THRESHOLD_MIN,
+  MACHINE_ACCOUNT_SWITCHING_CHANGED_CODE,
   type AccountSwitchPolicy,
   type AccountSwitchPreference,
 } from "@ai-sidekicks/contracts/machine/settings";
@@ -13,19 +14,24 @@ import { deepEqual } from "@ai-sidekicks/contracts/schema-check";
 import { NumberSlider } from "#renderer/components/NumberSlider/NumberSlider.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { Switch } from "#renderer/components/Switch/Switch.js";
-import { MachineSettingRow } from "#renderer/features/settings/components/MachineSettingRow.js";
+import { ChangedFromDefaultMark } from "#renderer/features/settings/components/ChangedFromDefaultMark.js";
+import {
+  MachineSettingRow,
+  MachineSettingsReadFailure,
+} from "#renderer/features/settings/components/MachineSettingRow.js";
 import { PreferenceChoiceRow } from "#renderer/features/settings/components/PreferenceChoiceRow.js";
 import { PreferenceRow } from "#renderer/features/settings/components/PreferenceRow.js";
 import { PreferenceToggleRow } from "#renderer/features/settings/components/PreferenceToggleRow.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { useSettingsFileLoadingDelay } from "#renderer/features/settings/hooks/useSettingsFileLoadingDelay.js";
-import type { SettingsControl } from "#renderer/features/settings/types.js";
+import type { SettingsControl, SettingsControlWith } from "#renderer/features/settings/types.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
 import { formatCount, formatExactPercent } from "#renderer/lib/wire/figures.js";
 import type { MachineSettingsBinding } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
+import { accountSwitchingKey } from "#renderer/services/machine-settings/snapshot.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { accountSwitchControls, showsUsageControls } from "../targets.js";
+import { accountSwitchControls, switchingAccountControl } from "../targets.js";
 import { ProviderDisclosure } from "./ProviderDisclosure.js";
 
 const preferenceLabels: Record<AccountSwitchPreference, string> = {
@@ -48,17 +54,21 @@ export function AccountSwitching({
   readonly preferences: MachineSettingsBinding;
 }): ReactNode {
   const { provider } = section;
-  const available = accounts.filter((account) => showsUsageControls(account, false));
-  const controls = accountSwitchControls(section, available.length);
+  const { controls, available } = accountSwitchControls(section, accounts);
   const delayed = useSettingsFileLoadingDelay(preferences.snapshot, useClock());
-  const pending = preferences.isPending("accountSwitching");
-  const policy: AccountSwitchPolicy = preferences.settings.accountSwitching.find(
-    (saved) => saved.provider === provider,
-  ) ?? { ...ACCOUNT_SWITCH_DEFAULTS, provider, accounts: [...ACCOUNT_SWITCH_DEFAULTS.accounts] };
+  const key = accountSwitchingKey(provider);
+  const pending = preferences.isPending(key);
+  const expected =
+    preferences.settings.accountSwitching.find((saved) => saved.provider === provider) ?? null;
+  const policy: AccountSwitchPolicy = expected ?? {
+    ...ACCOUNT_SWITCH_DEFAULTS,
+    provider,
+    accounts: [...ACCOUNT_SWITCH_DEFAULTS.accounts],
+  };
 
   function change(edit: Partial<AccountSwitchPolicy>): void {
-    if (!pending && preferences.isUnchanged("accountSwitching"))
-      preferences.choose("accountSwitching", { ...policy, ...edit });
+    if (!pending && preferences.isUnchanged(key))
+      preferences.choose("accountSwitching", { expected, policy: { ...policy, ...edit } });
   }
   function row(
     field: Exclude<keyof AccountSwitchPolicy, "provider">,
@@ -73,23 +83,38 @@ export function AccountSwitching({
           refusalFor: (member) => {
             const failure = preferences.refusalFor(member);
             const attempted = failure?.accountSwitching;
-            return attempted?.provider === provider && !deepEqual(attempted[field], policy[field])
+            return attempted?.policy.provider === provider &&
+              !deepEqual(
+                attempted.policy[field],
+                (attempted.expected ?? ACCOUNT_SWITCH_DEFAULTS)[field],
+              )
               ? failure
               : undefined;
           },
         }}
-        member="accountSwitching"
+        member={key}
         control={control}
         descriptionLines={control.hint ? [control.hint] : []}
         isPastLoadingDelay={delayed}
         renderControlRow={() => content}
-        renderWriteRefusal={(refusal) => (
-          <InlineRefusal
-            code={refusal.code}
-            detail={refusedActWords("save account settings", refusal)}
-            onTryAgain={() => preferences.retry("accountSwitching")}
-          />
-        )}
+        renderWriteRefusal={(refusal) =>
+          refusal.code === MACHINE_ACCOUNT_SWITCHING_CHANGED_CODE ? (
+            <>
+              <InlineRefusal
+                isQuiet
+                code={refusal.code}
+                detail="Account settings changed elsewhere. Review them and choose again."
+              />
+              <MachineSettingsReadFailure preferences={preferences} />
+            </>
+          ) : (
+            <InlineRefusal
+              code={refusal.code}
+              detail={refusedActWords("save account settings", refusal)}
+              onTryAgain={() => preferences.retry(key)}
+            />
+          )
+        }
       />
     );
   }
@@ -162,7 +187,7 @@ function SwitchAccounts({
   pending,
   onChange,
 }: {
-  readonly control: SettingsControl;
+  readonly control: SettingsControlWith<"heading">;
   readonly accounts: readonly ListedProviderAccount[];
   readonly selected: AccountSwitchPolicy["accounts"];
   readonly pending: boolean;
@@ -195,10 +220,16 @@ function SwitchAccounts({
         <h4 className="meridian-settings-page__section-head">{control.label}</h4>
         <p className="meridian-settings-page__aside">{control.hint}</p>
       </div>
-      {[...ordered, ...byId.values()].map(({ accountId, label, isDefault }, index) => {
+      {[...ordered, ...byId.values()].map((account, index) => {
+        const { accountId, label, isDefault } = account;
         const included = index < ids.length;
         return (
-          <div key={accountId} className="meridian-settings-page__actions">
+          <div
+            key={accountId}
+            className="meridian-settings-page__actions"
+            tabIndex={-1}
+            {...settingsControlAnchor(switchingAccountControl(account, control))}
+          >
             <Switch
               label={`${included ? formatCount(index + 1) + " · " : ""}${label}${isDefault ? " · Default" : ""}`}
               checked={included}
@@ -207,6 +238,7 @@ function SwitchAccounts({
                 onChange(checked ? [...ids, accountId] : ids.filter((id) => id !== accountId))
               }
             />
+            {included && <ChangedFromDefaultMark isOnByDefault={false} />}
             {included && ids.length > 1 && (
               <>
                 <button

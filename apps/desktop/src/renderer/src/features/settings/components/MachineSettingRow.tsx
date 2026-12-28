@@ -12,7 +12,7 @@ import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { MachineSettingsBinding } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
-import type { MachineSettingsMember } from "#renderer/services/machine-settings/snapshot.js";
+import type { MachineSettingKey } from "#renderer/services/machine-settings/snapshot.js";
 import type { SettingsControl } from "../types.js";
 import { PreferenceRow } from "./PreferenceRow.js";
 
@@ -24,7 +24,7 @@ export interface MachineSettingRowProps {
     "snapshot" | "refusalFor" | "retry" | "readAgain"
   >;
   /** The member the control writes, whose refused write the row draws. */
-  readonly member: MachineSettingsMember;
+  readonly member: MachineSettingKey;
   /** The findable control the row draws, whose label stands while the file is unread. */
   readonly control: SettingsControl;
   /** The lines under the label while the file is unread, as the control's own row draws them. */

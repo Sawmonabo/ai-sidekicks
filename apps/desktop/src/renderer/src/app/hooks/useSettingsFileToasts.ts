@@ -76,7 +76,7 @@ const KEYBOARD_MAP_WORDS: SettingsFileWords = {
 const MACHINE_SETTINGS_WORDS: SettingsFileWords = {
   file: "machine-settings",
   title: "Couldn't read settings file",
-  kept: "Settings restored with Remote Control off",
+  kept: "Settings restored with Remote Control, automatic account switching and automatic chat continuation off",
   reset: "Settings reset to defaults",
 };
 

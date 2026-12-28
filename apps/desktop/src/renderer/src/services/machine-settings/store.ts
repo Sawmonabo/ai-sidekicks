@@ -4,8 +4,8 @@
 import { deepEqual } from "@ai-sidekicks/contracts/schema-check";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import {
+  MACHINE_ACCOUNT_SWITCHING_CHANGED_CODE,
   MACHINE_WAKE_HELPER_CLEANUP_FAILED_CODE,
-  type AccountSwitchPolicy,
   type MachineSettings,
   type MachineSettingsChange,
   type MachineSettingsReading,
@@ -28,6 +28,10 @@ import type { TransportReconnectSignal } from "#renderer/services/transport/reco
 import { GenerationLatch } from "#renderer/lib/reads/generation-latch.js";
 import {
   NOTHING_CHOSEN,
+  accountSwitchingKey,
+  isPolicyKey,
+  savedSetting,
+  type MachineSettingKey,
   type MachineSettingsChanges,
   type MachineSettingsMember,
   type MachineSettingsWriteRefusal,
@@ -42,9 +46,8 @@ import {
  */
 const ANSWER_KEY = "answer";
 
-/** These edits need a current reading because each replaces a complete value or provider policy. */
-const REPLACEMENT_SETTINGS: readonly MachineSettingsMember[] = [
-  "accountSwitching",
+/** These edits need a current reading because they replace a complete value. */
+const REPLACEMENT_SETTINGS: readonly MachineSettingKey[] = [
   "environmentRows",
   "branchNamePattern",
   "cloneFolder",
@@ -110,11 +113,9 @@ export class MachineSettingsStore implements ReadTriggerTarget {
    */
   readonly #answers = new GenerationLatch();
   /** Writes in flight per member; a count, so one of two settling does not clear the row. */
-  readonly #writesInFlight = new Map<MachineSettingsMember, number>();
-  /** Only a change to the same provider can supersede an outstanding policy edit. */
-  #switchingProvider: AccountSwitchPolicy["provider"] | undefined;
+  readonly #writesInFlight = new Map<MachineSettingKey, number>();
   /** The change each refused member asked for, so a retry sends exactly what was refused. */
-  readonly #refusedChanges = new Map<MachineSettingsMember, MachineSettingsChange>();
+  readonly #refusedChanges = new Map<MachineSettingKey, MachineSettingsChange>();
 
   public constructor(
     machineSettings: MachineSettingsService,
@@ -211,12 +212,23 @@ export class MachineSettingsStore implements ReadTriggerTarget {
   ): Promise<void> {
     // A key known only as a type parameter widens the literal to an index signature, so the one
     // change arm `member` keys is named here.
-    const change = { [member]: value } as Extract<MachineSettingsChange, Record<Member, unknown>>;
-    await this.#write(member, change, owner);
+    const change: MachineSettingsChange = { [member]: value } as Extract<
+      MachineSettingsChange,
+      Record<Member, unknown>
+    >;
+    if (member !== "accountSwitching") {
+      await this.#write(member, change, owner);
+    } else if ("accountSwitching" in change) {
+      await this.#write(
+        accountSwitchingKey(change.accountSwitching.policy.provider),
+        change,
+        owner,
+      );
+    }
   }
 
   /** Send a refused member's change again; a member with no refusal standing sends nothing. */
-  public async retry(member: MachineSettingsMember, owner?: Window): Promise<void> {
+  public async retry(member: MachineSettingKey, owner?: Window): Promise<void> {
     const change = this.#refusedChanges.get(member);
     if (
       member === "wakeForWindowStart" &&
@@ -229,7 +241,7 @@ export class MachineSettingsStore implements ReadTriggerTarget {
       return;
     }
     if (change === undefined) return;
-    if (REPLACEMENT_SETTINGS.includes(member) && !this.#readingCurrent?.()) {
+    if (requiresCurrentReading(member) && !this.#readingCurrent?.()) {
       // Keep the refusal until the new stream confirms the value. A read
       // never replays a write by itself.
       this.readAgain();
@@ -239,7 +251,7 @@ export class MachineSettingsStore implements ReadTriggerTarget {
   }
 
   async #write(
-    member: MachineSettingsMember,
+    member: MachineSettingKey,
     change: MachineSettingsChange,
     owner?: Window,
   ): Promise<void> {
@@ -248,19 +260,18 @@ export class MachineSettingsStore implements ReadTriggerTarget {
       ((member === "backup" ||
         member === "voice" ||
         member === "notifications" ||
-        member === "accountSwitching") &&
+        isPolicyKey(member)) &&
         this.#writesInFlight.has(member))
     )
       return;
     const answer = this.#answers.supersedeAndClaim(this, ANSWER_KEY);
-    const replacesValue = REPLACEMENT_SETTINGS.includes(member);
+    const replacesValue = requiresCurrentReading(member);
     // A later edit or a newer saved value supersedes a delayed refusal.
     const attempt =
       member === "wakeForWindowStart" || replacesValue
         ? this.#answers.supersedeAndClaim(this, member)
         : undefined;
     this.#writesInFlight.set(member, (this.#writesInFlight.get(member) ?? 0) + 1);
-    if ("accountSwitching" in change) this.#switchingProvider = change.accountSwitching.provider;
     this.#refusedChanges.delete(member);
     this.#publish({
       ...this.#snapshot,
@@ -309,19 +320,22 @@ export class MachineSettingsStore implements ReadTriggerTarget {
       refusal = undefined;
     }
     this.#settleWrite(member);
-    if (member === "accountSwitching") this.#switchingProvider = undefined;
     if (this.#disposed) {
       return;
     }
     const reading =
       written !== undefined && answer.isCurrent ? { settings: written } : this.#snapshot.reading;
     answer.release();
-    if (attempt !== undefined && !attempt.isCurrent) {
+    // A newer policy can arrive before the refusal. Report the conflict either way, but
+    // never offer to replay the policy that would overwrite the other window's choices.
+    const policyConflict =
+      isPolicyKey(member) && refusal?.code === MACHINE_ACCOUNT_SWITCHING_CHANGED_CODE;
+    if (!policyConflict && attempt !== undefined && !attempt.isCurrent) {
       this.#publish({ ...this.#snapshot, pendingMembers: this.#pendingMembers() });
       return;
     }
     attempt?.release();
-    if (refusal !== undefined) {
+    if (refusal !== undefined && !policyConflict) {
       this.#refusedChanges.set(member, change);
     }
     this.#publish({
@@ -330,6 +344,7 @@ export class MachineSettingsStore implements ReadTriggerTarget {
       pendingMembers: this.#pendingMembers(),
       refusalByMember: this.#refusalsWith(member, refusal),
     });
+    if (policyConflict) this.readAgain();
   }
 
   // The service committed off but a later enable can replace it before the feed arrives.
@@ -371,7 +386,7 @@ export class MachineSettingsStore implements ReadTriggerTarget {
     }
   }
 
-  #settleWrite(member: MachineSettingsMember): void {
+  #settleWrite(member: MachineSettingKey): void {
     const remaining = (this.#writesInFlight.get(member) ?? 1) - 1;
     if (remaining === 0) {
       this.#writesInFlight.delete(member);
@@ -382,9 +397,9 @@ export class MachineSettingsStore implements ReadTriggerTarget {
 
   /** The refusals with `member`'s replaced, or dropped where `refusal` is `undefined`. */
   #refusalsWith(
-    member: MachineSettingsMember,
+    member: MachineSettingKey,
     refusal: MachineSettingsWriteRefusal | undefined,
-  ): ReadonlyMap<MachineSettingsMember, MachineSettingsWriteRefusal> {
+  ): ReadonlyMap<MachineSettingKey, MachineSettingsWriteRefusal> {
     const refusals = new Map(this.#snapshot.refusalByMember);
     if (refusal === undefined) {
       refusals.delete(member);
@@ -395,13 +410,13 @@ export class MachineSettingsStore implements ReadTriggerTarget {
   }
 
   /** The members still in flight, copied so a published snapshot never changes under a reader. */
-  #pendingMembers(): ReadonlySet<MachineSettingsMember> {
+  #pendingMembers(): ReadonlySet<MachineSettingKey> {
     return new Set(this.#writesInFlight.keys());
   }
 
   #publish(next: MachineSettingsSnapshot): void {
-    let refusals: Map<MachineSettingsMember, MachineSettingsWriteRefusal> | undefined;
-    const retire = (member: MachineSettingsMember): void => {
+    let refusals: Map<MachineSettingKey, MachineSettingsWriteRefusal> | undefined;
+    const retire = (member: MachineSettingKey): void => {
       this.#answers.supersede(this, member);
       if (this.#refusedChanges.delete(member)) {
         refusals ??= new Map(next.refusalByMember);
@@ -410,15 +425,15 @@ export class MachineSettingsStore implements ReadTriggerTarget {
     };
     // Both a feed delivery and another write's answer replace the entire file.
     if (next.reading !== this.#snapshot.reading) {
-      for (const member of REPLACEMENT_SETTINGS) {
-        const value = (reading: MachineSettingsReading | undefined) => {
-          if (member !== "accountSwitching") return reading?.settings[member];
-          const provider =
-            this.#switchingProvider ??
-            this.#snapshot.refusalByMember.get(member)?.accountSwitching?.provider;
-          return reading?.settings.accountSwitching.find((policy) => policy.provider === provider);
-        };
-        if (!deepEqual(value(next.reading), value(this.#snapshot.reading))) retire(member);
+      for (const member of [...this.#writesInFlight.keys(), ...this.#refusedChanges.keys()]) {
+        if (
+          requiresCurrentReading(member) &&
+          !deepEqual(
+            savedSetting(next.reading, member),
+            savedSetting(this.#snapshot.reading, member),
+          )
+        )
+          retire(member);
       }
     }
     if (
@@ -433,4 +448,8 @@ export class MachineSettingsStore implements ReadTriggerTarget {
     this.#snapshot = refusals ? { ...next, refusalByMember: refusals } : next;
     this.#changes.emit();
   }
+}
+
+function requiresCurrentReading(member: MachineSettingKey): boolean {
+  return isPolicyKey(member) || REPLACEMENT_SETTINGS.includes(member);
 }

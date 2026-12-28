@@ -28,6 +28,7 @@ import {
   accountControls,
   registrationControl,
   renewalControl,
+  sectionAccounts,
 } from "./targets.js";
 import { ProviderCommands } from "./command/ProviderCommands.js";
 import { TokenResupplyForm } from "./components/Token/TokenResupplyForm.js";
@@ -330,7 +331,7 @@ export function ProvidersPage(props: {
       <AccountMaintenance preferences={props.preferences} wakeHelper={props.wakeHelper} />
       {providerSections.map((section, index) => {
         const { provider, name } = section;
-        const accounts = listed?.accounts.filter((account) => account.provider === provider) ?? [];
+        const accounts = sectionAccounts(listed?.accounts ?? [], provider);
         const readiness = listed && readinessForProvider(listed.readiness, provider);
         const registration = registrationControl(section, accounts.length > 0);
         const alias = destination?.provider === provider ? props.selection : undefined;
@@ -378,7 +379,7 @@ export function ProvidersPage(props: {
                     className="meridian-accounts__registration"
                     aria-label="Register an account"
                   >
-                    <TerminalSignIn provider={provider} accounts={accounts} />
+                    {!bridge.remote && <TerminalSignIn provider={provider} accounts={accounts} />}
                     {renderSignIn(
                       { provider },
                       alias && !accountTarget ? { ...registration, id: alias } : registration,
