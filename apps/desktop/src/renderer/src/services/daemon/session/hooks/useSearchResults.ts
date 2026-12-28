@@ -14,7 +14,9 @@ import { watchSessionWorkspace } from "../workspace.js";
  * Keep the last rows in the same index while a new query settles. Pass one stable
  * request per edit or page turn, and undefined when the picker closes.
  */
-export function useSearchResults<Method extends "session.search" | "session.file.search">(
+export function useSearchResults<
+  Method extends "session.search" | "session.file.search" | "git.changeRequest.sessions",
+>(
   bridge: PlatformBridge,
   method: Method,
   request: DaemonParams<Method> | undefined,

@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { ChangeRequestIdentity } from "@ai-sidekicks/contracts/git/hosting";
+import type { ChangeRequestSessions } from "@ai-sidekicks/contracts/git/links";
 import { START_OF_LOG_POSITION, type SessionId } from "@ai-sidekicks/contracts/session/id";
 import { decodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
 import type {
@@ -10,18 +12,24 @@ import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubject
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import { useUntilNextAct } from "#renderer/hooks/useUntilNextAct.js";
+import { linkTarget } from "#renderer/lib/change-request.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { sessionRoute } from "#renderer/routing/readers.js";
 import { useSearchResults } from "#renderer/services/daemon/session/hooks/useSearchResults.js";
+import { openReview } from "#renderer/services/daemon/session/open-changes.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { sessionSearchRequests } from "../../contributions/search.js";
+import { useSessionActions } from "../../hooks/useSessionActions.js";
 
 // One keyboard walk at a time. Only the start cursors of pages visited survive a page change.
 const PAGE_SIZE = 32;
+
+/** A transcript anchor or the canonical page reached through a saved link. */
+export type SearchHit = SessionSearchHit | ChangeRequestIdentity;
 
 /** A fresh search replaces both the page read and any pending jump in the same window. */
 export function useSessionSearch(
@@ -30,6 +38,7 @@ export function useSessionSearch(
 ): SessionSearchState {
   const owner = useOwnerWindow();
   const views = useSessionViews();
+  const { sessionStoreRegistry } = useSessionActions();
   const scope = useReadScope(bridge, "session-search");
   const input = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(false);
@@ -41,7 +50,16 @@ export function useSessionSearch(
     return { query, limit: PAGE_SIZE, ...(afterCursor === undefined ? {} : { afterCursor }) };
   }, [query, cursors]);
   const searchResults = useSearchResults(bridge, "session.search", request);
-  const { searching, results: page } = searchResults;
+  // A saved link can have no text occurrence. Show the reverse index once, before the
+  // ordinary text pages, so a historical mention never counts as a current link.
+  const lookup = useMemo(() => {
+    if (cursors.length) return;
+    const target = linkTarget(query);
+    return target ? { target } : undefined;
+  }, [cursors, query]);
+  const links = useSearchResults(bridge, "git.changeRequest.sessions", lookup);
+  const page = searchResults.results;
+  const searching = searchResults.searching || links.searching;
   const { value: visitFailure, publish: setVisitFailure } = useSubjectScopedState<
     VisitFailure | undefined
   >(page ?? bridge, undefined, () => undefined);
@@ -72,10 +90,42 @@ export function useSessionSearch(
     search("");
   }
 
-  // Check the exact anchor before leaving the search. A title, group or tag points at the
-  // start of the log, where the first row (if any) is its destination.
-  function visit(sessionId: SessionId, hit: SessionSearchHit, beside: boolean): void {
+  function visit(sessionId: SessionId, hit: SearchHit, beside: boolean): void {
     if (searching) return;
+    if (!("cursor" in hit)) {
+      close();
+      const press = scope.openRound();
+      // A leave guard can defer or cancel either move. Only open Review in the
+      // window that actually accepted this session, even when it was already open.
+      const afterCommit = (destination: WindowStore): void => {
+        const { routeWriteCount } = destination.getState();
+        const isCurrent = () =>
+          press.isCurrent &&
+          destination.activeSessionId === sessionId &&
+          destination.getState().routeWriteCount === routeWriteCount;
+        if (!isCurrent()) return;
+        const session = sessionStoreRegistry.open(sessionId);
+        void openReview(
+          bridge,
+          session,
+          destination,
+          press.signal,
+          { request: hit },
+          {
+            isCurrent,
+            restoreFocus: () => destination.focusSelectedView(),
+            refresh: () => sessionStoreRegistry.requestRefresh(sessionId, "user-request"),
+          },
+        ).then((refusal) => {
+          if (isCurrent()) destination.reportAct("open Review", refusal, sessionId);
+        });
+      };
+      if (beside) views.openBeside(sessionId, undefined, { afterCommit });
+      else frameStore.navigate(sessionRoute(sessionId, undefined), { afterCommit });
+      return;
+    }
+    // Check the exact anchor before leaving the search. A title, group or tag points
+    // at the start of the log, where the first row (if any) is its destination.
     const round = scope.openRound();
     const atStart = decodeEventCursor(hit.cursor) === START_OF_LOG_POSITION;
     setVisitFailure(undefined);
@@ -128,12 +178,14 @@ export function useSessionSearch(
     search,
     visit,
     page,
+    matches: links.results && "matches" in links.results ? links.results.matches : undefined,
     searching,
-    failure: visitFailure?.refusal ?? searchResults.refusal,
+    failure: visitFailure?.refusal ?? links.refusal ?? searchResults.refusal,
     missing: showMissing ? missing : undefined,
     retry: () => {
       input.current?.focus();
       if (visitFailure) visit(visitFailure.sessionId, visitFailure.hit, visitFailure.beside);
+      else if (links.refusal) links.retry();
       else if (searchResults.refusal?.code === "session.search.cursorUnresolvable") search(query);
       else searchResults.retry();
     },
@@ -155,8 +207,9 @@ interface SessionSearchState {
   readonly close: () => void;
   readonly query: string;
   readonly search: (text: string) => void;
-  readonly visit: (sessionId: SessionId, hit: SessionSearchHit, beside: boolean) => void;
+  readonly visit: (sessionId: SessionId, hit: SearchHit, beside: boolean) => void;
   readonly page: SessionSearchResponse | undefined;
+  readonly matches: readonly ChangeRequestSessions[] | undefined;
   readonly searching: boolean;
   readonly failure: Refusal | undefined;
   readonly missing: MissingHit | undefined;

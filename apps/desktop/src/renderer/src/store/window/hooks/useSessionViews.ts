@@ -1,6 +1,7 @@
 import { type Context, createContext, useContext } from "react";
 import type { MoveChoice } from "#renderer/lib/reorder-drag.js";
 import type { ViewRoute } from "../layout/views.js";
+import type { RouteMove } from "../store.js";
 import type { BlockPaneAddress } from "#renderer/routing/panes/address.js";
 import type { BlockPaneKind } from "#renderer/routing/panes/kinds.js";
 
@@ -16,7 +17,11 @@ export interface SessionViewActions {
   readonly titleGrip: (element: HTMLElement | null) => void;
   readonly isOnScreen: (sessionId: string) => boolean;
   readonly canOpenInNewWindow: (sessionId: string) => boolean;
-  readonly openBeside: (sessionId: string, cursor?: string) => void;
+  readonly openBeside: (
+    sessionId: string,
+    cursor?: string,
+    move?: Pick<RouteMove, "afterCommit">,
+  ) => void;
   readonly openInNewWindow: (sessionId: string) => void;
   readonly closeView: () => void;
   readonly setPaneFloor?: (paneFloorRem: number) => void;

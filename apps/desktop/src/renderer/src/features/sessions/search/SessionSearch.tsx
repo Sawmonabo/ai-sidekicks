@@ -1,5 +1,6 @@
 import { Dialog } from "@base-ui/react/dialog";
 import { Fragment, useMemo } from "react";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
@@ -7,30 +8,49 @@ import { MissingTargetLine } from "#renderer/components/MissingTargetLine/Missin
 import { OverlayDialogPopup } from "#renderer/components/OverlayPopups/OverlayDialogPopup.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useListHighlight } from "#renderer/hooks/useListHighlight.js";
+import { requestRepository, requestWords } from "#renderer/lib/change-request.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import { listedSessionName } from "#renderer/store/session/directory/display-title.js";
-import { useSessionSearch } from "./hooks/useSessionSearch.js";
+import { useSessionSearch, type SearchHit } from "./hooks/useSessionSearch.js";
 import "./SessionSearch.css";
 
-/** Search messages, tools, titles, groups and tags across active and archived sessions. */
+/** Search messages, tools, titles, groups, tags and linked requests in active and archived sessions. */
 export function SessionSearch({
   bridge,
   frameStore,
 }: Pick<ScreenContext, "bridge" | "frameStore">): React.JSX.Element | null {
   const search = useSessionSearch(bridge, frameStore);
   const { directory } = useAttention();
-  const groups = useMemo(() => {
+  const groups = useMemo<readonly SearchGroup[]>(() => {
     let index = 0;
-    return (
+    const linked =
+      search.matches?.map(({ request, sessionIds }) => ({
+        key: request.url,
+        name:
+          "Linked sessions · " +
+          requestRepository(request) +
+          " · " +
+          requestWords(request.hostKind).prefix +
+          request.number,
+        firstIndex: index,
+        hits: sessionIds.map((sessionId) => ({
+          sessionId,
+          hit: request,
+          index: index++,
+          key: structuralKey([sessionId, request.url]),
+        })),
+      })) ?? [];
+    const text =
       search.page?.groups.map((group) => {
         // Title and tag hits can share the start-of-log cursor. Only siblings at that
         // cursor need an ordinal, so pruning another message leaves this hit in place.
         const occurrences = new Map<string, number>();
         return {
-          ...group,
+          key: group.sessionId,
+          name: group.name ?? listedSessionName(directory, group.sessionId) ?? "Untitled",
           firstIndex: index,
           hits: group.hits.map((hit) => {
             const ordinal = occurrences.get(hit.cursor) ?? 0;
@@ -43,12 +63,12 @@ export function SessionSearch({
             };
           }),
         };
-      }) ?? []
-    );
-  }, [search.page]);
+      }) ?? [];
+    return [...linked, ...text];
+  }, [search.matches, search.page, directory]);
   const rows = groups.flatMap((group) => group.hits);
   const { id, scroll, active, current, rowId, highlight, move } = useListHighlight(
-    search.open && search.page ? "session-search" : undefined,
+    search.open && (search.page || rows.length) ? "session-search" : undefined,
     rows,
     search.searching ? [] : rows,
   );
@@ -137,14 +157,14 @@ export function SessionSearch({
             {groups.map((group) => (
               <div
                 role="group"
-                key={structuralKey([group.sessionId, search.searching ? "pending" : "ready"])}
+                key={structuralKey([group.key, search.searching ? "pending" : "ready"])}
                 aria-labelledby={rowId(group.firstIndex) + "-title"}
               >
                 <div
                   id={rowId(group.firstIndex) + "-title"}
                   className="meridian-session-search__title"
                 >
-                  {group.name ?? listedSessionName(directory, group.sessionId) ?? "Untitled"}
+                  {group.name}
                 </div>
                 {group.hits.map((row) => {
                   const { hit, index } = row;
@@ -163,7 +183,7 @@ export function SessionSearch({
                           ? undefined
                           : (event) => {
                               search.visit(
-                                group.sessionId,
+                                row.sessionId,
                                 hit,
                                 event.getModifierState(
                                   HOST_KEYBOARD_CONVENTION.applicationModifier,
@@ -173,15 +193,21 @@ export function SessionSearch({
                       }
                     >
                       <span className="meridian-session-search__line">
-                        {hit.matchRanges.map(({ start, end }, position, ranges) => (
-                          <Fragment key={start}>
-                            {hit.line.slice(ranges[position - 1]?.end ?? 0, start)}
-                            <mark className="meridian-palette__match">
-                              {hit.line.slice(start, end)}
-                            </mark>
-                          </Fragment>
-                        ))}
-                        {hit.line.slice(hit.matchRanges.at(-1)?.end)}
+                        {"cursor" in hit ? (
+                          <>
+                            {hit.matchRanges.map(({ start, end }, position, ranges) => (
+                              <Fragment key={start}>
+                                {hit.line.slice(ranges[position - 1]?.end ?? 0, start)}
+                                <mark className="meridian-palette__match">
+                                  {hit.line.slice(start, end)}
+                                </mark>
+                              </Fragment>
+                            ))}
+                            {hit.line.slice(hit.matchRanges.at(-1)?.end)}
+                          </>
+                        ) : (
+                          (listedSessionName(directory, row.sessionId) ?? "Untitled")
+                        )}
                       </span>
                       {search.missing?.hit === hit ? (
                         <MissingTargetLine
@@ -195,7 +221,7 @@ export function SessionSearch({
               </div>
             ))}
           </div>
-          {!search.searching && search.page?.groups.length === 0 ? (
+          {!search.searching && !search.failure && search.page && !rows.length ? (
             <AnnouncedLine
               element="div"
               className="meridian-session-search__empty"
@@ -205,7 +231,7 @@ export function SessionSearch({
           ) : null}
         </div>
         <div className="meridian-palette__footer meridian-session-search__footer">
-          <span>Filter by tag with tag:billing</span>
+          <span>Search by request URL, number or tag:billing</span>
           {search.previous === undefined ? null : (
             <button className="meridian-clickable-word" type="button" onClick={search.previous}>
               Previous results
@@ -220,4 +246,16 @@ export function SessionSearch({
       </OverlayDialogPopup>
     </Dialog.Root>
   );
+}
+
+interface SearchGroup {
+  readonly key: string;
+  readonly name: string;
+  readonly firstIndex: number;
+  readonly hits: readonly {
+    readonly key: string;
+    readonly sessionId: SessionId;
+    readonly index: number;
+    readonly hit: SearchHit;
+  }[];
 }

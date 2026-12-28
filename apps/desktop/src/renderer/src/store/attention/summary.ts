@@ -55,7 +55,7 @@ export class AttentionSummary {
   public readonly waiting: readonly AttentionItem[];
   /** Unseen informational entries and current provider builds, newest first. */
   public readonly earlier: readonly AttentionItem[];
-  /** Only completions that open a session, never a workflow's run. */
+  /** Unseen completions and watched changes that open a session. */
   public readonly unseenCompletions: ReadonlySet<string>;
 
   /** A device selects the first enabled kind from each newly decided window. */
@@ -76,7 +76,10 @@ export class AttentionSummary {
     );
     const unseen = new Set<string>();
     for (const item of this.earlier) {
-      if (item.trigger === "runCompleted" && attentionTarget(item).kind === "session") {
+      if (
+        (item.trigger === "runCompleted" || item.trigger === "requestUpdated") &&
+        attentionTarget(item).kind === "session"
+      ) {
         unseen.add(item.sessionId);
       }
     }

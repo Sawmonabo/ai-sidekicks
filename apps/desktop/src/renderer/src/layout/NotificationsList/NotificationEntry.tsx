@@ -1,4 +1,5 @@
 import type { AttentionItem } from "@ai-sidekicks/contracts/attention";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { StatusDot } from "#renderer/components/StatusDot/StatusDot.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { RouteLink } from "#renderer/components/RouteLink/RouteLink.js";
@@ -31,7 +32,11 @@ export function NotificationEntry(props: {
   const name = props.machineName && formatWireString(props.machineName);
   const body = (
     <>
-      <StatusDot state={entryState(item)} />
+      {item.trigger === "requestUpdated" ? (
+        <Glyph name="repo" />
+      ) : (
+        <StatusDot state={entryState(item)} />
+      )}
       <HoverLabel text={item.displayName} textRole="visible-text">
         <span className="meridian-attention__name">{item.displayName}</span>
       </HoverLabel>

@@ -291,7 +291,7 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
         isOnScreen: (id) => windows.showing(id) !== undefined,
         canOpenInNewWindow: (id) =>
           !bridge.web && windows.showing(id)?.store.getState().layout.views.length !== 1,
-        openBeside: (id, cursor) => windows.openBeside(frameStore, id, cursor),
+        openBeside: (id, cursor, move) => windows.openBeside(frameStore, id, cursor, move),
         openInNewWindow: (id) => windows.openInNewWindow(id),
         closeView: () => windows.closeView(frameStore),
       }}

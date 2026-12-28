@@ -28,6 +28,7 @@ import { serviceBootStageOf } from "#renderer/store/window/main-process-state.js
 import {
   WindowStore,
   type DetachedPaneAction,
+  type RouteMove,
   type WindowStoreState,
   type RestoredReview,
 } from "#renderer/store/window/store.js";
@@ -117,23 +118,29 @@ export class WindowStores {
   }
 
   /** Open beside the selected view, or focus the existing copy. */
-  public openBeside(store: WindowStore, sessionId: string, cursor?: string): void {
+  public openBeside(
+    store: WindowStore,
+    sessionId: string,
+    cursor?: string,
+    move: Pick<RouteMove, "afterCommit"> = {},
+  ): void {
     const route = {
       kind: "session",
       sessionId,
       ...(cursor === undefined ? {} : { messageAnchorCursor: cursor }),
     } as const;
     if (this.showing(sessionId)) {
-      store.navigate(route);
+      store.navigate(route, move);
       return;
     }
     store.leaveGuard.leave(route, () => {
       if (this.showing(sessionId)) {
-        store.navigate(route);
+        store.navigate(route, move);
         return;
       }
       const { layout } = store.getState();
       store.insertView({ id: crypto.randomUUID(), route, width: 1 }, layout.focused + 1);
+      move.afterCommit?.(store);
     });
   }
 
