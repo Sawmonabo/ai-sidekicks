@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::provider::account::methods::{
@@ -20,6 +21,7 @@ use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::usage_actions::ProviderUsageActionLegs;
 use sidekicks_provider::driver::contract::error::DriverError;
+use tokio_util::sync::CancellationToken;
 
 use super::ProviderAccountMethodSources;
 
@@ -38,9 +40,8 @@ pub(super) fn register_usage_actions(
                     ProviderAccountUsageResetsList::DESCRIPTOR.method,
                     &context,
                     &target,
-                    async |legs, account, folders| {
-                        legs.list(account, folders, &context.cancellation).await
-                    },
+                    &(),
+                    |legs, account, folders, _, cancel| legs.list(account, folders, cancel),
                 )
                 .await
             }
@@ -57,9 +58,9 @@ pub(super) fn register_usage_actions(
                     ProviderAccountWorkspaceNotify::DESCRIPTOR.method,
                     &context,
                     &request.account,
-                    async |legs, account, folders| {
-                        legs.notify_workspace(account, folders, request.kind, &context.cancellation)
-                            .await
+                    &request.kind,
+                    |legs, account, folders, kind, cancel| {
+                        legs.notify_workspace(account, folders, *kind, cancel)
                     },
                 )
                 .await
@@ -77,9 +78,9 @@ pub(super) fn register_usage_actions(
                     ProviderAccountUsageResetsRedeem::DESCRIPTOR.method,
                     &context,
                     &request.account,
-                    async |legs, account, folders| {
-                        legs.redeem(account, folders, &request, &context.cancellation)
-                            .await
+                    &request,
+                    |legs, account, folders, request, cancel| {
+                        legs.redeem(account, folders, request, cancel)
                     },
                 )
                 .await
@@ -89,16 +90,19 @@ pub(super) fn register_usage_actions(
     )
 }
 
-async fn on_sign_in<'sources, T>(
-    sources: &'sources ProviderAccountMethodSources,
+async fn on_sign_in<Request, T>(
+    sources: &ProviderAccountMethodSources,
     method: &'static str,
     context: &HandlerContext,
     target: &ProviderUsageAccount,
-    act: impl AsyncFnOnce(
-        &'sources dyn ProviderUsageActionLegs,
-        &RegisteredAccount,
-        &ProviderAccountFolders,
-    ) -> Result<T, DriverError>,
+    request: &Request,
+    act: impl for<'a> FnOnce(
+        &'a dyn ProviderUsageActionLegs,
+        &'a RegisteredAccount,
+        &'a ProviderAccountFolders,
+        &'a Request,
+        &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<T, DriverError>>,
 ) -> Result<T, HandlerError> {
     let device = context.calling_device(method)?;
     let id = &target.account_id;
@@ -135,7 +139,7 @@ async fn on_sign_in<'sources, T>(
     if context.cancellation.is_cancelled() {
         return Err(HandlerError::Canceled);
     }
-    let answer = act(legs, &account, &folders).await;
+    let answer = act(legs, &account, &folders, request, &context.cancellation).await;
     let publication = sources.accounts.publication().await;
     let current = publication.read(id.clone()).await?;
     if !account.same_payer_as(&current) {
