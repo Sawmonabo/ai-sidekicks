@@ -32,7 +32,7 @@ mod recovery;
 
 pub(super) use capture::capture;
 pub(super) use delivery::send;
-pub(super) use inventory::{clear, verify};
+pub(super) use inventory::{clear, final_page, reserve, verify};
 
 type Number = SafeInt<0>;
 

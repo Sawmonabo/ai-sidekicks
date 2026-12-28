@@ -31,12 +31,15 @@ pub(in super::super) async fn send(
     let mut verified = 0u64;
     while let Some(page) = reader.next(service).await? {
         check_cancel(cancel)?;
-        service.authorize_send(id).await?;
-        client
-            .rpc
-            .call_current::<SessionTransferInventory>(&page.inventory, cancel)
-            .await
-            .map_err(remote_error)?;
+        // Preparation persisted the final page with the reservation, including on retry.
+        if pages != 0 {
+            service.authorize_send(id).await?;
+            client
+                .rpc
+                .call_current::<SessionTransferInventory>(&page.inventory, cancel)
+                .await
+                .map_err(remote_error)?;
+        }
         // Credit other pages until their own reconciliation proves a change.
         verified = verified
             .checked_add(page.verified_bytes)

@@ -20,7 +20,9 @@ use sidekicks_contracts::session::events::SessionCreatedPayload;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::session::methods::{SessionShape, SessionState};
-use sidekicks_contracts::session::transfer::{SessionTransferMode, SessionTransferPlan};
+use sidekicks_contracts::session::transfer::{
+    SessionTransferId, SessionTransferMode, SessionTransferPlan,
+};
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -39,6 +41,7 @@ use sidekicks_provider::runtime_binding::store::{
 use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
+use sidekicks_store::database::stored_column::optional_text_column;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_store::events::session::ownership::forwarded;
 use sidekicks_store::events::session::read::SessionEventReads;
@@ -59,18 +62,34 @@ use crate::permission_level::{SessionPermission, permission_level_change_stateme
 use crate::run::stored_leg::read_lead_binding_on;
 use crate::service::read_session_record;
 
-const ACTIVATING: &str = "activating";
-
 enum Installation {
     Ready,
     CurrentAccountChanged,
 }
 
 impl SessionForks {
-    /// A durable native publication intent rules out automatic handback after a lost reply.
-    /// Fails if the original operation folder or its private marker cannot be checked.
-    pub async fn activation_started(root: &StoredTree) -> Result<bool, TransferError> {
-        files::marked(root, ACTIVATING).await
+    /// Read the account whose native installation may already have started. Fail if the
+    /// accepted inventory is missing or its activation receipt cannot be checked.
+    pub async fn activation_account(
+        &self,
+        id: SessionTransferId,
+    ) -> Result<Option<ProviderAccountId>, TransferError> {
+        self.creation
+            .reads
+            .read(ReadLength::Short, move |db| {
+                Ok(db.query_row(
+                    "SELECT activation_account FROM session_transfer_blocks
+                 WHERE transfer_id=? AND number=0",
+                    [id.to_string()],
+                    |row| {
+                        optional_text_column(row, 0, |text| {
+                            ProviderAccountId::new(text)
+                                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+                        })
+                    },
+                )?)
+            })
+            .await
     }
 
     async fn native_destination(
@@ -172,7 +191,8 @@ impl SessionForks {
         cancel: &CancellationToken,
     ) -> Result<Installation, TransferError> {
         check_cancel(cancel)?;
-        let started = Self::activation_started(root).await?;
+        let installing = self.activation_account(plan.transfer_id).await?;
+        let started = installing.is_some();
         if started && !activate {
             return Err(changed());
         }
@@ -229,8 +249,7 @@ impl SessionForks {
                 };
                 // Retry any native effect on the home that received it. The next
                 // live turn still follows the account selected at publication.
-                let native_account = if started {
-                    let account: ProviderAccountId = files::read(&path, ACTIVATING)?;
+                let native_account = if let Some(account) = installing {
                     if !selected.follow_current && account != selected.account_id {
                         return Err(changed());
                     }
@@ -515,11 +534,25 @@ impl SessionForks {
             let home = native.home.clone();
             let directory = root.descendant(&root.path().join("native"))?;
             if !started {
-                let selected = root.clone();
-                let account = native_account;
-                tokio::task::spawn_blocking(move || files::write(&selected, ACTIVATING, &account))
+                // Intent must survive loss of the entire staging directory. Only the
+                // publication transaction below can establish session ownership.
+                self.creation
+                    .writer
+                    .write(vec![WriteStatement {
+                        sql: Cow::Borrowed(
+                            "UPDATE session_transfer_blocks SET activation_account=?1
+                         WHERE transfer_id=?2 AND number=0 AND activation_account IS NULL
+                           AND EXISTS (SELECT 1 FROM session_transfers WHERE id=?2
+                              AND incoming=1 AND phase='checking')",
+                        ),
+                        bindings: StatementBindings::Positional(vec![
+                            native_account.as_str().to_owned().into(),
+                            plan.transfer_id.to_string().into(),
+                        ]),
+                        expected_row_count: Some(1),
+                    }])
                     .await
-                    .map_err(io::Error::other)??;
+                    .map_err(SessionCreateError::from)?;
             }
             if reader
                 .activate(native, directory, payer.account_id.clone())

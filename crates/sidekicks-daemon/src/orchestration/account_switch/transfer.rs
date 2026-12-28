@@ -7,8 +7,10 @@ use std::sync::Arc;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::transfer::SessionTransferPlan;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::driver::CurrentProviderAccount;
+use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::events::session::ownership::SESSION_WRITES;
 
@@ -20,6 +22,18 @@ pub(super) struct DeferredMove {
 }
 
 impl AccountSwitch {
+    /// Exclude provider changes between reading an unpinned payer and publishing the session.
+    /// Acquire before the session transition and remote grant.
+    pub(crate) async fn hold_transfer_activation(
+        &self,
+        plan: &SessionTransferPlan,
+    ) -> Option<KeyReadHold<'_, ProviderId>> {
+        if !plan.follow_current {
+            return None;
+        }
+        Some(self.locks.read(plan.provider.clone()).await)
+    }
+
     // The provider writer serializes this change with both new choices and thawed moves.
     pub(super) fn defer_transfers(self: &Arc<Self>, plan: &mut SwitchPlan, actor: &DeviceId) {
         let mut held = lock(&self.held_moves);
@@ -64,7 +78,9 @@ impl AccountSwitch {
         let switch = Arc::clone(self);
         tokio::spawn(async move {
             if let Err(error) = switch.resume_transfer(session, provider, &pending).await {
-                tracing::warn!(%session, error = &*error, "could not resume a deferred account move");
+                tracing::warn!(
+                    %session, error = &*error, "could not resume a deferred account move"
+                );
             }
         });
     }
@@ -94,8 +110,11 @@ impl AccountSwitch {
             .account_reader
             .current_account(provider.clone())
             .await?;
-        let followers = if matches!(current, CurrentProviderAccount::Current(ref id) if id == &pending.to)
-        {
+        let chosen = matches!(
+            current,
+            CurrentProviderAccount::Current(ref id) if id == &pending.to
+        );
+        let followers = if chosen {
             self.read_targets(
                 provider.clone(),
                 pending.to.clone(),

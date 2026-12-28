@@ -10,9 +10,10 @@ use sidekicks_client::error::ClientError;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::ownership::ConversationWriter;
 use sidekicks_contracts::session::transfer::{
-    SessionTransferActivate, SessionTransferId, SessionTransferMode as Mode,
-    SessionTransferPhase as Phase, SessionTransferPrepare, SessionTransferPrepareRequest,
-    SessionTransferReceipt, SessionTransferRequest, SessionTransferStatus, SessionTransferVerify,
+    SessionTransferActivate, SessionTransferDiscard, SessionTransferId,
+    SessionTransferMode as Mode, SessionTransferPhase as Phase, SessionTransferPrepare,
+    SessionTransferPrepareRequest, SessionTransferReceipt, SessionTransferRequest,
+    SessionTransferStatus, SessionTransferVerify,
 };
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::redaction::RedactedError;
@@ -23,6 +24,7 @@ use sidekicks_store::events::session::ownership::SESSION_WRITES;
 use tokio_util::sync::CancellationToken;
 
 use super::preview::Busy;
+use super::storage::Allocation;
 use super::store::{Operation, phase, statement};
 use super::{
     Endpoint, RemoteGrant, SessionTransfers, blocks, changed, denied, internal, refuse,
@@ -419,7 +421,14 @@ impl SessionTransfers {
         if cancel.is_cancelled() {
             return Err(HandlerError::Canceled);
         }
-        let root = self.allocate(op).await?;
+        let root = self
+            .allocate(op, Allocation::Capture, || {
+                if cancel.is_cancelled() {
+                    return Err(HandlerError::Canceled);
+                }
+                Ok(())
+            })
+            .await?;
         let files = self
             .forks
             .capture_transfer(&root, &op.plan, op.destination, cancel)
@@ -427,7 +436,6 @@ impl SessionTransfers {
             .map_err(transfer_error)?;
         let (total, inventory) = blocks::capture(self, &id, &root, files, cancel).await?;
         op.total = SafeInt::new(total).ok_or_else(changed)?;
-        op.inventory = Some(inventory.clone());
         self.frozen(op).await?;
         self.write(
             session,
@@ -494,7 +502,7 @@ impl SessionTransfers {
                         plan: op.plan.clone(),
                         destination_session_id: op.destination,
                         ownership_revision: op.revision,
-                        inventory_digest: op.inventory.clone().ok_or_else(changed)?,
+                        final_page: blocks::final_page(self, id).await?,
                         total_bytes: op.total,
                     },
                     cancel,
@@ -503,56 +511,85 @@ impl SessionTransfers {
                 .map_err(remote_error)?
         };
         let mut received = remote.phase;
-        if received == Some(Phase::Sending) {
-            let root = self.storage(op).await?;
-            blocks::send(self, &id, &root, client, cancel).await?;
-        }
-        if op.phase == Phase::Sending {
-            self.write(session, vec![op.advance(Phase::Checking)])
-                .await?;
-            op.phase = Phase::Checking;
-        }
-        if received == Some(Phase::Sending)
-            || (received == Some(Phase::Checking) && op.phase != Phase::Opening)
-        {
-            check_live(grant, endpoint, cancel)?;
-            received = client
-                .rpc
-                .call_current::<SessionTransferVerify>(&request, cancel)
-                .await
-                .map_err(remote_error)?
-                .phase;
-        }
-        if op.phase == Phase::Checking {
-            if received != Some(Phase::Checking) {
-                return Err(changed());
+        // A verified receiver can lose an unflushed directory before activation. Allow
+        // one repair without waiting for a fresh link. A second loss remains retryable.
+        let mut repaired = false;
+        loop {
+            if received == Some(Phase::Sending) {
+                let root = self
+                    .selected(id, op.storage.clone().ok_or_else(changed)?)
+                    .await?;
+                if !root.is_present() {
+                    if op.phase != Phase::Opening {
+                        return Err(changed());
+                    }
+                    // Neither endpoint can replay this capture. Only an authenticated
+                    // terminal nonactivation receipt can permit handback after cutover.
+                    check_live(grant, endpoint, cancel)?;
+                    received = client
+                        .rpc
+                        .call_current::<SessionTransferDiscard>(&request, cancel)
+                        .await
+                        .map_err(remote_error)?
+                        .phase;
+                    break;
+                }
+                blocks::send(self, &id, &root, client, cancel).await?;
             }
-            let _transition = self.transition_lock.acquire(session).await;
-            let _native = if op.plan.mode == Mode::Move {
-                self.frozen(op).await?;
-                let root = self.storage(op).await?;
-                self.forks
-                    .verify_transfer(&root, &op.plan, cancel)
+            if op.phase == Phase::Sending {
+                self.write(session, vec![op.advance(Phase::Checking)])
+                    .await?;
+                op.phase = Phase::Checking;
+            }
+            if received == Some(Phase::Sending)
+                || (received == Some(Phase::Checking) && op.phase != Phase::Opening)
+            {
+                check_live(grant, endpoint, cancel)?;
+                received = client
+                    .rpc
+                    .call_current::<SessionTransferVerify>(&request, cancel)
                     .await
-                    .map_err(transfer_error)?
-            } else {
-                None
-            };
-            check_live(grant, endpoint, cancel)?;
-            require_writable(client)?;
-            self.hosted
-                .with_grant(grant, self.write(session, op.relinquish()))
-                .await?;
-            op.phase = Phase::Opening;
-        }
-        if received == Some(Phase::Checking) {
-            check_live(grant, endpoint, cancel)?;
-            received = client
-                .rpc
-                .call_current::<SessionTransferActivate>(&request, cancel)
-                .await
-                .map_err(remote_error)?
-                .phase;
+                    .map_err(remote_error)?
+                    .phase;
+            }
+            if op.phase == Phase::Checking && received != Some(Phase::Sending) {
+                if received != Some(Phase::Checking) {
+                    return Err(changed());
+                }
+                let _transition = self.transition_lock.acquire(session).await;
+                let _native = if op.plan.mode == Mode::Move {
+                    self.frozen(op).await?;
+                    let root = self.storage(op).await?;
+                    self.forks
+                        .verify_transfer(&root, &op.plan, cancel)
+                        .await
+                        .map_err(transfer_error)?
+                } else {
+                    None
+                };
+                check_live(grant, endpoint, cancel)?;
+                require_writable(client)?;
+                self.hosted
+                    .with_grant(grant, self.write(session, op.relinquish()))
+                    .await?;
+                op.phase = Phase::Opening;
+            }
+            if received == Some(Phase::Checking) {
+                check_live(grant, endpoint, cancel)?;
+                received = client
+                    .rpc
+                    .call_current::<SessionTransferActivate>(&request, cancel)
+                    .await
+                    .map_err(remote_error)?
+                    .phase;
+            }
+            if received != Some(Phase::Sending) {
+                break;
+            }
+            if repaired {
+                return Err(internal(std::io::Error::from(std::io::ErrorKind::NotFound)));
+            }
+            repaired = true;
         }
         if op.phase == Phase::Opening && received == Some(Phase::Canceled) {
             check_live(grant, endpoint, cancel)?;

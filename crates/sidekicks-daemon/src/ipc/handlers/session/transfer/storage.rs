@@ -5,14 +5,15 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use sidekicks_artifact::admission::transfer_space;
-use sidekicks_contracts::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
 use sidekicks_contracts::release_manifest::Sha256Hex;
-use sidekicks_contracts::session::transfer::SessionTransferId;
+use sidekicks_contracts::session::transfer::{SessionTransferId, SessionTransferPhase as Phase};
 use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_platforms::HeldFolder;
 use sidekicks_provider::driver::import::transfer::MAX_NATIVE_FILES;
 use sidekicks_store::data_folder::TRANSFERS_FOLDER_NAME;
 use sidekicks_store::data_folder::removal::{RunFolderIdentity, StoredTree};
+use sidekicks_store::database::statement::WriteStatement;
 
 use super::store::{Operation, statement};
 use super::{SessionTransfers, blocks, changed, internal};
@@ -24,6 +25,7 @@ use super::{SessionTransfers, blocks, changed, internal};
 pub(super) struct TransferStorage {
     generation: UuidTextForm,
     identity: RunFolderIdentity,
+    pub(super) retired: bool,
 }
 
 fn attempt(data: &Path, id: SessionTransferId, generation: UuidTextForm) -> PathBuf {
@@ -66,19 +68,83 @@ pub(super) fn allowed(path: &Path) -> bool {
     }
 }
 
+pub(super) enum Allocation {
+    Capture,
+    Receive {
+        pages: u64,
+        guard: WriteStatement,
+        final_page: WriteStatement,
+    },
+    Recover(StoredTree),
+}
+
 impl SessionTransfers {
-    pub(super) async fn allocate(&self, op: &mut Operation) -> Result<StoredTree, HandlerError> {
+    // Hold the shared ledger until the entire reservation, including any inventory
+    // and destination guard, commits. A refused allocation never leaves an occupied slot.
+    pub(super) async fn allocate(
+        &self,
+        op: &mut Operation,
+        allocation: Allocation,
+        ready: impl FnOnce() -> Result<(), HandlerError>,
+    ) -> Result<StoredTree, HandlerError> {
         let id = op.plan.transfer_id;
-        if let Some(identity) = &op.storage {
-            return self.selected(id, identity.clone()).await;
-        }
-        if op.total.get() > blocks::MAX_LEAVES as u64 * ARTIFACT_CHUNK_MAX_BYTES as u64 {
-            return Err(changed());
-        }
-        let total = if op.incoming { op.total.get() } else { 0 };
+        let previous = op
+            .storage
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(internal)?;
+        let mut writes = Vec::new();
+        let mut absence = None;
+        let bytes = match allocation {
+            Allocation::Capture if !op.incoming && previous.is_none() => transfer_space(0, 0, 0),
+            Allocation::Receive {
+                pages,
+                guard,
+                final_page,
+            } if op.incoming && previous.is_none() => {
+                writes.extend([guard, op.insert()?, final_page]);
+                transfer_space(op.total.get(), 0, pages)
+            }
+            Allocation::Recover(missing)
+                if op.incoming && previous.is_some() && !missing.is_present() =>
+            {
+                absence = Some(missing);
+                // The durable reservation still includes publication, inventory and missing
+                // bytes. Only the previously verified bytes need to be reclaimed.
+                if op.phase == Phase::Checking
+                    && self
+                        .forks
+                        .activation_account(id)
+                        .await
+                        .map_err(super::transfer_error)?
+                        .is_some()
+                {
+                    return Err(changed());
+                }
+                let mut reset = statement(
+                    "UPDATE session_transfer_blocks SET verified=0,verified_bytes=0
+                 WHERE transfer_id=?",
+                    vec![id.to_string().into()],
+                );
+                reset.expected_row_count = None;
+                writes.push(reset);
+                self.read(move |db| {
+                    Ok(db.query_row(
+                        "SELECT verified FROM session_transfers WHERE id=? AND incoming=1",
+                        [id.to_string()],
+                        |row| row.get::<_, u64>(0),
+                    )?)
+                })
+                .await?
+            }
+            Allocation::Capture | Allocation::Receive { .. } | Allocation::Recover(_) => {
+                return Err(changed());
+            }
+        };
         let _reservation = self
             .admission
-            .reserve_transfer(transfer_space(total, 0, 0))
+            .reserve_transfer(bytes)
             .await
             .map_err(internal)?;
         let folder = self.data_folder.clone();
@@ -89,6 +155,9 @@ impl SessionTransfers {
         let save = async {
             let identity = tokio::task::spawn_blocking(move || {
                 selected.flush_ancestry()?;
+                if let Some(missing) = absence {
+                    missing.verify()?;
+                }
                 selected.run_identity()
             })
             .await
@@ -97,16 +166,24 @@ impl SessionTransfers {
             let storage = TransferStorage {
                 generation,
                 identity,
+                retired: false,
             };
             let encoded = serde_json::to_string(&storage).map_err(internal)?;
-            self.writer
-                .write(vec![statement(
-                    "UPDATE session_transfers SET storage=? WHERE id=? AND storage IS NULL
-                    AND phase IN ('preparing','sending')",
-                    vec![encoded.into(), id.to_string().into()],
-                )])
-                .await
-                .map_err(internal)?;
+            writes.push(statement(
+                "UPDATE session_transfers SET storage=?, verified=0,
+                    phase=CASE WHEN incoming=1 THEN 'sending' ELSE 'preparing' END
+                 WHERE id=? AND storage IS ? AND
+                    ((incoming=0 AND phase='preparing') OR
+                     (incoming=1 AND phase IN ('sending','checking')))",
+                vec![encoded.into(), id.to_string().into(), previous.into()],
+            ));
+            ready()?;
+            if op.incoming {
+                self.write(op.destination, writes).await?;
+                op.phase = Phase::Sending;
+            } else {
+                self.writer.write(writes).await.map_err(internal)?;
+            }
             op.storage = Some(storage);
             Ok(())
         }
@@ -129,10 +206,7 @@ impl SessionTransfers {
         let folder = self.data_folder.clone();
         tokio::task::spawn_blocking(move || {
             let selected = folder.select(&attempt(folder.path(), id, storage.generation))?;
-            selected.require_run(&storage.identity)?;
-            if !selected.is_present() {
-                return Err(io::Error::from(io::ErrorKind::NotFound));
-            }
+            selected.require_recorded_tree(&storage.identity)?;
             Ok::<_, io::Error>(selected)
         })
         .await
@@ -141,8 +215,17 @@ impl SessionTransfers {
     }
 
     pub(super) async fn storage(&self, op: &Operation) -> Result<StoredTree, HandlerError> {
-        self.selected(op.plan.transfer_id, op.storage.clone().ok_or_else(changed)?)
-            .await
+        let root = self
+            .selected(op.plan.transfer_id, op.storage.clone().ok_or_else(changed)?)
+            .await?;
+        if !root.is_present() {
+            if op.incoming {
+                return Err(internal(io::Error::from(io::ErrorKind::NotFound)));
+            }
+            // Never silently recapture a source after its immutable selection was sent.
+            return Err(changed());
+        }
+        Ok(root)
     }
 
     pub(super) async fn clear(&self, op: &Operation) -> Result<(), HandlerError> {
@@ -150,24 +233,32 @@ impl SessionTransfers {
         let Some(storage) = op.storage.clone() else {
             return Ok(());
         };
-        let folder = self.data_folder.clone();
-        tokio::task::spawn_blocking(move || {
-            let tree = folder.select(&attempt(folder.path(), id, storage.generation))?;
-            tree.require_run(&storage.identity)?;
-            tree.remove_durable()
-        })
-        .await
-        .map_err(internal)?
-        .map_err(internal)?;
+        let tree = self.selected(id, storage.clone()).await?;
+        if tree.is_present() || !storage.retired {
+            tokio::task::spawn_blocking(move || tree.remove_durable())
+                .await
+                .map_err(internal)?
+                .map_err(internal)?;
+        }
+        if storage.retired {
+            return Ok(());
+        }
+        let retain = !HeldFolder::DURABLE_DIRECTORY_FLUSH
+            && matches!(op.phase, Phase::Complete | Phase::Canceled | Phase::Failed);
+        let original = serde_json::to_string(&storage).map_err(internal)?;
+        let retired = if retain {
+            let mut storage = storage;
+            storage.retired = true;
+            Some(serde_json::to_string(&storage).map_err(internal)?)
+        } else {
+            None
+        };
         self.writer
             .write(vec![
                 blocks::clear(&id),
                 statement(
-                    "UPDATE session_transfers SET storage=NULL WHERE id=? AND storage=?",
-                    vec![
-                        id.to_string().into(),
-                        serde_json::to_string(&op.storage).map_err(internal)?.into(),
-                    ],
+                    "UPDATE session_transfers SET storage=? WHERE id=? AND storage=?",
+                    vec![retired.into(), id.to_string().into(), original.into()],
                 ),
             ])
             .await

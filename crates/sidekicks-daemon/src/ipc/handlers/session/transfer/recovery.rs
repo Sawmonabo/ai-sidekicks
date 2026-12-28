@@ -9,7 +9,6 @@ use sidekicks_contracts::session::transfer::{
     SessionTransferRequest,
 };
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_session::create::fork::SessionForks;
 use sidekicks_store::database::stored_column::text_column;
 
 use super::outgoing::{log_error, original_endpoint, require_writable};
@@ -18,9 +17,16 @@ use super::{
     Endpoint, RemoteGrant, SessionTransfers, changed, internal, remote_error, transfer_error,
 };
 
+/// A request to discard inert work carries no proof that an interrupted install failed.
+pub(super) enum Retirement {
+    Discard,
+    TargetMismatch,
+    WorkspaceConflict,
+}
+
 #[derive(Clone, Copy)]
 enum Sweep {
-    Local,
+    Local { startup: bool },
     Retire,
     Discard,
 }
@@ -32,11 +38,13 @@ impl SessionTransfers {
         let service = Arc::downgrade(self);
         let stop = self.stop.clone();
         tokio::spawn(async move {
+            let mut startup = true;
             while let Some(Ok(())) = stop.run_until_cancelled(changes.changed()).await {
                 let Some(service) = service.upgrade() else {
                     return;
                 };
-                service.sweep(Sweep::Local, None).await;
+                service.sweep(Sweep::Local { startup }, None).await;
+                startup = false;
             }
         });
     }
@@ -65,9 +73,10 @@ impl SessionTransfers {
             let rows = self
                 .read(move |db| {
                     let sql = match sweep {
-                        Sweep::Local => {
+                        Sweep::Local { .. } => {
                             "SELECT accepted,id FROM session_transfers WHERE accepted>? AND
-                       ((storage IS NOT NULL AND phase IN ('complete','canceled','failed'))
+                       ((storage IS NOT NULL AND phase IN ('complete','canceled','failed')
+                         AND (? OR NOT json_extract(storage,'$.retired')))
                        OR (incoming=1 AND phase IN ('sending','checking')))
                        ORDER BY accepted LIMIT 32"
                         }
@@ -81,9 +90,13 @@ impl SessionTransfers {
                        AND discard_pending=1 ORDER BY accepted LIMIT 32"
                         }
                     };
+                    let mut parameters = vec![cursor];
+                    if let Sweep::Local { startup } = sweep {
+                        parameters.push(i64::from(startup));
+                    }
                     Ok(db
                         .prepare(sql)?
-                        .query_map([cursor], |row| {
+                        .query_map(rusqlite::params_from_iter(parameters), |row| {
                             Ok((
                                 row.get::<_, i64>(0)?,
                                 text_column(row, 1, |s| SessionTransferId::new(&s))?,
@@ -125,13 +138,18 @@ impl SessionTransfers {
         };
         if op.incoming && matches!(op.phase, Phase::Sending | Phase::Checking) {
             if matches!(sweep, Sweep::Retire) || self.retired(&op).await {
-                self.retire_preparation(&op).await?;
+                self.retire_preparation(&op, Retirement::Discard).await?;
             }
             return Ok(());
         }
         if op.storage.is_some()
             && matches!(op.phase, Phase::Complete | Phase::Canceled | Phase::Failed)
         {
+            if op.storage.as_ref().is_some_and(|storage| storage.retired) {
+                // A disposition can roll back across a power loss. Check its original
+                // identity once per startup without repeating any publication cleanup.
+                return self.clear(&op).await;
+            }
             if op.incoming && op.phase != Phase::Complete {
                 match self.storage(&op).await {
                     Ok(root) => self
@@ -165,20 +183,43 @@ impl SessionTransfers {
 
     // Called only under operations.run_held. A durable canceled row fences every
     // future activate attempt, including an old message already queued on the link.
-    pub(super) async fn retire_preparation(&self, op: &Operation) -> Result<(), HandlerError> {
+    pub(super) async fn retire_preparation(
+        &self,
+        op: &Operation,
+        reason: Retirement,
+    ) -> Result<(), HandlerError> {
         if !op.incoming || !matches!(op.phase, Phase::Sending | Phase::Checking) {
             return Err(changed());
         }
-        if op.storage.is_some() {
-            let root = self.storage(op).await?;
-            if SessionForks::activation_started(&root)
+        let id = op.plan.transfer_id;
+        if matches!(reason, Retirement::Discard)
+            && op.phase == Phase::Checking
+            && self
+                .forks
+                .activation_account(id)
                 .await
                 .map_err(transfer_error)?
-            {
-                return Err(changed());
-            }
+                .is_some()
+            && self.target_matches(&op.plan).await?
+        {
+            // A timeout, grant loss or discard cannot undo an installation in progress.
+            return Err(changed());
         }
-        self.write(op.destination, vec![op.cancel(None)]).await
+        // A permanent target mismatch may strand native files. Never touch those files.
+        // The ownership write and session events commit together, so this guarded
+        // cancellation and an outstanding publication cannot both succeed.
+        let unpublished = statement(
+            "SELECT 1 FROM session_transfers WHERE id=?1 AND incoming=1 AND phase=?2
+             AND request_digest=?3 AND NOT EXISTS(
+                SELECT 1 FROM session_owners WHERE transfer_id=?1)",
+            vec![
+                id.to_string().into(),
+                super::store::phase(op.phase),
+                op.request.as_str().to_owned().into(),
+            ],
+        );
+        self.write(op.destination, vec![unpublished, op.cancel(None)])
+            .await
     }
 
     async fn discard(

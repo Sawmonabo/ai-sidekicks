@@ -628,6 +628,10 @@ impl HeldFolder {
         })
     }
 
+    /// Whether flushing the parent commits child creations and removals to disk.
+    /// A write-through rename alone does not cover a Windows directory disposition.
+    pub const DURABLE_DIRECTORY_FLUSH: bool = cfg!(unix);
+
     /// Flush changes to this folder. Fail on a displaced name or a flush error.
     pub fn flush(&self, path: &Path) -> io::Result<()> {
         #[cfg(unix)]

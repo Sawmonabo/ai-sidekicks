@@ -443,8 +443,9 @@ pub struct SessionTransferPrepareRequest {
     pub destination_session_id: SessionId,
     /// Successive ownership revision, independent of the event position.
     pub ownership_revision: SafeInt<1>,
-    /// Ordered inventory including file lengths and block digests.
-    pub inventory_digest: Sha256Hex,
+    /// This page commits the inventory length, final positions and preceding digest chain.
+    #[garde(dive)]
+    pub final_page: blocks::SessionTransferInventoryRequest,
     /// Required staging bytes.
     pub total_bytes: SafeInt<0>,
 }

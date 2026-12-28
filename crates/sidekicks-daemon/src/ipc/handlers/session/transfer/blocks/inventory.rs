@@ -1,7 +1,7 @@
 //! A digest chain and adjacent positions prove the same complete selection on both ends.
 
 use rusqlite::OptionalExtension as _;
-use sidekicks_artifact::admission::transfer_inventory_space;
+use sidekicks_contracts::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::stored_column::{safe_int_column, text_column};
 
@@ -41,23 +41,18 @@ impl Page {
         })
     }
 
-    pub(super) async fn store(&self, service: &SessionTransfers) -> Result<(), HandlerError> {
+    pub(super) fn insert(&self) -> Result<WriteStatement, HandlerError> {
         let encoded = serde_json::to_string(&self.inventory).map_err(internal)?;
-        service
-            .writer
-            .write(vec![statement(
-                "INSERT INTO session_transfer_blocks(transfer_id,number,digest,inventory)
-                 VALUES(?,?,?,?)",
-                vec![
-                    self.key.transfer_id.to_string().into(),
-                    i64::from(self.key.number).into(),
-                    self.key.digest.as_str().to_owned().into(),
-                    encoded.into(),
-                ],
-            )])
-            .await
-            .map_err(internal)?;
-        Ok(())
+        Ok(statement(
+            "INSERT INTO session_transfer_blocks(transfer_id,number,digest,inventory)
+             VALUES(?,?,?,?)",
+            vec![
+                self.key.transfer_id.to_string().into(),
+                i64::from(self.key.number).into(),
+                self.key.digest.as_str().to_owned().into(),
+                encoded.into(),
+            ],
+        ))
     }
 
     pub(super) fn receipt(&self, bytes: u64) -> Result<WriteStatement, HandlerError> {
@@ -85,7 +80,8 @@ impl Page {
             .read(move |db| {
                 Ok(db
                     .query_row(
-                        "SELECT inventory,digest,verified,verified_bytes FROM session_transfer_blocks
+                        "SELECT inventory,digest,verified,verified_bytes
+                         FROM session_transfer_blocks
                          WHERE transfer_id=?1 AND number=?2 AND
                          (NOT ?3 OR EXISTS(SELECT 1 FROM session_transfer_blocks
                                             WHERE transfer_id=?1 AND number=0))",
@@ -135,12 +131,11 @@ impl Page {
 
     fn validate(&self, next: &Expected) -> Result<(), HandlerError> {
         let inventory = &self.inventory;
-        let first = inventory.number == Number::ZERO;
+        let preceding = inventory.number.get() * TRANSFER_PAGE_SIZE as u64;
         if self.key.digest != next.digest
-            || first != inventory.previous.is_none()
-            || (first
-                && (inventory.preceding_bytes != Number::ZERO
-                    || self.blocks()[0].index != Number::ZERO))
+            || (preceding == 0) != inventory.previous.is_none()
+            || inventory.preceding_bytes.get() > preceding * ARTIFACT_CHUNK_MAX_BYTES as u64
+            || self.blocks()[0].index.get() > preceding
             || (next.first.is_some() && self.blocks().len() != TRANSFER_PAGE_SIZE)
         {
             return Err(changed());
@@ -217,6 +212,43 @@ async fn reservation(
     })
 }
 
+/// Checked together before allocating space. Save the exact page alongside the operation.
+pub(in super::super) struct Reservation {
+    pub(in super::super) digest: Sha256Hex,
+    pub(in super::super) pages: u64,
+    pub(in super::super) insert: WriteStatement,
+}
+
+pub(in super::super) fn reserve(
+    id: SessionTransferId,
+    inventory: Inventory,
+    total: Number,
+) -> Result<Reservation, HandlerError> {
+    if inventory.transfer_id != id {
+        return Err(changed());
+    }
+    let page = Page::new(inventory)?;
+    let expected = Expected {
+        digest: page.key.digest.clone(),
+        bytes: total.get(),
+        first: None,
+    };
+    page.validate(&expected)?;
+    Ok(Reservation {
+        digest: expected.digest,
+        pages: page.key.number.get() + 1,
+        insert: page.insert()?,
+    })
+}
+
+pub(in super::super) async fn final_page(
+    service: &SessionTransfers,
+    id: SessionTransferId,
+) -> Result<Inventory, HandlerError> {
+    let mut reader = InventoryReader::open(service, id).await?;
+    Ok(reader.next(service).await?.ok_or_else(changed)?.inventory)
+}
+
 pub(super) async fn admit(
     service: &SessionTransfers,
     _root: StoredTree,
@@ -233,25 +265,19 @@ pub(super) async fn admit(
         return Ok(EmptyPayload {});
     }
     let number = Number::new(page.key.number.get() + 1).ok_or_else(changed)?;
-    let expected = match Page::load(service, id, number, false).await? {
-        Some(next) => next.previous().ok_or_else(changed)?,
-        None => reservation(service, id).await?,
-    };
+    // Preparation already committed the final page. A missing successor can never
+    // extend the admitted inventory or spend another operation's reservation.
+    let expected = Page::load(service, id, number, false)
+        .await?
+        .and_then(|next| next.previous())
+        .ok_or_else(changed)?;
     page.validate(&expected)?;
-    // The first accepted page fixes the page count via the reserved digest.
-    let _reservation = if expected.first.is_none() {
-        Some(
-            service
-                .admission
-                .reserve_transfer(transfer_inventory_space(number.get()))
-                .await
-                .map_err(internal)?,
-        )
-    } else {
-        None
-    };
     check_cancel(&cancel)?;
-    page.store(service).await?;
+    service
+        .writer
+        .write(vec![page.insert()?])
+        .await
+        .map_err(internal)?;
     Ok(EmptyPayload {})
 }
 

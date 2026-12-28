@@ -304,25 +304,49 @@ impl StoredTree {
         Ok(original)
     }
 
+    /// Require the original tree or a missing suffix of its recorded ancestry.
+    /// Fail on a different data root, a substituted parent or a replacement tree.
+    pub fn require_recorded_tree(&self, original: &RunFolderIdentity) -> io::Result<()> {
+        let current = self.checked_run(original)?;
+        if original.run.is_none()
+            || original.parents.len() + 1 != self.depth()?
+            || !original.parents.starts_with(&current.parents)
+        {
+            return Err(io::Error::other("the recorded storage folder changed"));
+        }
+        Ok(())
+    }
+
     /// Check the original run after interruption. Return whether its original
     /// parent can still be removed if empty. A sibling can create a new parent
     /// after this run and the old parent have already been removed.
     pub fn require_run(&self, original: &RunFolderIdentity) -> io::Result<bool> {
-        let current = self.run_identity()?;
-        let depth = self
+        let current = self.checked_run(original)?;
+        Ok(original.run.is_some()
+            && original.parents.len() + 1 == self.depth()?
+            && current.parents == original.parents)
+    }
+
+    fn depth(&self) -> io::Result<usize> {
+        Ok(self
             .path
             .strip_prefix(self.root.path())
             .map_err(io::Error::other)?
             .components()
-            .count();
-        let same_parent =
-            original.parents.len() + 1 == depth && current.parents == original.parents;
+            .count())
+    }
+
+    fn checked_run(&self, original: &RunFolderIdentity) -> io::Result<RunFolderIdentity> {
+        let current = self.run_identity()?;
         if current.data != original.data
-            || (current.run.is_some() && (current.run != original.run || !same_parent))
+            || (current.run.is_some()
+                && (current.run != original.run
+                    || current.parents != original.parents
+                    || original.parents.len() + 1 != self.depth()?))
         {
-            return Err(io::Error::other("the workflow run's storage changed"));
+            return Err(io::Error::other("the recorded storage folder changed"));
         }
-        Ok(original.run.is_some() && same_parent)
+        Ok(current)
     }
 
     /// Remove only the selected tree. Refuse a changed entry or failed removal.

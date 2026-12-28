@@ -54,7 +54,11 @@ pub(in super::super) async fn capture(
                 .reserve_transfer(transfer_inventory_space(1))
                 .await
                 .map_err(internal)?;
-            page.store(service).await?;
+            service
+                .writer
+                .write(vec![page.insert()?])
+                .await
+                .map_err(internal)?;
             previous = Some(page.key.digest);
             number = Number::new(number.get() + 1).ok_or_else(changed)?;
         }
