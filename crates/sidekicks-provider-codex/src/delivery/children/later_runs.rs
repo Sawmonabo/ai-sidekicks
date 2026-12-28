@@ -27,6 +27,7 @@ use crate::permission_level::compose_codex_approvals_reviewer;
 use crate::run::start::record::{CodexRunCallDependencies, CodexTurnStartOutcome};
 use crate::service::hook_listing::HookAdmission;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
+use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::session::calls::CodexSessionTask;
 use crate::session::controls::{IdleConversation, IdleHelperInput};
 use crate::session::errors::CodexError;
@@ -267,6 +268,7 @@ impl CodexFrameDelivery {
         &self,
         task: &mut CodexSessionTask<'_>,
         expected: IdleHelperTarget,
+        selected: CodexTurnLease,
     ) -> Option<IdleHelperSend> {
         let record = &*task.record;
         let thread = expected.subagent_id.as_str();
@@ -291,14 +293,12 @@ impl CodexFrameDelivery {
         let root_thread_id = record.thread_id.clone();
         if !service.registered_on(&inbound, &root_thread_id)
             || !service.registered_on(&inbound, thread)
+            || !service.serves_account_on(&record.provider_account_id, &connection)
         {
             return None;
         }
         // Listing drops the selection immediately. A send reserves capacity first,
         // then keeps the login from changing until the actor accepts or refuses it.
-        let selected = service
-            .hold_existing_payer(&record.provider_account_id, &connection)
-            .ok()?;
         Some(Box::new(move |message| {
             Box::pin(async move {
                 let _lease = selected;

@@ -183,17 +183,22 @@ impl CodexSwitchingAccount {
         Ok(())
     }
 
-    /// Under a turn lease, only an already changing login can have displaced our
-    /// payer. Wait outside the queue that must acknowledge it. A queued switch
-    /// may itself be waiting for the parent tool that opened this agent.
-    pub(crate) fn changing_login(&self) -> Option<BoxFuture<'static, ()>> {
-        self.changing_login.load(Ordering::Acquire).then(|| {
-            let hands = Arc::clone(&self.hands);
-            async move {
-                drop(hands.lock().await);
-            }
-            .boxed()
-        })
+    /// Reserve the payer before checking it. If a login is already changing,
+    /// return its wait to the caller outside the queue that must acknowledge it.
+    /// A merely queued switch may itself be waiting for the parent tool.
+    pub(crate) fn lease_opening(
+        &self,
+        service: &CodexService,
+    ) -> Result<CodexTurnLease, BoxFuture<'static, ()>> {
+        let lease = service.lease_turn();
+        if !self.changing_login.load(Ordering::Acquire) {
+            return Ok(lease);
+        }
+        let hands = Arc::clone(&self.hands);
+        Err(async move {
+            drop(hands.lock().await);
+        }
+        .boxed())
     }
 
     /// Waits until no switch is held on `service`, then counts a copy's turn there among its

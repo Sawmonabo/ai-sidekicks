@@ -352,10 +352,10 @@ impl CodexSessionIntake {
             return Err(CodexError::SessionTurnInFlight { session_id });
         }
         let service = Arc::clone(&record.service);
-        let payer = service.lease_turn();
-        if let Some(landing) = service.dependencies().switching.changing_login() {
-            return Ok(CodexAgentOpening::Changing(landing));
-        }
+        let payer = match service.dependencies().switching.lease_opening(&service) {
+            Ok(lease) => lease,
+            Err(landing) => return Ok(CodexAgentOpening::Changing(landing)),
+        };
         if account != &record.provider_account_id {
             // A first-request refusal can restore the previous payer after the queue
             // read its leg. Retry only when that payer is already visible in storage.

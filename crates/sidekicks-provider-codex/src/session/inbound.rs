@@ -23,7 +23,9 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::command::helper_background::HelperBackgroundParams;
 use sidekicks_provider::driver::contract::account::{FirstRequestAfterMove, MoveTarget};
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::native_helpers::{HelperRewind, HelperRewindResult};
+use sidekicks_provider::driver::native_helpers::{
+    HelperRewind, HelperRewindResult, IdleHelperSend,
+};
 use sidekicks_provider::driver::record_reading::WrittenItems;
 use sidekicks_provider::driver::run_control::ReattachedHelper;
 use sidekicks_provider::driver::session_control::{
@@ -173,6 +175,9 @@ pub(crate) enum CodexHelperReopen {
         connection: Arc<CodexAppServerConnection>,
     },
 }
+
+/// A changing login must settle outside the actor before it can select a helper.
+pub(crate) type IdleHelperSelection = Result<Option<IdleHelperSend>, BoxFuture<'static, ()>>;
 
 /// A call on a session's record, each answering on its own `reply`; a dropped `reply` means the
 /// session's task let the record go first.
@@ -328,8 +333,8 @@ pub(crate) enum CodexSessionCall {
     SelectIdleHelper {
         /// The last own run and its parent from the session tree.
         target: sidekicks_provider::driver::native_helpers::IdleHelperTarget,
-        /// No operation is available when the binding or the parent changed.
-        reply: oneshot::Sender<Option<sidekicks_provider::driver::native_helpers::IdleHelperSend>>,
+        /// Distinguish a changing login from a helper that is no longer available.
+        reply: oneshot::Sender<IdleHelperSelection>,
     },
     /// Start a v1 helper's next turn only while it has a live carrier on this binding.
     ContinueHelper {

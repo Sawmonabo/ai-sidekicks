@@ -11,6 +11,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_provider::driver::agent_run::BindingAdmission;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::ContinueGivenBackListener;
 use sidekicks_provider::driver::session_control::held_run_continue::{
@@ -21,6 +22,7 @@ use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio_util::sync::CancellationToken;
 
+use super::CodexEstablishedSession;
 use super::continuation::CODEX_CONTINUATION_TEXT;
 use crate::attachments::compose_codex_message_input;
 use crate::mcp::proxy::CodexProxy;
@@ -57,6 +59,27 @@ pub(crate) struct CodexAnswerSteer {
     pub(super) target: Arc<CodexAnswerTarget>,
 }
 
+impl CodexEstablishedSession {
+    /// A cold resume must finish any answer delivery before the queue can publish
+    /// its binding. Let that answer borrow the reservation without extending it
+    /// through the lifetime of a registered steer.
+    pub(super) fn hold_for_publication(
+        &mut self,
+        admission: &BindingAdmission,
+        payer: CodexTurnLease,
+    ) {
+        if let Some(steer) = &mut self.answer_steer {
+            let payer = Arc::new(payer);
+            let target = Arc::get_mut(&mut steer.target)
+                .expect("only the opening owns the target before steer registration");
+            target.publication = Arc::downgrade(&payer);
+            admission.hold(payer);
+        } else {
+            admission.hold(payer);
+        }
+    }
+}
+
 // If cancellation drops the future behind an earlier steer, retire its
 // unsent registration without withdrawing a possibly queued prompt.
 struct PendingSteer<'a>(Option<&'a CodexAnswerSteer>);
@@ -82,6 +105,8 @@ pub(crate) struct CodexAnswerTarget {
     inbound: CodexSessionInboundSender,
     connection: Arc<CodexAppServerConnection>,
     registration: Option<AnswerRegistration>,
+    /// Only a cold adoption can already own the login that a queued switch awaits.
+    pub(crate) publication: Weak<CodexTurnLease>,
     account: ProviderAccountId,
     thread: String,
     binding: CodexRunBinding,
@@ -195,6 +220,7 @@ impl CodexAnswerTarget {
             inbound: record.inbound.clone(),
             connection: live,
             registration,
+            publication: Weak::new(),
             hook_admission: Arc::clone(record.thread_settings.hook_admission.as_ref()?),
             account: record.provider_account_id.clone(),
             thread: record.thread_id.clone(),

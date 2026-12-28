@@ -92,12 +92,23 @@ impl NativeHelpers for CodexDriver {
         Box::pin(async move {
             let parts = self.run_parts(target.parent).ok()?;
             let inbound = parts.slots.require_live(target.session_id).ok()?;
-            call_codex_session(&inbound, |reply| CodexSessionCall::SelectIdleHelper {
-                target,
-                reply,
-            })
-            .await
-            .ok()?
+            loop {
+                let selected =
+                    call_codex_session(&inbound, |reply| CodexSessionCall::SelectIdleHelper {
+                        target: target.clone(),
+                        reply,
+                    })
+                    .await
+                    .ok()?;
+                match selected {
+                    Ok(send) => return send,
+                    // No input was submitted. Recheck the same recipient on this actor.
+                    Err(landing) => tokio::select! {
+                        () = inbound.closed() => return None,
+                        () = landing => {}
+                    },
+                }
+            }
         })
     }
 

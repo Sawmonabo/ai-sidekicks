@@ -387,7 +387,15 @@ pub(crate) async fn run_codex_session_call(
             let _unheard = reply.send(crate::hooks::agents::AgentHookTarget::closing(task.record));
         }
         CodexSessionCall::SelectIdleHelper { target, reply } => {
-            let _unheard = reply.send(dependencies.forks.delivery.select_idle_helper(task, target));
+            let service = &task.record.service;
+            let reservation = service.dependencies().switching.lease_opening(service);
+            let selected = reservation.map(|lease| {
+                dependencies
+                    .forks
+                    .delivery
+                    .select_idle_helper(task, target, lease)
+            });
+            let _unheard = reply.send(selected);
         }
         CodexSessionCall::ContinueHelper {
             target,

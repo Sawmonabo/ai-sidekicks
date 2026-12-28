@@ -6,8 +6,8 @@
 //! arrives and folds a turn sent onto a busy conversation into the running one, so no turn starts
 //! before every stopped turn and the person's compaction ended, and every wait and the request of
 //! one start share the start's own deadline. A conversation that owes a fork onto a changed config
-//! forks before the turn, once its turns settled, and no turn starts on the switching service
-//! while an account switch waits there for outstanding answers.
+//! forks before the turn, once its turns settle. New starts wait for a pending login. A cold
+//! resume can finish its own answer delivery under the payer it already reserved.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

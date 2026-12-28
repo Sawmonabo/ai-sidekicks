@@ -407,7 +407,7 @@ impl CodexSessionEstablishment {
                 restored.push(helper);
             }
         }
-        let established = CodexEstablishedSession {
+        let mut established = CodexEstablishedSession {
             enrollment,
             reservation,
             record,
@@ -422,7 +422,7 @@ impl CodexSessionEstablishment {
         };
         // Keep the same lease from registration through the provisional binding write.
         if let Some(admission) = &params.admission {
-            admission.hold(payer);
+            established.hold_for_publication(admission, payer);
         }
         Ok((result, established))
     }

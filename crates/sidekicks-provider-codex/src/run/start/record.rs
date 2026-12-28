@@ -236,18 +236,21 @@ pub(crate) async fn begin_codex_turn_start(
     if held_target
         .as_ref()
         .is_some_and(|target| !target.matches(record))
-    {
-        return CodexTurnBeginAnswer::Refused(no_live_session_refusal(session_id));
-    }
-    if dependencies
-        .run_routes
-        .binding_for(begin.run_id)
-        .is_some_and(|binding| binding.agent_id != record.lead_agent_id)
+        || dependencies
+            .run_routes
+            .binding_for(begin.run_id)
+            .is_some_and(|binding| binding.agent_id != record.lead_agent_id)
         || task.routing.gate().is_intended_close_signaled()
     {
         return CodexTurnBeginAnswer::Refused(no_live_session_refusal(session_id));
     }
-    if let Some(is_held) = record.service.dependencies().switching.held_login() {
+    // This fallback completes a cold resume whose binding write holds the login.
+    let publication = held_target
+        .as_ref()
+        .and_then(|target| target.publication.upgrade());
+    if publication.is_none()
+        && let Some(is_held) = record.service.dependencies().switching.held_login()
+    {
         return CodexTurnBeginAnswer::WaitForAccountSwitch(is_held);
     }
     // The compaction's turn runs with no run, so a turn sent before its end would fold into it.
@@ -313,9 +316,10 @@ pub(crate) async fn begin_codex_turn_start(
             .service
             .hold_payer(&record.provider_account_id, &connection),
     };
-    // A switch may have won the race with admission. Let the session process
-    // its AccountMoved message before preparing another start.
-    if let Some(held) = record.service.dependencies().switching.held_login() {
+    // A switch may have overtaken an unreserved start.
+    if publication.is_none()
+        && let Some(held) = record.service.dependencies().switching.held_login()
+    {
         return CodexTurnBeginAnswer::WaitForAccountSwitch(held);
     }
     let payer = match payer {
