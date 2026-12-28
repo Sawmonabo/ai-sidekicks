@@ -139,9 +139,12 @@ impl SwitchSource {
     }
 
     fn confirmed(&self, reply: Reply) -> io::Result<String> {
-        match reply {
-            Reply::Switches(current) if current.disabled == self.disabled => Ok(current.key),
-            _ => Err(io::ErrorKind::InvalidData.into()),
+        if let Reply::Switches(current) = reply
+            && current.disabled == self.disabled
+        {
+            Ok(current.key)
+        } else {
+            Err(io::ErrorKind::InvalidData.into())
         }
     }
 
@@ -352,9 +355,19 @@ impl ConfigAccess<'_> {
             },
             Ok(Ok(
                 Reply::Unknown | Reply::Observed(..) | Reply::Switches(_) | Reply::Prepared(_),
-            ))
-            | Ok(Err(_))
-            | Err(_) => {
+            )) => {
+                return Err(McpServerWriteOutcome::Unknown {
+                    reload_failure: None,
+                });
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(kind = ?error.kind(), "Claude Code configuration write could not be confirmed");
+                return Err(McpServerWriteOutcome::Unknown {
+                    reload_failure: None,
+                });
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Claude Code configuration write timed out");
                 return Err(McpServerWriteOutcome::Unknown {
                     reload_failure: None,
                 });

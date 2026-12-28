@@ -20,9 +20,9 @@ use sidekicks_provider::lenient_object;
 use sidekicks_provider::run::delivery::LateAppendableRow;
 
 use crate::delivery::messages::{
-    ClaudeMessageBody, ClaudeMessageFrame, ClaudeMessageRow, ClaudeMessageRowKind,
-    ClaudeOpenToolCall,
+    ClaudeMessageBody, ClaudeMessageFrame, ClaudeMessageRow, ClaudeOpenToolCall,
 };
+use crate::delivery::run_readings::ClaudeRow;
 
 #[derive(Deserialize)]
 struct ClaudeStreamEventFrame {
@@ -223,11 +223,7 @@ impl ClaudeTurnReadings {
             let Some(id) = &row.tool_call_id else {
                 continue;
             };
-            let ClaudeMessageRowKind::Session {
-                row: LateAppendableRow::AgentToolCallInvoked(payload),
-                body,
-            } = &row.row
-            else {
+            let ClaudeRow::Late(LateAppendableRow::AgentToolCallInvoked(payload)) = &row.row else {
                 continue;
             };
             if payload.task_list.is_none() {
@@ -239,9 +235,9 @@ impl ClaudeTurnReadings {
             else {
                 continue;
             };
-            let input = match body {
+            let input = match &row.body {
                 ClaudeMessageBody::Text(text) => serde_json::from_str(text).ok(),
-                _ => None,
+                ClaudeMessageBody::Absent | ClaudeMessageBody::Patch { .. } => None,
             };
             self.task_calls.insert(id.clone(), (tool, input));
         }
@@ -261,10 +257,7 @@ impl ClaudeTurnReadings {
             let Some((tool, input)) = self.task_calls.remove(id) else {
                 continue;
             };
-            if let ClaudeMessageRowKind::Session {
-                row: LateAppendableRow::AgentToolCallCompleted(payload),
-                ..
-            } = &row.row
+            if let ClaudeRow::Late(LateAppendableRow::AgentToolCallCompleted(payload)) = &row.row
                 && payload.task_list.is_some()
             {
                 let result = frame

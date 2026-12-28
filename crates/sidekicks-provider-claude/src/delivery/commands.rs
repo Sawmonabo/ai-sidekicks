@@ -318,7 +318,7 @@ impl ClaudeCommandFact {
             Self::Started(start) => publisher.command_started(start),
             Self::MovedToBackground(start) => publisher.command_moved_to_background(start),
             Self::Ended { command, end, .. } => {
-                publisher.command_ended(&RunningCommandStart::from(&command.start), end)
+                publisher.command_ended(&RunningCommandStart::from(&command.start), end);
             }
             Self::Listed {
                 session_id,

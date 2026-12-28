@@ -129,12 +129,14 @@ impl ClaudeRunStart {
         let (text, message_id, attachment_blocks) = match opening {
             opening
             @ (ClaudeDaemonTurnOpening::Provider | ClaudeDaemonTurnOpening::Peer { .. }) => {
-                let watch = match &opening {
-                    ClaudeDaemonTurnOpening::Peer {
-                        event: Some((EventGrant::RequestWatch(_), id)),
-                        ..
-                    } => Some(*id),
-                    _ => None,
+                let watch = if let ClaudeDaemonTurnOpening::Peer {
+                    event: Some((EventGrant::RequestWatch(_), id)),
+                    ..
+                } = &opening
+                {
+                    Some(*id)
+                } else {
+                    None
                 };
                 let posture = || {
                     if self.engine.has_reached_token_limit(run_id)

@@ -24,15 +24,14 @@ pub(super) fn claude_memory_import_stores(
     legs: &ClaudeAccountLegs,
     guest: Option<&GuestHome>,
 ) -> Vec<MemoryImportStore> {
-    let profile = match guest {
-        Some(guest) => guest_plugin_folder(guest),
-        None => {
-            let environment = legs.sources.0.base_environment.snapshot();
-            let Some(folder) = claude_config_folder(&environment, PathRules::NATIVE) else {
-                return Vec::new();
-            };
-            folder
-        }
+    let profile = if let Some(guest) = guest {
+        guest_plugin_folder(guest)
+    } else {
+        let environment = legs.sources.0.base_environment.snapshot();
+        let Some(folder) = claude_config_folder(&environment, PathRules::NATIVE) else {
+            return Vec::new();
+        };
+        folder
     };
     vec![
         MemoryImportStore {

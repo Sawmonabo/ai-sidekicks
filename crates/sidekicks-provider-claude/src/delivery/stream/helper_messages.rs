@@ -5,10 +5,9 @@ use jiff::Timestamp;
 use sidekicks_provider::port::file_tool_write::settle_queue::open_file_tool_writes;
 use sidekicks_provider::port::tool_traces::is_recording_tool_traces;
 
-use super::body::ClaudeFrameBody;
 use super::{ClaudeDeliveryStream, ClaudeSessionStream};
 use crate::delivery::messages::{
-    read_claude_assistant_rows, read_claude_user_rows, record_claude_traces,
+    ClaudeMessageFrame, read_claude_assistant_rows, read_claude_user_rows, record_claude_traces,
 };
 use crate::delivery::run_readings::ClaudeRowDelivery;
 use crate::event_normalizer::ClaudeWireFrameKind;
@@ -24,11 +23,8 @@ impl ClaudeDeliveryStream {
         helper_id: &str,
         kind: &ClaudeWireFrameKind,
         observation: &ClaudeInboundFrameObservation,
-        body: ClaudeFrameBody,
+        mut message: ClaudeMessageFrame,
     ) {
-        let ClaudeFrameBody::Message(mut message) = body else {
-            return;
-        };
         let frame_kind = observation.frame_kind.as_str();
         let child = session.bound_helper(helper_id);
         let run = child.as_ref().map(|(run_id, route)| ClaudeBoundRun {

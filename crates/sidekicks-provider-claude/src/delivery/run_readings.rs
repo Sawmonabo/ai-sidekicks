@@ -37,9 +37,9 @@ use crate::delivery::commands::ClaudeCommandTasks;
 use crate::delivery::mcp_tasks::ClaudeToolServerTasks;
 use crate::delivery::mcp_tasks::restored_calls::ClaudeRestoredCalls;
 use crate::delivery::messages::{
-    ClaudeHelperToolCalls, ClaudeMessageBody, ClaudeMessageRow, ClaudeMessageRowKind,
-    ClaudeOpenToolCall,
+    ClaudeHelperToolCalls, ClaudeMessageBody, ClaudeMessageRow, ClaudeOpenToolCall,
 };
+use crate::delivery::peer_arrival::ClaudePeerTurn;
 use crate::delivery::stream::daemon_ends::ClaudeDaemonEndedRun;
 use crate::delivery::stream::resumes::ClaudeHelperResumes;
 use crate::delivery::streamed_blocks::{ClaudeStreamedBlockKey, ClaudeStreamedBlocks};
@@ -154,22 +154,15 @@ impl ClaudeRowDelivery {
             tool_call_id,
             pairing_role,
             row,
+            body,
         } = row;
-        let (row, body) = match row {
-            ClaudeMessageRowKind::Thinking { payload, content } => {
-                (ClaudeRow::Thinking(payload), Some(content))
-            }
-            ClaudeMessageRowKind::Session { row, body } => (
-                ClaudeRow::Late(row),
-                match body {
-                    ClaudeMessageBody::Absent => None,
-                    ClaudeMessageBody::Text(text) => Some(text),
-                    ClaudeMessageBody::Patch { file, output } => Some(stored_patch_files_body(
-                        std::slice::from_ref(&file),
-                        &output,
-                    )),
-                },
-            ),
+        let body = match body {
+            ClaudeMessageBody::Absent => None,
+            ClaudeMessageBody::Text(text) => Some(text),
+            ClaudeMessageBody::Patch { file, output } => Some(stored_patch_files_body(
+                std::slice::from_ref(&file),
+                &output,
+            )),
         };
         ReorderBufferedEvent {
             tool_call_id,
@@ -289,7 +282,7 @@ pub(crate) struct ClaudeStreamSession {
     /// Who sent the open turn's messages from other sessions, which the send hook reads.
     pub(crate) turn_senders: ClaudeTurnSenders,
     /// The peer frames this turn took and the answer to its opening.
-    pub(crate) peer_turn: super::peer_arrival::ClaudePeerTurn,
+    pub(crate) peer_turn: ClaudePeerTurn,
     /// The helpers' newest own runs and the `SendMessage` calls read, which a resume goes by.
     pub(crate) helper_resumes: ClaudeHelperResumes,
     /// Each helper call that names a model or an effort, by call id, from its pre-tool hook until
@@ -383,7 +376,7 @@ impl ClaudeStreamSession {
             turn_readings: ClaudeTurnReadings::default(),
             has_turn_message: false,
             turn_senders: ClaudeTurnSenders::default(),
-            peer_turn: Default::default(),
+            peer_turn: ClaudePeerTurn::default(),
             helper_resumes: ClaudeHelperResumes::default(),
             helper_calls: HashMap::new(),
         }

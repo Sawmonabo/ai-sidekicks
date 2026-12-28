@@ -42,7 +42,8 @@ impl ClaudeContinuationOpening {
     /// Record an exact echo or drop when no queue listener owns the receipt.
     pub(crate) fn settle_direct(&self, taken: bool) {
         if let OpeningReceipt::Direct(receipt) = &self.receipt {
-            let _ = receipt.set(taken);
+            // A replay cannot replace the first receipt.
+            receipt.get_or_init(|| taken);
         }
     }
 

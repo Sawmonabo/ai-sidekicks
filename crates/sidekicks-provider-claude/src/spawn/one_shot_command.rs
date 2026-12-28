@@ -60,7 +60,9 @@ pub(crate) enum ClaudeCommandInput<'a> {
     Secrets(&'a [u8]),
     /// Guard an MCP command and its executable. Only an add receives a declaration.
     Mcp {
+        /// The private declaration for an addition, sent only after verification.
         bytes: Option<&'a [u8]>,
+        /// The selected profile and expected server entry to recheck before dispatch.
         target: CommandTarget<'a>,
     },
 }
@@ -220,18 +222,20 @@ pub(crate) async fn run_claude_one_shot(
         } else {
             login
                 .as_ref()
-                .map(ClaudeProbeFolders::guest_check)
-                .unwrap_or_default()
+                .map_or_default(ClaudeProbeFolders::guest_check)
         };
+        // Only a guest MCP command needs a second configuration read at dispatch.
+        // Keep that future out of every other command's launch state.
+        let verification = mcp.as_ref().map(|target| Box::pin(target.verify()));
         let child = wsl::launch_checked(
             spawner,
             guest,
             command,
             None,
             check,
-            async {
-                if let Some(target) = &mcp {
-                    target.verify().await?;
+            async move {
+                if let Some(verification) = verification {
+                    verification.await?;
                 }
                 Ok(())
             },

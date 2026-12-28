@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::machine::settings::EnvironmentRow;
+use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::command_search::ProviderCommandSearch;
@@ -539,7 +540,7 @@ pub(crate) async fn with_headless_defaults(
     if rules.environment_value(&environment, MAXIMUM).is_none() {
         let rows = match command_search {
             Some(search) => search.provider_rows(&DESCRIPTOR.provider_id()).await?,
-            None => Default::default(),
+            None => Record::default(),
         };
         let maximum = ClaudeCommandTimeout::read(&rows).maximum();
         environment.push((MAXIMUM.to_owned(), maximum.as_millis().to_string()));

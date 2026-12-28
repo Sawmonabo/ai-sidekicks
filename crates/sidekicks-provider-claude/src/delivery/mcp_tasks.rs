@@ -185,10 +185,8 @@ enum ClaudeStoppingCall {
     },
 }
 
-/// What became of a call whose task an undo stopped, once the stop answered.
-pub(crate) enum ClaudeStopOutcome {
-    /// The call closes with this end: Claude Code took the stop, or the task ended meanwhile.
-    Ended(ClaudeHeldCallEnd),
+/// Why a stop did not close the call on this stream.
+pub(crate) enum ClaudeStopRefusal {
     /// The stop was not taken and the task still runs, so the call is held again for its ending.
     HeldAgain,
     /// The stream began no stop of the task: it neither held nor kept the call.
@@ -442,29 +440,31 @@ impl ClaudeToolServerTasks {
     /// Code took it: the call ends stopped with no body when it did, as its task's ending ended it
     /// when that came first, and is held or kept settled again otherwise, so a later ending of its
     /// task still closes it.
-    pub(crate) fn finish_stop(&mut self, task_id: &str, is_stopped: bool) -> ClaudeStopOutcome {
+    pub(crate) fn finish_stop(
+        &mut self,
+        task_id: &str,
+        is_stopped: bool,
+    ) -> Result<ClaudeHeldCallEnd, ClaudeStopRefusal> {
         match self.stopping.remove(task_id) {
-            None => ClaudeStopOutcome::NotBegun,
-            Some(ClaudeStoppingCall::Ended { end, .. }) => ClaudeStopOutcome::Ended(end),
-            Some(ClaudeStoppingCall::Running { call, .. }) if is_stopped => {
-                ClaudeStopOutcome::Ended(ClaudeHeldCallEnd {
-                    task_id: task_id.to_owned(),
-                    tool_use_id: call.tool_use_id,
-                    opened: call.opened,
-                    outcome: ClaudeToolCallOutcome::Failed {
-                        end_cause: Some(ToolCallEndCause::Stopped),
-                    },
-                    text: None,
-                    notification: None,
-                })
-            }
+            None => Err(ClaudeStopRefusal::NotBegun),
+            Some(ClaudeStoppingCall::Ended { end, .. }) => Ok(end),
+            Some(ClaudeStoppingCall::Running { call, .. }) if is_stopped => Ok(ClaudeHeldCallEnd {
+                task_id: task_id.to_owned(),
+                tool_use_id: call.tool_use_id,
+                opened: call.opened,
+                outcome: ClaudeToolCallOutcome::Failed {
+                    end_cause: Some(ToolCallEndCause::Stopped),
+                },
+                text: None,
+                notification: None,
+            }),
             Some(ClaudeStoppingCall::Running { call, is_settled }) => {
                 if is_settled {
                     self.settled.push(task_id.to_owned(), call);
                 } else {
                     self.held.insert(task_id.to_owned(), call);
                 }
-                ClaudeStopOutcome::HeldAgain
+                Err(ClaudeStopRefusal::HeldAgain)
             }
         }
     }

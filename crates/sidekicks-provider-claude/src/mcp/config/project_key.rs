@@ -77,7 +77,7 @@ fn git_path(base: &Path, path: &str) -> io::Result<PathBuf> {
     let path = if path.starts_with('/')
         && let Some(mut place) = distribution_of(base)
     {
-        place.linux_path = path.to_owned();
+        path.clone_into(&mut place.linux_path);
         place.windows_path()
     } else {
         let base = base.to_str().ok_or(io::ErrorKind::InvalidData)?;
@@ -88,7 +88,10 @@ fn git_path(base: &Path, path: &str) -> io::Result<PathBuf> {
 
 fn read_line(path: &Path) -> io::Result<Option<String>> {
     read_pointer_here(path)?
-        .map(|bytes| String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into()))
+        .map(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.utf8_error()))
+        })
         .transpose()
 }
 

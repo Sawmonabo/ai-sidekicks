@@ -416,7 +416,10 @@ impl ClaudeConversationCuts {
                 stream.end_turn_speed(lead.run_id);
             }
             let _hold = crate::session::permissions::hold_claude_permission_sends(session_id).await;
-            let _ = stream.prepare_speed_send(live).await;
+            crate::output_speed::report_speed_cleanup(
+                session_id,
+                stream.prepare_speed_send(live).await,
+            );
         }
         if let (Some(stream), Some(lead)) = (stream, &held_lead) {
             // This end is the run's one end, so a failure kept for its turn too long for the

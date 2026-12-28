@@ -40,6 +40,7 @@ use crate::hooks::callbacks::{
 };
 use crate::hooks::command_capture::ClaudeCommandOwner;
 use crate::hooks::pause::ClaudeHookAnswer;
+use crate::session::controls::ClaudeStagedOpening;
 use crate::session::errors::ClaudeSessionError;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{ClaudeCodeProcess, ClaudeProcessOutput, ClaudeStreamFrame};
@@ -72,7 +73,7 @@ const CLAUDE_UNWATCHED_ASK_DENIAL: &str = "No one is here to approve a tool on t
 /// One unkept turn to run.
 pub(crate) struct ClaudeOneTurnRequest<'a> {
     /// A queued staged review admits its first frame on this process.
-    pub(crate) staged: Option<&'a crate::session::controls::ClaudeStagedOpening>,
+    pub(crate) staged: Option<&'a ClaudeStagedOpening>,
     /// What the session's processes are spawned from.
     pub(crate) spawn: ClaudeSessionSpawn<'a>,
     /// The account the turn runs on.
@@ -280,7 +281,7 @@ pub(crate) async fn run_claude_one_turn(
             &request.text,
             request.hook,
             &request.stop,
-            request.staged.map(|opening| opening.command_guard()),
+            request.staged.map(ClaudeStagedOpening::command_guard),
         )
         .await?;
         drop(permission);

@@ -308,7 +308,7 @@ impl ClaudePeerTurn {
     pub(crate) fn finish(
         self,
         run_id: RunId,
-        outcome: &TurnOutcome,
+        outcome: TurnOutcome,
         frame: &Value,
         publisher: &dyn SessionMessageReadingPublisher,
     ) {

@@ -11,7 +11,7 @@ use sidekicks_provider::port::held_tool_calls::HeldToolCall;
 
 use super::rebuilt_opening;
 use crate::delivery::mcp_tasks::restore::ClaudeKeptCall;
-use crate::delivery::mcp_tasks::{ClaudeHeldCallEnd, ClaudeStopOutcome};
+use crate::delivery::mcp_tasks::{ClaudeHeldCallEnd, ClaudeStopRefusal};
 use crate::delivery::messages::ClaudeToolCallOutcome;
 use crate::delivery::stream::{ClaudeDeliveryStream, ClaudeSessionStream};
 use crate::session::transport::channel::ClaudeControlGuard;
@@ -68,24 +68,26 @@ impl ClaudeDeliveryStream {
         for (call, &is_stopped) in calls.into_iter().zip(stops) {
             let outcome = readings
                 .as_mut()
-                .map_or(ClaudeStopOutcome::NotBegun, |readings| {
+                .map_or(Err(ClaudeStopRefusal::NotBegun), |readings| {
                     readings
                         .tool_server_tasks
                         .finish_stop(call.task_id.as_str(), is_stopped)
                 });
             match outcome {
-                ClaudeStopOutcome::Ended(end) => settled.ends.push(end),
-                ClaudeStopOutcome::NotBegun if is_stopped => settled.ends.push(ClaudeHeldCallEnd {
-                    opened: rebuilt_opening(&call),
-                    task_id: call.task_id.into_string(),
-                    tool_use_id: call.tool_call_id.into_string(),
-                    outcome: ClaudeToolCallOutcome::Failed {
-                        end_cause: Some(ToolCallEndCause::Stopped),
-                    },
-                    text: None,
-                    notification: None,
-                }),
-                ClaudeStopOutcome::NotBegun | ClaudeStopOutcome::HeldAgain => {
+                Ok(end) => settled.ends.push(end),
+                Err(ClaudeStopRefusal::NotBegun) if is_stopped => {
+                    settled.ends.push(ClaudeHeldCallEnd {
+                        opened: rebuilt_opening(&call),
+                        task_id: call.task_id.into_string(),
+                        tool_use_id: call.tool_call_id.into_string(),
+                        outcome: ClaudeToolCallOutcome::Failed {
+                            end_cause: Some(ToolCallEndCause::Stopped),
+                        },
+                        text: None,
+                        notification: None,
+                    });
+                }
+                Err(ClaudeStopRefusal::NotBegun | ClaudeStopRefusal::HeldAgain) => {
                     settled.not_stopped.push(call.task_id.as_str().to_owned());
                 }
             }

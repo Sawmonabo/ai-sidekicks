@@ -123,12 +123,13 @@ impl SignInEntry {
             ),
             None => declared.entry,
         };
-        match entry {
-            Value::Object(entry) => Ok(entry),
-            _ => Err(NoPersonServerEntry {
+        if let Value::Object(entry) = entry {
+            Ok(entry)
+        } else {
+            Err(NoPersonServerEntry {
                 binding: binding.clone(),
             }
-            .into()),
+            .into())
         }
     }
 }
@@ -342,7 +343,7 @@ pub(crate) async fn read_claude_server_addresses(
             Err(error) => {
                 let failure = Arc::new(error);
                 for (i, _) in group {
-                    readings[i] = Err(DriverError::shared(&failure))
+                    readings[i] = Err(DriverError::shared(&failure));
                 }
                 continue;
             }
@@ -373,7 +374,7 @@ pub(crate) async fn read_claude_server_addresses(
                     readings[i] = Err(NoPersonServerEntry {
                         binding: binding.clone(),
                     }
-                    .into())
+                    .into());
                 }
                 Ok(entry) if requires_report(&entry) => {
                     if sources.shadowed(binding) {

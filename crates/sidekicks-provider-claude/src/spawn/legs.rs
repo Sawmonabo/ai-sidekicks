@@ -541,8 +541,7 @@ pub(crate) fn bind_claude_callback_tools(
             provider: DESCRIPTOR.provider_id(),
             requested_tools: requested_tools
                 .as_ref()
-                .map(|callbacks| callbacks.allowed().to_vec())
-                .unwrap_or_default(),
+                .map_or_default(|callbacks| callbacks.allowed().to_vec()),
             provider_registration_unavailable: (!registry.is_in_process_route_registered)
                 .then(|| CLAUDE_IN_PROCESS_ROUTE_UNAVAILABLE_DETAIL.to_owned()),
         },

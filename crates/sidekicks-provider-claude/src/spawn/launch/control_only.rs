@@ -757,11 +757,10 @@ pub(crate) async fn read_claude_model_catalog(
             Ok(initialize) => break (short, initialize),
             Err(error) => {
                 short.process.close().await;
-                match error {
-                    ClaudeSessionError::SandboxUnavailable { reason, .. } if required => {
-                        sandbox = SandboxReadiness::Refused(reason);
-                    }
-                    error => return Err(error.into()),
+                if required && let ClaudeSessionError::SandboxUnavailable { reason, .. } = error {
+                    sandbox = SandboxReadiness::Refused(reason);
+                } else {
+                    return Err(error.into());
                 }
             }
         }

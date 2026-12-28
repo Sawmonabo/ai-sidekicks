@@ -118,8 +118,7 @@ pub(crate) struct ClaudeSessionStream {
     // How many lead `result`s ending a turn the stream has taken, or process ends, which a stop
     // waiting for the turn it stopped watches.
     lead_turn_ends: watch::Sender<u64>,
-    // The file-tool calls the lead and the helpers opened on a path, each until the chat versions
-    // have recorded its settle, off the session's task.
+    /// File tool calls held until the chat versions record their results.
     pub(crate) file_tool_writes: ClaudeFileToolWrites,
     // What the stream reads of the session's compactions, behind a lock never held across an
     // await.
@@ -431,21 +430,21 @@ impl ClaudeSessionStream {
         delivered: Option<&str>,
         read: impl FnOnce(&mut ClaudeOpenToolCall) -> T,
     ) -> Option<T> {
-        let (run, helper_id) = match &thread {
+        let (run, helper_id) = match thread {
             ClaudeToolCallThread::Session(Some(run_id)) => {
                 let run = self.routes.lead_run_on(self.session_id)?;
-                if run.run_id != *run_id {
+                if run.run_id != run_id {
                     return None;
                 }
                 (run, None)
             }
             ClaudeToolCallThread::Helper(helper) => {
-                let (run_id, route) = self.bound_helper(helper)?;
+                let (run_id, route) = self.bound_helper(&helper)?;
                 let run = ClaudeBoundRun {
                     run_id,
                     binding_id: route.binding_id,
                 };
-                (run, Some(helper.as_str()))
+                (run, Some(helper))
             }
             ClaudeToolCallThread::Session(None) | ClaudeToolCallThread::UnresolvedParent(_) => {
                 return None;
@@ -453,6 +452,7 @@ impl ClaudeSessionStream {
         };
         let mut guard = self.lock();
         let readings = &mut *guard;
+        let helper_id = helper_id.as_deref();
         let mut held = readings.tool_server_tasks.for_agent(helper_id);
         let opened = match helper_id {
             Some(helper) => readings.helper_tool_calls.call_mut(helper, id),
@@ -647,7 +647,10 @@ impl ClaudeSessionStream {
                 .is_some_and(|speed| speed.ending && speed.run_id == lead.run_id);
         if due {
             let _hold = hold_claude_permission_sends(self.session_id).await;
-            let _ = self.restore_turn_speed(live, lead.run_id).await;
+            crate::output_speed::report_speed_cleanup(
+                self.session_id,
+                self.restore_turn_speed(live, lead.run_id).await,
+            );
         }
     }
 

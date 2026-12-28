@@ -190,7 +190,8 @@ impl ClaudeFileToolWrites {
                 {
                     Some(finished.clone())
                 }
-                _ => None,
+                ClaudeOpenFileToolWrite::AwaitingResult { .. }
+                | ClaudeOpenFileToolWrite::Recording(_) => None,
             })
             .collect();
         Some(EditSlot {
@@ -224,7 +225,8 @@ impl ClaudeFileToolWrites {
             } if *run == owner => checkpoint
                 .as_ref()
                 .map(|pending| (pending.path.clone(), finished)),
-            _ => return None,
+            ClaudeOpenFileToolWrite::AwaitingResult { .. }
+            | ClaudeOpenFileToolWrite::Recording(_) => return None,
         };
         match std::mem::replace(entry, ClaudeOpenFileToolWrite::Recording(recording)) {
             ClaudeOpenFileToolWrite::AwaitingResult {

@@ -199,8 +199,7 @@ impl ClaudeCommands {
             binding,
             held.rows
                 .as_ref()
-                .map(|rows| rows.entries.as_slice())
-                .unwrap_or_default(),
+                .map_or_default(|rows| rows.entries.as_slice()),
             |name| held.terminal.contains(name).then_some(&scope),
         );
         entries.extend(held.skills.iter().filter_map(|name| {

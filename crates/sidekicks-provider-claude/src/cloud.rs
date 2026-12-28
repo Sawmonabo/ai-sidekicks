@@ -143,7 +143,7 @@ impl CloudSessions for ClaudeSpawnSources {
                     .clone();
                 ClaudeRegistryHome::Distribution { guest, folder }
             } else {
-                ClaudeRegistryHome::Account(self.account_folders(&target.account).await?)
+                ClaudeRegistryHome::Account(Box::new(self.account_folders(&target.account).await?))
             };
             let rules = home.place().map_or(PathRules::NATIVE, |_| PathRules::Posix);
             let pull = Pull {
@@ -213,32 +213,29 @@ impl ClaudeSpawnSources {
                 resolve_claude_build(&self.command_search, &self.home_folder, environment).await?
             }
         };
-        let telemetry = match guest {
-            Some(guest) => {
-                crate::spawn::own_setup::distribution::hand_over(
-                    &self.spawner,
-                    guest,
-                    &executable.environment,
-                    None,
-                )
-                .await?
-            }
-            None => {
-                let home = host_config_folder(&executable.environment, None)
-                    .filter(|folder| is_account_home(&self.data_folder, folder));
-                if let Some(folder) = &home {
-                    self.own_setup
-                        .hand_over_for(folder, None)
+        let telemetry = if let Some(guest) = guest {
+            crate::spawn::own_setup::distribution::hand_over(
+                &self.spawner,
+                guest,
+                &executable.environment,
+                None,
+            )
+            .await?
+        } else {
+            let home = host_config_folder(&executable.environment, None)
+                .filter(|folder| is_account_home(&self.data_folder, folder));
+            if let Some(folder) = &home {
+                self.own_setup
+                    .hand_over_for(folder, None)
+                    .await
+                    .map_err(crate::lifecycle::internal)?;
+                Some(
+                    read_account_telemetry(folder)
                         .await
-                        .map_err(crate::lifecycle::internal)?;
-                    Some(
-                        read_account_telemetry(folder)
-                            .await
-                            .map_err(crate::lifecycle::internal)?,
-                    )
-                } else {
-                    None
-                }
+                        .map_err(crate::lifecycle::internal)?,
+                )
+            } else {
+                None
             }
         };
         let settings = compose_claude_subcommand_settings(&executable, telemetry);
@@ -358,7 +355,7 @@ impl Pull<'_> {
                         working = 0;
                     }
                     Some(StandaloneTerminalActivity::Working) => {
-                        working = working.saturating_add(1)
+                        working = working.saturating_add(1);
                     }
                     None | Some(StandaloneTerminalActivity::Reported { .. }) => pid = None,
                 }

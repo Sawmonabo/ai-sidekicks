@@ -24,7 +24,7 @@ use crate::DESCRIPTOR;
 use crate::mcp::config::{ClaudeMcpConfigReading, ClaudeMcpServer, ClaudeProjectSwitches};
 use crate::mcp::loads::{ClaudeMcpLoad, ClaudeMcpRestrictions};
 use crate::mcp::machine_probe::SERVER_NOT_REPORTED_TEXT;
-use crate::mcp::organization::ClaudeOrganizationServers;
+use crate::mcp::organization::{ClaudeOrganizationServers, LoadedEntry};
 
 /// The approval mode a server's tools read with no override: Claude Code asks before a tool call
 /// none of its permission rules allows, and has no per-server or per-tool approval setting.
@@ -243,7 +243,7 @@ pub(crate) fn rank_claude_mcp_servers(
                             loaded,
                             may_have_remote_grant: entry
                                 .as_ref()
-                                .is_some_and(|entry| entry.may_have_remote_grant()),
+                                .is_some_and(LoadedEntry::may_have_remote_grant),
                             revision: entry.and_then(|entry| entry.revision()),
                             verified_guest_roots: Vec::new(),
                         });
@@ -276,8 +276,8 @@ pub(crate) fn rank_claude_mcp_servers(
     ClaudeMcpRanking {
         declarations,
         roots,
-        account_servers,
         server_policy,
+        account_servers,
     }
 }
 

@@ -253,30 +253,27 @@ impl ClaudeInboundRequests {
         let legs = &live.spawn_bound_legs;
         let memory = live.inspector_reads.memory_grant(live)?;
         let routes = Arc::clone(&self.dependencies.routes);
-        let (folders, current): (_, ClaudeControlGuard) = match helper {
-            Some(id) => {
-                let (run_id, route) = routes.child_route_for(session_id, id)?;
-                if run_id != run.run_id || route.binding_id != run.binding_id || route.is_refused {
-                    return None;
-                }
-                let active = routes.watch_helper(run_id, &route);
-                (
-                    legs.user_memory_folders(Some(route.role.as_deref()?)),
-                    Arc::new(move || memory() && active()),
-                )
+        let (folders, current): (_, ClaudeControlGuard) = if let Some(id) = helper {
+            let (run_id, route) = routes.child_route_for(session_id, id)?;
+            if run_id != run.run_id || route.binding_id != run.binding_id || route.is_refused {
+                return None;
             }
-            None => {
-                let turn = routes.watch_lead(session_id);
-                let run = run.clone();
-                (
-                    legs.user_memory_folders(None),
-                    Arc::new(move || {
-                        memory()
-                            && matches!(turn.has_changed(), Ok(false))
-                            && routes.lead_run_on(session_id).as_ref() == Some(&run)
-                    }),
-                )
-            }
+            let active = routes.watch_helper(run_id, &route);
+            (
+                legs.user_memory_folders(Some(route.role.as_deref()?)),
+                Arc::new(move || memory() && active()),
+            )
+        } else {
+            let turn = routes.watch_lead(session_id);
+            let run = run.clone();
+            (
+                legs.user_memory_folders(None),
+                Arc::new(move || {
+                    memory()
+                        && matches!(turn.has_changed(), Ok(false))
+                        && routes.lead_run_on(session_id).as_ref() == Some(&run)
+                }),
+            )
         };
         let mut folders = folders.into_iter();
         Some(Arc::new(AgentNoteGrant {

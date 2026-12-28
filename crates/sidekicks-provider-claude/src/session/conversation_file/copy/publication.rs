@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
+use serde_json::error::Category;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::wire::id::IdError;
 use sidekicks_platforms::{
@@ -16,6 +17,7 @@ use sidekicks_platforms::{
 };
 use sidekicks_provider::driver::session_control::CopiedPrompts;
 use sidekicks_std::file::run_on_blocking_thread;
+use sidekicks_store::database::stored_column::StoredJsonFault;
 
 use super::super::chain::{ChainLinks, scan};
 use super::super::{ConversationEntry, find_claude_conversation_file, read_conversation_lines};
@@ -54,6 +56,17 @@ struct CopyChanged(#[source] Option<IdError>);
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, CopyChanged(None))
+}
+
+// The parser can quote private receipt fields. Preserve the original read
+// failure or JSON error kind, exposing only the parse category and location.
+fn receipt_read_error(error: serde_json::Error) -> io::Error {
+    let kind = match error.classify() {
+        Category::Io => return error.into(),
+        Category::Syntax | Category::Data => io::ErrorKind::InvalidData,
+        Category::Eof => io::ErrorKind::UnexpectedEof,
+    };
+    io::Error::new(kind, StoredJsonFault::from(error))
 }
 
 fn check(ok: bool) -> io::Result<()> {
@@ -490,7 +503,7 @@ fn select(source: &Source, operation: &Operation) -> io::Result<Option<Settlemen
     check(facts.size <= MAX_RECEIPT_BYTES)?;
     let mut bytes = Vec::new();
     (&mut file).take(facts.size + 1).read_to_end(&mut bytes)?;
-    let saved: Receipt = serde_json::from_slice(&bytes)?;
+    let saved: Receipt = serde_json::from_slice(&bytes).map_err(receipt_read_error)?;
     check(
         saved.source == source.native
             && saved.home.as_os_str() == source.home.as_os_str()
@@ -529,7 +542,8 @@ pub(super) fn pending(source: &Source, native: &str) -> io::Result<bool> {
         return Ok(false);
     };
     check(facts.size <= MAX_RECEIPT_BYTES)?;
-    let saved: Receipt = serde_json::from_reader(file.take(facts.size + 1))?;
+    let saved: Receipt =
+        serde_json::from_reader(file.take(facts.size + 1)).map_err(receipt_read_error)?;
     check(saved.source == source.native)?;
     Ok(saved.claim.native.to_string() == native)
 }

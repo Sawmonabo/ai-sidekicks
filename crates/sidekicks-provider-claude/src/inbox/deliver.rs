@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
@@ -116,7 +117,9 @@ impl ClaudeInboxDeliveryError {
     pub(crate) fn into_driver(self) -> DriverError {
         match self {
             Self::Unconfirmed(_) => crate::run::prompts::unanswered_message(self),
-            other => DriverError::Internal(Box::new(other)),
+            Self::Gone | Self::ReplyUnawaited(_) | Self::Refused(_) => {
+                DriverError::Internal(Box::new(self))
+            }
         }
     }
 }
@@ -234,7 +237,9 @@ pub(crate) async fn deliver_claude_session_message(
                     }
                     Some((*id, delivery.message_id))
                 }
-                _ => None,
+                SessionMessageSender::Session(_)
+                | SessionMessageSender::Person(_)
+                | SessionMessageSender::External { .. } => None,
             };
             inboxes.hosted.sending(*session_id, delivery);
             // External events require an idle admission even on a live process. The daemon
@@ -334,7 +339,7 @@ pub(crate) async fn deliver_claude_peer_message(
             let level = lock(&live.settings)
                 .execution_posture
                 .as_ref()
-                .map(|posture| posture.permission_level());
+                .map(ExecutionPosture::permission_level);
             let Some(level) = level else {
                 return Err(ClaudeInboxDeliveryError::Refused(
                     io::ErrorKind::PermissionDenied.into(),
@@ -549,7 +554,9 @@ pub(crate) async fn write_frame(
             ClaudeInboxReceiver::Hosted { watch: Some(_), .. } => {
                 ClaudeInboxDeliveryError::Unconfirmed(error)
             }
-            _ => error.into(),
+            ClaudeInboxReceiver::Hosted { watch: None, .. } | ClaudeInboxReceiver::Terminal(_) => {
+                error.into()
+            }
         });
     }
     connection

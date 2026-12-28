@@ -68,7 +68,7 @@ impl ClaudeDeliveryStream {
                 let saved = kept
                     .as_ref()
                     .map(|kept| kept.for_opening(&tool_use_id, task_id, opened));
-                let survives_restart = survives(saved, &stand_in);
+                let survives_restart = survives(saved.as_ref(), &stand_in);
                 let (Ok(tool_call_id), Ok(task_id)) = (
                     ToolCallId::new(tool_use_id.clone()),
                     FreeFormText::new(task_id.to_owned()),
@@ -111,7 +111,7 @@ impl ClaudeDeliveryStream {
 }
 
 // A record or ending proves the call survives. Otherwise use the stand-in's own words.
-fn survives(kept: Option<ClaudeKeptCall>, stand_in: &str) -> bool {
+fn survives(kept: Option<&ClaudeKeptCall>, stand_in: &str) -> bool {
     match kept {
         Some(ClaudeKeptCall::Ended { .. } | ClaudeKeptCall::Recorded) => true,
         Some(ClaudeKeptCall::Unconfirmed | ClaudeKeptCall::Unkept) | None => {

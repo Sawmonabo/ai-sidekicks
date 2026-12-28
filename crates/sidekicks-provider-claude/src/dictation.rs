@@ -270,20 +270,19 @@ impl ClaudeDriver {
                 environment,
             )
             .await?;
-        let (working_folder, arguments) = match path {
-            Some(path) => (
+        let (working_folder, arguments) = if let Some(path) = path {
+            (
                 path.to_owned(),
                 self.launcher
                     .compose_isolated_read_arguments(&executable, None)
                     .await?,
-            ),
-            None => {
-                // A missing or preparing workspace still needs account and managed settings.
-                let (folder, managed) = self.launcher.prepare_control_read(&executable).await?;
-                let mut arguments = isolated_read_arguments(managed, None);
-                arguments.extend(USER_SETTING_SOURCES.map(str::to_owned));
-                (folder, arguments)
-            }
+            )
+        } else {
+            // A missing or preparing workspace still needs account and managed settings.
+            let (folder, managed) = self.launcher.prepare_control_read(&executable).await?;
+            let mut arguments = isolated_read_arguments(managed, None);
+            arguments.extend(USER_SETTING_SOURCES.map(str::to_owned));
+            (folder, arguments)
         };
         verify_account_home(&self.sources.spawner, guest.map(Arc::as_ref), folders).await?;
         let short = ClaudeShortProcess::start(

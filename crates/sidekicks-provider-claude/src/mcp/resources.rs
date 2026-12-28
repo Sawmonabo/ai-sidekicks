@@ -2,6 +2,7 @@
 //! shared connection or a private copy of the same native server. Claude Code keeps any
 //! credentials it obtains through its own sign-in or header helper.
 
+use serde_json::Value;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
@@ -106,9 +107,7 @@ impl ClaudeDriver {
             if normalize_transport_type(declared.entry.get("type").and_then(|value| value.as_str()))
                 == Some(HTTP_TYPE)
                 && let Some(entry) = declared.entry.as_object_mut()
-                && entry
-                    .get(OAUTH_MEMBER)
-                    .is_some_and(|value| value.is_object())
+                && entry.get(OAUTH_MEMBER).is_some_and(Value::is_object)
             {
                 entry.remove(OAUTH_MEMBER);
                 requires_sign_in = true;

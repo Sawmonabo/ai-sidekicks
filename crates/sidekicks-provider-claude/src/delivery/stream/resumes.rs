@@ -19,7 +19,6 @@ use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_provider::run::delivery::{InboundDelivery, InboundOutcome, LateEventAbsorbReason};
 use sidekicks_provider::thread_frame_router::{SubagentLifecycleEmission, ThreadFrameRoute};
 
-use super::body::ClaudeFrameBody;
 use super::{ClaudeDeliveryStream, ClaudeSessionStream, bound};
 use crate::delivery::messages::ClaudeMessageFrame;
 use crate::delivery::system::ClaudeHelperEnd;
@@ -296,7 +295,7 @@ impl ClaudeDeliveryStream {
         session: &ClaudeSessionStream,
         kind: &ClaudeWireFrameKind,
         route: &ThreadFrameRoute,
-        body: &ClaudeFrameBody,
+        message: Option<&ClaudeMessageFrame>,
         turn_at_read: &ClaudeTurnAtRead,
     ) {
         let helper_id = if let ThreadFrameRoute::ChildTranscript { child_thread_id } = route {
@@ -307,8 +306,7 @@ impl ClaudeDeliveryStream {
         if let Some(helper_id) = helper_id {
             self.flush_parked_start(session, helper_id).await;
         }
-        let (ClaudeWireFrameKind::Assistant, ClaudeFrameBody::Message(message)) = (kind, body)
-        else {
+        let (ClaudeWireFrameKind::Assistant, Some(message)) = (kind, message) else {
             return;
         };
         if message_call_ids(message).next().is_none() {

@@ -557,9 +557,9 @@ impl ClaudeInterventions {
         response
     }
 
-    // Interrupts a helper's run alone: the helper is held at its next tool call, as a pause holds
-    // it, and its foreground commands are stopped together. A missing stop control proves
-    // nothing about a command's end. A stopped process ends every command.
+    /// Interrupts a helper's run alone: the helper is held at its next tool call, as a pause holds
+    /// it, and its foreground commands are stopped together. A missing stop control proves
+    /// nothing about a command's end. A stopped process ends every command.
     pub(crate) async fn interrupt_helper(
         &self,
         run_id: RunId,

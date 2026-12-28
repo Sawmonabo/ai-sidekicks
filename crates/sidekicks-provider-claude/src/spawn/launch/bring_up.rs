@@ -240,7 +240,7 @@ pub(crate) async fn bring_up_claude_process(
         notes
             .verify()
             .await
-            .map_err(|_| ClaudeLaunchError::MemoryUnavailable)?;
+            .map_err(|error| ClaudeLaunchError::MemoryUnavailable(Some(error)))?;
     }
     let has_notes = legs.has_active_agent_memory() || legs.project_notes.is_some();
     let read_memory =
@@ -256,15 +256,18 @@ pub(crate) async fn bring_up_claude_process(
     } else {
         None
     };
-    let start_permissions = compose_claude_session_start_permissions(
-        &spawn,
-        ClaudePreApprovals::Kept,
-        &[],
-        None,
-        git.as_ref(),
-    )?;
-    let mut settings = compose_claude_spawn_settings(legs);
-    let mut launch_held_rules = settings.hold_from_launch(legs, &start_permissions);
+    let (mut settings, mut launch_held_rules) = {
+        let start_permissions = compose_claude_session_start_permissions(
+            &spawn,
+            ClaudePreApprovals::Kept,
+            &[],
+            None,
+            git.as_ref(),
+        )?;
+        let mut settings = Box::new(compose_claude_spawn_settings(legs));
+        let held = settings.hold_from_launch(legs, &start_permissions);
+        (settings, held)
+    };
     let has_managed_mcp_file = launcher.has_managed_mcp_file(executable).await?;
     let mut uses_launch_switches = false;
     let mut persons_servers = None;
@@ -405,7 +408,7 @@ pub(crate) async fn bring_up_claude_process(
                 guest: executable.guest.clone(),
                 start: executable.start.clone(),
                 arguments,
-                settings: ClaudeLaunchSettings::Daemon(Box::new(settings)),
+                settings: ClaudeLaunchSettings::Daemon(settings),
                 project_tool_servers,
                 environment: with_headless_defaults(
                     executable.environment.clone(),
@@ -480,7 +483,7 @@ pub(crate) async fn bring_up_claude_process(
             // Preflight approved the prompt before launch. Once prepared, it cannot be
             // removed from this process if the live policy no longer allows it.
             if has_notes && !reading.memory.grants_for(legs) {
-                return Err(ClaudeLaunchError::MemoryUnavailable);
+                return Err(ClaudeLaunchError::MemoryUnavailable(None));
             }
             compose_claude_session_start_permissions(
                 &spawn,
@@ -497,10 +500,10 @@ pub(crate) async fn bring_up_claude_process(
         Ok((initialize, settings_readback)) => Ok(ClaudeBroughtUp {
             local_server_names,
             declaration_files,
+            process,
             initialize,
             settings_readback,
             launch_held_rules,
-            process,
         }),
         Err(error) => {
             process.terminate().await;

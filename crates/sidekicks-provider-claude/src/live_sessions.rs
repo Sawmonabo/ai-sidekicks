@@ -203,7 +203,7 @@ pub(crate) enum ClaudeRegistryHome {
     /// The person's own, as the daemon's environment names it.
     Person(PathBuf),
     /// A Claude account's home, with its credential store.
-    Account(ProviderAccountFolders),
+    Account(Box<ProviderAccountFolders>),
     /// An existing personal or registered profile in a running distribution.
     Distribution {
         /// The verified distribution login and original launch scope.
@@ -225,9 +225,8 @@ impl ClaudeRegistryHome {
     /// The config folder the registry sits in.
     pub(crate) fn config_folder(&self) -> &Path {
         match self {
-            Self::Person(folder) => folder,
+            Self::Person(folder) | Self::Distribution { folder, .. } => folder,
             Self::Account(folders) => &folders.configuration_folder,
-            Self::Distribution { folder, .. } => folder,
         }
     }
 }
@@ -244,7 +243,7 @@ async fn read_claude_registry_homes(
             .iter()
             .any(|home| home.config_folder() == folders.configuration_folder.as_path())
         {
-            homes.push(ClaudeRegistryHome::Account(folders));
+            homes.push(ClaudeRegistryHome::Account(Box::new(folders)));
         }
     }
     if let Some(folder) = person

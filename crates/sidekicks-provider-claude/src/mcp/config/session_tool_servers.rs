@@ -161,9 +161,9 @@ pub(crate) async fn list_claude_session_config_homes<'a>(
     Ok(ClaudeSessionConfigHomes {
         sources,
         guest,
+        managed,
         person,
         shared,
-        managed,
     })
 }
 

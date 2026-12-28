@@ -108,8 +108,10 @@ impl ClaudeSessionAccount {
 
     /// Verify both the payer and the conversation's configuration at dispatch.
     pub(crate) fn launch_token(&self) -> ClaudeLaunchToken {
-        let mut selection = ClaudeProbeFolders::for_account(self.folders.clone());
-        selection.retained = self.retained.clone();
+        let selection = ClaudeProbeFolders {
+            retained: self.retained.clone(),
+            ..ClaudeProbeFolders::for_account(self.folders.clone())
+        };
         ClaudeLaunchToken::for_probe(selection, None)
     }
 }

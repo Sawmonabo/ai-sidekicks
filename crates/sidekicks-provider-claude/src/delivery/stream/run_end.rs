@@ -418,7 +418,7 @@ impl ClaudeDeliveryStream {
         let peer_turn = std::mem::take(&mut session.lock().peer_turn);
         let publisher = self.dependencies.session_message_readings.port();
         if let Some(publisher) = publisher {
-            peer_turn.finish(lead.run_id, &end.outcome, frame, publisher.as_ref());
+            peer_turn.finish(lead.run_id, end.outcome, frame, publisher.as_ref());
         }
         // Under another cut or an interrupt of the daemon's no cut of this turn is sent now, so its
         // failure, delivered should that cut not land or that interrupt not reach Claude Code,

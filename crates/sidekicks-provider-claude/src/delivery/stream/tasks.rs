@@ -24,7 +24,9 @@ use sidekicks_std::text_cut::cut_to_code_points;
 
 use super::{ClaudeDeliveryStream, ClaudeSessionStream, report_engine_failure};
 use crate::delivery::claude_delivery_origin;
-use crate::delivery::commands::{CLAUDE_TOOL_SERVER_TASK_TYPE, ClaudeTaskFrame, ClaudeTaskOwner};
+use crate::delivery::commands::{
+    CLAUDE_TOOL_SERVER_TASK_TYPE, ClaudeCommandFact, ClaudeTaskFrame, ClaudeTaskOwner,
+};
 use crate::delivery::mcp_tasks::ClaudeHeldCallEnd;
 use crate::delivery::messages::{
     ClaudeKeptTrace, ClaudeOpenToolCall, close_opened_call, record_claude_traces,
@@ -118,7 +120,7 @@ impl ClaudeDeliveryStream {
             // empties. Keep only its original independent run open until then.
             if session.is_independent_agent
                 && readings.turn.is_none()
-                && let Some(run) = fact.as_ref().and_then(|fact| fact.waking_run())
+                && let Some(run) = fact.as_ref().and_then(ClaudeCommandFact::waking_run)
                 && readings.carried_ends.contains_key(&run)
             {
                 readings.pending_command_notification = Some(run);

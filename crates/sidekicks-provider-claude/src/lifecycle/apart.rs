@@ -148,13 +148,13 @@ impl ClaudeDriver {
                                     )
                                 })
                         {
-                            self.close_conversation(
+                            Box::pin(self.close_conversation(
                                 &parts,
                                 CloseSessionParams {
                                     session_id,
                                     cause: SessionCloseCause::UnrecordedOpening,
                                 },
-                            )
+                            ))
                             .await;
                             return Err(error);
                         }

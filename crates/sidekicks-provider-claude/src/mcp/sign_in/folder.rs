@@ -9,6 +9,7 @@ use sidekicks_provider::driver::mcp_server::sign_in_folder::SignInFolder;
 use sidekicks_provider::spawn_environment::remove_environment_names;
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::missing_entry::MissingEntry as _;
+use sidekicks_store::database::stored_column::StoredJsonFault;
 
 use super::{
     ClaudeMcpSignInSources, ClaudeMcpSignInStart, ClaudeSignInError, KeychainItemRemoval,
@@ -118,23 +119,21 @@ async fn settings(
     };
     let driver = &sources.driver.sources;
     let mut host = None;
-    let path = match sources.guest.as_ref() {
-        Some(guest) => {
-            guest
-                .check_running_account_home(&driver.spawner, &crate::DESCRIPTOR, account)
-                .await?;
-            let account = guest
-                .account
-                .as_ref()
-                .ok_or_else(|| internal(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
-            guest.host_path(&account.local)
-        }
-        None => {
-            let folders = driver.account_folders(account).await?;
-            folders.verify().await.map_err(internal)?;
-            host = Some(folders.clone());
-            folders.configuration_folder
-        }
+    let path = if let Some(guest) = sources.guest.as_ref() {
+        guest
+            .check_running_account_home(&driver.spawner, &crate::DESCRIPTOR, account)
+            .await?;
+        let account = guest
+            .account
+            .as_ref()
+            .ok_or_else(|| internal(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
+        guest.host_path(&account.local)
+    } else {
+        let folders = driver.account_folders(account).await?;
+        folders.verify().await.map_err(internal)?;
+        let path = folders.configuration_folder.clone();
+        host = Some(folders);
+        path
     };
     let data = read_within_ceiling(&path.join(CLAUDE_USER_SETTINGS_FILE), |file| {
         read_setup_file(file, SetupFile::Isolated)
@@ -151,7 +150,12 @@ async fn settings(
     }
     let Some(data) = data else { return Ok(()) };
     let parsed: Value = serde_json::from_slice(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data))
-        .map_err(|_| internal(std::io::Error::from(std::io::ErrorKind::InvalidData)))?;
+        .map_err(|error| {
+            internal(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                StoredJsonFault::from(error),
+            ))
+        })?;
     let Some(values) = parsed.get("env").and_then(Value::as_object) else {
         return Ok(());
     };

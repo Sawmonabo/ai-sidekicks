@@ -163,9 +163,9 @@ pub(crate) async fn read_claude_self_update(
         Some(_) | None => ClaudeUpdateChannel::Latest,
     };
     Ok(ClaudeSelfUpdateReading {
-        package_automatic,
         kept_from_updating,
         channel,
+        package_automatic,
     })
 }
 

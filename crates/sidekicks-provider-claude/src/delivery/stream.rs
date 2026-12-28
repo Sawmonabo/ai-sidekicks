@@ -220,40 +220,32 @@ impl ClaudeDeliveryStream {
             }
             return after;
         }
-        // Streamed pieces have a dedicated reader. Command transitions were already
-        // read on arrival, before opening any turn.
-        let body = if matches!(
-            kind,
-            ClaudeWireFrameKind::Assistant | ClaudeWireFrameKind::User
-        ) {
-            match serde_json::from_str::<ClaudeMessageFrame>(&frame.text) {
-                Ok(message) => ClaudeFrameBody::Message(message),
-                Err(_) => return after,
-            }
-        } else if matches!(
-            kind,
-            ClaudeWireFrameKind::StreamEvent | ClaudeWireFrameKind::CommandLifecycle
-        ) {
-            ClaudeFrameBody::NoMembers
-        } else {
-            match read_frame_members(&frame.text) {
-                Some(members) => ClaudeFrameBody::Members(members),
-                None => return after,
-            }
+        let Some(ClaudeFrameBody { members, message }) = ClaudeFrameBody::read(&kind, &frame.text)
+        else {
+            return after;
         };
-        self.close_command_windows(session, &kind, &body);
-        self.read_resume_frame(session, &kind, &routed.route, &body, &turn_at_read)
-            .await;
+        self.close_command_windows(session, &kind, message.as_ref(), &members);
+        self.read_resume_frame(
+            session,
+            &kind,
+            &routed.route,
+            message.as_ref(),
+            &turn_at_read,
+        )
+        .await;
         if let ThreadFrameRoute::ChildTranscript { child_thread_id } = &routed.route {
-            self.take_helper_message(session, child_thread_id, &kind, &frame.observation, body)
+            if let Some(message) = message {
+                self.take_helper_message(
+                    session,
+                    child_thread_id,
+                    &kind,
+                    &frame.observation,
+                    message,
+                )
                 .await;
+            }
             return after;
         }
-        let (members, message) = match body {
-            ClaudeFrameBody::Members(members) => (members, None),
-            ClaudeFrameBody::Message(message) => (Map::new(), Some(message)),
-            ClaudeFrameBody::NoMembers => (Map::new(), None),
-        };
         // Plugin installs can finish outside a turn. Their error text may contain private data.
         if kind == ClaudeWireFrameKind::SystemPluginInstall {
             if read_non_empty_string(&members, "status") == Some("failed") {
@@ -659,17 +651,18 @@ impl ClaudeDeliveryStream {
         &self,
         session: &ClaudeSessionStream,
         kind: &ClaudeWireFrameKind,
-        body: &ClaudeFrameBody,
+        message: Option<&ClaudeMessageFrame>,
+        members: &Map<String, Value>,
     ) {
         let windows = &self.dependencies.command_windows;
-        let closing: Vec<_> = match (kind, body) {
-            (ClaudeWireFrameKind::User, ClaudeFrameBody::Message(message)) => message
+        let closing: Vec<_> = match (kind, message) {
+            (ClaudeWireFrameKind::User, Some(message)) => message
                 .tool_results()
                 .filter_map(|(tool_use_id, is_error)| {
                     windows.take_tool_result(session.session_id, tool_use_id, is_error)
                 })
                 .collect(),
-            (ClaudeWireFrameKind::SystemPermissionDenied, ClaudeFrameBody::Members(members)) => {
+            (ClaudeWireFrameKind::SystemPermissionDenied, None) => {
                 read_non_empty_string(members, "tool_use_id")
                     .and_then(|tool_use_id| windows.take_unrun(session.session_id, tool_use_id))
                     .into_iter()

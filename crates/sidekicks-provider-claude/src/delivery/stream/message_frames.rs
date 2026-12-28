@@ -12,11 +12,11 @@ use tokio::time::Instant;
 
 use super::{ClaudeDeliveryStream, ClaudeFirstRequest, ClaudeSessionStream, report_engine_failure};
 use crate::delivery::messages::{
-    ClaudeMessageFrame, ClaudeMessageRow, ClaudeMessageRowKind, read_claude_assistant_rows,
-    read_claude_user_rows, record_claude_traces,
+    ClaudeMessageFrame, ClaudeMessageRow, read_claude_assistant_rows, read_claude_user_rows,
+    record_claude_traces,
 };
 use crate::delivery::peer_arrival::{publish_peer_arrivals, read_peer_arrival};
-use crate::delivery::run_readings::{ClaudeMessageKey, ClaudeRowDelivery};
+use crate::delivery::run_readings::{ClaudeMessageKey, ClaudeRow, ClaudeRowDelivery};
 use crate::delivery::streamed_blocks::ClaudeStreamedRun;
 use crate::delivery::turn_readings::is_claude_message_start;
 use crate::goals::endings::{GoalEndingInput, is_goal_line};
@@ -267,20 +267,14 @@ impl ClaudeDeliveryStream {
 fn is_message(row: &ClaudeMessageRow) -> bool {
     matches!(
         row.row,
-        ClaudeMessageRowKind::Session {
-            row: LateAppendableRow::AgentMessageSent(_),
-            ..
-        }
+        ClaudeRow::Late(LateAppendableRow::AgentMessageSent(_))
     )
 }
 
 fn is_tool_call(row: &ClaudeMessageRow) -> bool {
     matches!(
         row.row,
-        ClaudeMessageRowKind::Session {
-            row: LateAppendableRow::AgentToolCallInvoked(_),
-            ..
-        }
+        ClaudeRow::Late(LateAppendableRow::AgentToolCallInvoked(_))
     )
 }
 

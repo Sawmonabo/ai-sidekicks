@@ -421,18 +421,19 @@ pub(crate) fn result_succeeded(
     reason: Option<ClaudeTerminalReason>,
 ) -> bool {
     let error = frame.get("is_error").and_then(Value::as_bool);
-    let success = match kind {
-        ClaudeWireFrameKind::ResultSuccess => error != Some(true),
-        ClaudeWireFrameKind::ResultUnlisted {
-            subtype: Some(name),
-        } => {
-            !name.is_empty()
-                && name.trim() == name
-                && frame.get("type").and_then(Value::as_str) == Some("result")
-                && frame.get("subtype").and_then(Value::as_str) == Some(name.as_str())
-                && error == Some(false)
-        }
-        _ => false,
+    let success = if *kind == ClaudeWireFrameKind::ResultSuccess {
+        error != Some(true)
+    } else if let ClaudeWireFrameKind::ResultUnlisted {
+        subtype: Some(name),
+    } = kind
+    {
+        !name.is_empty()
+            && name.trim() == name
+            && frame.get("type").and_then(Value::as_str) == Some("result")
+            && frame.get("subtype").and_then(Value::as_str) == Some(name.as_str())
+            && error == Some(false)
+    } else {
+        false
     };
     if !success
         || classify_claude_turn_evidence(frame)

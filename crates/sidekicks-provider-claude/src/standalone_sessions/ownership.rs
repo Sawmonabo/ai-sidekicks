@@ -134,6 +134,7 @@ impl ClaudeSpawnSources {
         require_desktop_writer(legs.session_id, writer)
     }
 
+    /// Check the terminal and registry in the selected home. Propagate registry read failures.
     pub(crate) async fn writer(
         &self,
         folder: PathBuf,

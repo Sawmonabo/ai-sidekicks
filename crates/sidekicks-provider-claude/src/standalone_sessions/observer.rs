@@ -31,7 +31,7 @@ use crate::live_sessions::{RegistryMember, RegistryWatch};
 type Publish = dyn Fn(WriterSnapshot) + Send + Sync;
 
 enum Changes {
-    Native(RegistryWatch),
+    Native(Box<RegistryWatch>),
     Distribution(WslStream),
 }
 
@@ -43,7 +43,9 @@ impl Changes {
                     .open(TerminalOperation::WatchWriters(home.to_owned()))
                     .await?,
             )),
-            None => Ok(Self::Native(RegistryWatch::open(home.to_owned()).await?)),
+            None => Ok(Self::Native(Box::new(
+                RegistryWatch::open(home.to_owned()).await?,
+            ))),
         }
     }
 
@@ -63,7 +65,7 @@ pub(super) async fn terminal_change(
     native: String,
 ) -> io::Result<BoxFuture<'static, ()>> {
     let selected = move |members: &mut Vec<RegistryMember>| {
-        members.retain(|member| member.native.as_ref() == Some(&native))
+        members.retain(|member| member.native.as_ref() == Some(&native));
     };
     let mut watch = Changes::open(home, guest).await?;
     let mut previous = watch.next().await?;

@@ -194,11 +194,12 @@ impl TerminalSessionQueries for ClaudeDriver {
                 &CancellationToken::new(),
             )
             .await;
-            let reply = outcome.reply.map_err(|error| match error {
-                ClaudeLaunchError::TurnErrored { text, .. } => {
+            let reply = outcome.reply.map_err(|error| {
+                if let ClaudeLaunchError::TurnErrored { text, .. } = error {
                     internal(std::io::Error::other(scrub_credentials(&text)))
+                } else {
+                    DriverError::from(error)
                 }
-                error => error.into(),
             })?;
             if reply.refusal.is_some() {
                 return Err(internal(std::io::Error::other(
@@ -273,7 +274,7 @@ impl TerminalSessionQueries for ClaudeDriver {
             }
             Ok(SessionMessageReceipt::Awaiting(Box::pin(async move {
                 tokio::select! {
-                    () = registry.unwrap_or_else(unavailable_writer) => {},
+                    () = writer_notice(registry) => {},
                     () = target.appended(found.start_length) => {},
                 }
             })))
@@ -339,10 +340,7 @@ impl TerminalSessionQueries for ClaudeDriver {
                     homes,
                     None,
                 )?;
-                let mut registry = self
-                    .watch_activity(reference, &mut target)
-                    .await
-                    .unwrap_or_else(unavailable_writer);
+                let mut registry = writer_notice(self.watch_activity(reference, &mut target).await);
                 let activity = target.listed.as_ref().map(|entry| &entry.activity);
                 // A transcript append does not require another invocation of the CLI.
                 loop {
@@ -415,14 +413,17 @@ impl IdleNotice {
     async fn receive(&mut self) -> bool {
         match self {
             Self::Waiting(notice) => notice.await,
-            _ => std::future::pending().await,
+            Self::Unrequested | Self::Received | Self::Unavailable => std::future::pending().await,
         }
     }
 }
 
-fn unavailable_writer(error: std::io::Error) -> BoxFuture<'static, ()> {
-    tracing::warn!(%error, "could not observe the terminal writer");
-    std::future::pending().boxed()
+// An unavailable registry must leave the other wake sources armed.
+fn writer_notice(registry: std::io::Result<BoxFuture<'static, ()>>) -> BoxFuture<'static, ()> {
+    registry.unwrap_or_else(|error| {
+        tracing::warn!(kind = ?error.kind(), "could not observe the terminal writer");
+        std::future::pending().boxed()
+    })
 }
 
 impl ClaudeDriver {
@@ -631,7 +632,7 @@ impl ClaudeDriver {
                 home: Arc::clone(guest),
                 spawner: self.sources.spawner.clone(),
             }),
-            _ => None,
+            ClaudeRegistryHome::Person(_) | ClaudeRegistryHome::Account(_) => None,
         };
         Ok(TerminalEntry {
             home,

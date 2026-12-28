@@ -6,16 +6,20 @@
 //! conversation instead, since nothing is left to keep. Every check that can refuse runs before
 //! the stop. A failure after it resumes the source conversation.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_ipc::redaction::{RedactedError, sanitize_failure_reason};
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::rewind::{ForkedBinding, RewindConversationResult};
-use sidekicks_provider::driver::session_control::{DriverResumeResult, ResumeSessionParams};
+use sidekicks_provider::driver::session_control::DriverResumeResult;
 use sidekicks_std::error_description::describe_error;
 use tokio::sync::watch;
 
@@ -29,6 +33,7 @@ use crate::session::conversation_file::forks::{
 };
 use crate::session::conversation_file::title::read_claude_title;
 use crate::session::errors::record_unheard_claude_failure;
+use crate::session::establishment::ClaudeResumeAnswer;
 use crate::session::establishment::resume::ClaudeResumedConversation;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::restart::relaunch::compose_claude_relaunch;
@@ -51,6 +56,25 @@ enum ClaudeRestartPlan {
     NewConversation,
 }
 
+// Only these failures can occur before the source process stops.
+enum ForkRefusal {
+    FileGone,
+    MessageMissing,
+    UnknownHome,
+    Read(io::Error),
+    Publish(DriverError),
+}
+
+impl From<io::Error> for ForkRefusal {
+    fn from(error: io::Error) -> Self {
+        if error.kind() == io::ErrorKind::NotFound {
+            Self::FileGone
+        } else {
+            Self::Read(error)
+        }
+    }
+}
+
 impl ClaudeConversationCuts {
     /// Cuts the conversation of `live` before the person's message `target_message_id` by a fork
     /// restarted as a copy, the cut in place having been refused for a message Claude Code no
@@ -68,10 +92,18 @@ impl ClaudeConversationCuts {
     ) -> RewindConversationResult {
         let plan = match plan_fork(live, target_message_id, restart).await {
             Ok(plan) => plan,
-            Err(refusal) => return refusal,
+            Err(ForkRefusal::FileGone) => return RewindConversationResult::FileGone(FILE_GONE),
+            Err(ForkRefusal::MessageMissing) => {
+                return RewindConversationResult::MessageMissing(MESSAGE_MISSING);
+            }
+            Err(ForkRefusal::UnknownHome) => {
+                return undo_fallback("the conversation's home is unknown");
+            }
+            Err(ForkRefusal::Read(error)) => return undo_fallback(&describe_error(&error)),
+            Err(ForkRefusal::Publish(error)) => return undo_fallback(&describe_error(&error)),
         };
         // Composed before anything stops, so a model no resume can name stops nothing.
-        let (Some(source_relaunch), Some(fork_relaunch)) =
+        let (Some(source_relaunch), Some(mut fork_relaunch)) =
             (compose_claude_relaunch(live), compose_claude_relaunch(live))
         else {
             return undo_fallback("the model the session runs on has no name a restart can carry");
@@ -92,46 +124,42 @@ impl ClaudeConversationCuts {
             .retire_terminated_for_bring_up(&self.routes, &restart.restarts.ports)
             .await;
         give_back_untaken(restart.restarts, session_id, &untaken);
-        let mut plan = match plan {
-            ClaudeRestartPlan::Fork(plan) => plan,
+        let conversation = match &plan {
+            ClaudeRestartPlan::Fork(copy) => {
+                fork_relaunch.resume_handle = copy.native();
+                ClaudeResumedConversation::Copy(fence.clone())
+            }
             ClaudeRestartPlan::NewConversation => {
-                let new_conversation = mint_uuid_v7().to_string();
-                let failure = match restart_on(
-                    restart.restarts,
-                    fork_relaunch,
-                    new_conversation,
-                    ClaudeResumedConversation::New(fence.clone()),
-                )
-                .await
-                {
-                    Ok(fork) => return applied_on(fork),
-                    Err(failure) => failure,
-                };
-                resume_source(restart.restarts, session_id, source_relaunch, relaunching).await;
-                return undo_fallback(&failure);
+                fork_relaunch.resume_handle = mint_uuid_v7().to_string();
+                ClaudeResumedConversation::New(fence.clone())
             }
         };
-        let failure = match restart_on(
-            restart.restarts,
-            fork_relaunch,
-            plan.native(),
-            ClaudeResumedConversation::Copy(fence.clone()),
-        )
-        .await
-        {
+        let answer = restart
+            .restarts
+            .resume(Some(fork_relaunch), false, conversation)
+            .await;
+        let failure = match fork_binding(answer) {
             Ok(mut fork) => {
-                fork.prompts = plan.take_prompts();
-                plan.after_binding(fence.clone());
-                return applied_on(fork);
+                if let ClaudeRestartPlan::Fork(mut copy) = plan {
+                    fork.prompts = copy.take_prompts();
+                    copy.after_binding(fence.clone());
+                }
+                return RewindConversationResult::Applied { fork: Some(fork) };
             }
             Err(failure) => {
-                if let Err(error) = plan.finish(false).await {
-                    tracing::warn!(%error,"the unused Claude fork could not be retired");
+                if let ClaudeRestartPlan::Fork(copy) = plan
+                    && let Err(error) = copy.finish(false).await
+                {
+                    tracing::warn!(error = %RedactedError::new(&error), "the unused Claude fork could not be retired");
                 }
                 failure
             }
         };
-        resume_source(restart.restarts, session_id, source_relaunch, relaunching).await;
+        let resumed = restart
+            .restarts
+            .resume(Some(source_relaunch), true, ClaudeResumedConversation::Kept)
+            .await;
+        record_source_resume(restart.restarts, session_id, resumed, relaunching).await;
         undo_fallback(&failure)
     }
 }
@@ -141,38 +169,32 @@ async fn plan_fork(
     live: &LiveClaudeSession,
     target_message_id: &str,
     restart: ClaudeForkRestart<'_>,
-) -> Result<ClaudeRestartPlan, RewindConversationResult> {
+) -> Result<ClaudeRestartPlan, ForkRefusal> {
     let config_folder = live
         .spawn_bound_legs
         .host_config_folder()
-        .ok_or_else(|| undo_fallback("the conversation's home is unknown"))?;
+        .ok_or(ForkRefusal::UnknownHome)?;
     let conversation_id = &live.provider_session_id;
     let source = find_claude_conversation_file(&config_folder, conversation_id)
-        .await
-        .map_err(|error| source_failure(&error))?
-        .ok_or(RewindConversationResult::FileGone(FILE_GONE))?;
+        .await?
+        .ok_or(ForkRefusal::FileGone)?;
     let entry = resolve_claude_message(&config_folder, conversation_id, target_message_id, None)
-        .await
-        .map_err(|error| source_failure(&error))?
-        .ok_or(RewindConversationResult::MessageMissing(MESSAGE_MISSING))?;
-    let entry_id = match read_claude_fork_point(&source, &entry.uuid)
-        .await
-        .map_err(|error| source_failure(&error))?
-    {
+        .await?
+        .ok_or(ForkRefusal::MessageMissing)?;
+    let entry_id = match read_claude_fork_point(&source, &entry.uuid).await? {
         ClaudeForkPoint::After(entry_id) => entry_id,
         ClaudeForkPoint::AtStart => return Ok(ClaudeRestartPlan::NewConversation),
         ClaudeForkPoint::EntryMissing => {
-            return Err(RewindConversationResult::MessageMissing(MESSAGE_MISSING));
+            return Err(ForkRefusal::MessageMissing);
         }
     };
     let home = live
         .spawn_bound_legs
         .config_folder()
-        .ok_or_else(|| undo_fallback("the conversation's home is unknown"))?;
+        .ok_or(ForkRefusal::UnknownHome)?;
     let title = read_claude_title(&source, Some(&entry.uuid))
-        .await
-        .map_err(|error| source_failure(&error))?
-        .ok_or(RewindConversationResult::MessageMissing(MESSAGE_MISSING))?;
+        .await?
+        .ok_or(ForkRefusal::MessageMissing)?;
     let pending = PendingCopy::publish(
         restart.sources,
         live.spawn_bound_legs.guest.clone(),
@@ -182,16 +204,8 @@ async fn plan_fork(
         title,
     )
     .await
-    .map_err(|error| undo_fallback(&describe_error(&error)))?;
+    .map_err(ForkRefusal::Publish)?;
     Ok(ClaudeRestartPlan::Fork(Box::new(pending)))
-}
-
-fn source_failure(error: &io::Error) -> RewindConversationResult {
-    if error.kind() == io::ErrorKind::NotFound {
-        RewindConversationResult::FileGone(FILE_GONE)
-    } else {
-        undo_fallback(&describe_error(error))
-    }
 }
 
 // Hands the queue back each message the stopped process had not taken, oldest first; the undo's
@@ -205,20 +219,9 @@ fn give_back_untaken(restarts: &ClaudeSessionRestarts, session_id: SessionId, un
     }
 }
 
-// Restarts the session on conversation `conversation_id`, started as `conversation` says, under
-// the binding `relaunch` minted, whose cursor and row the daemon opens and records after its
-// fence; answers the new binding once the process is up, else why it did not come up.
-async fn restart_on(
-    restarts: &ClaudeSessionRestarts,
-    mut relaunch: ResumeSessionParams,
-    conversation_id: String,
-    conversation: ClaudeResumedConversation,
-) -> Result<ForkedBinding, String> {
-    relaunch.resume_handle = conversation_id;
-    let answer = restarts
-        .resume(Some(relaunch), false, conversation)
-        .await
-        .map_err(|error| describe_error(&error))?;
+// The binding is published only after the restarted process answers.
+fn fork_binding(answer: Result<ClaudeResumeAnswer, DriverError>) -> Result<ForkedBinding, String> {
+    let answer = answer.map_err(|error| describe_error(&error))?;
     match answer.result {
         DriverResumeResult::Resumed {
             binding_id,
@@ -226,9 +229,9 @@ async fn restart_on(
             spawned_version,
             ..
         } => Ok(ForkedBinding {
-            prompts: Default::default(),
             binding_id,
             resume_handle,
+            prompts: BTreeMap::default(),
             spawned_version,
         }),
         DriverResumeResult::Failed {
@@ -242,21 +245,21 @@ async fn restart_on(
     }
 }
 
-// Resumes the session on its source conversation under a binding the session directory opens and
-// records, after a step past the stop failed, so the session keeps a process.
-async fn resume_source(
+// Record the recovery of the original conversation after the fork failed.
+async fn record_source_resume(
     restarts: &ClaudeSessionRestarts,
     session_id: SessionId,
-    relaunch: ResumeSessionParams,
+    resumed: Result<ClaudeResumeAnswer, DriverError>,
     relaunching: ClaudeRelaunchMark,
 ) {
-    let Ok(answer) = restarts
-        .resume(Some(relaunch), true, ClaudeResumedConversation::Kept)
-        .await
-    else {
-        drop(relaunching);
-        restarts.report_gone(session_id);
-        return;
+    let answer = match resumed {
+        Ok(answer) => answer,
+        Err(error) => {
+            drop(relaunching);
+            restarts.report_gone(session_id);
+            tracing::warn!(%session_id, error = %RedactedError::new(&error), "Claude could not resume the source after a failed fork");
+            return;
+        }
     };
     if !matches!(answer.result, DriverResumeResult::Resumed { .. }) {
         // Let go first, so the session reads down once the resume failed.
@@ -268,18 +271,14 @@ async fn resume_source(
             DriverDiagnosticKind::ProcessReportFailed,
             session_id,
             "the record of a resume after a failed fork",
-            &error,
+            &RedactedError::new(&error),
         );
     }
 }
 
-// The cut applied on the restarted process's binding.
-fn applied_on(fork: ForkedBinding) -> RewindConversationResult {
-    RewindConversationResult::Applied { fork: Some(fork) }
-}
-
 // The undo's fallback where the restart did not land, before the stop or after it, naming why.
 fn undo_fallback(cause: &str) -> RewindConversationResult {
+    let cause = sanitize_failure_reason(cause, PROVIDER_FAILURE_DETAIL_MAX_LEN);
     RewindConversationResult::Degraded {
         fallback_action: Some(format!("fork-restart-failed: {cause}")),
     }

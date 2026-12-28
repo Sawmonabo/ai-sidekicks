@@ -139,10 +139,10 @@ impl ClaudeMcpRestrictions {
 
     /// Reads the provider's answer for this process, with no merging of settings files.
     pub(crate) fn read(reply: &ClaudeSettingsReply) -> Self {
+        const LISTS: [&str; 2] = ["allowedMcpServers", "deniedMcpServers"];
         let Some(settings) = reply.effective.as_ref() else {
             return Self::default();
         };
-        const LISTS: [&str; 2] = ["allowedMcpServers", "deniedMcpServers"];
         let mut has_organization_policy = false;
         let mut grants = ToolGrants::default();
         let sources = reply
@@ -655,7 +655,9 @@ async fn read_load(
                         load.root.is_none()
                     }
                     McpServerBindingRef::Local { .. } | McpServerBindingRef::Project { .. } => true,
-                    _ => false,
+                    McpServerBindingRef::Connector { .. } | McpServerBindingRef::Managed { .. } => {
+                        false
+                    }
                 }
         })
         .collect();

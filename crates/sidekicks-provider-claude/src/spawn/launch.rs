@@ -84,9 +84,9 @@ pub(crate) enum ClaudeLaunchError {
     /// The managed home's link to shared notes could not be checked or repaired.
     #[error("the Claude Code account's memory link could not be prepared")]
     MemoryLink(#[source] sidekicks_std::file::BlockingStepError),
-    /// The running process did not confirm the permission used to prepare an agent's notes.
+    /// The notes folder failed verification or the process did not confirm permission to use it.
     #[error("Claude Code could not confirm Auto memory for the notes loaded at startup")]
-    MemoryUnavailable,
+    MemoryUnavailable(#[source] Option<io::Error>),
     /// The file the process reads its settings from could not be written.
     #[error("the Claude Code process's settings file could not be written")]
     SettingsFile(#[source] io::Error),
@@ -411,7 +411,7 @@ impl From<ClaudeLaunchError> for DriverError {
             | ClaudeLaunchError::Spawn(_)
             | ClaudeLaunchError::WorkingFolderGone { .. }
             | ClaudeLaunchError::MemoryLink(_)
-            | ClaudeLaunchError::MemoryUnavailable
+            | ClaudeLaunchError::MemoryUnavailable(_)
             | ClaudeLaunchError::SettingsFile(_)
             | ClaudeLaunchError::ToolServersFile(_)
             | ClaudeLaunchError::ServerSwitches(_)

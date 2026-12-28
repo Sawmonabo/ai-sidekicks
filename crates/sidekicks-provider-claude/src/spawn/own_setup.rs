@@ -19,9 +19,10 @@ use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::{
-    HeldFolder, LeftoverSweep, PathRules, RegularFileChange, ReplacementMode, Spawner,
-    check_mount_path, create_file_atomically, entry_identity, has_file_mode, is_link_refusal,
-    is_path_gone, make_file_link, make_folder_link, open_file_identity, real_path, remove_link,
+    HeldFolder, LeftoverSweep, LoginEnvironment, PathRules, RegularFileChange, ReplacementMode,
+    Spawner, check_mount_path, create_file_atomically, entry_identity, has_file_mode,
+    is_link_refusal, is_path_gone, make_file_link, make_folder_link, open_file_identity, real_path,
+    remove_link,
 };
 use sidekicks_provider::account::credential_home::marks::{MarkedHome, removed_home};
 use sidekicks_provider::account::credential_home::{home_account, home_path, is_account_home};
@@ -75,7 +76,7 @@ const IMPORT_LINE_MODE: u32 = 0o600;
 
 /// Copy personal settings into managed homes and watch each source while an account uses it.
 pub(crate) struct ClaudeOwnSetup {
-    login: Option<sidekicks_platforms::LoginEnvironment>,
+    login: Option<LoginEnvironment>,
     pool: Arc<DatabaseReadPool>,
     spawner: Spawner,
     home: PathBuf,
@@ -132,10 +133,7 @@ impl ClaudeOwnSetup {
 
     /// Reads the person's config folder at each start. Isolated processes pass no login and
     /// never copy the person's settings.
-    pub(crate) fn new(
-        login: Option<sidekicks_platforms::LoginEnvironment>,
-        services: &DriverServices,
-    ) -> Self {
+    pub(crate) fn new(login: Option<LoginEnvironment>, services: &DriverServices) -> Self {
         Self {
             login,
             pool: Arc::clone(&services.pool),
@@ -349,7 +347,7 @@ impl ClaudeOwnSetup {
             .await
             .map_err(io::Error::other);
         }
-        let login = self.login.as_ref().map(|login| login.snapshot());
+        let login = self.login.as_ref().map(LoginEnvironment::snapshot);
         change
             .apply(
                 &self.copies.data,

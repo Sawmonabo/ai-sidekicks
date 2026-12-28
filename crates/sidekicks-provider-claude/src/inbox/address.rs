@@ -152,12 +152,11 @@ impl SessionInboxAddresser for ClaudeRegisteredPlacesAddresser {
 }
 
 fn address_digest(session: Option<&SessionId>, place: Option<&Place>) -> [u8; 32] {
-    let purpose = match session {
-        Some(id) => format!("{SESSION_INBOX_PURPOSE}{}", id.text().as_str()),
-        None => {
-            let key = serde_json::to_string(&place).expect("a place serializes");
-            format!("{DAEMON_INBOX_PURPOSE}{key}")
-        }
+    let purpose = if let Some(id) = session {
+        format!("{SESSION_INBOX_PURPOSE}{}", id.text().as_str())
+    } else {
+        let key = serde_json::to_string(&place).expect("a place serializes");
+        format!("{DAEMON_INBOX_PURPOSE}{key}")
     };
     Sha256::digest(purpose).into()
 }

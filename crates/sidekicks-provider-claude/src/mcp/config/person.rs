@@ -78,7 +78,7 @@ impl ConfigProfile {
                 Ok(file) if file.is_file() => {
                     if file.len() > 0 {
                         if name == LEGACY_PERSON_CONFIG_FILE {
-                            selected = path.clone();
+                            selected.clone_from(&path);
                         }
                         present.push(path);
                     }
@@ -178,7 +178,7 @@ impl ConfigFile {
         if !path.is_absolute() || distribution_of(path).is_some() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut checked = read_within_ceiling(path, move |path| {
+        let checked = read_within_ceiling(path, move |path| {
             let file = follow_links(path.to_owned(), &mut BTreeSet::new())?;
             let parent = file.parent().ok_or(io::ErrorKind::InvalidInput)?;
             Ok(Self {
@@ -204,8 +204,11 @@ impl ConfigFile {
             PUBLICATIONS.acquire(checked.file.clone()),
         )
         .await
-        .map_err(|_| io::ErrorKind::TimedOut)?;
-        checked._publication = Some(Arc::new(hold));
+        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
+        let checked = Self {
+            _publication: Some(Arc::new(hold)),
+            ..checked
+        };
         checked.verify().await?;
         Ok(checked)
     }
@@ -443,12 +446,11 @@ impl ClaudePersonConfigFiles {
             });
         }
         let login;
-        let environment = match environment {
-            Some(environment) => environment,
-            None => {
-                login = sources.base_environment.snapshot();
-                &login
-            }
+        let environment = if let Some(environment) = environment {
+            environment
+        } else {
+            login = sources.base_environment.snapshot();
+            &login
         };
         check_person_paths(&sources.data_folder, environment, &sources.home_folder).await
     }

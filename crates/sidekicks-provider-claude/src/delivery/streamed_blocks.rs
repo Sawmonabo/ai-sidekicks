@@ -19,7 +19,6 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-use sidekicks_provider::driver::reorder_buffer::ReorderPairingRole;
 use sidekicks_provider::driver::streamed_text::{
     StreamedText, StreamedTextCompletion, StreamedTextPiece,
 };
@@ -29,9 +28,8 @@ use sidekicks_provider::run::delivery::LateAppendableRow;
 use tokio::time::Instant;
 
 use crate::DESCRIPTOR;
-use crate::delivery::messages::{
-    ClaudeMessageBody, ClaudeMessageFrame, ClaudeMessageRow, ClaudeMessageRowKind,
-};
+use crate::delivery::messages::{ClaudeMessageBody, ClaudeMessageFrame, ClaudeMessageRow};
+use crate::delivery::run_readings::ClaudeRow;
 
 /// The run a streamed block's rows belong to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -534,44 +532,34 @@ impl ClaudeStreamedBlocks {
 
 impl ProseRow {
     fn with_body(&self, body: String) -> ClaudeMessageRow {
-        ClaudeMessageRow {
-            tool_call_id: None,
-            pairing_role: ReorderPairingRole::Unpaired,
-            row: match self.kind {
-                ProseKind::Thinking => ClaudeMessageRowKind::Thinking {
-                    payload: self.payload.clone(),
-                    content: body,
-                },
-                ProseKind::Text => ClaudeMessageRowKind::Session {
-                    row: LateAppendableRow::AgentMessageSent(self.payload.clone()),
-                    body: ClaudeMessageBody::Text(body),
-                },
-            },
-        }
+        let row = match self.kind {
+            ProseKind::Thinking => ClaudeRow::Thinking(self.payload.clone()),
+            ProseKind::Text => {
+                ClaudeRow::Late(LateAppendableRow::AgentMessageSent(self.payload.clone()))
+            }
+        };
+        ClaudeMessageRow::unpaired(row, body)
     }
 
     // The prose row an assistant frame's row is, or `None` for a tool call or a result.
     fn of(row: &ClaudeMessageRow) -> Option<(Self, &str)> {
-        match &row.row {
-            ClaudeMessageRowKind::Thinking { payload, content } => Some((
-                Self {
-                    kind: ProseKind::Thinking,
-                    payload: payload.clone(),
-                },
-                content.as_str(),
-            )),
-            ClaudeMessageRowKind::Session {
-                row: LateAppendableRow::AgentMessageSent(payload),
-                body: ClaudeMessageBody::Text(text),
-            } => Some((
-                Self {
-                    kind: ProseKind::Text,
-                    payload: payload.clone(),
-                },
-                text.as_str(),
-            )),
-            ClaudeMessageRowKind::Session { .. } => None,
-        }
+        let ClaudeMessageBody::Text(text) = &row.body else {
+            return None;
+        };
+        let (kind, payload) = match &row.row {
+            ClaudeRow::Thinking(payload) => (ProseKind::Thinking, payload),
+            ClaudeRow::Late(LateAppendableRow::AgentMessageSent(payload)) => {
+                (ProseKind::Text, payload)
+            }
+            ClaudeRow::Late(_) | ClaudeRow::AfterRun(_) => return None,
+        };
+        Some((
+            Self {
+                kind,
+                payload: payload.clone(),
+            },
+            text.as_str(),
+        ))
     }
 }
 
@@ -646,11 +634,8 @@ fn read_block_index(value: &Value) -> Option<u64> {
 // A prose row with its block moved past `offset` earlier blocks and named under response
 // `attempt`; any other row as it is.
 fn stamp_block(mut row: ClaudeMessageRow, offset: u64, attempt: u64) -> ClaudeMessageRow {
-    if let ClaudeMessageRowKind::Thinking { payload, .. }
-    | ClaudeMessageRowKind::Session {
-        row: LateAppendableRow::AgentMessageSent(payload),
-        ..
-    } = &mut row.row
+    if let ClaudeRow::Thinking(payload)
+    | ClaudeRow::Late(LateAppendableRow::AgentMessageSent(payload)) = &mut row.row
     {
         payload.provider_block = payload
             .provider_block

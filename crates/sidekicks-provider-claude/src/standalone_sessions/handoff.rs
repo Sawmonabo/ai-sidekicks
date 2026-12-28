@@ -126,7 +126,11 @@ impl TerminalHandoff for ClaudeDriver {
             )?;
             let state = read_resume_state(&environment, guest.as_deref(), native)
                 .await
-                .map_err(|_| missing())?;
+                .map_err(|error| {
+                    // A transcript read can carry private text. Retain only the I/O category.
+                    tracing::debug!(kind = ?error.kind(), "Could not read Claude resume state");
+                    missing()
+                })?;
             if !state.has_turns {
                 return Err(missing());
             }

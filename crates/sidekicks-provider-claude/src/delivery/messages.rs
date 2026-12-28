@@ -37,6 +37,7 @@ use crate::DESCRIPTOR;
 use crate::delivery::file_tool_writes::{ClaudeFileTool, ClaudeFileToolWrites};
 use crate::delivery::mcp_tasks::ClaudeHeldCalls;
 use crate::delivery::peer_arrival::{ClaudeMessageOrigin, read_boxed_origin};
+use crate::delivery::run_readings::ClaudeRow;
 use crate::delivery::tool_call_action::ClaudeToolHeading;
 use crate::delivery::turn_readings::ClaudeTaskTool;
 use crate::run::routes::ClaudeBoundRun;
@@ -225,27 +226,10 @@ pub(crate) struct ClaudeMessageRow {
     pub(crate) tool_call_id: Option<ReorderItemId>,
     /// Where the row stands in its call's pair.
     pub(crate) pairing_role: ReorderPairingRole,
-    /// The row and its stored body.
-    pub(crate) row: ClaudeMessageRowKind,
-}
-
-/// A message frame's row: a thinking summary, which takes its own drop-when-full append, or a
-/// row that takes the stamp when late, with its body.
-pub(crate) enum ClaudeMessageRowKind {
-    /// An assistant's thinking summary and its text.
-    Thinking {
-        /// The row's payload, without the stamp.
-        payload: RunAgentOutputPayload,
-        /// The summary.
-        content: String,
-    },
-    /// A message, a tool call or a tool result.
-    Session {
-        /// The row.
-        row: LateAppendableRow,
-        /// Its stored body.
-        body: ClaudeMessageBody,
-    },
+    /// How to append this row.
+    pub(crate) row: ClaudeRow,
+    /// The summary, message text or tool body stored beside the row.
+    pub(crate) body: ClaudeMessageBody,
 }
 
 /// A row's stored body: text, or a file-changing call's whole patch, which the patch read pages.
@@ -295,6 +279,16 @@ pub(crate) struct ClaudeKeptTrace {
 }
 
 impl ClaudeMessageRow {
+    /// A thinking summary or regular message has no tool pairing.
+    pub(super) fn unpaired(row: ClaudeRow, text: String) -> Self {
+        Self {
+            tool_call_id: None,
+            pairing_role: ReorderPairingRole::Unpaired,
+            row,
+            body: ClaudeMessageBody::Text(text),
+        }
+    }
+
     /// The provider operation the row belongs to: its tool call, opened by its invocation.
     pub(crate) fn operation(&self) -> Option<DeliveryOperation<'_>> {
         self.tool_call_id.as_ref().map(|id| DeliveryOperation {
@@ -551,20 +545,22 @@ pub(crate) fn read_claude_assistant_rows(
             && block_type == Some("thinking")
             && let Some(thinking) = block.thinking.as_ref().filter(|text| !text.is_empty())
         {
-            rows.push(unpaired(ClaudeMessageRowKind::Thinking {
-                payload: output_payload(block.index),
-                content: thinking.clone(),
-            }));
+            rows.push(ClaudeMessageRow::unpaired(
+                ClaudeRow::Thinking(output_payload(block.index)),
+                thinking.clone(),
+            ));
             continue;
         }
         if !helper
             && block_type == Some("text")
             && let Some(text) = block.text.as_ref().filter(|text| !text.is_empty())
         {
-            rows.push(unpaired(ClaudeMessageRowKind::Session {
-                row: LateAppendableRow::AgentMessageSent(output_payload(block.index)),
-                body: ClaudeMessageBody::Text(text.clone()),
-            }));
+            rows.push(ClaudeMessageRow::unpaired(
+                ClaudeRow::Late(LateAppendableRow::AgentMessageSent(output_payload(
+                    block.index,
+                ))),
+                text.clone(),
+            ));
             continue;
         }
         if block_type == Some("advisor_tool_result") {
@@ -655,10 +651,8 @@ pub(crate) fn read_claude_assistant_rows(
         rows.push(ClaudeMessageRow {
             tool_call_id: Some(ReorderItemId::new(run_id, call_id)),
             pairing_role: ReorderPairingRole::Initiation,
-            row: ClaudeMessageRowKind::Session {
-                row: LateAppendableRow::AgentToolCallInvoked(activity),
-                body: input,
-            },
+            row: ClaudeRow::Late(LateAppendableRow::AgentToolCallInvoked(activity)),
+            body: input,
         });
     }
     rows
@@ -782,10 +776,8 @@ fn close_claude_tool_call(
     Some(ClaudeMessageRow {
         tool_call_id: Some(ReorderItemId::new(run_id, call_id)),
         pairing_role: ReorderPairingRole::Completion,
-        row: ClaudeMessageRowKind::Session {
-            row,
-            body: closed.body,
-        },
+        row: ClaudeRow::Late(row),
+        body: closed.body,
     })
 }
 
@@ -819,14 +811,6 @@ pub(crate) fn close_opened_call(
             LateAppendableRow::AgentToolCallFailed(activity.into_failed(end_cause))
         }
     })
-}
-
-fn unpaired(row: ClaudeMessageRowKind) -> ClaudeMessageRow {
-    ClaudeMessageRow {
-        tool_call_id: None,
-        pairing_role: ReorderPairingRole::Unpaired,
-        row,
-    }
 }
 
 // A provider's id or name as a row's field; one the field cannot hold reads as absent.

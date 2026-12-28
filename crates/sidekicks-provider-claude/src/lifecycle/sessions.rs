@@ -185,7 +185,7 @@ impl ClaudeDriver {
         &self,
         answer: ClaudeResumeAnswer,
     ) -> Result<DriverResumeResult, DriverError> {
-        use crate::session::establishment::resume::ClaudeHeldResume;
+        use crate::session::establishment::resume::{ClaudeHeldResume, ClaudeUnansweredResume};
         let mut result = answer.result;
         let (input, pending) = match answer.live_turn_to_continue {
             Some(ClaudeHeldResume::Live(input)) => (Some(input), None),
@@ -196,7 +196,11 @@ impl ClaudeDriver {
             let session_id = turn.live.session_id;
             let receipt = match self.parts()?.run_controls.continue_held_lead(turn).await {
                 Ok(receipt) => receipt,
-                Err(error) if pending.as_ref().is_some_and(|owner| owner.is_live()) => {
+                Err(error)
+                    if pending
+                        .as_ref()
+                        .is_some_and(ClaudeUnansweredResume::is_live) =>
+                {
                     record_unheard_claude_failure(
                         DriverDiagnosticKind::ProcessReportFailed,
                         session_id,

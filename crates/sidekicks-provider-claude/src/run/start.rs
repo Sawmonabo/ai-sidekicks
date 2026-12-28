@@ -39,7 +39,7 @@ use crate::attachments::{ClaudeAttachmentError, compose_claude_attachment_blocks
 use crate::delivery::stream::ClaudeSessionStreams;
 use crate::handshake_register::ClaudeHandshakeRegister;
 use crate::intervention::{interrupt_claude_turn, no_live_run};
-use crate::output_speed::apply_turn_speed;
+use crate::output_speed::{apply_turn_speed, report_speed_cleanup};
 use crate::run::prompts::ClaudeSentPrompts;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoute, ClaudeRunRoutes, ClaudeTurnOpener};
 use crate::session::controls::claude_full_model_id;
@@ -655,7 +655,7 @@ impl ClaudeRunStart {
         }
         let restore = async || {
             if let Some(stream) = &stream {
-                let _ = stream.restore_turn_speed(live, run_id).await;
+                report_speed_cleanup(session_id, stream.restore_turn_speed(live, run_id).await);
             }
         };
         if !self.is_live(live) {
@@ -705,7 +705,7 @@ impl ClaudeRunStart {
         let frame_delivery = delivery.clone();
         let target = match source {
             OpeningSource::Narration(target, _) => Some(target),
-            _ => None,
+            OpeningSource::Message(..) | OpeningSource::Daemon(..) => None,
         };
         let approval = target.as_ref().and_then(|target| target.approval.clone());
         let start = self.clone();

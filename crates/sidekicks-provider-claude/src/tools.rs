@@ -15,7 +15,7 @@ use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpSe
 use sidekicks_contracts::provider::driver::tools::{
     IdempotencyClass, ProviderToolMetadata, SessionCallbackTool,
 };
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_provider::driver::agent_run::AgentSettings;
 use sidekicks_provider::driver::callback_tool::SessionCallbacks;
 use sidekicks_provider::driver::mcp_server::status::{
@@ -153,8 +153,7 @@ impl ClaudeSpawnBoundLegs {
         self.on_callback_tool_call
             .as_ref()
             .and(self.callback_tools.as_ref())
-            .map(SessionCallbacks::allowed)
-            .unwrap_or_default()
+            .map_or_default(SessionCallbacks::allowed)
     }
 }
 
@@ -316,7 +315,7 @@ impl<'a> BridgeTools<'a> {
             .into_iter()
             .chain(role)
             .flat_map(|access| access.disallowed_tools.iter().flatten())
-            .map(|rule| rule.as_str())
+            .map(BoundedText::as_str)
     }
 
     /// A scoped native exclusion cannot become an unrestricted effect on a

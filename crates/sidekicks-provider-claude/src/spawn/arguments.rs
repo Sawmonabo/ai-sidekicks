@@ -8,6 +8,8 @@
 use std::path::Path;
 
 use serde_json::{Map, Value};
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_provider::driver::agent_run::AgentSettings;
 use sidekicks_provider::driver::session_control::{RequestedEffort, SubagentPolicy};
 
@@ -224,7 +226,7 @@ pub(crate) fn compose_claude_arguments(
             // yet display. They never become a server grant by elimination.
             let names = tools
                 .iter()
-                .map(|tool| tool.as_str())
+                .map(FreeFormText::as_str)
                 .filter(|name| {
                     !name.starts_with(sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX)
                 })
@@ -259,7 +261,7 @@ pub(crate) fn compose_claude_arguments(
         arguments.extend(
             ["--await-initialize", "--initialize-fields=disallowedTools"].map(str::to_owned),
         );
-        disallowed_tools.extend(rules.iter().map(|rule| rule.as_str()));
+        disallowed_tools.extend(rules.iter().map(BoundedText::as_str));
         Some(disallowed_tools.into_iter().map(str::to_owned).collect())
     } else {
         if !disallowed_tools.is_empty() {
@@ -274,7 +276,7 @@ pub(crate) fn compose_claude_arguments(
     let max_turns =
         crate::run::helpers::TurnLimit::of(request.agent.and_then(|agent| agent.turn_cap), native)
             .native
-            .map(|limit| limit.get());
+            .map(SafeInt::get);
     if let Some(bound) = backstop.into_iter().chain(max_turns).min() {
         arguments.push("--max-turns".to_owned());
         arguments.push(bound.to_string());

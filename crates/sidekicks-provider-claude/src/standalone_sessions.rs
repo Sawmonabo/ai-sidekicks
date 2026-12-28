@@ -275,7 +275,9 @@ async fn run_claude_agents(
             ClaudeRegistryHome::Distribution { guest, .. } => {
                 (PathRules::Posix, guest.environment.as_slice())
             }
-            _ => (PathRules::NATIVE, &*native),
+            ClaudeRegistryHome::Person(_) | ClaudeRegistryHome::Account(_) => {
+                (PathRules::NATIVE, &*native)
+            }
         };
         if rules.environment_value(login, off_switch).is_none() {
             remove_environment_names(&mut environment, &[off_switch], rules);

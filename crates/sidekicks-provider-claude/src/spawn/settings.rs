@@ -390,6 +390,10 @@ impl fmt::Debug for ClaudeSpawnSettings {
             .field("language", &self.language)
             .field("output_style", &self.output_style)
             .field("auto_memory_enabled", &self.auto_memory_enabled)
+            .field(
+                "has_auto_memory_directory",
+                &self.auto_memory_directory.is_some(),
+            )
             .field("has_agent_hooks", &self.hooks.is_some())
             .field("disable_all_hooks", &self.disable_all_hooks)
             .field("env", &self.env.keys().collect::<Vec<_>>())

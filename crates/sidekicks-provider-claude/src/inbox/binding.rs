@@ -94,11 +94,11 @@ impl Binding {
             let result = status
                 .wait_for(|status| !matches!(status, Status::Opening))
                 .await
-                .map_err(|_| io::ErrorKind::NotConnected)?
+                .map_err(|error| io::Error::new(io::ErrorKind::NotConnected, error))?
                 .clone();
-            if status.has_changed().is_err() {
-                return Err(io::ErrorKind::NotConnected.into());
-            }
+            status
+                .has_changed()
+                .map_err(|error| io::Error::new(io::ErrorKind::NotConnected, error))?;
             match result {
                 Status::Listening(address) => Ok(address),
                 Status::Unavailable(error) => Err(io::Error::new(error.kind(), error)),
@@ -130,7 +130,7 @@ impl Binding {
                 loop {
                     match &*daemon.borrow_and_update() {
                         Status::Listening(_) => break,
-                        status => {
+                        status @ (Status::Opening | Status::Unavailable(_)) => {
                             report.set(status.clone());
                         }
                     }

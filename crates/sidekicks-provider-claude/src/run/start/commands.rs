@@ -100,7 +100,7 @@ impl ClaudeCommandCheck {
                 run_id: None,
             }
             .into()),
-            _ => Err(reset_refusal().into()),
+            Self::Ordinary | Self::Reset | Self::CustomNew => Err(reset_refusal().into()),
         }
     }
 

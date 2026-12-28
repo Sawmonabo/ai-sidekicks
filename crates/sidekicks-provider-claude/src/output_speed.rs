@@ -9,6 +9,7 @@ use std::sync::Arc;
 use serde_json::json;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
 use sidekicks_provider::driver::diagnostics::{
@@ -70,7 +71,7 @@ pub(crate) async fn apply_turn_speed(
     let single = params.and_then(|params| params.output_speed_for_turn.as_ref());
     let requested = single
         .or_else(|| params.and_then(|params| params.output_speed.as_ref()))
-        .map(|level| level.as_str())
+        .map(FreeFormText::as_str)
         .or(persistent.as_deref())
         .map(|level| resolve_claude_output_speed(&live.initialize, &model, level));
     if let Some(level) = single
@@ -100,7 +101,7 @@ pub(crate) async fn apply_turn_speed(
         Err(ClaudeSessionError::ControlRequestRefused { .. }) => return Ok(()),
         Err(error) => {
             if temporary.is_some() {
-                let _ = restore_output_speed(live).await;
+                report_speed_cleanup(live.session_id, restore_output_speed(live).await);
             }
             return Err(error.into());
         }
@@ -121,14 +122,26 @@ pub(crate) async fn restore_output_speed(
     if let Err(error) =
         apply_claude_output_speed(&*live.channel, live.session_id, prior.as_deref()).await
     {
-        tracing::warn!(
-            error = &error as &(dyn std::error::Error + 'static),
-            "Claude could not restore the prior output speed"
-        );
         live.channel.terminate().await;
         return Err(error);
     }
     Ok(())
+}
+
+/// Cleanup cannot replace the original failure or undo a completed turn. Keep the
+/// reason for a failed restore without publishing the provider's reply.
+pub(crate) fn report_speed_cleanup(session_id: SessionId, result: Result<(), ClaudeSessionError>) {
+    let Err(error) = result else { return };
+    let reason = match error {
+        ClaudeSessionError::Unavailable { .. } => "session unavailable",
+        ClaudeSessionError::InputUnwritable(_) => "input unavailable",
+        ClaudeSessionError::Unanswered { .. } => "request unanswered",
+        ClaudeSessionError::ControlRequestRefused { .. } => "request refused",
+        ClaudeSessionError::SandboxUnavailable { .. } => "sandbox unavailable",
+        ClaudeSessionError::ModelNotOffered { .. } => "model unavailable",
+        ClaudeSessionError::SessionAlreadyLive { .. } => "session already live",
+    };
+    tracing::warn!(%session_id, reason, "Claude could not restore the prior output speed");
 }
 
 impl ClaudeRunStart {
