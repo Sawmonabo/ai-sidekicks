@@ -20,13 +20,13 @@ use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
 use super::{
     AppendCancellation, ArtifactIngestWriteRequest, CHUNK, CancellationToken, Delivery, Endpoint,
-    FilesystemPath, NonEmptyText, PeerFile, PeerFileWrite, RemoteGrant, SessionId,
+    FilesystemPath, NonEmptyText, PeerFile, PeerFileWrite, RemoteGrant, RemovalRoot, SessionId,
     SessionMessageService, SessionSendError, TemporaryName, TemporaryUploads, Uploads,
     first_unreadable, internal, new_key, outbox_path, require_authorization,
 };
 use crate::remote::relay::client::RemoteClient;
 
-use super::outbox::{PENDING, open_payload, publish};
+use super::outbox::open_payload;
 
 /// Before the receipt commits, a failed submission drops every snapshot together.
 pub(in super::super) struct OutgoingFiles {
@@ -118,16 +118,24 @@ impl SessionMessageService {
                 .file_name()
                 .ok_or(SessionSendError::Denied)?;
             let name = normalize_file_name(&leaf.to_string_lossy().replace(':', "_"));
-            let mut uploads = Uploads::new(
-                self.paths.1.clone(),
-                outbox_path(&self.paths.1, owner, &key),
-            )
-            .await?;
+            // The session shares one durable outbox. Until reservation the only
+            // per-send entry is a managed spool covered by abandoned-upload recovery.
+            let data = self.paths.1.clone();
+            let (tree, folder, mut uploads) = tokio::task::spawn_blocking(move || {
+                let tree =
+                    RemovalRoot::open(&data)?.ensure_private_folder(&outbox_path(&data, owner))?;
+                let writer = TemporaryUploads::from_tree(tree.clone())?;
+                let folder = tree.run_identity()?;
+                Ok::<_, io::Error>((tree, folder, Uploads { writer }))
+            })
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
             let mut progress = uploads
                 .start(
                     &self.pipeline,
                     key.clone(),
-                    TemporaryName::Fixed(PENDING),
+                    TemporaryName::Snapshot,
                     name.as_str(),
                     size.get(),
                 )
@@ -135,11 +143,6 @@ impl SessionMessageService {
             let entry = uploads
                 .writer
                 .writer_identity(progress.ingest_id.as_str())
-                .map_err(internal)?;
-            let tree = uploads.folder.selection().clone();
-            let folder = tokio::task::spawn_blocking(move || tree.run_identity())
-                .await
-                .map_err(internal)?
                 .map_err(internal)?;
             let snapshot = Snapshot {
                 key: key.clone(),
@@ -153,12 +156,6 @@ impl SessionMessageService {
             staged.pending.push(key.clone());
             self.write_private(vec![snapshot.reserve().map_err(internal)?])
                 .await?;
-            // From here even a dropped admission must reconcile the journal.
-            let tree = uploads
-                .folder
-                .tree
-                .take()
-                .expect("the outbox holds its private folder");
             while progress.received_bytes < size {
                 require_authorization(Some(cancel))?;
                 let part = read_part(
@@ -182,10 +179,13 @@ impl SessionMessageService {
             let selected = uploads.finish(&progress, cancel).await?;
             let content_hash =
                 NonEmptyText::new(selected.hash().as_str().to_owned()).expect("a digest has text");
+            let slot = key.clone();
             let facts =
-                TemporaryUploads::after_writer(selected.path(), move || publish(&tree, &selected))
-                    .await
-                    .map_err(internal)?;
+                TemporaryUploads::with_snapshot(tree.path().join(slot.as_str()), move || {
+                    selected.publish_snapshot(&tree, &slot)
+                })
+                .await
+                .map_err(internal)?;
             staged
                 .publication
                 .push(snapshot.publish(facts).map_err(internal)?);

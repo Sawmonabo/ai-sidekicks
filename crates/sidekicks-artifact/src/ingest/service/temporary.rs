@@ -18,7 +18,7 @@ use sidekicks_platforms::{
     EntryIdentity, FileFacts, HeldFolder, file_facts_of, open_file_identity,
 };
 use sidekicks_provider::driver::attachments::ResolvedAttachment;
-use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
+use sidekicks_store::data_folder::removal::{RemovalRoot, RunFolderIdentity, StoredTree};
 
 use super::{MAX_INGEST_STREAM_LIFETIME, StreamProgress, ingest_id_text, write_chunk};
 use crate::id::mint_artifact_id;
@@ -38,18 +38,24 @@ struct File {
 }
 
 enum State {
-    Writing(Box<StreamProgress>, StoredTree),
+    Writing(Box<StreamProgress>, Directory),
     Dropped,
     Complete(ArtifactId, SelectedAttachment),
 }
 
+enum Directory {
+    Batch,
+    Child(StoredTree),
+    Spool(StoredTree),
+}
+
 /// Where to publish a temporary selection inside its owner's private folder.
 #[derive(Clone, Copy)]
-pub enum TemporaryName<'a> {
+pub enum TemporaryName {
     /// The opaque stream id, independent of the chooser's display name.
     Stream,
-    /// A private snapshot with one fixed leaf.
-    Fixed(&'a str),
+    /// A managed spool until the outbox accepts the verified snapshot.
+    Snapshot,
     /// Preserve a received basename, including duplicates, in its own child.
     NamedChild,
 }
@@ -95,7 +101,7 @@ impl TemporaryUploads {
     pub async fn start(
         &mut self,
         pipeline: &ArtifactPipeline,
-        destination: TemporaryName<'_>,
+        destination: TemporaryName,
         key: ClientUuid,
         name: &str,
         declared: u64,
@@ -117,34 +123,39 @@ impl TemporaryUploads {
             .await?;
         upload.set_remaining_bytes(declared);
         let id = mint_uuid_v7().to_string();
-        let leaf: &str = match destination {
-            TemporaryName::Stream => &id,
-            TemporaryName::Fixed(leaf) => leaf,
-            TemporaryName::NamedChild => name,
+        let leaf = if matches!(destination, TemporaryName::NamedChild) {
+            name
+        } else {
+            &id
         };
         if leaf.contains(':') || Path::new(leaf).file_name() != Some(std::ffi::OsStr::new(leaf)) {
             return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
         }
         let leaf = PathBuf::from(leaf);
         let folder = self.folder.clone();
-        let child =
-            matches!(destination, TemporaryName::NamedChild).then(|| PathBuf::from(id.as_str()));
+        let child = PathBuf::from(id.as_str());
+        let pending = if matches!(destination, TemporaryName::Snapshot) {
+            Some((
+                pipeline.admission.begin_spool()?,
+                pipeline.admission.spool.clone(),
+            ))
+        } else {
+            None
+        };
         let (spool, writer, directory, entry) = tokio::task::spawn_blocking(move || {
-            let folder = if let Some(child) = child {
-                let held = folder
-                    .held()?
-                    .create_held_private_child(folder.path(), child.as_os_str())?;
-                let selected = folder.descendant(&folder.path().join(child))?;
-                if held.identity()? != selected.held()?.identity()? {
-                    return Err(changed_payload());
-                }
-                selected
+            let ((spool, writer), directory) = if let Some((pending, spools)) = pending {
+                (Spool::create(pending)?, Directory::Spool(spools))
+            } else if matches!(destination, TemporaryName::NamedChild) {
+                let selected = folder.create_private_child(child.as_os_str())?;
+                (
+                    Spool::temporary(selected.clone(), leaf)?,
+                    Directory::Child(selected),
+                )
             } else {
-                folder
+                (Spool::temporary(folder, leaf)?, Directory::Batch)
             };
-            let (spool, writer) = Spool::temporary(folder.clone(), leaf)?;
             let entry = open_file_identity(&writer)?;
-            Ok((spool, writer, folder, entry))
+            Ok::<_, io::Error>((spool, writer, directory, entry))
         })
         .await??;
         self.starts.insert(key, id.clone());
@@ -180,10 +191,10 @@ impl TemporaryUploads {
         Ok(*entry)
     }
 
-    /// Publish or inspect an abandoned upload only after its last writer has
-    /// closed. The blocking task retains the selection even on cancellation.
+    /// Serialize publication and retirement at the durable snapshot name.
+    /// The blocking task retains the selection even on cancellation.
     /// Returns the file operation's result or an interrupted task error.
-    pub async fn after_writer<T: Send + 'static>(
+    pub async fn with_snapshot<T: Send + 'static>(
         path: PathBuf,
         operation: impl FnOnce() -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
@@ -257,6 +268,7 @@ impl TemporaryUploads {
     /// retains its shared directory handle without a reader per completed file.
     /// Fail on an incomplete or replaced upload or a failed disk operation.
     pub async fn complete(&mut self, id: &str) -> Result<ArtifactId, ArtifactError> {
+        let batch = self.folder.clone();
         let file = self.stream(id)?;
         match &file.state {
             State::Complete(artifact, _) => return Ok(*artifact),
@@ -278,12 +290,19 @@ impl TemporaryUploads {
             let reader = progress.spool.read(size)?;
             let facts = file_facts_of(&reader)?;
             let path = progress.spool.path().to_owned();
-            directory.verify()?;
+            let (folder, child, spool) = match directory {
+                Directory::Batch => (batch, None, None),
+                Directory::Child(child) => (batch, Some(child.run_identity()?), None),
+                Directory::Spool(folder) => (folder, None, Some(progress.spool)),
+            };
+            folder.verify()?;
             let hash = ContentHash::of_sha256(&progress.content_hash.finalize());
             Ok::<_, io::Error>((
                 hash,
                 TemporaryFile {
-                    folder: directory,
+                    folder,
+                    child,
+                    spool,
                     path,
                     facts,
                 },
@@ -332,8 +351,24 @@ enum Source {
 
 struct TemporaryFile {
     folder: StoredTree,
+    child: Option<RunFolderIdentity>,
+    spool: Option<Arc<Spool>>,
     path: PathBuf,
     facts: FileFacts,
+}
+
+impl TemporaryFile {
+    // A completed batch shares just its root handles. Reopen a named child's
+    // exact generation for the duration of a read or a flush.
+    fn directory(&self) -> io::Result<StoredTree> {
+        let Some(identity) = &self.child else {
+            return Ok(self.folder.clone());
+        };
+        let path = self.path.parent().ok_or_else(changed_payload)?;
+        let child = self.folder.descendant(path)?;
+        child.require_recorded_tree(identity)?;
+        Ok(child)
+    }
 }
 
 impl ArtifactPipeline {
@@ -373,13 +408,56 @@ impl SelectedAttachment {
         self.size
     }
 
+    /// Move a completed managed spool to its journaled outbox slot. Refuse a
+    /// changed selection or occupied slot. Flush both sides of the rename.
+    pub fn publish_snapshot(&self, tree: &StoredTree, key: &ClientUuid) -> io::Result<FileFacts> {
+        let Source::Temporary(selected) = &self.source else {
+            return Err(changed_payload());
+        };
+        let spool = selected.spool.as_ref().ok_or_else(changed_payload)?;
+        let source = &selected.folder;
+        let name = selected.path.file_name().ok_or_else(changed_payload)?;
+        let target = Path::new(key.as_str());
+        let input = self.open()?;
+        source.held()?.move_regular_file_while(
+            source.path(),
+            Path::new(name),
+            &input,
+            tree.held()?,
+            &tree.path().join(target),
+            || {
+                tree.verify()?;
+                self.open()?;
+                Ok(())
+            },
+        )?;
+        spool.keep();
+        tree.held()?
+            .flush_regular_file(tree.path(), target, selected.facts.identity)?;
+        tree.flush_ancestry()?;
+        source.flush_ancestry()?;
+        let (_, published) = tree
+            .held()?
+            .open_isolated_file(tree.path(), target)?
+            .ok_or_else(changed_payload)?;
+        if published
+            != (FileFacts {
+                changed: published.changed,
+                ..selected.facts
+            })
+        {
+            return Err(changed_payload());
+        }
+        Ok(published)
+    }
+
     /// Flush the exact verified file, its own directory and each directory
-    /// naming it. A named-child upload retains the child, not just its batch.
+    /// naming it. A named child must match the one selected by the writer.
     pub fn flush_temporary(&self, verified: &std::fs::File) -> io::Result<()> {
         let Source::Temporary(selected) = &self.source else {
             return Err(changed_payload());
         };
-        let folder = &selected.folder;
+        let folder = selected.directory()?;
         let name = selected.path.file_name().ok_or_else(changed_payload)?;
         if file_facts_of(verified)? != selected.facts {
             return Err(changed_payload());
@@ -400,12 +478,13 @@ impl SelectedAttachment {
         match &self.source {
             Source::Temporary(selected) => {
                 let name = selected.path.file_name().ok_or_else(changed_payload)?;
-                let parent = selected.folder.path();
-                let held = selected.folder.held()?;
+                let folder = selected.directory()?;
+                let parent = folder.path();
+                let held = folder.held()?;
                 let (file, facts) = held
                     .open_isolated_file(parent, Path::new(name))?
                     .ok_or_else(changed_payload)?;
-                selected.folder.verify()?;
+                folder.verify()?;
                 if facts != selected.facts || facts.size != self.size {
                     return Err(changed_payload());
                 }

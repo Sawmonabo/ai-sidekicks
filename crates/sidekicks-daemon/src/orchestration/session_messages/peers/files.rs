@@ -45,14 +45,11 @@ fn new_key() -> ClientUuid {
     ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted UUID is a client UUID")
 }
 
-fn outbox_path(data: &Path, owner: SessionId, key: &ClientUuid) -> PathBuf {
-    session_storage_folder(data, &owner)
-        .join("peer-outbox")
-        .join(key.as_str())
+fn outbox_path(data: &Path, owner: SessionId) -> PathBuf {
+    session_storage_folder(data, &owner).join("peer-outbox")
 }
 
-// Hold one private folder per incoming message or outgoing snapshot so cleanup
-// cannot remove a replacement, even during session purge.
+// Hold one private folder per incoming message through handoff.
 struct Folder {
     tree: Option<StoredTree>,
 }
@@ -110,18 +107,16 @@ impl Drop for Folder {
 // checksum. Create the exclusive leaf in the private folder once, before any
 // bytes are written. The delivery alone publishes it after verification.
 struct Uploads {
-    // Close any in-progress upload before scheduling its folder's removal.
     writer: TemporaryUploads,
-    folder: Folder,
 }
 
 impl Uploads {
-    async fn new(data: PathBuf, path: PathBuf) -> Result<Self, SessionSendError> {
+    async fn incoming(data: PathBuf, path: PathBuf) -> Result<(Self, Folder), SessionSendError> {
         tokio::task::spawn_blocking(move || {
             let folder = Folder::create(&data, path)?;
             let tree = folder.selection();
             let writer = TemporaryUploads::from_tree(tree.clone())?;
-            Ok::<_, io::Error>(Self { folder, writer })
+            Ok::<_, io::Error>((Self { writer }, folder))
         })
         .await
         .map_err(internal)?
@@ -132,7 +127,7 @@ impl Uploads {
         &mut self,
         pipeline: &ArtifactPipeline,
         key: ClientUuid,
-        destination: TemporaryName<'_>,
+        destination: TemporaryName,
         name: &str,
         size: u64,
     ) -> Result<ArtifactIngestWriteResponse, SessionSendError> {

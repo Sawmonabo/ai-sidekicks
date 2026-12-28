@@ -37,7 +37,9 @@ struct Batch {
     route: PeerRoute,
     deadline: Instant,
     descriptor_bytes: usize,
+    // Close in-progress writers before scheduling the batch's removal.
     uploads: Uploads,
+    folder: Folder,
     files: HashMap<ClientUuid, Part>,
 }
 
@@ -55,7 +57,7 @@ impl Incoming {
         if let Err(error) = tokio::task::spawn_blocking(move || {
             for batch in records.into_values() {
                 drop(batch.uploads.writer);
-                batch.uploads.folder.erase();
+                batch.folder.erase();
             }
         })
         .await
@@ -189,12 +191,14 @@ impl SessionMessageService {
                 let path = session_storage_folder(&self.paths.1, &owner)
                     .join("peer-inbox")
                     .join(new_key().as_str());
+                let (uploads, folder) = Uploads::incoming(self.paths.1.clone(), path).await?;
                 Batch {
                     endpoint: endpoint.clone(),
                     route,
                     deadline: Instant::now() + TemporaryUploads::LIFETIME,
                     descriptor_bytes: 0,
-                    uploads: Uploads::new(self.paths.1.clone(), path).await?,
+                    uploads,
+                    folder,
                     files: HashMap::new(),
                 }
             }
@@ -296,7 +300,7 @@ impl SessionMessageService {
                 .await?;
         }
         require_authorization(Some(cancel))?;
-        accepted.folder = Some(batch.uploads.folder);
+        accepted.folder = Some(batch.folder);
         Ok(accepted)
     }
 }
