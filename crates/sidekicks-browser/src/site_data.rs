@@ -834,7 +834,7 @@ impl<L: PageLink + 'static> Browser<L> {
             }
         }
         Ok(PreviewPageCloseResponse {
-            closed: BoolLiteral::default(),
+            closed: BoolLiteral,
         })
     }
 

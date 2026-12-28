@@ -190,7 +190,7 @@ impl<L: PageLink + 'static> Browser<L> {
                         .edit(page, &call.message_id, &call.edit, &watching, &cancel)
                         .await?;
                     return Ok(PreviewMenuEditResponse {
-                        applied: BoolLiteral::default(),
+                        applied: BoolLiteral,
                     });
                 }
                 self.inner
