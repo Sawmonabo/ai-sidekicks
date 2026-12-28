@@ -53,6 +53,7 @@ use crate::service::supervisor::transition::state::SupervisorState;
 use crate::service::supervisor::transition::{CodexServiceAvailability, Supervision};
 use crate::service::switching::CodexSwitchingAccount;
 use crate::service::threads::{CODEX_HELD_FRAME_MAX_BYTES, CodexServiceThreads, ThreadClaim};
+use crate::service::trust::HookCache;
 use crate::session::conversation_release::CodexConversationRelease;
 use crate::session::errors::{CODEX_DRAINING_REASON, CODEX_INVALID_REQUEST_CODE, CodexError};
 use crate::session::inbound::{CodexNotification, CodexSessionInbound, CodexSessionInboundSender};
@@ -254,7 +255,7 @@ pub(crate) struct CodexService {
     // Codex's native command the last start launched or, for a service only joined, resolved.
     native_command: Mutex<Option<CodexNativeCommand>>,
     /// Provider-reported hook identities, shared only within this service's launch.
-    pub(super) hook_identities: crate::service::trust::HookCache,
+    pub(super) hook_identities: HookCache,
     // An off switch may join a retained process solely to wait for its work to end.
     terminal_access: Mutex<launch::TerminalAccess>,
     // Whether the home's link was moved onto this service's own socket and it still holds it.
@@ -280,9 +281,8 @@ impl CodexServiceSocket {
 }
 
 impl CodexService {
-    /// A stopped service of `kind` on `home` listening on `socket`, started with `config_overrides`
-    /// after the driver's own switches; its runner runs until the service is let go of. Must be
-    /// called within the daemon's runtime.
+    /// Create a stopped service in the daemon's runtime. Overrides follow the driver's
+    /// switches at launch. The runner lives until the service is dropped.
     pub(crate) fn new(
         home: CodexServiceHome,
         socket: CodexServiceSocket,
@@ -315,7 +315,7 @@ impl CodexService {
             owned_record: Mutex::default(),
             lasting_log_file: Mutex::default(),
             native_command: Mutex::default(),
-            hook_identities: Default::default(),
+            hook_identities: HookCache::default(),
             terminal_access: Mutex::default(),
             holds_home_link: AtomicBool::new(false),
             routed_dial: AtomicU64::new(0),
@@ -429,10 +429,8 @@ impl CodexService {
         self.lock_routing().attached()
     }
 
-    /// Starts the service, or joins it, waiting at most `bound`; callers meanwhile share the
-    /// start, and a restart or redial under way is waited for. Fails with `CodexError::Transport`
-    /// while the service is down after a crash loop or shut down, while it is still reconnecting
-    /// at the bound, and with the start's failure as its cause.
+    /// Start or join the service within `bound`, sharing any pending start, restart or redial.
+    /// Return `CodexError::Transport` on a crash loop, shutdown, timeout or failed start.
     pub(crate) async fn ensure_started(&self, bound: Duration) -> Result<(), CodexError> {
         self.start_on(bound, None).await
     }
@@ -651,13 +649,16 @@ impl CodexService {
             SupervisorState::Starting { launch, .. }
             | SupervisorState::Up { launch, .. }
             | SupervisorState::Reconnecting { launch, .. } => Some(*launch),
-            _ => None,
+            SupervisorState::Stopped
+            | SupervisorState::Restarting { .. }
+            | SupervisorState::CrashLoop
+            | SupervisorState::Stopping { .. }
+            | SupervisorState::ShutDown => None,
         }
     }
 
-    /// Restart a crash loop or start or join an ordinary service within the same bound.
-    /// Only a new publication can answer a restart. Keep this subscription through
-    /// startup so even a quick return to a crash loop retains that attempt's failure.
+    /// Restart after a crash loop or join a start within `bound`. Wait for a new publication
+    /// to catch the attempt's failure even if the service quickly returns to a crash loop.
     pub(crate) async fn restart_after_crash_loop(&self, bound: Duration) -> Result<(), CodexError> {
         let mut availability = self.availability.subscribe();
         let current = availability.borrow_and_update().clone();
@@ -669,17 +670,15 @@ impl CodexService {
         self.wait_for_start(availability, bound, None).await
     }
 
-    /// A start on the program as it is now: an account service stops and starts, a terminal
-    /// service hands its planned restart to the session's recovery, a joined one is redialed.
+    /// Restart an account service, hand terminal recovery to its session or redial a joined one.
     pub(crate) fn request_planned_restart(&self) {
         if let Some(launch) = self.current_launch() {
             self.send_input(RunnerInput::event(SupervisorEvent::PlannedRestart).for_launch(launch));
         }
     }
 
-    /// Restarts an account's service on the program as it is now, or dials a joined one again, and
-    /// answers once it is up again, the start bounded as [`Self::ensure_started`] bounds it. Fails
-    /// as that start fails.
+    /// Restart an account service or redial a joined one. Wait for the new connection
+    /// with the same deadline and failures as [`Self::ensure_started`].
     pub(crate) async fn restart_planned(&self) -> Result<(), CodexError> {
         let mut availability = self.availability.subscribe();
         let bound = self.dependencies.startup_timeout;
@@ -694,7 +693,9 @@ impl CodexService {
                 connection = self.connection()?;
                 RestartAfter::Dial(&connection)
             }
-            _ => return self.ensure_started(bound).await,
+            CodexServiceKind::Transient | CodexServiceKind::Terminal | CodexServiceKind::Joined => {
+                return self.ensure_started(bound).await;
+            }
         };
         if self.current_launch() != Some(launch) {
             return self.ensure_started(bound).await;
@@ -769,7 +770,7 @@ impl CodexService {
     }
 
     /// Records a conversation as a session's and delivers the frames held for it, in order.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn register_thread(&self, thread_id: String, session_id: SessionId) {
         self.register_routed_thread(&mut self.lock_routing(), thread_id, session_id);
     }
