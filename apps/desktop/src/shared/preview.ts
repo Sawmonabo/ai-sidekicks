@@ -1,3 +1,4 @@
+import type { PreviewMarkSnapshotResponse } from "@ai-sidekicks/contracts/preview/methods";
 import type { ChordPress } from "./chord.js";
 
 /** One visible console pane and its current native page. Ids are owned by different layers. */
@@ -56,6 +57,8 @@ export interface PreviewPaneAction extends PreviewPlacement {
 
 /** The two frozen images stay separate. The tools picture is never a marks attachment. */
 export interface PreviewPicture {
+  /** Only a picture frozen for marks has a matching set of hit targets. */
+  readonly snapshot?: PreviewMarkSnapshotResponse;
   readonly image: Uint8Array;
   readonly width: number;
   readonly height: number;

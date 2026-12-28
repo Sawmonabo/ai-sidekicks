@@ -42,14 +42,49 @@ pub struct PreviewRect {
     pub height: NonNegativeNumber,
 }
 
-/// The page snapshot `preview.mark.snapshot` took, which the daemon holds, one per page, until the
-/// send that names it.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
+/// The document the desktop captured, or the view the remote picture came from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
 )]
+pub enum PreviewMarkSource {
+    /// The main frame's committed Chromium loader, read before capturing the page.
+    Desktop {
+        /// Changes even for a reload at the same address.
+        loader_id: BoundedText<1, 256>,
+    },
+    /// A frame already drawn by the device.
+    Screencast {
+        /// The frame's document and viewport generation.
+        view_generation: SafeInt<0>,
+    },
+}
+
+/// Read hit targets only for the document and viewport the picture shows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewMarkSnapshotRequest {
+    /// The session.
+    pub session_id: SessionId,
+    /// The page.
+    pub page_id: PreviewPageId,
+    /// Identifies the captured view on that page.
+    pub source: PreviewMarkSource,
+    /// Scroll origin and visible size in page CSS pixels.
+    pub viewport: PreviewRect,
+}
+
+/// The picture's committed address and the hit targets held for edits and send.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PreviewMarkSnapshotResponse {
+    /// The address at capture, including any committed redirect.
+    pub address: PreviewAddress,
     /// The snapshot's generation, which the send of the marks drawn on the frozen picture names.
     pub snapshot_generation: SafeInt<0>,
 }

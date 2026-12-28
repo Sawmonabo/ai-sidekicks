@@ -3,6 +3,7 @@ import {
   PREVIEW_MARK_SNAPSHOT_NOT_HELD_CODE,
   type PreviewPage,
   type PreviewMark,
+  type PreviewMarkSnapshotResponse,
   type PreviewPageId,
 } from "@ai-sidekicks/contracts/preview/methods";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
@@ -113,20 +114,11 @@ export function usePageMarks(
           await native.act("hold");
         } else {
           const capture = await native.act("freeze");
-          if (!capture) throw new Error("The view is unavailable.");
-          const response = await callDaemon(bridge, "preview.mark.snapshot", {
-            sessionId,
-            pageId: page.pageId,
-          });
-          if (response.status === "refused") return response.refusal;
           if (expected !== ticket.current) return undefined;
-          setSheet({
-            picture: capture,
-            pageId: page.pageId,
-            generation: response.value.snapshotGeneration,
-            address: page.address,
-            marks: [],
-          });
+          if (!capture) throw new Error("Couldn’t freeze this page. Try again.");
+          const { snapshot, ...picture } = capture;
+          if (!snapshot) throw new Error("Couldn’t match this picture to the page.");
+          setSheet({ picture, pageId: page.pageId, snapshot, marks: [] });
         }
         if (expected === ticket.current) {
           frozen = true;
@@ -143,7 +135,7 @@ export function usePageMarks(
   };
   const stage = (current: Sheet, focus: boolean): void => {
     if (staging.current !== undefined) return;
-    const { marks, pageId: source, address, picture, generation, staged } = current;
+    const { marks, pageId: source, picture, snapshot, staged } = current;
     const artifactId = staged?.artifactId;
     const [first, ...others] = marks;
     const expected = ++ticket.current;
@@ -197,9 +189,8 @@ export function usePageMarks(
           sessionId,
           pageId: source,
           image,
-          address,
+          ...snapshot,
           width: Math.round(picture.width),
-          snapshotGeneration: generation,
           marks: [first, ...others],
         });
         if (reply.status === "refused") {
@@ -241,7 +232,8 @@ export function usePageMarks(
     if (sheet.staged) stage(next, false);
   };
   return {
-    available: page !== undefined,
+    available:
+      page !== undefined && (page.loadState.kind !== "failed" || !!tool || !!sheet?.marks.length),
     busy,
     saveRefusal,
     sheet,
@@ -275,8 +267,7 @@ type Tool = PreviewMark["kind"];
 interface Sheet {
   readonly pageId: PreviewPageId;
   readonly picture: PreviewPicture;
-  readonly generation: number;
-  readonly address: string;
+  readonly snapshot: PreviewMarkSnapshotResponse;
   readonly marks: readonly PreviewMark[];
   readonly staged?: {
     readonly artifactId: SessionAttachmentSummary["artifactId"];

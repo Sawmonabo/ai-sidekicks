@@ -9,6 +9,10 @@ use std::time::Duration;
 use futures::{StreamExt, future::BoxFuture, stream};
 use regex::Regex;
 use serde_json::{Value, json};
+use sidekicks_contracts::preview::marks::{
+    PreviewMarkSnapshotRequest, PreviewMarkSource, PreviewRect,
+};
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -66,6 +70,7 @@ struct FrameTree {
     frames: HashMap<String, Frame>,
     next: u64,
     main_loaded: bool,
+    view_generation: Option<SafeInt<0>>,
 }
 
 #[derive(Default)]
@@ -210,9 +215,37 @@ impl Snapshots {
         lock(&self.frames).frames.contains_key(frame)
     }
 
+    /// A viewer can still be showing a frame received before a same-address reload.
+    pub(crate) fn view_generation(&self) -> SafeInt<0> {
+        *lock(&self.frames)
+            .view_generation
+            .get_or_insert_with(crate::marks::new_generation)
+    }
+
+    /// Only a successful opening replaces the frozen sheet. Later page events affect
+    /// the next opening, never the sheet being edited.
+    pub(crate) fn hold_marks(&self, view: SafeInt<0>, sheet: FrozenPage) -> bool {
+        let tree = lock(&self.frames);
+        if tree.view_generation != Some(view) {
+            return false;
+        }
+        *lock(&self.frozen) = Some(sheet);
+        true
+    }
+
     /// Frame numbers survive same-document navigation and are never reused after a detach.
     pub(crate) fn observe(&self, session: &str, method: &str, params: &Value) {
         let mut tree = lock(&self.frames);
+        if matches!(
+            method,
+            "Page.frameAttached"
+                | "Page.frameDetached"
+                | "Page.frameNavigated"
+                | "Page.frameResized"
+                | "Page.navigatedWithinDocument"
+        ) {
+            tree.view_generation = None;
+        }
         match method {
             "Page.frameAttached" => {
                 if let Some(id) = params["frameId"].as_str() {
@@ -403,11 +436,49 @@ impl Commands<'_> {
         }
     }
 
-    /// The hit targets for a sheet, including viewport boxes in each frame.
-    pub(crate) async fn snapshot_boxes(&self) -> Result<Value> {
-        let script = self.main_script().await?;
-        self.frame_snapshot(&script, "body,frameset", None, true)
-            .await
+    /// Match the captured loader before injecting anything. Read the scroll origin and
+    /// CSS size around the whole frame walk, including out-of-process children.
+    pub(crate) async fn snapshot_boxes(
+        &self,
+        request: &PreviewMarkSnapshotRequest,
+    ) -> Result<Option<Value>> {
+        let frames = self.send("Page.getFrameTree", json!({})).await?;
+        let frame = &frames["frameTree"]["frame"];
+        if let PreviewMarkSource::Desktop { loader_id } = &request.source
+            && frame["loaderId"].as_str() != Some(loader_id.as_str())
+        {
+            return Ok(None);
+        }
+        let script = self.injected(field(frame, "id")?).await?;
+        let before = self.mark_viewport(&script).await?;
+        let captured = request.viewport;
+        // Native bounds divided by zoom can differ from innerWidth/Height by
+        // a fraction of a CSS pixel. The two browser readings must agree exactly.
+        if captured.width.get() <= 0.
+            || captured.height.get() <= 0.
+            || (captured.width.get() - before.width.get()).abs() >= 1.
+            || (captured.height.get() - before.height.get()).abs() >= 1.
+            || (captured.x.get() - before.x.get()).abs() >= 1.
+            || (captured.y.get() - before.y.get()).abs() >= 1.
+        {
+            return Ok(None);
+        }
+        let tree = self
+            .frame_snapshot(&script, "body,frameset", None, true)
+            .await?;
+        Ok((self.mark_viewport(&script).await? == before).then_some(tree))
+    }
+
+    async fn mark_viewport(&self, script: &Script) -> Result<PreviewRect> {
+        let mut result = self
+            .function(
+                script,
+                "function(){return {x:scrollX,y:scrollY,width:innerWidth,height:innerHeight}}",
+                Value::Null,
+                true,
+            )
+            .await?;
+        Ok(serde_json::from_value(result["value"].take())?)
     }
 
     /// Read the original, unzoomed page in the service's isolated world.

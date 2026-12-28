@@ -8,6 +8,7 @@ import {
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { RemotePageSource, PageSurface } from "#renderer/components/RemotePage/source.js";
 import type { PreviewPicture } from "#shared/preview.js";
+import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import { PREVIEW_SCREENCAST_STREAM } from "#shared/daemon/streams.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
@@ -25,7 +26,9 @@ export function useRemotePage(
     const remote = bridge.remote;
     if (!pageId || !remote) return undefined;
     const page = { pageId, ...(sessionId === undefined ? {} : { sessionId }) };
-    let shown: { surface: PageSurface; metadata: PreviewScreencastFrameMetadata } | undefined;
+    let shown:
+      | { surface: PageSurface; metadata: PreviewScreencastFrameMetadata; live: () => boolean }
+      | undefined;
     return {
       async restart() {
         if (!remote.view.aborted && bridge.transportReconnect.reachability !== "reachable")
@@ -44,7 +47,50 @@ export function useRemotePage(
       type() {
         shown?.surface.field.focus({ preventScroll: true });
       },
-      capture: async (zoom: number) => shown && capture(shown.surface.canvas, shown.metadata, zoom),
+      async capture(zoom: number) {
+        if (!shown || sessionId === undefined || remote.view.aborted) return undefined;
+        const { surface, metadata, live } = shown;
+        const { canvas } = surface;
+        const viewport = canvas.parentElement?.getBoundingClientRect();
+        if (!viewport?.width || !viewport.height || !canvas.width || !live()) return undefined;
+        const bounds = canvas.getBoundingClientRect();
+        const current = (): boolean => {
+          const latest = canvas.getBoundingClientRect();
+          const pane = canvas.parentElement?.getBoundingClientRect();
+          return (
+            live() &&
+            pane?.width === viewport.width &&
+            pane.height === viewport.height &&
+            latest.width === bounds.width &&
+            latest.height === bounds.height &&
+            latest.x - pane.x === bounds.x - viewport.x &&
+            latest.y - pane.y === bounds.y - viewport.y &&
+            shown?.surface === surface &&
+            shown.metadata.viewGeneration === metadata.viewGeneration &&
+            shown.metadata.scrollOffsetX === metadata.scrollOffsetX &&
+            shown.metadata.scrollOffsetY === metadata.scrollOffsetY &&
+            shown.metadata.deviceWidth === metadata.deviceWidth &&
+            shown.metadata.deviceHeight === metadata.deviceHeight &&
+            shown.metadata.offsetTop === metadata.offsetTop &&
+            shown.metadata.pageScaleFactor === metadata.pageScaleFactor
+          );
+        };
+        const picture = await captureFrame(canvas, metadata, zoom, viewport, bounds);
+        if (!picture || !current()) return undefined;
+        const reply = await callDaemon(bridge, "preview.mark.snapshot", {
+          sessionId,
+          pageId,
+          source: { kind: "screencast", viewGeneration: metadata.viewGeneration },
+          viewport: {
+            x: metadata.scrollOffsetX,
+            y: metadata.scrollOffsetY,
+            width: picture.width,
+            height: picture.height,
+          },
+        });
+        if (reply.status === "refused") throw new RefusalError(reply.refusal);
+        return current() ? { ...picture, snapshot: reply.value } : undefined;
+      },
       watch(surface: PageSurface) {
         if (remote.view.aborted) return () => undefined;
         const { canvas } = surface;
@@ -100,7 +146,7 @@ export function useRemotePage(
                 image.close();
               }
               const first = !shown;
-              shown = { surface, metadata };
+              shown = { surface, metadata, live };
               if (first) surface.connected(input);
               const reply = await callDaemon(bridge, "preview.screencast.acknowledge", {
                 ...page,
@@ -150,14 +196,13 @@ export function useRemotePage(
   }, [bridge, pageId, sessionId]);
 }
 
-async function capture(
+async function captureFrame(
   canvas: HTMLCanvasElement,
   metadata: PreviewScreencastFrameMetadata,
   zoom: number,
+  viewport: DOMRect,
+  bounds: DOMRect,
 ): Promise<PreviewPicture | undefined> {
-  const viewport = canvas.parentElement?.getBoundingClientRect();
-  if (!viewport?.width || !viewport.height || !canvas.width) return undefined;
-  const bounds = canvas.getBoundingClientRect();
   const image = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
   if (!image) return undefined;
   return {

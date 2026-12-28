@@ -65,11 +65,11 @@ function SessionPreview({
   const page = activePageOf(pages);
   const pageId = page?.pageId;
   const failed = page?.loadState.kind === "failed";
-  const visible = page && !page.released && !failed ? page : undefined;
+  const attached = page?.released ? undefined : page;
   const paneActs = usePreviewPaneActs(bridge, paneId);
   const { run } = paneActs;
-  const native = useNativePage(bridge, paneId, sessionId, visible, paneActs.refuseLocally);
-  const marks = usePageMarks(bridge, session, visible, native, paneActs);
+  const native = useNativePage(bridge, paneId, sessionId, attached, paneActs.refuseLocally);
+  const marks = usePageMarks(bridge, session, attached, native, paneActs);
   const report = useCallback(
     (operation: () => Promise<DaemonReply<unknown>>, control?: PreviewPaneActs["control"]) => {
       run(
@@ -230,7 +230,7 @@ function SessionPreview({
             onTryAgain={acts.reload}
           />
         </div>
-      ) : visible === undefined ? (
+      ) : attached === undefined ? (
         <div className="meridian-preview-pane__body">
           {reading.servers === null || reading.pages === null
             ? "Preview couldn’t reconnect."

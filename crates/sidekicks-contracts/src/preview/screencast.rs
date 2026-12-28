@@ -50,6 +50,8 @@ pub struct PreviewScreencastSubscribeRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PreviewScreencastFrameMetadata {
+    /// The document and viewport this frame came from, for freezing marks.
+    pub view_generation: SafeInt<0>,
     /// The top offset in CSS pixels.
     pub offset_top: Number,
     /// The page's scale factor.

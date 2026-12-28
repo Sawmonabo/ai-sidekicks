@@ -6,7 +6,10 @@ import {
   type WebContents,
   type WebContentsView,
 } from "electron";
-import type { PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
+import type {
+  PreviewPageId,
+  PreviewMarkSnapshotRequest,
+} from "@ai-sidekicks/contracts/preview/methods";
 import type {
   PreviewHiddenView,
   PreviewMenuTriggerSet,
@@ -120,7 +123,11 @@ export class HostedPage {
     contents.on("will-attach-webview", (event) => {
       event.preventDefault();
     });
+    const invalidateCapture = (): void => {
+      if (this.#marking) this.#capture++;
+    };
     const localInput = (): void => {
+      invalidateCapture();
       this.#inputGeneration++;
       if (!this.debugger.localInput()) return;
       void client()
@@ -135,6 +142,11 @@ export class HostedPage {
     };
     contents.on("blur", invalidateInput);
     contents.on("did-start-navigation", invalidateInput);
+    contents.on("did-start-navigation", invalidateCapture);
+    contents.on("did-redirect-navigation", invalidateCapture);
+    contents.on("did-frame-navigate", invalidateCapture);
+    contents.on("did-navigate-in-page", invalidateCapture);
+    contents.debugger.on("detach", invalidateCapture);
     contents.on("before-mouse-event", (_event, input) => {
       if (this.debugger.triggers.mouse(input)) localInput();
     });
@@ -364,7 +376,7 @@ export class HostedPage {
 
   public place(placement: Placement): void {
     const { window, document, address } = placement;
-    if (this.#placement?.window !== window) {
+    if (this.#placement?.window !== window || !this.belongsTo(address)) {
       this.release();
       this.#clip.addChildView(this.#view);
       window.contentView.addChildView(this.#clip);
@@ -391,12 +403,14 @@ export class HostedPage {
     this.#clip.setVisible(address.visible !== null && !this.#frozen);
     this.#clip.setBounds(clip);
     const priorBounds = this.#view.getBounds();
+    const resized = priorBounds.width !== bounds.width || priorBounds.height !== bounds.height;
+    if (this.#marking && (resized || this.contents.getZoomFactor() !== address.zoomFactor))
+      this.#capture++;
     this.#view.setBounds({ ...bounds, x: bounds.x - clip.x, y: bounds.y - clip.y });
     this.#view.setVisible(address.visible !== null && !this.#frozen);
     if (this.contents.getZoomFactor() !== address.zoomFactor)
       this.contents.setZoomFactor(address.zoomFactor);
-    if (priorBounds.width !== bounds.width || priorBounds.height !== bounds.height)
-      this.debugger.refit();
+    if (resized) this.debugger.refit();
   }
 
   public readonly release = (): void => {
@@ -443,6 +457,30 @@ export class HostedPage {
     const bounds = this.#view.getBounds();
     const fitted = forMarks ? this.debugger.fitted : undefined;
     const zoom = this.contents.getZoomFactor();
+    const { sessionId, pageId } = this.#options;
+    const client = this.#options.client();
+    const width = fitted?.width ?? part.width / zoom;
+    const height = fitted?.height ?? part.height / zoom;
+    const current = (): boolean => {
+      if (sequence !== this.#capture || this.#placement?.window !== placement.window) return false;
+      if (!forMarks) return true;
+      const latest = this.debugger.fitted;
+      const size = this.#view.getBounds();
+      return (
+        client === this.#options.client() &&
+        !this.contents.isLoadingMainFrame() &&
+        this.#placement.address.visible !== null &&
+        zoom === this.contents.getZoomFactor() &&
+        fitted?.width === latest?.width &&
+        fitted?.height === latest?.height &&
+        fitted?.scale === latest?.scale &&
+        this.#dock === dock &&
+        size.width === bounds.width &&
+        size.height === bounds.height
+      );
+    };
+    const view = forMarks ? await markView(this.contents) : undefined;
+    if (!current() || (forMarks && !view)) return undefined;
     // capturePage uses coordinates relative to the inspected contents. Its dock and
     // any unused space around an emulated viewport are outside the marks image.
     const crop = fitted && {
@@ -459,23 +497,22 @@ export class HostedPage {
         return undefined;
       }),
     ]);
-    if (sequence !== this.#capture || this.#placement?.window !== placement.window)
-      return undefined;
+    if (!current()) return undefined;
     if (page.isEmpty()) throw new Error("The page hasn’t painted yet.");
-    const latest = forMarks ? this.debugger.fitted : undefined;
-    const current = this.#view.getBounds();
-    if (
-      forMarks &&
-      (zoom !== this.contents.getZoomFactor() ||
-        fitted?.width !== latest?.width ||
-        fitted?.height !== latest?.height ||
-        fitted?.scale !== latest?.scale ||
-        this.#dock !== dock ||
-        current.width !== bounds.width ||
-        current.height !== bounds.height)
-    )
-      return undefined;
     const image = page.toPNG();
+    // Keep watching the same placement through the service's element read. A
+    // motion still has no snapshot and never enters the attachment turn.
+    let snapshot: PreviewPicture["snapshot"];
+    if (view) {
+      if (sessionId === undefined || !client) return undefined;
+      snapshot = await client.call("preview.mark.snapshot", {
+        sessionId,
+        pageId,
+        source: { kind: "desktop", loaderId: view.loaderId },
+        viewport: { x: view.pageX, y: view.pageY, width, height },
+      } satisfies PreviewMarkSnapshotRequest);
+      if (!current()) return undefined;
+    }
     const docked =
       inspector !== undefined &&
       !inspector.isEmpty() &&
@@ -489,8 +526,9 @@ export class HostedPage {
     this.hold(!forMarks);
     return {
       image,
-      width: fitted?.width ?? part.width / zoom,
-      height: fitted?.height ?? part.height / zoom,
+      width,
+      height,
+      ...(snapshot ? { snapshot } : {}),
       page: crop
         ? { ...viewport, width: crop.width / bounds.width, height: crop.height / bounds.height }
         : viewport,
@@ -531,6 +569,30 @@ export class HostedPage {
     if (this.#signIn && !this.#signIn.isDestroyed()) this.#signIn.destroy();
     if (!this.contents.isDestroyed()) this.contents.close({ waitForBeforeUnload: false });
   }
+}
+
+// Read the loader from the inspected main frame. The page URL cannot distinguish a reload.
+async function markView(
+  contents: WebContents,
+): Promise<{ loaderId: string; pageX: number; pageY: number } | undefined> {
+  if (contents.isLoadingMainFrame() || !contents.debugger.isAttached()) return undefined;
+  const [frames, metrics] = (await Promise.all([
+    contents.debugger.sendCommand("Page.getFrameTree"),
+    contents.debugger.sendCommand("Page.getLayoutMetrics"),
+  ])) as [
+    { frameTree: { frame: { loaderId: unknown } } },
+    { cssVisualViewport: { pageX: unknown; pageY: unknown } },
+  ];
+  const { loaderId } = frames.frameTree.frame;
+  const { pageX, pageY } = metrics.cssVisualViewport;
+  if (
+    typeof loaderId !== "string" ||
+    !loaderId ||
+    typeof pageX !== "number" ||
+    typeof pageY !== "number"
+  )
+    return undefined;
+  return { loaderId, pageX, pageY };
 }
 
 // The console's selection cannot answer for a page. Only an explicit empty selection may

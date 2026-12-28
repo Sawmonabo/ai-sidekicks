@@ -103,7 +103,10 @@ export function useNativePage(
     };
   }, [snapshot, context]);
   const pageId = page?.pageId;
-  const remote = useRemotePage(bridge, pageId, sessionId);
+  // A failed navigation hides the live page. Keeping the placement until the
+  // tab itself is released preserves a sheet's native hold through recovery.
+  const failed = page?.loadState.kind === "failed";
+  const remote = useRemotePage(bridge, failed ? undefined : pageId, sessionId);
   const zoomFactor = page?.zoomFactor ?? 1;
   const captureZoom = remote ? zoomFactor : 1;
   const placement = useMemo(
@@ -173,14 +176,14 @@ export function useNativePage(
         // must not end the very stream that gave the menu its edit authority.
         setPlaced(visible || (bridge.remote !== undefined && sample.hiddenBecause === "occluded"));
         if (placement && bridge.browser) {
-          moved(sample);
+          if (!failed) moved(sample);
           const bindings = visible && !published ? mirror : undefined;
           published = visible;
           void bridge.browser
             .publishPaneRect({
               ...placement,
               bounds,
-              visible: visible ? rect : null,
+              visible: visible && !failed ? rect : null,
               zoomFactor,
               bindings,
             })
@@ -192,7 +195,7 @@ export function useNativePage(
         return { status: "accepted" };
       },
     };
-  }, [bridge, placement, zoomFactor, failure, mirror, moved]);
+  }, [bridge, placement, zoomFactor, failure, mirror, moved, failed]);
   return useMemo(
     () => ({
       host,

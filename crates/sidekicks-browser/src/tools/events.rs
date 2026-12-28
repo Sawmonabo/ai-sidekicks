@@ -430,7 +430,9 @@ impl Events {
     /// Records one event and tells the page observer when the tab needs a refresh.
     pub(crate) fn observe(&self, session: &str, method: &str, params: Value) -> Result<bool> {
         match method {
-            "Page.screencastFrame" if self.session == session => self.cast.frame(&params)?,
+            "Page.screencastFrame" if self.session == session => {
+                self.cast.frame(&params, self.snapshots.view_generation())?
+            }
             "WebMCP.toolsAdded" | "WebMCP.toolsRemoved" => {
                 let mut changed = false;
                 {

@@ -6,18 +6,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::preview::marks::{
-    PreviewMark, PreviewMarkSendRequest, PreviewMarkSnapshotResponse,
+    PreviewMark, PreviewMarkSendRequest, PreviewMarkSnapshotRequest, PreviewMarkSnapshotResponse,
+    PreviewMarkSource,
 };
-use sidekicks_contracts::preview::page::PreviewPageRequest;
+use sidekicks_contracts::preview::page::{PreviewAddress, PreviewPageLoadState};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::{MAX_SAFE_INTEGER, SafeInt};
 use sidekicks_std::mutex_lock::lock;
+use tokio::time::Instant;
 use url::Url;
 
 use crate::cdp::Result;
 use crate::host::Browser;
 use crate::page_link::PageLink;
-use crate::pages;
+use crate::pages::{self, Refusal};
+use crate::screencast::Viewer;
+use crate::tools::events::Document;
+
+/// A restarted browser must never accept a picture or a sheet from its predecessor.
+pub(crate) fn new_generation() -> SafeInt<0> {
+    SafeInt::new(mint_uuid_v7().as_u64_pair().1 & MAX_SAFE_INTEGER)
+        .expect("a masked generation fits")
+}
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 struct Bounds {
@@ -35,6 +45,8 @@ struct Element {
 /// Compact hit targets outlive changes to the live document, but never the page itself.
 pub(crate) struct FrozenPage {
     generation: SafeInt<0>,
+    address: PreviewAddress,
+    width: f64,
     elements: Vec<Element>,
     staged: Option<(ArtifactId, Arc<dyn Fn() + Send + Sync>)>,
 }
@@ -78,32 +90,76 @@ impl MarkedPage {
 }
 
 impl<L: PageLink + 'static> Browser<L> {
-    /// Freeze the page's element map once. The client already holds the corresponding picture.
+    /// A picture can only belong to the original, already live page. A released
+    /// page restored at the same address would have different hit targets.
     pub async fn freeze_marks(
         &self,
-        request: PreviewPageRequest,
-    ) -> Result<PreviewMarkSnapshotResponse> {
+        request: PreviewMarkSnapshotRequest,
+        transport: u64,
+        viewer: Option<&Viewer>,
+    ) -> Result<Option<PreviewMarkSnapshotResponse>> {
         let session = self.inner.pages.session(request.session_id).await?;
         let mut live = session.live.lock().await;
+        session.check_active()?;
         let frame = session.list();
-        let at = pages::index(&frame, &request.page_id)?;
-        let page = self
-            .ensure(&session, &mut live, &frame.pages[at], None, false, None)
-            .await?;
-        let tree = page.commands(None).snapshot_boxes().await?;
+        let tab = &frame.pages[pages::index(&frame, &request.page_id)?];
+        let target = live.get_mut(&request.page_id).ok_or(Refusal::NoPage)?;
+        if tab.released || target.owner != self.inner.relay.link.transport_id() {
+            return Ok(None);
+        }
+        target.touched = Instant::now();
+        let page = &target.page;
+        let events = page.events();
+        let document = events.document();
+        let view = page.snapshots().view_generation();
+        let watching = match &request.source {
+            PreviewMarkSource::Desktop { .. } => {
+                if target.owner != Some(transport) {
+                    return Ok(None);
+                }
+                None
+            }
+            PreviewMarkSource::Screencast { view_generation } => {
+                if *view_generation != view {
+                    return Ok(None);
+                }
+                Some(events.cast.viewer(viewer.ok_or(Refusal::NoPage)?)?)
+            }
+        };
+        let ready = || {
+            events.available()
+                && watching.as_ref().is_none_or(|watch| watch.check().is_ok())
+                && matches!(events.load_state().0, PreviewPageLoadState::Loaded {})
+                && Document::ready(tab, Some(&document))
+        };
+        if !ready() {
+            return Ok(None);
+        }
+        let tree = page.commands(None).snapshot_boxes(&request).await;
+        session.check_active()?;
+        if !ready() || page.snapshots().view_generation() != view {
+            return Ok(None);
+        }
+        let Some(tree) = tree? else {
+            return Ok(None);
+        };
         let mut elements = Vec::new();
         collect_elements(&tree, &mut elements, 0., 0.)?;
-        // A restarted browser must not match a generation minted before the restart.
-        let generation = SafeInt::new(mint_uuid_v7().as_u64_pair().1 & MAX_SAFE_INTEGER)
-            .expect("a masked generation fits");
-        *lock(&page.snapshots().frozen) = Some(FrozenPage {
+        let generation = new_generation();
+        let sheet = FrozenPage {
             generation,
+            address: tab.address.clone(),
+            width: request.viewport.width.get().round(),
             elements,
             staged: None,
-        });
-        Ok(PreviewMarkSnapshotResponse {
-            snapshot_generation: generation,
-        })
+        };
+        Ok(page
+            .snapshots()
+            .hold_marks(view, sheet)
+            .then(|| PreviewMarkSnapshotResponse {
+                snapshot_generation: generation,
+                address: tab.address.clone(),
+            }))
     }
 
     /// Never contact a changed document at send. A replaced generation has no answer.
@@ -117,10 +173,12 @@ impl<L: PageLink + 'static> Browser<L> {
             return Ok(None);
         };
         let held = lock(&view.page.snapshots().frozen);
-        let Some(sheet) = held
-            .as_ref()
-            .filter(|sheet| sheet.generation == request.snapshot_generation)
-        else {
+        let Some(sheet) = held.as_ref().filter(|sheet| {
+            sheet.generation == request.snapshot_generation
+                && sheet.address == request.address
+                && u32::try_from(request.width.get())
+                    .is_ok_and(|width| (sheet.width - f64::from(width)).abs() < f64::EPSILON)
+        }) else {
             return Ok(None);
         };
         let marks = request.marks.as_slice();

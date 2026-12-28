@@ -18,7 +18,7 @@ The Preview pane and the machine-wide Browser page are served by two daemon JSON
 | `preview.page.navigate` | `mutation` | `PreviewPageNavigateRequest` → `PreviewPageNavigateResponse` | Navigates a page; back, forward and reload ride the same verb rather than three of their own; refused with `preview.browser.cannotStart` as `preview.page.open` is |
 | `preview.page.zoom.update` | `mutation` | `PreviewPageZoomUpdateRequest` → `PreviewPageZoomUpdateResponse` | Sets a page's zoom factor on the executing machine: main's `webContents.setZoomFactor` on the desktop host, and on the headless host one `Emulation.setDeviceMetricsOverride` of the service's own, the page's size divided by the factor and its device scale times it, sent again after any browser call that resizes the page and after a debugger client detaches |
 | `preview.devServer.subscribe` | `subscription` | `PreviewDevServerSubscribeRequest` → `PreviewDevServer[]` (stream) | The dev servers discovered for the session — each server whose process's working folder is inside the session's project folder, and any this session started through its process tree — with name, framework where known, port. Ticks only while a project session is live or a shared-ports reader follows a non-empty list |
-| `preview.mark.snapshot` | `mutation` | `PreviewPageRequest` → `PreviewMarkSnapshotResponse` | Takes the page snapshot a mark's element comes from, when the pane freezes the picture: one held snapshot per page, whose generation each mark of the send names and which is dropped at send |
+| `preview.mark.snapshot` | `mutation` | `PreviewMarkSnapshotRequest` → `PreviewMarkSnapshotResponse` | Holds hit targets for the pictured document and viewport. A changed view during capture gives `preview.mark.snapshotNotHeld`. Changes after opening leave the sheet editable |
 | `preview.mark.send` | `mutation` | `PreviewMarkSendRequest` → `PreviewMarkSendResponse` | The frozen picture and its marks, naming the snapshot they are resolved against, staged as one attachment in the session's composer; it goes to the provider with the ordinary Send. A snapshot the daemon no longer holds is refused with `preview.mark.snapshotNotHeld` |
 | `preview.screencast.subscribe` | `subscription` | `PreviewScreencastSubscribeRequest` → `PreviewScreencastElement` (stream) | The page's live picture for another device: its frames; the page's right-click menu — its point, in frame pixels, the link under the press, whether it landed in a field that takes text, whether the page allows a cut and a copy there, and the selected text, none where it allows no copy, as in a password field, sent when the page leaves a device's menu uncanceled; a file chooser or a File System Access picker a device's press or key opened; a file the page saved for that device, a download its press or key started or a write finished through its picker's handle, as a `save` element followed by its `savePart` parts, one save at a time, a save held while the device had no stream sent whole once it opens Preview on the session again; and `saveCanceled` for a save the machine's low disk canceled. Another device only, live only while that device has the pane open. With no `sessionId` it is the sign-in page's live picture, for a device with no desktop, addressed by the page alone, since that page belongs to no session; the session-scoped methods below also omit `sessionId` for that page. A page that is neither the named session's nor, with no session, the sign-in page is refused with `preview.page.notFound` wherever that scope is required |
 | `preview.screencast.acknowledge` | `mutation` | `PreviewScreencastAcknowledgeRequest` → `EmptyPayload` | Acknowledges one frame by its `ackToken`, which the service passes to `Page.screencastFrameAck` |
@@ -214,9 +214,19 @@ type PreviewMark =
       rect: { x: number; y: number; width: number; height: number };
     }
   | { kind: "stroke"; points: Array<{ x: number; y: number }>; color: string };
+// The desktop reads the main frame loader before capture. Another device returns
+// the generation of the frame it drew. A same-address reload changes both.
+interface PreviewMarkSnapshotRequest {
+  sessionId: SessionId;
+  pageId: string;
+  source: { kind: "desktop"; loaderId: string } | { kind: "screencast"; viewGeneration: number };
+  // Scroll origin and visible size, in page CSS pixels.
+  viewport: { x: number; y: number; width: number; height: number };
+}
 // The daemon keeps one set of hit targets per page while its picture remains editable.
 // A newer generation, page closure, attachment removal or ordinary Send releases that set.
 interface PreviewMarkSnapshotResponse {
+  address: string; // committed address at capture, including any redirect
   snapshotGeneration: number;
 }
 // `Send marks` stages ONE attachment in the session's composer — the picture with the marks plus, per
@@ -271,6 +281,7 @@ interface PreviewScreencastFrame {
   pageId: string;
   imageData: Uint8Array; // a `Bytes` attachment beside the JSON, at most the frame's 4 MiB attachment cap
   metadata: {
+    viewGeneration: number; // document and viewport at capture
     offsetTop: number;
     pageScaleFactor: number;
     deviceWidth: number;

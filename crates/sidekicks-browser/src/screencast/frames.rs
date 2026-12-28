@@ -23,6 +23,7 @@ use sidekicks_contracts::preview::screencast::{
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::attachment::Bytes;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::number::Number;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
@@ -176,7 +177,8 @@ impl Cast {
         Ok(subscription)
     }
 
-    pub(super) fn viewer(&self, viewer: &Viewer) -> Result<Arc<Watching>> {
+    /// The live watcher that owns input and captured frames for this transport.
+    pub(crate) fn viewer(&self, viewer: &Viewer) -> Result<Arc<Watching>> {
         let watching = lock(&self.state)
             .watchers
             .get(&viewer.peer)
@@ -223,9 +225,9 @@ impl Cast {
     }
 
     /// Called by the flat-session reader. Never wait for a device or another debugger message.
-    pub(crate) fn frame(&self, data: &Value) -> Result<()> {
+    pub(crate) fn frame(&self, data: &Value, view_generation: SafeInt<0>) -> Result<()> {
         let credit = data["sessionId"].as_i64().ok_or("Missing frame credit.")?;
-        let frame = match Frame::read(data, credit) {
+        let frame = match Frame::read(data, credit, view_generation) {
             Ok(frame) => frame,
             Err(error) => {
                 self.release(credit);
@@ -435,7 +437,7 @@ impl Drop for Subscription {
 }
 
 impl Frame {
-    fn read(data: &Value, credit: i64) -> Result<Self> {
+    fn read(data: &Value, credit: i64, view_generation: SafeInt<0>) -> Result<Self> {
         let jpeg = data["data"].as_str().ok_or("Missing frame.")?;
         if jpeg.len() > MAX_ONE_ATTACHMENT_BYTES.div_ceil(3) * 4 {
             return Err("Preview frame exceeds the attachment limit.".into());
@@ -445,6 +447,7 @@ impl Frame {
         // Chromium also sends its own capture timestamps. The public metadata excludes them.
         let data = FrameData::deserialize(&data["metadata"])?;
         let metadata = Metadata {
+            view_generation,
             device_width: sidekicks_contracts::wire::number::NonNegativeNumber::new(
                 data.device_width,
             )

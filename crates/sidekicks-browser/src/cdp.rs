@@ -235,6 +235,8 @@ impl Routing {
             if matches!(
                 method,
                 "Page.frameAttached"
+                    | "Page.frameResized"
+                    | "Page.navigatedWithinDocument"
                     | "Page.frameNavigated"
                     | "Page.frameDetached"
                     | "Target.attachedToTarget"

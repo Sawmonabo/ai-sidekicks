@@ -13,8 +13,8 @@ use crate::preview::dev_server::{
     PreviewDevServer, PreviewDevServerListFrame, PreviewDevServerSubscribeRequest,
 };
 use crate::preview::marks::{
-    PreviewMark, PreviewMarkSendRequest, PreviewMarkSendResponse, PreviewMarkSnapshotResponse,
-    PreviewPoint, PreviewRect,
+    PreviewMark, PreviewMarkSendRequest, PreviewMarkSendResponse, PreviewMarkSnapshotRequest,
+    PreviewMarkSnapshotResponse, PreviewMarkSource, PreviewPoint, PreviewRect,
 };
 use crate::preview::page::{
     PreviewAddressRefusedDetails, PreviewAddressRefusedReason, PreviewFavicon,
@@ -105,9 +105,9 @@ methods! {
         /// Takes the page snapshot the marks on a frozen picture are resolved against.
         PreviewMarkSnapshot = mutation "preview.mark.snapshot" {
             mutating: true,
-            params: PreviewPageRequest,
+            params: PreviewMarkSnapshotRequest,
             result: PreviewMarkSnapshotResponse,
-            refusals: [SessionNotFound,PreviewPageNotFound],
+            refusals: [SessionNotFound, PreviewPageNotFound, PreviewMarkSnapshotNotHeld],
         },
         /// Sends the marks on a page to the session's provider.
         PreviewMarkSend = mutation "preview.mark.send" {
@@ -267,6 +267,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<PreviewDevServerListFrame>(),
         Definition::read::<PreviewPoint>(),
         Definition::read::<PreviewRect>(),
+        Definition::read::<PreviewMarkSource>(),
+        Definition::read::<PreviewMarkSnapshotRequest>(),
         Definition::read::<PreviewMarkSnapshotResponse>(),
         Definition::read::<PreviewMark>(),
         Definition::read::<PreviewMarkSendRequest>(),
