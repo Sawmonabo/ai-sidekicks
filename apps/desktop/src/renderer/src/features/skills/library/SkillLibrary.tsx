@@ -184,7 +184,9 @@ function SkillRow({
     bridge,
     structuralKey([
       skill.folderRevision,
-      ...availability.filter((item) => item.available).map((item) => item.provider),
+      ...availability
+        .filter((item) => item.available && item.explicit)
+        .map((item) => item.provider),
     ]),
     () => false,
   );

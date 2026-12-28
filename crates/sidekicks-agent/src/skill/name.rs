@@ -8,8 +8,8 @@ use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::skill::{
-    SkillAvailability, SkillCallFormCollision, SkillCallFormReadRequest, SkillCallFormReadResponse,
-    SkillNameTooLongDetails, SkillPathRefusedReason,
+    SkillAvailabilityView, SkillCallFormCollision, SkillCallFormReadRequest,
+    SkillCallFormReadResponse, SkillNameTooLongDetails, SkillPathRefusedReason,
 };
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
@@ -116,7 +116,7 @@ impl SkillLibrary {
     pub(super) fn check_name(
         &self,
         name: &str,
-        availability: &SkillAvailability,
+        availability: &SkillAvailabilityView,
     ) -> Result<(), HandlerError> {
         for switch in availability
             .as_slice()
@@ -190,6 +190,7 @@ impl SkillLibrary {
                     .availability
                     .as_slice()
                     .iter()
+                    .filter(|choice| choice.explicit)
                     .map(|choice| (choice.provider.clone(), choice.available)),
             );
         }

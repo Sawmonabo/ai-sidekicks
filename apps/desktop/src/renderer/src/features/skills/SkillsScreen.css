@@ -172,6 +172,12 @@
 .meridian-skills-warning {
   color: var(--meridian-amber-text);
 }
+.meridian-skills-warning:empty {
+  display: none;
+}
+.meridian-skills-availability > .meridian-skills-warning > span + span {
+  margin-inline-start: var(--meridian-space-1);
+}
 .meridian-skills-error {
   color: var(--meridian-red-text);
   font-size: var(--meridian-text-xs);

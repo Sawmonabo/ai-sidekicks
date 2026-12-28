@@ -9,7 +9,7 @@ use rusqlite::types::Value;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::skill::{SkillAvailability, SkillId, SkillProviderAvailability};
+use sidekicks_contracts::skill::{SkillAvailabilityView, SkillId, SkillProviderStatus};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::registry::HandlerError;
@@ -77,16 +77,20 @@ impl Record {
     }
 
     /// A new provider gets the origin default until someone sets its switch.
-    pub(super) fn availability(&self, providers: &[&ProviderDescriptor]) -> SkillAvailability {
-        SkillAvailability::new(
+    pub(super) fn availability(&self, providers: &[&ProviderDescriptor]) -> SkillAvailabilityView {
+        SkillAvailabilityView::new(
             providers
                 .iter()
                 .map(|descriptor| descriptor.provider_id())
-                .map(|provider| SkillProviderAvailability {
-                    provider: provider.clone(),
-                    available: self.switches.get(&provider).copied().unwrap_or_else(|| {
-                        self.provider.as_ref().is_none_or(|home| home == &provider)
-                    }),
+                .map(|provider| {
+                    let switch = self.switches.get(&provider).copied();
+                    SkillProviderStatus {
+                        available: switch.unwrap_or_else(|| {
+                            self.provider.as_ref().is_none_or(|home| home == &provider)
+                        }),
+                        explicit: switch.is_some(),
+                        provider,
+                    }
                 })
                 .collect(),
         )

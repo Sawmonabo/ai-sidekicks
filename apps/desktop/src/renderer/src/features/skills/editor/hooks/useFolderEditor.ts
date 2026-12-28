@@ -1,6 +1,10 @@
 import type { LeaveDecision } from "#renderer/routing/leave-guard.js";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { SkillListEntry, SkillProviderAvailability } from "@ai-sidekicks/contracts/skill";
+import type {
+  SkillListEntry,
+  SkillProviderAvailability,
+  SkillProviderStatus,
+} from "@ai-sidekicks/contracts/skill";
 
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
@@ -53,13 +57,15 @@ export function useFolderEditor(
   );
   const skill = listed ?? base;
   const initial = useMemo(
-    () => skill?.availability ?? sections.map(({ provider }) => ({ provider, available: true })),
+    () =>
+      skill?.availability ??
+      sections.map(({ provider }) => ({ provider, available: true, explicit: false })),
     [skill, sections],
   );
-  const availability = initial.map(
-    (choice) =>
-      draft.availabilityChanges.find((edit) => edit.provider === choice.provider) ?? choice,
-  );
+  const availability = initial.map((choice) => {
+    const edit = draft.availabilityChanges.find((item) => item.provider === choice.provider);
+    return edit === undefined ? choice : { ...edit, explicit: true };
+  });
   const preview = useNamePreview(draft, skill, hasServiceAnswered);
   const changes = useMemo(() => changedFields(draft), [draft]);
   const isDirty = changes.length > 0;
@@ -240,7 +246,7 @@ interface FolderEditor {
   readonly isStale: boolean;
   readonly providerFailure: ReturnType<typeof useDraftProviderFailure>;
   readonly preview: ReturnType<typeof useNamePreview>;
-  readonly availability: readonly SkillProviderAvailability[];
+  readonly availability: readonly SkillProviderStatus[];
   readonly setAvailability: (choice: SkillProviderAvailability) => void;
   readonly nameError: string | undefined;
   readonly descriptionError: string | undefined;

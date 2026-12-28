@@ -52,7 +52,7 @@ pub type NewSkillName = FreeFormText<FILE_PATH_MAX_LEN>;
 /// A provider adds its sigil and sometimes a namespace to the skill's name.
 pub type SkillCallForm = FreeFormText<{ usize::MAX }>;
 
-/// Whether a skill is on one provider.
+/// One switch the person changes in a preview or save.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SkillProviderAvailability {
@@ -75,11 +75,38 @@ impl ListKey for SkillProviderAvailability {
     }
 }
 
+/// Only the switches a person sets. Unchanged providers keep their existing choice or default.
+pub type SkillAvailability = UniqueList<SkillProviderAvailability, 0, { usize::MAX }>;
+
+/// A provider's effective setting and whether it came from a switch on this folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SkillProviderStatus {
+    /// The provider.
+    pub provider: ProviderId,
+    /// Whether the skill is on it.
+    pub available: bool,
+    /// The person set this switch, even if it now matches the origin default.
+    pub explicit: bool,
+}
+
+impl ListKey for SkillProviderStatus {
+    type Key = ProviderId;
+    const KEY_MEMBER: Option<&'static str> = Some("provider");
+
+    fn list_key(&self) -> ProviderId {
+        self.provider.clone()
+    }
+
+    fn validate_item(&self, _parent: &mut dyn FnMut() -> garde::Path, _report: &mut garde::Report) {
+    }
+}
+
 /// Which providers a skill reaches, one entry per installed provider, empty while none is
 /// installed. Defaulted by origin: a skill authored here is on every installed provider, one found
 /// in a provider's own folder is on that provider alone, and a plugin's is on the provider the
 /// plugin was installed for.
-pub type SkillAvailability = UniqueList<SkillProviderAvailability, 0, { usize::MAX }>;
+pub type SkillAvailabilityView = UniqueList<SkillProviderStatus, 0, { usize::MAX }>;
 
 /// What a person types to call a skill on one provider, in that provider's own form.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -208,7 +235,7 @@ pub struct SkillListEntry {
     pub files: Vec<SkillFile>,
     /// Which providers it reaches.
     #[garde(dive)]
-    pub availability: SkillAvailability,
+    pub availability: SkillAvailabilityView,
     /// What a person types to call it.
     #[garde(dive)]
     pub call_forms: SkillCallForms,
@@ -560,7 +587,7 @@ pub struct SkillAvailabilityUpdateRequest {
 pub struct SkillAvailabilityUpdateResponse {
     /// The availability.
     #[garde(dive)]
-    pub availability: SkillAvailability,
+    pub availability: SkillAvailabilityView,
 }
 
 /// `skill.scan`: preview the saved folder with any unsaved edits applied in memory.
@@ -836,6 +863,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<SkillId>(),
         Definition::read::<SkillProviderAvailability>(),
+        Definition::read::<SkillProviderStatus>(),
         Definition::read::<SkillProviderCallForm>(),
         Definition::read::<SkillFile>(),
         Definition::read::<SkillListEntry>(),

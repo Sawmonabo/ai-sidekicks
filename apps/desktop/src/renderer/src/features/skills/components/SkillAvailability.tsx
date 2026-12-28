@@ -3,6 +3,7 @@ import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type {
   SkillListEntry,
   SkillProviderAvailability,
+  SkillProviderStatus,
   SkillScanFinding,
 } from "@ai-sidekicks/contracts/skill";
 
@@ -37,7 +38,7 @@ export function SkillAvailability({
   readonly skill: SkillListEntry | undefined;
   readonly name: string;
   readonly forms: SkillListEntry["callForms"];
-  readonly availability: readonly SkillProviderAvailability[];
+  readonly availability: readonly SkillProviderStatus[];
   readonly draft?: FolderDraft;
   readonly scansVisible: boolean;
   readonly isPending?: boolean;
@@ -77,30 +78,30 @@ export function SkillAvailability({
         })}
         <CallForms forms={forms} availability={availability} />
       </div>
-      {scansVisible &&
-        skill !== undefined &&
-        !isHeld &&
-        availability.map(({ provider, available }) => {
-          if (!available) return null;
-          const crosses = skill.origin === "provider" && skill.originProvider !== provider;
-          const limit = sections.find(
-            (section) => section.provider === provider,
-          )?.skillNameMaxLength;
-          const existingLongName =
-            skill.origin === "ours" &&
-            (draft === undefined || draft.name === skill.name) &&
-            limit != null &&
-            Array.from(skill.name).length > limit;
-          if (!crosses && !existingLongName) return null;
-          return (
-            <ScanLine
-              key={structuralKey([provider, skill.folderRevision])}
-              skill={skill}
-              provider={provider}
-              draft={draft}
-            />
-          );
-        })}
+      {scansVisible && skill !== undefined && !isHeld && (
+        <div className="meridian-skills-warning">
+          {availability.map(({ provider, available, explicit }) => {
+            if (!available) return null;
+            const limit = sections.find(
+              (section) => section.provider === provider,
+            )?.skillNameMaxLength;
+            const existingLongName =
+              skill.origin === "ours" &&
+              (draft === undefined || draft.name === skill.name) &&
+              limit != null &&
+              Array.from(skill.name).length > limit;
+            if (!explicit && !existingLongName) return null;
+            return (
+              <ScanLine
+                key={structuralKey([provider, skill.folderRevision])}
+                skill={skill}
+                provider={provider}
+                draft={draft}
+              />
+            );
+          })}
+        </div>
+      )}
       {skill?.disabledInProvider.map((provider) => (
         <span key={provider}>Off in {providerNameOf(sections, provider)}</span>
       ))}
@@ -143,18 +144,15 @@ function ScanLine({
   if (reply === undefined) return null;
   if (reply.status === "refused")
     return <CatalogFailure words={reply.refusal.detail} retry={retry} />;
-  if (reply.value.findings.length === 0) return null;
   const words = reply.value.findings
+    .filter(
+      (finding) =>
+        finding.kind !== "nameTooLong" || draft === undefined || draft.name === skill.name,
+    )
     .map((finding) => scanWords(finding, target, skill.name))
     .join(" ");
-  return (
-    <AnnouncedLine
-      element="div"
-      className="meridian-skills-warning"
-      words={words}
-      politeness="polite"
-    />
-  );
+  if (words === "") return null;
+  return <AnnouncedLine element="span" words={words} politeness="polite" />;
 }
 
 function scanWords(finding: SkillScanFinding, target: string, name: string): string {
