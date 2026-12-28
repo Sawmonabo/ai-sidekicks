@@ -1,7 +1,5 @@
-//! The attention entries as a rebuild writes them from the session's log: each event through the
-//! live write's own statements at the event's own instant, so each resolving set ends with the
-//! fold's retention, the rule under the cut the session keeps, and the entries a rebuild writes
-//! are the entries the live writes kept. Delivery decisions survive the clear.
+//! Rebuild attention from events raised on this machine. Seen marks and delivery decisions
+//! survive the clear, including those from before a session moved away and returned.
 
 use std::borrow::Cow;
 
@@ -15,8 +13,11 @@ use sidekicks_store::events::projection::{
     ProjectionContradiction, SessionProjection, SessionProjectionFold,
 };
 
-use crate::attention::moment::{ATTENTION_EVENT_TYPES, entry_change_of};
+use crate::attention::moment::{
+    ATTENTION_EVENT_TYPES, AttentionChange, AttentionRaise, entry_change_of,
+};
 use crate::attention::projection::{EventSource, change_statements};
+use crate::attention::retention::retention_statements;
 
 /// The `attention_entries` rows as a rebuild replaces them. Its fold keeps no state, so the
 /// projection is its own fold.
@@ -48,6 +49,10 @@ impl SessionProjection for AttentionEntriesProjection {
 }
 
 impl SessionProjectionFold for AttentionEntriesProjection {
+    fn accepts_history(&self) -> bool {
+        false
+    }
+
     fn apply(
         &mut self,
         envelope: &EventEnvelope,
@@ -59,7 +64,16 @@ impl SessionProjectionFold for AttentionEntriesProjection {
             session_id: envelope.session_id,
             occurred_at: envelope.occurred_at.as_str(),
         };
-        statements.extend(change_statements(&entry_change_of(event), &source));
+        let change = entry_change_of(event);
+        statements.extend(change_statements(&change, &source));
+        // A request update can already be seen and expired. Unlike a run end, it raises
+        // an entry without resolving a wait, so the resolution's retention never runs.
+        if matches!(
+            change,
+            AttentionChange::Raise(AttentionRaise::Request { .. })
+        ) {
+            statements.extend(retention_statements(source.session_id));
+        }
         Ok(())
     }
 }

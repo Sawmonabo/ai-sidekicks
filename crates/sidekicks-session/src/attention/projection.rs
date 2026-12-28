@@ -36,23 +36,15 @@ const ENTRY_VALUES: &str = "@id, @moment_id, @session_id, @run_id, @workflow_run
     @node_id, @attempt, @execution_index, @trigger, @severity, @notice_text, @source_event_id,
     @created_at";
 
-// Live events have no row yet. A rebuild must never notify for copied or moved history.
-const CURRENT_EVENT: &str = "NOT EXISTS (
-    SELECT 1 FROM session_events WHERE id = @source_event_id AND historical = 1)";
-
 static INSERT_ENTRY_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "INSERT INTO attention_entries ({ENTRY_COLUMNS})
-             SELECT {ENTRY_VALUES} WHERE {CURRENT_EVENT}"
-    )
+    format!("INSERT INTO attention_entries ({ENTRY_COLUMNS}) VALUES ({ENTRY_VALUES})")
 });
 
 // A run's end raises an entry only for a lead run, which the event itself cannot say.
 static INSERT_LEAD_RUN_END_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO attention_entries ({ENTRY_COLUMNS})
-  SELECT {ENTRY_VALUES} FROM runs WHERE run_id = @run_id AND parent_run_id IS NULL
-    AND {CURRENT_EVENT}"
+  SELECT {ENTRY_VALUES} FROM runs WHERE run_id = @run_id AND parent_run_id IS NULL"
     )
 });
 
