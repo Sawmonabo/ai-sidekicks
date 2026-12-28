@@ -76,6 +76,10 @@ export class DesktopSelection implements MachineNavigation {
     return this.#desktop.directory.bell;
   }
 
+  get sessionOwners(): MachineNavigation["sessionOwners"] {
+    return this.#desktop.directory.sessionOwners;
+  }
+
   /** A cross-machine notification already identified its source. */
   openOn(id: MachineId, route: MachineDestination): void {
     this.#request(id, route);

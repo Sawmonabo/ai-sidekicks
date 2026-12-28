@@ -2,6 +2,7 @@
 // window to its existing wire. It never replaces a background connection.
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import { locateSession } from "../../platform/remote.js";
+import { SessionOwners } from "../../platform/session-owners.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import {
   combinedBell,
@@ -23,6 +24,7 @@ export class LinkedMachines implements MachineBell {
   #reading: BellReading = { phase: "reading" };
   readonly subscribe = (changed: () => void): (() => void) => this.#changes.subscribe(changed);
   readonly snapshot = (): BellReading => this.#reading;
+  readonly sessionOwners = new SessionOwners(this);
 
   constructor(account: WebAccount, notifications: WebNotifications) {
     this.#account = account;
@@ -44,6 +46,7 @@ export class LinkedMachines implements MachineBell {
       if (enabled.has(id)) continue;
       this.#entries.delete(id);
       entry.close();
+      this.sessionOwners.connectionsChanged();
       changed = true;
     }
     for (const row of machines) {
@@ -79,6 +82,7 @@ export class LinkedMachines implements MachineBell {
   close(): void {
     for (const entry of this.#entries.values()) entry.close();
     this.#entries.clear();
+    this.sessionOwners.connectionsChanged();
     this.#changes.clear();
   }
 
@@ -105,6 +109,7 @@ export class LinkedMachines implements MachineBell {
       const connected = report.connection.kind === "connected";
       if (connected === entry.connected) return;
       entry.connected = connected;
+      this.sessionOwners.connectionsChanged();
       if (connected)
         this.#notifications.connected(machine, (current) => {
           if (current.phase === "reading") return;

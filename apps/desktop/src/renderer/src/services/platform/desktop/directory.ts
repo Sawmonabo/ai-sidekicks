@@ -19,6 +19,7 @@ import { subscribeDaemonStatus } from "../../daemon/status.js";
 import { machineSettingsHolder } from "../../machine-settings/holder.js";
 import type { PlatformBridge } from "../bridge.js";
 import { locateSession } from "../remote.js";
+import { SessionOwners } from "../session-owners.js";
 import { openTarget } from "./target.js";
 
 /** One directory per desktop document. Switching views never opens a second port. */
@@ -35,6 +36,7 @@ export class DesktopDirectory {
   #online = false;
   readonly subscribe = (changed: () => void): (() => void) => this.#changes.subscribe(changed);
   readonly snapshot = (): DirectoryReading => this.#reading;
+  readonly sessionOwners = new SessionOwners(this);
   readonly bell: MachineBell = {
     subscribe: (changed) => this.#projections.subscribe(changed),
     snapshot: () => this.#bell,
@@ -251,7 +253,11 @@ export class DesktopDirectory {
     const { bridge } = entry;
     if (status.connection.kind === "connecting" && !entry.connected) return;
     entry.open();
-    entry.connected = status.connection.kind === "connected";
+    const connected = status.connection.kind === "connected";
+    if (connected !== entry.connected) {
+      entry.connected = connected;
+      this.sessionOwners.connectionsChanged();
+    }
     const behind = status.remote?.state === "machineBehind";
     if (!entry.connected) {
       entry.projectionRelease?.();
@@ -291,6 +297,7 @@ export class DesktopDirectory {
   #remove(id: MachineId, entry: Entry): void {
     this.#entries.delete(id);
     entry.close();
+    this.sessionOwners.connectionsChanged();
   }
   #clear(): void {
     for (const [id, entry] of this.#entries) this.#remove(id, entry);

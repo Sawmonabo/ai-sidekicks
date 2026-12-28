@@ -260,6 +260,7 @@ export class WebHost {
         current: machineId,
         startWithPicker,
         bell: this.#machines,
+        sessionOwners: this.#machines.sessionOwners,
         openOn: (id, route) => {
           if (!view.signal.aborted) this.#request(id, undefined, route);
         },

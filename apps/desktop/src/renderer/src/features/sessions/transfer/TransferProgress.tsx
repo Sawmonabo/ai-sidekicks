@@ -5,11 +5,9 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { formatByteQuantity } from "#renderer/lib/wire/figures.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
-import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
-import { canOpenSession, listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { useSessionActions } from "../hooks/useSessionActions.js";
 import { useTransferAction } from "./hooks/useTransferAction.js";
-import { useTransferMachines } from "./hooks/useTransferMachines.js";
+import { useTransferOwner } from "./hooks/useTransferOwner.js";
 
 /** Report durable progress only. Cancel and retry address the exact operation on screen. */
 export function TransferProgress({
@@ -21,9 +19,7 @@ export function TransferProgress({
   readonly machine: MachineEntry | undefined;
   readonly close?: () => void;
 }): React.JSX.Element {
-  const { bridge, frameStore, isDirectoryCurrent } = useSessionActions();
-  const { directory } = useAttention();
-  const { source } = useTransferMachines(bridge);
+  const { bridge, frameStore } = useSessionActions();
   const {
     transferId,
     sessionId,
@@ -38,13 +34,7 @@ export function TransferProgress({
   const label = machine?.name ?? "the receiving computer";
   const ready = phase === "complete";
   const destination = { kind: "session", sessionId: destinationSessionId } as const;
-  // A move receipt can arrive before the same session's frozen row. Only a distinct
-  // destination listed here (a copy moved back) independently confirms an owner.
-  const here =
-    ready && destinationSessionId !== sessionId && isDirectoryCurrent()
-      ? listedSessionOf(directory, destinationSessionId)
-      : undefined;
-  const owner = here && !here.frozen && canOpenSession(here) ? source?.name : undefined;
+  const owner = useTransferOwner(bridge, ready ? destinationSessionId : undefined);
   return (
     <>
       <AnnouncedLine

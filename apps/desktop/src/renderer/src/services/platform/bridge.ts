@@ -12,6 +12,7 @@ import type { TransportReconnectSignal } from "../transport/reconnect.js";
 import type { DesktopDirectory } from "./desktop/directory.js";
 import type { ClockLocale } from "./clock-locale.js";
 import type { PendingClipboardCopies } from "./clipboard/pending-copies.js";
+import type { SessionOwners } from "./session-owners.js";
 
 /** The selected desktop, fixture or browser host. Rendered, never inferred. */
 export type PlatformBridgeSource = "live" | "fixture" | "web";
@@ -27,6 +28,7 @@ export interface MachineNavigation {
   readonly current: MachineId | undefined;
   select(id: MachineId): void;
   readonly bell: MachineBell;
+  readonly sessionOwners: Pick<SessionOwners, "watch" | "snapshot">;
   readonly startWithPicker?: boolean;
   openOn(id: MachineId, route: MachineDestination): void;
   openAddress(route: Extract<AppRoute, { kind: "session" }>, here: () => void): void;
