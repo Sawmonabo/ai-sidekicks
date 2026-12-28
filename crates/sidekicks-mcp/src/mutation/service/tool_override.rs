@@ -175,7 +175,8 @@ impl McpMutationService {
                     cause: None,
                     source: Some(Box::new(error)),
                 },
-            })?;
+            });
+        let row = admission.after_read(row)?;
         let mut stored = row.stored.ok_or(McpRefusal::BindingStoreUnavailable {
             cause: None,
             source: None,
@@ -203,7 +204,7 @@ impl McpMutationService {
             && let Some(writable) = writable_binding(binding.clone())
             && let Some(settings) = driver.native_mcp_tool_settings()
         {
-            let before = observe_before(driver, binding).await?;
+            let before = observe_before(driver, binding, &admission).await?;
             let unreadable = || McpRefusal::ServerConfigUnreadable {
                 binding: Box::new(binding.clone()),
             };

@@ -86,7 +86,7 @@ impl McpMutationService {
             McpMutationStart::Answered(answer) => return response_of(answer),
             McpMutationStart::Fresh(admission) => admission,
         };
-        let read = self.parts.read_declarations(&binding).await?;
+        let read = self.parts.read_declarations(&binding, &admission).await?;
         if let Some(declaration) = read
             .declarations
             .iter()
@@ -111,7 +111,7 @@ impl McpMutationService {
             &read.unread,
         )?;
         let driver = self.parts.driver(&binding)?;
-        let before = observe_before(driver, &binding).await?;
+        let before = observe_before(driver, &binding, &admission).await?;
         let mut entry = driver
             .compose_mcp_server(&writable, config, &before)
             .map_err(|refusal| mcp_refusal_of_write(&binding, refusal, &before))?;

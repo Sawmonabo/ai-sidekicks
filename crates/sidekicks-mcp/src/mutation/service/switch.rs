@@ -83,7 +83,7 @@ impl McpMutationService {
             McpMutationStart::Answered(answer) => return response_of(answer),
             McpMutationStart::Fresh(admission) => admission,
         };
-        let read = self.parts.read_declarations(&binding).await?;
+        let read = self.parts.read_declarations(&binding, &admission).await?;
         let check = McpMutationCheck::SetEnabled { binding: &binding };
         check_mutation(
             &check,
@@ -110,7 +110,7 @@ impl McpMutationService {
             && let Some(root) = project_root.clone().or_else(|| declared_root(&binding))
         {
             // Only an attached project's root is switched, as the daemon's own switch requires.
-            self.parts.attached_project_at(&binding, &root).await?;
+            admission.after_read(self.parts.attached_project_at(&binding, &root).await)?;
             intent.project_root = Some(root.clone());
             let answer = self
                 .parts
@@ -127,7 +127,8 @@ impl McpMutationService {
         }
         let daemon_switch = match project_root {
             Some(root) => Some(McpDaemonSwitch::Project {
-                project_id: self.parts.attached_project_at(&binding, &root).await?,
+                project_id: admission
+                    .after_read(self.parts.attached_project_at(&binding, &root).await)?,
                 root,
             }),
             None => read
@@ -162,7 +163,7 @@ impl McpMutationService {
             }
             return Ok(answer);
         }
-        let before = observe_before(driver, &binding).await?;
+        let before = observe_before(driver, &binding, &admission).await?;
         intent.before_digest = before_digest(
             &admission.receipt_key,
             idempotency_key,
@@ -249,12 +250,12 @@ impl McpMutationParts {
         let before = project_servers
             .observe_config_switch(binding.clone(), folder.clone())
             .await
-            .map_err(|error| project_switch_refusal(binding, error))?;
-        let selection = before
-            .selection
-            .ok_or_else(|| McpRefusal::ServerConfigUnreadable {
+            .map_err(|error| project_switch_refusal(binding, error));
+        let selection = admission.after_read(before)?.selection.ok_or_else(|| {
+            McpRefusal::ServerConfigUnreadable {
                 binding: Box::new(binding.clone()),
-            })?;
+            }
+        })?;
         intent.selection_digest = Some(intent.digest_selection(&selection));
         admission.begin(&intent).await?;
         let operation = McpOperation::SetEnabled;
@@ -296,9 +297,10 @@ impl McpMutationParts {
         daemon_switch: McpDaemonSwitch,
         admission: &McpAdmission<'_>,
     ) -> Result<McpServerMutationResponse, HandlerError> {
-        let mut server = self
-            .read_row(binding, None, ROW_UNREAD_BEFORE_WRITE_WORDS)
-            .await?;
+        let mut server = admission.after_read(
+            self.read_row(binding, None, ROW_UNREAD_BEFORE_WRITE_WORDS)
+                .await,
+        )?;
         let rows = match &daemon_switch {
             McpDaemonSwitch::Binding => {
                 set_binding_switch(&mut server, wanted);

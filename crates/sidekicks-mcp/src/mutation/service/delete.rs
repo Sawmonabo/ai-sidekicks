@@ -267,7 +267,7 @@ impl McpMutationService {
             McpMutationStart::Answered(answer) => return response_of(answer),
             McpMutationStart::Fresh(admission) => admission,
         };
-        let read = self.parts.read_declarations(&binding).await?;
+        let read = self.parts.read_declarations(&binding, &admission).await?;
         let check = McpMutationCheck::Remove { binding: &writable };
         check_mutation(
             &check,
@@ -276,23 +276,7 @@ impl McpMutationService {
             &read.unread,
         )?;
         let driver = self.parts.driver(&binding)?;
-        let before = observe_before(driver, &binding).await?;
-        admission.check()?;
-        let owed = match &self.removal_sign_out {
-            Some(removal_sign_out) => {
-                let declaration = read
-                    .declarations
-                    .iter()
-                    .find(|entry| entry.binding == binding)
-                    .expect("removal checked the declared binding");
-                let accounts =
-                    crate::inventory_service::readable_accounts(&read.accounts, &read.unread);
-                removal_sign_out
-                    .owe_sign_out(declaration, accounts.as_deref())
-                    .await?
-            }
-            None => McpRemovalSignOutHold::default(),
-        };
+        let before = observe_before(driver, &binding, &admission).await?;
         let key = McpBindingKey::of(&binding);
         let intent = McpIntentReceipt {
             idempotency_key: idempotency_key.clone(),
@@ -314,6 +298,27 @@ impl McpMutationService {
             has_secret_args: None,
         };
         let write = McpServerWrite::Remove { binding: writable };
+        admission.check()?;
+        let owed = match &self.removal_sign_out {
+            Some(removal_sign_out) => {
+                let declaration = read
+                    .declarations
+                    .iter()
+                    .find(|entry| entry.binding == binding)
+                    .expect("removal checked the declared binding");
+                let accounts =
+                    crate::inventory_service::readable_accounts(&read.accounts, &read.unread);
+                // Once a hold exists, even a canceled write must reach settlement below.
+                match removal_sign_out
+                    .owe_sign_out(declaration, accounts.as_deref())
+                    .await
+                {
+                    Ok(hold) => hold,
+                    Err(error) => return admission.after_read(Err(error)),
+                }
+            }
+            None => McpRemovalSignOutHold::default(),
+        };
         let answer = self
             .parts
             .write_and_settle(operation, driver, intent, &admission, write, before)

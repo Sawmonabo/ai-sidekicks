@@ -43,12 +43,21 @@ pub(super) struct McpAdmission<'lock> {
 }
 
 impl McpAdmission<'_> {
-    /// A removal also checks before recording the sign-out it might owe.
+    /// A fresh request can still be canceled until its intent goes to the writer.
     pub(super) fn check(&self) -> Result<(), HandlerError> {
         if self.cancellation.is_cancelled() {
             return Err(HandlerError::Canceled);
         }
         Ok(())
+    }
+
+    /// A cancellation during preflight takes precedence even when the read failed.
+    pub(super) fn after_read<T>(
+        &self,
+        result: Result<T, impl Into<HandlerError>>,
+    ) -> Result<T, HandlerError> {
+        self.check()?;
+        result.map_err(Into::into)
     }
 
     /// The last cancellation check follows all reads and precedes the durable intent.
@@ -141,13 +150,15 @@ impl McpMutationService {
             .run_until_cancelled(self.parts.binding_locks.acquire(McpBindingKey::of(binding)))
             .await
             .ok_or(HandlerError::Canceled)?;
-        Ok(McpMutationStart::Fresh(Box::new(McpAdmission {
+        let admission = Box::new(McpAdmission {
             receipt_key,
             request_digest,
             _binding: binding_hold,
             _press: hold,
             cancellation,
             receipts: &self.parts.receipts,
-        })))
+        });
+        admission.check()?;
+        Ok(McpMutationStart::Fresh(admission))
     }
 }

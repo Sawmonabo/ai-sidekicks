@@ -327,7 +327,8 @@ impl McpMutationParts {
     async fn read_declarations(
         &self,
         binding: &McpServerBindingRef,
-    ) -> Result<McpProviderDeclarations, McpRefusal> {
+        admission: &McpAdmission<'_>,
+    ) -> Result<McpProviderDeclarations, HandlerError> {
         let read = self
             .inventory
             .read_declarations(binding.provider(), None)
@@ -342,8 +343,9 @@ impl McpMutationParts {
                     binding: Box::new(binding.clone()),
                     words: McpWriteFailureWords::service(DECLARATIONS_UNREAD_WORDS),
                 }
-            })?;
-        self.inventory.check_binding(binding, &read.unread).await?;
+            });
+        let read = admission.after_read(read)?;
+        admission.after_read(self.inventory.check_binding(binding, &read.unread).await)?;
         Ok(read)
     }
 
@@ -384,6 +386,7 @@ impl McpMutationParts {
         write: McpServerWrite,
         before: McpServerObserved,
     ) -> Result<Value, HandlerError> {
+        admission.check()?;
         let Some(selection) = before.selection.as_ref() else {
             return Err(McpRefusal::ServerConfigUnreadable {
                 binding: rebuilt_binding(&intent)?,
@@ -392,7 +395,7 @@ impl McpMutationParts {
         };
         intent.selection_digest = Some(intent.digest_selection(selection));
         let intent = &intent;
-        let mut removal = self.prepare_removal(operation, intent).await?;
+        let mut removal = admission.after_read(self.prepare_removal(operation, intent).await)?;
         admission.begin(intent).await?;
         if let Err(error) = removal.withdraw(&self.receipts, intent).await {
             removal.restore().await?;
@@ -698,8 +701,9 @@ impl McpIntentSettler for McpOperationSettler {
 async fn observe_before(
     driver: &dyn ProviderDriver,
     binding: &McpServerBindingRef,
-) -> Result<McpServerObserved, McpRefusal> {
-    driver
+    admission: &McpAdmission<'_>,
+) -> Result<McpServerObserved, HandlerError> {
+    let observed = driver
         .observe_mcp_server(binding.clone())
         .await
         .map_err(|error| {
@@ -719,7 +723,8 @@ async fn observe_before(
                 binding: Box::new(binding.clone()),
                 words: McpWriteFailureWords::service(CONFIG_UNREAD_WORDS),
             }
-        })
+        });
+    admission.after_read(observed)
 }
 
 // The digest of the declaration `before` holds for `key`, `None` where it holds none; refused as
