@@ -5,7 +5,7 @@ import path from "node:path";
 import { app } from "electron";
 import type { AppUpdater, UpdateDownloadedEvent } from "electron-updater";
 import type { AppUpdateReply } from "@ai-sidekicks/contracts/release-manifest";
-import type { UpdateFailedStep, UpdateSelfBlock, UpdateState } from "#shared/preload-api.js";
+import type { UpdateFailedStep, UpdateState } from "#shared/preload-api.js";
 import { describeFailure } from "#shared/failure-message.js";
 import { PendingRelaunch, type MainOperatingSystem } from "../../operating-system/contract.js";
 import type { MainDiagnosticLog } from "../diagnostic-log.js";
@@ -51,15 +51,24 @@ export class AppUpdates {
   public static async open(options: UpdateOptions): Promise<AppUpdates> {
     const updates = new AppUpdates(options);
     try {
-      const blocked = await installBlock(options.system);
+      const blocked =
+        !app.isPackaged || app.commandLine.hasSwitch("user-data-dir")
+          ? NO_UPDATER
+          : await options.system.updateBlock?.();
       if (blocked !== undefined) {
         updates.#show({ status: "unavailable", cannotUpdateItself: blocked });
       } else {
-        updates.#record = await readRecord(updates.#userData, app.getVersion(), options.system);
+        // A replacement may have lost its feed. Keep supervision and recovery
+        // for this destination even when no new update can be offered.
+        const version = app.getVersion();
+        updates.#record = await readRecord(updates.#userData, version, options.system);
         const install = updates.#record?.install;
         updates.#recovering =
-          install !== undefined &&
-          (install.from !== app.getVersion() || install.phase !== "rolledBack");
+          install !== undefined && (install.from !== version || install.phase !== "rolledBack");
+        if (!(await hasPackagedFeed())) {
+          updates.#show({ status: "unavailable", cannotUpdateItself: NO_UPDATER });
+          return updates;
+        }
         updates.#pending = updates.#record?.staged?.version;
         // CJS exposes autoUpdater through a lazy getter on its default export.
         const { default: library } = await import("electron-updater");
@@ -225,18 +234,17 @@ export class AppUpdates {
       const interrupted = this.#interrupted;
       if (interrupted) {
         restoring();
-        await desktop.supervisor.rollbackInstall(async () => {
-          await interrupted.retry();
-          app.exit(0);
-        });
+        await desktop.supervisor.rollbackInstall(interrupted.prepare);
+        app.exit(0);
         return;
       }
       this.#show({ status: "restarting" });
       if (retry) desktop.supervisor.requestStart();
       this.#record = await finishInstall(record, desktop, this.#options.system, retry, restoring);
       this.#recovering = false;
-      if (!this.#feed) return;
-      if (this.#record?.install?.phase === "rolledBack") {
+      if (!this.#feed) {
+        this.#show({ status: "unavailable", cannotUpdateItself: NO_UPDATER });
+      } else if (this.#record?.install?.phase === "rolledBack") {
         this.#show({ status: "rolledBack", version: record.latest.version });
       } else if (this.#record) {
         this.#show({ status: "error", step: "restart" });
@@ -389,17 +397,14 @@ export class AppUpdates {
   }
 }
 
-async function installBlock(system: MainOperatingSystem): Promise<UpdateSelfBlock | undefined> {
-  if (!app.isPackaged || app.commandLine.hasSwitch("user-data-dir")) return NO_UPDATER;
-  const block = await system.updateBlock?.();
-  if (block) return block;
+async function hasPackagedFeed(): Promise<boolean> {
   // Only use the config supplied by the distribution. No inherited URL or
   // developer fallback is allowed to select a feed for an installation.
   try {
     const config = await lstat(path.join(process.resourcesPath, "app-update.yml"));
-    return config.isFile() ? undefined : NO_UPDATER;
+    return config.isFile();
   } catch (error) {
-    if (isMissingPath(error)) return NO_UPDATER;
+    if (isMissingPath(error)) return false;
     throw error;
   }
 }

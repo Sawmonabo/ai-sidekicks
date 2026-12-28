@@ -87,6 +87,9 @@ export interface LoginAgent {
 /** The native relauncher waits for this desktop to exit. */
 export type RelaunchInstaller = (options?: RelaunchOptions) => void;
 
+/** Apply an authenticated restore immediately after the supervisor confirms the service stopped. */
+export type PreparedRestore = () => void | Promise<void>;
+
 /** A previous installation, kept privately until the replacement service answers. */
 export interface InstallRecovery {
   /** The canonical destination shared by the original and replacement app. */
@@ -102,13 +105,13 @@ export interface InstallRecovery {
     /** Schedule only the install checked above. Otherwise use the platform updater. */
     readonly handOff?: (relaunch: RelaunchInstaller) => void;
   }>;
-  /** Reauthenticate the bytes independently of the receipt before scheduling the launch. */
-  putBackPreviousInstall(
+  /** Reauthenticate the bytes independently of the receipt without changing the installation. */
+  prepareRestore(
     copyId: string,
     version: string,
     fingerprint: string,
     relaunch: RelaunchInstaller,
-  ): Promise<void>;
+  ): Promise<PreparedRestore>;
   /** Discard only the copy made for this attempt. */
   discardPreviousInstall(copyId: string): Promise<void>;
 }
@@ -185,10 +188,10 @@ export interface MainOperatingSystem
 /** A completed swap whose launch and reversal both failed. Preserve the receipt
  * and retry only the launch of the checked replacement. */
 export class PendingRelaunch extends Error {
-  public readonly retry: () => Promise<void>;
+  public readonly prepare: () => Promise<() => void>;
 
-  public constructor(retry: () => Promise<void>, cause: unknown) {
+  public constructor(prepare: () => Promise<() => void>, cause: unknown) {
     super("The installation changed but the app could not reopen.", { cause });
-    this.retry = retry;
+    this.prepare = prepare;
   }
 }

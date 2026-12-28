@@ -13,10 +13,16 @@ use sidekicks_std::mutex_lock::lock;
 
 use crate::ipc::local_gateway::{SupervisionDisconnectReason, SupervisionHooks};
 
-/// Where the daemon is in its own life: starting until it is ready, then running, degraded once
-/// its listener failed, and stopping from its stop on.
+/// Startup can still fail after a database or listener fault. Keep the fault until readiness
+/// so clients can rely on both Running and Degraded to mean startup completed.
 pub(crate) struct ProcessStateTracker {
-    state: Mutex<DaemonProcessState>,
+    state: Mutex<ProcessState>,
+}
+
+enum ProcessState {
+    Starting { degraded: bool },
+    Ready { degraded: bool },
+    Stopping,
 }
 
 /// The serving socket's hooks.
@@ -33,35 +39,41 @@ impl ProcessStateTracker {
     /// A tracker of a daemon that is starting.
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(DaemonProcessState::Starting),
+            state: Mutex::new(ProcessState::Starting { degraded: false }),
         })
     }
 
     /// Where the daemon is now.
     pub(crate) fn read(&self) -> DaemonProcessState {
-        *lock(&self.state)
-    }
-
-    /// The start is done: a daemon still starting runs, and one whose listener failed meanwhile
-    /// stays degraded.
-    pub(crate) fn mark_ready(&self) {
-        let mut state = lock(&self.state);
-        if *state == DaemonProcessState::Starting {
-            *state = DaemonProcessState::Running;
+        match *lock(&self.state) {
+            ProcessState::Starting { .. } => DaemonProcessState::Starting,
+            ProcessState::Ready { degraded: false } => DaemonProcessState::Running,
+            ProcessState::Ready { degraded: true } => DaemonProcessState::Degraded,
+            ProcessState::Stopping => DaemonProcessState::Stopping,
         }
     }
 
-    /// The listener failed: the daemon serves with a fault, unless it is already stopping.
-    pub(crate) fn mark_degraded(&self) {
+    /// Publish readiness with any faults recorded during startup.
+    pub(crate) fn mark_ready(&self) {
         let mut state = lock(&self.state);
-        if *state != DaemonProcessState::Stopping {
-            *state = DaemonProcessState::Degraded;
+        if let ProcessState::Starting { degraded } = *state {
+            *state = ProcessState::Ready { degraded };
+        }
+    }
+
+    /// Record a fault unless the service is already stopping.
+    pub(crate) fn mark_degraded(&self) {
+        match &mut *lock(&self.state) {
+            ProcessState::Starting { degraded } | ProcessState::Ready { degraded } => {
+                *degraded = true;
+            }
+            ProcessState::Stopping => {}
         }
     }
 
     /// The stop has begun.
     pub(crate) fn mark_stopping(&self) {
-        *lock(&self.state) = DaemonProcessState::Stopping;
+        *lock(&self.state) = ProcessState::Stopping;
     }
 }
 

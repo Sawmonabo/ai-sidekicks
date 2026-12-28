@@ -75,7 +75,7 @@ export const windowsInstallRecovery: InstallRecovery = {
     };
   },
 
-  async putBackPreviousInstall(copyId, version, fingerprint, relaunch) {
+  async prepareRestore(copyId, version, fingerprint, relaunch) {
     const feed = await packagedFeed();
     const current = app.getVersion();
     const { previous, next } = await releaseDigests(feed, "exe", version, current);
@@ -90,9 +90,11 @@ export const windowsInstallRecovery: InstallRecovery = {
     const target = await verifyInstall(feed.publisherName, copy, installed);
     if (fingerprint !== installFingerprint(copyId, version, current, target, previous, next))
       throw new Error("The installation changed during the update.");
-    checkNext();
-    checkPrevious();
-    runInstaller(copy, relaunch);
+    return () => {
+      checkNext();
+      checkPrevious();
+      runInstaller(copy, relaunch);
+    };
   },
 
   async discardPreviousInstall(copyId) {

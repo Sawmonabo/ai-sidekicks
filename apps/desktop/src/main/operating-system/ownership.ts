@@ -33,10 +33,10 @@ function contains(folder: string, candidate: string): boolean {
   return !path.isAbsolute(relative) && relative.split(path.sep)[0] !== "..";
 }
 
-/** Reject links and shared files. On systems with user ids, also require the current owner. */
+/** Reject links and shared writes. On systems with user ids, also require the current owner. */
 export function readOwnedPath(
   target: string,
-  kind: "folder" | "privateFolder" | "privateFile",
+  kind: "folder" | "privateFolder" | "privateFile" | "executable",
 ): BigIntStats | undefined {
   if (!path.isAbsolute(target)) throw new Error("An absolute path is required for app data.");
   const entry = lstatSync(target, { bigint: true, throwIfNoEntry: false });
@@ -44,8 +44,13 @@ export function readOwnedPath(
   const user = process.getuid?.();
   const isPrivate = user === undefined || (entry.mode & 0o077n) === 0n;
   const isExpected =
-    kind === "privateFile" ? entry.isFile() && entry.nlink === 1n : entry.isDirectory();
-  if (kind !== "folder" && !isPrivate) throw new Error(`The path ${target} must be private.`);
+    kind === "privateFile" || kind === "executable"
+      ? entry.isFile() && entry.nlink === 1n
+      : entry.isDirectory();
+  if ((kind === "privateFolder" || kind === "privateFile") && !isPrivate)
+    throw new Error(`The path ${target} must be private.`);
+  if (kind === "executable" && user !== undefined && (entry.mode & 0o122n) !== 0o100n)
+    throw new Error(`Cannot verify executable permissions for ${target}.`);
   if (!isExpected || (user !== undefined && entry.uid !== BigInt(user))) {
     throw new Error(`Cannot verify ownership of ${target}.`);
   }

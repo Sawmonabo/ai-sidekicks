@@ -30,7 +30,7 @@ export const macInstallRecovery: InstallRecovery = {
     return { fingerprint: installFingerprint(copyId, app.getVersion(), staged.version, bundle) };
   },
 
-  async putBackPreviousInstall(copyId, version, fingerprint, relaunch) {
+  async prepareRestore(copyId, version, fingerprint, relaunch) {
     const bundle = await installedBundle();
     if (installFingerprint(copyId, version, app.getVersion(), bundle) !== fingerprint)
       throw new Error("The installation changed during the update.");
@@ -40,14 +40,16 @@ export const macInstallRecovery: InstallRecovery = {
     const rejected = path.join(root, REJECTED);
     if (readOwnedPath(rejected, "folder")) throw new Error("An earlier restore did not finish.");
     await verifyCopy(copy, bundle, version);
-    relaunch();
-    await rename(bundle, rejected);
-    try {
-      await rename(copy, bundle);
-    } catch (failure) {
-      await rename(rejected, bundle);
-      throw failure;
-    }
+    return async () => {
+      relaunch();
+      await rename(bundle, rejected);
+      try {
+        await rename(copy, bundle);
+      } catch (failure) {
+        await rename(rejected, bundle);
+        throw failure;
+      }
+    };
   },
 
   async discardPreviousInstall(copyId) {

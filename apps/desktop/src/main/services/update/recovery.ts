@@ -60,8 +60,8 @@ export async function finishInstall(
       { latest, install: { ...install, phase: "restoring", cause: "serviceStartFailed" } },
       system,
     );
-    await recovery.putBackPreviousInstall(copyId, from, fingerprint, relaunchInstaller);
-    app.exit(0);
+    return recovery.prepareRestore(copyId, from, fingerprint, relaunchInstaller);
   });
+  app.exit(0);
   return record;
 }

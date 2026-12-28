@@ -16,6 +16,7 @@ import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
 
 import { SERVICE_START_BACKOFF_MS } from "#shared/daemon/restart-backoff.js";
+import type { PreparedRestore } from "#main/operating-system/contract.js";
 import type {
   DaemonConnection,
   MainProcessState,
@@ -35,6 +36,7 @@ import {
   type CurrentLink,
   isLinkedProcessRunning,
   OpeningLink,
+  PendingRelease,
   connectOrStart,
   type LinkAdmission,
   waitForStartedService,
@@ -59,7 +61,7 @@ export class DaemonSupervisor implements ClientHelperListener {
   #phase: SupervisorPhase = "idle";
   #current: CurrentLink | undefined;
   #startingLink: OpeningLink | undefined;
-  #pendingRelease: string | undefined;
+  #pendingRelease: PendingRelease | undefined;
   #maintenance: "erase" | "restore" | "update" | undefined;
   #releaseWait: AbortController | undefined;
   #withdrawRestart: AbortController | undefined;
@@ -178,11 +180,12 @@ export class DaemonSupervisor implements ClientHelperListener {
 
   /** An install needs a completed service startup before a link can open the desktop. */
   public requireReadyRelease(version: string): void {
-    this.#pendingRelease = version;
+    this.#pendingRelease = new PendingRelease(version);
   }
 
   /** Keep the client through socket retries and replace a service that exits or stops answering. */
   public linkStateChanged(state: ClientHelperLinkState): void {
+    if (typeof state === "object") this.#pendingRelease?.observe(state.reopened);
     if (this.#phase === "starting") this.#startingLink?.update(state);
     if (this.#phase !== "linked" || state === "quiet" || state === "open") return;
     this.#startingLink?.update("down");
@@ -294,11 +297,18 @@ export class DaemonSupervisor implements ClientHelperListener {
   }
 
   /** Exclude retries and data replacement while putting back a failed installation. */
-  public async rollbackInstall(restore: () => Promise<void>): Promise<void> {
+  public async rollbackInstall(prepare: () => Promise<PreparedRestore>): Promise<void> {
     await this.#ending;
-    if (this.#phase !== "degraded" || !this.#canRefresh()) throw new Error("The service changed.");
+    const pending = this.#pendingRelease;
+    if (this.#phase !== "degraded" || !this.#canRefresh() || !pending)
+      throw new Error("The service changed.");
+    if (this.#liveStartedService()) throw new Error("The background service is still running.");
     this.#maintenance = "update";
     try {
+      await pending.requireExited(this.#helper);
+      const restore = await prepare();
+      await pending.requireStopped(this.#helper);
+      if (this.#isLettingGo()) throw new Error("The app is quitting.");
       await restore();
     } finally {
       this.#maintenance = undefined;
@@ -495,6 +505,7 @@ export class DaemonSupervisor implements ClientHelperListener {
         throw new DaemonRefusal(outcome.error);
       }
       handshake = outcome;
+      this.#pendingRelease?.observe(handshake);
     } catch (failure) {
       if (!(failure instanceof ClientAddonLoadError)) await this.#status.readSetting();
       this.#cannotStart ??= this.#status.loginRefusal();
@@ -581,6 +592,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     // A replacement may still be starting when its client helper exits.
     let started = this.#liveStartedService();
     if (started === undefined) {
+      if (this.#pendingRelease) await this.#pendingRelease.requireExited(this.#helper);
       try {
         started = await startService(() => !this.#isLettingGo());
       } catch (failure) {
@@ -599,7 +611,7 @@ export class DaemonSupervisor implements ClientHelperListener {
       if (started?.hasExited()) this.#cannotStart = await this.#status.cannotStart(failure);
       throw failure;
     }
-    if (started && "error" in waited) this.#endStartedService();
+    if (started && "error" in waited && !this.#pendingRelease) this.#endStartedService();
     return waited;
   }
 

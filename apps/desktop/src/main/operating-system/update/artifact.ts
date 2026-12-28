@@ -112,9 +112,9 @@ export async function keepArtifact(
   return checkRetainedArtifact(copy, digest);
 }
 
-/** Recheck the owned folder and the actual retained bytes before a restore. */
+/** The private folder protects an exchanged AppImage even when it retains mode 0755. */
 export async function checkRetainedArtifact(copy: string, digest: string): Promise<() => void> {
-  if (!readOwnedPath(path.dirname(copy), "privateFolder") || !readOwnedPath(copy, "privateFile"))
+  if (!readOwnedPath(path.dirname(copy), "privateFolder") || !readOwnedPath(copy, "executable"))
     throw new Error("The previous installation is unavailable.");
   return checkArtifact(copy, digest);
 }
@@ -124,7 +124,7 @@ export async function discardArtifact(copy: string): Promise<void> {
   const root = path.dirname(copy);
   if (!readOwnedPath(root, "privateFolder")) return;
   if ((await realpath(root)) !== root) throw new Error("The recovery directory moved.");
-  if (readOwnedPath(copy, "privateFile")) await unlink(copy);
+  if (readOwnedPath(copy, "executable")) await unlink(copy);
   await rmdir(root);
 }
 

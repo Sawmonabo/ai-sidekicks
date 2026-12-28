@@ -35,7 +35,8 @@ export async function installRelease(
   interrupted: PendingRelaunch | undefined,
 ): Promise<void> {
   if (interrupted) {
-    await interrupted.retry();
+    const launch = await interrupted.prepare();
+    launch();
     desktop.beforeQuit();
     app.quit();
     return;

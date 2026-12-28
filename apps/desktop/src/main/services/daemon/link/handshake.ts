@@ -88,6 +88,37 @@ export async function isLinkedProcessRunning(
   return sameProcess(found, identity);
 }
 
+/** Keep the verified service identity through startup timeouts and manual retries. */
+export class PendingRelease {
+  #responder: ProcessIdentity | undefined;
+
+  public constructor(public readonly version: string) {}
+
+  public observe(handshake: ClientHelperHandshake): void {
+    this.#responder = handshake.verifiedProcess;
+  }
+
+  /** A lost socket alone cannot authorize starting a replacement. */
+  public async requireExited(
+    helper: Pick<ClientHelperProcess, "readProcessIdentity">,
+  ): Promise<void> {
+    if (this.#responder && (await isLinkedProcessRunning(helper, this.#responder)))
+      throw new Error("The background service is still running.");
+  }
+
+  /** Also check for a new listener or one that never completed a handshake.
+   * Only an absent listener permits rollback. Leave any live service alone. */
+  public async requireStopped(helper: DaemonSupervisorOptions["helper"]): Promise<void> {
+    await this.requireExited(helper);
+    const probe = await helper.connect(false);
+    if (!("error" in probe)) {
+      this.observe(probe);
+      helper.closeLink();
+    } else if (probe.isNotListening) return;
+    throw new Error("Could not confirm the background service stopped.");
+  }
+}
+
 /** The decision for a single verified connection, before it reaches any window. */
 export interface LinkAdmission {
   readonly handshake: ClientHelperHandshake;
@@ -126,7 +157,7 @@ export class OpeningLink {
     initial: ClientHelperHandshake,
     { helper, loginAgent }: Pick<DaemonSupervisorOptions, "helper" | "loginAgent">,
     canStart: () => boolean,
-    version?: string,
+    pending?: PendingRelease,
   ): Promise<LinkAdmission> {
     if (this.#current === "lost") throw new Error(NOT_CONNECTED_MESSAGE);
     const handshake = this.#current ?? initial;
@@ -138,8 +169,8 @@ export class OpeningLink {
       this.#loginChanged = false;
       takeover = loginAgent ? await loginAgent.recheckTakeover(canStart) : false;
       this.requireCurrent(handshake);
-      if (version && !ready && !takeover) {
-        await this.#waitUntilReady(helper, handshake, version);
+      if (pending && !ready && !takeover) {
+        await this.#waitUntilReady(helper, handshake, pending.version);
         this.requireCurrent(handshake);
         ready = true;
       }
@@ -148,7 +179,7 @@ export class OpeningLink {
   }
 
   /** The socket opens before startup recovery can fail. Count each lost attempt,
-   * accepting only a running response from this exact, still-admitted link. */
+   * accepting only completed startup on this exact, still-admitted link. */
   async #waitUntilReady(
     helper: Pick<ClientHelperProcess, "call">,
     handshake: ClientHelperHandshake,
@@ -168,7 +199,7 @@ export class OpeningLink {
         status.version !== version
       )
         throw new Error("The background service changed during startup.");
-      if (status.processState === "running") return;
+      if (status.processState === "running" || status.processState === "degraded") return;
       if (status.processState !== "starting")
         throw new Error("The background service did not finish starting.");
       await pause(delay, undefined, { signal });

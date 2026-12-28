@@ -1,5 +1,4 @@
-import { chmodSync } from "node:fs";
-import { lstat, realpath, statfs } from "node:fs/promises";
+import { realpath, statfs } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { app } from "electron";
@@ -32,15 +31,7 @@ export async function installedAppImage(): Promise<string | undefined> {
   )
     return undefined;
   const directory = readOwnedPath(path.dirname(image), "folder");
-  const entry = await lstat(image);
-  if (
-    !directory ||
-    (directory.mode & 0o022n) !== 0n ||
-    !entry.isFile() ||
-    entry.nlink !== 1 ||
-    entry.uid !== process.getuid?.() ||
-    (entry.mode & 0o122) !== 0o100
-  )
+  if (!directory || (directory.mode & 0o022n) !== 0n || !readOwnedPath(image, "executable"))
     return undefined;
   return image;
 }
@@ -70,7 +61,7 @@ export const linuxInstallRecovery: InstallRecovery = {
     };
   },
 
-  async putBackPreviousInstall(copyId, version, fingerprint, relaunch) {
+  async prepareRestore(copyId, version, fingerprint, relaunch) {
     const { image, copy } = await imagePaths(copyId);
     const current = app.getVersion();
     const { previous, next } = await releaseDigests(
@@ -83,9 +74,11 @@ export const linuxInstallRecovery: InstallRecovery = {
       throw new Error("The installation changed during the update.");
     const checkNext = await checkArtifact(image, next);
     const checkPrevious = await checkRetainedArtifact(copy, previous);
-    checkNext();
-    checkPrevious();
-    exchange(image, copy, previous, next, relaunch);
+    return () => {
+      checkNext();
+      checkPrevious();
+      exchange(image, copy, previous, next, relaunch);
+    };
   },
 
   async discardPreviousInstall(copyId) {
@@ -126,7 +119,6 @@ function exchange(
   swap();
   const launch = (): void => relaunch({ execPath: image, args: [] });
   try {
-    chmodSync(copy, 0o700);
     // The inner executable belongs to a mount that goes away on exit.
     launch();
   } catch (error) {
@@ -137,9 +129,11 @@ function exchange(
         if ((await requiredImage()) !== image) throw new Error("The AppImage moved.");
         const check = await checkArtifact(image, digest);
         const checkRetained = await checkRetainedArtifact(copy, retainedDigest);
-        check();
-        checkRetained();
-        launch();
+        return () => {
+          check();
+          checkRetained();
+          launch();
+        };
       }, failure);
     }
     throw error;
