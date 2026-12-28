@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useId, useMemo } from "react";
 import type { MachineEntry } from "@ai-sidekicks/contracts/device";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type {
@@ -54,9 +54,10 @@ export function TransferSelection({
   const matches = projects.filter((entry) => entry.matches);
   const mount = intent.mount ?? (matches.length === 1 ? matches[0]?.repoMountId : undefined);
   const project = projects.find((entry) => entry.repoMountId === mount);
-  const current = accounts.find((entry) => entry.isCurrent);
+  const pathId = useId();
+  const current = preview.sourcePinned ? undefined : accounts.find((entry) => entry.isCurrent);
   const followCurrent =
-    intent.account === null || (intent.account === undefined && !preview.sourcePinned);
+    !preview.sourcePinned && (intent.account === null || intent.account === undefined);
   const pin = intent.account ?? (accounts.length === 1 ? accounts[0]?.accountId : undefined);
   const accountId = (followCurrent ? current : accounts.find((entry) => entry.accountId === pin))
     ?.accountId;
@@ -90,6 +91,7 @@ export function TransferSelection({
               <span className="meridian-form__label">Project</span>
               <select
                 className="meridian-form__input"
+                aria-describedby={project ? pathId : undefined}
                 value={project?.repoMountId ?? ""}
                 onChange={(event) =>
                   change({
@@ -107,7 +109,7 @@ export function TransferSelection({
                     {[
                       entry.label,
                       placeName(entry.place),
-                      entry.path,
+                      entry !== project && entry.path,
                       entry.matches && "Matching repository",
                     ]
                       .filter(Boolean)
@@ -116,6 +118,11 @@ export function TransferSelection({
                 ))}
               </select>
             </label>
+          )}
+          {project && (
+            <bdi id={pathId} className="meridian-session-transfer__path">
+              {project.path}
+            </bdi>
           )}
           {!project && !matches.length && (
             <div className="meridian-session-transfer__line">
@@ -143,7 +150,7 @@ export function TransferSelection({
             onChange={(event) => {
               const value = event.currentTarget.value;
               const pick = accounts.find((entry) => "pin:" + entry.accountId === value);
-              if (value === "follow" || pick)
+              if ((value === "follow" && current) || pick)
                 change({ ...intent, account: pick?.accountId ?? null });
             }}
           >

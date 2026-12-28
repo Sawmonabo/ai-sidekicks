@@ -60,33 +60,37 @@ export function TransferFiles({
             {files.slice(start, end).map((file) => {
               const { path, ignored, untracked, staged, unstaged, deleted } = file;
               const name = <bdi className="meridian-session-transfer__path">{path}</bdi>;
-              if (ignored) return <span key={path}>{name} · Ignored, excluded</span>;
-              if (!untracked) {
-                const states = [
-                  staged && "Staged",
-                  unstaged && "Unstaged",
-                  deleted && "Deleted",
-                ].filter(Boolean);
-                return (
-                  <span key={path}>
-                    {name} · {states.join(" · ")}
-                  </span>
-                );
-              }
+              // An index deletion and the new file at the same path travel independently.
+              const states = [
+                staged && "Staged",
+                unstaged && "Unstaged",
+                deleted && "Deleted",
+                ignored && (deleted ? "Ignored replacement excluded" : "Ignored, excluded"),
+              ].filter(Boolean);
+              const tracked = states.length > 0 && (
+                <span>
+                  {name} · {states.join(" · ")}
+                </span>
+              );
+              if (ignored || !untracked) return <div key={path}>{tracked}</div>;
               return (
-                <label key={path}>
-                  <input
-                    type="checkbox"
-                    checked={selected.has(path)}
-                    onChange={(event) => {
-                      const next = new Set(selected);
-                      if (event.currentTarget.checked) next.add(path);
-                      else next.delete(path);
-                      onChange(next);
-                    }}
-                  />{" "}
-                  {name}
-                </label>
+                <div key={path} className="meridian-session-transfer__line">
+                  {tracked}
+                  <label>
+                    <input
+                      type="checkbox"
+                      aria-label={tracked ? "Include replacement for " + path : undefined}
+                      checked={selected.has(path)}
+                      onChange={(event) => {
+                        const next = new Set(selected);
+                        if (event.currentTarget.checked) next.add(path);
+                        else next.delete(path);
+                        onChange(next);
+                      }}
+                    />{" "}
+                    {tracked ? "Include replacement" : name}
+                  </label>
+                </div>
               );
             })}
           </div>
@@ -103,13 +107,11 @@ function changeSummary({ git, files, localCommits }: WorkspaceTransferPreview) {
     ignored = 0,
     deleted = 0;
   for (const file of files) {
+    if (file.staged) staged++;
+    if (file.unstaged) unstaged++;
+    if (file.deleted) deleted++;
     if (file.ignored) ignored++;
-    else {
-      if (file.staged) staged++;
-      if (file.unstaged) unstaged++;
-      if (file.untracked) added++;
-      if (file.deleted) deleted++;
-    }
+    else if (file.untracked) added++;
   }
   const summary = [
     ...(git

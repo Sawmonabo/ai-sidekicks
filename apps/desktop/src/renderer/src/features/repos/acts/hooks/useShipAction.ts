@@ -68,11 +68,12 @@ export function usePreview(
 export function useShipAction(
   bridge: PlatformBridge,
   sessionId: SessionId,
-  settled: (success: boolean) => void,
+  settled: (completed?: GitActionPreviewRequest["act"]) => void,
 ): {
   readonly execute: (request: Submission, commands: GitActionPreviewResponse["commands"]) => void;
   readonly commands: GitActionPreviewResponse["commands"] | undefined;
   readonly active: boolean;
+  readonly act: GitActionPreviewRequest["act"] | undefined;
   readonly frame: GitActFrame | undefined;
   readonly streamFailed: boolean;
   readonly error: string | undefined;
@@ -110,7 +111,7 @@ export function useShipAction(
         setStreamFailed(false);
         if (progress.commands.some((command) => command.state === "running")) return;
         const success = progress.commands.every((command) => command.state === "done");
-        settled(success);
+        settled(success ? started.request.act : undefined);
         if (success) {
           controller.clearAct();
           setFrame(undefined);
@@ -136,6 +137,7 @@ export function useShipAction(
   return {
     execute,
     commands: started?.commands,
+    act: started?.request.act,
     active: started !== undefined || reading.status === "sending",
     frame,
     streamFailed,

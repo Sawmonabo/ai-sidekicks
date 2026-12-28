@@ -8,6 +8,7 @@ import { CONNECTION_UNAVAILABLE_CODE } from "@ai-sidekicks/contracts/jsonrpc/mes
 import type { RepoMountId } from "@ai-sidekicks/contracts/repo/mount";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
@@ -41,12 +42,17 @@ export function ShipStrip({
   branch: { read, state },
 }: ShipStripProps): React.JSX.Element {
   const clock = useClock();
-  const [form, setForm] = useState<{ act: FormAction; head: string }>();
+  const [commitHead, setCommitHead] = useState<string>();
+  const [proposal, setProposal] = useState<{
+    head: string;
+    host: NonNullable<GitBranchContextReadResponse["hostKind"]>;
+  }>();
   const [held, setHeld] = useState<{ value: GitBranchContextReadResponse; completed: boolean }>();
   const refresh = useCallback(
-    (success: boolean) => {
-      if (success) {
-        setForm(undefined);
+    (completed?: Action) => {
+      if (completed) {
+        if (completed === "commit") setCommitHead(undefined);
+        if (completed === "openChangeRequest") setProposal(undefined);
         if (read?.state.kind === "loaded") setHeld({ value: read.state.value, completed: true });
       }
       read?.refresh("user-request");
@@ -62,7 +68,7 @@ export function ShipStrip({
   const failure = state.kind === "failed" && state.refusal.code !== CONNECTION_UNAVAILABLE_CODE && (
     <div className="meridian-ship__line">
       Couldn't load git status
-      {state.retryStanding !== "retrying" && <TryAgainButton onPress={() => refresh(false)} />}
+      {state.retryStanding !== "retrying" && <TryAgainButton onPress={() => refresh()} />}
     </div>
   );
   if (context === undefined)
@@ -73,21 +79,29 @@ export function ShipStrip({
     );
   const isCurrent = state.kind === "loaded" && held?.completed !== true;
   const waitReason = isLive ? WAIT_REASON : undefined;
-  const { primary, alternate, sentence, request } = branchActions(context);
+  const { headBranch, hostKind } = context;
+  const host = requestWords(hostKind ?? proposal?.host);
+  const requestName = host.name.toLowerCase();
+  const { primary, alternate, sentence } = branchActions(context, requestName);
+  const offered = (act: Action) => act === primary || act === alternate;
+  const committing = commitHead === headBranch && offered("commit");
+  if (commitHead && !committing) setCommitHead(undefined);
+
+  // A local-only response during host backoff says nothing about an open proposal.
+  // Keep its editors mounted through local actions, never across a branch or host switch.
+  const drafting = proposal?.head === headBranch && (!hostKind || proposal.host === hostKind);
+  if (proposal && !drafting) setProposal(undefined);
+  const canOpen = offered("openChangeRequest");
   const labels = {
     commit: "Commit",
     push: "Push",
     pull: "Pull",
-    openChangeRequest: `Open ${request}`,
+    openChangeRequest: "Open " + requestName,
   };
-  const selected =
-    form?.head === context.headBranch && (form.act === primary || form.act === alternate)
-      ? form.act
-      : undefined;
-  if (form !== undefined && selected === undefined) setForm(undefined);
-  const close = () => {
+  const startForm = (act: FormAction) => {
     progress.close();
-    setForm(undefined);
+    if (act === "commit") setCommitHead(headBranch);
+    else if (hostKind) setProposal({ head: headBranch, host: hostKind });
   };
   const actionButton = (act: Action, isPrimary: boolean, values?: GitActionPreviewRequest) => (
     <ShipButton
@@ -96,18 +110,34 @@ export function ShipStrip({
       context={context}
       label={labels[act]}
       isPrimary={isPrimary}
-      isCurrent={isCurrent}
+      isCurrent={isCurrent && (act !== "openChangeRequest" || canOpen)}
       waitReason={waitReason}
       progress={progress}
       request={act === "push" || act === "pull" ? { act, sessionId } : values}
       open={
-        selected === undefined && (act === "commit" || act === "openChangeRequest")
-          ? () => {
-              progress.close();
-              setForm({ act, head: context.headBranch });
-            }
+        (act === "commit" && !committing) || (act === "openChangeRequest" && !drafting)
+          ? () => startForm(act)
           : undefined
       }
+    />
+  );
+  const form = (act: FormAction) => (
+    <ShipForm
+      key={JSON.stringify([headBranch, act])}
+      bridge={bridge}
+      sessionId={sessionId}
+      repoMountId={repoMountId}
+      context={context}
+      act={act}
+      hidden={progress.active || Boolean(failure) || (act === "openChangeRequest" && committing)}
+      isCurrent={isCurrent}
+      waitReason={waitReason}
+      submit={(request) => actionButton(act, true, request)}
+      cancel={() => {
+        progress.close();
+        if (act === "commit") setCommitHead(undefined);
+        else setProposal(undefined);
+      }}
     />
   );
   return (
@@ -118,31 +148,30 @@ export function ShipStrip({
           <span>{sentence}</span>
         </div>
       )}
-      {selected !== undefined ? (
-        <ShipForm
-          key={JSON.stringify([context.headBranch, selected])}
-          bridge={bridge}
-          sessionId={sessionId}
-          repoMountId={repoMountId}
-          context={context}
-          act={selected}
-          hidden={progress.active || Boolean(failure)}
-          isCurrent={isCurrent}
-          waitReason={waitReason}
-          submit={(request) => actionButton(selected, true, request)}
-          cancel={close}
-        />
-      ) : (
-        !progress.active &&
-        !failure && (
-          <div className="meridian-ship__buttons">
-            {primary !== undefined && actionButton(primary, true)}
-            {alternate !== undefined && actionButton(alternate, false)}
-          </div>
-        )
+      {drafting && !hostKind && isCurrent && !committing && (
+        <div className="meridian-ship__line">
+          <AnnouncedLine
+            element="span"
+            politeness="assertive"
+            words={"Couldn't check " + host.service}
+          />
+          <TryAgainButton onPress={() => refresh()} />
+        </div>
+      )}
+      {drafting && form("openChangeRequest")}
+      {committing && form("commit")}
+      {!committing && (!drafting || !canOpen) && !progress.active && !failure && (
+        <div className="meridian-ship__buttons">
+          {primary !== undefined && actionButton(primary, true)}
+          {alternate !== undefined && actionButton(alternate, false)}
+        </div>
       )}
       {progress.active && (
-        <Commands progress={progress} isCurrent={isCurrent} waitReason={waitReason} />
+        <Commands
+          progress={progress}
+          isCurrent={isCurrent && (progress.act !== "openChangeRequest" || (drafting && canOpen))}
+          waitReason={waitReason}
+        />
       )}
       {progress.error !== undefined && (
         <div className="meridian-ship__line">
@@ -150,7 +179,7 @@ export function ShipStrip({
           <TryAgainButton
             onPress={() => {
               progress.close();
-              refresh(false);
+              refresh();
             }}
           />
         </div>
@@ -159,11 +188,13 @@ export function ShipStrip({
   );
 }
 
-function branchActions(context: GitBranchContextReadResponse): {
+function branchActions(
+  context: GitBranchContextReadResponse,
+  request: string,
+): {
   readonly primary?: Action;
   readonly alternate?: Action;
   readonly sentence: string;
-  readonly request: string;
 } {
   const {
     pendingOperation,
@@ -176,14 +207,12 @@ function branchActions(context: GitBranchContextReadResponse): {
     unpushedCommitCount,
     hostKind,
   } = context;
-  const request = requestWords(hostKind).name.toLowerCase();
   if (pendingOperation !== undefined)
     return {
-      request,
       sentence: `A ${pendingOperation.kind} is in progress — run ${pendingOperation.endCommand} in the terminal.`,
     };
   if (headBranch === "HEAD")
-    return { request, sentence: "Detached HEAD · switch branches in the terminal." };
+    return { sentence: "Detached HEAD · switch branches in the terminal." };
   const existing = context.changeRequests.find((item) => item.state === "open");
   const actions: Action[] = [];
   if (uncommittedFileCount > 0) actions.push("commit");
@@ -212,7 +241,6 @@ function branchActions(context: GitBranchContextReadResponse): {
   else if (primary === "openChangeRequest") facts.push(`Pushed · no ${request}`);
   if (existing !== undefined) facts.push(`${requestLabel(hostKind, existing.number)} open`);
   return {
-    request,
     sentence: facts.join(" · ") || "Everything committed",
     ...(primary === undefined ? {} : { primary }),
     ...(alternate === undefined ? {} : { alternate }),
