@@ -24,6 +24,7 @@ import { formatByteQuantity } from "#renderer/lib/wire/figures.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 import type { FilePathRef } from "#shared/preload-api.js";
 import type { ComposerHeldDraft } from "../held-draft/holder.js";
+import { LatestPick, type PickCount } from "./pick-count.js";
 
 /** One file offered for staging, backed by a native path token or the browser's own pick. */
 export interface OfferedFile {
@@ -84,12 +85,6 @@ export interface StagingRefusalLine {
   readonly retryRemoval?: () => void;
 }
 
-/** How many files of one pick of several were staged, while any of them was not. */
-export interface PickCount {
-  readonly attached: number;
-  readonly offered: number;
-}
-
 /** What the strip draws beside the staged files. */
 export interface ComposerStagingSnapshot {
   readonly pending: readonly PendingCopy[];
@@ -139,7 +134,7 @@ export class ComposerStaging {
   readonly #newStagingId: () => string;
   readonly #changes = new Emitter<void>("composer staging");
   #snapshot: ComposerStagingSnapshot = NOTHING_STAGING;
-  #countOwner: symbol | undefined;
+  #latestPick: LatestPick | undefined;
   #picker: Promise<boolean> | undefined;
   #covering: Promise<boolean> | undefined;
   #destination: ComposerStaging | undefined;
@@ -214,8 +209,13 @@ export class ComposerStaging {
       return;
     }
     this.#destination = destination;
-    const { refusals, pickerRefusal, pickCount } = this.#snapshot;
-    destination.restore(this.takePending());
+    const { refusals, pickerRefusal } = this.#snapshot;
+    const pending = this.takePending();
+    if (includeRefusals && this.#latestPick && (pending.length > 0 || refusals.length > 0)) {
+      destination.#latestPick = this.#latestPick;
+      this.#latestPick = undefined;
+    }
+    destination.restore(pending);
     if (includeRefusals && (refusals.length > 0 || pickerRefusal !== undefined)) {
       destination.#publish({
         ...destination.#snapshot,
@@ -228,7 +228,6 @@ export class ComposerStaging {
           ).values(),
         ],
         pickerRefusal: pickerRefusal ?? destination.#snapshot.pickerRefusal,
-        pickCount: pickCount ?? destination.#snapshot.pickCount,
       });
     }
     if (this.#picker !== undefined) {
@@ -279,7 +278,6 @@ export class ComposerStaging {
         },
       ],
       [],
-      1,
     );
   }
 
@@ -307,7 +305,7 @@ export class ComposerStaging {
     this.#stage(
       files.map((file) => this.#pick(file)),
       offerRefusals,
-      files.length + unoffered.length,
+      unoffered.length,
     );
   }
 
@@ -328,7 +326,6 @@ export class ComposerStaging {
     this.#stage(
       [line.retry],
       this.#snapshot.refusals.filter((each) => each !== line),
-      1,
     );
   }
 
@@ -336,7 +333,7 @@ export class ComposerStaging {
   public takePending(): readonly PendingCopy[] {
     const { pending } = this.#snapshot;
     if (pending.length > 0) {
-      this.#publish({ ...this.#snapshot, pending: [], pickCount: undefined });
+      this.#publish({ ...this.#snapshot, pending: [] });
     }
     return pending;
   }
@@ -346,7 +343,7 @@ export class ComposerStaging {
     if (this.#destination !== undefined) {
       this.#destination.restore(files);
     } else if (files.length > 0) {
-      this.#stage(files, this.#snapshot.refusals, files.length, true);
+      this.#stage(files, this.#snapshot.refusals, 0, true);
     }
   }
 
@@ -373,6 +370,7 @@ export class ComposerStaging {
       ...this.#pick({ ref, name: pick.name, sizeBytes }),
       fileName: pick.name,
     };
+    this.#latestPick?.prepared(pick.clientStagingId, replacement.clientStagingId);
     this.#publish({
       ...this.#snapshot,
       pending: this.#snapshot.pending.map((each) => (each === pick ? replacement : each)),
@@ -402,10 +400,10 @@ export class ComposerStaging {
     const pick = this.#snapshot.pending.find((each) => each.clientStagingId === clientStagingId);
     if (!pick) return;
     pick.cancel?.();
+    this.#latestPick?.discard(clientStagingId);
     this.#publish({
       ...this.#snapshot,
       pending: this.#snapshot.pending.filter((each) => each !== pick),
-      pickCount: undefined,
     });
   }
 
@@ -517,17 +515,16 @@ export class ComposerStaging {
   #stage(
     files: readonly PendingCopy[],
     refusals: readonly StagingRefusalLine[],
-    offered: number,
+    unoffered = 0,
     prepend = false,
   ): void {
-    const batch = Symbol();
-    this.#countOwner = batch;
+    // Files returned ahead of a later pick still belong to their original pick.
+    if (!prepend || !this.#latestPick) this.#latestPick = new LatestPick(files, unoffered);
     const picks = this.copy(files);
     const pending = this.#snapshot.pending;
     this.#publish({
       pending: prepend ? [...picks, ...pending] : [...pending, ...picks],
       refusals,
-      pickCount: picks.length === 0 ? pickCountOf(0, offered) : undefined,
       pickerRefusal: undefined,
     });
     if (picks.length === 0) {
@@ -550,33 +547,29 @@ export class ComposerStaging {
       const done = new Set<PendingCopy>();
       const failed: StagingRefusalLine[] = [];
       const added: SessionAttachmentSummary[] = [];
-      let prepared = 0;
+      let prepared = false;
       picks.forEach((pick, index) => {
         if (!active.has(pick)) return;
         const result = results[index];
         if (result === undefined) {
           // Before the first send a prepared chip stays pending until it has a session.
-          prepared++;
+          this.#latestPick?.prepared(pick.clientStagingId);
+          prepared = true;
           return;
         }
         done.add(pick);
+        const before = added.length;
         for (const part of result) {
           if (part.status === "failed") failed.push(part.line);
           else added.push(part.file);
         }
+        this.#latestPick?.settled(pick.clientStagingId, added.length - before, result.length);
       });
-      const attached = prepared + added.length;
-      // Older picks still own their chips and late failures. Only the latest owns the count.
-      const count =
-        this.#countOwner === batch
-          ? pickCountOf(attached, offered - files.length + attached + failed.length)
-          : this.#snapshot.pickCount;
-      if (done.size === 0 && (prepared === 0 || count === this.#snapshot.pickCount)) return;
+      if (done.size === 0 && !prepared) return;
       this.#publish({
         ...this.#snapshot,
         pending: this.#snapshot.pending.filter((pick) => !done.has(pick)),
         refusals: [...this.#snapshot.refusals, ...failed],
-        pickCount: count,
       });
       this.#heldDraft.addFiles(
         added,
@@ -776,8 +769,8 @@ export class ComposerStaging {
     };
   }
 
-  #publish(snapshot: ComposerStagingSnapshot): void {
-    this.#snapshot = snapshot;
+  #publish(snapshot: Omit<ComposerStagingSnapshot, "pickCount">): void {
+    this.#snapshot = { ...snapshot, pickCount: this.#latestPick?.count(snapshot.pending) };
     this.#changes.emit();
   }
 }
@@ -809,11 +802,6 @@ export function stagingRefusalWords(
     case "ownWords":
       return cause.words;
   }
-}
-
-/** The count line's figures, kept only for a pick of several that was not taken whole. */
-function pickCountOf(attached: number, offered: number): PickCount | undefined {
-  return offered > 1 && attached < offered ? { attached, offered } : undefined;
 }
 
 /** The daemon's cause as the line words it; a count refusal carries the message's file limit. */
