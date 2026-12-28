@@ -56,11 +56,12 @@ export function sessionNotesLabel(row: SessionListEntry, showCount = true): stri
     : "Notes";
 }
 
-/** The session named by an occupancy notice, once its listing has arrived. */
+/** Resolve a title from the current listing or, for display only, the last complete listing. */
 export function listedSessionName(
   directory: SessionDirectoryState,
   sessionId: string,
+  reading?: Parameters<typeof listedSessionOf>[2],
 ): string | undefined {
-  const entry = listedSessionOf(directory, sessionId);
+  const entry = listedSessionOf(directory, sessionId, reading);
   return entry === undefined ? undefined : formatWireString(sessionDisplayTitleOf(entry).text);
 }

@@ -38,11 +38,12 @@ export function RelatedSection({
   const [failure, setFailure] = useState<string>();
   const add = useRef<HTMLButtonElement>(null);
   const choosing = query !== undefined;
+  const current = sessionDirectoryFeeds.isCurrent(feed, directory);
   const candidates = useMemo(() => {
-    if (!choosing) return [];
+    if (!choosing || !current) return [];
     const linked = new Set(related?.filter((link) => link.removable).map((link) => link.sessionId));
     return sessionMentions(directory, sessionId).filter((entry) => !linked.has(entry.id));
-  }, [directory, sessionId, choosing, related]);
+  }, [directory, sessionId, choosing, current, related]);
   const prefix = query?.toLowerCase() ?? "";
   const matches = candidates.filter(({ text }) => text.toLowerCase().includes(prefix));
   function close(): void {
@@ -51,6 +52,7 @@ export function RelatedSection({
     add.current?.focus();
   }
   async function change(targetSessionId: SessionId, remove: boolean): Promise<void> {
+    if (!remove && !sessionDirectoryFeeds.isCurrent(feed, directory)) return;
     setBusy(true);
     setFailure(undefined);
     const result = await callDaemon(bridge, remove ? "session.link.remove" : "session.link.add", {
@@ -82,7 +84,9 @@ export function RelatedSection({
         <ul className="meridian-inspector__list">
           {related.map((link) => {
             const name =
-              listedSessionName(directory, link.sessionId) ?? link.name ?? "Untitled session";
+              listedSessionName(directory, link.sessionId, "lastListed") ??
+              link.name ??
+              "Untitled session";
             const label = relationship(link) + " " + name;
             return (
               <li className="meridian-inspector__row" key={link.sessionId}>
@@ -147,9 +151,7 @@ export function RelatedSection({
               }
             }}
           />
-          {directory.status === "reading" ? (
-            <LoadingNotice clock={clock} title="Loading…" placement="inline" />
-          ) : directory.status === "failed" ? (
+          {directory.status === "failed" ? (
             <InlineRefusal
               code={directory.refusal.code}
               detail={refusedActWords("load sessions", directory.refusal)}
@@ -160,6 +162,8 @@ export function RelatedSection({
                   : undefined
               }
             />
+          ) : !current ? (
+            <LoadingNotice clock={clock} title="Loading…" placement="inline" />
           ) : matches.length === 0 ? (
             <span>No matching sessions</span>
           ) : (
