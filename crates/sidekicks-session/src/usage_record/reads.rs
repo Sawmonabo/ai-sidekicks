@@ -3,7 +3,6 @@
 //! provider's turn id opened, a thread's prior counts, whether a request's rows are held, the
 //! thread tier live at an instant and the tokens of a sighting record's row.
 
-use crate::agent_tree::read::{CURRENT_HELPER_SQL, HELPER_ALIAS_JOIN};
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
@@ -29,6 +28,7 @@ use sidekicks_store::events::session::read::{
 };
 use sidekicks_store::events::session::usage::token_count_sum_sql;
 
+use crate::agent_tree::read::{CURRENT_HELPER_SQL, HELPER_ALIAS_JOIN};
 use crate::run::engine::usage_tallies::{RunUsageTally, TokenLimitStop};
 use crate::run::read::{RunStateReader, provider_lineage_sql};
 use crate::transcript::turn_attribution::RunTurnReads;

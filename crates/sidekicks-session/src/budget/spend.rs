@@ -4,7 +4,6 @@
 //! helper's own runs fold under one member and a corrected parent moves its spend with it. A row
 //! no pair has priced yet carries no figure; nothing here splits or reprices a figure.
 
-use crate::agent_tree::read::{CURRENT_HELPER_SQL, HELPER_ALIAS_JOIN};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -28,6 +27,7 @@ use sidekicks_store::events::session::read::readable_event_sql;
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 use sidekicks_store::events::session::usage::request_charges_sql;
 
+use crate::agent_tree::read::{CURRENT_HELPER_SQL, HELPER_ALIAS_JOIN};
 use crate::agent_tree::store::read_child_handle;
 use crate::run::agent::queued_run_agent_sql;
 

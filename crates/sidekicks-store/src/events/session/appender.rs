@@ -9,7 +9,7 @@
 //! - No sequence: the append path mints it inside the write.
 //! - The append receipt is returned as is.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use garde::Validate as _;
 use serde::ser::Error as _;
@@ -58,6 +58,7 @@ pub trait AppendedPayload {
 pub struct SessionEventDraft {
     moved_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     historical: bool,
+    local_usage: bool,
     session_id: SessionId,
     actor: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     correlation_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
@@ -85,6 +86,9 @@ pub(crate) struct StoredPatchPart {
 /// Why a typed event could not be drafted.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionEventDraftError {
+    /// A payer's filing must name its own session and contain only metering or pricing.
+    #[error("the usage filing does not belong to this session")]
+    InvalidUsage,
     /// A recorded value cannot be represented by its wire text type.
     #[error("an event field failed its text check")]
     Text(#[from] TextError),
@@ -103,6 +107,9 @@ pub enum SessionEventDraftError {
 pub struct UnsequencedEventEnvelope {
     /// Storage provenance for consumers that may act on a new event.
     pub(crate) historical: bool,
+    /// Only a local usage draft has this slot. The writer records a freeze here for the
+    /// commit hook, since ownership may change again before followers see the event.
+    pub(super) frozen_usage: Option<OnceLock<()>>,
     /// The event's id.
     pub id: FreeFormText<EVENT_FIELD_MAX_LEN>,
     /// When the event occurred; stored in UTC to the millisecond.
@@ -333,6 +340,22 @@ impl SessionEventDraft {
         Self::checked(session_id, None, event)
     }
 
+    /// Draft a local payer's usage even after a transfer. Rejects any other event
+    /// or session and applies the normal payload checks.
+    pub fn local_usage(
+        session_id: SessionId,
+        event: &SessionEvent,
+    ) -> Result<Self, SessionEventDraftError> {
+        if !matches!(event, SessionEvent::UsageTokenCountRecorded(row) if row.session_id == session_id)
+            && !matches!(event, SessionEvent::UsageCostUpdated(row) if row.session_id == session_id)
+        {
+            return Err(SessionEventDraftError::InvalidUsage);
+        }
+        let mut draft = Self::checked(session_id, None, event)?;
+        draft.local_usage = true;
+        Ok(draft)
+    }
+
     /// Account for a draft and its projected statements during a paged history
     /// read. The writer checks the final, partitioned write again before admission.
     pub fn history_bytes(
@@ -382,6 +405,7 @@ impl SessionEventDraft {
         Ok(Self {
             moved_id: None,
             historical: false,
+            local_usage: false,
             session_id,
             actor,
             correlation_id: None,
@@ -446,6 +470,11 @@ impl UnsequencedEventEnvelope {
         self.historical
     }
 
+    /// Whether the writer accepted this charge while execution was frozen here.
+    pub fn is_frozen_usage(&self) -> bool {
+        self.frozen_usage.as_ref().and_then(OnceLock::get).is_some()
+    }
+
     /// The envelope of `draft`, under a freshly minted id, with the linkage members given;
     /// `occurred_at` is in the stored form.
     pub fn new(
@@ -458,6 +487,7 @@ impl UnsequencedEventEnvelope {
         let SessionEventDraft {
             moved_id,
             historical,
+            local_usage,
             session_id,
             actor,
             correlation_id: draft_correlation_id,
@@ -475,6 +505,7 @@ impl UnsequencedEventEnvelope {
             occurred_at,
             actor,
             historical,
+            frozen_usage: (local_usage && !historical).then(OnceLock::new),
             correlation_id: correlation_id.or(draft_correlation_id),
             causation_id,
             version,
@@ -557,6 +588,7 @@ impl UnsequencedEventEnvelope {
                     occurred_at: self.occurred_at.clone(),
                     actor: self.actor.clone(),
                     historical: self.historical,
+                    frozen_usage: None,
                     correlation_id: self.correlation_id.clone(),
                     causation_id: self.causation_id.clone(),
                     version: self.version.clone(),

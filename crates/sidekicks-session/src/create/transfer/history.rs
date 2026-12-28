@@ -114,7 +114,8 @@ struct Message {
 pub(super) struct Incoming {
     pub(super) lead: AgentSubscribeEntry,
     pub(super) run: Option<RunId>,
-    pub(super) returning: bool,
+    pub(super) head: Option<i64>,
+    pub(super) head_guard: WriteStatement,
     pub(super) appends: Vec<Append>,
     pub(super) files: TransferFiles,
     pub(super) statements: Vec<WriteStatement>,
@@ -387,14 +388,15 @@ pub(super) fn restore(
             return Err(conflict());
         }
     }
-    statements.push(WriteStatement {
+    // Returning rows and checkpoints are remapped to exact sequence numbers.
+    let head_guard = WriteStatement {
         sql: Cow::Borrowed(
             "SELECT 1 WHERE
             (SELECT max(sequence) FROM session_events WHERE session_id=?1) IS ?2",
         ),
         bindings: StatementBindings::Positional(vec![session.to_string().into(), head.into()]),
         expected_row_count: Some(1),
-    });
+    };
     clean_agent(&mut capture.lead);
     capture.lead.agent_id = AgentId::new(&ids.map(capture.lead.agent_id)).map_err(|_| changed())?;
     capture.lead.binding.provider_account_id =
@@ -654,7 +656,8 @@ pub(super) fn restore(
     Ok(Incoming {
         lead: capture.lead,
         run,
-        returning: head.is_some(),
+        head,
+        head_guard,
         appends,
         files,
         statements,

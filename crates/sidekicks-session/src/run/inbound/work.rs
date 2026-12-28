@@ -5,7 +5,7 @@
 
 use std::error::Error;
 
-use sidekicks_contracts::run::events::CutGroupStart;
+use sidekicks_contracts::run::events::{CutGroupStart, RunStateChangeState};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
@@ -21,10 +21,8 @@ use crate::run::engine::errors::RunEngineError;
 use crate::run::engine::turns::steers::SteerRecord;
 use crate::run::engine::{KeptRunContinuation, SubagentRunStart};
 use crate::run::epochs::{DeliveryAttribution, EpochBinding};
-use crate::run::inbound::{
-    AbsorbedDelivery, InboundDispatchError, RunInboundDispatch, is_ended_run_refusal,
-    is_resumed_run_refusal,
-};
+use crate::run::inbound::{AbsorbedDelivery, InboundDispatchError, RunInboundDispatch};
+use crate::run::refusals::RunRefusal;
 use crate::run::state_change::RunStateChange;
 
 // The engine call a delivery on a binding makes once it is attributed.
@@ -220,4 +218,28 @@ impl RunInboundDispatch {
             },
         })
     }
+}
+
+// Absorb a terminal refusal only when no write of the turn's end failed.
+fn is_ended_run_refusal(error: &RunEngineError) -> bool {
+    matches!(
+        error,
+        RunEngineError::Refused(RunRefusal::AlreadyEnded { .. })
+    ) || matches!(
+        error,
+        RunEngineError::Refused(RunRefusal::InvalidTransition { from_state, .. })
+            if from_state.is_terminal()
+    )
+}
+
+// A late report can arrive after a resume has already set the run running.
+fn is_resumed_run_refusal(error: &RunEngineError) -> bool {
+    matches!(
+        error,
+        RunEngineError::Refused(RunRefusal::InvalidTransition {
+            from_state: RunState::Running,
+            to_state: RunStateChangeState::Paused | RunStateChangeState::Running,
+            ..
+        })
+    )
 }

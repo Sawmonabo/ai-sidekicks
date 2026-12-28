@@ -51,7 +51,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     Capture, ForkError, SessionCreateError, SessionForks, TransferError, changed, check_cancel,
-    files, history, no_store,
+    files, frozen_head, history, no_store,
 };
 use crate::console_state::session_mode_change_statement;
 use crate::create::provisioning::activation_events;
@@ -65,7 +65,7 @@ use crate::service::read_session_record;
 
 enum Installation {
     Ready,
-    CurrentAccountChanged,
+    Retry,
 }
 
 impl SessionForks {
@@ -194,7 +194,7 @@ impl SessionForks {
                 .await?
             {
                 Installation::Ready => return Ok(()),
-                Installation::CurrentAccountChanged => continue,
+                Installation::Retry => continue,
             }
         }
     }
@@ -394,7 +394,7 @@ impl SessionForks {
                 Ok::<_, TransferError>((incoming, prepared, related))
             })
             .await?;
-        if previous.is_some() != incoming.returning {
+        if previous.is_some() != incoming.head.is_some() {
             return Err(changed());
         }
         // prepare_birth obtains a current-account guard for an unpinned lead,
@@ -405,7 +405,7 @@ impl SessionForks {
             .await?;
         if account.provider_account_id != payer.account_id {
             return if plan.follow_current {
-                Ok(Installation::CurrentAccountChanged)
+                Ok(Installation::Retry)
             } else {
                 Err(changed())
             };
@@ -504,6 +504,8 @@ impl SessionForks {
             appends.append(&mut incoming.appends);
         }
         prelude.append(&mut incoming.files.statements);
+        let guarded_head = prelude.len();
+        prelude.push(incoming.head_guard);
         prelude.append(&mut incoming.statements);
         if let (Some(native), Some(run)) = (&prepared, incoming.run) {
             prelude.push(claim_import(
@@ -540,7 +542,7 @@ impl SessionForks {
             tree.append_binding(&mut appends).map_err(ForkError::from)?;
         }
         appends.push(binding.append);
-        if !incoming.returning {
+        if incoming.head.is_none() {
             appends.extend(activation_events(
                 session,
                 None,
@@ -608,6 +610,23 @@ impl SessionForks {
         if let Err(error) = result {
             // Only a refused guard proves this transaction rolled back. An
             // uncertain commit must be reconciled against the operation receipt.
+            if error.refused_statement_index() == Some(guarded_head)
+                && let Some(head) = incoming.head
+            {
+                // The original payer filed a late charge. Recompute every mapped
+                // sequence against the new prefix using the saved activation receipt.
+                let damaged = Arc::clone(&self.read_damaged_from_sequence);
+                let current = self
+                    .creation
+                    .reads
+                    .read(ReadLength::Short, move |reader| {
+                        Ok::<_, TransferError>(frozen_head(reader, &*damaged, session, head)?)
+                    })
+                    .await?;
+                if current.is_some_and(|value| value > head) {
+                    return Ok(Installation::Retry);
+                }
+            }
             if plan.follow_current
                 && let Some(index) = error.refused_statement_index()
                 && (index == guarded_account || index == credentials)
@@ -623,7 +642,7 @@ impl SessionForks {
                 if current.account_id != payer.account_id
                     || current.credential_generation != payer.credential_generation
                 {
-                    return Ok(Installation::CurrentAccountChanged);
+                    return Ok(Installation::Retry);
                 }
             }
             return Err(error.into());

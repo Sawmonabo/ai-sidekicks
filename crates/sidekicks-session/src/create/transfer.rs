@@ -14,6 +14,7 @@ use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSumma
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::artifacts::manifest::ArtifactManifest;
 use sidekicks_contracts::artifacts::operations::ArtifactPictureSize;
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::plan::PlanId;
@@ -39,7 +40,8 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLe
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::projection::SessionProjectionFold;
 use sidekicks_store::events::session::appender::SessionEventAppendError;
-use sidekicks_store::events::session::read::SessionEventReads;
+use sidekicks_store::events::session::ownership::writable_sql;
+use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionEventReads};
 use sidekicks_workspace::git::{links, transfer};
 use sidekicks_workspace::working_folder::{SessionWorkingFolder, read_working_folder};
 use tokio_util::sync::CancellationToken;
@@ -362,8 +364,38 @@ struct Source {
     files: Vec<PathBuf>,
 }
 
+/// Returns the frozen head if the selected revision still exists and only local billing
+/// followed it. Missing or damaged history invalidates the capture. Fails on a database error.
+pub fn frozen_head(
+    reader: &Connection,
+    damaged: &DamagedFromSequenceReader,
+    session: SessionId,
+    revision: i64,
+) -> rusqlite::Result<Option<i64>> {
+    if damaged(&session).is_some() {
+        return Ok(None);
+    }
+    reader.query_row(
+        &format!(
+            "SELECT CASE WHEN MIN(sequence)=?2 AND COUNT(*)=MAX(sequence)-?2+1
+                AND COUNT(*) FILTER (WHERE sequence>?2 AND
+                    (historical OR type NOT IN (?3,?4)))=0
+                THEN MAX(sequence) END
+             FROM session_events WHERE session_id=?1 AND sequence>=?2 AND NOT ({})",
+            writable_sql("?1")
+        ),
+        rusqlite::params![
+            session.text().as_str(),
+            revision,
+            SessionEventType::UsageTokenCountRecorded.as_str(),
+            SessionEventType::UsageCostUpdated.as_str(),
+        ],
+        |row| row.get(0),
+    )
+}
+
 impl SessionForks {
-    /// Freeze a single readable prefix and all selected files. A changed head refuses capture.
+    /// Capture the frozen conversation prefix and all selected files.
     pub async fn capture_transfer(
         &self,
         root: &StoredTree,
@@ -394,7 +426,7 @@ impl SessionForks {
                 if record.state != SessionState::Active
                     || record.workflow_definition_id.is_some()
                     || record.pending_working_folder.is_some()
-                    || events.read_head(&session).map_err(ForkError::from)? != Some(head)
+                    || frozen_head(&snapshot, &*damaged, session, head)?.is_none()
                     || (record.shape == SessionShape::Project) != selected.project_id.is_some()
                 {
                     return Err(changed());
@@ -556,8 +588,8 @@ impl SessionForks {
                 let capture: Capture = files::read(&path, "session")?;
                 let snapshot = reader.unchecked_transaction()?;
                 let events = SessionEventReads::new(&snapshot, &*damaged);
-                if events.read_head(&session).map_err(ForkError::from)?
-                    != Some(i64::from(selected.revision))
+                if frozen_head(&snapshot, &*damaged, session, i64::from(selected.revision))?
+                    .is_none()
                     || capture.state
                         != SessionStateCapture::read(&snapshot, &selected, &*damaged, &stop)?
                     || capture.plan != selected

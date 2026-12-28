@@ -49,9 +49,9 @@ use crate::run::epochs::{DeliveryAttribution, EpochBinding, EpochCursorError, Ex
 use crate::run::inbound::absorb::absorb;
 use crate::run::inbound::work::RunWork;
 use crate::run::provider_choice::ProviderChoiceResolver;
-use crate::run::refusals::RunRefusal;
 use crate::transcript::reasoning::split_reasoning_text;
 use crate::transcript::turn_attribution::CallOccurrence;
+use crate::usage_record::UsageFiling;
 use crate::waiting_changes::waiting_changes_change_statement;
 
 mod absorb;
@@ -220,15 +220,10 @@ impl RunInboundDispatch {
         }
     }
 
-    /// Dispatches one delivery. It is attributed, and a live state published, when the call is
-    /// made, before the returned future is first polled, so calls for a binding are made in its
-    /// delivery order. A piece of a run being continued waits for the continue's write, so the
-    /// caller must never await this future on the task that reads its provider's frames: a
-    /// continue's start may wait on a frame behind the piece.
-    /// Fails with [`InboundDispatchError::Cursor`] for a binding with no cursor open, on every
-    /// delivery but an after-run row, with [`RunRefusal::NotFound`] for a piece of a run with no
-    /// row, and with the engine's or the log's failure; a refusal for an ended run is an absorb,
-    /// and a resend the engine owed after a move is logged, never failed.
+    /// Attribute and publish live state in delivery order before polling. Never await a
+    /// continuation on the provider reader, since a later frame may release it.
+    /// Fails on missing runs, missing cursors (except for after-run rows), engine errors or
+    /// write errors. An ended run's refusal is absorbed and an owed resend is logged.
     pub(crate) fn dispatch<'dispatch>(
         &'dispatch self,
         delivery: InboundDelivery<'_>,
@@ -238,7 +233,9 @@ impl RunInboundDispatch {
         async move {
             match attributed? {
                 Attributed::Settled(outcome) => Ok(outcome),
-                Attributed::Append(append) => self.append(*append).await,
+                Attributed::Append(append) => {
+                    self.append(*append, SessionEventDraft::of_session).await
+                }
                 Attributed::AfterRun(after_run) => self.append_after_run(*after_run).await,
                 Attributed::Run {
                     binding,
@@ -249,8 +246,28 @@ impl RunInboundDispatch {
         }
     }
 
-    // Appends `append`; a piece whose run and every turn of it ended is absorbed instead.
-    async fn append(&self, append: PendingAppend) -> Result<InboundOutcome, InboundDispatchError> {
+    /// Keep the original payer's charge on this computer. Only metering and pricing
+    /// can pass the transfer freeze, including every preceding account in the same write.
+    /// Fails if attribution, validation or the append fails.
+    pub(crate) async fn file_usage(
+        &self,
+        filing: UsageFiling<'_>,
+    ) -> Result<InboundOutcome, InboundDispatchError> {
+        let Attributed::Append(append) = self.attribute(filing.into_delivery())? else {
+            return Err(SessionEventDraftError::InvalidUsage.into());
+        };
+        self.append(*append, SessionEventDraft::local_usage).await
+    }
+
+    // A piece whose run and every turn of it ended is absorbed instead.
+    async fn append(
+        &self,
+        append: PendingAppend,
+        draft_event: fn(
+            SessionId,
+            &SessionEvent,
+        ) -> Result<SessionEventDraft, SessionEventDraftError>,
+    ) -> Result<InboundOutcome, InboundDispatchError> {
         let PendingAppend {
             session_id,
             event,
@@ -285,7 +302,7 @@ impl RunInboundDispatch {
                 .insert(PIECE_RUN_LIVE_GUARD_INDEX, guard);
         }
         for (preceding, body) in preceding_events {
-            let draft = SessionEventDraft::of_session(session_id, &preceding)?;
+            let draft = draft_event(session_id, &preceding)?;
             linkage.preceding_events.push(match body {
                 Some(body) => draft.with_content_body(body),
                 None => draft,
@@ -297,7 +314,7 @@ impl RunInboundDispatch {
             let draft = SessionEventDraft::of_session(session_id, &changed)?;
             linkage.preceding_events.push(draft);
         }
-        let draft = SessionEventDraft::of_session(session_id, &event)?;
+        let draft = draft_event(session_id, &event)?;
         // Only a piece's write carries the live guard; another write's statement at its index
         // is the caller's own.
         let appended = self.appender.append(draft, linkage).await;
@@ -326,7 +343,9 @@ impl RunInboundDispatch {
         after_run: AfterRunAppend,
     ) -> Result<InboundOutcome, InboundDispatchError> {
         let Some((run_id, tool_call_id, occurrence)) = &after_run.opening else {
-            return self.append(after_run.pending(None)).await;
+            return self
+                .append(after_run.pending(None), SessionEventDraft::of_session)
+                .await;
         };
         loop {
             let opening_turn = self
@@ -357,7 +376,10 @@ impl RunInboundDispatch {
             #[cfg(test)]
             self.after_run_append_pause.pass().await;
             match self
-                .append(after_run.pending(Some(no_newer_rollback)))
+                .append(
+                    after_run.pending(Some(no_newer_rollback)),
+                    SessionEventDraft::of_session,
+                )
                 .await
             {
                 Err(InboundDispatchError::Append(error))
@@ -866,32 +888,6 @@ fn body_linkage(content_body: Option<String>) -> SessionEventLinkage {
         content_body,
         ..SessionEventLinkage::default()
     }
-}
-
-// A provider's move refused because its run had ended, by the read or inside the write. A refusal
-// the engine returns beside a failed write of the turn's end is a failure, not an absorb.
-fn is_ended_run_refusal(error: &RunEngineError) -> bool {
-    matches!(
-        error,
-        RunEngineError::Refused(RunRefusal::AlreadyEnded { .. })
-    ) || matches!(
-        error,
-        RunEngineError::Refused(RunRefusal::InvalidTransition { from_state, .. })
-            if from_state.is_terminal()
-    )
-}
-
-// A provider's late `paused` or `running` report refused because a resume had already set the
-// run running.
-fn is_resumed_run_refusal(error: &RunEngineError) -> bool {
-    matches!(
-        error,
-        RunEngineError::Refused(RunRefusal::InvalidTransition {
-            from_state: RunState::Running,
-            to_state: RunStateChangeState::Paused | RunStateChangeState::Running,
-            ..
-        })
-    )
 }
 
 #[cfg(test)]

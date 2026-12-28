@@ -148,6 +148,16 @@ struct PreparedReading {
     tally: Option<RunUsageTallySlot>,
 }
 
+/// Only the usage sink can submit a local charge after checking its payer and placement.
+pub(crate) struct UsageFiling<'key>(InboundDelivery<'key>);
+
+impl<'key> UsageFiling<'key> {
+    /// Give the inbound dispatcher the original row for turn attribution and sighting guards.
+    pub(crate) fn into_delivery(self) -> InboundDelivery<'key> {
+        self.0
+    }
+}
+
 /// The usage record: the drivers' usage sink, which the daemon's start registers on their ports.
 pub struct UsageRecord {
     pool: Arc<DatabaseReadPool>,
@@ -412,7 +422,8 @@ impl UsageRecord {
                 SightingWrite::Moved
             });
         }
-        match (self.dispatch.dispatch(delivery()).await, sighting) {
+        let written = self.dispatch.file_usage(UsageFiling(delivery())).await;
+        match (written, sighting) {
             (Ok(outcome), _) => Ok(SightingWrite::Appended(outcome)),
             (Err(InboundDispatchError::Append(error)), Some(_))
                 if error.refused_statement_index() == Some(SIGHTING_GUARD_INDEX) =>
@@ -478,9 +489,9 @@ impl UsageRecord {
             return Ok(());
         };
         self.dispatch
-            .dispatch(InboundDelivery::SessionEvent {
+            .file_usage(UsageFiling(InboundDelivery::SessionEvent {
                 row: SessionScopedRow::UsageCostUpdated(costs),
-            })
+            }))
             .await?;
         Ok(())
     }

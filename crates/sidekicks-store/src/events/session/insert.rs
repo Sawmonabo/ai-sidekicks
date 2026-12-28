@@ -158,7 +158,10 @@ pub fn insert_session_event(
     let event = &*row.envelope;
     // Activation releases the incoming owner in the prelude of this same transaction.
     if !writable(connection, event.session_id())? {
-        return Err(SessionEventInsertError::ReadOnly);
+        let Some(frozen) = &event.frozen_usage else {
+            return Err(SessionEventInsertError::ReadOnly);
+        };
+        frozen.get_or_init(|| ());
     }
     let session_id = event.session_id().text();
     let run = event.run();

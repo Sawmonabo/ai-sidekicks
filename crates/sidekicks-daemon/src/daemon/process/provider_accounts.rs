@@ -583,6 +583,9 @@ pub(super) fn follow_usage_event(
 ) -> Result<(), serde_json::Error> {
     let event_type = event.envelope.event_type();
     if event_type == SessionEventType::UsageTokenCountRecorded {
+        if event.envelope.is_frozen_usage() {
+            return Ok(());
+        }
         let recorded = UsageTokenCountRecordedPayload::deserialize(event.envelope.payload())?;
         let _runtime = runtime.enter();
         observer.turn_ended(recorded.provider_account_id);

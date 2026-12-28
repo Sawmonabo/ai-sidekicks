@@ -19,6 +19,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_ipc::registry::{HandlerContext, HandlerError};
 use sidekicks_provider::driver::session_messages::WriterRead;
+use sidekicks_session::create::transfer::frozen_head;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::data_folder::transfer::MoveChange;
 use sidekicks_store::events::session::ownership::SESSION_WRITES;
@@ -395,10 +396,16 @@ impl SessionTransfers {
     }
 
     async fn frozen(&self, op: &Operation) -> Result<(), HandlerError> {
-        let source = self.source(op.plan.session_id, false).await?;
+        let session = op.plan.session_id;
+        let source = self.source(session, false).await?;
+        let revision = i64::from(op.plan.revision);
+        let damaged = Arc::clone(&self.forks.read_damaged_from_sequence);
         if !source.accepts(&op.plan.provider, op.plan.follow_current)
-            || source.revision != op.plan.revision
             || (op.plan.mode == Mode::Move && source.ownership != op.revision)
+            || self
+                .read(move |db| Ok(frozen_head(db, &*damaged, session, revision)?))
+                .await?
+                .is_none()
         {
             return Err(changed());
         }
