@@ -1,6 +1,5 @@
-//! Make one self-contained rollout per thread. A physical fork or revert can keep
-//! an exact prefix of a different file. Its retained byte and ordinal boundaries
-//! must agree before any of the new history can be used.
+//! Preserve native helper forks while making a relocated tree independent of other sessions.
+//! A retained prefix's byte and ordinal boundaries must agree before and after relocation.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Seek as _, Write};
@@ -8,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
-use sha2::{Digest as _, Sha256};
 use sidekicks_provider::driver::import::transfer::{
     MAX_NATIVE_BYTES, NativeCapture, NativeFile, NativeHistory, NativeStage, PreparedHistory,
     visit_records,
@@ -17,9 +15,14 @@ use sidekicks_std::file::clone_or_copy::CopyRoot;
 use uuid::Uuid;
 
 use super::references::References;
-use super::{Thread, invalid};
+use super::scope::Restrictions;
+use super::{Thread, goals, images, invalid};
 use crate::auth_status::AccountScope;
 use crate::telemetry::rollouts::fallback::rollout_ids;
+
+mod branch;
+
+pub(super) use branch::count as branch_count;
 
 const MAX_LINE: usize = 64 * 1024 * 1024;
 const MAX_SEGMENTS: usize = 128;
@@ -34,9 +37,11 @@ struct Line {
     payload: Box<RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     metadata: Option<Box<RawValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    images: Option<Box<RawValue>>,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 struct Cut {
     thread_id: Uuid,
     end_ordinal_exclusive: u64,
@@ -45,12 +50,23 @@ struct Cut {
 
 struct Segment {
     input: NativeFile,
+    owner: Option<(Uuid, Uuid)>,
     compressed: bool,
     end: Option<Cut>,
     start: Option<u64>,
 }
 
 impl Segment {
+    fn new(input: NativeFile, compressed: bool, end: Option<Cut>) -> Self {
+        Self {
+            input,
+            compressed,
+            end,
+            owner: None,
+            start: None,
+        }
+    }
+
     fn reader(&self) -> io::Result<Box<dyn Read + '_>> {
         let mut file = self.input.reader();
         file.rewind()?;
@@ -71,7 +87,7 @@ impl Segment {
         visit_records(self.reader()?, MAX_LINE, |bytes, offset| {
             let line: Line = serde_json::from_slice(bytes)?;
             if line.ordinal != next
-                || first != (line.kind == "session_meta")
+                || first && line.kind != "session_meta"
                 || line.timestamp.is_empty()
             {
                 return Err(invalid());
@@ -124,13 +140,21 @@ pub(super) fn capture(
 ) -> io::Result<()> {
     let mut catalog = None;
     let mut capture = NativeCapture::new(home);
+    let mut ends = BTreeMap::<Uuid, (&Path, u64)>::new();
+    let parents: BTreeMap<_, _> = files
+        .iter()
+        .map(|(thread, _)| (thread.id, thread.parent))
+        .collect();
     for (index, (thread, path)) in files.iter().enumerate() {
         let mut segments = Vec::new();
         let mut seen = HashSet::new();
         let mut end: Option<Cut> = None;
         let mut current = path.clone();
-        let mut restricted = false;
+        let mut restrictions = Restrictions::default();
         let mut primary = None;
+        let mut base = None;
+        let mut detached = None;
+        let mut previous = None;
         loop {
             root.check_cancel()?;
             let (owner, rollout, compressed) = identity(home, &current)?;
@@ -140,20 +164,65 @@ pub(super) fn capture(
             {
                 return Err(invalid());
             }
-            let input = capture.open(&current)?;
-            let mut segment = Segment {
-                input,
-                compressed,
-                end,
-                start: None,
-            };
+            let mut segment = Segment::new(capture.open(&current)?, compressed, end);
             // The first ordinal belongs to the header and equals the retained prefix length.
             let first = segment.header()?;
             let meta: Value = serde_json::from_str(first.payload.get())?;
-            if meta["id"] != owner.to_string() || meta["attached_thread"] == true {
+            if meta["id"] != owner.to_string()
+                || meta["attached_thread"] == true
+                || first.images.is_some()
+            {
                 return Err(invalid());
             }
-            restricted |= restricted_owner(&meta, scope)?;
+            let session = meta
+                .get("session_id")
+                .map(|id| serde_json::from_value::<Uuid>(id.clone()))
+                .transpose()?
+                .unwrap_or(owner);
+            segment.owner = Some((owner, session));
+            if parents.contains_key(&owner)
+                && !meta["session_id"].is_null()
+                && session != files[0].0.id
+            {
+                return Err(invalid());
+            }
+            if let Some((prior, fork)) = previous
+                && prior != owner
+                && fork != Some(owner)
+            {
+                // A revert can pass over the immediate parent, but cannot select
+                // an unrelated rollout, even if its byte and ordinal cuts align.
+                branch::require_ancestor(&parents, prior, owner)?;
+            }
+            let fork = meta
+                .get("forked_from_id")
+                .filter(|value| !value.is_null())
+                .map(|id| serde_json::from_value::<Uuid>(id.clone()))
+                .transpose()?;
+            previous = Some((owner, fork));
+            restrictions.include(&meta, scope)?;
+            if owner != rollout && meta["account_scoped"] != true {
+                // Older reverts can lose the discovery marker. Codex also consults
+                // the first physical rollout of this same thread in that case.
+                if catalog.is_none() {
+                    catalog = Some(prefixes(home)?);
+                }
+                let original = catalog
+                    .as_ref()
+                    .and_then(|map| map.get(&owner))
+                    .and_then(Option::as_ref)
+                    .ok_or_else(invalid)?;
+                let (source, _, compressed) = identity(home, original)?;
+                if source != owner {
+                    return Err(invalid());
+                }
+                let first = Segment::new(capture.open(original)?, compressed, None).header()?;
+                let original: Value = serde_json::from_str(first.payload.get())?;
+                if original["id"] != owner.to_string() {
+                    return Err(invalid());
+                }
+                restrictions.include(&original, scope)?;
+            }
             let parent = if meta["history_base"].is_null() {
                 None
             } else {
@@ -166,6 +235,38 @@ pub(super) fn capture(
             };
             if segment.start != first.ordinal {
                 return Err(invalid());
+            }
+            // Reverts of the child can be folded into its own suffix. Keep the real
+            // parent reference so Codex applies its child retention rules on resume.
+            if let Some(cut) = end
+                && thread.parent.is_some()
+                && owner != thread.id
+                && detached.is_none()
+            {
+                if let Some(&(selected, parent_end)) = ends.get(&owner)
+                    && thread.parent == Some(owner)
+                    && selected == current.as_path()
+                {
+                    segment.visit(|_| {
+                        root.check_cancel()?;
+                        Ok(true)
+                    })?;
+                    segment.end = None;
+                    let mut suffix = 0;
+                    segment.visit(|line| {
+                        root.check_cancel()?;
+                        if line.ordinal >= Some(cut.end_ordinal_exclusive) && keep(&line)? {
+                            suffix += 1;
+                        }
+                        Ok(true)
+                    })?;
+                    base = Some(parent_end.checked_sub(suffix).ok_or_else(invalid)?);
+                    break;
+                }
+                // Revert can point into a grandparent's segment before the
+                // immediate parent's first local record.
+                branch::require_ancestor(&parents, thread.id, owner)?;
+                detached = Some(segments.len());
             }
             if segments.is_empty() {
                 primary = Some((first, metadata(meta, thread)?));
@@ -186,6 +287,21 @@ pub(super) fn capture(
             end = Some(cut);
         }
         let (mut header, mut meta) = primary.ok_or_else(invalid)?;
+        let historical = detached
+            .map(|start| branch::length(root, &segments[start..]))
+            .transpose()?;
+        if let Some(end) = historical {
+            meta["transfer_prefix"] = json!(end);
+        }
+        if let Some(end) = base.or(historical) {
+            if meta["forked_from_id"] != json!(thread.parent)
+                || !meta["subagent_history_start_ordinal"].is_null()
+                || end == 0
+            {
+                return Err(invalid());
+            }
+            meta["forked_from_ordinal_exclusive"] = json!(end);
+        }
         let start = boundary(&meta)?;
         if let Some(start) = start {
             let mut retained = 1u64;
@@ -212,28 +328,45 @@ pub(super) fn capture(
             }
             meta["subagent_history_start_ordinal"] = json!(retained);
         }
-        if restricted {
-            meta["transfer_scope"] = json!(scope_digest(scope)?);
+        meta["transfer_scope"] = serde_json::to_value(restrictions)?;
+        if let Some(goal) = &thread.goal {
+            goal.attach(home, &mut capture, &mut meta)?;
         }
         header.payload = serde_json::value::to_raw_value(&meta)?;
-        header.ordinal = header.ordinal.map(|_| 0);
+        header.ordinal = header.ordinal.map(|_| base.unwrap_or(0));
         NativeHistory::capture_file(root, index, |writer| {
             let mut output = Output {
                 writer,
                 bytes: 0,
-                ordinal: 0,
+                ordinal: base.unwrap_or(0),
             };
             output.append(header)?;
             let mut references = References::default();
             for segment in segments.iter().rev() {
                 segment.visit(|mut line| {
+                    root.check_cancel()?;
                     if keep(&line)? {
+                        if let Some(images) = line.images.take() {
+                            let mut value = serde_json::to_value(&line)?;
+                            images::restore(
+                                home,
+                                root,
+                                segment.owner.ok_or_else(invalid)?,
+                                &mut value,
+                                &images,
+                                MAX_LINE,
+                            )?;
+                            line = serde_json::from_value(value)?;
+                        }
                         line.clean(None, &mut references)?;
                         output.append(line)?;
                     }
                     Ok(true)
                 })?;
             }
+            // Splitting a detached prefix restores one more physical header.
+            let end = output.ordinal + u64::from(historical.is_some());
+            ends.insert(thread.id, (path, end));
             Ok(())
         })?;
     }
@@ -249,27 +382,53 @@ pub(super) fn prepare(
 ) -> io::Result<()> {
     let working = prepared.target.working_folder()?;
     let mappings = prepared.references.clone();
+    let mut staged = BTreeMap::new();
+    let mut additional = ids[files.len()..].iter();
+    let mut next_index = 0;
     for (index, (thread, id)) in files.iter().zip(ids).enumerate() {
         let input = NativeHistory::read_file(root, index)?;
-        let segment = Segment {
-            input,
-            compressed: false,
-            end: None,
-            start: None,
-        };
+        let mut segment = Segment::new(input, false, None);
+        let first = segment.header()?;
+        segment.start = first.ordinal;
         let mut references = References::new(&mappings);
+        let meta: Value = serde_json::from_str(first.payload.get())?;
+        let detached = !meta["transfer_prefix"].is_null();
+        let base = if detached {
+            let parent = thread.parent.ok_or_else(invalid)?;
+            let prefix = branch::Prefix {
+                parent: staged.get(&parent).copied().ok_or_else(invalid)?,
+                rollout: *additional.next().ok_or_else(invalid)?,
+                segment: &segment,
+                scope,
+                working: &working,
+            };
+            next_index += 1;
+            Some(prefix.stage(root, prepared, &mut references)?)
+        } else if let Some(end) = first.ordinal.filter(|ordinal| *ordinal > 0) {
+            let parent = thread.parent.ok_or_else(invalid)?;
+            let (parent_index, parent_id) = staged.get(&parent).copied().ok_or_else(invalid)?;
+            Some(parent_cut(root, prepared, parent_index, parent_id, end)?)
+        } else {
+            None
+        };
         prepared.stage(root, relative(*id)?, |writer| {
             let mut output = Output {
                 writer,
                 bytes: 0,
-                ordinal: 0,
+                ordinal: base.map_or(0, |cut| cut.end_ordinal_exclusive),
             };
             let mut start = 0;
-            let mut segment = segment;
-            let first = segment.header()?;
-            segment.start = first.ordinal.map(|_| 0);
+            let mut header_seen = false;
             segment.visit(|mut line| {
+                root.check_cancel()?;
+                if line.images.is_some() {
+                    return Err(invalid());
+                }
                 if line.kind == "session_meta" {
+                    if header_seen {
+                        return Err(invalid());
+                    }
+                    header_seen = true;
                     let raw: Value = serde_json::from_str(line.payload.get())?;
                     if !raw["history_base"].is_null()
                         || !raw["account_scoped"].is_null()
@@ -282,18 +441,29 @@ pub(super) fn prepare(
                     {
                         return Err(invalid());
                     }
-                    let restricted = !raw["transfer_scope"].is_null();
-                    if restricted && raw["transfer_scope"] != scope_digest(scope)? {
-                        return Err(denied());
-                    }
+                    let restrictions: Restrictions =
+                        serde_json::from_value(raw["transfer_scope"].clone())?;
                     let mut meta = metadata(raw, thread)?;
-                    start = boundary(&meta)?.unwrap_or(0);
-                    if restricted {
-                        meta["account_scoped"] = json!(true);
-                        meta["creator_user_id"] = json!(scope.user);
-                        meta["creator_account_id"] = json!(scope.account);
-                        restricted_owner(&meta, scope)?;
+                    if let Some(base) = base {
+                        if meta["forked_from_id"] != json!(thread.parent)
+                            || meta["forked_from_ordinal_exclusive"] != base.end_ordinal_exclusive
+                            || !meta["subagent_history_start_ordinal"].is_null()
+                        {
+                            return Err(invalid());
+                        }
+                        meta["history_base"] = json!(base);
                     }
+                    if let Some(fork) = meta["forked_from_id"].as_str() {
+                        let origin = Uuid::try_parse(fork).map_err(io::Error::other)?;
+                        if origin == thread.id || thread.parent.is_some_and(|id| id != origin) {
+                            return Err(invalid());
+                        }
+                        if let Some(mapped) = mappings.get(fork) {
+                            meta["forked_from_id"] = json!(mapped);
+                        }
+                    }
+                    start = boundary(&meta)?.unwrap_or(0);
+                    restrictions.restore(&mut meta, scope)?;
                     meta["id"] = json!(id);
                     meta["session_id"] = json!(ids[0]);
                     meta["cwd"] = json!(working);
@@ -307,6 +477,11 @@ pub(super) fn prepare(
                         }
                     }
                     line.payload = serde_json::value::to_raw_value(&meta)?;
+                } else if detached
+                    && base.is_some_and(|cut| line.ordinal < Some(cut.end_ordinal_exclusive))
+                {
+                    // Already written in the immutable branch.
+                    return Ok(true);
                 } else if keep(&line)? {
                     line.clean(Some(&working), &mut references)?;
                 } else {
@@ -320,8 +495,52 @@ pub(super) fn prepare(
             }
             Ok(())
         })?;
+        staged.insert(thread.id, (next_index, *id));
+        next_index += 1;
+    }
+    if additional.next().is_some() {
+        return Err(invalid());
+    }
+    // Keep the rollout indexes stable, even when an earlier thread has an attachment.
+    for (index, (thread, id)) in files.iter().zip(ids).enumerate() {
+        root.check_cancel()?;
+        let segment = Segment::new(NativeHistory::read_file(root, index)?, false, None);
+        let header = segment.header()?;
+        let mut meta: Value = serde_json::from_str(header.payload.get())?;
+        goals::prepare(
+            root,
+            prepared,
+            *id,
+            &thread.replay,
+            meta["transfer_goal"].take(),
+        )?;
     }
     Ok(())
+}
+
+fn parent_cut(
+    root: &NativeStage,
+    prepared: &PreparedHistory,
+    index: usize,
+    thread_id: Uuid,
+    end_ordinal_exclusive: u64,
+) -> io::Result<Cut> {
+    let parent = prepared.staged_file(root, index)?;
+    let mut end = None;
+    visit_records(parent.reader(), MAX_LINE, |bytes, offset| {
+        root.check_cancel()?;
+        let line: Line = serde_json::from_slice(bytes)?;
+        if line.ordinal.and_then(|ordinal| ordinal.checked_add(1)) == Some(end_ordinal_exclusive) {
+            end = Some(offset);
+        }
+        Ok(end.is_none())
+    })?;
+    parent.verify()?;
+    Ok(Cut {
+        thread_id,
+        end_ordinal_exclusive,
+        end_byte_offset: end.ok_or_else(invalid)?,
+    })
 }
 
 pub(super) fn check_owner(
@@ -329,57 +548,22 @@ pub(super) fn check_owner(
     prepared: &PreparedHistory,
     scope: &AccountScope,
 ) -> io::Result<()> {
-    for index in 0..prepared.replay.len() {
+    let mut pending = prepared
+        .replay
+        .keys()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+    let mut index = 0;
+    while !pending.is_empty() {
         let input = prepared.staged_file(root, index)?;
-        let segment = Segment {
-            input,
-            compressed: false,
-            end: None,
-            start: None,
-        };
+        let segment = Segment::new(input, false, None);
         let line = segment.header()?;
         let meta: Value = serde_json::from_str(line.payload.get())?;
-        restricted_owner(&meta, scope)?;
+        Restrictions::default().include(&meta, scope)?;
+        pending.remove(meta["id"].as_str().ok_or_else(invalid)?);
+        index += 1;
     }
     Ok(())
-}
-
-fn restricted_owner(meta: &Value, scope: &AccountScope) -> io::Result<bool> {
-    if meta["account_scoped"].is_null() || meta["account_scoped"] == false {
-        return Ok(false);
-    }
-    if meta["account_scoped"] != true
-        || meta["creator_user_id"].is_null() && meta["creator_account_id"].is_null()
-    {
-        return Err(denied());
-    }
-    for (key, expected) in [
-        ("creator_user_id", &scope.user),
-        ("creator_account_id", &scope.account),
-    ] {
-        if !meta[key].is_null()
-            && meta[key]
-                .as_str()
-                .filter(|value| !value.is_empty())
-                .is_none_or(|value| Some(value) != expected.as_deref())
-        {
-            return Err(denied());
-        }
-    }
-    Ok(true)
-}
-
-fn scope_digest(scope: &AccountScope) -> io::Result<String> {
-    if scope.user.is_none() && scope.account.is_none() {
-        return Err(denied());
-    }
-    Ok(base16ct::lower::encode_string(&Sha256::digest(
-        serde_json::to_vec(&(&scope.user, &scope.account))?,
-    )))
-}
-
-fn denied() -> io::Error {
-    io::ErrorKind::PermissionDenied.into()
 }
 
 fn metadata(mut meta: Value, thread: &Thread) -> io::Result<Value> {
@@ -400,6 +584,8 @@ fn metadata(mut meta: Value, thread: &Thread) -> io::Result<Value> {
         matches!(
             key.as_str(),
             "id" | "session_id"
+                | "forked_from_id"
+                | "forked_from_ordinal_exclusive"
                 | "parent_thread_id"
                 | "timestamp"
                 | "originator"
@@ -440,8 +626,7 @@ fn keep(line: &Line) -> io::Result<bool> {
             let event: Event = serde_json::from_str(line.payload.get())?;
             Ok(!matches!(
                 event.kind.as_str(),
-                "thread_settings_applied"
-                    | "session_configured"
+                "session_configured"
                     | "thread_queue_changed"
                     | "request_permissions"
                     | "exec_approval_request"
@@ -506,13 +691,37 @@ impl Line {
                     let mut resume: BTreeMap<String, Box<RawValue>> =
                         serde_json::from_str(raw.get())?;
                     resume.remove("spawn_environment_grant");
-                    resume.remove("dynamic_tools");
+                    // A bounded replay may start here after the original settings event.
+                    // Keep just the owner of the checkpoint, never a callable catalog.
+                    if let Some(tools) = resume.get_mut("dynamic_tools")
+                        && tools.get() != "null"
+                    {
+                        let snapshot: Value = serde_json::from_str(tools.get())?;
+                        let mut owner = snapshot["thread_id"].clone();
+                        if !owner.is_string() {
+                            return Err(invalid());
+                        }
+                        references.reference(&mut owner);
+                        *tools = serde_json::value::to_raw_value(
+                            &json!({"thread_id":owner, "tools":[]}),
+                        )?;
+                    }
                     *raw = serde_json::value::to_raw_value(&resume)?;
                 }
-                if let Some(raw) = compacted
-                    .get_mut("replacement_history")
-                    .filter(|raw| raw.get() != "null")
+                if let Some(raw) = compacted.get_mut("retained_context")
+                    && raw.get() != "null"
                 {
+                    let mut retained: Value = serde_json::from_str(raw.get())?;
+                    if let Some(owner) = retained.pointer_mut("/message_retention/thread_id")
+                        && references.reference(owner)
+                    {
+                        *raw = serde_json::value::to_raw_value(&retained)?;
+                    }
+                }
+                for key in ["replacement_history", "guardian_history"] {
+                    let Some(raw) = compacted.get_mut(key).filter(|raw| raw.get() != "null") else {
+                        continue;
+                    };
                     let mut items: Vec<Box<RawValue>> = serde_json::from_str(raw.get())?;
                     for item in &mut items {
                         references.response(item)?;
@@ -522,7 +731,7 @@ impl Line {
                 self.payload = serde_json::value::to_raw_value(&compacted)?;
             }
             "response_item" => references.response(&mut self.payload)?,
-            "event_msg" => references.event(&mut self.payload)?,
+            "event_msg" => references.event(&mut self.payload, working)?,
             _ => {}
         }
         Ok(())
@@ -551,14 +760,23 @@ impl Output<'_> {
 }
 
 pub(super) fn relative(id: Uuid) -> io::Result<PathBuf> {
+    rollout_path(id, None)
+}
+
+fn rollout_path(id: Uuid, branch: Option<Uuid>) -> io::Result<PathBuf> {
     let (seconds, _) = id.get_timestamp().ok_or_else(invalid)?.to_unix();
-    let time = jiff::Timestamp::from_second(i64::try_from(seconds).map_err(io::Error::other)?)
+    // Native filename fallback selects the newest timestamp for a thread.
+    let seconds = i64::try_from(seconds).map_err(io::Error::other)? - i64::from(branch.is_some());
+    let time = jiff::Timestamp::from_second(seconds)
         .map_err(io::Error::other)?
         .to_zoned(jiff::tz::TimeZone::UTC);
     let stamp = time.strftime("%Y-%m-%dT%H-%M-%S");
+    let suffix = branch
+        .map(|rollout| format!("_{rollout}"))
+        .unwrap_or_default();
     Ok(Path::new("sessions")
         .join(time.strftime("%Y/%m/%d").to_string())
-        .join(format!("rollout-{stamp}-{id}.jsonl")))
+        .join(format!("rollout-{stamp}-{id}{suffix}.jsonl")))
 }
 
 fn identity(home: &Path, path: &Path) -> io::Result<(Uuid, Uuid, bool)> {

@@ -8,7 +8,7 @@ use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_platforms::HeldFolder;
+use sidekicks_platforms::{HeldFolder, PathRules};
 use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -28,9 +28,12 @@ use crate::transport::connection::{
 };
 
 // Codex counts Unicode scalar values, including in the reference itself.
-const OBJECTIVE_LIMIT: usize = 4_000;
-const ATTACHMENTS: &str = "attachments";
-const FILE_NAME: &str = "goal-objective.md";
+/// Maximum character count of the objective or its on-disk reference.
+pub(crate) const OBJECTIVE_LIMIT: usize = 4_000;
+/// The service-owned parent of native long objectives.
+pub(crate) const ATTACHMENTS: &str = "attachments";
+/// The only readable file within a goal directory.
+pub(crate) const FILE_NAME: &str = "goal-objective.md";
 const PREFIX: &str = "Read the Codex goal objective file at ";
 const SUFFIX: &str = " before continuing.";
 
@@ -71,26 +74,14 @@ pub(super) async fn for_edit(
     connection: &CodexAppServerConnection,
     objective: &FreeFormText<{ usize::MAX }>,
 ) -> Result<Option<FreeFormText<{ usize::MAX }>>, CodexError> {
-    let Some(path) = objective
-        .as_str()
-        .strip_prefix(PREFIX)
-        .and_then(|line| line.strip_suffix(SUFFIX))
-    else {
-        return Ok(Some(objective.clone()));
-    };
-    let (rules, home, folders, payment) =
-        service.conversation_home_path(account, connection).await?;
-    let Some(id) = path
-        .rsplit(rules.separator())
-        .nth(1)
-        .filter(|id| !id.contains(':') && Uuid::parse_str(id).is_ok())
-    else {
-        return Ok(Some(objective.clone()));
-    };
-    let parent = rules.join(&home, ATTACHMENTS);
-    if rules.join(&rules.join(&parent, id), FILE_NAME) != path {
+    if !objective.as_str().starts_with(PREFIX) {
         return Ok(Some(objective.clone()));
     }
+    let (rules, home, folders, payment) =
+        service.conversation_home_path(account, connection).await?;
+    let Some(id) = directory(objective.as_str(), rules, &home) else {
+        return Ok(Some(objective.clone()));
+    };
     let root = service.home().codex_home.clone();
     let parent = root.join(ATTACHMENTS).join(id);
     let content = read_within_ceiling(&parent, move |parent| {
@@ -107,6 +98,17 @@ pub(super) async fn for_edit(
         return Err(super::controls::goal_refused("Session settings changed"));
     }
     Ok(content.ok().and_then(|text| FreeFormText::new(text).ok()))
+}
+
+/// Accept only the exact reference this service would write for the selected home.
+pub(crate) fn directory<'a>(objective: &'a str, rules: PathRules, home: &str) -> Option<&'a str> {
+    let path = objective.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+    let id = path
+        .rsplit(rules.separator())
+        .nth(1)
+        .filter(|id| !id.contains(':') && Uuid::parse_str(id).is_ok())?;
+    let parent = rules.join(home, ATTACHMENTS);
+    (rules.join(&rules.join(&parent, id), FILE_NAME) == path).then_some(id)
 }
 
 fn unreadable_file(cause: impl std::error::Error + Send + Sync + 'static) -> CodexError {
@@ -130,12 +132,7 @@ pub(super) async fn prepare<'a>(
     let parent = rules.join(&home, ATTACHMENTS);
     let folder = rules.join(&parent, &mint_uuid_v7().to_string());
     let path = rules.join(&folder, FILE_NAME);
-    let reference = format!("{PREFIX}{path}{SUFFIX}");
-    if reference.chars().count() > OBJECTIVE_LIMIT {
-        return Err(super::controls::goal_refused(
-            "The Codex goal file path is too long",
-        ));
-    }
+    let reference = reference(&path)?;
     let file = GoalFile {
         service,
         account,
@@ -166,6 +163,17 @@ pub(super) async fn prepare<'a>(
         return Err(error);
     }
     Ok((reference, Some(file)))
+}
+
+/// Build a native objective reference, refusing paths the service cannot store.
+pub(crate) fn reference(path: &str) -> Result<String, CodexError> {
+    let reference = format!("{PREFIX}{path}{SUFFIX}");
+    if reference.chars().count() > OBJECTIVE_LIMIT {
+        return Err(super::controls::goal_refused(
+            "The Codex goal file path is too long",
+        ));
+    }
+    Ok(reference)
 }
 
 impl GoalFile<'_> {

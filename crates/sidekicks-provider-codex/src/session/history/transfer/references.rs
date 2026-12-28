@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io;
 
 use serde::Deserialize;
-use serde_json::{Value, value::RawValue};
+use serde_json::{Value, json, value::RawValue};
 
 use super::invalid;
 
@@ -29,7 +29,45 @@ impl<'a> References<'a> {
         }
     }
 
-    pub(super) fn event(&self, raw: &mut Box<RawValue>) -> io::Result<()> {
+    pub(super) fn event(&self, raw: &mut Box<RawValue>, working: Option<&str>) -> io::Result<()> {
+        let tag: Kind<'_> = serde_json::from_str(raw.get())?;
+        if tag.kind == "thread_settings_applied" {
+            let mut event: Value = serde_json::from_str(raw.get())?;
+            self.fields(&mut event)?;
+            let settings = &event["thread_settings"];
+            // The thread identity is Codex's fork boundary. No source permissions,
+            // workspace grants, instructions or plugin selections travel with it.
+            let model = settings["model"].as_str().ok_or_else(invalid)?;
+            let provider = settings["model_provider_id"].as_str().ok_or_else(invalid)?;
+            let mut marker = json!({
+                "type": tag.kind, "thread_id": event["thread_id"],
+                "thread_settings": {"model": model, "model_provider_id": provider}
+            });
+            if let Some(working) = working {
+                marker["thread_settings"] = json!({
+                    "model": model, "model_provider_id": provider, "cwd": working,
+                    "approval_policy": "never", "approvals_reviewer": "user",
+                    "permission_profile": {
+                        "type":"managed", "network":"restricted",
+                        "file_system": {"type":"restricted", "entries":[]}
+                    },
+                    "collaboration_mode": {"mode":"default", "settings":{"model":model}}
+                });
+            }
+            // The Guardian recorder recovers the last owned limits from the
+            // settings event even when a checkpoint also carries those limits.
+            if let Some(retention) = settings["guardian_retention"].as_object() {
+                let mut limits = serde_json::Map::new();
+                for key in ["assistant_record_bytes", "user_record_bytes"] {
+                    if let Some(value) = retention.get(key).filter(|value| !value.is_null()) {
+                        limits.insert(key.to_owned(), json!(value.as_u64().ok_or_else(invalid)?));
+                    }
+                }
+                marker["thread_settings"]["guardian_retention"] = Value::Object(limits);
+            }
+            *raw = serde_json::value::to_raw_value(&marker)?;
+            return Ok(());
+        }
         let Some(names) = self.names else {
             return Ok(());
         };
@@ -59,6 +97,11 @@ impl<'a> References<'a> {
             }
         }
         let mut changed = self.fields(&mut event)?;
+        if tag.kind == "thread_goal_updated"
+            && let Some(goal) = event.get_mut("goal")
+        {
+            changed |= self.fields(goal)?;
+        }
         if let Some(item) = event.get_mut("item") {
             changed |= self.fields(item)?;
         }
@@ -198,7 +241,7 @@ impl<'a> References<'a> {
         Ok(changed)
     }
 
-    fn reference(&self, value: &mut Value) -> bool {
+    pub(super) fn reference(&self, value: &mut Value) -> bool {
         if let Some(values) = value.as_array_mut() {
             let mut changed = false;
             for item in values {

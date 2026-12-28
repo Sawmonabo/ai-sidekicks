@@ -57,7 +57,7 @@ use crate::transport::connection::CodexAppServerConnection;
 
 mod controls;
 mod edit;
-mod files;
+pub(crate) mod files;
 
 /// Reads and changes each session's goal on its conversation.
 #[derive(Clone)]
@@ -782,11 +782,31 @@ pub(crate) async fn check_goal_before_resume(
     connection: &CodexAppServerConnection,
     thread_id: &str,
 ) -> Result<ResumeGoals, CodexError> {
-    match read_goal(connection, thread_id).await {
-        Ok(Some(goal)) if goal.status == ThreadGoalStatus::Active => {
+    match stored_goal(connection, thread_id).await? {
+        StoredGoal::Enabled(Some(goal)) if goal.status == ThreadGoalStatus::Active => {
             Err(CodexError::Driver(active_goal_refusal(&DESCRIPTOR)))
         }
-        Ok(_) => Ok(ResumeGoals::Inactive),
+        StoredGoal::Enabled(_) => Ok(ResumeGoals::Inactive),
+        StoredGoal::Disabled => Ok(ResumeGoals::Disabled),
+    }
+}
+
+/// The service's own goal setting and any objective it can return.
+pub(crate) enum StoredGoal {
+    /// The server has disabled goal requests, even for materialized threads.
+    Disabled,
+    /// The server returned the addressed thread's current goal or an empty reading.
+    Enabled(Option<HeldGoal>),
+}
+
+/// Read a thread's goal, distinguishing a disabled service from an empty goal.
+/// Propagate any other provider failure.
+pub(crate) async fn stored_goal(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+) -> Result<StoredGoal, CodexError> {
+    match read_goal(connection, thread_id).await {
+        Ok(goal) => Ok(StoredGoal::Enabled(goal)),
         // The service checks its own switch. Keep this request disabled too:
         // otherwise a project layer could enable a goal the service cannot read.
         Err(CodexError::ProviderRequest {
@@ -795,7 +815,7 @@ pub(crate) async fn check_goal_before_resume(
             message,
             ..
         }) if method == THREAD_GOAL_GET_METHOD && message == "goals feature is disabled" => {
-            Ok(ResumeGoals::Disabled)
+            Ok(StoredGoal::Disabled)
         }
         Err(error) => Err(error),
     }

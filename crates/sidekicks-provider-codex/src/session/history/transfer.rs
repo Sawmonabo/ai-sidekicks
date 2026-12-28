@@ -1,6 +1,6 @@
 //! Capture and reopen the native thread tree on the selected conversation home.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,8 +42,12 @@ use crate::thread::view::{
 };
 use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors};
 
+mod database;
+mod goals;
+mod images;
 mod references;
 mod rollout;
+mod scope;
 mod writers;
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -52,6 +56,8 @@ struct Thread {
     id: Uuid,
     parent: Option<Uuid>,
     replay: String,
+    #[serde(skip)]
+    goal: Option<goals::Goal>,
 }
 
 #[derive(Deserialize)]
@@ -110,7 +116,15 @@ impl ConversationTransfer for CodexDriver {
             let payer = call.hold()?;
             let build = build(&service)?;
             let scope = history_scope(&connection).await?;
-            let files = threads(&connection, original, source.place.as_ref(), &root).await?;
+            let database = goals::home(self, &service, &connection).await?;
+            let files = threads(
+                &connection,
+                original,
+                source.place.as_ref(),
+                &root,
+                database.clone(),
+            )
+            .await?;
             let home = service.home().codex_home.clone();
             let initial_scope = scope.clone();
             let held = root.clone();
@@ -127,7 +141,15 @@ impl ConversationTransfer for CodexDriver {
             })
             .await
             .map_err(internal)?;
-            if threads(&connection, original, source.place.as_ref(), &held).await? != files
+            if threads(
+                &connection,
+                original,
+                source.place.as_ref(),
+                &held,
+                database,
+            )
+            .await?
+                != files
                 || history_scope(&connection).await? != scope
             {
                 return Err(internal(invalid()));
@@ -164,6 +186,7 @@ impl ConversationTransfer for CodexDriver {
             let scope = history_scope(&connection).await?;
             let home = service.home().codex_home.clone();
             let guest = &service.dependencies().guest;
+            let database = goals::home(self, &service, &connection).await?;
             let folder = self.registry.capability_folder(guest.as_deref()).await?;
             let (prepared, folder, root) = run_on_blocking_thread(move || {
                 let files = history
@@ -179,17 +202,14 @@ impl ConversationTransfer for CodexDriver {
                     return Err(invalid());
                 }
                 check_tree(history.original, &tree)?;
-                let ids = NativeTarget::identities(&root, files.len())?;
+                let branches = rollout::branch_count(&root, files.len())?;
+                let ids = NativeTarget::identities(&root, files.len() + branches)?;
                 let mut metadata = Map::new();
                 conversation.keep_in(&mut metadata);
                 let mut prepared = PreparedHistory::new(target, &home, ids[0], build, metadata)?;
                 for (thread, id) in files.iter().zip(&ids) {
                     if thread.replay.len() != 64
                         || !thread.replay.bytes().all(|byte| byte.is_ascii_hexdigit())
-                        || prepared
-                            .replay
-                            .insert(id.to_string(), thread.replay.clone())
-                            .is_some()
                     {
                         return Err(invalid());
                     }
@@ -198,6 +218,7 @@ impl ConversationTransfer for CodexDriver {
                         .insert(thread.id.to_string(), id.to_string());
                 }
                 rollout::prepare(&root, &files, &ids, &scope, &mut prepared)?;
+                goals::publish(&root, &database, &prepared, false)?;
                 prepared.preview(&root, &folder)?;
                 Ok((prepared, folder, root))
             })
@@ -215,7 +236,7 @@ impl ConversationTransfer for CodexDriver {
             let result = held
                 .access(|service| async move {
                     let connection = service.connection()?;
-                    verify_replay(&service, &connection, preview, stage).await
+                    verify_replay(&service, &connection, preview, stage, false).await
                 })
                 .await;
             let released = held.release().await;
@@ -250,6 +271,7 @@ impl ConversationTransfer for CodexDriver {
             let build = build(&service)?;
             let scope = history_scope(&connection).await?;
             let home = service.home().codex_home.clone();
+            let database = goals::home(self, &service, &connection).await?;
             let (prepared, root, _locks) = run_on_blocking_thread(move || {
                 let ids = prepared
                     .replay
@@ -259,11 +281,12 @@ impl ConversationTransfer for CodexDriver {
                 let locks = writers::acquire(&home, ids)?;
                 rollout::check_owner(&root, &prepared, &scope)?;
                 prepared.publish(&root, &home, &build)?;
+                goals::publish(&root, &database, &prepared, true)?;
                 Ok((prepared, root, locks))
             })
             .await
             .map_err(internal)?;
-            verify_replay(&service, &connection, &prepared, &root).await?;
+            verify_replay(&service, &connection, &prepared, &root, true).await?;
             call.check()?;
             Ok(prepared.home)
         })
@@ -275,6 +298,7 @@ async fn verify_replay(
     connection: &CodexAppServerConnection,
     prepared: &PreparedHistory,
     root: &NativeStage,
+    activated: bool,
 ) -> Result<(), DriverError> {
     if build(service)? != prepared.spawned_version {
         return Err(internal(invalid()));
@@ -289,14 +313,18 @@ async fn verify_replay(
         )
         .await?;
         let key = Uuid::try_parse(id).map_err(internal)?;
+        let proof: goals::Proof = serde_json::from_str(proof).map_err(internal)?;
         if path
             != service
                 .home()
                 .codex_home
                 .join(rollout::relative(key).map_err(internal)?)
-            || *proof != replay(connection, id, root).await?
+            || proof.turns != replay(connection, id, root).await?
         {
             return Err(internal(invalid()));
+        }
+        if activated && proof.goal.is_some() {
+            goals::check(connection, id, proof.goal.as_ref()).await?;
         }
     }
     Ok(())
@@ -314,6 +342,7 @@ async fn threads(
     lead: Uuid,
     place: Option<&Place>,
     root: &NativeStage,
+    database: PathBuf,
 ) -> Result<Vec<(Thread, PathBuf)>, DriverError> {
     let mut parents = BTreeMap::from([(lead, None)]);
     let id = lead.to_string();
@@ -354,13 +383,48 @@ async fn threads(
     }
     check_tree(lead, &parents).map_err(internal)?;
     let mut files = Vec::with_capacity(parents.len());
-    parents.remove(&lead);
-    for (id, parent) in std::iter::once((lead, None)).chain(parents) {
+    // A referenced child needs the byte offset in its already transformed parent.
+    let mut children = BTreeMap::<Uuid, Vec<Uuid>>::new();
+    for (&id, &parent) in &parents {
+        if let Some(parent) = parent {
+            children.entry(parent).or_default().push(id);
+        }
+    }
+    let mut pending = VecDeque::from([lead]);
+    while let Some(id) = pending.pop_front() {
+        let parent = parents[&id];
+        if let Some(children) = children.remove(&id) {
+            pending.extend(children);
+        }
         root.check_cancel().map_err(internal)?;
         let native = id.to_string();
         let path = thread_path(connection, &native, place, None).await?;
         let replay = replay(connection, &native, root).await?;
-        files.push((Thread { id, parent, replay }, path));
+        files.push((
+            Thread {
+                id,
+                parent,
+                replay,
+                goal: None,
+            },
+            path,
+        ));
+    }
+    let files = run_on_blocking_thread(move || {
+        goals::read(&database, &mut files)?;
+        Ok(files)
+    })
+    .await
+    .map_err(internal)?;
+    for (thread, path) in &files {
+        root.check_cancel().map_err(internal)?;
+        // The native goal endpoint looks up only active rollout paths.
+        if !path
+            .parent()
+            .is_some_and(|parent| parent.ends_with("archived_sessions"))
+        {
+            goals::check(connection, &thread.id.to_string(), thread.goal.as_ref()).await?;
+        }
     }
     Ok(files)
 }
