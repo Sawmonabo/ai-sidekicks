@@ -505,10 +505,11 @@ impl SessionForks {
         }
         let _transcript = if let Some(copy) = incoming.files.transcript {
             Some(
-                copy.publish(
+                copy.prepare(
                     self,
                     session,
                     Some(plan.transfer_id),
+                    activate,
                     &mut incoming.files.statements,
                 )
                 .await?,

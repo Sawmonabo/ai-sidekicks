@@ -616,10 +616,11 @@ impl SessionForks {
         let append = |mut appends: Vec<(SessionEventDraft, SessionEventLinkage)>| async move {
             let _transcript = if let Some(copy) = transcript {
                 Some(
-                    copy.publish(
+                    copy.prepare(
                         self,
                         session_id,
                         None,
+                        true,
                         &mut appends[0].1.transactional_prelude,
                     )
                     .await

@@ -24,9 +24,7 @@ use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::history::HISTORY_BYTES;
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    Attachment, ContentHash, PayloadStore, changed, check_cancel, hash, staged, too_large,
-};
+use super::{Attachment, ContentHash, PayloadStore, changed, hash, staged, too_large};
 use crate::manifest_write::MEDIA_TYPE_MEMBER;
 use crate::payload_store::copy_checked;
 use crate::plans::service::PLAN_MEDIA_TYPE;
@@ -317,14 +315,13 @@ impl Selected {
 }
 
 impl PayloadStore {
-    /// Preflight examines both copies. Activation may only create a missing private file.
+    /// Both preflight and activation need the verified input and the receiving file check.
     pub(super) fn restore_seed(
         &self,
         reader: &Connection,
         root: &StoredTree,
         ids: &mut TransferIds,
         seed: Option<&AdmittedSeed>,
-        activate: bool,
         statements: &mut Vec<WriteStatement>,
         cancel: &CancellationToken,
     ) -> Result<Option<TranscriptCopy>, TransferError> {
@@ -355,13 +352,6 @@ impl PayloadStore {
         }
         if !retained {
             statements.push(seed.statement(ids));
-        }
-        if !activate {
-            let _hold = hold(ids.destination)?;
-            seed.existing_transcript(&self.data, ids.destination, || {
-                check_cancel(cancel).map_err(io::Error::other)
-            })?;
-            return Ok(None);
         }
         let size = seed.size.get();
         let stop = cancel.clone();

@@ -208,11 +208,14 @@ CREATE TABLE session_admitted_seeds (
 
 -- Reserve a private transcript before its first write. The session publication
 -- removes the reservation in the same transaction. A local fork has no transfer.
+-- Retain a removal proof until a later process observes the file absent when
+-- flushing the directory cannot commit a removal.
 CREATE TABLE session_pending_transcripts (
   session_id           TEXT PRIMARY KEY,
   transfer_id          TEXT UNIQUE,
   ticket               TEXT NOT NULL UNIQUE,
-  proof                TEXT NOT NULL CHECK(json_valid(proof))
+  proof                TEXT NOT NULL CHECK(json_valid(proof)),
+  retired_by           TEXT
 ) STRICT;
 
 -- A chat's conversion: the session.convert key it runs under, which the latest request that

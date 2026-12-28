@@ -593,15 +593,8 @@ impl TransferAttachments for PayloadStore {
         }
         // A returning manifest may already exist, but its private companion still
         // needs verification and its receipt must agree with the original admission.
-        let transcript = self.restore_seed(
-            reader,
-            root,
-            ids,
-            receipt.as_ref(),
-            activate,
-            &mut statements,
-            cancel,
-        )?;
+        let transcript =
+            self.restore_seed(reader, root, ids, receipt.as_ref(), &mut statements, cancel)?;
         root.verify()?;
         Ok(TransferFiles {
             statements,

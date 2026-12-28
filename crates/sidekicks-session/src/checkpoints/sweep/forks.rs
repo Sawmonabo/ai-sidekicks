@@ -219,10 +219,10 @@ impl CheckpointSweep {
                         .query_row(
                             &format!(
                                 "SELECT session_id,transfer_id FROM session_pending_transcripts p
-                        WHERE session_id>? AND {} ORDER BY session_id LIMIT 1",
+                        WHERE session_id>?1 AND retired_by IS NOT ?2 AND {} ORDER BY session_id LIMIT 1",
                                 transcript::ABANDONED
                             ),
-                            [after],
+                            (after, transcript::PROCESS.as_str()),
                             |row| {
                                 Ok((
                                     text_column(row, 0, |text| SessionId::new(&text))?,
