@@ -87,6 +87,7 @@ impl Launch {
 pub(super) struct Inputs {
     cwd: PathBuf,
     override_path: Option<String>,
+    user_home: Option<PathBuf>,
 }
 
 impl Inputs {
@@ -97,13 +98,21 @@ impl Inputs {
         } else {
             PathRules::NATIVE
         };
+        let path = rules
+            .environment_value(&process.environment, "CODEX_SQLITE_HOME")
+            .map(str::trim)
+            .filter(|path| !path.is_empty());
+        let user_home = path
+            .filter(|path| process.distribution.is_none() && Path::new(path).starts_with("~"))
+            .and_then(|_| {
+                rules.environment_value(&process.environment, rules.home_environment_name())
+            })
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from);
         Self {
             cwd: process.working_folder.clone(),
-            override_path: rules
-                .environment_value(&process.environment, "CODEX_SQLITE_HOME")
-                .map(str::trim)
-                .filter(|path| !path.is_empty())
-                .map(str::to_owned),
+            override_path: path.map(str::to_owned),
+            user_home,
         }
     }
 
@@ -116,6 +125,20 @@ impl Inputs {
             let selected = PathRules::Posix.join(cwd, path);
             return Ok(guest.host_path(Path::new(&selected)));
         }
+        // Codex expands a leading ~ component against the child's login
+        // home before resolving the result against its launch directory.
+        let expanded;
+        let path = if let Ok(rest) = Path::new(path).strip_prefix("~") {
+            let home = self
+                .user_home
+                .as_deref()
+                .or_else(|| service.dependencies().personal_home.native_home())
+                .ok_or_else(invalid)?;
+            expanded = home.join(rest);
+            expanded.to_str().ok_or_else(invalid)?
+        } else {
+            path
+        };
         Ok(PathBuf::from(resolve_path_against(cwd, path)?))
     }
 
