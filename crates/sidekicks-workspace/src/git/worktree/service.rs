@@ -18,9 +18,11 @@ use std::sync::{Arc, LazyLock};
 use rusqlite::{OptionalExtension, Row};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::git::hosting::ChangeRequestIdentity;
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::{LifecycleActor, RepoMountId, RepoMountState};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -147,7 +149,11 @@ pub(crate) enum RetiredSetup {
     /// Every selected checkout entry and Git's staged and committed state.
     Digest(String),
     /// Consent after merge covers only this exact clean checkout on its original branch.
-    Merged(String),
+    Merged {
+        digest: String,
+        request: ChangeRequestIdentity,
+        head: GitObjectId,
+    },
     /// The original contents could not be covered by a checkout digest at retirement.
     Unverified,
 }

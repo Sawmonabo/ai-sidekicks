@@ -11,7 +11,8 @@ use sidekicks_contracts::git::links::{
     GitChangeRequestConfigureRequest, GitChangeRequestLinkRequest, GitChangeRequestLinksResponse,
     GitChangeRequestMergeRequest, GitChangeRequestProjectsRequest,
     GitChangeRequestProjectsResponse, GitChangeRequestSessionsRequest,
-    GitChangeRequestSessionsResponse, GitChangeRequestUnlinkRequest, RequestCleanup, RequestWatch,
+    GitChangeRequestSessionsResponse, GitChangeRequestUnlinkRequest, RequestCleanup,
+    RequestCleanupResult, RequestWatch,
 };
 use sidekicks_contracts::git::methods::{
     GitChangeRequestConfigure, GitChangeRequestLink, GitChangeRequestLinks, GitChangeRequestMerge,
@@ -397,7 +398,11 @@ impl Actions {
                 updated.link.paused = false;
             }
             ChangeRequestPreference::Cleanup { value } => {
-                if previous.link.cleanup == value && previous.link.cleanup_result.is_none() {
+                if matches!(
+                    previous.link.cleanup_result,
+                    Some(RequestCleanupResult::Removed {})
+                ) || (previous.link.cleanup == value && previous.link.cleanup_result.is_none())
+                {
                     return Ok(previous.link);
                 }
                 updated.cleanup_tree = None;
@@ -425,10 +430,22 @@ impl Actions {
                     {
                         return Err(unavailable("No matching managed worktree"));
                     }
-                    let tree = cleanup_tree(&self.reads, session, checkout.folder().0, &detail)
-                        .await
-                        .map_err(read_failure)?
-                        .ok_or_else(|| unavailable("No matching managed worktree"))?;
+                    // Retry the original consent only. A branch can be reused after a merge.
+                    if previous.merged_head.as_ref().is_some_and(|head| {
+                        detail.state != ChangeRequestState::Merged || head != &detail.head_commit_id
+                    }) {
+                        return Err(unavailable("Merged commit changed"));
+                    }
+                    let tree = cleanup_tree(
+                        &self.reads,
+                        session,
+                        checkout.folder().0,
+                        &detail,
+                        previous.cleanup_tree,
+                    )
+                    .await
+                    .map_err(read_failure)?
+                    .ok_or_else(|| unavailable("No matching managed worktree"))?;
                     updated.cleanup_tree = Some(tree);
                     updated.settle(&detail);
                     updated.viewer = Some(detail.review_context.viewer_id);

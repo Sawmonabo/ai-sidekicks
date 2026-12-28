@@ -30,10 +30,13 @@ use crate::git::process::{
 use crate::git::turn_snapshot::capture::split_nul_terminated_listing_bytes;
 use crate::git::turn_snapshot::capture_steps::UNRESOLVED_NAME_EXIT_CODE;
 use crate::git::worktree::copies::{self, Task};
+use crate::git::worktree::kept_copy::is_watch_entry;
 use crate::git::worktree::put_back::placement::Payload;
 use crate::git::worktree::reads::{
-    commit_count, malformed, read_current_branch, read_linked_tree_record,
+    RECORD_COMMONDIR_FILE_NAME, RECORD_GITDIR_FILE_NAME, commit_count, malformed,
+    read_current_branch, read_linked_tree_record,
 };
+use crate::git::worktree::tree_records::INDEX_FILE_NAME;
 use crate::git::worktree::uncommitted::{Change, IgnoredFiles, changes};
 use crate::git::{GITLINK_MODE, is_checkout_path};
 use crate::wsl::distribution_place;
@@ -118,15 +121,31 @@ pub(super) async fn setup_digest(
             .await
             .map_err(RemovalRiskReadError::Checkout);
     }
+    let Some(record) = read_linked_tree_record(git, None, folder)
+        .await
+        .map_err(|error| RemovalRiskReadError::Checkout(io::Error::other(error)))?
+    else {
+        return Ok(None);
+    };
+    if read_within_ceiling(&record, has_modules)
+        .await
+        .map_err(RemovalRiskReadError::Checkout)?
+    {
+        return Ok(None);
+    }
     let path = folder.to_path_buf();
-    let checkout =
-        sidekicks_std::file::run_on_blocking_thread(move || Ok(Payload::checkout(&path)?.digest()))
-            .await
-            .map_err(|error| RemovalRiskReadError::Checkout(error.into()))?;
-    selected_digest(git, place, folder, checkout).await
+    let (checkout, private) = sidekicks_std::file::run_on_blocking_thread(move || {
+        Ok((
+            Payload::checkout(&path)?.digest(),
+            Payload::cleanup_record(&record, true)?.digest(),
+        ))
+    })
+    .await
+    .map_err(|error| RemovalRiskReadError::Checkout(error.into()))?;
+    selected_digest(git, place, folder, checkout, private).await
 }
 
-/// Bind the checkout bytes to Git's raw staged names, flags, modes, stages and
+/// Bind the checkout and private record to Git's staged names, flags, modes, stages and
 /// object IDs, including split indexes and conflict resolution history.
 /// Stream large indexes. A failed Git read never authorizes deletion. Return
 /// no digest when the linked record has its own submodule stores.
@@ -135,6 +154,7 @@ pub(super) async fn selected_digest(
     place: Option<&Place>,
     folder: &Path,
     checkout: [u8; 32],
+    private: [u8; 32],
 ) -> Result<Option<String>, RemovalRiskReadError> {
     if linked_modules(git, folder, RiskRead::Retired).await? {
         return Ok(None);
@@ -148,6 +168,7 @@ pub(super) async fn selected_digest(
         .await?;
     let mut digest = Sha256::new();
     digest.update(checkout);
+    digest.update(private);
     digest.update(unpushed.get().to_le_bytes());
     digest.update(head.stdout);
     if let Some(branch) = read_current_branch(git, place, folder).await? {
@@ -172,6 +193,41 @@ pub(super) async fn selected_digest(
         digest.update(entries.finalize());
     }
     Ok(Some(base16ct::lower::encode_string(&digest.finalize())))
+}
+
+/// Repeat the check on the blocking thread that owns the deletion.
+/// The file watcher has its own stop and empty-directory check.
+pub(in crate::git) fn record_in_use(record: &Path) -> io::Result<bool> {
+    let root = HeldFolder::open_stored(record, record)?;
+    for name in root.entry_names()? {
+        let name = name?;
+        let path = record.join(&name);
+        match name.to_str() {
+            Some(
+                "HEAD"
+                | "ORIG_HEAD"
+                | "COMMIT_EDITMSG"
+                | INDEX_FILE_NAME
+                | RECORD_COMMONDIR_FILE_NAME
+                | RECORD_GITDIR_FILE_NAME,
+            ) if std::fs::symlink_metadata(&path)?.is_file() => {}
+            Some("logs" | "refs") => {
+                let child = HeldFolder::open_stored(record, &path)?;
+                for entry in child.entry_names()? {
+                    let entry = entry?;
+                    if name != "logs"
+                        || entry != "HEAD"
+                        || !std::fs::symlink_metadata(path.join(entry))?.is_file()
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            _ if is_watch_entry(record, &name)? => {}
+            _ => return Ok(true),
+        }
+    }
+    Ok(false)
 }
 
 /// A retired tree must stay clean even after the file watch has stopped.

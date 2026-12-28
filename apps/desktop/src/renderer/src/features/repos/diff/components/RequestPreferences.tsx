@@ -48,6 +48,7 @@ export function RequestPreferences({
     );
   }
   const watching = link && link.watch !== "off";
+  const retryRemoval = link?.cleanupResult?.kind === "kept";
   const merged = link?.merged || state === "merged";
   return (
     <section>
@@ -99,8 +100,8 @@ export function RequestPreferences({
                 Stop watching
               </button>
             )}
-            {state !== "closed" && (!link.cleanupResult || !merged) && (
-              <details open={merged && link.cleanup === "ask"}>
+            {state !== "closed" && link.cleanupResult?.kind !== "removed" && (
+              <details open={merged && (link.cleanup === "ask" || retryRemoval)}>
                 <summary>
                   Matching managed worktree ·{" "}
                   {merged && link.cleanup === "ask"
@@ -114,15 +115,21 @@ export function RequestPreferences({
                         key={value}
                         className="meridian-diff-pane__toggle"
                         type="button"
-                        aria-pressed={link.cleanup === value}
+                        aria-pressed={
+                          value === "remove" && retryRemoval ? undefined : link.cleanup === value
+                        }
                         disabled={
                           pending ||
                           (link.cleanup === value && !link.cleanupResult) ||
-                          (value === "remove" && !state)
+                          (value === "remove" && !state && !retryRemoval)
                         }
                         onClick={() => configure({ kind: "cleanup", value })}
                       >
-                        {value === "remove" && !merged ? "Remove after merge if safe" : label}
+                        {value === "remove" && retryRemoval
+                          ? "Retry safe removal"
+                          : value === "remove" && !merged
+                            ? "Remove after merge if safe"
+                            : label}
                       </button>
                     ),
                   )}
@@ -166,7 +173,13 @@ export function RequestPreferences({
         )}
       </div>
       {link?.cleanupResult && (
-        <AnnouncedLine element="div" politeness="polite" words={link.cleanupResult} />
+        <AnnouncedLine
+          element="div"
+          politeness="polite"
+          words={
+            link.cleanupResult.kind === "kept" ? link.cleanupResult.reason : "Worktree removed"
+          }
+        />
       )}
       {reading.status === "refused" && (
         <InlineRefusal

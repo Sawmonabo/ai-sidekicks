@@ -6,7 +6,7 @@ use std::path::Path;
 use sidekicks_contracts::session::controls::events::MainCheckoutOperation;
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 
-use crate::git::worktree::reads::RECORD_LOCK_FILE_NAME;
+use crate::git::worktree::risks::record_in_use;
 
 /// The file naming the commit or commits being merged.
 pub(crate) const MERGE_HEAD: &str = "MERGE_HEAD";
@@ -39,17 +39,10 @@ pub fn read_main_checkout_operations(common: &Path) -> io::Result<Vec<MainChecko
     Ok(operations)
 }
 
-/// Check operation markers and transient locks on the owning disk in one read. Any
-/// unreadable file must prevent automatic retirement, including during a bisect start.
+/// Automatic retirement must recognize every child of the private Git record.
+/// A lock, per-worktree config, private ref or unknown entry keeps the tree.
 pub(crate) async fn record_busy(record: &Path) -> io::Result<bool> {
-    read_within_ceiling(record, |record| {
-        Ok(!read_main_checkout_operations(record)?.is_empty()
-            || marker_present(record, "BISECT_START")?
-            || marker_present(record, "index.lock")?
-            || marker_present(record, "HEAD.lock")?
-            || marker_present(record, RECORD_LOCK_FILE_NAME)?)
-    })
-    .await
+    read_within_ceiling(record, record_in_use).await
 }
 
 fn marker_present(record: &Path, name: &str) -> io::Result<bool> {

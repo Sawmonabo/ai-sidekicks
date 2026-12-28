@@ -534,7 +534,8 @@ pub(crate) fn build_workspace_services(start: WorkspaceServiceStart<'_>) -> Work
 }
 
 impl WorktreeCleanupRequests {
-    /// A confirmed merge may retire one tree. Only the usual recovery job removes its files.
+    /// Keep the request owner's holds through physical removal and result publication.
+    /// Unfinished choices remain pending for the request worker on restart.
     pub(crate) async fn cleanup_merged(
         &self,
         session: SessionId,
@@ -542,23 +543,20 @@ impl WorktreeCleanupRequests {
         detail: &ChangeRequestDetail,
         checkout_lock: &KeyedLock<PathBuf>,
     ) -> Result<(), WorktreeServiceError> {
-        if !self.shared.is_stopping.load(Ordering::Acquire)
-            && self
-                .shared
-                .worktrees
-                .cleanup_merged(
-                    session,
-                    record,
-                    detail,
-                    checkout_lock,
-                    &self.shared.removal,
-                    &self.shared.owners,
-                )
-                .await?
-        {
-            self.request();
+        if self.shared.is_stopping.load(Ordering::Acquire) {
+            return Ok(());
         }
-        Ok(())
+        self.shared
+            .worktrees
+            .cleanup_merged(
+                session,
+                record,
+                detail,
+                checkout_lock,
+                &self.shared.removal,
+                &self.shared.owners,
+            )
+            .await
     }
 
     /// Schedules a cleanup pass unless one waits to begin or the stop has begun; a scheduler that

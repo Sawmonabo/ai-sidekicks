@@ -37,6 +37,19 @@ pub enum RequestCleanup {
     Remove,
 }
 
+/// Physical removal is final. A retained worktree can be checked again on request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum RequestCleanupResult {
+    /// The managed tree is still present.
+    Kept {
+        /// Why removal did not proceed.
+        reason: NonEmptyText,
+    },
+    /// Physical cleanup completed.
+    Removed {},
+}
+
 /// The relationship alone. Current request details come from the hosting service.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -58,8 +71,8 @@ pub struct ChangeRequestLink {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::wire::present"
     )]
-    #[schemars(with = "NonEmptyText")]
-    pub cleanup_result: Option<NonEmptyText>,
+    #[schemars(with = "RequestCleanupResult")]
+    pub cleanup_result: Option<RequestCleanupResult>,
 }
 
 /// The address the person pasted or a number in one unambiguous repository.
@@ -240,6 +253,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<RequestWatch>(),
         Definition::read::<RequestCleanup>(),
+        Definition::read::<RequestCleanupResult>(),
         Definition::read::<ChangeRequestLink>(),
         Definition::read::<ChangeRequestTarget>(),
         Definition::read::<GitChangeRequestLinkRequest>(),

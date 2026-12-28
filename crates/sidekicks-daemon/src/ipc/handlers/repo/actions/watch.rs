@@ -12,7 +12,7 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::git::hosting::{
     ChangeRequestDetail, ChangeRequestIdentity, ChangeRequestState, GitHostKind,
 };
-use sidekicks_contracts::git::links::RequestWatch;
+use sidekicks_contracts::git::links::{RequestCleanupResult, RequestWatch};
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::NonEmptyText;
@@ -131,8 +131,10 @@ fn pause(record: &mut PortableLink) {
         record.position.grant = None;
     }
     if record.cleanup_pending() {
-        record.link.cleanup_result =
-            NonEmptyText::new("Worktree kept · Check repository access".into());
+        record.link.cleanup_result = Some(RequestCleanupResult::Kept {
+            reason: NonEmptyText::new("Worktree kept · Check repository access".into())
+                .expect("a reason for keeping the worktree"),
+        });
     }
 }
 

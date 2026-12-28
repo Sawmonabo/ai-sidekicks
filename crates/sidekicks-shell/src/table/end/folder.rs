@@ -44,8 +44,7 @@ use super::{CloseFailures, CloseReason};
 use crate::record::ShellRecord;
 use crate::table::{FolderHold, ShellTable, TableShared};
 
-/// Holds back the opens of the sessions working in a folder whose shells were closed, those begun
-/// after the close, until it drops: once the folder's move has landed.
+/// Holds new shell opens until the folder operation finishes or is refused.
 pub(crate) struct FolderShellsClosed {
     table: Weak<TableShared>,
     sequence: u64,
@@ -97,14 +96,10 @@ struct ProcessTree {
 }
 
 impl ShellTable {
-    /// Ends what the shells, whoever holds them, run in `folder` or inside it, each process judged
-    /// by its own working folder: a shell working inside is closed and its tree ended, and under a
-    /// shell outside each process working inside is ended with every process under it, the shell
-    /// living. The opens of the sessions working in the folder begun from here on wait until the
-    /// answered hold drops, and those already under way are waited for first. Answers once each
-    /// ended program has exited. Fails with what will not end, the opens no longer held back: a
-    /// shell that will not close leaves the other shells closed, and a process that will not end
-    /// leaves the shells working inside open.
+    /// Hold new opens until the folder operation ends. Automatic cleanup refuses
+    /// an opening or active shell or descendant without signaling any process.
+    /// Explicit removal waits for opens, closes shells working inside and ends
+    /// matching subtrees of outside shells. A failed close releases the hold.
     async fn close_shells_in_folder(
         &self,
         folder: &Path,
@@ -372,8 +367,9 @@ impl FolderProcessOwner for ShellTable {
     }
 }
 
-/// Ends matching descendants and returns the shells their owner should close.
-/// Fails if ownership cannot be established or a selected process cannot be ended.
+/// RequireIdle refuses a matching or uncertain process without signaling it.
+/// Close ends matching descendants and returns the shells their owner should close.
+/// Fails on an unreadable process tree or an unsuccessful stop.
 pub(super) async fn end_processes_inside(
     roots: Vec<ShellRoot>,
     nonces: HashSet<String>,

@@ -2,27 +2,37 @@
 //! through the normal transaction, but never close its occupants or discard new work.
 
 use std::error::Error;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sidekicks_contracts::git::hosting::{
     ChangeRequestDetail, ChangeRequestIdentity, ChangeRequestState,
 };
-use sidekicks_contracts::git::links::RequestCleanup;
+use sidekicks_contracts::git::links::RequestCleanupResult;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::RepoMountState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionState;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_contracts::worktree::lifecycle::WorktreeId;
+use sidekicks_contracts::worktree::lifecycle::{WorktreeId, WorktreeState};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::schema::session_directory::session_exists_statement;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, place_value};
-use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, place_value, text_binding,
+};
+use sidekicks_store::database::stored_column::{StoredJsonFault, text_column};
 use sidekicks_store::events::session::ownership::writable_statement;
 
-use super::super::{RecordRetirementOptions, RetiredSetup, WorktreeService, WorktreeServiceError};
-use super::{NO_PENDING_DISCARD, WorktreeCleanupError};
+use super::super::{
+    RecordRetirementOptions, RetiredSetup, STAMP_CLEANED_SQL, WorktreeService, WorktreeServiceError,
+};
+use super::{
+    CleanupStep, NO_PENDING_DISCARD, WorktreeCleanupError, changed, clean_selected,
+    mark_cleanup_started, select_cleanup,
+};
 use crate::folder::canonical_path::live_folder_key;
 use crate::git::diff::checkout_head;
 use crate::git::links::{self, LinkError, PortableLink};
@@ -33,20 +43,27 @@ use crate::git::worktree::creation::disk;
 use crate::git::worktree::kept_copy::original::WorktreeSource;
 use crate::git::worktree::naming::is_named_worktree_folder;
 use crate::git::worktree::occupancy::FolderKeys;
+use crate::git::worktree::put_back::placement::CleanupSource;
 use crate::git::worktree::reads::read_current_branch;
 use crate::git::worktree::removal::{
     FolderAction, FolderProcessOwner, WorktreeRemoval, hold_processes_in_folder,
 };
 use crate::git::worktree::risks::{has_new_work, setup_digest};
-use crate::git::worktree::rows::{WorktreeRow, is_standing, standing_worktree_state_predicate};
+use crate::git::worktree::rows::{
+    UNRELEASED_RUN_IN_WORKTREE_SQL, WorktreeRow, standing_worktree_state_predicate,
+    transition_statement,
+};
 use crate::git::worktree::tree_records::ownership::RegisteredWorktree;
-use crate::wsl::{Request, Work, distribution_place};
+use crate::row_guards::COMMON_DIR_METADATA_PATH;
+use crate::wsl::{Request, Work, distribution_place, live_entry_kind};
 
 // A queued move still needs its exact tree even before a session starts using that folder.
 // Check once before the disk reads, then again in the retirement's transaction.
 const PENDING_USE: &str = "SELECT 1 FROM sessions WHERE pending_worktree_id=?1
     UNION ALL SELECT 1 FROM branch_contexts bc JOIN workspaces ws ON ws.id=bc.workspace_id
       WHERE bc.worktree_id=?1 AND ws.session_id<>?2
+    UNION ALL SELECT 1 FROM session_request_links
+      WHERE json_extract(record, '$.cleanupTree')=?1 AND url<>?3
     UNION ALL SELECT 1 FROM session_transfers
       WHERE (session_id=?2 OR destination_session_id=?2)
         AND (phase NOT IN ('complete','canceled','failed') OR discard_pending=1)
@@ -59,6 +76,7 @@ pub async fn cleanup_tree(
     session: SessionId,
     place: Option<&Place>,
     detail: &ChangeRequestDetail,
+    previous: Option<WorktreeId>,
 ) -> Result<Option<WorktreeId>, WorktreeServiceError> {
     let Some(request) = ChangeRequestIdentity::from_url(&detail.url) else {
         return Ok(None);
@@ -68,12 +86,18 @@ pub async fn cleanup_tree(
     }
     let place = place_value(place);
     let branch = detail.head_branch.as_str().to_owned();
+    let head = detail.head_commit_id.clone();
     let query = format!(
         "SELECT wt.id FROM worktrees wt JOIN repo_mounts mount ON mount.id=wt.repo_mount_id
          WHERE wt.created_by_session_id=?1 AND wt.branch_name=?2 AND mount.place IS ?3
            AND mount.state=?4 AND wt.git_registration IS NOT NULL AND wt.pending_rebuild IS NULL
-           AND {} AND {NO_PENDING_DISCARD} LIMIT 2",
-        standing_worktree_state_predicate("wt")
+           AND ({} OR (wt.id=?5 AND wt.state='{}' AND wt.cleaned_at IS NULL
+             AND wt.cleanup_source IS NOT NULL AND wt.pending_link IS NULL
+             AND json_extract(wt.retired_setup, '$.merged.request.url')=?6
+             AND json_extract(wt.retired_setup, '$.merged.head')=?7))
+           AND {NO_PENDING_DISCARD} LIMIT 2",
+        standing_worktree_state_predicate("wt"),
+        <&'static str>::from(WorktreeState::Retired)
     );
     reads
         .read(ReadLength::Short, move |reader| {
@@ -82,30 +106,23 @@ pub async fn cleanup_tree(
                 session.text().as_str(),
                 branch,
                 place,
-                <&'static str>::from(RepoMountState::Attached)
+                <&'static str>::from(RepoMountState::Attached),
+                previous.map(|tree| tree.to_string()),
+                request.url.0.as_str(),
+                head.as_str()
             ])?;
             let Some(row) = rows.next()? else {
                 return Ok(None);
             };
             let tree = text_column(row, 0, |text| WorktreeId::new(&text))?;
-            Ok(rows.next()?.is_none().then_some(tree))
+            Ok((previous.is_none_or(|id| tree == id) && rows.next()?.is_none()).then_some(tree))
         })
         .await
 }
 
-fn outcome(session: SessionId, record: &PortableLink, result: &str) -> Vec<WriteStatement> {
-    let mut updated = record.clone();
-    updated.link.cleanup_result = NonEmptyText::new(result.to_owned());
-    vec![
-        session_exists_statement(&session),
-        writable_statement(session),
-        links::replace(session, record, &updated),
-    ]
-}
-
 impl WorktreeService {
-    /// Save either a reason for keeping the worktree, or its retirement and the decision
-    /// together. Returns whether a physical cleanup pass should be scheduled.
+    /// The request worker owns pending removal across restarts. Publish success
+    /// only after the disk confirms removal. Fail if the outcome cannot be saved.
     pub async fn cleanup_merged(
         &self,
         session: SessionId,
@@ -114,33 +131,46 @@ impl WorktreeService {
         checkout_lock: &KeyedLock<PathBuf>,
         removal: &WorktreeRemoval,
         owners: &[Arc<dyn FolderProcessOwner>],
-    ) -> Result<bool, WorktreeServiceError> {
-        if !record.linked
-            || !record.link.merged
-            || record.link.cleanup != RequestCleanup::Remove
-            || record.link.cleanup_result.is_some()
-        {
-            return Ok(false);
+    ) -> Result<(), WorktreeServiceError> {
+        if !record.linked || !record.link.merged || !record.cleanup_pending() {
+            return Ok(());
         }
         let reason = match self
             .try_retire_merged(session, record, detail, checkout_lock, removal, owners)
             .await
         {
-            Ok(None) => return Ok(true),
-            Ok(Some(reason)) => reason,
+            Ok(reason) => reason,
             Err(error) => {
                 tracing::warn!(
                     error = error.as_ref() as &(dyn Error + 'static),
                     "could not verify removal of a merged worktree"
                 );
-                "Worktree kept · Couldn't verify safe removal"
+                Some("Worktree kept · Couldn't verify safe removal")
             }
         };
-        self.deps
-            .writer
-            .write(outcome(session, record, reason))
-            .await?;
-        Ok(false)
+        let mut statements = vec![
+            session_exists_statement(&session),
+            writable_statement(session),
+        ];
+        let mut updated = record.clone();
+        updated.link.cleanup_result = Some(if let Some(reason) = reason {
+            RequestCleanupResult::Kept {
+                reason: NonEmptyText::new(reason.into()).expect("a nonempty reason"),
+            }
+        } else {
+            statements.push(transition_statement(
+                STAMP_CLEANED_SQL,
+                &record
+                    .cleanup_tree
+                    .expect("removal verified a bound worktree"),
+                &WireInstant::now(),
+                Some(1),
+            ));
+            RequestCleanupResult::Removed {}
+        });
+        statements.push(links::replace(session, record, &updated));
+        self.deps.writer.write(statements).await?;
+        Ok(())
     }
 
     async fn try_retire_merged(
@@ -173,10 +203,10 @@ impl WorktreeService {
         let Some(key) = live_folder_key(&git, place, folder).await? else {
             return Ok(Some("Worktree kept · Folder unavailable"));
         };
-        if !is_standing(row.state)
-            || row.created_by_session_id != session
+        if row.created_by_session_id != session
             || row.branch_name.as_str() != detail.head_branch.as_str()
-            || cleanup_tree(&self.deps.reads, session, place, detail).await? != Some(tree)
+            || cleanup_tree(&self.deps.reads, session, place, detail, Some(tree)).await?
+                != Some(tree)
             || !is_named_worktree_folder(
                 &disk::root(&git, place, &self.deps.worktrees_folder).await?,
                 folder,
@@ -191,42 +221,59 @@ impl WorktreeService {
         let Ok(_checkout) = checkout_lock.try_acquire(key.clone()) else {
             return Ok(Some("Worktree kept · Git is busy"));
         };
-        let source = WorktreeSource::identify(
-            &git,
-            place,
-            folder,
-            RegisteredWorktree {
-                common,
-                registration,
-            },
-        )
-        .await?;
-        let host = GitHosting::open(&git, place, folder, &self.deps.reads).await?;
-        if host.unambiguous_request(request.number).await? != *request
-            || host.viewer().await? != detail.review_context.viewer_id
-        {
-            return Ok(Some("Worktree kept · Repository or account changed"));
-        }
-        let requests = host.summaries(row.branch_name.as_str()).await?;
-        if requests
-            .iter()
-            .any(|other| other.state == ChangeRequestState::Open)
-        {
-            return Ok(Some("Worktree kept · Another request uses this branch"));
-        }
-        if !requests.iter().any(|other| {
-            other.state == ChangeRequestState::Merged
-                && other.number == request.number
-                && other
-                    .url
-                    .as_ref()
-                    .and_then(ChangeRequestIdentity::from_url)
-                    .as_ref()
-                    == Some(request)
-        }) {
-            return Ok(Some("Worktree kept · Couldn't confirm the merge"));
-        }
-        let Some(_deletion) = self.deps.occupancy.hold_for_deletion(&key) else {
+        let registered = RegisteredWorktree {
+            common,
+            registration,
+        };
+        let prior = if row.state == WorktreeState::Retired {
+            let (setup, saved) = self
+                .deps
+                .reads
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, WorktreeServiceError>(reader.query_row(
+                        "SELECT retired_setup, cleanup_source FROM worktrees
+                     WHERE id=?1 AND cleaned_at IS NULL",
+                        [tree.to_string()],
+                        |row| {
+                            Ok((
+                                text_column(row, 0, |text| {
+                                    serde_json::from_str::<RetiredSetup>(&text)
+                                        .map_err(StoredJsonFault::from)
+                                })?,
+                                text_column(row, 1, |text| {
+                                    serde_json::from_str::<CleanupSource>(&text)
+                                        .map_err(StoredJsonFault::from)
+                                })?,
+                            ))
+                        },
+                    )?)
+                })
+                .await?;
+            let RetiredSetup::Merged {
+                digest,
+                request: original,
+                head,
+            } = setup
+            else {
+                return Ok(Some("Worktree kept · Different removal in progress"));
+            };
+            if original != *request
+                || head != detail.head_commit_id
+                || saved.source.registered != registered
+            {
+                return Ok(Some("Worktree kept · Original checkout changed"));
+            }
+            if live_entry_kind(&git, place, folder).await?.is_none() {
+                return Ok(live_entry_kind(&git, place, &saved.source.record)
+                    .await?
+                    .is_some()
+                    .then_some("Worktree kept · Git record still present"));
+            }
+            Some((digest, saved))
+        } else {
+            None
+        };
+        let Some(deletion) = self.deps.occupancy.hold_for_deletion(&key) else {
             return Ok(Some("Worktree kept · Folder in use"));
         };
         if self
@@ -235,15 +282,16 @@ impl WorktreeService {
         {
             return Ok(Some("Worktree kept · Folder in use"));
         }
-        let request = request.clone();
+        let other = request.clone();
         let shared = self
             .deps
             .reads
             .read(ReadLength::Short, move |reader| {
-                let linked = links::shared(reader, session, &request)?;
+                let linked = links::shared(reader, session, &other)?;
                 let pending = reader.prepare(PENDING_USE)?.exists(rusqlite::params![
                     tree.text().as_str(),
-                    session.text().as_str()
+                    session.text().as_str(),
+                    other.url.0.as_str()
                 ])?;
                 Ok::<_, LinkError>(linked || pending)
             })
@@ -253,62 +301,261 @@ impl WorktreeService {
                 "Worktree kept · Another session or transfer may need it",
             ));
         }
-        let _holds = match hold_processes_in_folder(owners, &key, FolderAction::RequireIdle).await {
-            Ok(holds) => holds,
-            Err(error) => {
-                tracing::debug!(
-                    error = &error as &(dyn Error + 'static),
-                    "worktree may have live processes"
-                );
-                return Ok(Some("Worktree kept · A terminal or setup may be running"));
+        let mut holds =
+            match hold_processes_in_folder(owners, &key, FolderAction::RequireIdle).await {
+                Ok(holds) => holds,
+                Err(error) => {
+                    tracing::debug!(
+                        error = &error as &(dyn Error + 'static),
+                        "worktree may have live processes"
+                    );
+                    return Ok(Some("Worktree kept · A terminal or setup may be running"));
+                }
+            };
+        holds.push(Box::new(deletion));
+        let finishing = if let Some((_, saved)) = &prior {
+            let head = crate::wsl::join(place, &saved.source.record, "HEAD");
+            live_entry_kind(&git, place, &head).await?.is_none()
+        } else {
+            false
+        };
+        let (cleanup, step) = if finishing {
+            let (_, saved) = prior.expect("only a recorded removal can be finishing");
+            (saved, CleanupStep::Finish)
+        } else {
+            let source = WorktreeSource::identify(&git, place, folder, registered).await?;
+            if checkout_head(&git, place, folder).await?.as_ref() != Some(&detail.head_commit_id) {
+                return Ok(Some(
+                    "Worktree kept · Checkout differs from the merged commit",
+                ));
             }
+            if !still_clean(&git, &row, &source).await? {
+                return Ok(Some(
+                    "Worktree kept · Local work or unfinished Git operation",
+                ));
+            }
+            let (digest, cleanup) = if let Some((digest, saved)) = prior {
+                if saved.source != source {
+                    return Ok(Some("Worktree kept · Original checkout changed"));
+                }
+                (digest, saved)
+            } else {
+                let Some(digest) = setup_digest(&git, place, folder).await? else {
+                    return Ok(Some("Worktree kept · Local submodule data"));
+                };
+                (digest, select_cleanup(&git, place, source, folder).await?)
+            };
+            (cleanup, CleanupStep::Remove(Some(digest)))
         };
-        if checkout_head(&git, place, folder).await?.as_ref() != Some(&detail.head_commit_id) {
-            return Ok(Some(
-                "Worktree kept · Checkout differs from the merged commit",
-            ));
-        }
-        if !still_clean(&git, &row, &source).await? {
-            return Ok(Some(
-                "Worktree kept · Local work or unfinished Git operation",
-            ));
-        }
-        let Some(digest) = setup_digest(&git, place, folder).await? else {
-            return Ok(Some("Worktree kept · Local submodule data"));
+
+        // A restart after HEAD was removed can only finish the recorded links.
+        // Resolve hosting from the attached repository in that case.
+        let root = if finishing {
+            Path::new(mount.canonical_root.as_str())
+        } else {
+            folder
         };
-        if !still_clean(&git, &row, &source).await?
-            || checkout_head(&git, place, folder).await?.as_ref() != Some(&detail.head_commit_id)
-            || setup_digest(&git, place, folder).await?.as_ref() != Some(&digest)
+        let host = GitHosting::open(&git, place, root, &self.deps.reads).await?;
+        if host.unambiguous_request(request.number).await? != *request {
+            return Ok(Some("Worktree kept · Repository changed"));
+        }
+        let mut guard = retirement_checks(&row, record, &cleanup.source.registered);
+        let retirement = if row.state == WorktreeState::Retired {
+            guard.push(WriteStatement {
+                sql: UNRELEASED_RUN_IN_WORKTREE_SQL.as_str().into(),
+                bindings: StatementBindings::Named(vec![text_binding(
+                    "@worktree_id",
+                    &tree.to_string(),
+                )]),
+                expected_row_count: Some(0),
+            });
+            None
+        } else {
+            let CleanupStep::Remove(Some(digest)) = &step else {
+                return Err(changed().into());
+            };
+            guard.push(mark_cleanup_started(&row, &cleanup)?);
+            Some(RetiredSetup::Merged {
+                digest: digest.clone(),
+                request: request.clone(),
+                head: detail.head_commit_id.clone(),
+            })
+        };
+        // The disk owner asks once, after the file watch and final Git risk reads.
+        // Keep demand pending across the retirement write and any interrupted unlink.
+        let approve = async {
+            confirm_merge(&host, request, detail).await?;
+            if self
+                .is_folder_in_use(place, &row, &key, &mut FolderKeys::default())
+                .await?
+            {
+                return Err(WorktreeCleanupError::Kept("Worktree kept · Folder in use"));
+            }
+            if !finishing
+                && checkout_head(&git, place, folder)
+                    .await
+                    .map_err(|error| WorktreeCleanupError::Record(io::Error::other(error)))?
+                    .as_ref()
+                    != Some(&detail.head_commit_id)
+            {
+                return Err(changed());
+            }
+            if let Some(setup) = retirement {
+                self.record_retirement(
+                    &row,
+                    RecordRetirementOptions {
+                        retired_setup: Some(setup),
+                        transactional_prelude: guard,
+                        ..RecordRetirementOptions::default()
+                    },
+                )
+                .await?;
+            } else {
+                self.deps
+                    .writer
+                    .write(guard)
+                    .await
+                    .map_err(WorktreeServiceError::from)?;
+            }
+            Ok(())
+        };
+        let directory = cleanup.source.record.clone();
+        match clean_selected(
+            &git,
+            place,
+            cleanup,
+            folder,
+            step,
+            holds,
+            Some(Box::pin(approve)),
+        )
+        .await
         {
-            return Ok(Some(
-                "Worktree kept · Local work or unfinished Git operation",
-            ));
+            Ok(_) => Ok(None),
+            Err(WorktreeCleanupError::Kept(reason)) => Ok(Some(reason)),
+            Err(error) => {
+                // The guest can lose its reply after removing the last folder.
+                // Only a committed retirement and both absent names prove completion.
+                if self.require_worktree(&tree).await?.state == WorktreeState::Retired
+                    && live_entry_kind(&git, place, folder).await?.is_none()
+                    && live_entry_kind(&git, place, &directory).await?.is_none()
+                {
+                    return Ok(None);
+                }
+                Err(error.into())
+            }
         }
-        let mut transactional_prelude = outcome(session, record, "Worktree retired · Branch kept");
-        transactional_prelude.push(links::require_only_session(session, &record.link.request));
-        transactional_prelude.push(WriteStatement {
+    }
+}
+
+// The transaction sees both new users and changes to the request or worktree
+// that arrived while process, Git or hosting checks were in flight.
+fn retirement_checks(
+    row: &WorktreeRow,
+    record: &PortableLink,
+    registered: &RegisteredWorktree,
+) -> Vec<WriteStatement> {
+    let tree = row.id;
+    let session = row.created_by_session_id;
+    let request = &record.link.request;
+    let mut guard = vec![
+        session_exists_statement(&session),
+        writable_statement(session),
+        links::replace(session, record, record),
+        links::require_only_session(session, request),
+        WriteStatement {
             sql: PENDING_USE.into(),
             bindings: StatementBindings::Positional(vec![
                 tree.to_string().into(),
                 session.to_string().into(),
+                request.url.0.as_str().to_owned().into(),
             ]),
             expected_row_count: Some(0),
-        });
-        self.record_retirement(
-            &row,
-            RecordRetirementOptions {
-                retired_setup: Some(RetiredSetup::Merged(digest)),
-                transactional_prelude,
-                ..RecordRetirementOptions::default()
-            },
+        },
+    ];
+    guard.push(WriteStatement {
+        sql: format!(
+            "SELECT 1 FROM worktrees wt JOIN repo_mounts mount ON wt.repo_mount_id=mount.id
+                   JOIN sessions owner ON owner.id=wt.created_by_session_id
+                 WHERE wt.id=?1 AND wt.state='{}' AND owner.state='{}' AND mount.state='{}'
+                   AND wt.fs_root=?2 AND wt.branch_name=?3 AND wt.git_registration=?4
+                   AND json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}')=?5
+                   AND mount.place IS ?6 AND wt.cleaned_at IS NULL AND wt.pending_link IS NULL
+                   AND wt.pending_rebuild IS NULL AND {NO_PENDING_DISCARD}
+                   AND NOT EXISTS (SELECT 1 FROM worktrees other JOIN repo_mounts other_mount
+                     ON other.repo_mount_id=other_mount.id
+                     WHERE other_mount.place IS mount.place AND other.fs_root=wt.fs_root
+                       AND {})",
+            <&'static str>::from(WorktreeState::Retired),
+            <&'static str>::from(SessionState::Active),
+            <&'static str>::from(RepoMountState::Attached),
+            super::live_worktree_state_predicate("other"),
         )
-        .await?;
-        Ok(None)
-    }
+        .into(),
+        bindings: StatementBindings::Positional(vec![
+            tree.to_string().into(),
+            row.fs_root.as_str().to_owned().into(),
+            row.branch_name.as_str().to_owned().into(),
+            registered.registration.text().into(),
+            registered.common.to_string_lossy().into_owned().into(),
+            place_value(row.place.as_ref()),
+        ]),
+        expected_row_count: Some(1),
+    });
+    guard
 }
 
-// Check the same markers again when the physical sweep runs, including after a restart.
-pub(super) async fn still_clean(
+async fn confirm_merge(
+    host: &GitHosting<'_>,
+    request: &ChangeRequestIdentity,
+    detail: &ChangeRequestDetail,
+) -> Result<(), WorktreeCleanupError> {
+    let check = |error| WorktreeCleanupError::Record(io::Error::other(error));
+    let requests = host
+        .summaries(detail.head_branch.as_str())
+        .await
+        .map_err(check)?;
+    if requests
+        .iter()
+        .any(|other| other.state == ChangeRequestState::Open)
+    {
+        return Err(WorktreeCleanupError::Kept(
+            "Worktree kept · Another request uses this branch",
+        ));
+    }
+    if !requests.iter().any(|other| {
+        other.state == ChangeRequestState::Merged
+            && other.number == request.number
+            && other
+                .url
+                .as_ref()
+                .and_then(ChangeRequestIdentity::from_url)
+                .as_ref()
+                == Some(request)
+    }) {
+        return Err(WorktreeCleanupError::Kept(
+            "Worktree kept · Couldn't confirm the merge",
+        ));
+    }
+    let (head, context) = host.reviewed_head(request.number).await.map_err(check)?;
+    if head != detail.head_commit_id
+        || context.request_id != detail.review_context.request_id
+        || context.viewer_id != detail.review_context.viewer_id
+        || host
+            .unambiguous_request(request.number)
+            .await
+            .map_err(check)?
+            != *request
+    {
+        return Err(WorktreeCleanupError::Kept(
+            "Worktree kept · Request or account changed",
+        ));
+    }
+    Ok(())
+}
+
+// Check the same markers again on a retry before selecting any files.
+async fn still_clean(
     git: &GitRunner,
     row: &WorktreeRow,
     source: &WorktreeSource,

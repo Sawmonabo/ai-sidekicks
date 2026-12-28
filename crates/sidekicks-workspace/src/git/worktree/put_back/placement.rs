@@ -2,7 +2,6 @@
 //! pointer authorization before publishing them, including on another volume.
 
 use std::ffi::OsStr;
-use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -39,6 +38,7 @@ use crate::git::worktree::tree_records::publication::staged_matches;
 
 mod checkout;
 pub(in super::super) use checkout::CleanupSource;
+use checkout::{read_selection, selected_file};
 mod record;
 
 /// Ownership after the database acknowledges the reservation.
@@ -577,36 +577,13 @@ impl Pointer {
     }
 }
 
-// Bind the exact file, bytes and mode, including across the lock's final rename.
-fn read_selection(folder: &Path, relative: &Path) -> io::Result<Option<Pointer>> {
-    let held = HeldFolder::open_stored(folder, folder)?;
-    let Some((file, staged)) = held.open_isolated_file(folder, relative)? else {
-        return Ok(None);
-    };
-    selected_file(&folder.join(relative), &file, staged).map(Some)
-}
-
-fn selected_file(path: &Path, file: &File, staged: FileFacts) -> io::Result<Pointer> {
-    let mode = file_mode_of(file)?;
-    let mut digest = Sha256::new();
-    digest.update(mode.to_le_bytes());
-    digest.update(checked_file_digest(file, staged, mode)?.ok_or_else(changed)?);
-    if EntryStamp::regular(path)?.identity != staged.identity {
-        return Err(changed());
-    }
-    Ok(Pointer {
-        staged,
-        digest: digest.finalize().into(),
-    })
-}
-
 #[derive(Clone, Copy)]
 enum Contents {
     BeforeUnlock(bool),
     BeforeRemoval(bool),
     Refs,
     Checkout,
-    CleanupRecord,
+    CleanupRecord { preview: bool },
 }
 
 impl Payload {
@@ -621,6 +598,10 @@ impl Payload {
     fn read(root: &Path, identity: DirectoryIdentity, contents: Contents) -> io::Result<Self> {
         let folder = HeldFolder::open_stored(root, root)?;
         folder.require_identity(root, identity)?;
+        let bind_bytes = matches!(
+            contents,
+            Contents::Checkout | Contents::CleanupRecord { .. }
+        );
         let mut digest = Sha256::new();
         let mut entries = Vec::new();
         let mut index = None;
@@ -633,8 +614,10 @@ impl Payload {
             .filter_entry(move |item| {
                 // A live watcher owns its socket and cookies. Leave them out
                 // of publication, and refuse removal while they remain.
-                !matches!(contents, Contents::BeforeUnlock(_))
-                    || item.depth() != 1
+                !matches!(
+                    contents,
+                    Contents::BeforeUnlock(_) | Contents::CleanupRecord { preview: true }
+                ) || item.depth() != 1
                     || !item.path().parent().is_some_and(|parent| {
                         matches!(is_watch_entry(parent, item.file_name()), Ok(true))
                     })
@@ -656,7 +639,7 @@ impl Payload {
                 }
                 if matches!(
                     contents,
-                    Contents::BeforeRemoval(_) | Contents::CleanupRecord
+                    Contents::BeforeRemoval(_) | Contents::CleanupRecord { .. }
                 ) && is_watch_entry(root, item.file_name())?
                 {
                     if omitted_record_name(root, item.file_name())? != Some(FILE_WATCH_FOLDER) {
@@ -712,14 +695,15 @@ impl Payload {
                 }
                 let mode = file_mode_of(&file)?;
                 digest.update(mode.to_le_bytes());
-                let shared_index = item.depth() == 1
+                let shared_index = !bind_bytes
+                    && item.depth() == 1
                     && !matches!(contents, Contents::Refs | Contents::Checkout)
                     && relative
                         .to_str()
                         .and_then(|name| name.strip_prefix("sharedindex."))
                         .and_then(|suffix| GitObjectId::new(suffix.to_owned()))
                         .is_some();
-                if matches!(contents, Contents::Checkout | Contents::CleanupRecord) {
+                if bind_bytes {
                     let selected = selected_file(path, &file, facts)?;
                     digest.update(selected.digest);
                     expected_bytes = Some(selected.digest);
@@ -743,7 +727,7 @@ impl Payload {
                 }
                 digest.update(serde_json::to_vec(&directory).map_err(io::Error::other)?);
             } else if entry.metadata.is_symlink() {
-                if matches!(contents, Contents::Checkout | Contents::CleanupRecord) {
+                if bind_bytes {
                     let target = std::fs::read_link(path)?;
                     if EntryStamp::read(&entry_identity(path)?)? != stamp {
                         return Err(changed());
@@ -783,8 +767,7 @@ impl Payload {
         })
     }
 
-    /// Recheck every selected child under the same parent on the owning
-    /// disk. Any extra child prevents the final empty-directory removal.
+    /// Remove only selected children. An extra child prevents removing the directory.
     pub(super) fn remove(
         mut self,
         root: &Path,

@@ -36,6 +36,7 @@ use super::removed_store::{
     PendingKeptCopy, RemovedWorktreeStore, is_kept_folder, kept_folder_for_tree,
 };
 use super::risks::{RiskRead, local_file_risks};
+use super::service::cleanup::{CleanupStep, WorktreeCleanupError, remove_record_and_folder};
 use super::staged_changes::StagedChangesWorktree;
 use super::stale_record::{KeptRecord, StaleRecordTools, remove_stale_record_and_refs};
 use super::tree_records::hold_records;
@@ -58,8 +59,7 @@ pub(crate) enum Task {
     FileRisks(PathBuf, RiskRead),
     SetupDigest(PathBuf),
     SelectCleanup(Box<WorktreeSource>, PathBuf),
-    FinishCleanup(Box<CleanupSource>, PathBuf),
-    Clean(Box<CleanupSource>, PathBuf, Option<String>),
+    Clean(Box<CleanupSource>, PathBuf, CleanupStep, bool),
     Measure(PathBuf),
     Delete(PathBuf, Option<PathBuf>, RemovedWorktreeId, KeptDeletion),
     Verify(PathBuf),
@@ -285,27 +285,26 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                 .reply(&CleanupSource::select(*source, tree).await?)
                 .await
         }
-        Task::FinishCleanup(cleanup, tree) => {
+        Task::Clean(cleanup, tree, step, merged) => {
             check_tree(&root, &tree)?;
             require_absolute(&cleanup.source.registered.common)?;
             require_absolute(&cleanup.source.record)?;
-            super::service::cleanup::finish_cleanup(*cleanup, tree, Vec::new()).await?;
-            stream.reply(&()).await
-        }
-        Task::Clean(cleanup, tree, digest) => {
-            check_tree(&root, &tree)?;
-            require_absolute(&cleanup.source.registered.common)?;
-            require_absolute(&cleanup.source.record)?;
-            let count = super::service::cleanup::remove_record_and_folder(
-                git,
-                None,
-                *cleanup,
-                &tree,
-                digest,
-                Vec::new(),
-            )
-            .await
-            .map_err(io::Error::other)?;
+            let check: Option<futures::future::BoxFuture<'_, _>> = if merged {
+                Some(Box::pin(async {
+                    tokio::time::timeout(GIT_COMMAND_TIMEOUT + wsl::CALL_DEADLINE, async {
+                        stream.reply(&()).await?;
+                        stream.read_reply::<()>().await
+                    })
+                    .await
+                    .map_err(|error| WorktreeCleanupError::Removal(error.into()))?
+                    .map_err(WorktreeCleanupError::Removal)
+                }))
+            } else {
+                None
+            };
+            let count = remove_record_and_folder(git, *cleanup, &tree, step, Vec::new(), check)
+                .await
+                .map_err(io::Error::other)?;
             stream.reply(&count).await
         }
         Task::Measure(kept) => {
