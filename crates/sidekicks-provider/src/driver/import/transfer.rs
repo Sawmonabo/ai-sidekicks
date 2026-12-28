@@ -12,7 +12,6 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::place::{Place, PlacedPath};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{
@@ -25,9 +24,8 @@ use uuid::Uuid;
 
 use crate::account::read_folder::ReadFolder;
 use crate::driver::contract::error::DriverError;
-use crate::driver::contract::params_and_results::{
-    DriverCliVersionReport, SpawnedVersionBindingCarriers,
-};
+use crate::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
+use crate::output_validation::{CLI_VERSION_SEMVER_MAX_LEN, is_canonical_semver};
 
 /// Bound both the received inventory and one local traversal.
 pub const MAX_NATIVE_FILES: usize = 16_384;
@@ -73,7 +71,7 @@ pub struct NativeHistory {
 }
 
 /// A local receipt saved before cutover. Never accept this structure from a peer.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PreparedHistory {
     /// The handle the new binding resumes.
@@ -84,17 +82,17 @@ pub struct PreparedHistory {
     pub target: NativeTarget,
     directory: DirectoryIdentity,
     files: Vec<Publication>,
-    executable: PathBuf,
-    raw_version: Option<ProviderVersion>,
-    version: String,
-    metadata: Map<String, Value>,
+    /// The local version reading to persist with the new leg.
+    pub spawned_version: SpawnedVersionBindingCarriers,
+    /// Recovery metadata rebuilt by the destination driver.
+    pub runtime_metadata: Map<String, Value>,
     /// Original to local conversation references, including the provider's helper threads.
     pub references: BTreeMap<String, String>,
     /// Driver-owned evidence to compare against the published provider projection.
     pub replay: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Publication {
     relative: PathBuf,
@@ -146,7 +144,11 @@ impl NativeHistory {
     ) -> io::Result<Self> {
         let history = Self {
             provider,
-            version: version(build)?.to_string(),
+            version: build
+                .cli_version
+                .parsed_version
+                .clone()
+                .ok_or(io::ErrorKind::InvalidData)?,
             original,
             records,
         };
@@ -162,9 +164,10 @@ impl NativeHistory {
     ) -> io::Result<()> {
         // Each driver checks the native format and required capabilities.
         // Both bindings must still name real builds.
-        semver::Version::parse(&self.version).map_err(io::Error::other)?;
-        version(build)?;
         if &self.provider != provider
+            || build.cli_version.parsed_version.is_none()
+            || self.version.len() > CLI_VERSION_SEMVER_MAX_LEN
+            || !is_canonical_semver(&self.version)
             || self.records.is_empty()
             || self.records.len() > MAX_NATIVE_FILES
             || self
@@ -264,13 +267,11 @@ impl PreparedHistory {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(Self {
-            version: version(&build)?.to_string(),
-            raw_version: build.cli_version.raw_version,
-            executable: build.resolved_executable_path,
+            spawned_version: build,
             target,
             home,
             native: native.to_string(),
-            metadata,
+            runtime_metadata: metadata,
             directory,
             files: Vec::new(),
             references: BTreeMap::new(),
@@ -281,22 +282,6 @@ impl PreparedHistory {
     /// Map only the references whose provider scope changed during preparation.
     pub fn native_reference(&self, source: &str) -> Option<&str> {
         self.references.get(source).map(String::as_str)
-    }
-
-    /// The local version reading to persist with the new leg.
-    pub fn spawned_version(&self) -> SpawnedVersionBindingCarriers {
-        SpawnedVersionBindingCarriers {
-            cli_version: DriverCliVersionReport {
-                raw_version: self.raw_version.clone(),
-                parsed_version: Some(self.version.clone()),
-            },
-            resolved_executable_path: self.executable.clone(),
-        }
-    }
-
-    /// Recovery metadata rebuilt by the destination driver.
-    pub fn runtime_metadata(&self) -> Map<String, Value> {
-        self.metadata.clone()
     }
 
     /// Write a local transformation and remember its complete digest. Return the path
@@ -361,7 +346,7 @@ impl PreparedHistory {
         home: &Path,
         build: &SpawnedVersionBindingCarriers,
     ) -> io::Result<()> {
-        if self.spawned_version() != *build
+        if self.spawned_version != *build
             || self.home != placed_path(home).map_err(io::Error::other)?
             || self.files.is_empty()
         {
@@ -416,9 +401,48 @@ impl PreparedHistory {
     }
 }
 
-impl NativeFile {
+/// Source files observed during one capture. Multiple branches may read the same
+/// ancestor, but every read must see the same underlying file.
+pub struct NativeCapture<'a> {
+    home: &'a Path,
+    inputs: BTreeMap<PathBuf, FileFacts>,
+}
+
+impl<'a> NativeCapture<'a> {
+    /// Begin tracking reads under the selected provider's home.
+    pub fn new(home: &'a Path) -> Self {
+        Self {
+            home,
+            inputs: BTreeMap::new(),
+        }
+    }
+
     /// Require a single-link regular file under the selected home, with no linked parent.
-    pub fn open(home: &Path, path: &Path) -> io::Result<Self> {
+    pub fn open(&mut self, path: &Path) -> io::Result<NativeFile> {
+        let file = NativeFile::open(self.home, path)?;
+        if self
+            .inputs
+            .insert(path.to_owned(), file.facts)
+            .is_some_and(|old| old != file.facts)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(file)
+    }
+
+    /// Recheck every input after the last record, without keeping all handles open.
+    pub fn verify(self) -> io::Result<()> {
+        for (path, facts) in self.inputs {
+            if NativeFile::open(self.home, &path)?.facts != facts {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl NativeFile {
+    fn open(home: &Path, path: &Path) -> io::Result<Self> {
         let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?.to_owned();
         let name = PathBuf::from(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
         let parent = HeldFolder::open_stored(home, &directory)?;
@@ -490,15 +514,6 @@ pub fn visit_records(
             return Ok(());
         }
     }
-}
-
-fn version(build: &SpawnedVersionBindingCarriers) -> io::Result<semver::Version> {
-    let text = build
-        .cli_version
-        .parsed_version
-        .as_deref()
-        .ok_or(io::ErrorKind::InvalidData)?;
-    semver::Version::parse(text).map_err(io::Error::other)
 }
 
 fn record_name(index: usize) -> PathBuf {

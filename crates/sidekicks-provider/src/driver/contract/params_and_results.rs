@@ -199,7 +199,8 @@ pub enum ProviderRequestAnswer {
 
 /// A version reading. A successful handshake can identify a running process without
 /// reporting a usable version. Only a parsed version can identify a build for comparisons.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DriverCliVersionReport {
     /// The provider's version text when the reply supplies a safe, bounded value.
     pub raw_version: Option<ProviderVersion>,
@@ -216,7 +217,8 @@ impl DriverCliVersionReport {
 
 /// One spawned-build reading's two binding carriers, read together so a binding row never pairs
 /// one install's version with another install's path: what the build reported, and where it ran.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpawnedVersionBindingCarriers {
     /// The version the spawned build reported in-band.
     pub cli_version: DriverCliVersionReport,

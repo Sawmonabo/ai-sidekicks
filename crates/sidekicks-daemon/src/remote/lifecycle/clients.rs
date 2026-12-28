@@ -9,14 +9,13 @@ use futures::stream::FuturesUnordered;
 use sidekicks_contracts::channel::PeerId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::id::MachineId;
-use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{HandlerContext, HandlerError};
 use sidekicks_platforms::NetworkReading;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use super::{RemoteControl, remote_off};
+use super::{RemoteControl, machine_denied as denied, remote_off};
 use crate::hosted_account::RemoteGrant;
 use crate::remote::channel::Peer;
 use crate::remote::direct::Role;
@@ -205,12 +204,4 @@ impl RemoteControl {
         }
         (id, displaced)
     }
-}
-
-fn denied() -> HandlerError {
-    DomainError::new(
-        "No access to this computer",
-        RefusalCode::MachinePermissionDenied,
-    )
-    .into()
 }

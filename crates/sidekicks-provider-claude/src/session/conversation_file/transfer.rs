@@ -17,8 +17,8 @@ use sidekicks_provider::account::read_folder::ReadFolderSelection;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use sidekicks_provider::driver::import::transfer::{
-    ConversationTransfer, MAX_NATIVE_FILES, NativeFile, NativeHistory, NativeSource, NativeTarget,
-    PreparedHistory, visit_records,
+    ConversationTransfer, MAX_NATIVE_BYTES, MAX_NATIVE_FILES, NativeCapture, NativeFile,
+    NativeHistory, NativeSource, NativeTarget, PreparedHistory, visit_records,
 };
 use sidekicks_provider::installation::{installation_environment, read_build};
 use sidekicks_provider::spawned_version::resolve_provider_executable;
@@ -93,19 +93,21 @@ impl ConversationTransfer for ClaudeDriver {
                     results: None,
                     referenced: BTreeSet::new(),
                 };
-                let mut checks = Vec::with_capacity(records.len());
-                for (index, key) in records.iter().enumerate() {
+                let mut capture = NativeCapture::new(&home);
+                let mut save = |transcript: &mut Transcript<'_>, index, key: &str| {
                     let path = if index == 0 {
                         file.clone()
                     } else {
                         sidecars.join(key)
                     };
-                    let input = NativeFile::open(&home, &path)?;
+                    let input = capture.open(&path)?;
                     NativeHistory::capture_file(&root, index, |writer| {
                         transcript.copy(&input, writer, &record(key)?)?;
                         input.verify()
-                    })?;
-                    checks.push((path, sidekicks_platforms::file_facts_of(input.reader())?));
+                    })
+                };
+                for (index, key) in records.iter().enumerate() {
+                    save(&mut transcript, index, key)?;
                 }
                 if inventory(&home, &sidecars)? != records
                     || records.len() + transcript.referenced.len() > MAX_NATIVE_FILES
@@ -115,21 +117,10 @@ impl ConversationTransfer for ClaudeDriver {
                 // Only typed tool results select an external body. Do not import
                 // unrelated files a process may have left in the same directory.
                 for key in std::mem::take(&mut transcript.referenced) {
-                    let path = sidecars.join(&key);
-                    let input = NativeFile::open(&home, &path)?;
-                    NativeHistory::capture_file(&root, records.len(), |writer| {
-                        transcript.copy(&input, writer, &Record::Result)?;
-                        input.verify()
-                    })?;
-                    checks.push((path, sidekicks_platforms::file_facts_of(input.reader())?));
+                    save(&mut transcript, records.len(), &key)?;
                     records.push(key);
                 }
-                for (path, facts) in checks {
-                    let file = NativeFile::open(&home, &path)?;
-                    if sidekicks_platforms::file_facts_of(file.reader())? != facts {
-                        return Err(invalid());
-                    }
-                }
+                capture.verify()?;
                 NativeHistory::new(DESCRIPTOR.provider_id(), &build, original, records)
             })
             .await
@@ -501,8 +492,10 @@ impl Transcript<'_> {
     fn copy(&mut self, file: &NativeFile, writer: &mut dyn Write, kind: &Record) -> io::Result<()> {
         match kind {
             Record::Result => {
-                let mut input = file.reader();
-                io::copy(&mut input, writer)?;
+                let mut input = file.reader().take(MAX_NATIVE_BYTES + 1);
+                if io::copy(&mut input, writer)? > MAX_NATIVE_BYTES {
+                    return Err(invalid());
+                }
                 return Ok(());
             }
             Record::Metadata => {

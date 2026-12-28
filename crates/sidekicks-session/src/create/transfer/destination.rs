@@ -36,12 +36,13 @@ use sidekicks_provider::runtime_binding::store::{
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
+use sidekicks_store::events::session::ownership::forwarded;
 use sidekicks_store::events::session::read::SessionEventReads;
 use sidekicks_workspace::git::transfer::PreparedWorkspace;
 
 use super::{
-    Capture, ForkError, SessionCreateError, SessionForks, TransferAttachments, TransferError,
-    changed, check_identity, files, history, no_store,
+    Capture, ForkError, SessionCreateError, SessionForks, TransferError, changed, files, history,
+    no_store,
 };
 use crate::console_state::session_mode_change_statement;
 use crate::create::provisioning::activation_events;
@@ -49,7 +50,7 @@ use crate::create::{ChatBeingCreated, CreateTarget, created_prelude, session_lea
 use crate::links::recorded::{RecordedSessionLink, recorded_session_link_statement};
 use crate::permission_level::{SessionPermission, permission_level_change_statement};
 use crate::run::stored_leg::read_lead_binding_on;
-use crate::service::read_session_record_and_permission;
+use crate::service::read_session_record;
 
 impl SessionForks {
     async fn native_destination(
@@ -69,21 +70,33 @@ impl SessionForks {
             session_id: capture.destination,
         };
         let path = root.join("prepared-native");
-        if activate || tokio::fs::try_exists(&path).await? {
-            let prepared: PreparedHistory = tokio::task::spawn_blocking(move || files::read(&path))
-                .await
-                .map_err(io::Error::other)??;
+        let previous = if activate || tokio::fs::try_exists(&path).await? {
+            let receipt = path.clone();
+            let prepared: PreparedHistory =
+                tokio::task::spawn_blocking(move || files::read(&receipt))
+                    .await
+                    .map_err(io::Error::other)??;
             if prepared.target != target {
                 return Err(changed());
             }
-            return Ok(Some(prepared));
-        }
+            if activate {
+                return Ok(Some(prepared));
+            }
+            Some(prepared)
+        } else {
+            None
+        };
         let driver = self.creation.providers.lookup(&capture.plan.provider)?;
         let reader = driver.conversation_reader().ok_or_else(no_store)?;
-        let prepared = reader
-            .transfer()
-            .prepare(history, target, root.join("native"))
-            .await?;
+        let prepared = reader.prepare(history, target, root.join("native")).await?;
+        // A repeated preflight must still prove the same installation, placement and bytes.
+        // After cutover only the persisted receipt can be activated.
+        if let Some(previous) = previous {
+            if previous != prepared {
+                return Err(changed());
+            }
+            return Ok(Some(previous));
+        }
         tokio::task::spawn_blocking(move || {
             files::write(&path, &prepared)?;
             Ok(Some(prepared))
@@ -97,10 +110,11 @@ impl SessionForks {
         root: &Path,
         plan: &SessionTransferPlan,
         session: SessionId,
-        attachments: &impl TransferAttachments,
         receipt: Option<Vec<WriteStatement>>,
     ) -> Result<(), TransferError> {
-        check_identity(plan, session)?;
+        if !plan.matches_destination(session) {
+            return Err(changed());
+        }
         let selected = plan.clone();
         let path = root.join("session");
         let damaged = Arc::clone(&self.read_damaged_from_sequence);
@@ -109,7 +123,7 @@ impl SessionForks {
             .reads
             .read(ReadLength::Long, move |reader| {
                 let capture: Capture = files::read(&path)?;
-                if serde_json::to_vec(&capture.plan)? != serde_json::to_vec(&selected)?
+                if capture.plan != selected
                     || capture.destination != session
                     || (capture.shape == SessionShape::Project) != selected.project_id.is_some()
                     || capture.lead.binding.provider_name != selected.provider
@@ -119,15 +133,11 @@ impl SessionForks {
                     return Err(changed());
                 }
                 let snapshot = reader.unchecked_transaction()?;
-                let previous = if let Some((record, _)) =
-                    read_session_record_and_permission(&snapshot, &session)?
-                {
-                    let away = "SELECT 1 FROM session_owners
-                                 WHERE session_id=? AND machine_id IS NOT NULL";
+                let previous = if let Some(record) = read_session_record(&snapshot, &session)? {
                     if selected.mode != SessionTransferMode::Move
                         || record.shape != capture.shape
                         || record.state != SessionState::Active
-                        || !snapshot.prepare(away)?.exists([session.to_string()])?
+                        || !forwarded(&snapshot, session)?
                     {
                         return Err(changed());
                     }
@@ -216,28 +226,28 @@ impl SessionForks {
             group_id: None,
             directory: Some(workspace.folder.to_str().ok_or_else(changed)?.to_owned()),
         };
-        let parent = capture.parent.take();
+        let parent = capture.history.parent.take();
         let binding_id = mint_runtime_binding_id();
         let origin = binding_id.clone();
-        let native = prepared.clone();
         let root_path = root.to_owned();
-        let store = (*attachments).clone();
+        let store = Arc::clone(&self.attachments);
         let damaged = Arc::clone(&self.read_damaged_from_sequence);
-        let mut incoming = self
+        let (mut incoming, prepared) = self
             .creation
             .reads
             .read(ReadLength::Long, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
-                history::restore(
+                let incoming = history::restore(
                     &snapshot,
                     &*damaged,
                     &root_path,
                     capture,
                     &origin,
-                    native.as_ref(),
-                    &store,
+                    prepared.as_ref(),
+                    store.as_ref(),
                     activate,
-                )
+                )?;
+                Ok::<_, TransferError>((incoming, prepared))
             })
             .await?;
         if previous.is_some() != incoming.returning {
@@ -253,15 +263,11 @@ impl SessionForks {
         birth.place = workspace.place.clone();
         let now = WireInstant::now();
         let mut prelude = receipt.unwrap_or_default();
-        prelude.push(active_credential_guard(
-            &plan.account_id,
-            payer.credential_generation,
-        ));
-        prelude.push(credential_guard(
-            &plan.account_id,
-            payer.credential_generation,
-            permission.effective == PermissionLevel::Reviewed,
-        ));
+        prelude.push(if permission.effective == PermissionLevel::Reviewed {
+            credential_guard(&plan.account_id, payer.credential_generation, true)
+        } else {
+            active_credential_guard(&plan.account_id, payer.credential_generation)
+        });
         let mut appends = Vec::new();
         if let Some((_, from)) = previous {
             prelude.push(account.guard.clone());
@@ -366,9 +372,9 @@ impl SessionForks {
                     .providers
                     .contract_version(&plan.provider)?
                     .ok_or_else(no_store)?,
-                spawned_version: native.spawned_version(),
+                spawned_version: native.spawned_version.clone(),
                 resume_handle: Some(native.native.clone()),
-                runtime_metadata: native.runtime_metadata(),
+                runtime_metadata: native.runtime_metadata.clone(),
                 spawn_config: RuntimeBindingSpawnConfig {
                     execution_posture: Some(compose_execution_posture(permission.effective, None)),
                     tool_servers: None,
@@ -401,12 +407,7 @@ impl SessionForks {
             let driver = self.creation.providers.lookup(&plan.provider)?;
             let reader = driver.conversation_reader().ok_or_else(no_store)?;
             let home = native.home.clone();
-            if reader
-                .transfer()
-                .activate(native, root.join("native"))
-                .await?
-                != home
-            {
+            if reader.activate(native, root.join("native")).await? != home {
                 return Err(changed());
             }
         }

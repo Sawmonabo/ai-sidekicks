@@ -66,7 +66,6 @@ pub enum SessionTransferMode {
     JsonSchema,
     VariantArray,
     IntoStaticStr,
-    strum::EnumString,
 )]
 #[serde(rename_all = "camelCase")]
 #[strum(serialize_all = "camelCase")]
@@ -193,7 +192,7 @@ pub struct SessionTransferPreviewResponse {
 macro_rules! selection {
     ($(#[$attribute:meta])+ pub struct $name:ident { $($extra:tt)* }) => {
         $(#[$attribute])+
-        #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, garde::Validate)]
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         #[garde(allow_unvalidated)]
         pub struct $name {
@@ -276,6 +275,15 @@ selection! {
         pub destination_head: Option<GitObjectId>,
         /// Detect a changed checkout or account even when its display name is unchanged.
         pub destination_digest: Sha256Hex,
+    }
+}
+
+impl SessionTransferPlan {
+    /// Only a move can keep the original session id. Only a project can select files.
+    pub fn matches_destination(&self, destination: SessionId) -> bool {
+        (self.mode == SessionTransferMode::Move) == (self.session_id == destination)
+            && self.project_id.is_some() == self.repo_mount_id.is_some()
+            && (self.project_id.is_some() || self.files.is_none())
     }
 }
 

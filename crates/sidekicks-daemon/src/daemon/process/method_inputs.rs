@@ -662,6 +662,7 @@ pub(crate) async fn register_method_inputs(
         list_feed,
     ));
     let forks = Arc::new(SessionForks {
+        attachments: artifacts.payloads.clone(),
         creation: Arc::clone(&workspace.creation),
         resume: Arc::new(ParentResume(Arc::clone(&session.provider_sessions))),
         read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
@@ -675,7 +676,6 @@ pub(crate) async fn register_method_inputs(
             forks: Arc::clone(&forks),
             reads: Arc::clone(&reads),
             writer: Arc::clone(&database.writer),
-            payloads: Arc::clone(&artifacts.payloads),
             control: Arc::clone(&control),
             hosted: Arc::clone(&hosted),
             data_folder: storage.clone(),

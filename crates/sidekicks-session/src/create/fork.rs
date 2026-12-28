@@ -96,6 +96,8 @@ pub struct SessionForkSettings {
 pub struct SessionForks {
     /// The same idempotency lock and provisioning as a new session.
     pub creation: Arc<SessionCreation>,
+    /// Grants child manifests for selected parent attachments and verifies transferred bytes.
+    pub attachments: Arc<dyn super::transfer::TransferAttachments>,
     /// The queue's provider session composer.
     pub resume: Arc<dyn ForkResume>,
     /// The session log's readable limits.

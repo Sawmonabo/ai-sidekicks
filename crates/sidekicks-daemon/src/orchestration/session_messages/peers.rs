@@ -9,6 +9,7 @@ use sidekicks_contracts::session::messaging::{
 };
 use sidekicks_contracts::session::peer::send::{PeerReceipt, PeerRoute};
 use sidekicks_contracts::session::peer::stop::SessionPeerStopRequest;
+use sidekicks_ipc::registry::{HandlerContext, HandlerError};
 use sidekicks_session::messaging::paused_queue::{MessageSource, is_open_send};
 use sidekicks_session::messaging::peers::{self, Binding, Delivery};
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -18,8 +19,9 @@ use tokio::sync::watch;
 use super::SessionMessageService;
 use super::send::SessionSendError;
 use super::states::{SendContext, StopOrigins};
-use crate::hosted_account::RemoteGrant;
+use crate::hosted_account::{HostedSignIn, RemoteGrant};
 use crate::orchestration::session_directory::reported::scoped_id;
+use crate::remote::lifecycle::machine_denied;
 use crate::remote::relay::client::{ConnectionStatus, State as Connection};
 
 pub(crate) mod files;
@@ -49,6 +51,23 @@ pub(crate) struct Endpoint {
 }
 
 impl Endpoint {
+    /// Accept a session tool or transfer call only from the enrolled machine
+    /// whose key authenticated this channel under the current sign-in.
+    pub(crate) async fn authenticate(
+        account: &HostedSignIn,
+        context: &HandlerContext,
+    ) -> Result<(RemoteGrant, Self), HandlerError> {
+        let Some((PeerId::Machine { machine_id }, key)) = context.origin.remote_peer() else {
+            return Err(machine_denied());
+        };
+        let grant = account.remote_grant().await.ok_or_else(machine_denied)?;
+        if context.cancellation.is_cancelled() {
+            return Err(HandlerError::Canceled);
+        }
+        let endpoint = Self::verified(&grant, &machine_id, key).ok_or_else(machine_denied)?;
+        Ok((grant, endpoint))
+    }
+
     /// A parked listener or a missing local permission cannot release a queued send.
     pub(crate) fn of(grant: &RemoteGrant, machine: &MachineId) -> Option<Self> {
         if *machine == grant.identity.machine_id {
@@ -81,11 +100,7 @@ impl Endpoint {
     }
 
     /// Match the key authenticated on this connection, even across a new reading.
-    pub(crate) fn verified(
-        grant: &RemoteGrant,
-        machine: &MachineId,
-        key: [u8; 32],
-    ) -> Option<Self> {
+    fn verified(grant: &RemoteGrant, machine: &MachineId, key: [u8; 32]) -> Option<Self> {
         Self::of(grant, machine).filter(|endpoint| endpoint.key == key)
     }
 

@@ -18,6 +18,10 @@ use sidekicks_workspace::working_folder::SessionWorkingFolder;
 
 use super::{SessionCreateError, SessionForks, TransferError, changed, files};
 
+// A partial delivery can already contain an incomplete inventory. Only the receiver
+// records this marker, after verification and before the first workspace reservation.
+const PREPARING: &str = "preparing-workspace";
+
 fn source(folder: &SessionWorkingFolder) -> Result<(&Path, bool), TransferError> {
     let repository = folder.repository.as_ref().ok_or_else(changed)?;
     let git = folder.shape == SessionShape::Project && repository.vcs_type == VcsType::Git;
@@ -126,6 +130,14 @@ impl SessionForks {
             .creation
             .read_session_mount(session, plan.project_id)
             .await?;
+        if plan.project_id.is_none() || plan.files.is_some() {
+            let marker = root.join(PREPARING);
+            if !tokio::fs::try_exists(&marker).await? {
+                tokio::task::spawn_blocking(move || files::write(&marker, &session))
+                    .await
+                    .map_err(std::io::Error::other)??;
+            }
+        }
         if let (Some(project), Some(mount)) = (plan.project_id, plan.repo_mount_id) {
             let selected = existing
                 .filter(|selected| selected.id == mount)
@@ -181,11 +193,13 @@ impl SessionForks {
         plan: &SessionTransferPlan,
         session: SessionId,
     ) -> Result<(), TransferError> {
-        super::check_identity(plan, session)?;
-        let payload = root.join("workspace");
-        if !tokio::fs::try_exists(payload.join("inventory")).await? {
+        if !plan.matches_destination(session) {
+            return Err(changed());
+        }
+        if !tokio::fs::try_exists(root.join(PREPARING)).await? {
             return Ok(());
         }
+        let payload = root.join("workspace");
         if let (Some(project), Some(mount)) = (plan.project_id, plan.repo_mount_id) {
             if plan.files.is_some() {
                 self.creator

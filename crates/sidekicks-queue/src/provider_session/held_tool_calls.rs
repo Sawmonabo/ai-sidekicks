@@ -9,7 +9,7 @@ use sidekicks_provider::driver::session_control::{HeldCallsSettle, SettleHeldToo
 use sidekicks_provider::port::held_tool_calls::HeldToolCall;
 use sidekicks_session::run::held_tool_calls::read_held_tool_calls;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::schema::session_directory::read_session_state_through;
+use sidekicks_store::database::schema::session_directory::read_session_state;
 use sidekicks_store::events::session::ownership::writable;
 
 use crate::provider_session::ProviderSessions;
@@ -30,34 +30,34 @@ impl ProviderSessions {
         is_under_stop: bool,
     ) -> Result<(), ProviderSessionError> {
         let _hold = self.deps.transition_lock.acquire(session_id).await;
-        if self.is_opened(session_id)
-            || !self
-                .deps
-                .pool
-                .read(ReadLength::Short, move |reader| {
-                    writable(reader, session_id).map_err(ProviderSessionError::from)
-                })
-                .await?
-        {
+        if self.is_opened(session_id) {
             return Ok(());
         }
-        let settle =
-            match read_session_state_through::<ProviderSessionError>(&self.deps.pool, session_id)
-                .await?
-            {
-                Some(SessionState::PurgeRequested) => return Ok(()),
-                Some(SessionState::Closed) => HeldCallsSettle::Closed,
-                Some(
-                    SessionState::Provisioning | SessionState::Active | SessionState::Archived,
-                )
-                | None => {
-                    if is_under_stop {
+        let settle = self
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                if !writable(&snapshot, session_id)? {
+                    return Ok(None);
+                }
+                Ok::<_, ProviderSessionError>(match read_session_state(&snapshot, &session_id)? {
+                    Some(SessionState::PurgeRequested) => None,
+                    Some(SessionState::Closed) => Some(HeldCallsSettle::Closed),
+                    Some(
+                        SessionState::Provisioning | SessionState::Active | SessionState::Archived,
+                    )
+                    | None => Some(if is_under_stop {
                         HeldCallsSettle::Stopped
                     } else {
                         HeldCallsSettle::Restarted
-                    }
-                }
-            };
+                    }),
+                })
+            })
+            .await?;
+        let Some(settle) = settle else {
+            return Ok(());
+        };
         let Some(stored) = self.read_stored_conversation(session_id).await? else {
             return Ok(());
         };

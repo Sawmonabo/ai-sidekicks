@@ -11,7 +11,9 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::cloud::CloudTaskLink;
-use sidekicks_contracts::event::envelope::{HydratedSessionEvent, HydratedSessionEventContent};
+use sidekicks_contracts::event::envelope::{
+    EventEnvelope, HydratedSessionEvent, HydratedSessionEventContent,
+};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -23,9 +25,11 @@ use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::messaging::SessionMessageOrigin;
 use sidekicks_contracts::session::restore::{
     SessionRestoreCompletedPayload, SessionRestoreTarget, SnapshotId,
 };
+use sidekicks_contracts::session::tool::SessionToolUpdate;
 use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -38,7 +42,9 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::events::content::append::remove_content_description;
 use sidekicks_store::events::projection::{SessionProjection, SessionProjectionFold};
-use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
+use sidekicks_store::events::session::appender::{
+    SessionEventDraft, SessionEventLinkage, payload_members,
+};
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionEventReads};
 
 use super::{ForkError, SessionForks, Source, refused};
@@ -49,6 +55,9 @@ use crate::agents::hand_over::copy_hand_over_brief;
 use crate::checkpoints::fork::ForkPoint;
 use crate::checkpoints::store::kept::fork_checkpoints;
 use crate::checkpoints::store::{Checkpoint, insert_checkpoint_statement};
+use crate::create::transfer::{
+    AttachmentSelection, TransferAttachments, TransferError, TransferIds,
+};
 use crate::queue_store::{QueueItemBody, QueueItemReader};
 use crate::run::conversation_anchors::ConversationRuns;
 use crate::run::projection::{
@@ -72,6 +81,7 @@ impl SessionForks {
         source: &Source,
         fork: SessionId,
     ) -> Result<History, ForkError> {
+        let attachments = Arc::clone(&self.attachments);
         let pressed = source.pressed.clone();
         let through = source.sequence;
         let owners = Arc::clone(&source.owners);
@@ -82,7 +92,14 @@ impl SessionForks {
             .read(ReadLength::Long, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
                 read_history(
-                    &snapshot, &*damaged, pressed, through, fork, owners, late_queue,
+                    &snapshot,
+                    &*damaged,
+                    pressed,
+                    through,
+                    fork,
+                    owners,
+                    late_queue,
+                    attachments.as_ref(),
                 )
             })
             .await
@@ -101,7 +118,8 @@ struct Prefix {
     selected: RunId,
     binding_id: RuntimeBindingId,
     owners: Arc<ConversationRuns>,
-    ids: HashMap<String, String>,
+    ids: TransferIds,
+    files: AttachmentSelection,
     sequences: HashMap<i64, SafeInt<0>>,
     next_sequence: usize,
     runs: BTreeMap<RunId, CopiedRun>,
@@ -119,6 +137,7 @@ fn read_history(
     fork: SessionId,
     owners: Arc<ConversationRuns>,
     late_queue: Option<i64>,
+    attachments: &dyn TransferAttachments,
 ) -> Result<History, ForkError> {
     let selected = pressed.run_id;
     let parent = pressed.session_id;
@@ -128,7 +147,12 @@ fn read_history(
         selected,
         binding_id: mint_runtime_binding_id(),
         owners,
-        ids: HashMap::from([(parent.to_string(), fork.to_string())]),
+        ids: TransferIds {
+            source: parent,
+            destination: fork,
+            mapped: HashMap::from([(parent.to_string(), fork.to_string())]),
+        },
+        files: AttachmentSelection::default(),
         sequences: HashMap::new(),
         // The fork's own session.created occupies sequence zero.
         next_sequence: 1,
@@ -139,24 +163,9 @@ fn read_history(
         statements: Vec::new(),
     };
     let events = SessionEventReads::new(reader, damaged);
-    let mut last = -1;
-    while last < through {
-        let page = events.read_page_hydrated(&parent, last, Some(through))?;
-        let start = last;
-        for row in page.events {
-            let sequence = i64::from(row.event.sequence);
-            prefix.copy_row(reader, row, 1)?;
-            last = sequence;
-        }
-        if let Some(next) = page.oversized {
-            last = i64::from(next.event.sequence);
-            let width = next.append_width();
-            prefix.copy_row(reader, events.load_body(next)?, width)?;
-        }
-        if last == start {
-            return Err(refused("The selected message is no longer readable"));
-        }
-    }
+    visit_history(&events, parent, through, |row, width| {
+        prefix.copy_row(reader, row, width)
+    })?;
     if let Some(sequence) = late_queue {
         // Only the queue record belongs to this prompt. Later messages,
         // answers and admissions remain outside the copied prefix.
@@ -174,6 +183,7 @@ fn read_history(
     }
     let lead_run = prefix
         .ids
+        .mapped
         .get(&selected.to_string())
         .and_then(|id| RunId::new(id).ok())
         .filter(|run| prefix.runs.contains_key(run))
@@ -188,7 +198,7 @@ fn read_history(
         let Some(sequence) = prefix.sequences.get(&i64::from(point.message_sequence)) else {
             continue;
         };
-        let Some(id) = prefix.ids.get(&point.run_id.to_string()) else {
+        let Some(id) = prefix.ids.mapped.get(&point.run_id.to_string()) else {
             continue;
         };
         let original = point.clone();
@@ -199,7 +209,7 @@ fn read_history(
             SnapshotId::new(mint_uuid_v7().to_string()).expect("a minted snapshot id");
         let opening = stored
             .turn_opening_id
-            .and_then(|item| prefix.ids.get(&item.to_string()))
+            .and_then(|item| prefix.ids.mapped.get(&item.to_string()))
             .map(|id| QueueItemId::new(id).expect("a copied opener id"));
         prefix
             .statements
@@ -210,6 +220,11 @@ fn read_history(
         });
     }
     prefix.settle()?;
+    prefix.statements.extend(
+        attachments
+            .inherit(reader, &mut prefix.ids, &prefix.files)
+            .map_err(attachment_error)?,
+    );
     Ok(History {
         points,
         binding_id: prefix.binding_id,
@@ -220,6 +235,15 @@ fn read_history(
         appends: prefix.appends,
         statements: prefix.statements,
     })
+}
+
+fn attachment_error(error: TransferError) -> ForkError {
+    match error {
+        TransferError::Database(error) => error.into(),
+        TransferError::Record(error) => error.into(),
+        TransferError::Refused(reason) => refused(reason),
+        _ => refused("A session attachment is unavailable"),
+    }
 }
 
 impl Prefix {
@@ -265,7 +289,9 @@ impl Prefix {
                 .main_agent
                 .ok_or_else(|| refused("The session has no lead"))?;
             let id = AgentId::try_from(mint_uuid_v7()).expect("a minted agent id");
-            self.ids.insert(agent.agent_id.to_string(), id.to_string());
+            self.ids
+                .mapped
+                .insert(agent.agent_id.to_string(), id.to_string());
             agent.agent_id = id;
             self.agent = Some(agent);
             return Ok(());
@@ -283,28 +309,18 @@ impl Prefix {
                 );
             }
         }
-        // Copied workflow posts belong to the transcript only. Their original session
-        // alone can still owe the result to its provider.
-        if matches!(
-            kind,
-            SessionEventType::AgentRunRecoveryStepsAdded
-                | SessionEventType::AgentRunRecoveryResolved
-                | SessionEventType::WorkflowResultsPosted
-        ) {
-            envelope
-                .causation_id
-                .get_or_insert_with(|| envelope.id.clone());
-        }
         let item = if let SessionEvent::UserMessageSent(prompt) = &original {
             prompt.queue_item_id
         } else {
             None
         };
-        rekey(self.session_id, &mut self.ids, &mut envelope.payload);
+        self.files.include(&original);
+        rekey(self.session_id, &mut self.ids.mapped, &mut envelope.payload);
         remove_content_description(&mut envelope.payload);
         let parent = envelope.session_id;
         envelope.session_id = self.session_id;
         let mut event = SessionEvent::from_payload(kind, &envelope.payload)?;
+        inherit_links(parent, &mut envelope, &mut event, &mut self.ids.mapped)?;
         if let SessionEvent::SessionNoticePosted(SessionNoticePostedPayload::Notice(
             SessionNotice::UsageNoticeChanged {
                 inherited_from_parent,
@@ -376,6 +392,7 @@ impl Prefix {
         {
             let mut source = QueueItemReader::new(reader)
                 .get(&item)?
+                .filter(|item| item.session_id == parent)
                 .ok_or_else(|| refused("The queued message is missing"))?;
             let child = source
                 .child_handle
@@ -391,9 +408,13 @@ impl Prefix {
                             .expect("a copied run id");
                 }
             }
+            self.ids
+                .message(&mut source.body)
+                .map_err(attachment_error)?;
             let target = if source.target_run_id == Some(self.selected) {
                 let id = self
                     .ids
+                    .mapped
                     .entry(self.selected.to_string())
                     .or_insert_with(|| mint_uuid_v7().to_string());
                 Some(RunId::new(id).expect("a copied run id"))
@@ -424,6 +445,7 @@ impl Prefix {
 
     fn copied_id(&self, original: &str) -> Result<&str, ForkError> {
         self.ids
+            .mapped
             .get(original)
             .map(String::as_str)
             .ok_or_else(|| refused("The message's sidekick is missing from the selected history"))
@@ -551,7 +573,7 @@ fn copy_message(
         bindings: StatementBindings::Named(vec![
             text_binding("@copy", copied),
             text_binding("@payload", payload),
-            nullable_text_binding("@child", child.map(sidekicks_contracts::agent::tree::ChildHandle::as_str)),
+            nullable_text_binding("@child", child.map(ChildHandle::as_str)),
             nullable_text_binding("@target", target.map(|id| id.to_string()).as_deref()),
             text_binding("@session", session.text().as_str()),
             text_binding("@admitted", QueueItemState::Admitted.into()),
@@ -560,6 +582,86 @@ fn copy_message(
         ]),
         expected_row_count: Some(1),
     }
+}
+
+/// Visit one readable prefix in order, including every stored piece of an oversized body.
+pub(in crate::create) fn visit_history<E: From<ForkError>>(
+    events: &SessionEventReads<'_, &DamagedFromSequenceReader>,
+    session: SessionId,
+    through: i64,
+    mut visit: impl FnMut(HydratedSessionEvent, usize) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut last = -1;
+    while last < through {
+        let page = events
+            .read_page_hydrated(&session, last, Some(through))
+            .map_err(ForkError::from)?;
+        let start = last;
+        for row in page.events {
+            last = i64::from(row.event.sequence);
+            visit(row, 1)?;
+        }
+        if let Some(next) = page.oversized {
+            let width = next.append_width();
+            last = i64::from(next.event.sequence)
+                + i64::try_from(width - 1).expect("stored parts fit the sequence range");
+            visit(events.load_body(next).map_err(ForkError::from)?, width)?;
+        }
+        if last <= start {
+            return Err(refused("The selected message is no longer readable").into());
+        }
+    }
+    Ok(())
+}
+
+/// Keep historical delivery receipts together without dispatching their contents. A move
+/// retains its original endpoints. A copy rebinds only its own end of each conversation.
+pub(in crate::create) fn inherit_links(
+    parent: SessionId,
+    envelope: &mut EventEnvelope,
+    event: &mut SessionEvent,
+    ids: &mut HashMap<String, String>,
+) -> Result<(), ForkError> {
+    if matches!(
+        event,
+        SessionEvent::WorkflowResultsPosted(_)
+            | SessionEvent::AgentRunRecoveryResolved(_)
+            | SessionEvent::AgentRunRecoveryStepsAdded(_)
+    ) {
+        envelope
+            .causation_id
+            .get_or_insert_with(|| envelope.id.clone());
+    }
+    let session = envelope.session_id;
+    if session != parent
+        && let SessionEvent::SessionToolUpdated(update) = event
+    {
+        if let SessionToolUpdate::Message(message) = update {
+            if message.target_session_id == parent {
+                message.target_session_id = session;
+                if let Some(run) = &mut message.receiver_run_id {
+                    let id = ids
+                        .entry(run.to_string())
+                        .or_insert_with(|| mint_uuid_v7().to_string());
+                    *run =
+                        RunId::new(id).map_err(|_| refused("The receiving run is unavailable"))?;
+                }
+            }
+            if message.sender_origin == SessionMessageOrigin::Hosted
+                && message.source_session_id == parent.text().as_str()
+            {
+                message.source_session_id = session.to_string();
+            }
+            envelope.correlation_id = Some(FreeFormText::new(message.message_id.clone())?);
+            envelope.payload = payload_members(event)?;
+        } else if let Some(link) = envelope.correlation_id.as_mut()
+            && let Some(message) = ids.get(link.as_str())
+        {
+            // A settled wait links its result to the earlier message.
+            *link = FreeFormText::new(message.clone())?;
+        }
+    }
+    Ok(())
 }
 
 /// Re-key only fields owned by the session. Tool input, provider metadata and message
@@ -573,8 +675,20 @@ pub(in crate::create) fn rekey(
         if let Value::String(id) = value {
             match name.as_str() {
                 "sessionId" => *id = session.to_string(),
-                "runId" | "targetRunId" | "parentRunId" | "agentId" | "queueItemId"
-                | "turnOpeningId" | "messageId" => {
+                "runId"
+                | "targetRunId"
+                | "parentRunId"
+                | "childRunId"
+                | "restoredRunId"
+                | "artifactId"
+                | "diffArtifactId"
+                | "seedArtifactId"
+                | "planId"
+                | "agentId"
+                | "queueItemId"
+                | "replacedByQueueItemId"
+                | "turnOpeningId"
+                | "messageId" => {
                     let mapped = ids
                         .entry(id.clone())
                         .or_insert_with(|| mint_uuid_v7().to_string());
@@ -591,10 +705,23 @@ pub(in crate::create) fn rekey(
         } else if let Value::Object(members) = value
             && matches!(
                 name.as_str(),
-                "providerChild" | "resolvedAgent" | "cutGroupStart" | "agent" | "holder"
+                "providerChild"
+                    | "resolvedAgent"
+                    | "cutGroupStart"
+                    | "agent"
+                    | "holder"
+                    | "planMessage"
             )
         {
             rekey(session, ids, members);
+        } else if name == "attachments"
+            && let Value::Array(entries) = value
+        {
+            for entry in entries {
+                if let Value::Object(members) = entry {
+                    rekey(session, ids, members);
+                }
+            }
         }
     }
 }

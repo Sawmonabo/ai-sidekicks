@@ -144,10 +144,10 @@ impl SessionStateCapture {
 
     pub(super) fn restore(
         self,
-        session: SessionId,
         ids: &mut TransferIds,
     ) -> Result<Vec<WriteStatement>, TransferError> {
-        let mut statements = links::restore(session, self.requests, ids.copy)?;
+        let session = ids.destination;
+        let mut statements = links::restore(session, self.requests, ids.copying())?;
         let now = WireInstant::now();
         for sql in [
             "DELETE FROM session_staged_attachments WHERE session_id=?",
@@ -247,7 +247,7 @@ impl SessionStateCapture {
 
 impl TransferIds {
     pub(super) fn child(&mut self, original: ChildHandle) -> Result<ChildHandle, TransferError> {
-        if !self.copy {
+        if !self.copying() {
             return Ok(original);
         }
         if let Some(agent) = child_queue_agent(&original) {

@@ -6,8 +6,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension};
-
+use rusqlite::{Connection, OptionalExtension, params};
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::artifacts::manifest::{ArtifactType, Extensible};
 use sidekicks_contracts::artifacts::operations::ArtifactPictureSize;
@@ -17,9 +16,10 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{HeldFolder, create_new_private_folder};
 use sidekicks_session::create::transfer::{
-    TransferAttachment as Attachment, TransferAttachments, TransferError, TransferFiles,
-    TransferIds,
+    AttachmentSelection, TransferAttachment as Attachment, TransferAttachments, TransferError,
+    TransferFiles, TransferIds,
 };
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::database::stored_column::{optional_text_column, safe_int_column};
 use sidekicks_store::events::projection::{SessionProjection, SessionProjectionFold};
 
@@ -28,6 +28,7 @@ use crate::manifest_write::{
     MANIFEST_COLUMN_COUNT, MANIFEST_COLUMNS, PublishedManifest, append_manifest_rows, read_manifest,
 };
 use crate::plans::projection::PlansProjection;
+use crate::read::PAYLOAD_MATCH;
 use crate::spool::Spool;
 
 fn changed() -> TransferError {
@@ -38,53 +39,76 @@ fn hash(item: &Attachment) -> Result<ContentHash, TransferError> {
     ContentHash::from_stored(item.manifest.digest.as_str().to_owned()).map_err(|_| changed())
 }
 
+// A publication alone cannot grant access to an unsent picture. A transfer explicitly
+// carries its own draft and staging strip, while an ordinary fork carries neither.
+const NOT_STAGED: &str = "NOT EXISTS (SELECT 1 FROM session_staged_attachments AS staged
+    WHERE staged.session_id=manifests.session_id AND staged.artifact_id=manifests.id)";
+
 fn read(
     reader: &Connection,
     session: SessionId,
-    ids: &HashSet<ArtifactId>,
+    files: &AttachmentSelection,
 ) -> Result<Vec<Attachment>, TransferError> {
     let sql = format!(
-        "WITH selected AS (SELECT value FROM json_each(?1))
+        "WITH selected AS (
+            SELECT value FROM json_each(?1)
+            UNION
+            SELECT manifests.id FROM artifact_manifests manifests
+             WHERE manifests.session_id=?2 AND manifests.id IN (SELECT value FROM json_each(?3))
+               AND {NOT_STAGED}
+        )
             SELECT {MANIFEST_COLUMNS},refs.media_type,refs.pixel_width,refs.pixel_height,
                 manifests.plan_id,manifests.first_page_of,manifests.page_count
             FROM artifact_manifests manifests
-            JOIN artifact_payload_refs refs ON refs.manifest_id=manifests.id
+            LEFT JOIN artifact_payload_refs refs
+              ON refs.manifest_id=manifests.id AND {PAYLOAD_MATCH}
             WHERE manifests.session_id=?2
               AND (manifests.id IN selected OR manifests.first_page_of IN selected)
-              AND refs.size_bytes=manifests.size_bytes AND refs.storage_path=manifests.content_hash
             ORDER BY manifests.first_page_of IS NOT NULL, manifests.id"
     );
     let rows = reader
         .prepare(&sql)?
-        .query_map([serde_json::to_string(ids)?, session.to_string()], |row| {
-            let offset = MANIFEST_COLUMN_COUNT;
-            let size = if row.get::<_, Option<i64>>(offset + 1)?.is_some() {
-                Some(ArtifactPictureSize {
-                    width: safe_int_column(row, offset + 1)?,
-                    height: safe_int_column(row, offset + 2)?,
+        .query_map(
+            params![
+                serde_json::to_string(&files.required)?,
+                session.to_string(),
+                serde_json::to_string(&files.published)?
+            ],
+            |row| {
+                let offset = MANIFEST_COLUMN_COUNT;
+                let size = if row.get::<_, Option<i64>>(offset + 1)?.is_some() {
+                    Some(ArtifactPictureSize {
+                        width: safe_int_column(row, offset + 1)?,
+                        height: safe_int_column(row, offset + 2)?,
+                    })
+                } else {
+                    None
+                };
+                let parent = optional_text_column(row, offset + 4, |text| ArtifactId::new(&text))?;
+                Ok(Attachment {
+                    manifest: read_manifest(row, session)?,
+                    media_type: row.get(offset)?,
+                    size,
+                    plan: optional_text_column(row, offset + 3, |text| PlanId::new(&text))?,
+                    preview_of: parent.zip(row.get(offset + 5)?),
                 })
-            } else {
-                None
-            };
-            let parent = optional_text_column(row, offset + 4, |text| ArtifactId::new(&text))?;
-            Ok(Attachment {
-                manifest: read_manifest(row, session)?,
-                media_type: row.get(offset)?,
-                size,
-                plan: optional_text_column(row, offset + 3, |text| PlanId::new(&text))?,
-                preview_of: parent.zip(row.get(offset + 5)?),
-            })
-        })?
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    inventory(&rows, session, files)?;
     Ok(rows)
 }
 
-fn inventory(rows: &[Attachment], selected: &HashSet<ArtifactId>) -> Result<(), TransferError> {
+fn inventory(
+    rows: &[Attachment],
+    session: SessionId,
+    selected: &AttachmentSelection,
+) -> Result<(), TransferError> {
     let mut originals = HashSet::new();
     let mut previews = HashSet::new();
     let mut seen = HashSet::new();
     for item in rows {
-        if !seen.insert(item.manifest.id) {
+        if item.manifest.session_id != session || !seen.insert(item.manifest.id) {
             return Err(changed());
         }
         if let Some((parent, count)) = item.preview_of {
@@ -95,13 +119,52 @@ fn inventory(rows: &[Attachment], selected: &HashSet<ArtifactId>) -> Result<(), 
             originals.insert(item.manifest.id);
         }
     }
-    if &originals != selected {
+    if !selected.required.is_subset(&originals)
+        || originals
+            .difference(&selected.required)
+            .any(|id| !selected.published.contains(id))
+    {
         return Err(changed());
     }
     Ok(())
 }
 
 impl TransferAttachments for PayloadStore {
+    fn inherit(
+        &self,
+        reader: &Connection,
+        ids: &mut TransferIds,
+        files: &AttachmentSelection,
+    ) -> Result<Vec<WriteStatement>, TransferError> {
+        let mut statements = Vec::new();
+        for row in read(reader, ids.source, files)? {
+            let hash = hash(&row)?;
+            let original = row.manifest.id;
+            // No second blob copy. If the parent was purged or the attachment withdrawn
+            // after the read, refuse the entire fork before publishing any reference.
+            statements.push(WriteStatement {
+                sql: format!(
+                    "SELECT 1 FROM artifact_manifests manifests
+                     JOIN artifact_payload_refs refs ON refs.manifest_id=manifests.id
+                     WHERE manifests.session_id=? AND manifests.id=?
+                       AND manifests.content_hash=? AND manifests.size_bytes=?
+                       AND {PAYLOAD_MATCH} AND {NOT_STAGED}"
+                )
+                .into(),
+                bindings: StatementBindings::Positional(vec![
+                    ids.source.to_string().into(),
+                    original.to_string().into(),
+                    hash.to_string().into(),
+                    i64::from(row.manifest.size).into(),
+                ]),
+                expected_row_count: Some(1),
+            });
+            let id = ArtifactId::new(&ids.map(original)).map_err(|_| changed())?;
+            append(&mut statements, row, id, hash, ids)?;
+        }
+        Ok(statements)
+    }
+
     fn plans(&self, session: SessionId) -> Box<dyn SessionProjectionFold> {
         PlansProjection.fold(&session)
     }
@@ -111,10 +174,9 @@ impl TransferAttachments for PayloadStore {
         reader: &Connection,
         root: &Path,
         session: SessionId,
-        ids: &HashSet<ArtifactId>,
+        files: &AttachmentSelection,
     ) -> Result<Vec<PathBuf>, TransferError> {
-        let rows = read(reader, session, ids)?;
-        inventory(&rows, ids)?;
+        let rows = read(reader, session, files)?;
         create_new_private_folder(root)?;
         let index = root.join("inventory");
         let mut writer = BufWriter::new(File::create_new(&index)?);
@@ -143,9 +205,8 @@ impl TransferAttachments for PayloadStore {
         &self,
         reader: &Connection,
         root: &Path,
-        session: SessionId,
         ids: &mut TransferIds,
-        files: &HashSet<ArtifactId>,
+        files: &AttachmentSelection,
         activate: bool,
     ) -> Result<TransferFiles, TransferError> {
         let folder = self.data.select(root)?;
@@ -157,13 +218,14 @@ impl TransferAttachments for PayloadStore {
                 .0)
         };
         let rows: Vec<Attachment> = serde_json::from_reader(BufReader::new(open("inventory")?))?;
-        inventory(&rows, files)?;
+        inventory(&rows, ids.source, files)?;
+        let session = ids.destination;
         let mut statements = Vec::new();
         let mut holds = Vec::new();
         let mut verified = HashMap::new();
         for row in rows {
             let hash = hash(&row)?;
-            let manifest = row.manifest;
+            let manifest = &row.manifest;
             let size = manifest.size.get();
             if let Some(previous) = verified.insert(hash.clone(), size) {
                 if previous != size {
@@ -211,54 +273,64 @@ impl TransferAttachments for PayloadStore {
                 }
                 continue;
             }
-            let Extensible::Known(kind) = manifest.artifact_type else {
-                return Err(changed());
-            };
-            if kind == ArtifactType::WorkflowOutput {
-                return Err(changed());
-            }
-            let preview = row
-                .preview_of
-                .map(|(parent, count)| {
-                    ArtifactId::new(&ids.map(parent)).map(|parent| (parent, count))
-                })
-                .transpose()
-                .map_err(|_| changed())?;
-            let run_id = manifest
-                .run_id
-                .map(|run| RunId::new(&ids.map(run)))
-                .transpose()
-                .map_err(|_| changed())?;
-            let plan_id = row
-                .plan
-                .map(|id| PlanId::new(&ids.map(id)))
-                .transpose()
-                .map_err(|_| changed())?;
-            append_manifest_rows(
-                &mut statements,
-                PublishedManifest {
-                    artifact_id: id,
-                    session_id: session,
-                    run_id,
-                    created_by: manifest.created_by,
-                    client_idempotency_key: None,
-                    artifact_type: kind,
-                    content_hash: hash,
-                    size_bytes: manifest.size,
-                    media_type: row.media_type,
-                    natural_size: row.size,
-                    preview: None,
-                    metadata: manifest.metadata,
-                    workspace_path: None,
-                    plan_id,
-                    created_at: manifest.created_at,
-                },
-                preview,
-            );
+            append(&mut statements, row, id, hash, ids)?;
         }
         Ok(TransferFiles {
             statements,
             holds: Box::new(holds),
         })
     }
+}
+
+fn append(
+    statements: &mut Vec<WriteStatement>,
+    row: Attachment,
+    id: ArtifactId,
+    hash: ContentHash,
+    ids: &mut TransferIds,
+) -> Result<(), TransferError> {
+    let manifest = row.manifest;
+    let Extensible::Known(kind) = manifest.artifact_type else {
+        return Err(changed());
+    };
+    if kind == ArtifactType::WorkflowOutput {
+        return Err(changed());
+    }
+    let preview = row
+        .preview_of
+        .map(|(parent, count)| ArtifactId::new(&ids.map(parent)).map(|parent| (parent, count)))
+        .transpose()
+        .map_err(|_| changed())?;
+    let run_id = manifest
+        .run_id
+        .map(|run| RunId::new(&ids.map(run)))
+        .transpose()
+        .map_err(|_| changed())?;
+    let plan_id = row
+        .plan
+        .map(|id| PlanId::new(&ids.map(id)))
+        .transpose()
+        .map_err(|_| changed())?;
+    append_manifest_rows(
+        statements,
+        PublishedManifest {
+            artifact_id: id,
+            session_id: ids.destination,
+            run_id,
+            created_by: manifest.created_by,
+            client_idempotency_key: None,
+            artifact_type: kind,
+            content_hash: hash,
+            size_bytes: manifest.size,
+            media_type: row.media_type,
+            natural_size: row.size,
+            preview: None,
+            metadata: manifest.metadata,
+            workspace_path: None,
+            plan_id,
+            created_at: manifest.created_at,
+        },
+        preview,
+    );
+    Ok(())
 }

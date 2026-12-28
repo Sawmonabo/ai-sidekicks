@@ -81,7 +81,6 @@ impl SessionTransfers {
                         if let Some(token) = lock(&self.running).get(&id) {
                             token.cancel();
                         }
-                        self.wake();
                     }
                     self.status(session).await
                 },
@@ -110,7 +109,6 @@ impl SessionTransfers {
                 .with_grant(&grant, self.write(session, vec![resume]))
                 .await?;
         }
-        self.wake();
         self.status(session).await
     }
 
@@ -186,7 +184,6 @@ impl SessionTransfers {
             return Ok(false);
         };
         if matches!(op.phase, Phase::Complete | Phase::Canceled | Phase::Failed) {
-            let _drain = self.staging.write(id).await;
             let removed = op.storage.is_some();
             self.clear(&op).await?;
             if op.discard_pending {
@@ -267,7 +264,9 @@ impl SessionTransfers {
             )
         };
         self.write(current.plan.session_id, vec![save]).await?;
-        Ok(failed)
+        // A retry can commit before this task leaves the running set. Rescan
+        // after releasing the slot even if that earlier wake was consumed.
+        Ok(true)
     }
 
     async fn run(
@@ -349,21 +348,18 @@ impl SessionTransfers {
                     .await
                     .map_err(|_| refuse("Check the conversation history before moving it"))?;
                 op.plan.revision = source.revision;
-                let freeze = statement(
+                let mut writes = op.admission();
+                writes.push(statement(
                     "UPDATE session_transfers SET phase='preparing',reason=NULL,plan=?
-                     WHERE id=? AND phase='waiting' AND retry=0
-                     AND NOT EXISTS(SELECT 1 FROM session_frozen WHERE session_id=?3)
-                     AND (SELECT MAX(sequence) FROM session_events WHERE session_id=?3)=?4",
+                     WHERE id=? AND phase='waiting' AND retry=0",
                     vec![
                         serde_json::to_string(&op.plan).map_err(internal)?.into(),
                         op.plan.transfer_id.to_string().into(),
-                        session.to_string().into(),
-                        i64::from(source.revision).into(),
                     ],
-                );
+                ));
                 check_live(grant, endpoint, cancel)?;
                 self.hosted
-                    .with_grant(grant, self.write(session, vec![freeze]))
+                    .with_grant(grant, self.write(session, writes))
                     .await?;
                 op.phase = Phase::Preparing;
                 return Ok(());
@@ -443,12 +439,7 @@ impl SessionTransfers {
         let root = self.allocate(op).await?;
         let files = self
             .forks
-            .capture_transfer(
-                root.path(),
-                &op.plan,
-                op.destination,
-                self.payloads.as_ref(),
-            )
+            .capture_transfer(root.path(), &op.plan, op.destination)
             .await
             .map_err(transfer_error)?;
         let (total, inventory) = blocks::capture(self, &id, &root, files, cancel).await?;

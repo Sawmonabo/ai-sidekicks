@@ -11,7 +11,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::CallOrigin;
-use sidekicks_session::directory::lookups::{session_exists_statement, write_while_session_exists};
+use sidekicks_session::directory::lookups::{write_session_changes, write_while_session_exists};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, json_list_binding, text_binding,
@@ -150,10 +150,7 @@ impl StagedAttachmentStore {
     ) -> Result<Vec<StagingPosition>, ArtifactError> {
         let session_binding = text_binding("@sessionId", session.text().as_str());
         let pick_binding = text_binding("@clientStagingId", id.as_str());
-        let mut statements = vec![
-            session_exists_statement(&session),
-            sidekicks_store::events::session::ownership::writable_statement(session),
-        ];
+        let mut statements = Vec::new();
         if answers.is_none() {
             statements.push(WriteStatement {
                 sql: Cow::Borrowed(
@@ -187,27 +184,9 @@ impl StagedAttachmentStore {
             bindings: StatementBindings::Named(vec![session_binding]),
             expected_row_count: None,
         });
-        let results = self
-            .writer
-            .write(statements)
+        let results = write_session_changes(&self.writer, &session, statements, None)
             .await
-            .map_err(|error| match error {
-                sidekicks_store::database::writer::WriteError::Refused {
-                    statement_index: 0,
-                    ..
-                } => ArtifactError::from(sidekicks_ipc::not_found::session::session_not_found(
-                    &session,
-                )),
-                sidekicks_store::database::writer::WriteError::Refused {
-                    statement_index: 1,
-                    ..
-                } => sidekicks_ipc::domain_error::DomainError::new(
-                    sidekicks_store::events::session::ownership::READ_ONLY,
-                    sidekicks_contracts::jsonrpc::refusal::RefusalCode::SessionChangeRefused,
-                )
-                .into(),
-                other => other.into(),
-            })?;
+            .map_err(artifact_error_of)?;
         let mut positions = results[reserved]
             .rows
             .iter()

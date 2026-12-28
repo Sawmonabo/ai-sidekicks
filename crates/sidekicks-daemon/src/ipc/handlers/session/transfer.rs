@@ -5,10 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
-use sidekicks_artifact::payload_store::PayloadStore;
 use sidekicks_client::error::ClientError;
 use sidekicks_contracts::canonical_json::digest_canonical_json;
-use sidekicks_contracts::channel::PeerId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::method::Method;
@@ -34,7 +32,6 @@ use sidekicks_session::directory::list_feed::SessionListFeed;
 use sidekicks_session::idle_sleep::SessionIdleSleep;
 use sidekicks_shell::table::ShellTable;
 use sidekicks_std::keyed_lock::KeyedLock;
-use sidekicks_std::keyed_lock::read_write::KeyedReadWriteLock;
 use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
@@ -44,7 +41,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::hosted_account::{HostedSignIn, RemoteGrant};
 use crate::orchestration::session_messages::peers::Endpoint;
-use crate::remote::lifecycle::RemoteControl;
+use crate::remote::lifecycle::{RemoteControl, machine_denied as denied};
 
 mod blocks;
 mod incoming;
@@ -64,8 +61,6 @@ pub(crate) struct TransferStart {
     pub(crate) reads: Arc<DatabaseReadPool>,
     /// One transaction queue for receipts and admission.
     pub(crate) writer: Arc<DatabaseWriter>,
-    /// Managed attachments.
-    pub(crate) payloads: Arc<PayloadStore>,
     /// Current machine client.
     pub(crate) control: Arc<RemoteControl>,
     /// Current account and revocation scope.
@@ -97,7 +92,6 @@ pub(crate) struct SessionTransfers {
     reads: Arc<DatabaseReadPool>,
     writer: Arc<DatabaseWriter>,
     forks: Arc<SessionForks>,
-    payloads: Arc<PayloadStore>,
     control: Arc<RemoteControl>,
     hosted: Arc<HostedSignIn>,
     data_folder: RemovalRoot,
@@ -111,9 +105,8 @@ pub(crate) struct SessionTransfers {
     idle_sleep: Arc<SessionIdleSleep>,
     watch_wake: Arc<Notify>,
     previews: Mutex<BTreeMap<SessionTransferId, preview::Offer>>,
-    // Block writes share a hold. Verify, activate and discard drain those writes first.
-    staging: KeyedReadWriteLock<SessionTransferId>,
     acceptance: Arc<KeyedLock<SessionTransferId>>,
+    // Serialize each operation's disk and receipt writes, including late block calls.
     operations: Arc<KeyedLock<SessionTransferId>>,
     readers: Arc<Mutex<BTreeMap<SessionId, watch::Sender<()>>>>,
     wake: Arc<Notify>,
@@ -129,7 +122,6 @@ pub(crate) fn register(
         reads: start.reads,
         writer: start.writer,
         forks: start.forks,
-        payloads: start.payloads,
         control: start.control,
         hosted: start.hosted,
         data_folder: start.data_folder,
@@ -143,7 +135,6 @@ pub(crate) fn register(
         idle_sleep: start.idle_sleep,
         watch_wake: start.watch_wake,
         previews: Mutex::default(),
-        staging: KeyedReadWriteLock::new(),
         acceptance: Arc::new(KeyedLock::new()),
         operations: Arc::new(KeyedLock::new()),
         readers: Arc::default(),
@@ -152,28 +143,32 @@ pub(crate) fn register(
     });
     transfers.control.bind_transfers(&transfers);
     macro_rules! register {
-        ($method:ident, $run:ident) => {{
+        ($method:ident, $run:ident $(, $action:expr)?) => {{
             let service = Arc::clone(&transfers);
             builder.register::<$method, _>(
                 move |request: <$method as Method>::Params, context: HandlerContext| {
                     let service = Arc::clone(&service);
-                    async move { service.$run(request, context).await }.boxed()
+                    async move { service.$run(request, context $(, $action)?).await }.boxed()
                 },
             )?;
         }};
     }
     register!(SessionTransferPreview, preview);
     register!(SessionTransferStart, start);
-    register!(SessionTransferStatusRead, read_status);
     register!(SessionTransferCancel, cancel);
     register!(SessionTransferRetry, retry);
     register!(SessionTransferDestination, destination);
     register!(SessionTransferPrepare, prepare);
     register!(SessionTransferReceipt, receipt);
-    register!(SessionTransferVerify, verify);
-    register!(SessionTransferActivate, activate);
-    register!(SessionTransferDiscard, discard);
+    register!(SessionTransferVerify, apply, incoming::Action::Verify);
+    register!(SessionTransferActivate, apply, incoming::Action::Activate);
+    register!(SessionTransferDiscard, apply, incoming::Action::Discard);
     blocks::register(builder, Arc::clone(&transfers))?;
+    let status = Arc::clone(&transfers);
+    builder.register::<SessionTransferStatusRead, _>(move |request: SessionTargetRequest, _| {
+        let service = Arc::clone(&status);
+        async move { service.status(request.session_id).await }.boxed()
+    })?;
     builder.register_subscription::<SessionTransferSubscribe, _>(
         move |request: SessionTargetRequest,
               _context: HandlerContext,
@@ -199,29 +194,6 @@ impl SessionTransfers {
     pub(crate) fn wake(&self) {
         self.wake.notify_one();
     }
-
-    async fn peer(
-        &self,
-        context: &HandlerContext,
-    ) -> Result<(RemoteGrant, Endpoint), HandlerError> {
-        let Some((PeerId::Machine { machine_id }, key)) = context.origin.remote_peer() else {
-            return Err(denied());
-        };
-        let grant = self.hosted.remote_grant().await.ok_or_else(denied)?;
-        if context.cancellation.is_cancelled() {
-            return Err(HandlerError::Canceled);
-        }
-        let endpoint = Endpoint::verified(&grant, &machine_id, key).ok_or_else(denied)?;
-        Ok((grant, endpoint))
-    }
-}
-
-fn denied() -> HandlerError {
-    DomainError::new(
-        "No access to this computer",
-        RefusalCode::MachinePermissionDenied,
-    )
-    .into()
 }
 
 fn refuse(message: &'static str) -> HandlerError {

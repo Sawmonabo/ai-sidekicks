@@ -10,7 +10,6 @@ use sidekicks_contracts::session::transfer::{
     SessionTransferRequest,
 };
 use sidekicks_ipc::registry::{HandlerContext, HandlerError};
-use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::database::stored_column::text_column;
 
@@ -21,7 +20,7 @@ use super::{
 };
 
 #[derive(Clone, Copy)]
-enum Action {
+pub(super) enum Action {
     Verify,
     Activate,
     Discard,
@@ -33,21 +32,17 @@ impl SessionTransfers {
         request: SessionTransferPrepareRequest,
         context: HandlerContext,
     ) -> Result<Receipt, HandlerError> {
-        let (grant, endpoint) = self.peer(&context).await?;
+        let (grant, endpoint) = Endpoint::authenticate(&self.hosted, &context).await?;
         let id = request.plan.transfer_id;
         let lock = self.operations.clone();
         lock.run_held(
             id,
             async move {
-                let _drain = self.staging.write(id).await;
                 let plan = &request.plan;
                 if plan.source_machine_id != endpoint.machine
                     || plan.machine_id != grant.identity.machine_id
-                    || plan.project_id.is_some() != plan.repo_mount_id.is_some()
-                    || (plan.mode == Mode::Move)
-                        != (request.destination_session_id == plan.session_id)
+                    || !plan.matches_destination(request.destination_session_id)
                     || (plan.mode == Mode::Copy && request.ownership_revision.get() != 1)
-                    || (plan.project_id.is_none() && plan.files.is_some())
                     || !endpoint.current(&grant)
                 {
                     return Err(denied());
@@ -122,12 +117,10 @@ impl SessionTransfers {
 
     pub(super) async fn receive_blocks(
         &self,
-        id: &SessionTransferId,
+        id: SessionTransferId,
         context: &HandlerContext,
-    ) -> Result<(StoredTree, KeyReadHold<'_, SessionTransferId>), HandlerError> {
-        let id = *id;
-        let hold = self.staging.read(id).await;
-        let (grant, endpoint) = self.peer(context).await?;
+    ) -> Result<StoredTree, HandlerError> {
+        let (grant, endpoint) = Endpoint::authenticate(&self.hosted, context).await?;
         let pin = endpoint.pin.clone();
         let peer = endpoint.machine.as_str().to_owned();
         let local = grant.identity.machine_id.as_str().to_owned();
@@ -150,7 +143,7 @@ impl SessionTransfers {
         if !endpoint.current(&grant) {
             return Err(denied());
         }
-        Ok((selected, hold))
+        Ok(selected)
     }
 
     pub(super) async fn receipt(
@@ -158,7 +151,7 @@ impl SessionTransfers {
         request: SessionTransferRequest,
         context: HandlerContext,
     ) -> Result<Receipt, HandlerError> {
-        let (grant, endpoint) = self.peer(&context).await?;
+        let (grant, endpoint) = Endpoint::authenticate(&self.hosted, &context).await?;
         let Some(op) = self.operation(request.transfer_id).await? else {
             return Ok(Receipt { phase: None });
         };
@@ -166,43 +159,18 @@ impl SessionTransfers {
         Ok(receipt(op.phase))
     }
 
-    pub(super) async fn verify(
-        self: Arc<Self>,
-        request: SessionTransferRequest,
-        context: HandlerContext,
-    ) -> Result<Receipt, HandlerError> {
-        self.apply(request, context, Action::Verify).await
-    }
-
-    pub(super) async fn activate(
-        self: Arc<Self>,
-        request: SessionTransferRequest,
-        context: HandlerContext,
-    ) -> Result<Receipt, HandlerError> {
-        self.apply(request, context, Action::Activate).await
-    }
-
-    pub(super) async fn discard(
-        self: Arc<Self>,
-        request: SessionTransferRequest,
-        context: HandlerContext,
-    ) -> Result<Receipt, HandlerError> {
-        self.apply(request, context, Action::Discard).await
-    }
-
-    async fn apply(
+    pub(super) async fn apply(
         self: Arc<Self>,
         request: SessionTransferRequest,
         context: HandlerContext,
         action: Action,
     ) -> Result<Receipt, HandlerError> {
-        let (grant, endpoint) = self.peer(&context).await?;
+        let (grant, endpoint) = Endpoint::authenticate(&self.hosted, &context).await?;
         let id = request.transfer_id;
         let lock = self.operations.clone();
         lock.run_held(
             id,
             async move {
-                let _drain = self.staging.write(id).await;
                 let Some(op) = self.operation(id).await? else {
                     return Ok(Receipt { phase: None });
                 };
@@ -222,7 +190,6 @@ impl SessionTransfers {
                             .map_err(transfer_error)?;
                     }
                     self.write(op.destination, vec![op.cancel(None)]).await?;
-                    self.wake();
                     return Ok(receipt(Phase::Canceled));
                 }
                 let root = self.storage(&op).await?;
@@ -245,12 +212,7 @@ impl SessionTransfers {
                 check(&grant, &endpoint, &op)?;
                 if matches!(action, Action::Verify) {
                     self.forks
-                        .prepare_transfer(
-                            root.path(),
-                            &op.plan,
-                            op.destination,
-                            self.payloads.as_ref(),
-                        )
+                        .prepare_transfer(root.path(), &op.plan, op.destination)
                         .await
                         .map_err(transfer_error)?;
                     check(&grant, &endpoint, &op)?;
@@ -265,13 +227,7 @@ impl SessionTransfers {
                 self.hosted
                     .with_grant(&grant, async {
                         self.forks
-                            .activate_transfer(
-                                root.path(),
-                                &op.plan,
-                                op.destination,
-                                self.payloads.as_ref(),
-                                op.activate(),
-                            )
+                            .activate_transfer(root.path(), &op.plan, op.destination, op.activate())
                             .await
                             .map_err(transfer_error)
                     })

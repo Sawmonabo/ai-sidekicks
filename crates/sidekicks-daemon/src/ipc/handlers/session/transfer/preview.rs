@@ -321,27 +321,24 @@ impl SessionTransfers {
             storage: None,
             discard_pending: false,
         };
-        let guard = statement(
-            "SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM session_frozen WHERE session_id=?1)
-                AND NOT EXISTS(SELECT 1 FROM session_transfers WHERE session_id=?1 AND incoming=0
+        let mut writes = op.admission();
+        writes.push(statement(
+            "SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM session_transfers
+                    WHERE session_id=?1 AND incoming=0
                     AND phase NOT IN ('complete','canceled','failed'))
-                AND (SELECT MAX(sequence) FROM session_events WHERE session_id=?1)=?2
                 AND (SELECT count(*) FROM session_transfers WHERE incoming=0
                     AND phase NOT IN ('complete','canceled','failed'))<16",
-            vec![
-                session.to_string().into(),
-                i64::from(op.plan.revision).into(),
-            ],
-        );
+            vec![session.to_string().into()],
+        ));
+        writes.push(op.insert()?);
         if !endpoint.current(&grant) || context.cancellation.is_cancelled() {
             return Err(denied());
         }
         self.hosted
-            .with_grant(&grant, self.write(session, vec![guard, op.insert()?]))
+            .with_grant(&grant, self.write(session, writes))
             .await?;
         drop(admission);
         lock(&self.previews).remove(&id);
-        self.wake();
         self.status(session).await
     }
 
@@ -471,7 +468,7 @@ impl SessionTransfers {
         request: SessionTransferDestinationRequest,
         context: HandlerContext,
     ) -> Result<SessionTransferDestinationResponse, HandlerError> {
-        let (grant, endpoint) = self.peer(&context).await?;
+        let (grant, endpoint) = Endpoint::authenticate(&self.hosted, &context).await?;
         let result = self.choices(&request).await?;
         if !endpoint.current(&grant) {
             return Err(denied());

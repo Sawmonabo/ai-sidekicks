@@ -5,10 +5,8 @@
 use std::sync::{Arc, OnceLock, Weak};
 
 use futures::future::BoxFuture;
-use sidekicks_contracts::channel::PeerId;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::jsonrpc::page::{PAGE_MAX_BYTES, count_entries_fitting_one_frame};
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::session::peer::send::PeerReceipt;
 use sidekicks_contracts::session::peer::{
@@ -16,7 +14,6 @@ use sidekicks_contracts::session::peer::{
     SessionPeerListRequest, SessionPeerListResponse, SessionPeerRead, SessionPeerReadRequest,
     SessionPeerReceipt, SessionPeerReply, SessionPeerSend,
 };
-use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use tokio_util::sync::CancellationToken;
@@ -26,7 +23,7 @@ use super::{AgentToolError, SessionMessageService, SessionToolExecutor, ToolResu
 use crate::hosted_account::{HostedSignIn, RemoteGrant};
 use crate::orchestration::session_directory::SessionDirectoryListing;
 use crate::orchestration::session_messages::peers::Endpoint;
-use crate::remote::lifecycle::RemoteControl;
+use crate::remote::lifecycle::{RemoteControl, machine_denied as denied};
 
 mod ask;
 mod directory;
@@ -190,15 +187,11 @@ impl Peers {
             let peers = Arc::clone(&peers);
             let run = Arc::clone(&run);
             Box::pin(async move {
-                let Some((PeerId::Machine { machine_id }, key)) = context.origin.remote_peer()
-                else {
-                    return Err(denied());
-                };
-                let grant = peers.grant().await.ok_or_else(denied)?;
-                if context.cancellation.is_cancelled() {
-                    return Err(HandlerError::Canceled);
-                }
-                let endpoint = Endpoint::verified(&grant, &machine_id, key).ok_or_else(denied)?;
+                let (grant, endpoint) = Endpoint::authenticate(
+                    peers.account.upgrade().ok_or_else(denied)?.as_ref(),
+                    &context,
+                )
+                .await?;
                 let executor = peers
                     .executor
                     .get()
@@ -270,14 +263,6 @@ impl PeerCall {
             result = read => result,
         }
     }
-}
-
-fn denied() -> HandlerError {
-    DomainError::new(
-        "No access to this computer",
-        RefusalCode::MachinePermissionDenied,
-    )
-    .into()
 }
 
 fn answer(result: ToolResult) -> Result<SessionPeerAnswer, HandlerError> {

@@ -25,7 +25,7 @@ use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
 use crate::directory::lookups::{
-    SESSION_CHANGE_STATEMENT_INDEX, SessionWriteError, write_session_change,
+    SESSION_CHANGE_STATEMENT_INDEX, SessionWriteError, write_session_changes,
 };
 use crate::follower_wakes::{FollowerWake, SessionFollowerWakes};
 
@@ -177,10 +177,10 @@ impl SessionTagService {
         change: WriteStatement,
     ) -> Result<(), SessionWriteError> {
         let followers = Arc::clone(&self.followers);
-        write_session_change(
+        write_session_changes(
             &self.writer,
             &session_id,
-            change,
+            [change],
             Some(Box::new(move |_| followers.wake(session_id))),
         )
         .await?;

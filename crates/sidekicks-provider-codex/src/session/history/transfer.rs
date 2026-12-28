@@ -6,12 +6,14 @@ mod rollout;
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
 use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::place::{Place, PlacedPath};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::wsl::host_path;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
@@ -55,6 +57,24 @@ struct Child {
     thread_source: Option<String>,
 }
 
+impl CodexDriver {
+    // Capture reopens the source's recorded home. A new binding always uses its
+    // selected account's own home, including in a distribution.
+    async fn history_service(
+        &self,
+        account: &ProviderAccountId,
+        place: Option<&Place>,
+        home: CodexConversationHome,
+    ) -> Result<Arc<CodexService>, DriverError> {
+        let guest = self.registry.account_guest(place, Some(account)).await?;
+        Ok(self
+            .parts()?
+            .establishment
+            .start_service(account, home, guest)
+            .await?)
+    }
+}
+
 impl ConversationTransfer for CodexDriver {
     fn capture(
         &self,
@@ -63,15 +83,9 @@ impl ConversationTransfer for CodexDriver {
     ) -> BoxFuture<'_, Result<NativeHistory, DriverError>> {
         Box::pin(async move {
             let original = Uuid::try_parse(&source.native).map_err(internal)?;
-            let guest = self
-                .registry
-                .account_guest(source.place.as_ref(), Some(&source.account))
-                .await?;
             let home = CodexConversationHome::checked(&source.runtime_metadata)?;
             let service = self
-                .parts()?
-                .establishment
-                .start_service(&source.account, home, guest)
+                .history_service(&source.account, source.place.as_ref(), home)
                 .await?;
             let connection = service.connection()?;
             let call = CodexCall::new(&service, &source.account, &connection)?;
@@ -111,14 +125,12 @@ impl ConversationTransfer for CodexDriver {
     ) -> BoxFuture<'_, Result<PreparedHistory, DriverError>> {
         Box::pin(async move {
             let account = target.account.clone();
-            let guest = self
-                .registry
-                .account_guest(target.place.as_ref(), Some(&account))
-                .await?;
             let service = self
-                .parts()?
-                .establishment
-                .start_service(&account, CodexConversationHome::Account, guest.clone())
+                .history_service(
+                    &account,
+                    target.place.as_ref(),
+                    CodexConversationHome::Account,
+                )
                 .await?;
             let connection = service.connection()?;
             let call = CodexCall::new(&service, &account, &connection)?;
@@ -129,6 +141,7 @@ impl ConversationTransfer for CodexDriver {
                 .map_err(internal)?;
             let scope = history_scope(&connection).await?;
             let home = service.home().codex_home.clone();
+            let guest = &service.dependencies().guest;
             let folder = self.registry.capability_folder(guest.as_deref()).await?;
             let (prepared, folder) = run_on_blocking_thread(move || {
                 let files = history
@@ -200,14 +213,12 @@ impl ConversationTransfer for CodexDriver {
     ) -> BoxFuture<'_, Result<PlacedPath, DriverError>> {
         Box::pin(async move {
             let account = prepared.target.account.clone();
-            let guest = self
-                .registry
-                .account_guest(prepared.target.place.as_ref(), Some(&account))
-                .await?;
             let service = self
-                .parts()?
-                .establishment
-                .start_service(&account, CodexConversationHome::Account, guest)
+                .history_service(
+                    &account,
+                    prepared.target.place.as_ref(),
+                    CodexConversationHome::Account,
+                )
                 .await?;
             let connection = service.connection()?;
             let call = CodexCall::new(&service, &account, &connection)?;
@@ -234,7 +245,7 @@ async fn verify_replay(
     connection: &CodexAppServerConnection,
     prepared: &PreparedHistory,
 ) -> Result<(), DriverError> {
-    if build(service)? != prepared.spawned_version() {
+    if build(service)? != prepared.spawned_version {
         return Err(internal(invalid()));
     }
     for (id, proof) in &prepared.replay {
@@ -271,7 +282,7 @@ async fn threads(
     lead: Uuid,
     place: Option<&Place>,
 ) -> Result<Vec<(Thread, PathBuf)>, DriverError> {
-    let mut parents = BTreeMap::new();
+    let mut parents = BTreeMap::from([(lead, None)]);
     let id = lead.to_string();
     for archived in [false, true] {
         let mut cursor = None;
@@ -294,11 +305,9 @@ async fn threads(
                     continue;
                 }
                 let parent = child.parent_thread_id.ok_or_else(|| internal(invalid()))?;
-                if child.id == lead
-                    || parents
-                        .insert(child.id, Uuid::try_parse(&parent).map_err(internal)?)
-                        .is_some()
-                    || parents.len() >= MAX_NATIVE_FILES
+                let parent = Uuid::try_parse(&parent).map_err(internal)?;
+                if parents.insert(child.id, Some(parent)).is_some()
+                    || parents.len() > MAX_NATIVE_FILES
                 {
                     return Err(internal(invalid()));
                 }
@@ -309,22 +318,14 @@ async fn threads(
             }
         }
     }
-    let mut tree = BTreeMap::from([(lead, None)]);
-    tree.extend(parents.iter().map(|(&id, &parent)| (id, Some(parent))));
-    check_tree(lead, &tree).map_err(internal)?;
-    let mut files = Vec::with_capacity(parents.len() + 1);
-    for id in std::iter::once(lead).chain(parents.keys().copied()) {
+    check_tree(lead, &parents).map_err(internal)?;
+    let mut files = Vec::with_capacity(parents.len());
+    parents.remove(&lead);
+    for (id, parent) in std::iter::once((lead, None)).chain(parents) {
         let native = id.to_string();
         let path = thread_path(connection, &native, place, None).await?;
         let replay = replay(connection, &native).await?;
-        files.push((
-            Thread {
-                id,
-                parent: parents.get(&id).copied(),
-                replay,
-            },
-            path,
-        ));
+        files.push((Thread { id, parent, replay }, path));
     }
     Ok(files)
 }
@@ -376,24 +377,24 @@ async fn thread_path(
 // New native thread IDs can change derived item IDs. Compare every turn ID and
 // the complete sequence of projected item kinds in addition to the file digests.
 async fn replay(connection: &CodexAppServerConnection, id: &str) -> Result<String, DriverError> {
+    fn append(hash: &mut Sha256, text: &str) {
+        hash.update((text.len() as u64).to_le_bytes());
+        hash.update(text.as_bytes());
+    }
     let mut hash = Sha256::new();
     visit_turns(connection, id, async |turn: RecordedItems| {
-        hash.update((turn.id.len() as u64).to_le_bytes());
-        hash.update(turn.id.as_bytes());
+        append(&mut hash, &turn.id);
         hash.update((turn.items.len() as u64).to_le_bytes());
         for item in &turn.items {
             let kind = item_type(item).ok_or_else(|| internal(invalid()))?;
-            hash.update((kind.len() as u64).to_le_bytes());
-            hash.update(kind.as_bytes());
+            append(&mut hash, kind);
             // Message text is independent of provider-assigned IDs and local file references.
             if let Some(text) = item.get("text").and_then(serde_json::Value::as_str) {
-                hash.update((text.len() as u64).to_le_bytes());
-                hash.update(text.as_bytes());
+                append(&mut hash, text);
             }
             if let Some(parts) = item.get("content").and_then(serde_json::Value::as_array) {
                 for text in parts.iter().filter_map(|value| value["text"].as_str()) {
-                    hash.update((text.len() as u64).to_le_bytes());
-                    hash.update(text.as_bytes());
+                    append(&mut hash, text);
                 }
             }
         }

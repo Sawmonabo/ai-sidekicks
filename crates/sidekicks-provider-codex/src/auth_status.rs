@@ -52,6 +52,34 @@ struct WorkspaceRouting {
 
 sidekicks_provider::lenient_object!(WorkspaceRouting);
 
+/// Account identifiers used locally to check thread ownership and plugin listings.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct AccountScope {
+    /// The user reported by Codex, when available.
+    pub(crate) user: Option<String>,
+    /// The workspace account reported by Codex, when available.
+    pub(crate) account: Option<String>,
+}
+
+impl AccountReadReply {
+    fn scope(self) -> AccountScope {
+        AccountScope {
+            user: self.user_id.filter(|id| !id.is_empty()),
+            account: self
+                .workspace_routing
+                .and_then(|route| route.chatgpt_account_id),
+        }
+    }
+}
+
+async fn current_account(
+    connection: CodexRequests<'_>,
+    timeout: Duration,
+) -> Result<Option<AccountReadReply>, CodexError> {
+    let reply = request_account(connection, false, timeout).await?;
+    Ok(read_codex_object(reply.get()))
+}
+
 /// The members of an account the readers take: its sign-in kind, a closed tag, its email and its
 /// plan, each read as text and dropped where it is anything else.
 #[derive(Deserialize)]
@@ -113,8 +141,7 @@ pub(crate) async fn read_codex_account_state<'a>(
     connection: impl Into<CodexRequests<'a>>,
     timeout: Duration,
 ) -> Result<(CodexAccountReading, Option<bool>), CodexError> {
-    let reply = request_account(connection.into(), false, timeout).await?;
-    let Some(reply) = read_codex_object::<AccountReadReply>(reply.get()) else {
+    let Some(reply) = current_account(connection.into(), timeout).await? else {
         return Ok((CodexAccountReading::Unreadable, None));
     };
     let account = match reply.account {
@@ -141,16 +168,11 @@ pub(crate) async fn read_codex_account_state<'a>(
 /// Fail on transport errors. Missing identifiers cannot establish a restricted owner.
 pub(crate) async fn history_scope(
     connection: &CodexAppServerConnection,
-) -> Result<(Option<String>, Option<String>), CodexError> {
-    let raw = request_account(connection.into(), false, CODEX_ACCOUNT_READ_TIMEOUT).await?;
-    let reply = read_codex_object::<AccountReadReply>(raw.get())
-        .ok_or_else(|| crate::transport::connection::unreadable_reply(ACCOUNT_READ_METHOD))?;
-    Ok((
-        reply.user_id,
-        reply
-            .workspace_routing
-            .and_then(|route| route.chatgpt_account_id),
-    ))
+) -> Result<AccountScope, CodexError> {
+    current_account(connection.into(), CODEX_ACCOUNT_READ_TIMEOUT)
+        .await?
+        .map(AccountReadReply::scope)
+        .ok_or_else(|| crate::transport::connection::unreadable_reply(ACCOUNT_READ_METHOD))
 }
 
 /// Identify the terminal account on a remote plugin listing without refreshing its login.
@@ -158,11 +180,10 @@ pub(crate) async fn history_scope(
 pub(crate) async fn plugin_account(
     connection: &CodexAppServerConnection,
 ) -> Result<Option<sidekicks_contracts::plugin::PluginToken>, CodexError> {
-    let raw = request_account(connection.into(), false, CODEX_ACCOUNT_READ_TIMEOUT).await?;
-    let Some(reply) = read_codex_object::<AccountReadReply>(raw.get()) else {
+    let Some(reply) = current_account(connection.into(), CODEX_ACCOUNT_READ_TIMEOUT).await? else {
         return Ok(None);
     };
-    let Some(Some(account)) = reply.account else {
+    let Some(Some(account)) = &reply.account else {
         return Ok(None);
     };
     let Some(identity) = read_codex_object::<AccountKind>(account.get()) else {
@@ -171,18 +192,15 @@ pub(crate) async fn plugin_account(
     if identity.kind.as_ref().and_then(Value::as_str) != Some("chatgpt") {
         return Ok(None);
     }
-    let user = reply.user_id.filter(|value| !value.is_empty());
+    let scope = reply.scope();
     let email = identity.email.filter(|value| !value.is_empty());
-    if user.is_none() && email.is_none() {
+    if scope.user.is_none() && email.is_none() {
         return Ok(None);
     }
-    let workspace = reply
-        .workspace_routing
-        .and_then(|route| route.chatgpt_account_id);
     sidekicks_provider::driver::plugin::plugin_revision((
-        user,
+        scope.user,
         email,
-        workspace,
+        scope.account,
         identity.workspace_name,
     ))
     .map(Some)

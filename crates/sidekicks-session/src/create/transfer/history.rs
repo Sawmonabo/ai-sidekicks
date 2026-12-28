@@ -16,14 +16,11 @@ use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::agent::tree::ChildHandle;
-use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSummary;
-use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::cloud::CloudTaskLink;
 use sidekicks_contracts::event::envelope::{
     EventCategory, EventEnvelope, HydratedSessionEvent, HydratedSessionEventContent,
 };
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::plan::PlanId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
@@ -34,7 +31,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{SessionMessageKind, SessionMessageOrigin};
 use sidekicks_contracts::session::restore::{SessionRestoreTarget, SnapshotId};
 use sidekicks_contracts::session::tool::SessionToolUpdate;
-use sidekicks_contracts::session::transfer::{SessionTransferMode, SessionTransferPlan};
+use sidekicks_contracts::session::transfer::SessionTransferPlan;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -49,24 +46,25 @@ use sidekicks_store::events::projection::SessionProjection;
 use sidekicks_store::events::session::appender::{
     SessionEventDraft, SessionEventLinkage, payload_members,
 };
+use sidekicks_store::events::session::ownership::forwarded;
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionEventReads};
 
 use super::{
-    Capture, TransferAttachments, TransferError, TransferFiles, TransferIds, changed, files,
-    helpers,
+    AttachmentSelection, Capture, TransferAttachments, TransferError, TransferFiles, TransferIds,
+    changed, files, helpers,
 };
 use crate::agent_tree::projection::AgentTreeProjection;
 use crate::checkpoints::store::kept::{fork_checkpoints, read_provider_message_id};
 use crate::checkpoints::store::{Checkpoint, insert_checkpoint_statement};
 use crate::create::fork::ForkError;
-use crate::create::fork::history::rekey;
-use crate::queue_store::{QueueItemBody, QueueItemReader};
+use crate::create::fork::history::{inherit_links, rekey, visit_history};
+use crate::queue_store::{QueueItemBody, QueueItemReader, QueueMessageBody};
 use crate::run::conversation_anchors::ConversationRuns;
 use crate::run::projection::RunsProjection;
-use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
+use crate::run::read::RunStateReader;
 
 type Append = (SessionEventDraft, SessionEventLinkage);
-type Records = (AgentSubscribeEntry, Inventory, HashSet<ArtifactId>);
+type Records = (AgentSubscribeEntry, Inventory, AttachmentSelection);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -115,19 +113,16 @@ pub(super) fn capture(
     owners: Option<&ConversationRuns>,
 ) -> Result<Records, TransferError> {
     let session = plan.session_id;
-    if reader
-        .prepare(&format!(
-            "SELECT 1 FROM runs WHERE session_id=? AND state NOT IN ({})",
-            *RUN_TERMINAL_STATES_SQL
-        ))?
-        .exists([session.to_string()])?
+    if !RunStateReader::new(reader)
+        .list_live_runs(Some(&session))?
+        .is_empty()
     {
         return Err(TransferError::Refused(
             "Wait for the current work to finish",
         ));
     }
     let mut stream = BufWriter::new(File::create_new(root.join("history"))?);
-    let mut files = HashSet::new();
+    let mut files = AttachmentSelection::default();
     let mut count = 0;
     let mut has_messages = false;
     let (lead, parent) = walk(
@@ -142,7 +137,7 @@ pub(super) fn capture(
                     if queued.parent_run_id().is_none()
                         && owners.is_some_and(|owners| owners.contains(queued.run_id()))
             );
-            collect_files(event, &mut files);
+            files.include(event);
             if let SessionEvent::UserMessageSent(sent) = event {
                 has_messages = true;
                 if let Some(item) = sent.queue_item_id {
@@ -152,14 +147,7 @@ pub(super) fn capture(
                         .ok_or_else(changed)?;
                     let mut body = record.body;
                     if let QueueItemBody::Message(message) = &mut body {
-                        message.workspace_id = None;
-                        message.followup = None;
-                        message.bridge_task = None;
-                        message.agent_message = None;
-                        message.skills = None;
-                        message.skill_picks = None;
-                        message.agent_picks.clear();
-                        files.extend(message.attachment_ids());
+                        clean_message(message);
                     }
                     row.message = Some(Message {
                         body,
@@ -212,63 +200,54 @@ fn walk(
 > {
     let events = SessionEventReads::new(reader, damaged);
     let aliases = helpers::aliases(reader, plan)?;
-    let mut last = -1;
     let mut lead = None;
-    while last < head {
-        let page = events
-            .read_page_hydrated(&plan.session_id, last, Some(head))
-            .map_err(ForkError::from)?;
-        let before = last;
-        let mut rows: Vec<_> = page.events.into_iter().map(|row| (row, 1)).collect();
-        if let Some(row) = page.oversized {
-            let width = row.append_width();
-            rows.push((events.load_body(row).map_err(ForkError::from)?, width));
+    visit_history(&events, plan.session_id, head, |row, width| {
+        let HydratedSessionEvent {
+            event: mut envelope,
+            content,
+        } = row;
+        let mut event = SessionEvent::from_envelope(&envelope).map_err(ForkError::from)?;
+        if let SessionEvent::SessionCreated(created) = event {
+            let mut agent = created.main_agent.ok_or_else(changed)?;
+            clean_agent(&mut agent);
+            if lead.replace((agent, created.parent)).is_some() {
+                return Err(changed());
+            }
+            return Ok(());
         }
-        for (
-            HydratedSessionEvent {
-                event: mut envelope,
-                content,
+        if !portable(&mut event, plan.session_id)? {
+            return Ok(());
+        }
+        envelope.payload = payload_members(&event)?;
+        remove_content_description(&mut envelope.payload);
+        helpers::translate(&mut envelope.payload, &aliases);
+        let body = match content {
+            HydratedSessionEventContent::Available { body, .. } => Some(body),
+            HydratedSessionEventContent::Unavailable { .. } => None,
+        };
+        visit(
+            Row {
+                envelope,
+                body,
+                width,
+                carried: false,
+                message: None,
             },
-            width,
-        ) in rows
-        {
-            last =
-                i64::from(envelope.sequence) + i64::try_from(width - 1).map_err(|_| changed())?;
-            let mut event = SessionEvent::from_envelope(&envelope).map_err(ForkError::from)?;
-            if let SessionEvent::SessionCreated(created) = event {
-                let mut agent = created.main_agent.ok_or_else(changed)?;
-                clean_agent(&mut agent);
-                if lead.replace((agent, created.parent)).is_some() {
-                    return Err(changed());
-                }
-                continue;
-            }
-            if !portable(&mut event, plan.session_id)? {
-                continue;
-            }
-            envelope.payload = payload_members(&event)?;
-            remove_content_description(&mut envelope.payload);
-            helpers::translate(&mut envelope.payload, &aliases);
-            let body = match content {
-                HydratedSessionEventContent::Available { body, .. } => Some(body),
-                HydratedSessionEventContent::Unavailable { .. } => None,
-            };
-            visit(
-                Row {
-                    envelope,
-                    body,
-                    width,
-                    carried: false,
-                    message: None,
-                },
-                &event,
-            )?;
-        }
-        if last <= before {
-            return Err(changed());
-        }
-    }
+            &event,
+        )
+    })?;
     lead.ok_or_else(changed)
+}
+
+// Retain the words and selected files without importing a runnable task or local settings.
+fn clean_message(message: &mut QueueMessageBody) {
+    message.workspace_id = None;
+    message.followup = None;
+    message.bridge_task = None;
+    message.agent_message = None;
+    message.skills = None;
+    message.skill_picks = None;
+    message.agent_picks.clear();
 }
 
 fn clean_agent(agent: &mut AgentSubscribeEntry) {
@@ -359,29 +338,6 @@ fn portable(event: &mut SessionEvent, session: SessionId) -> Result<bool, Transf
     Ok(true)
 }
 
-fn collect_files(event: &SessionEvent, files: &mut HashSet<ArtifactId>) {
-    match event {
-        SessionEvent::UserMessageSent(sent) => {
-            for item in &sent.attachments {
-                if let MessageAttachmentSummary::Stored(file) = item {
-                    files.insert(file.artifact_id);
-                }
-            }
-            if let Some(plan) = &sent.plan_message {
-                files.extend(plan.seed_artifact_id);
-            }
-        }
-        SessionEvent::PlanProposed(row) => {
-            files.insert(row.artifact_id);
-        }
-        SessionEvent::ArtifactPublished(row) => {
-            files.extend(row.artifact_id);
-            files.extend(row.diff_artifact_id);
-        }
-        _ => {}
-    }
-}
-
 pub(super) fn restore(
     reader: &Connection,
     damaged: &DamagedFromSequenceReader,
@@ -389,29 +345,24 @@ pub(super) fn restore(
     mut capture: Capture,
     binding: &RuntimeBindingId,
     native: Option<&PreparedHistory>,
-    attachments: &impl TransferAttachments,
+    attachments: &dyn TransferAttachments,
     activate: bool,
 ) -> Result<Incoming, TransferError> {
     let session = capture.destination;
     let plan = &capture.plan;
-    let copy = plan.mode == SessionTransferMode::Copy;
     let mut ids = TransferIds {
-        copy,
+        source: plan.session_id,
+        destination: session,
         mapped: HashMap::new(),
     };
+    let copy = ids.copying();
     let mut retained = Vec::new();
     let head = SessionEventReads::new(reader, damaged)
         .read_head(&session)
         .map_err(ForkError::from)?;
     let mut statements = Vec::new();
     if let Some(head) = head {
-        if copy
-            || !reader
-                .prepare(
-                    "SELECT 1 FROM session_owners WHERE session_id=? AND machine_id IS NOT NULL",
-                )?
-                .exists([session.to_string()])?
-        {
+        if copy || !forwarded(reader, session)? {
             return Err(conflict());
         }
         let (lead, _) = walk(reader, damaged, plan, head, |row, _| {
@@ -441,7 +392,7 @@ pub(super) fn restore(
     let mut helpers_returning = HashSet::new();
     let mut carried = HashSet::new();
     let mut appends = Vec::new();
-    let mut files = HashSet::new();
+    let mut files = AttachmentSelection::default();
     let mut sequences = HashMap::new();
     let mut next = head.map_or(1, |head| head + 1);
     let mut count = 0;
@@ -462,17 +413,12 @@ pub(super) fn restore(
         row.envelope
             .validate()
             .map_err(|error| ForkError::Draft(error.into()))?;
-        if let Some(message) = &row.message
-            && let QueueItemBody::Message(body) = &message.body
-        {
-            files.extend(body.attachment_ids());
-        }
         let mut original_event =
             SessionEvent::from_envelope(&row.envelope).map_err(ForkError::from)?;
         if !portable(&mut original_event, plan.session_id)? {
             return Err(changed());
         }
-        collect_files(&original_event, &mut files);
+        files.include(&original_event);
         let inherited = retained.get(count);
         count += 1;
         let sequence = if let Some((expected, sequence)) = inherited {
@@ -503,32 +449,7 @@ pub(super) fn restore(
         }
         remap(&mut envelope.payload, &mut ids, native)?;
         let mut event = SessionEvent::from_envelope(envelope).map_err(ForkError::from)?;
-        if copy && let SessionEvent::SessionToolUpdated(update) = &mut event {
-            // Progress events find the original words by message id and the receiving endpoint.
-            // Keep external addresses and request identities intact. No delivery is enqueued.
-            if let SessionToolUpdate::Message(message) = update {
-                if message.target_session_id == plan.session_id {
-                    message.target_session_id = session;
-                    message.receiver_run_id = message
-                        .receiver_run_id
-                        .map(|id| RunId::new(&ids.map(id)).map_err(|_| changed()))
-                        .transpose()?;
-                }
-                if message.sender_origin == SessionMessageOrigin::Hosted
-                    && message.source_session_id == plan.session_id.text().as_str()
-                {
-                    message.source_session_id = session.to_string();
-                }
-                envelope.correlation_id =
-                    Some(FreeFormText::new(message.message_id.clone()).map_err(ForkError::from)?);
-            } else if let Some(link) = envelope.correlation_id.as_mut()
-                && let Some(message) = ids.mapped.get(link.as_str())
-            {
-                // A settled wait links its result to the earlier message.
-                *link = FreeFormText::new(message.clone()).map_err(ForkError::from)?;
-            }
-            envelope.payload = payload_members(&event)?;
-        }
+        inherit_links(plan.session_id, envelope, &mut event, &mut ids.mapped)?;
         if let SessionEvent::SessionRestoreCompleted(restore) = &mut event {
             match &mut restore.target {
                 SessionRestoreTarget::Message { anchor_cursor }
@@ -623,19 +544,9 @@ pub(super) fn restore(
             && let Some(item) = sent.queue_item_id
         {
             let message = row.message.ok_or_else(changed)?;
-            statements.push(message.statement(session, item, &at, &mut ids, &mut files)?);
+            statements.push(message.statement(session, item, &at, &mut ids)?);
             envelope.correlation_id =
                 Some(FreeFormText::new(item.to_string()).map_err(ForkError::from)?);
-        }
-        if matches!(
-            event,
-            SessionEvent::WorkflowResultsPosted(_)
-                | SessionEvent::AgentRunRecoveryResolved(_)
-                | SessionEvent::AgentRunRecoveryStepsAdded(_)
-        ) {
-            envelope
-                .causation_id
-                .get_or_insert_with(|| envelope.id.clone());
         }
         let mut draft = SessionEventDraft::copied(session, envelope.actor.take().flatten(), &event)
             .map_err(ForkError::from)?;
@@ -687,12 +598,11 @@ pub(super) fn restore(
             .transpose()?;
         statements.push(insert_checkpoint_statement(&point, opening));
     }
-    capture.state.attachments(&mut files);
-    statements.extend(capture.state.restore(session, &mut ids)?);
+    capture.state.attachments(&mut files.required);
+    statements.extend(capture.state.restore(&mut ids)?);
     let files = attachments.restore(
         reader,
         &root.join("attachments"),
-        session,
         &mut ids,
         &files,
         activate,
@@ -748,30 +658,18 @@ fn remap(
 ) -> Result<(), TransferError> {
     for (key, value) in payload {
         match (key.as_str(), value) {
-            (
-                "artifactId"
-                | "diffArtifactId"
-                | "seedArtifactId"
-                | "planId"
-                | "childRunId"
-                | "restoredRunId"
-                | "replacedByQueueItemId",
-                Value::String(id),
-            ) => {
-                *id = ids.map(id.as_str());
-            }
             ("subagentId" | "parentSubagentId" | "providerSubagentId", Value::String(id)) => {
                 if let Some(mapped) = native.and_then(|native| native.native_reference(id)) {
                     *id = mapped.to_owned();
                 }
             }
-            ("providerChild" | "resolvedAgent" | "planMessage", Value::Object(nested)) => {
+            ("providerChild" | "resolvedAgent", Value::Object(nested)) => {
                 remap(nested, ids, native)?
             }
-            ("attachments" | "ancestry", Value::Array(entries)) => {
+            ("ancestry", Value::Array(entries)) => {
                 for value in entries {
                     if let Value::Object(nested) = value {
-                        if ids.copy && key == "ancestry" {
+                        if ids.copying() {
                             for field in ["agentId", "runId", "childHandle"] {
                                 if let Some(Value::String(id)) = nested.get_mut(field) {
                                     *id = ids.mapped.get(id).cloned().ok_or_else(changed)?;
@@ -795,32 +693,12 @@ impl Message {
         item: QueueItemId,
         at: &WireInstant,
         ids: &mut TransferIds,
-        files: &mut HashSet<ArtifactId>,
     ) -> Result<WriteStatement, TransferError> {
         let child = self.child.map(|child| ids.child(child)).transpose()?;
         if let QueueItemBody::Message(message) = &mut self.body {
-            message.workspace_id = None;
-            message.followup = None;
-            message.bridge_task = None;
-            message.agent_message = None;
-            message.skills = None;
-            message.skill_picks = None;
-            message.agent_picks.clear();
-            if let Some(attachments) = &mut message.attachments {
-                for id in &mut attachments.0 {
-                    files.insert(*id);
-                    *id = ids.artifact(*id)?;
-                }
-            }
+            clean_message(message);
         }
-        if let QueueItemBody::PlanMessage { plan_message, .. } = &mut self.body {
-            plan_message.plan_id =
-                PlanId::new(&ids.map(plan_message.plan_id)).map_err(|_| changed())?;
-            plan_message.seed_artifact_id = plan_message
-                .seed_artifact_id
-                .map(|id| ids.artifact(id))
-                .transpose()?;
-        }
+        ids.message(&mut self.body)?;
         let target = self.target.map(|id| ids.map(id));
         let sql = "INSERT INTO queue_items
                  (id,session_id,state,payload,position,created_at,updated_at,

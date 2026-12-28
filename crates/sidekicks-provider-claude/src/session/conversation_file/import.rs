@@ -52,10 +52,6 @@ pub(super) enum ResponseMatch {
 }
 
 impl ConversationReader for ClaudeDriver {
-    fn transfer(&self) -> &dyn sidekicks_provider::driver::import::transfer::ConversationTransfer {
-        self
-    }
-
     fn returned_history(&self) -> Option<&dyn ReturnedHistory> {
         Some(self)
     }

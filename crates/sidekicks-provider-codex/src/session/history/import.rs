@@ -63,10 +63,6 @@ struct RecordedTurn {
 }
 
 impl ConversationReader for CodexDriver {
-    fn transfer(&self) -> &dyn sidekicks_provider::driver::import::transfer::ConversationTransfer {
-        self
-    }
-
     fn read_terminal_page(
         &self,
         request: TerminalRead,

@@ -5,14 +5,13 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, Row};
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::methods::SessionTargetRequest;
 use sidekicks_contracts::session::transfer::{
     SessionTransferId, SessionTransferMode as Mode, SessionTransferPhase as Phase,
     SessionTransferPlan, SessionTransferProgress, SessionTransferStatus,
 };
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_ipc::registry::{HandlerContext, HandlerError};
+use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::data_folder::removal::RunFolderIdentity;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
@@ -21,6 +20,7 @@ use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, safe_int_column, text_column,
 };
 use sidekicks_store::database::writer::WriteError;
+use sidekicks_store::events::session::ownership::writable_statement;
 use sidekicks_store::events::session::read::SessionLogReadError;
 use sidekicks_workspace::working_folder::WorkingFolderReadError;
 use tokio::sync::watch;
@@ -52,7 +52,6 @@ pub(super) enum ReadError {
     History(#[from] SessionLogReadError),
 }
 
-#[derive(Clone)]
 pub(super) struct Operation {
     pub(super) plan: SessionTransferPlan,
     pub(super) destination: SessionId,
@@ -128,6 +127,22 @@ impl Operation {
                 self.reason.as_ref().map(|r| r.as_str().to_owned()).into(),
             ],
         ))
+    }
+
+    // Both direct and deferred admission compare the same source snapshot in
+    // the transaction that makes the capture exclusive.
+    pub(super) fn admission(&self) -> Vec<WriteStatement> {
+        let session = self.plan.session_id;
+        vec![
+            writable_statement(session),
+            statement(
+                "SELECT 1 WHERE (SELECT MAX(sequence) FROM session_events WHERE session_id=?)=?",
+                vec![
+                    session.to_string().into(),
+                    i64::from(self.plan.revision).into(),
+                ],
+            ),
+        ]
     }
 
     pub(super) fn advance(&self, next: Phase) -> WriteStatement {
@@ -329,14 +344,6 @@ impl SessionTransfers {
         };
         self.notify(SessionId::new(session).map_err(internal)?);
         Ok(())
-    }
-
-    pub(super) async fn read_status(
-        &self,
-        request: SessionTargetRequest,
-        _: HandlerContext,
-    ) -> Result<SessionTransferStatus, HandlerError> {
-        self.status(request.session_id).await
     }
 
     pub(super) async fn status(

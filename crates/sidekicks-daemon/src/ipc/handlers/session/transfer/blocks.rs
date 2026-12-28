@@ -49,9 +49,9 @@ pub(super) fn register(
                     let lock = Arc::clone(&service.operations);
                     let id = request.$($id).+;
                     async move {
-                        // Keep both holds until disk and SQLite finish, even on link loss.
+                        // Keep the operation until disk and SQLite finish, even on link loss.
                         lock.run_held(id, async move {
-                            let (root, _hold) = service.receive_blocks(&id, &context).await?;
+                            let root = service.receive_blocks(id, &context).await?;
                             $run(&service, root, request, context.cancellation).await
                         }, |_| {}).await.map_err(internal)?
                     }.boxed()

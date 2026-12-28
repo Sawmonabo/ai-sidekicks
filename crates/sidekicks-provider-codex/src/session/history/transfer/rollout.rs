@@ -9,20 +9,19 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest as _, Sha256};
-use sidekicks_platforms::file_facts_of;
 use sidekicks_provider::driver::import::transfer::{
-    MAX_NATIVE_BYTES, NativeFile, NativeHistory, PreparedHistory, visit_records,
+    MAX_NATIVE_BYTES, NativeCapture, NativeFile, NativeHistory, PreparedHistory, visit_records,
 };
 use sidekicks_std::file::clone_or_copy::CopyRoot;
 use uuid::Uuid;
 
 use super::references::References;
 use super::{Thread, invalid};
+use crate::auth_status::AccountScope;
 use crate::telemetry::rollouts::fallback::rollout_ids;
 
 const MAX_LINE: usize = 64 * 1024 * 1024;
 const MAX_SEGMENTS: usize = 128;
-type Scope = (Option<String>, Option<String>);
 
 #[derive(Deserialize, Serialize)]
 struct Line {
@@ -120,16 +119,17 @@ pub(super) fn capture(
     home: &Path,
     root: &Path,
     files: &[(Thread, PathBuf)],
-    scope: &Scope,
+    scope: &AccountScope,
 ) -> io::Result<()> {
     let mut catalog = None;
-    let mut checks = Vec::new();
+    let mut capture = NativeCapture::new(home);
     for (index, (thread, path)) in files.iter().enumerate() {
         let mut segments = Vec::new();
         let mut seen = HashSet::new();
         let mut end: Option<Cut> = None;
         let mut current = path.clone();
         let mut restricted = false;
+        let mut primary = None;
         loop {
             let (owner, rollout, compressed) = identity(home, &current)?;
             if end.map_or(thread.id != owner, |cut| cut.thread_id != rollout)
@@ -138,8 +138,7 @@ pub(super) fn capture(
             {
                 return Err(invalid());
             }
-            let input = NativeFile::open(home, &current)?;
-            checks.push((current.clone(), file_facts_of(input.reader())?));
+            let input = capture.open(&current)?;
             let mut segment = Segment {
                 input,
                 compressed,
@@ -166,6 +165,9 @@ pub(super) fn capture(
             if segment.start != first.ordinal {
                 return Err(invalid());
             }
+            if segments.is_empty() {
+                primary = Some((first, metadata(meta, thread)?));
+            }
             segments.push(segment);
             let Some(cut) = parent else {
                 break;
@@ -181,8 +183,7 @@ pub(super) fn capture(
                 .clone();
             end = Some(cut);
         }
-        let mut header = segments[0].header()?;
-        let mut meta = metadata(&header, thread)?;
+        let (mut header, mut meta) = primary.ok_or_else(invalid)?;
         let start = boundary(&meta)?;
         if let Some(start) = start {
             let mut retained = 1u64;
@@ -233,20 +234,14 @@ pub(super) fn capture(
             Ok(())
         })?;
     }
-    for (path, facts) in checks {
-        let input = NativeFile::open(home, &path)?;
-        if file_facts_of(input.reader())? != facts {
-            return Err(invalid());
-        }
-    }
-    Ok(())
+    capture.verify()
 }
 
 pub(super) fn prepare(
     root: &Path,
     files: &[Thread],
     ids: &[Uuid],
-    scope: &Scope,
+    scope: &AccountScope,
     prepared: &mut PreparedHistory,
 ) -> io::Result<()> {
     let working = prepared.target.working_folder()?;
@@ -284,15 +279,17 @@ pub(super) fn prepare(
                     {
                         return Err(invalid());
                     }
-                    let mut meta = metadata(&line, thread)?;
+                    let restricted = !raw["transfer_scope"].is_null();
+                    if restricted && raw["transfer_scope"] != scope_digest(scope)? {
+                        return Err(denied());
+                    }
+                    let mut meta = metadata(raw, thread)?;
                     start = boundary(&meta)?.unwrap_or(0);
-                    if !raw["transfer_scope"].is_null() {
-                        if raw["transfer_scope"] != scope_digest(scope)? {
-                            return Err(denied());
-                        }
+                    if restricted {
                         meta["account_scoped"] = json!(true);
-                        meta["creator_user_id"] = json!(scope.0);
-                        meta["creator_account_id"] = json!(scope.1);
+                        meta["creator_user_id"] = json!(scope.user);
+                        meta["creator_account_id"] = json!(scope.account);
+                        restricted_owner(&meta, scope)?;
                     }
                     meta["id"] = json!(id);
                     meta["session_id"] = json!(ids[0]);
@@ -327,7 +324,7 @@ pub(super) fn prepare(
 pub(super) fn check_owner(
     root: &Path,
     prepared: &PreparedHistory,
-    scope: &Scope,
+    scope: &AccountScope,
 ) -> io::Result<()> {
     for index in 0..prepared.replay.len() {
         let input = prepared.staged_file(root, index)?;
@@ -344,7 +341,7 @@ pub(super) fn check_owner(
     Ok(())
 }
 
-fn restricted_owner(meta: &Value, scope: &Scope) -> io::Result<bool> {
+fn restricted_owner(meta: &Value, scope: &AccountScope) -> io::Result<bool> {
     if meta["account_scoped"].is_null() || meta["account_scoped"] == false {
         return Ok(false);
     }
@@ -354,8 +351,8 @@ fn restricted_owner(meta: &Value, scope: &Scope) -> io::Result<bool> {
         return Err(denied());
     }
     for (key, expected) in [
-        ("creator_user_id", &scope.0),
-        ("creator_account_id", &scope.1),
+        ("creator_user_id", &scope.user),
+        ("creator_account_id", &scope.account),
     ] {
         if !meta[key].is_null()
             && meta[key]
@@ -369,12 +366,12 @@ fn restricted_owner(meta: &Value, scope: &Scope) -> io::Result<bool> {
     Ok(true)
 }
 
-fn scope_digest(scope: &Scope) -> io::Result<String> {
-    if scope.0.is_none() && scope.1.is_none() {
+fn scope_digest(scope: &AccountScope) -> io::Result<String> {
+    if scope.user.is_none() && scope.account.is_none() {
         return Err(denied());
     }
     Ok(base16ct::lower::encode_string(&Sha256::digest(
-        serde_json::to_vec(scope)?,
+        serde_json::to_vec(&(&scope.user, &scope.account))?,
     )))
 }
 
@@ -382,8 +379,7 @@ fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
 }
 
-fn metadata(header: &Line, thread: &Thread) -> io::Result<Value> {
-    let mut meta: Value = serde_json::from_str(header.payload.get())?;
+fn metadata(mut meta: Value, thread: &Thread) -> io::Result<Value> {
     let parent = meta
         .get("parent_thread_id")
         .filter(|value| !value.is_null());

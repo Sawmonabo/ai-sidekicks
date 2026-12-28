@@ -78,6 +78,14 @@ pub fn local_owner_sql(session: &str) -> String {
     )
 }
 
+/// A retained prefix can be extended only if this computer previously moved it away.
+/// Fails if the recorded owner cannot be read.
+pub fn forwarded(connection: &Connection, session: SessionId) -> rusqlite::Result<bool> {
+    let sql = format!("SELECT {}", local_owner_sql("?1"));
+    let local: bool = connection.query_row(&sql, [session.text().as_str()], |row| row.get(0))?;
+    Ok(!local)
+}
+
 impl From<WriteError> for EventAppendError {
     fn from(error: WriteError) -> Self {
         match error {

@@ -852,6 +852,15 @@ fn not_signed_in() -> HandlerError {
     DomainError::new("Sign in on this computer", RefusalCode::AccountNotSignedIn).into()
 }
 
+/// An unverified or no longer authorized machine may not use this connection.
+pub(crate) fn machine_denied() -> HandlerError {
+    DomainError::new(
+        "No access to this computer",
+        RefusalCode::MachinePermissionDenied,
+    )
+    .into()
+}
+
 fn is_off(error: &HandlerError) -> bool {
     matches!(
         error,

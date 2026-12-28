@@ -9,9 +9,11 @@ use std::sync::Arc;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
+use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSummary;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::artifacts::manifest::ArtifactManifest;
 use sidekicks_contracts::artifacts::operations::ArtifactPictureSize;
+use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::plan::PlanId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::events::SessionCreatedParent;
@@ -33,9 +35,10 @@ use sidekicks_workspace::working_folder::{SessionWorkingFolder, read_working_fol
 use self::state::SessionStateCapture;
 use super::SessionCreateError;
 use super::fork::{ForkError, SessionForks};
+use crate::queue_store::QueueItemBody;
 use crate::run::conversation_anchors::ConversationRuns;
 use crate::run::stored_leg::read_lead_binding_on;
-use crate::service::read_session_record_and_permission;
+use crate::service::read_session_record;
 
 mod destination;
 mod files;
@@ -114,40 +117,107 @@ pub struct TransferFiles {
 }
 
 /// The content store selects only files named by this session's history and drafts.
-pub trait TransferAttachments: Clone + Send + Sync + 'static {
+pub trait TransferAttachments: Send + Sync + 'static {
+    /// Give the local fork its own references to the selected immutable payloads.
+    fn inherit(
+        &self,
+        reader: &Connection,
+        ids: &mut TransferIds,
+        files: &AttachmentSelection,
+    ) -> Result<Vec<WriteStatement>, TransferError>;
     /// Copy selected originals and previews into the private operation directory.
     fn capture(
         &self,
         reader: &Connection,
         root: &Path,
         session: SessionId,
-        ids: &HashSet<ArtifactId>,
+        files: &AttachmentSelection,
     ) -> Result<Vec<PathBuf>, TransferError>;
     /// Verify the selected files. Only activation may publish them in the local store.
     fn restore(
         &self,
         reader: &Connection,
         root: &Path,
-        session: SessionId,
         ids: &mut TransferIds,
-        files: &HashSet<ArtifactId>,
+        files: &AttachmentSelection,
         activate: bool,
     ) -> Result<TransferFiles, TransferError>;
     /// Reuse the artifact owner's plan fold for historical proposals and decisions.
     fn plans(&self, session: SessionId) -> Box<dyn SessionProjectionFold>;
 }
 
+/// A covered picture can leave a historical publication after its original bytes are
+/// withdrawn. A stored file on a message, plan or draft must always be present.
+#[derive(Default)]
+pub struct AttachmentSelection {
+    /// Files required to read the conversation.
+    pub required: HashSet<ArtifactId>,
+    /// Other publications, restricted to the session's surviving manifests.
+    pub published: HashSet<ArtifactId>,
+}
+
+impl AttachmentSelection {
+    pub(super) fn include(&mut self, event: &SessionEvent) {
+        match event {
+            SessionEvent::UserMessageSent(sent) => {
+                for item in &sent.attachments {
+                    if let MessageAttachmentSummary::Stored(file) = item {
+                        self.required.insert(file.artifact_id);
+                    }
+                }
+                if let Some(plan) = &sent.plan_message {
+                    self.required.extend(plan.seed_artifact_id);
+                }
+            }
+            SessionEvent::PlanProposed(row) => {
+                self.required.insert(row.artifact_id);
+            }
+            SessionEvent::ArtifactPublished(row) if row.workflow_run_id.is_none() => {
+                self.published.extend(row.artifact_id);
+                self.published.extend(row.diff_artifact_id);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Destination identities shared by history, drafts, plans and their artifact records.
 pub struct TransferIds {
-    copy: bool,
-    mapped: std::collections::HashMap<String, String>,
+    /// The session allowed to supply records for this operation.
+    pub source: SessionId,
+    /// The session to receive them. A move retains the source identity.
+    pub destination: SessionId,
+    pub(super) mapped: std::collections::HashMap<String, String>,
 }
 
 impl TransferIds {
+    pub(super) fn message(&mut self, body: &mut QueueItemBody) -> Result<(), TransferError> {
+        if let QueueItemBody::Message(message) = body
+            && let Some(attachments) = &mut message.attachments
+        {
+            for id in &mut attachments.0 {
+                *id = self.artifact(*id)?;
+            }
+        }
+        if let QueueItemBody::PlanMessage { plan_message, .. } = body {
+            plan_message.plan_id =
+                PlanId::new(&self.map(plan_message.plan_id)).map_err(|_| changed())?;
+            plan_message.seed_artifact_id = plan_message
+                .seed_artifact_id
+                .map(|id| self.artifact(id))
+                .transpose()?;
+        }
+        Ok(())
+    }
+
+    fn copying(&self) -> bool {
+        self.source != self.destination
+    }
+
     /// An independent copy always maps the same original id to the same fresh id.
     pub fn map(&mut self, id: impl ToString) -> String {
         let id = id.to_string();
-        if !self.copy {
+        if !self.copying() {
             return id;
         }
         self.mapped
@@ -163,7 +233,6 @@ struct Capture {
     plan: SessionTransferPlan,
     destination: SessionId,
     shape: SessionShape,
-    parent: Option<SessionCreatedParent>,
     lead: AgentSubscribeEntry,
     run: Option<RunId>,
     state: SessionStateCapture,
@@ -173,14 +242,9 @@ struct Capture {
 }
 
 struct Source {
-    shape: SessionShape,
-    parent: Option<SessionCreatedParent>,
-    lead: AgentSubscribeEntry,
-    run: Option<RunId>,
+    capture: Capture,
     folder: SessionWorkingFolder,
     native: Option<NativeSource>,
-    state: SessionStateCapture,
-    history: history::Inventory,
     files: Vec<PathBuf>,
 }
 
@@ -191,13 +255,14 @@ impl SessionForks {
         root: &Path,
         plan: &SessionTransferPlan,
         destination: SessionId,
-        attachments: &impl TransferAttachments,
     ) -> Result<Vec<PathBuf>, TransferError> {
-        check_identity(plan, destination)?;
+        if !plan.matches_destination(destination) {
+            return Err(changed());
+        }
         let staged = root.to_owned();
         let selected = plan.clone();
         let damaged = Arc::clone(&self.read_damaged_from_sequence);
-        let store = (*attachments).clone();
+        let store = Arc::clone(&self.attachments);
         let source = self
             .creation
             .reads
@@ -206,7 +271,7 @@ impl SessionForks {
                 let session = selected.session_id;
                 let events = SessionEventReads::new(&snapshot, &*damaged);
                 let head = i64::from(selected.revision);
-                let (record, _) = read_session_record_and_permission(&snapshot, &session)?
+                let record = read_session_record(&snapshot, &session)?
                     .ok_or(TransferError::Refused("Session unavailable"))?;
                 if record.state != SessionState::Active
                     || record.workflow_definition_id.is_some()
@@ -246,7 +311,7 @@ impl SessionForks {
                     .transpose()?;
                 let folder = read_working_folder(&snapshot, &session).map_err(ForkError::from)?;
                 let state = SessionStateCapture::read(&snapshot, session)?;
-                let (mut lead, history, mut ids) =
+                let (mut lead, mut history, mut ids) =
                     history::capture(&snapshot, &*damaged, &selected, &staged, owners.as_ref())?;
                 if lead.agent_id != leg.lead.agent_id || (native.is_none() && history.has_messages)
                 {
@@ -256,8 +321,8 @@ impl SessionForks {
                 }
                 lead.binding = leg.lead.binding;
                 lead.binding.provider_account_id = None;
-                state.attachments(&mut ids);
-                let parent = if selected.mode == SessionTransferMode::Copy {
+                state.attachments(&mut ids.required);
+                if selected.mode == SessionTransferMode::Copy {
                     let title = snapshot.query_row(
                         &format!(
                             "SELECT {} FROM sessions WHERE id=?",
@@ -269,54 +334,45 @@ impl SessionForks {
                     let anchor_cursor =
                         sidekicks_contracts::session::event_cursor::encode_event_cursor(head)
                             .map_err(|_| changed())?;
-                    Some(SessionCreatedParent {
+                    history.parent = Some(SessionCreatedParent {
                         session_id: session,
                         title,
                         anchor_cursor,
-                    })
-                } else {
-                    history.parent.clone()
-                };
+                    });
+                }
                 let files = store.capture(&snapshot, &staged.join("attachments"), session, &ids)?;
                 Ok(Source {
-                    shape: record.shape,
-                    parent,
-                    lead,
-                    run,
+                    capture: Capture {
+                        plan: selected,
+                        destination,
+                        shape: record.shape,
+                        lead,
+                        run,
+                        state,
+                        history,
+                        native: None,
+                        workspace: None,
+                    },
                     folder,
                     native,
-                    state,
-                    history,
                     files,
                 })
             })
             .await?;
         let mut files = source.files;
+        let mut capture = source.capture;
         files.push(root.join("history"));
         let (working_files, workspace) = self.capture_workspace(root, plan, &source.folder).await?;
+        capture.workspace = workspace;
         files.extend(working_files);
-        let native = if let Some(source) = source.native {
+        if let Some(source) = source.native {
             let driver = self.creation.providers.lookup(&plan.provider)?;
             let reader = driver.conversation_reader().ok_or_else(no_store)?;
             let directory = files::private_folder(root.join("native")).await?;
-            let history = reader.transfer().capture(source, directory.clone()).await?;
+            let history = reader.capture(source, directory.clone()).await?;
             files.extend(history.files(&directory));
-            Some(history)
-        } else {
-            None
-        };
-        let capture = Capture {
-            plan: plan.clone(),
-            destination,
-            shape: source.shape,
-            parent: source.parent,
-            lead: source.lead,
-            run: source.run,
-            state: source.state,
-            history: source.history,
-            native,
-            workspace,
-        };
+            capture.native = Some(history);
+        }
         let path = root.join("session");
         let output = path.clone();
         tokio::task::spawn_blocking(move || files::write(&output, &capture))
@@ -349,7 +405,7 @@ impl SessionForks {
                 )?;
                 if head != Some(i64::from(plan.revision))
                     || capture.state != SessionStateCapture::read(&snapshot, session)?
-                    || serde_json::to_vec(&capture.plan)? != serde_json::to_vec(&plan)?
+                    || capture.plan != plan
                 {
                     return Err(changed());
                 }
@@ -369,10 +425,8 @@ impl SessionForks {
         root: &Path,
         plan: &SessionTransferPlan,
         destination: SessionId,
-        attachments: &impl TransferAttachments,
     ) -> Result<(), TransferError> {
-        self.install_transfer(root, plan, destination, attachments, None)
-            .await
+        self.install_transfer(root, plan, destination, None).await
     }
 
     /// Append the history, native binding, workspace and durable receipt in one transaction.
@@ -381,25 +435,14 @@ impl SessionForks {
         root: &Path,
         plan: &SessionTransferPlan,
         destination: SessionId,
-        attachments: &impl TransferAttachments,
         receipt: Vec<WriteStatement>,
     ) -> Result<(), TransferError> {
         if receipt.is_empty() {
             return Err(changed());
         }
-        self.install_transfer(root, plan, destination, attachments, Some(receipt))
+        self.install_transfer(root, plan, destination, Some(receipt))
             .await
     }
-}
-
-fn check_identity(plan: &SessionTransferPlan, destination: SessionId) -> Result<(), TransferError> {
-    if (plan.mode == SessionTransferMode::Move) != (plan.session_id == destination)
-        || plan.project_id.is_some() != plan.repo_mount_id.is_some()
-        || (plan.project_id.is_none() && plan.files.is_some())
-    {
-        return Err(changed());
-    }
-    Ok(())
 }
 
 fn no_store() -> TransferError {

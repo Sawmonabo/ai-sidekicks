@@ -7,7 +7,6 @@ use std::sync::LazyLock;
 
 use rusqlite::{Connection, named_params};
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{
     SessionShape, SessionState, UNTITLED_CHAT_NAME, UNTITLED_PROJECT_NAME,
@@ -23,6 +22,7 @@ use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::statement::{StatementResult, WriteStatement, json_list_value};
 use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_store::database::writer::{CommitHook, DatabaseWriter, WriteError};
+use sidekicks_store::events::log_service::SessionAppendRefusal;
 use sidekicks_store::events::session::ownership::writable_statement;
 use sidekicks_workspace::project::records::session_project_sql;
 
@@ -194,57 +194,54 @@ impl From<SessionWriteError> for HandlerError {
     }
 }
 
-// Where `write_while_session_exists` puts the session's check, the position a write refused for
-// a session with no row names.
-const SESSION_CHECK_STATEMENT_INDEX: usize = 0;
-
-/// Where [`write_while_session_exists`] puts the change, the position a write refused by the
-/// change's own row count names.
+/// Index in a writer refusal for the first change after the existence and ownership guards.
 pub const SESSION_CHANGE_STATEMENT_INDEX: usize = 2;
 
-/// Writes `change` only while `session_id` has a directory row, the check at the write's start and
-/// the change at [`SESSION_CHANGE_STATEMENT_INDEX`] in one write, so a purge cannot land between
-/// them, and returns what `change` did. Fails with [`SessionWriteError::Refused`]
-/// (`session.notFound`) for a session with no row, and with [`SessionWriteError::Write`] when the
-/// write is not kept, a refusal of the change at [`SESSION_CHANGE_STATEMENT_INDEX`] among it.
+/// Writes one change while the session exists and is writable. Fails as [`write_session_changes`].
 pub async fn write_while_session_exists(
     writer: &DatabaseWriter,
     session_id: &SessionId,
     change: WriteStatement,
 ) -> Result<StatementResult, SessionWriteError> {
-    write_session_change(writer, session_id, change, None).await
+    Ok(write_session_changes(writer, session_id, [change], None)
+        .await?
+        .pop()
+        .expect("one result for the single change"))
 }
 
-/// Checks the session and writes as [`write_while_session_exists`] does. The optional hook
-/// runs on commit even if the caller has stopped waiting. Returns the same write errors.
-pub(crate) async fn write_session_change(
+/// Commits the changes together and returns only their results. The optional hook runs on
+/// commit even after the caller disconnects. A missing or frozen session returns a refusal.
+/// Other write errors retain the guard offset [`SESSION_CHANGE_STATEMENT_INDEX`].
+pub async fn write_session_changes(
     writer: &DatabaseWriter,
     session_id: &SessionId,
-    change: WriteStatement,
+    changes: impl IntoIterator<Item = WriteStatement>,
     on_commit: Option<CommitHook>,
-) -> Result<StatementResult, SessionWriteError> {
-    let statements = vec![
+) -> Result<Vec<StatementResult>, SessionWriteError> {
+    let statements = [
         session_exists_statement(session_id),
         writable_statement(*session_id),
-        change,
-    ];
+    ]
+    .into_iter()
+    .chain(changes)
+    .collect();
     let result = match on_commit {
         Some(hook) => writer.write_then(statements, hook).await,
         None => writer.write(statements).await,
     };
     match result {
-        Ok(mut results) => Ok(results.swap_remove(SESSION_CHANGE_STATEMENT_INDEX)),
+        Ok(mut results) => {
+            results.drain(..SESSION_CHANGE_STATEMENT_INDEX);
+            Ok(results)
+        }
         Err(WriteError::Refused {
-            statement_index: SESSION_CHECK_STATEMENT_INDEX,
-            ..
+            statement_index: 0, ..
         }) => Err(session_not_found(session_id).into()),
         Err(WriteError::Refused {
             statement_index: 1, ..
-        }) => Err(DomainError::new(
-            sidekicks_store::events::session::ownership::READ_ONLY,
-            RefusalCode::SessionChangeRefused,
-        )
-        .into()),
+        }) => Err(SessionWriteError::Refused(
+            SessionAppendRefusal::ReadOnly.into(),
+        )),
         Err(error) => Err(error.into()),
     }
 }
