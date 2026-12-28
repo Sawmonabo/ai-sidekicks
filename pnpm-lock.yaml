@@ -6,9 +6,30 @@ settings:
 
 catalogs:
   default:
+    '@hpke/core':
+      specifier: 1.10.1
+      version: 1.10.1
+    '@hpke/hybridkem-x-wing':
+      specifier: 0.7.1
+      version: 0.7.1
+    '@noble/ciphers':
+      specifier: 2.4.0
+      version: 2.4.0
+    '@noble/curves':
+      specifier: 2.4.0
+      version: 2.4.0
     '@simplewebauthn/server':
       specifier: 14.0.3
       version: 14.0.3
+    eventsource-parser:
+      specifier: 3.1.1
+      version: 3.1.1
+    qrcode.react:
+      specifier: 4.2.0
+      version: 4.2.0
+    vite:
+      specifier: 8.3.1
+      version: 8.3.1
     zod:
       specifier: 4.6.5
       version: 4.6.5
@@ -92,6 +113,9 @@ importers:
       eslint-plugin-check-file:
         specifier: 3.3.2
         version: 3.3.2(eslint@10.11.0(jiti@2.7.0))
+      eslint-plugin-perfectionist:
+        specifier: 5.12.1
+        version: 5.12.1(@typescript/typescript6@6.0.2)(eslint@10.11.0(jiti@2.7.0))
       knip:
         specifier: 6.39.0
         version: 6.39.0
@@ -141,6 +165,9 @@ importers:
         specifier: 7.8.6
         version: 7.8.6
     devDependencies:
+      '@ai-sidekicks/channel':
+        specifier: workspace:*
+        version: link:../../crates/sidekicks-client/js
       '@ai-sidekicks/compression':
         specifier: workspace:*
         version: link:../../crates/sidekicks-compression/js
@@ -150,6 +177,9 @@ importers:
       '@ai-sidekicks/search-ranking':
         specifier: workspace:*
         version: link:../../crates/sidekicks-search/js
+      '@ai-sidekicks/worker':
+        specifier: workspace:*
+        version: link:../../crates/sidekicks-control-plane/js
       '@base-ui/react':
         specifier: 1.8.0
         version: 1.8.0(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
@@ -165,6 +195,12 @@ importers:
       '@floating-ui/utils':
         specifier: 0.2.12
         version: 0.2.12
+      '@hpke/core':
+        specifier: 'catalog:'
+        version: 1.10.1
+      '@hpke/hybridkem-x-wing':
+        specifier: 'catalog:'
+        version: 0.7.1
       '@ibm/plex-mono-variable':
         specifier: 1.0.0
         version: 1.0.0
@@ -177,6 +213,9 @@ importers:
       '@mermanjs/web-render':
         specifier: 0.8.0
         version: 0.8.0
+      '@noble/curves':
+        specifier: 'catalog:'
+        version: 2.4.0
       '@svgr/core':
         specifier: 8.1.0
         version: 8.1.0(typescript@7.0.2)
@@ -267,9 +306,9 @@ importers:
       electron-vite:
         specifier: 6.0.0-beta.5
         version: 6.0.0-beta.5(vite@8.3.1(@types/node@26.6.3)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.105.1)(yaml@2.9.1))
-      eslint-plugin-perfectionist:
-        specifier: 5.12.1
-        version: 5.12.1(eslint@10.11.0(jiti@2.7.0))(typescript@7.0.2)
+      eventsource-parser:
+        specifier: 'catalog:'
+        version: 3.1.1
       happy-dom:
         specifier: ~20.11.15
         version: 20.11.15
@@ -327,6 +366,9 @@ importers:
       pngjs:
         specifier: 7.0.0
         version: 7.0.0
+      qrcode.react:
+        specifier: 'catalog:'
+        version: 4.2.0(react@19.3.0)
       react:
         specifier: ^19.3.0
         version: 19.3.0
@@ -354,6 +396,9 @@ importers:
       unplugin-icons:
         specifier: 24.0.0
         version: 24.0.0(@svgr/core@8.1.0(typescript@7.0.2))(esbuild@0.28.2)(rolldown@1.2.12)(rollup@4.64.2)(vite@8.3.1(@types/node@26.6.3)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.105.1)(yaml@2.9.1))
+      vite:
+        specifier: 'catalog:'
+        version: 8.3.1(@types/node@26.6.3)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.105.1)(yaml@2.9.1)
       vitest:
         specifier: catalog:testing
         version: 4.1.11(@types/node@26.6.3)(@vitest/browser-playwright@4.1.11)(@vitest/coverage-v8@4.1.11)(happy-dom@20.11.15)(vite@8.3.1(@types/node@26.6.3)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.105.1)(yaml@2.9.1))
@@ -375,6 +420,15 @@ importers:
       vitest:
         specifier: catalog:testing
         version: 4.1.11(@types/node@26.6.3)(@vitest/browser-playwright@4.1.11)(@vitest/coverage-v8@4.1.11)(happy-dom@20.11.15)(vite@8.3.1(@types/node@26.6.3)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.105.1)(yaml@2.9.1))
+
+  crates/sidekicks-client/js:
+    dependencies:
+      '@ai-sidekicks/contracts':
+        specifier: workspace:*
+        version: link:../../sidekicks-contracts/js
+      '@noble/ciphers':
+        specifier: 'catalog:'
+        version: 2.4.0
 
   crates/sidekicks-compression/js: {}
 
@@ -1229,6 +1283,18 @@ packages:
     peerDependencies:
       hono: ^4 || ^5.0.0-0
 
+  '@hpke/common@1.13.0':
+    resolution: {integrity: sha512-PqaJR89RWJQmt/WOGuBLrcrtXtEMbWu91XIbxDjKDTDgKvqvhlxOzQ9BAf9a0Q+yqqbTtQ0pK6KUyVi2WMehbA==}
+    engines: {node: '>=16.0.0'}
+
+  '@hpke/core@1.10.1':
+    resolution: {integrity: sha512-VZOk0rHC4vPsbW/fIRz7Q2IviSl0+9dRhP9yi/PmkKVKjj4vZDs1ufkN47twBFLZmiw37YFtTqBrxKAI7dlOrg==}
+    engines: {node: '>=16.0.0'}
+
+  '@hpke/hybridkem-x-wing@0.7.1':
+    resolution: {integrity: sha512-8BdZnfIagg8MFuShruSbVuj7/ujg63eNaRx/EE8dJzMg1keh2Vm8BPAigEu5Zzskgu9zv001yHYdV7PK8K0+aA==}
+    engines: {node: '>=16.0.0'}
+
   '@humanfs/core@0.19.2':
     resolution: {integrity: sha512-UhXNm+CFMWcbChXywFwkmhqjs3PRCmcSa/hfBgLIb7oQ5HNb1wS0icWsGtSAUNgefHeI+eBrA8I1fxmbHsGdvA==}
     engines: {node: '>=18.18.0'}
@@ -1606,14 +1672,14 @@ packages:
     cpu: [x64]
     os: [freebsd]
 
-  '@koromix/koffi-linux-arm@3.5.1':
-    resolution: {integrity: sha512-SWR3bbOt22u3+kPrxIo7i6bbt4viYKorr6IiXHXQ2CDsM74PB1ANby91e3RqKdriH4QW5dV4uxOaU45zOTxfQw==}
-    cpu: [arm]
-    os: [linux]
-
   '@koromix/koffi-linux-arm64@3.5.1':
     resolution: {integrity: sha512-8vw6pFLGK4qkdY5q4NiWPOFKs0sNTREkxdyi41EpCSusGEEPmCIdJ5bbGxviY4ccoE2+P5VHqFZbl+y6hqkQWA==}
     cpu: [arm64]
+    os: [linux]
+
+  '@koromix/koffi-linux-arm@3.5.1':
+    resolution: {integrity: sha512-SWR3bbOt22u3+kPrxIo7i6bbt4viYKorr6IiXHXQ2CDsM74PB1ANby91e3RqKdriH4QW5dV4uxOaU45zOTxfQw==}
+    cpu: [arm]
     os: [linux]
 
   '@koromix/koffi-linux-ia32@3.5.1':
@@ -2084,6 +2150,10 @@ packages:
   '@napi-rs/wasm-tools@1.1.2':
     resolution: {integrity: sha512-VM6AVh5aYrUZtadC/ozmyx6lr1mE5RKqBXSrF6HkTrft9wFhHKD8hcKJ9v7QeA0H0QX5Og/7L21hILAICqFLww==}
     engines: {node: '>= 12.22.0'}
+
+  '@noble/ciphers@2.4.0':
+    resolution: {integrity: sha512-AnjFn0Jv92laAkvMrghlFZq4qQCIN/4DxFV/eooqtC2YTjB7kBeLMS2T9KJX4Dn+ZVXLOwK0lSgqDtx9gvxtiw==}
+    engines: {node: '>= 20.19.0'}
 
   '@noble/curves@2.4.0':
     resolution: {integrity: sha512-P4/62zrgfH33CneE3Dn4WhJVA22YUU0eR51wKIan4NVRvwsA0YnPTwWGpNbpuacSujmSFLvyzpyuR30+fbq2Ew==}
@@ -5532,6 +5602,10 @@ packages:
     resolution: {integrity: sha512-FP+p8RB8OWpF3YZBCrP5gtADmtXApB5AMLn+vdyA+PyxCjrCs00mjyUozssO33cwDeT3wNGdLxJ5M//YqtHAJw==}
     hasBin: true
 
+  mlkem@2.7.2:
+    resolution: {integrity: sha512-oXYAlmmosZ2bfe75Hb8zr3Egr3KDH5i0dq3Tlx8bqGwvh4BpGxN1GUFc3zmpl/X+vk4QOh89xmpHbhFrQ+nI3g==}
+    engines: {node: '>=16.0.0'}
+
   mlly@1.8.2:
     resolution: {integrity: sha512-d+ObxMQFmbt10sretNDytwt85VrbkhhUA/JBGm1MPaWJ65Cl4wOgLaB1NYvJSZ0Ef03MMEU/0xpPMXUIQ29UfA==}
 
@@ -5968,6 +6042,11 @@ packages:
   qified@0.10.1:
     resolution: {integrity: sha512-+Owyggi9IxT1ePKGafcI87ubSmxol6smwJ+RAHDQlx9+9cPwFWDiKFFCPuWhr9ignlGpZ9vDQLw67N4dcTVFEA==}
     engines: {node: '>=20'}
+
+  qrcode.react@4.2.0:
+    resolution: {integrity: sha512-QpgqWi8rD9DsS9EP3z7BT+5lY5SFhsqGjpgW5DY/i3mK4M9DTBNz3ErMi8BWYEfI3L0d8GIbGmcdFAS1uIRGjA==}
+    peerDependencies:
+      react: ^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0
 
   qs@6.15.1:
     resolution: {integrity: sha512-6YHEFRL9mfgcAvql/XhwTvf5jKcOiiupt2FiJxHkiX1z4j7WL8J/jRHYLluORvc1XxB5rV20KoeK00gVJamspg==}
@@ -7932,6 +8011,17 @@ snapshots:
     dependencies:
       hono: 4.13.27
 
+  '@hpke/common@1.13.0': {}
+
+  '@hpke/core@1.10.1':
+    dependencies:
+      '@hpke/common': 1.13.0
+
+  '@hpke/hybridkem-x-wing@0.7.1':
+    dependencies:
+      '@hpke/common': 1.13.0
+      mlkem: 2.7.2
+
   '@humanfs/core@0.19.2':
     dependencies:
       '@humanfs/types': 0.15.0
@@ -8267,10 +8357,10 @@ snapshots:
   '@koromix/koffi-freebsd-x64@3.5.1':
     optional: true
 
-  '@koromix/koffi-linux-arm@3.5.1':
+  '@koromix/koffi-linux-arm64@3.5.1':
     optional: true
 
-  '@koromix/koffi-linux-arm64@3.5.1':
+  '@koromix/koffi-linux-arm@3.5.1':
     optional: true
 
   '@koromix/koffi-linux-ia32@3.5.1':
@@ -8739,6 +8829,8 @@ snapshots:
       '@napi-rs/wasm-tools-win32-arm64-msvc': 1.1.2
       '@napi-rs/wasm-tools-win32-ia32-msvc': 1.1.2
       '@napi-rs/wasm-tools-win32-x64-msvc': 1.1.2
+
+  '@noble/ciphers@2.4.0': {}
 
   '@noble/curves@2.4.0':
     dependencies:
@@ -9682,15 +9774,6 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@typescript-eslint/project-service@8.71.0(typescript@7.0.2)':
-    dependencies:
-      '@typescript-eslint/tsconfig-utils': 8.71.0(typescript@7.0.2)
-      '@typescript-eslint/types': 8.71.0
-      debug: 4.4.3
-      typescript: 7.0.2
-    transitivePeerDependencies:
-      - supports-color
-
   '@typescript-eslint/scope-manager@8.71.0':
     dependencies:
       '@typescript-eslint/types': 8.71.0
@@ -9699,10 +9782,6 @@ snapshots:
   '@typescript-eslint/tsconfig-utils@8.71.0(@typescript/typescript6@6.0.2)':
     dependencies:
       typescript: '@typescript/typescript6@6.0.2'
-
-  '@typescript-eslint/tsconfig-utils@8.71.0(typescript@7.0.2)':
-    dependencies:
-      typescript: 7.0.2
 
   '@typescript-eslint/type-utils@8.71.0(@typescript/typescript6@6.0.2)(eslint@10.11.0(jiti@2.7.0))':
     dependencies:
@@ -9733,21 +9812,6 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@typescript-eslint/typescript-estree@8.71.0(typescript@7.0.2)':
-    dependencies:
-      '@typescript-eslint/project-service': 8.71.0(typescript@7.0.2)
-      '@typescript-eslint/tsconfig-utils': 8.71.0(typescript@7.0.2)
-      '@typescript-eslint/types': 8.71.0
-      '@typescript-eslint/visitor-keys': 8.71.0
-      debug: 4.4.3
-      minimatch: 10.2.6
-      semver: 7.8.5
-      tinyglobby: 0.2.17
-      ts-api-utils: 2.5.0(typescript@7.0.2)
-      typescript: 7.0.2
-    transitivePeerDependencies:
-      - supports-color
-
   '@typescript-eslint/utils@8.71.0(@typescript/typescript6@6.0.2)(eslint@10.11.0(jiti@2.7.0))':
     dependencies:
       '@eslint-community/eslint-utils': 4.10.1(eslint@10.11.0(jiti@2.7.0))
@@ -9756,17 +9820,6 @@ snapshots:
       '@typescript-eslint/typescript-estree': 8.71.0(@typescript/typescript6@6.0.2)
       eslint: 10.11.0(jiti@2.7.0)
       typescript: '@typescript/typescript6@6.0.2'
-    transitivePeerDependencies:
-      - supports-color
-
-  '@typescript-eslint/utils@8.71.0(eslint@10.11.0(jiti@2.7.0))(typescript@7.0.2)':
-    dependencies:
-      '@eslint-community/eslint-utils': 4.10.1(eslint@10.11.0(jiti@2.7.0))
-      '@typescript-eslint/scope-manager': 8.71.0
-      '@typescript-eslint/types': 8.71.0
-      '@typescript-eslint/typescript-estree': 8.71.0(typescript@7.0.2)
-      eslint: 10.11.0(jiti@2.7.0)
-      typescript: 7.0.2
     transitivePeerDependencies:
       - supports-color
 
@@ -11037,10 +11090,10 @@ snapshots:
       is-glob: 4.0.3
       micromatch: 4.0.8
 
-  eslint-plugin-perfectionist@5.12.1(eslint@10.11.0(jiti@2.7.0))(typescript@7.0.2):
+  eslint-plugin-perfectionist@5.12.1(@typescript/typescript6@6.0.2)(eslint@10.11.0(jiti@2.7.0)):
     dependencies:
       '@typescript-eslint/types': 8.71.0
-      '@typescript-eslint/utils': 8.71.0(eslint@10.11.0(jiti@2.7.0))(typescript@7.0.2)
+      '@typescript-eslint/utils': 8.71.0(@typescript/typescript6@6.0.2)(eslint@10.11.0(jiti@2.7.0))
       natural-orderby: 5.0.0
     optionalDependencies:
       eslint: 10.11.0(jiti@2.7.0)
@@ -12522,6 +12575,8 @@ snapshots:
     dependencies:
       minimist: 1.2.8
 
+  mlkem@2.7.2: {}
+
   mlly@1.8.2:
     dependencies:
       acorn: 8.18.0
@@ -13004,6 +13059,10 @@ snapshots:
   qified@0.10.1:
     dependencies:
       hookified: 2.2.0
+
+  qrcode.react@4.2.0(react@19.3.0):
+    dependencies:
+      react: 19.3.0
 
   qs@6.15.1:
     dependencies:
@@ -13707,10 +13766,6 @@ snapshots:
   ts-api-utils@2.5.0(@typescript/typescript6@6.0.2):
     dependencies:
       typescript: '@typescript/typescript6@6.0.2'
-
-  ts-api-utils@2.5.0(typescript@7.0.2):
-    dependencies:
-      typescript: 7.0.2
 
   tsconfig-paths-webpack-plugin@4.2.0:
     dependencies:

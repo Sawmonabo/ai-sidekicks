@@ -104,7 +104,6 @@
     "electron": "44.7.0",
     "electron-builder": "26.17.0",
     "electron-vite": "6.0.0-beta.5",
-    "eslint-plugin-perfectionist": "5.12.1",
     "eventsource-parser": "catalog:",
     "happy-dom": "~20.11.15",
     "hast-util-from-dom": "5.0.1",
