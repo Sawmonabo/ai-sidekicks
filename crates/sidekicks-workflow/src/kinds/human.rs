@@ -33,7 +33,7 @@ pub(super) fn wait_kinds() -> [NodeKind; 3] {
                 "check", "Question",
             ),
             Question::Form => (
-                FORM_KIND, "Ask for a form", "Wait for the completed form.", "list", "Prompt",
+                FORM_KIND, "Ask for a form", "Wait for the completed form.", "list", "Title",
             ),
             Question::Reply => (
                 CHAT_REPLY_KIND, "Wait for a chat reply", "Ask a question in the session.",
@@ -52,12 +52,12 @@ pub(super) fn wait_kinds() -> [NodeKind; 3] {
                 "options": options, "default": WorkflowApprovalPurpose::default()
             }));
         }
-        params.push(super::timeout_param());
         if matches!(question, Question::Form) {
             params.push(json!({
                 "id": "inputSchema", "label": "Fields", "type": "json", "required": true
             }));
         }
+        params.push(super::timeout_param());
         let outputs = if matches!(question, Question::Approval) {
             json!([
                 { "id": "outputs/main/0", "type": "main", "label": "approved" },
