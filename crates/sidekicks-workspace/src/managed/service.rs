@@ -314,7 +314,13 @@ impl ManagedWorkspaceService {
             return Err(TransferError::Changed);
         }
         // Folder names use the same UUID representation as the managed watch.
-        let name = SessionId::new(mount.text().as_str()).map_err(|_| TransferError::Invalid)?;
+        let name = SessionId::new(mount.text().as_str()).map_err(|error| {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "the receiving mount id cannot name a chat folder"
+            );
+            TransferError::Invalid
+        })?;
         let path = self
             .workspace_path(name, place)
             .await
@@ -330,7 +336,15 @@ impl ManagedWorkspaceService {
             .await
             .map_err(|error| match error {
                 RepoMountServiceError::Refused(_) => TransferError::Conflict,
-                other => TransferError::File(io::Error::other(other)),
+                other @ (RepoMountServiceError::Read(_)
+                | RepoMountServiceError::Row(_)
+                | RepoMountServiceError::Write(_)
+                | RepoMountServiceError::HealthProjection(_)
+                | RepoMountServiceError::Folder(_)
+                | RepoMountServiceError::DetachNotificationIncomplete { .. }
+                | RepoMountServiceError::DetachArchivalsUnread { .. }) => {
+                    TransferError::File(io::Error::other(other))
+                }
             })?
         {
             if abort {

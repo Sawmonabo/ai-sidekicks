@@ -86,6 +86,7 @@ enum ToplevelAnswer {
 /// runner.
 #[derive(Clone)]
 pub struct RepoRootResolver {
+    /// The runner shared by root resolution and checkout verification.
     pub(crate) git: GitRunner,
     // The resolution every pick answers with, in place of the file system and git.
     #[cfg(test)]
@@ -176,6 +177,8 @@ impl RepoRootResolver {
         }
     }
 
+    /// Resolve an absolute path on this disk to a plain folder or a verified checkout.
+    /// Refuse unreadable paths and inconsistent repository identities.
     pub(crate) async fn resolve_local_root(
         &self,
         local_path: &Path,
@@ -290,6 +293,8 @@ impl RepoRootResolver {
         }
     }
 
+    /// Return the common directory if this root still names a checkout on this disk.
+    /// Fail if its location or repository identity cannot be read.
     pub(crate) async fn local_identity(&self, root: &Path) -> Result<Option<PathBuf>, RepoRefusal> {
         let Some(root) = resolve_real_path_or_none(root).await? else {
             return Ok(None);
@@ -315,6 +320,7 @@ impl RepoRootResolver {
         }
     }
 
+    /// Find the enclosing checkout on this disk, if any. Fail if the Git read cannot finish.
     pub(crate) async fn local_working_tree_root(
         &self,
         folder: &Path,
@@ -337,6 +343,8 @@ impl RepoRootResolver {
         }
     }
 
+    /// List resolved checkouts on this disk in Git order, skipping bare and missing trees.
+    /// Fail on unreadable or ambiguous records.
     pub(crate) async fn local_working_trees(
         &self,
         folder: &Path,

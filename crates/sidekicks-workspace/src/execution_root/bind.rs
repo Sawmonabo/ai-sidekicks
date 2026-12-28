@@ -175,21 +175,21 @@ pub(super) struct MaterializedRoot {
 /// The project files before a chat copies into them or a session starts its first turn.
 pub trait SessionStartCapture: Send + Sync {
     /// Saves the folder once per session and lineage. Fails if the mount moved or capture failed.
-    fn capture_session_start<'a>(
-        &'a self,
+    fn capture_session_start(
+        &self,
         session_id: SessionId,
         repo_mount_id: RepoMountId,
         start: SessionStart,
-    ) -> BoxFuture<'a, std::io::Result<()>>;
+    ) -> BoxFuture<'_, std::io::Result<()>>;
 }
 
 impl<W: Watcher + Send + 'static> SessionStartCapture for ExecutionRootService<W> {
-    fn capture_session_start<'a>(
-        &'a self,
+    fn capture_session_start(
+        &self,
         session_id: SessionId,
         repo_mount_id: RepoMountId,
         start: SessionStart,
-    ) -> BoxFuture<'a, std::io::Result<()>> {
+    ) -> BoxFuture<'_, std::io::Result<()>> {
         Box::pin(async move {
             let mount = self
                 .workspaces

@@ -78,7 +78,16 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                 .await
                 .map_err(|error| match error {
                     RepoMountReattachError::Refused(reason) => RunSetupGateError::Refused(reason),
-                    failure => failed(failure),
+                    failure @ (RepoMountReattachError::Canceled
+                    | RepoMountReattachError::Captures(_)
+                    | RepoMountReattachError::Workspace(_)
+                    | RepoMountReattachError::Read(_)
+                    | RepoMountReattachError::Row(_)
+                    | RepoMountReattachError::Write(_)
+                    | RepoMountReattachError::HealthProjection(_)
+                    | RepoMountReattachError::Folder(_)
+                    | RepoMountReattachError::Holder(_)
+                    | RepoMountReattachError::FollowUpIncomplete { .. }) => failed(failure),
                 })?;
         }
         if workspace.cut_tree_preparation().is_none() {

@@ -494,9 +494,9 @@ pub(super) fn received_folder(
     let Some(name) = folder.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    if !name
+    if name
         .strip_prefix("session-")
-        .is_some_and(|id| SessionTransferId::new(id).is_ok())
+        .is_none_or(|id| SessionTransferId::new(id).is_err())
     {
         return false;
     }

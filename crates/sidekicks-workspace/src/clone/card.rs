@@ -284,6 +284,14 @@ impl CloneCards {
         project_id: ProjectId,
         question: AskpassQuestion,
     ) -> Option<AskpassAnswer> {
+        // Git can exit before its withdrawal arrives on the prompt stream.
+        struct OpenQuestion<'a>(&'a CloneCards, ProjectId, CloneQuestionId);
+        impl Drop for OpenQuestion<'_> {
+            fn drop(&mut self) {
+                self.0.take_question(self.1, self.2);
+            }
+        }
+
         let prompt = clone_line(&question.prompt)?;
         let question_id =
             CloneQuestionId::try_from(mint_uuid_v7()).expect("a minted UUID is a question id");
@@ -298,13 +306,6 @@ impl CloneCards {
                 answer,
             });
             card.publish_activity(project_id);
-        }
-        // Git can exit before its withdrawal arrives on the prompt stream.
-        struct OpenQuestion<'a>(&'a CloneCards, ProjectId, CloneQuestionId);
-        impl Drop for OpenQuestion<'_> {
-            fn drop(&mut self) {
-                self.0.take_question(self.1, self.2);
-            }
         }
         let _open = OpenQuestion(self, project_id, question_id);
         tokio::select! {

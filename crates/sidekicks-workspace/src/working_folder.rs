@@ -14,6 +14,7 @@ use sidekicks_contracts::repo::mount::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
+use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_ipc::domain_error::DomainError;
@@ -188,7 +189,7 @@ fn read_folder(
         .query_row(
             (
                 session_id.text().as_str(),
-                chat_mount.as_ref().map(|id| id.as_str()),
+                chat_mount.as_ref().map(UuidText::as_str),
             ),
             |row| {
                 Ok(SessionWorkingFolder {

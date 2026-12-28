@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 use notify::Watcher;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::repo::mount::{WorkspaceDestination, WorkspaceState};
+use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::worktree::lifecycle::BranchContextId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_std::cleanup_failures::CleanupFailures;
@@ -101,7 +102,9 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             RootMaterialization::MovedBoundRoot(path, tree) => {
                 Some((path.as_path(), tree.as_deref()))
             }
-            _ => None,
+            RootMaterialization::StoredBoundRoot
+            | RootMaterialization::NewWorktree(_)
+            | RootMaterialization::RebuiltWorktree(_) => None,
         };
         // A first bind already opened the bracket. A subsequent selection
         // still records its own checkout before reading a branch or root.
@@ -180,9 +183,11 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             },
             tree: match &materialized.provenance {
                 RootProvenance::InCheckout(owner) => Some((owner.id, &owner.registration)),
-                _ => materialized
-                    .worktree_id
-                    .zip(materialized.registration.as_deref()),
+                RootProvenance::Created | RootProvenance::Rebuilt(_) | RootProvenance::Bound => {
+                    materialized
+                        .worktree_id
+                        .zip(materialized.registration.as_deref())
+                }
             },
             execution_root: materialized.execution_root.clone(),
             checkout_root: materialized.checkout_root.clone(),
@@ -289,7 +294,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
                     text_binding("@common", &common.to_string_lossy()),
                     text_binding("@tree", id.text().as_str()),
                     text_binding("@root", row.fs_root.as_str()),
-                    nullable_text_binding("@context", context.as_ref().map(|id| id.as_str())),
+                    nullable_text_binding("@context", context.as_ref().map(UuidText::as_str)),
                 ]),
                 expected_row_count: Some(1),
             }];

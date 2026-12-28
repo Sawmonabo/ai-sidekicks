@@ -39,11 +39,17 @@ pub mod write_watcher;
 /// A managed folder key is the founding chat id or the receiving mount id.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Task {
+    /// Prepare the parent directory and resolve the chat folder path.
     Prepare(SessionId),
+    /// Initialize the chat folder as a Git repository.
     Create(SessionId),
+    /// Remove the chat folder and its contents.
     Delete(SessionId),
+    /// Stream a regular file from the chat folder if available.
     Read(SessionId, PathBuf),
+    /// Check whether the relative path denotes a folder in the chat.
     IsFolder(SessionId, PathBuf),
+    /// Report writes and document counts since the last completed scan.
     Watch(SystemTime),
 }
 

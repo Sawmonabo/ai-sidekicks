@@ -15,17 +15,28 @@ use crate::wsl::{Request, Work, distribution_place, require_absolute};
 /// Folder operations that need the distribution's path semantics or file identities.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Task {
+    /// Check whether the destination is missing, empty or occupied.
     State(PathBuf),
+    /// Choose a temporary folder name beside the destination.
     Name(PathBuf),
+    /// Create the temporary folder and record its identity.
     Make(PathBuf),
+    /// Verify that the temporary folder still has its original identity.
     Check(StagedClone),
+    /// Move the verified clone into its destination if available.
     Move(StagedClone, PathBuf),
+    /// Clean up the temporary folder after a failed clone.
     Remove(StagedFolder),
+    /// List the cloned repository and its checked-out submodules.
     Repositories(PathBuf),
+    /// Check the clone and its submodules for Git LFS filters.
     LargeFiles(PathBuf),
+    /// Compute the repository key using the path rules of the disk holding the clone.
     RepositoryKey(String),
 }
 
+/// Run one clone operation and reply on the same stream.
+/// Fail on invalid paths or a disk, Git or stream error.
 pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) -> io::Result<()> {
     match task {
         Task::State(path) => {

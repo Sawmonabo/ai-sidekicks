@@ -21,6 +21,7 @@ use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::worktree::lifecycle::{BranchContextId, WorktreeId};
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
@@ -285,9 +286,9 @@ pub(super) async fn run_context_binding(
         .as_ref()
         .or_else(|| bound.as_ref().map(|tree| &tree.registration))
     {
-        identity
-            .bind(owner)
-            .map_err(|_| RunSetupGateError::Refused(root_mismatch().into()))?;
+        identity.bind(owner).map_err(|source| {
+            RunSetupGateError::Refused(DomainError::from(root_mismatch()).with_source(source))
+        })?;
     }
     if facts.worktree_id.is_some() && identity.linked().is_none() {
         return Err(RunSetupGateError::Refused(root_mismatch().into()));

@@ -196,9 +196,15 @@ impl FolderListService {
             user,
             path,
         });
-        let path = FilesystemPath::new(windows).map_err(|_| RepoRefusal::RootResolutionFailed {
-            reason: RepoMountRootResolutionReason::PathTooLong,
-            detail: None,
+        let path = FilesystemPath::new(windows).map_err(|error| {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "the translated folder path cannot be sent"
+            );
+            RepoRefusal::RootResolutionFailed {
+                reason: RepoMountRootResolutionReason::PathTooLong,
+                detail: None,
+            }
         })?;
         Ok(MachineFolderNativePathResponse {
             path,
@@ -277,6 +283,7 @@ impl FolderListService {
         Ok(MachineFolderListResponse::Folder(listing))
     }
 
+    /// List a folder on this disk. Fail if it cannot be read, sorted or checked for repositories.
     pub(crate) async fn local_listing(
         &self,
         request: MachineFolderListFolderRequest,

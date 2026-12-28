@@ -300,6 +300,7 @@ pub struct RepoMountService {
     writer: Arc<DatabaseWriter>,
     reads: Arc<DatabaseReadPool>,
     events: Arc<WorkspaceEventEmitter>,
+    /// Resolves roots and checkout identities on the disk that holds the mount.
     pub(crate) resolver: RepoRootResolver,
     machine_id: MachineId,
     occupancy: MountOccupancyReader,

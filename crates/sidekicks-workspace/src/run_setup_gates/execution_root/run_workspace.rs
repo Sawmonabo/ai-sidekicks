@@ -350,26 +350,24 @@ pub(crate) fn read_preparing_tree(
         return Ok(None);
     };
     let mount = workspace.repo_mount_id;
-    match workspace.preparing_worktree_id {
-        Some(id) => read_standing_tree_root(connection, mount, id),
-        None => {
-            // A newly bound provisioned workspace records its source checkout
-            // too. It has no right to adopt that tree without an earlier bind.
-            let Some(tree) = read_tree_at(connection, mount, root, workspace.checkout_tree)? else {
-                return Ok(None);
-            };
-            let adopted: bool = connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM branch_contexts
-                                 WHERE workspace_id = ? AND worktree_id = ?)",
-                [
-                    workspace.id.text().as_str(),
-                    tree.worktree_id.text().as_str(),
-                ],
-                |row| row.get(0),
-            )?;
-            Ok(adopted.then(|| root.to_owned()))
-        }
+    if let Some(id) = workspace.preparing_worktree_id {
+        return read_standing_tree_root(connection, mount, id);
     }
+    // A newly bound provisioned workspace records its source checkout
+    // too. It has no right to adopt that tree without an earlier bind.
+    let Some(tree) = read_tree_at(connection, mount, root, workspace.checkout_tree)? else {
+        return Ok(None);
+    };
+    let adopted: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM branch_contexts
+                         WHERE workspace_id = ? AND worktree_id = ?)",
+        [
+            workspace.id.text().as_str(),
+            tree.worktree_id.text().as_str(),
+        ],
+        |row| row.get(0),
+    )?;
+    Ok(adopted.then(|| root.to_owned()))
 }
 
 /// The folder of the daemon's standing tree `worktree_id`; `None` where it does not stand, not

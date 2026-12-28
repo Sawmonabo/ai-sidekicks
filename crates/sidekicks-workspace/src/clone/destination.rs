@@ -50,10 +50,12 @@ static PRINTED_ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
 pub(crate) struct StoredAddress(String);
 
 impl StoredAddress {
+    /// Remove credentials, query and fragment from network URLs and retain local paths as given.
     pub(crate) fn new(url: &str) -> Self {
         Self(address_without_credentials(url))
     }
 
+    /// The address kept in project records.
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }

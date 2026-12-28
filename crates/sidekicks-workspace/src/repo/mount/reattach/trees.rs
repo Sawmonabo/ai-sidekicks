@@ -48,6 +48,7 @@ static SELECT_LIVE_WORKTREES_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// Which rows must be identified before this operation.
+#[derive(Clone, Copy)]
 pub(super) enum TreeSet {
     /// A mount transfer compares its entire original set at commit.
     All,

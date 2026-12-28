@@ -228,7 +228,9 @@ fn workspace_draft(
     let payload = WorkspaceLifecyclePayload {
         moved_to: match transition {
             WorkspaceTransition::Prepared(destination) => destination.cloned(),
-            _ => None,
+            WorkspaceTransition::Preparing
+            | WorkspaceTransition::RootLost
+            | WorkspaceTransition::Archived => None,
         },
         session_id: input.session_id,
         repo_mount_id: input.repo_mount_id,

@@ -50,7 +50,9 @@ enum Action {
 pub(crate) enum Observe {
     /// A checkout or plain folder, including registered paths under ignored folders.
     Tree {
+        /// The folder to watch on the distribution's disk.
         root: PathBuf,
+        /// Which paths to keep when counting watches and reporting changes.
         coverage: TreeCoverage,
     },
     /// The checkout's private and shared Git directories.

@@ -51,8 +51,7 @@ use rusqlite::{OptionalExtension, named_params};
 use sidekicks_contracts::repo::mount::{ExecutionMode, VcsType, WorkspaceId, WorkspaceState};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::wire::{id::UuidText, instant::WireInstant, text::FreeFormText};
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::worktree::lifecycle::{BranchContextId, WorktreeId};
 use sidekicks_ipc::domain_error::DomainError;
@@ -670,7 +669,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                             named_params! {
                                 "@workspace_id": workspace_id.text().as_str(),
                                 "@mount": mount_id.text().as_str(),
-                                "@tree": owner.as_ref().map(|id| id.as_str()),
+                                "@tree": owner.as_ref().map(UuidText::as_str),
                                 "@execution_mode": <&'static str>::from(execution_mode),
                                 "@execution_root": execution_root,
                             },

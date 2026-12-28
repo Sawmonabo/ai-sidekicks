@@ -14,6 +14,7 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::{
     ExecutionMode, RepoMountState, WorkspaceDestination, WorkspaceId, WorkspaceState,
 };
+use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_store::database::statement::{
@@ -412,7 +413,7 @@ impl WorkspaceService {
                     .tree
                     .map(|(id, _)| id.text())
                     .as_ref()
-                    .map(|text| text.as_str()),
+                    .map(UuidText::as_str),
             ),
             nullable_text_binding(
                 "@execution_mode",

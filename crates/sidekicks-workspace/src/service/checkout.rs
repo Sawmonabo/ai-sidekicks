@@ -9,7 +9,9 @@ use std::sync::LazyLock;
 use rusqlite::types::Value;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState};
+use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::nullable_text_binding;
 use sidekicks_store::database::stored_column::{parse_stored_json_object, text_column};
@@ -83,7 +85,7 @@ pub(crate) fn owner_bindings(owner: Option<&CheckoutOwner>) -> [(Cow<'static, st
             owner
                 .map(|owner| owner.id.text())
                 .as_ref()
-                .map(|id| id.as_str()),
+                .map(UuidText::as_str),
         ),
         nullable_text_binding(
             "@bound_checkout",
@@ -106,8 +108,11 @@ impl WorkspaceRow {
         metadata
             .get(CHECKOUT_TREE_METADATA_PATH.split_at(2).1)
             .map(|value| {
-                WorktreeId::new(value.as_str().ok_or_else(root_mismatch)?)
-                    .map_err(|_| root_mismatch().into())
+                WorktreeId::new(value.as_str().ok_or_else(root_mismatch)?).map_err(|source| {
+                    WorkspaceServiceError::Refused(
+                        DomainError::from(root_mismatch()).with_source(source),
+                    )
+                })
             })
             .transpose()
     }
@@ -125,7 +130,7 @@ pub(crate) fn read_checkout_owners(
     let rows = statement.query_map(
         rusqlite::named_params! {
             "@repo_mount_id": mount.text().as_str(),
-            "@bound_tree": id.as_ref().map(|id| id.as_str()),
+            "@bound_tree": id.as_ref().map(UuidText::as_str),
         },
         |row| {
             Ok(CheckoutOwner {
