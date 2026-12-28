@@ -40,7 +40,7 @@ use sidekicks_provider::runtime_binding::store::{
 };
 use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, json_list_value};
 use sidekicks_store::database::stored_column::optional_text_column;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_store::events::session::ownership::forwarded;
@@ -301,10 +301,19 @@ impl SessionForks {
                 "Choose the original execution environment",
             ));
         }
+        // Check the receiving checkout while the source can still cancel. After handover,
+        // the normal first-run gate verifies this same pin before the provider can start.
+        let request_head = capture.state.request_head.take();
         let binding = self
             .creation
             .workspaces
-            .bind_transfer(session, mount, &workspace.folder, workspace.tree.as_ref())
+            .bind_transfer(
+                session,
+                mount,
+                &workspace.folder,
+                workspace.tree.as_ref(),
+                request_head.as_deref().filter(|_| !activate),
+            )
             .await
             .map_err(SessionCreateError::from)?;
         let inherited = session_lead(&capture.lead.binding);
@@ -351,7 +360,7 @@ impl SessionForks {
             shape: capture.shape,
             project_id: plan.project_id,
             execution_mode: ExecutionMode::BoundRoot,
-            request_head: None,
+            request_head: request_head.as_deref(),
             group_id: None,
             directory: Some(workspace.folder.to_str().ok_or_else(changed)?.to_owned()),
         };
@@ -420,12 +429,7 @@ impl SessionForks {
                 &session,
                 plan.project_id,
             ));
-            prelude.push(update_location(
-                session,
-                plan,
-                &payer.account_id,
-                birth.target.directory.as_deref(),
-            )?);
+            prelude.push(update_location(session, &birth.target, &payer.account_id)?);
             prelude.push(permission_level_change_statement(&session, permission));
             prelude.push(session_mode_change_statement(
                 &session,
@@ -620,24 +624,31 @@ impl SessionForks {
 
 fn update_location(
     session: SessionId,
-    plan: &SessionTransferPlan,
+    target: &CreateTarget<'_>,
     payer: &ProviderAccountId,
-    directory: Option<&str>,
 ) -> Result<WriteStatement, TransferError> {
     Ok(WriteStatement {
         sql: Cow::Borrowed(
             "UPDATE session_create_requests SET project_id=?,execution_mode=?,
             directory=?,group_id=(SELECT group_id FROM sessions WHERE id=?),
             provider_account_id=?,provider_model_pending=NULL,
-            request_head=NULL
+            request_head=?
             WHERE session_id=?",
         ),
         bindings: StatementBindings::Positional(vec![
-            plan.project_id.map(|project| project.to_string()).into(),
-            <&str>::from(ExecutionMode::BoundRoot).to_owned().into(),
-            directory.ok_or_else(changed)?.to_owned().into(),
+            target.project_id.map(|project| project.to_string()).into(),
+            <&str>::from(target.execution_mode).to_owned().into(),
+            target
+                .directory
+                .as_deref()
+                .ok_or_else(changed)?
+                .to_owned()
+                .into(),
             session.to_string().into(),
             payer.as_str().to_owned().into(),
+            target
+                .request_head
+                .map_or(rusqlite::types::Value::Null, json_list_value),
             session.to_string().into(),
         ]),
         expected_row_count: Some(1),

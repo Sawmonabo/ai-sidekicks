@@ -68,6 +68,7 @@ use sidekicks_store::events::log_service::admission::AppendCancellation;
 use self::context::{
     RunContextBinding, context_statement, release_run_context_statement, run_context_binding,
 };
+pub use self::run_workspace::pending_request_head;
 use self::run_workspace::{
     RunBindingReadError, RunWorkspace, read_run_workspace, read_tree_branch,
 };

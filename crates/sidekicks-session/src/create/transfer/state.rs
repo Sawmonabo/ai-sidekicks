@@ -10,6 +10,7 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::review_note::ReviewNote;
+use sidekicks_contracts::session::directory::SessionRequestHead;
 use sidekicks_contracts::session::draft::SessionDraft;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
@@ -20,6 +21,7 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::database::stored_column::{closed_word, safe_int_column, text_column};
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_workspace::git::links::{self, PortableLink};
+use sidekicks_workspace::run_setup_gates::execution_root::pending_request_head;
 
 use super::{TransferError, TransferIds, changed};
 use crate::agent_tree::{agent_queue_handle, child_queue_agent};
@@ -29,6 +31,8 @@ use crate::review_note::store::{insert_note, portable_notes};
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SessionStateCapture {
+    /// Remains independent of the link, which can be removed before the first run.
+    pub(super) request_head: Option<Box<SessionRequestHead>>,
     drafts: Vec<Draft>,
     staged: Vec<Staged>,
     notes: Vec<ReviewNote>,
@@ -130,6 +134,7 @@ impl SessionStateCapture {
             })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(Self {
+            request_head: pending_request_head(reader, session)?,
             drafts,
             staged,
             related,

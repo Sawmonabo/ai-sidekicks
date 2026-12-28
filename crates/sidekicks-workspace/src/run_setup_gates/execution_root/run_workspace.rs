@@ -50,6 +50,21 @@ static PENDING_REQUEST_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// The review a transferred or temporarily unbound session still needs on its first run.
+/// Fails if the stored selection cannot be read.
+pub fn pending_request_head(
+    reader: &Connection,
+    session: SessionId,
+) -> rusqlite::Result<Option<Box<SessionRequestHead>>> {
+    reader
+        .query_row(
+            &PENDING_REQUEST_SQL,
+            named_params! { "@session_id": session.text().as_str() },
+            |row| text_column(row, 3, |text| serde_json::from_str(&text)),
+        )
+        .optional()
+}
+
 impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
     /// A project detach between enqueue and admission cannot turn a request into an unbound run.
     pub(super) async fn allow_unbound_run(
@@ -59,16 +74,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         let pinned = self
             .reads
             .read(ReadLength::Short, move |connection| {
-                Ok::<_, RunBindingReadError>(
-                    connection
-                        .query_row(
-                            &PENDING_REQUEST_SQL,
-                            named_params! { "@session_id": session.text().as_str() },
-                            |_| Ok(()),
-                        )
-                        .optional()?
-                        .is_some(),
-                )
+                Ok::<_, RunBindingReadError>(pending_request_head(connection, session)?.is_some())
             })
             .await
             .map_err(failed)?;

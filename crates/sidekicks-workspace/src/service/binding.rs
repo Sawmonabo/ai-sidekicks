@@ -283,6 +283,7 @@ impl WorkspaceService {
         repo_mount_id: RepoMountId,
         directory: &Path,
         tree: Option<&ForkWorktree>,
+        preflight_head: Option<&SessionRequestHead>,
     ) -> Result<ImportBinding, WorkspaceServiceError> {
         let mount = self.require_attached_mount(repo_mount_id).await?;
         if mount.managed_session_id.is_some()
@@ -292,6 +293,19 @@ impl WorkspaceService {
                     .await?)
         {
             return Err(RepoRefusal::MountManaged { repo_mount_id }.into());
+        }
+        if let Some(head) = preflight_head {
+            let (admitted, _) = self.resolve_binding(&mount, Some(directory), true).await?;
+            self.request_host(&mount, &admitted.checkout_root, head)
+                .await?;
+            verify_reviewed_checkout(
+                &self.resolver.git,
+                mount.place.as_ref(),
+                &admitted.checkout_root,
+                ExecutionMode::BoundRoot,
+                &head.head_commit_id,
+            )
+            .await?;
         }
         let mut binding = self
             .incoming(&mount, session_id, directory, Arrival::Prepared(tree))
