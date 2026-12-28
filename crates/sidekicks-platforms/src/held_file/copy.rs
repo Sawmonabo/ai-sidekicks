@@ -63,7 +63,7 @@ impl HeldTemporary {
                     stage.create_file(contents, OFlag::O_RDWR, Mode::S_IRUSR | Mode::S_IWUSR)
                 })
                 .map_err(
-                    |failure| match stage.remove_copy_stage(&destination, &path) {
+                    |failure| match stage.remove_empty_copy_stage(&destination, &path) {
                         Ok(()) => failure,
                         Err(cleanup) => io::Error::other(AtomicWriteError {
                             failure,
@@ -200,7 +200,7 @@ impl HeldTemporary {
         #[cfg(unix)]
         {
             self.parent.flush(self.folder())?;
-            self.parent.remove_copy_stage(source, self.folder())?;
+            self.parent.remove_empty_copy_stage(source, self.folder())?;
         }
         source.flush(parent)?;
         crate::file_facts_of(&file)
@@ -269,7 +269,7 @@ impl HeldFolder {
                     Ok(Some(identity))
                 });
             if result.is_err() {
-                stage.remove_copy_stage(self, &path)?;
+                stage.remove_empty_copy_stage(self, &path)?;
             }
             result
         }

@@ -401,7 +401,9 @@ impl HeldTemporary {
                 &self.file,
                 facts,
             )?;
-            return self.parent.remove_copy_stage(destination, self.folder());
+            return self
+                .parent
+                .remove_empty_copy_stage(destination, self.folder());
         }
         #[cfg(target_os = "windows")]
         if matches!(self.cleanup, Cleanup::EmptyCopy { .. }) {
@@ -460,7 +462,7 @@ impl HeldFolder {
                 check(&file, facts)?;
                 held.retire_copy_payload(self, &path, &child, &file, facts)?;
             }
-            held.remove_copy_stage(self, &path)?;
+            held.remove_empty_copy_stage(self, &path)?;
         }
         #[cfg(target_os = "windows")]
         {

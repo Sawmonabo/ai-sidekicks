@@ -94,7 +94,7 @@ impl HeldFolder {
             target,
         )?;
         require_entry(&destination.folder, target, file)?;
-        self.remove_copy_stage(destination, stage)
+        self.remove_empty_copy_stage(destination, stage)
     }
 
     /// Create a fresh child in this directory or fail without opening an occupied entry.

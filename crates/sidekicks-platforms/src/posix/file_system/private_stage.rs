@@ -251,7 +251,11 @@ impl HeldFolder {
 
     /// Dispose of an empty locked copy stage through its original parent.
     /// Fail if it moved, lost privacy or gained any child.
-    pub(crate) fn remove_copy_stage(&self, destination: &Self, path: &Path) -> io::Result<()> {
+    pub(crate) fn remove_empty_copy_stage(
+        &self,
+        destination: &Self,
+        path: &Path,
+    ) -> io::Result<()> {
         let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
         destination.require_named_entry(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
         self.verify_copy_stage(path)?;
