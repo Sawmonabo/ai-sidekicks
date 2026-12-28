@@ -50,7 +50,7 @@ export function StepForm(props: {
         {read.kind === "read" && (
           <p className="meridian-workflow-step__prompt">{read.form.prompt}</p>
         )}
-        <p role="status">{form.notice}</p>
+        <p>{form.notice}</p>
       </div>
     );
   if (read.kind === "reading") {

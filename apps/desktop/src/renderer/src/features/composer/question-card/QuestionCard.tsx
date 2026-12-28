@@ -1,3 +1,4 @@
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useEffect, useRef, useState } from "react";
 import { isHTMLElement } from "@floating-ui/utils/dom";
@@ -289,9 +290,13 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
               prompt.kind !== "integer" &&
               prompt.kind !== "number" &&
               result?.issue !== undefined ? (
-                <p role="alert" className="meridian-input-ask__issue">
-                  {result.issue}
-                </p>
+                <AnnouncedLine
+                  element="p"
+                  className="meridian-input-ask__issue"
+                  words={result.issue}
+                  politeness="assertive"
+                  attempt={attempts}
+                />
               ) : null}
             </section>
           );

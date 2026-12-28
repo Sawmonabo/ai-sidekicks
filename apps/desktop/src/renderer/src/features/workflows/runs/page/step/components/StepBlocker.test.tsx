@@ -12,7 +12,7 @@ import type { WorkflowRunSnapshotPoint } from "@ai-sidekicks/contracts/git/local
 import { type WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
-import { bridgeWrapper } from "#test/helpers/app/frame-fixtures.js";
+import { bridgeWrapper, withAnnouncer } from "#test/helpers/app/frame-fixtures.js";
 import { bridgeAnswering, type RecordedDaemonCall } from "#test/helpers/fixture/bridge.js";
 import { SAVED_WORKFLOWS } from "#fixtures/data/workflow/definitions.js";
 import { WORKFLOW_FIXTURE_NOW_MS } from "#fixtures/data/workflow/clock.js";
@@ -101,7 +101,12 @@ function renderBlocker(
         return Promise.resolve("opened");
       }}
     />,
-    { wrapper: withCommandTargets(bridgeWrapper(bridge, engine.clock), commandTargets) },
+    {
+      wrapper: withCommandTargets(
+        withAnnouncer(bridgeWrapper(bridge, engine.clock)),
+        commandTargets,
+      ),
+    },
   );
   const receipt = (): HTMLElement | null =>
     document.querySelector<HTMLElement>(".meridian-workflow-step__receipt");

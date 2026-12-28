@@ -72,7 +72,7 @@ export function ReplyAnswer(props: {
     return (
       <div className="meridian-workflow-step__answer">
         <p className="meridian-workflow-step__question">{question.prompt}</p>
-        <p role="status">{answer.notice}</p>
+        <p>{answer.notice}</p>
       </div>
     );
   return (

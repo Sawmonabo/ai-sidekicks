@@ -112,15 +112,14 @@ export function availableReleaseLine(
   clockLocale: string,
 ): readonly FigureSentencePart[] {
   return [
-    "Update available — ",
+    "Update available · ",
     figurePart("wire", state.version),
-    ", released ",
+    " · released ",
     figurePart(
       "wire",
       formatDate(state.releasedAt, clockLocale),
       formatZonedDateTime(state.releasedAt, clockLocale),
     ),
-    ".",
   ];
 }
 
@@ -165,11 +164,11 @@ function updateUnavailableLine(reason: UpdateSelfBlock): readonly FigureSentence
       return ["This install cannot update itself"];
     case "packageManager":
       return [
-        "This install cannot update itself. Run ",
+        "This install cannot update itself · run ",
         figurePart("wire", reason.command),
-        " to get the newest version.",
+        " to update",
       ];
     case "outsideApplications":
-      return ["This install cannot update itself. Move the app to Applications, then check again."];
+      return ["This install cannot update itself · move the app to Applications, then check again"];
   }
 }

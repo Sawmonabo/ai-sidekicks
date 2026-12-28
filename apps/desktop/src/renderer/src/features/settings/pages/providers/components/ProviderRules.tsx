@@ -68,7 +68,7 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
       {rules?.status === "served" && (
         <>
           {rules.value.rules.length === 0 && rules.value.ignored.length === 0 && (
-            <span>No standing rules for {name}.</span>
+            <span>No standing rules for {name}</span>
           )}
           {rules.value.rules.map((rule) => (
             <div key={rule.ruleId} className="meridian-settings-page__actions">
@@ -124,8 +124,8 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
           {rules.value.rules.length > 0 && (
             <p className="meridian-settings-page__aside">
               {rules.value.effect === "nextToolCall"
-                ? "Applies from the next tool call."
-                : "Applies to conversations started after this."}
+                ? "Applies from the next tool call"
+                : "Applies to new conversations"}
             </p>
           )}
         </>
@@ -137,7 +137,9 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
       <p className="meridian-settings-page__aside">{controls.protected.hint}</p>
       {paths?.status === "served" && (
         <>
-          <p className="meridian-settings-page__aside">{paths.value.enforcement}</p>
+          <p className="meridian-settings-page__aside">
+            {providerSentences(paths.value.enforcement)}
+          </p>
           {paths.value.entries.map((entry) => (
             <div key={JSON.stringify(entry)}>
               <code>{placedPath(entry.pattern, "place" in entry ? entry.place : undefined)}</code>

@@ -21,7 +21,7 @@ export const PROJECT_CONTROLS: Readonly<
     id: "environment",
     heading: "Every project",
     label: "Environment variables",
-    hint: "Passed to every process the app starts. A project can set its own row of the same name.",
+    hint: "Passed to every process the app starts · Projects can override matching names",
   },
   branch: {
     id: "branch-names",
@@ -83,7 +83,7 @@ export function projectControls(project: ProjectListEntry) {
         id: `environment-${projectId}`,
         label: PROJECT_CONTROLS.environment.label,
         heading,
-        hint: "Passed to every process this project’s sessions start. A name here wins over the same name in Every project.",
+        hint: "Passed to every process this project’s sessions start · Overrides matching names in Every project",
       },
       branch: { id: `branch-${projectId}`, label: "Branch names for this project", heading },
       rename: { id: `rename-${projectId}`, label: "Rename", heading },

@@ -61,7 +61,7 @@ export function sectionControls(section: ProviderSection) {
       id: provider + "-protected",
       label: "Protected paths",
       heading,
-      hint: `This read-only list includes protected credential files and paths blocked by your global and project settings. ${name} decides which rules apply when they overlap.`,
+      hint: `Read-only · Credential files and paths blocked by global or project settings · ${name} resolves overlaps`,
     },
   };
 }
@@ -127,7 +127,7 @@ export function importControl(provider: ProviderId, heading: string) {
     id: `import-${provider}`,
     heading,
     label: "Import sessions",
-    hint: "Copy sessions. Import again to add new ones.",
+    hint: "Imports copies · import again for newer sessions",
   };
 }
 

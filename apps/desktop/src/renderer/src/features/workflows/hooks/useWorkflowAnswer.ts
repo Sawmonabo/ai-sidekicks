@@ -1,3 +1,4 @@
+import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { useContext, useLayoutEffect, useMemo, useState } from "react";
 import { AnswerFrame, AnswerPress, AnsweringCard } from "#renderer/components/AnsweredOn/press.js";
 import { AnswerAccess } from "#renderer/components/AnsweredOn/reading.js";
@@ -32,6 +33,7 @@ export function useSubmitAnswer<Request, Result>(
 ) {
   const current = useContext(AnsweringCard);
   const access = useContext(AnswerAccess);
+  useAnnounceWhenChanged(access?.notice ?? null, "polite", { isReadSettlement: true });
   const call = useWorkflowCall((request: Request) => {
     const reply = send(request);
     return current?.()?.track(reply) ?? reply;

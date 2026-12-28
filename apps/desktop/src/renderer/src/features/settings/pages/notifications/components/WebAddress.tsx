@@ -38,7 +38,7 @@ export function WebAddress(props: {
   );
   const [secret, setSecret] = useState<string>();
   const [rotating, setRotating] = useState(false);
-  const [notice, setNotice] = useState<string>();
+  const [notice, setNotice] = useState<{ words: string; failed: boolean }>();
   const [revision, setRevision] = useState(0);
   const reset = (signingSecret?: string): void => {
     setSecret(signingSecret);
@@ -52,14 +52,14 @@ export function WebAddress(props: {
     const reply = await callDaemon(bridge, "attention.webAddress.secret.rotate", {});
     setRotating(false);
     if (reply.status === "served") reset(reply.value.signingSecret);
-    else setNotice(refusalWords(reply.refusal));
+    else setNotice({ words: refusalWords(reply.refusal), failed: true });
   }
   async function copy(text: string): Promise<void> {
     try {
       await copyShortText(bridge, { text });
-      setNotice("Copied.");
+      setNotice({ words: "Copied", failed: false });
     } catch {
-      setNotice("Could not copy the secret.");
+      setNotice({ words: "Couldn’t copy the secret", failed: true });
     }
   }
   return (
@@ -149,12 +149,19 @@ export function WebAddress(props: {
               disabled={disabled || rotating}
               rotate={() => void rotate()}
             />
-            {notice && <AnnouncedLine element="span" words={notice} politeness="polite" />}
+            {notice && (
+              <AnnouncedLine
+                element="span"
+                words={notice.words}
+                attempt={notice}
+                politeness={notice.failed ? "assertive" : "polite"}
+              />
+            )}
           </div>
           {secret !== undefined && (
             <p className="meridian-settings-page__aside">
-              Shown once. The receiver can check that each message came from this{" "}
-              {bridge.app.hostWords.device}. Every message is signed the Standard Webhooks way.
+              Shown once · Standard Webhooks signatures let the receiver verify each message came
+              from this {bridge.app.hostWords.device}
             </p>
           )}
         </>
@@ -212,7 +219,7 @@ function Rotation({
       </button>
       {confirming && (
         <DeleteConfirm
-          words="Make a new secret? The receiver will reject messages until you give it the new one."
+          words="Make a new secret? · Receiver will reject messages until it has the new secret"
           verb={control.label}
           onCancel={close}
           onConfirm={() => {

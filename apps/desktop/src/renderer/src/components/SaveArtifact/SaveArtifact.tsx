@@ -60,7 +60,7 @@ export function SaveArtifact({
         press.settle(() => publish("idle"));
       } catch {
         press.settle(() =>
-          publish(refuse("artifacts", "save-failed", "Couldn’t save a copy. Try again.")),
+          publish(refuse("artifacts", "save-failed", "Couldn’t save a copy · Try again")),
         );
       }
       return;
@@ -75,7 +75,7 @@ export function SaveArtifact({
       chosen = await bridge.native.showSaveDialog({ suggestedName, artifact });
     } catch {
       press.settle(() =>
-        publish(refuse("artifacts", "save-dialog", "Couldn’t open the save dialog.")),
+        publish(refuse("artifacts", "save-dialog", "Couldn’t open the save dialog")),
       );
       return;
     }
@@ -94,10 +94,10 @@ export function SaveArtifact({
         return;
       }
       const detail = answerLost(reply)
-        ? "Couldn’t confirm the save. Check the destination before trying again."
+        ? "Save unconfirmed · Check the destination before retrying"
         : reply.refusal.code === "artifact.notFound"
-          ? "This version is no longer available."
-          : "Couldn’t save a copy. Try another name or folder.";
+          ? "Version no longer available"
+          : "Couldn’t save a copy · Try another name or folder";
       publish(refuse("artifacts", reply.refusal.code, detail));
     });
   }

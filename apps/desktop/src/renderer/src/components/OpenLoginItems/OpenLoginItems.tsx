@@ -1,3 +1,4 @@
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { useState } from "react";
 
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -5,21 +6,33 @@ import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatform
 /** Return to the system's login controls when startup consent was revoked. */
 export function OpenLoginItems(): React.JSX.Element {
   const { native } = usePlatformBridge();
-  const [failed, setFailed] = useState(false);
+  const [failure, setFailure] = useState<{ words: string }>();
   return (
     <>
       <button
         type="button"
         className="meridian-clickable-word"
         onClick={() => {
-          setFailed(false);
-          void native.openExternal({ settings: "loginItems" }).catch(() => setFailed(true));
+          setFailure(undefined);
+          void native
+            .openExternal({ settings: "loginItems" })
+            .catch(() =>
+              setFailure({ words: "Open System Settings › General › Login Items & Extensions" }),
+            );
         }}
       >
         Open Login Items
       </button>
-      {failed ? (
-        <span role="alert"> Open System Settings › General › Login Items &amp; Extensions.</span>
+      {failure ? (
+        <>
+          {" "}
+          <AnnouncedLine
+            element="span"
+            words={failure.words}
+            attempt={failure}
+            politeness="assertive"
+          />
+        </>
       ) : null}
     </>
   );

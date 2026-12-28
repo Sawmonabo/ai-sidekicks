@@ -49,7 +49,7 @@ export function ApprovalAnswer(props: {
     "control",
     answer.notice === undefined,
   );
-  if (answer.notice) return <p role="status">{answer.notice}</p>;
+  if (answer.notice) return <p>{answer.notice}</p>;
   return (
     <div className="meridian-workflow-step__answer">
       <ActionButton

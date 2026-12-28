@@ -77,9 +77,7 @@ export function UpdatesBlock(
       ) : (
         <>
           <h3 className="meridian-settings-page__section-head">{UPDATES_HEADING}</h3>
-          <p className="meridian-settings-page__aside">
-            This page is the version the relay serves.
-          </p>
+          <p className="meridian-settings-page__aside">Version provided by the relay</p>
         </>
       )}
       <MachineSettingSwitchRow
@@ -124,8 +122,8 @@ function InstallUpdates(props: UpdatesBlockProps): ReactNode {
           </h3>
           {reading.kind === "state" && reading.state.staged && (
             <p className="meridian-settings-page__aside">
-              Update <WireFigure value={reading.state.staged.version} /> was downloaded. This app is
-              still running <WireFigure value={props.runningVersion} />.
+              Downloaded <WireFigure value={reading.state.staged.version} /> · Still running{" "}
+              <WireFigure value={props.runningVersion} />
             </p>
           )}
           <UpdateReadOut

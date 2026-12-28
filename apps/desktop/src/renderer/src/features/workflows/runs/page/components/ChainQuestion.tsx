@@ -196,7 +196,7 @@ function OpenChainQuestion(
         </p>
       </div>
       {answer.notice ? (
-        <p role="status">{answer.notice}</p>
+        <p>{answer.notice}</p>
       ) : (
         <div className="meridian-workflow-run__chain-answers">
           {CHAIN_ANSWERS.map(({ label, decision }) => (

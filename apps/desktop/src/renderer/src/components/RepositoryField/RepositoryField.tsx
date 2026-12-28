@@ -1,3 +1,6 @@
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { StandingContent } from "../LiveAnnouncer/StandingContent.js";
+
 /** The available project folders and the state of the list they came from. */
 export interface RepositoryChoices {
   readonly options: readonly { readonly projectId: string; readonly label: string }[];
@@ -35,7 +38,13 @@ export function RepositoryField(props: {
           </option>
         ))}
       </select>
-      {hasFailed && <small role="alert">Couldn’t load projects</small>}
+      <StandingContent>
+        {hasFailed && (
+          <small>
+            <AnnouncedLine element="span" words="Couldn’t load projects" politeness="assertive" />
+          </small>
+        )}
+      </StandingContent>
     </>
   );
   return props.controlId === undefined ? <label>Repository{field}</label> : field;

@@ -23,13 +23,6 @@ export function EnvironmentRows(props: {
         )}
         <p className="meridian-settings-page__row-description">{control.hint}</p>
       </div>
-      {rows.length === 0 ? (
-        <span className="meridian-settings-page__aside">
-          {inherited === undefined
-            ? "Nothing yet. Rows here are passed to every process the app starts."
-            : "Nothing yet. Rows here are passed to every process this project’s sessions start."}
-        </span>
-      ) : null}
       {rows.map((row, index) => (
         <Variable
           key={JSON.stringify([index, row.name, row.value])}

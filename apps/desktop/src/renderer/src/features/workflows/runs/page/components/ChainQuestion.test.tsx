@@ -6,7 +6,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-import { bridgeWrapper } from "#test/helpers/app/frame-fixtures.js";
+import { bridgeWrapper, withAnnouncer } from "#test/helpers/app/frame-fixtures.js";
 import { bridgeAnswering } from "#test/helpers/fixture/bridge.js";
 import { WORKFLOW_FIXTURE_NOW_MS } from "#fixtures/data/workflow/clock.js";
 import { WORKFLOW_RUN_IDS, WORKFLOW_RUN_RECORDS } from "#fixtures/data/workflow/run/records.js";
@@ -51,7 +51,7 @@ describe("the chain's question", () => {
       />,
       {
         wrapper: withCommandTargets(
-          bridgeWrapper(bridge, engine.clock),
+          withAnnouncer(bridgeWrapper(bridge, engine.clock)),
           createWorkflowCommandTargets(),
         ),
       },

@@ -22,7 +22,7 @@
   font-size: inherit;
 }
 
-.meridian-usage-resets [aria-live] {
+.meridian-usage-resets__content {
   display: flex;
   flex-wrap: wrap;
   gap: var(--meridian-space-2);

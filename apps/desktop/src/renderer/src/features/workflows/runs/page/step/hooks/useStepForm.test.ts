@@ -11,7 +11,7 @@ import type { WorkflowHumanFormReadResponse } from "@ai-sidekicks/contracts/work
 import type { WorkflowStepKey } from "@ai-sidekicks/contracts/workflow/run/step/record";
 
 import type { FilePathRef, PickedFolder } from "#shared/preload-api.js";
-import { bridgeWrapper } from "#test/helpers/app/frame-fixtures.js";
+import { bridgeWrapper, withAnnouncer } from "#test/helpers/app/frame-fixtures.js";
 import { bridgeAnswering } from "#test/helpers/fixture/bridge.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { WORKFLOW_READ_LATENCY_MS } from "#fixtures/data/workflow/replies.js";
@@ -69,7 +69,7 @@ describe("a step's form drafts", () => {
     };
     const mountForm = (): { readonly current: StepFormHold; readonly unmount: () => void } => {
       const { result, unmount } = renderHook(() => useStepForm(bridge, stepKey, () => undefined), {
-        wrapper: bridgeWrapper(bridge, engine.clock),
+        wrapper: withAnnouncer(bridgeWrapper(bridge, engine.clock)),
       });
       return {
         get current() {
@@ -156,7 +156,7 @@ describe("a step's form submit", () => {
       return passThrough();
     });
     const { result } = renderHook(() => useStepForm(bridge, waitingFormStep(), () => undefined), {
-      wrapper: bridgeWrapper(bridge, engine.clock),
+      wrapper: withAnnouncer(bridgeWrapper(bridge, engine.clock)),
     });
     await act(async () => {
       engine.advance(WORKFLOW_READ_LATENCY_MS);
@@ -215,7 +215,7 @@ describe("a step's form submit", () => {
       subscribeSpy.mockRestore();
     });
     const { result } = renderHook(() => useStepForm(bridge, waitingFormStep(), () => undefined), {
-      wrapper: bridgeWrapper(bridge, engine.clock),
+      wrapper: withAnnouncer(bridgeWrapper(bridge, engine.clock)),
     });
     await act(async () => {
       engine.advance(WORKFLOW_READ_LATENCY_MS);

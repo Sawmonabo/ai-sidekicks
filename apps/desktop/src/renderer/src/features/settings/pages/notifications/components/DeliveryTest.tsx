@@ -1,3 +1,4 @@
+import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { NOTIFICATION_CONTROLS } from "../controls.js";
@@ -24,22 +25,30 @@ export function DeliveryTest(props: {
   const control =
     channel === "webAddress" ? NOTIFICATION_CONTROLS.testMessage : NOTIFICATION_CONTROLS.testEmail;
   const locale = useClockLocale();
-  const [status, setStatus] = useState<string>();
+  const [status, setStatus] = useState<{ words: string; failed: boolean }>();
+  const last = outcomeWords(lastOutcome, channel, microsoft, locale, false);
+  useAnnounceWhenChanged(
+    last,
+    lastOutcome && lastOutcome.result !== "delivered" ? "assertive" : "polite",
+    {
+      isReadSettlement: true,
+    },
+  );
   const [pending, setPending] = useState(false);
   async function send(): Promise<void> {
     setPending(true);
     setStatus(undefined);
     const reply = await callDaemon(bridge, "attention.delivery.test", { channel });
     setPending(false);
-    setStatus(
-      reply.status === "served"
-        ? outcomeWords(reply.value.outcome, channel, microsoft, locale, true)
-        : reply.refusal.code === "attention.delivery.storeUnavailable"
-          ? reply.refusal.cause === "locked"
-            ? "Nothing was sent: the keychain is locked."
-            : "Nothing was sent: the keychain could not be opened."
-          : refusalWords(reply.refusal),
-    );
+    setStatus({
+      words:
+        reply.status === "served"
+          ? outcomeWords(reply.value.outcome, channel, microsoft, locale, true)
+          : reply.refusal.code === "attention.delivery.storeUnavailable"
+            ? `Nothing sent · ${refusalWords(reply.refusal)}`
+            : refusalWords(reply.refusal),
+      failed: reply.status === "refused" || reply.value.outcome.result !== "delivered",
+    });
     refresh();
   }
   return (
@@ -55,13 +64,12 @@ export function DeliveryTest(props: {
         </button>
         <AnnouncedLine
           element="span"
-          words={pending ? "Sending…" : (status ?? "")}
-          politeness="polite"
+          words={pending ? "Sending…" : (status?.words ?? "")}
+          attempt={status}
+          politeness={status?.failed ? "assertive" : "polite"}
         />
       </div>
-      <p className="meridian-settings-page__aside">
-        {outcomeWords(lastOutcome, channel, microsoft, locale, false)}
-      </p>
+      <p className="meridian-settings-page__aside">{last}</p>
     </>
   );
 }

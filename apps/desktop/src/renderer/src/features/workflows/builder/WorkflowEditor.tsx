@@ -35,7 +35,7 @@ import { RunStatusChip } from "../components/RunStatusChip.js";
 import { layoutCanvas } from "../canvas/node-box.js";
 import { useRunRead } from "../hooks/useRunRead.js";
 import { useRunDocument } from "../runs/page/hooks/useRunDocument.js";
-import { PackageWarnings } from "../components/PackageWarnings.js";
+import { PackageWarnings, PACKAGES_NOT_LOCKED } from "../components/PackageWarnings.js";
 import { NodeLink } from "../components/NodeLink.js";
 import { WorkflowRefusal } from "../components/WorkflowRefusal.js";
 import { useWorkflowStart, type PartialExecution } from "../hooks/useWorkflowStart.js";
@@ -144,6 +144,12 @@ export function WorkflowEditor(props: {
   const { panel, setPanel } = launchRun;
   const starting = launchRun.state.kind === "sending";
   const hasPackageWarnings = saved !== undefined && saved.packageWarnings.length > 0;
+  // Opening an existing version stands. A save can fail to lock packages again in a new version.
+  useAnnounceWhenChanged(hasPackageWarnings ? PACKAGES_NOT_LOCKED : null, "assertive", {
+    isReadSettlement: true,
+    attempt: saved?.workflowVersionId,
+    isStanding: comparing,
+  });
   const providerFailure = useDraftProviderFailure();
   const runnable =
     hasServiceAnswered &&

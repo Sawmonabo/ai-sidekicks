@@ -24,6 +24,7 @@ import { WorkingIndicator } from "#renderer/components/WorkingIndicator/WorkingI
 import { WaitingWork } from "#renderer/components/WaitingWork/WaitingWork.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
+import { providerSentences } from "#renderer/lib/code-words.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import {
@@ -199,10 +200,14 @@ function RestartCard({
       {wait.waitingOn ? (
         <WaitingWork work={wait.waitingOn} className="meridian-boot-cover__line" />
       ) : (
-        <p className="meridian-boot-cover__line">The service couldn’t say what’s running.</p>
+        <p className="meridian-boot-cover__line">Couldn’t check what’s running</p>
       )}
       {request === "failed" ? (
-        <div role="alert">Couldn’t restart the background service.</div>
+        <AnnouncedLine
+          element="div"
+          words="Couldn’t restart the background service"
+          politeness="assertive"
+        />
       ) : null}
       <button
         type="button"
@@ -250,20 +255,21 @@ function NotAnsweringCard(props: {
   const retry = useDaemonStartAction(props.requestStart);
   const failure =
     props.cannotStart === undefined ? undefined : describeCannotStart(props.cannotStart);
-  const title = failure?.title ?? NOT_ANSWERING_MESSAGE;
+  const reason = failure?.title ?? NOT_ANSWERING_MESSAGE;
+  const title = props.updateFailed ? providerSentences(reason) : reason;
   const detail = [
-    failure?.detail,
-    props.updateFailed ? "Couldn’t finish recovering from the update." : undefined,
+    props.updateFailed && failure?.detail ? providerSentences(failure.detail) : failure?.detail,
+    props.updateFailed ? "Couldn’t recover from the update" : undefined,
   ]
     .filter(Boolean)
-    .join(" ");
+    .join(" · ");
   const restoreSessions =
     props.cannotStart?.reason === "savedSessionsUnrepaired" && props.recovery != null;
   return (
     <div className="meridian-boot-cover__card-line">
       <AnnouncedLine
         element={failure === undefined && !detail ? "span" : "div"}
-        words={detail ? `${title} ${detail}` : title}
+        words={detail ? `${title}${props.updateFailed ? " · " : " "}${detail}` : title}
         politeness="assertive"
       >
         {title}

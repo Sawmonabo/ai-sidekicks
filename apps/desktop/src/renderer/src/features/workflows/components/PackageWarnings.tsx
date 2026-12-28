@@ -18,7 +18,7 @@ export function PackageWarnings({
   if (definition.packageWarnings.length === 0) return null;
   const draft = new Map(nodes?.map((node) => [node.id, node]));
   return (
-    <div role="status">
+    <div>
       <strong>{PACKAGES_NOT_LOCKED}</strong>
       {definition.packageWarnings.map(({ nodeId, detail }) => {
         const node = draft.get(nodeId);

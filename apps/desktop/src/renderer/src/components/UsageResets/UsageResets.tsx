@@ -1,3 +1,7 @@
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
+import { LoadingNotice } from "../LoadingNotice/LoadingNotice.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { TryAgainButton } from "../TryAgainButton/TryAgainButton.js";
 import type {
   ProviderUsageReset,
@@ -52,30 +56,13 @@ export function UsageResets(props: {
   function content(): ReactNode {
     switch (step.kind) {
       case "list":
-        if (list === undefined) return <p>Checking your available resets...</p>;
-        if (list?.availableCount === 0)
-          return <p>You don't have any usage limit resets available.</p>;
-        if (!list?.credits?.length)
-          return (
-            <>
-              <p>Couldn't load usage limit resets</p>
-              {props.retry && <TryAgainButton onPress={props.retry} />}
-            </>
-          );
         return (
-          <>
-            <p>{quantity(list.availableCount, "usage limit reset")} available.</p>
-            {list.credits.map((credit) => (
-              <button
-                type="button"
-                key={credit.creditId}
-                className="meridian-action-button meridian-action-button--regular meridian-action-button--raised meridian-usage-resets__credit"
-                onClick={() => setStep({ kind: "confirm", credit, account: props.account })}
-              >
-                <Credit credit={credit} locale={locale} />
-              </button>
-            ))}
-          </>
+          <ResetList
+            list={list}
+            locale={locale}
+            retry={props.retry}
+            choose={(credit) => setStep({ kind: "confirm", credit, account: props.account })}
+          />
         );
       case "confirm":
         return (
@@ -107,11 +94,16 @@ export function UsageResets(props: {
           </>
         );
       case "redeeming":
-        return <p>Resetting your usage...</p>;
+        return <AnnouncedLine element="p" words="Resetting your usage..." politeness="polite" />;
       case "retry":
         return (
           <>
-            <p>Couldn't reset usage. Please try again.</p>
+            <AnnouncedLine
+              element="p"
+              words="Couldn't reset usage. Please try again."
+              politeness="assertive"
+              attempt={step}
+            />
             <button
               type="button"
               className="meridian-clickable-word"
@@ -124,11 +116,21 @@ export function UsageResets(props: {
       case "done":
         switch (step.answer.outcome) {
           case "nothingToReset":
-            return <p>Your usage does not need a reset right now.</p>;
+            return (
+              <AnnouncedLine
+                element="p"
+                words="Your usage does not need a reset right now."
+                politeness="polite"
+              />
+            );
           case "noCredit":
             return (
               <>
-                <p>That reset is no longer available. Refresh to see your current resets.</p>
+                <AnnouncedLine
+                  element="p"
+                  words="That reset is no longer available. Refresh to see your current resets."
+                  politeness="assertive"
+                />
                 <button
                   type="button"
                   className="meridian-action-button meridian-action-button--compact meridian-action-button--outline"
@@ -143,11 +145,15 @@ export function UsageResets(props: {
             );
           case "reset":
             return (
-              <p>
-                {step.answer.availableCount === null
-                  ? "Usage reset."
-                  : `Usage reset. You have ${quantity(step.answer.availableCount, "usage limit reset")} left.`}
-              </p>
+              <AnnouncedLine
+                element="p"
+                politeness="polite"
+                words={
+                  step.answer.availableCount === null
+                    ? "Usage reset."
+                    : `Usage reset. You have ${quantity(step.answer.availableCount, "usage limit reset")} left.`
+                }
+              />
             );
         }
     }
@@ -176,9 +182,13 @@ export function UsageResets(props: {
       </Popover.Trigger>
       <OverlayPopoverPopup side="top" sideOffset={4} className="meridian-usage-resets">
         <Popover.Title>
-          {step.kind === "confirm" ? "Use this reset?" : "Usage limit resets"}
+          {step.kind === "confirm" ? (
+            <AnnouncedLine element="span" words="Use this reset?" politeness="polite" />
+          ) : (
+            "Usage limit resets"
+          )}
         </Popover.Title>
-        <div aria-live="polite">{content()}</div>
+        <div className="meridian-usage-resets__content">{content()}</div>
         {step.kind !== "confirm" && step.kind !== "redeeming" && (
           <Popover.Close className="meridian-action-button meridian-action-button--compact meridian-action-button--outline">
             {step.kind === "done" ? "Close" : "Cancel"}
@@ -199,6 +209,58 @@ type Step =
   | { readonly kind: "redeeming" }
   | { readonly kind: "retry"; readonly request: ProviderUsageResetRequest }
   | { readonly kind: "done"; readonly answer: ProviderUsageResetOutcome };
+
+function ResetList({
+  list,
+  locale,
+  retry,
+  choose,
+}: {
+  readonly list: ProviderUsageResets | null | undefined;
+  readonly locale: string;
+  readonly retry: (() => void) | undefined;
+  readonly choose: (credit: ProviderUsageReset) => void;
+}): ReactNode {
+  const clock = useClock();
+  const summary =
+    list === undefined
+      ? undefined
+      : list?.availableCount === 0
+        ? "You don't have any usage limit resets available."
+        : list?.credits?.length
+          ? `${quantity(list.availableCount, "usage limit reset")} available.`
+          : null;
+  useAnnounceWhenChanged(summary, "polite", { isReadSettlement: true });
+  if (summary === undefined)
+    return <LoadingNotice clock={clock} title="Checking your available resets..." />;
+  if (summary === null)
+    return (
+      <>
+        <AnnouncedLine
+          element="p"
+          words="Couldn't load usage limit resets"
+          politeness="assertive"
+        />
+        {retry && <TryAgainButton onPress={retry} />}
+      </>
+    );
+  return (
+    <>
+      <p>{summary}</p>
+      {list?.availableCount !== 0 &&
+        list?.credits?.map((credit) => (
+          <button
+            type="button"
+            key={credit.creditId}
+            className="meridian-action-button meridian-action-button--regular meridian-action-button--raised meridian-usage-resets__credit"
+            onClick={() => choose(credit)}
+          >
+            <Credit credit={credit} locale={locale} />
+          </button>
+        ))}
+    </>
+  );
+}
 
 function Credit({
   credit,
