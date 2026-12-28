@@ -23,7 +23,7 @@ The system context, control-plane architecture, and machine model all depend on 
 
 ## Decision
 
-We will keep code execution on the user's own machines, each session on the machine it was started on, and use the person's own control plane for identity, the account's statement chain and its device and machine registry, the relay between their devices and their machines, delivery of push notices each machine has already sealed, and shared metadata.
+We will keep code execution on the user's own machines, each session on one machine at a time under the [Move or copy](../specs/027-remote-control.md#moving-or-copying-a-session) rules, and use the person's own control plane for identity, the account's statement chain and its device and machine registry, the relay between their devices and their machines, delivery of push notices each machine has already sealed, and shared metadata.
 
 ### Thesis — Why This Option
 

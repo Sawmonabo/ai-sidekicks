@@ -41,7 +41,7 @@ Primary actors:
 ## Data Flow
 
 1. The user creates a session from the desktop app or CLI, or opens an existing one from another linked device.
-2. The control plane authenticates the device and relays its channel to each of the user's machines, and the channel moves onto a direct path wherever the device and that machine can reach each other; the device asks each machine whether it holds the session and opens it on the one that does.
+2. The control plane authenticates the device and relays its channel to each of the user's machines, and the channel moves onto a direct path wherever the device and that machine can reach each other; the device opens the session on its [current execution owner](../specs/027-remote-control.md#one-user-many-devices-any-number-of-machines).
 3. The local runtime daemon on the session's machine provides the session's workspaces and agents.
 4. Runs execute locally through provider drivers and workspace services.
 5. Local runtime events append to the canonical local event log and publish live updates.

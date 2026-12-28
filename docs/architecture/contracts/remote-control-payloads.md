@@ -93,6 +93,18 @@ Account and device actions, local host callbacks, notification settlement, conne
 
 The local service follows `preview.portShare.subscribe` once for a selected machine, even while its views are in the background. Desktop readers share that list. The service replaces any received `localPort` with the localhost number it has reserved on this computer, starting at the shared port and advancing to the next free number on conflict. It omits `localPort` when it cannot listen, including on a read-only connection. Other hosts omit the field. Only the service opens `preview.portTunnel.*` calls for the desktop. Ending the last selection, removing the share or losing permission closes the corresponding listeners and forwards.
 
+### Session transfers
+
+The [session controls](../../specs/027-remote-control.md#interfaces-and-contracts) address the source daemon. Only authenticated machine peers can call the following methods. The Rust definitions in `crates/sidekicks-contracts/src/session/transfer.rs` and `transfer/blocks.rs` specify the payloads.
+
+| Method under `session.transfer` | Effect |
+| --- | --- |
+| `destination` | Resolve local project, placement and account choices without accepting a peer-supplied filesystem path. |
+| `prepare` | Reserve inert storage for an approved plan, destination session ID, ownership revision, inventory digest and byte count. |
+| `inventory`, `gaps`, `send` | Register inventory pages, report missing or damaged ranges and supply the required blocks. |
+| `verify`, `activate` | Check the staged workspace and history, then publish once when authorized. |
+| `receipt`, `discard` | Read the durable phase or withdraw an unactivated reservation. A missing reply leaves the outcome unresolved. |
+
 ### Local device actions
 
 `controlPlane.call` uses the signed-in account on this computer. The service supplies the DPoP proof for each request. Only a local caller can select one of these actions. No signing key or account token reaches the window or CLI.

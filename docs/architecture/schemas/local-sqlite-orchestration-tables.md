@@ -164,15 +164,16 @@ CREATE TABLE session_exchanges (
 
 CREATE INDEX idx_session_exchanges_peer ON session_exchanges(peer_session_id);
 
--- Every message addressed to a PAUSED session, in arrival order. The daemon holds them while the
--- session is paused and delivers them one at a time in this order when it continues; a row is deleted
--- when its message is delivered, so the table is empty whenever nothing is being held.
+-- Held messages and incoming events share arrival order per target. A request watch
+-- records its grant as requestWatch:<id> and queues a requestUpdate with the watch
+-- position in one write. Check the grant and destination again before delivery.
 CREATE TABLE session_paused_message_queue (
-  target_session_id  TEXT NOT NULL,   -- the paused session the message is addressed to
+  target_session_id  TEXT NOT NULL,   -- the receiving session
   arrival_sequence   INTEGER NOT NULL CHECK (arrival_sequence >= 1),  -- arrival order at the daemon, per target session. Delivery follows it exactly: a queue that delivered out of order would rewrite the conversation the sending session believes it had
-  source_session_id  TEXT NOT NULL,   -- the sending session
-  source_event_id    TEXT NOT NULL,   -- the send's own tool event on the SENDING session's log, which is where the message text already lives (session_events.content_payload holds tool-call arguments). No foreign key, for the reason the event log's own session_id carries none, and no body column: a second copy of the words would be a second record of them
+  source_session_id  TEXT NOT NULL,   -- original sender address or event grant
+  source_event_id    TEXT NOT NULL,   -- the original event holds the words, on the recipient for external events
   arrived_at         TEXT NOT NULL,
+  attempts           INTEGER NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 2),
   PRIMARY KEY (target_session_id, arrival_sequence),
   UNIQUE (target_session_id, source_event_id)  -- one hold per send, so a re-delivery attempt after a restart queues nothing twice
 ) STRICT;

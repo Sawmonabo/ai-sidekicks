@@ -11,7 +11,7 @@ Every V1 feature has a spec; feature #21 (Remote Control) is specified in [Spec-
 | # | Feature | Spec(s) |
 | --- | --- | --- |
 | 1 | Session creation | [Spec-001](../specs/001-session-core.md) |
-| 2 | Machine registration | [Spec-002](../specs/002-machine-registration.md) — the machine that runs your sessions registers once with the control plane, keyed by the machine and its owner, and is reached straight across the network where a device can reach it, and through the relay otherwise; it is reachable while its relay connection is up, and a session never moves to another machine |
+| 2 | Machine registration | [Spec-002](../specs/002-machine-registration.md) — the machine that runs your sessions registers once with the control plane, keyed by the machine and its owner, and is reached straight across the network where a device can reach it, and through the relay otherwise; it is reachable while its relay connection is up. [Move or copy](../specs/027-remote-control.md#moving-or-copying-a-session) works between linked computers with one execution owner per session |
 | 3 | Single-agent runs (Codex, Claude) | [Spec-004](../specs/004-provider-driver-contract-and-capabilities.md) |
 | 4 | Queue, steer, pause, resume, interrupt | [Spec-003](../specs/003-queue-steer-pause-resume.md) |
 | 5 | Approval gates | [Spec-010](../specs/010-approvals-permissions-and-trust-boundaries.md) |
@@ -67,7 +67,7 @@ Cross-cutting V1 specs that multiple V1 features depend on. These are required b
 
 | Spec | Coverage |
 | --- | --- |
-| [Spec-009](../specs/009-gitflow-pr-and-diff-attribution.md) | Gitflow, PR preparation, and diff attribution |
+| [Spec-009](../specs/009-gitflow-pr-and-diff-attribution.md) | Gitflow, diff attribution and [linked requests](../specs/009-gitflow-pr-and-diff-attribution.md#linked-requests) with optional watches, host merge controls and safe worktree cleanup |
 | [Spec-016](../specs/016-hosted-account-and-identity.md) | Hosted account and identity |
 | [Spec-017](../specs/017-notifications-and-attention-model.md) | Notifications and attention model |
 | [Spec-018](../specs/018-observability-and-failure-recovery.md) | Observability and failure recovery |

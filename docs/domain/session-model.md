@@ -36,7 +36,7 @@ A session is the durable container that holds:
 
 - Every core runtime and communication record belongs to exactly one session.
 - Session identity remains stable across reconnects, client restarts, and transport changes.
-- A session runs on the one machine it was started on for its whole life. Nothing moves it, copies it, or sends its work to another machine.
+- One machine at a time can run a session. [Move or copy](../specs/027-remote-control.md#moving-or-copying-a-session) requires an explicit choice. Move keeps the ID and changes the execution owner. Copy creates an independent session linked to its origin.
 - A session may host multiple active runs at the same time.
 - A session may outlive the presence of any currently connected client.
 - Opening a live session from another of the user's devices opens the existing session on the machine that holds it; it never clones or forks the session.
@@ -45,7 +45,7 @@ A session is the durable container that holds:
 ## Relationships To Adjacent Concepts
 
 - [User And Device Model](./user-and-device-model.md) describes who owns the session and which devices drive it.
-- `Machine` is the computer that runs the session. A session has exactly one, fixed when the session starts.
+- `Machine` is the computer that runs the session. Only a confirmed Move changes this relationship.
 - `Agent` and `Run` describe who executes work and which stretch of an agent's work is in progress ([Agent And Run Model](./agent-and-run-model.md)); each agent's runs continue its provider conversation.
 - `RepoMount`, `Workspace`, and `Worktree` describe the code-bearing execution contexts used by runs inside the session.
 - `local-only` describes a connectivity state of the one session; it is not a second root model and not a second kind of session.
@@ -81,14 +81,14 @@ Every session is created and held by the daemon of the machine that runs it; the
 1. **Session IDs are daemon-assigned UUID v7** per [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562.html) (Standards Track, May 2024). UUID v7 is lexicographically sortable by creation timestamp, so sessions stay orderable by when they were created.
 2. **The daemon generates every session ID.** A session is fully functional with no control-plane contact, and its ID never changes.
 3. **`provisioning -> active` happens on the machine.** It runs once the session's initial storage on its machine is ready, and never waits on the control plane.
-4. **The owner is derived, not stored.** One account owns the machine, so the owner of every session on it is that account's user ([User And Device Model §Session Ownership](./user-and-device-model.md#session-ownership)).
+4. **The user is derived from the account.** One account owns the machine, so the owner of every session on it is that account's user ([User And Device Model §Session Ownership](./user-and-device-model.md#session-ownership)).
 5. **Reaching the session from another device changes nothing about it.** While the machine has no relay connection the session is in `local-only` continuity; once the connection is up, the user's other devices open the same session on its machine, and a device whose channel already runs on a direct path keeps it open through a relay outage. Nothing is promoted, copied or re-created.
 
 State-machine precedent for the `provisioning -> active` split: Kubernetes Pod (`Pending -> Running`) and Amazon ECS (`PROVISIONING -> PENDING -> ACTIVATING -> RUNNING`) both treat creation-time resource allocation as a distinct pre-ready phase from steady-state operation.
 
 ## Example Flows
 
-- Example: A user creates a new session around a repository on one of their machines and starts an implementation run. All later messages, approvals, diffs, and artifacts remain inside that same session, on that machine.
+- Example: A user creates a new session around a repository on one of their machines and starts an implementation run. All later messages, approvals, diffs, and artifacts remain inside that same session, even after a Move.
 - Example: A device reconnects after a transport failure. The session remains `active`, and the device reopens the existing session instead of creating a second one.
 - Example: A user starts work while their machine has no relay connection. The session is the same domain object in `local-only` continuity, fully usable on that machine, and the user's other devices open it once the connection is back, or at once where a device's channel already runs on a direct path to the machine.
 

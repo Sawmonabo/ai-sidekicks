@@ -25,7 +25,7 @@ A **user** is the identity everything else hangs off. There is one, and every de
 
 A **device** is a client. It reads the transcript, sends, steers, stops, approves, drives agents, views the diff, and uses the terminal — and it does none of that itself. It asks the machine to. A device has its own identity key, minted on the device and kept there, which is what lets the log record not just that the account acted but which device acted.
 
-A **machine** is the computer where the work happens: provider processes, the working tree, the shell. A person may have any number of machines. A session runs on exactly one of them, the one it was started on, for its whole life. The desktop app on that computer acts with the machine's own key, so the computer is one machine under one name, never a machine and a device.
+A **machine** is the computer where the work happens: provider processes, the working tree, the shell. A person may have any number of machines. Only one of them can execute a given session at a time. The desktop app on that computer acts with the machine's own key, so the computer is one machine under one name, never a machine and a device.
 
 ## What This Is Not
 
@@ -37,7 +37,7 @@ A **machine** is the computer where the work happens: provider processes, the wo
 ## Invariants
 
 - A session has exactly one owner, and that owner is a user.
-- A session runs on exactly one machine, the one it was started on, for its whole life.
+- Only [Move or copy](../specs/027-remote-control.md#moving-or-copying-a-session) changes a session's execution owner or creates a separate session on another computer.
 - Every device belongs to exactly one user.
 - Every machine belongs to exactly one user.
 - A device's secret identity key never leaves the device.
@@ -47,15 +47,15 @@ A **machine** is the computer where the work happens: provider processes, the wo
 
 ## Session Ownership
 
-Ownership is derived, not declared. One account owns the machine, so the owner of every session on it is that account's user. Nothing is stored or checked per session: an event records the device it came from, never a person, and the control plane keeps no session record, so there is no second copy to keep in step. Ownership does not move.
+Ownership is derived, not declared. One account owns the machine, so the owner of every session on it is that account's user. An event records the originating device. The control plane keeps no session record. The user's ownership stays the same when the daemons transfer execution.
 
 ## Relationships To Adjacent Concepts
 
 - **User → device.** One user, many devices. The link is a `device.linked` statement on the account's statement chain, signed by a device or machine the chain already trusts and carrying the device's public identity key.
 - **User → machine.** One user, any number of machines. The first machine opens the account's statement chain with a `machine.added` statement it signs itself; every later machine joins either at its sign-in, its `machine.added` signed by one of the account's passkeys, or by linking, which records its `machine.added` signed by the device or machine that links it. The machine's registration names the owning user.
 - **Session → user.** Exactly one owner.
-- **Session → machine.** Exactly one machine, for the session's whole life.
-- **Device → machine.** No ownership edge at all. A device trusts every machine the chain trusts, holds one encrypted channel to each machine it can reach, and opens a session by asking each machine whether it holds it.
+- **Session → machine.** One machine at a time. Move changes this relationship. Copy creates a new session with its own relationship.
+- **Device → machine.** No ownership edge at all. A device trusts every machine the chain trusts, holds one encrypted channel to each machine it can reach, and opens a session by asking reachable machines which one owns its address.
 
 ## Lifecycle
 

@@ -44,9 +44,11 @@ Liveness data is ephemeral. A device or a machine is reachable while its relay c
 
 Governed by [ADR-016: Shared Event-Sourcing Scope](../decisions/016-shared-event-sourcing-scope.md).
 
-V1 scopes event-sourcing to per-machine local event logs. Each session runs on one owning machine for its whole life, and that machine's daemon owns the session's authoritative `session_events` table in its Local SQLite (Plan-001 owner; see [local-sqlite-schema.md](./schemas/local-sqlite-schema.md)). There is no shared session event log in the hosted account's database; [the Hosted Account Schema](./schemas/hosted-account-schema.md) holds coordination records only.
+V1 scopes event-sourcing to per-machine local event logs. The current execution owner holds the session's authoritative `session_events` table in its Local SQLite (Plan-001 owner; see [local-sqlite-schema.md](./schemas/local-sqlite-schema.md)). There is no shared session event log in the hosted account's database; [the Hosted Account Schema](./schemas/hosted-account-schema.md) holds coordination records only.
 
-**Cross-device event delivery.** Another device reads a session, live and in its history, over its own sealed channel to the owning machine ([ADR-010](../decisions/010-tokens-passkeys-and-the-remote-channel.md)); the relay carries those frames without reading them, and no other daemon appends a copy of the session's events.
+**Cross-device event delivery.** Another device reads a session, live and in its history, over its own sealed channel to the owning machine ([ADR-010](../decisions/010-tokens-passkeys-and-the-remote-channel.md)); the relay carries those frames without reading them. Opening a session never replicates its log.
+
+**Explicit transfers.** [Move or copy](../specs/027-remote-control.md#moving-or-copying-a-session) carries a verified history between the two daemons. An inert capture or retained prefix cannot admit work. Move hands off the authoritative session. Copy publishes an independent history under a new session ID. The daemons keep operation receipts and ownership revisions locally.
 
 **Audit across machines (accepted trade-off).** No single query spans all of the person's machines: each machine answers for the sessions it runs, and an audit or export covering several machines reads each one. The control plane holds no event payloads, which is the cost of a relay that sees no session content.
 

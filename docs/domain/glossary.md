@@ -12,7 +12,7 @@ This glossary covers the primary domain terms from `vision.md` and the canonical
 
 | Term | Definition |
 | --- | --- |
-| `Session` | The app's primary object: the container for the lead and its helpers, their runs, queue items, workspaces, artifacts, and approvals, owned by one user and run by one machine for its whole life. |
+| `Session` | The app's primary object: the container for the lead and its helpers, their runs, queue items, workspaces, artifacts, and approvals, owned by one user and run by one machine at a time. |
 | `User` | The account holder — the single human actor a session belongs to, with one stable identity across every device they connect from. |
 | `Device` | A connected client of that account — a phone, a laptop app, a second desktop. Listed on screen on the **Devices** page of Settings. Defined in [User And Device Model](./user-and-device-model.md). |
 | `Presence` | The ephemeral liveness of one of the user's own devices or machines — which of them are currently reachable. It is never a roster of other people. |

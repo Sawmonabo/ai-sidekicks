@@ -32,7 +32,7 @@ vision.md §5. Session Engine promises event-sourcing semantics without scoping 
 
 ## Decision
 
-**V1 ships Option B: per-machine local event logs.** Each session runs on exactly one owning machine for its whole life, and that machine's daemon owns the session's authoritative `session_events` table in its Local SQLite store, appending every event with a monotonic per-session sequence. No other daemon holds a copy of a session's log: another device reads the session, live and in its history, over its own sealed channel to the owning machine, and the relay carries those frames without reading them. The control plane's store holds coordination records only (sessions, the device registry, device-liveness history, each machine's registration) and does not store session event streams.
+**V1 ships Option B: per-machine local event logs.** The current execution owner holds the session's authoritative `session_events` table in its Local SQLite store, appending every event with a monotonic per-session sequence. Another device reads the session over its sealed channel to the owning machine. [Move or copy](../specs/027-remote-control.md#moving-or-copying-a-session) allows the two daemons to exchange a verified capture. A retained prefix or prepared copy grants no execution rights. Move hands authority to one destination and Copy creates an independent log under a new ID. The control plane's store holds coordination records only (the device registry, device-liveness history, each machine's registration) and does not store session event streams.
 
 Option A is rejected. The relay never holds a byte of a session, so there is no shared log for it or the control plane to keep.
 
@@ -87,7 +87,7 @@ The Linear pattern stays on record as the counterexample for a server that may r
 
 ### Option B: Per-machine local event logs (Chosen)
 
-- **What:** Each machine's daemon owns a `session_events` table in its Local SQLite (already declared in [local-sqlite-schema.md](../architecture/schemas/local-sqlite-schema.md), owned by Plan-001), holding the sessions that machine runs. Every event of a session is appended there, with `UNIQUE(session_id, sequence)` monotonic per session. Other devices read a session over their own channel to its owning machine (ADR-010); no other daemon appends a copy.
+- **What:** Each machine's daemon owns a `session_events` table in its Local SQLite (already declared in [local-sqlite-schema.md](../architecture/schemas/local-sqlite-schema.md), owned by Plan-001), holding the sessions that machine runs. Every event of a session is appended there, with `UNIQUE(session_id, sequence)` monotonic per session. Other devices read a session over their own channel to its owning machine (ADR-010); an ordinary read creates no replica.
 - **Steel man:** Cryptographically coherent with the zero-knowledge relay. Matches the ecosystem norm for replicated-log and collaborative-editor systems (Kleppmann, Automerge, Zed, Replicache). Each daemon is authoritative for its own view and can rebuild offline. No trust is placed in the relay beyond message routing. Schema already de facto implements this.
 - **Weaknesses:** No single query spans all of the person's machines: each machine answers for the sessions it runs, and an audit or export covering several machines reads each one.
 
@@ -108,7 +108,7 @@ The Linear pattern stays on record as the counterexample for a server that may r
 
 ### Positive
 
-- A session's content never leaves its owning machine except over a device's own sealed channel.
+- Remote reads and explicit transfers carry session content only over authenticated, sealed channels.
 - Cryptographically coherent with the zero-knowledge relay: the relay sees ciphertext and routes it; it does not own any log.
 - Matches replicated-log ecosystem precedent (Kleppmann, Automerge, Zed, Replicache).
 - Each daemon is authoritative for its own view and can rebuild offline.
@@ -117,11 +117,11 @@ The Linear pattern stays on record as the counterexample for a server that may r
 ### Negative (accepted trade-offs)
 
 - **One read per machine.** A question about one session is answered by its owning machine's log alone. A question that spans sessions on two machines — every session touched this week, say — reads each machine and combines the answers; there is no single-query shortcut. This is the accepted cost of a relay that holds no session content.
-- **No ordering across machines.** A session's `sequence` is monotonic within its owning machine's log, and nothing orders events across machines. Nothing needs to, because no session spans two machines; a consumer that lines up two machines' sessions by time uses wall-clock timestamps, never raw sequence numbers.
+- **No ordering across machines.** A session's `sequence` is monotonic within its owning machine's log, and nothing orders events across machines. A consumer that lines up two machines' sessions by time uses wall-clock timestamps, never raw sequence numbers.
 
 ### Unknowns
 
-- None open: a session's events live only on its owning machine, so no question of ordering or collecting one session's events across machines arises.
+- The execution owner answers for the session's history. Readers never combine retained prefixes from earlier owners.
 
 ## References
 

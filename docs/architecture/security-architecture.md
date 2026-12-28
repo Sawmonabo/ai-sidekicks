@@ -274,7 +274,7 @@ The **Read the transcript, artifacts, and device presence** row above also gover
 
 **Machine boundaries:**
 
-- Owning a session does NOT imply machine trust. A session runs only on the machine it was started on, and no machine executes anything for another.
+- Owning a session does not imply machine trust. [Move or copy](../specs/027-remote-control.md#moving-or-copying-a-session) requires current authorization at both endpoints for that session and selection. A transfer grants neither arbitrary peer execution nor access to credentials. A prepared destination stays inert until activation. Only the current machine may admit work.
 - Every channel is end-to-end encrypted between one device and one machine, on the direct path or through the relay. A desktop app on another computer reaches a machine through its own service, service to service, and no machine executes anything for another over that channel.
 
 ---

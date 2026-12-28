@@ -95,7 +95,7 @@ We will run one background service per Windows computer, the native Windows daem
 - **Reversal cost:** Days. The WSL server's role sits behind one routing interface chosen by a session's place; replacing the channel changes the daemon's channel end and the WSL server, not the clients, the store or custody.
 - **Blast radius:** Where a session runs on a Windows computer with WSL, the WSL server and its channel, the per-place provider readings in Settings › Providers, the per-place account homes and the private mount.
 - **Migration path:** Replace the channel with another carrier between the same two ends; the store, custody, the pipe and each session's place are unchanged.
-- **Point of no return:** None for the transport. A session's place is written at creation, so a later design keeps each session in its place.
+- **Point of no return:** None for the transport. A session keeps its place on each computer, including when a [Move](../specs/027-remote-control.md#moving-or-copying-a-session) brings it back.
 
 ## Consequences
 

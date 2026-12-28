@@ -5,16 +5,13 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 ## Plan-001 — Session Core
 
 ```ts
-// SessionCreate
 interface SessionCreateRequest {
-  // A UUID. A create retried with a key the daemon already recorded answers the session that key made, as it stands now, and makes nothing.
+  // A UUID. Retry returns the existing session. A reviewed checkout must match the original binding.
   clientIdempotencyKey: string;
-  // Where the new session works, bound in this same call, so no session exists unbound and its shape is known from its first record.
   binding: SessionBinding;
   // Without a definition, supply a complete SessionLead. The daemon chooses the current account. With a definition, supply only the settings to change in its selected binding.
   lead?: SessionLead | AgentBindingOverrides;
-  // A fresh draft with no picked or remembered model can let the provider select it. Its modelId is then a preview. Omit largerWindow and leadDefinitionId.
-  // A chosen effort or speed still applies to the provider's selection.
+  // Without a chosen or remembered model, modelId can be a preview. Omit largerWindow and leadDefinitionId. Effort and speed still apply.
   useProviderModel?: true;
   // A draft can choose either control. Activation takes each missing value from the provider. The service records these choices with the key while the project is still cloning.
   permissionLevel?: PermissionLevel;
@@ -30,19 +27,21 @@ interface SessionCreateRequest {
   groupId?: SessionGroupId;
 }
 
-// A chat names nothing more: the daemon makes the chat's managed workspace inside the create and
-// registers it as a mount whose managed origin names this one chat. A project names the project and
-// where the session works in it — the project's own checkout (`boundRoot`) or a worktree of its own
-// (`provisionedWorktree`) — and the daemon binds the session to the project's attached mount and
-// checks, in the same step, that the picked root belongs to the project, the check `workspace.bind`
-// makes when a chat converts. A mount belongs to the machine, not to one session, so every project
-// session binds to the project's one mount.
-type SessionBinding =
-  | { kind: "chat" }
-  | { kind: "project"; projectId: ProjectId; executionMode: ExecutionMode };
+// Create registers a chat's managed mount or checks the selected root on the project's shared mount.
+type SessionBinding = { kind: "chat" } | SessionProjectBinding;
+interface SessionProjectBinding {
+  kind: "project";
+  projectId: ProjectId;
+  executionMode: ExecutionMode; // boundRoot or provisionedWorktree
+  requestHead?: SessionRequestHead;
+}
+interface SessionRequestHead {
+  request: ChangeRequestIdentity;
+  headCommitId: string;
+  reviewContext: ReviewContext;
+}
 type SessionLead = Omit<AgentProviderBinding, "providerAccountId">;
-// Before changing a draft's settings after a lost reply, look up the original key. The lookup
-// waits for a concurrent create on this key and never starts or resumes provisioning.
+// After a lost reply, look up the key before editing. Lookup waits for a concurrent create and never provisions.
 interface SessionCreateReadRequest {
   clientIdempotencyKey: string;
 }
@@ -55,7 +54,7 @@ interface SessionCreateResponse {
   sessionId: SessionId;
   shape: SessionShape;
   state: SessionState;
-  // Where it runs, written at its creation and never changed; absent on macOS and Linux.
+  // Local execution place, fixed on this computer and absent on macOS and Linux.
   place?: Place;
   // True for a lookup or a create that found this session under the key.
   isReplay: boolean;
@@ -81,17 +80,17 @@ interface SessionCreatedPayload {
   sessionId: SessionId;
   shape: SessionShape;
   mainAgent: AgentListEntry; // the agent as `agent.subscribe` describes it, one shape for one live agent
-  // Only a fork records a parent session and the cursor of the message it forked at.
+  // A fork or cross-computer copy records its parent and anchor.
   parent?: { sessionId: SessionId; anchorCursor: EventCursor };
   // Present exactly on a Try-it scratch session (`scratch` on SessionCreateRequest).
   scratchForDefinitionId?: AgentDefinitionId;
   actor?: DeviceId; // the device of the connection that created it
-  // Fixed for life on Windows ("windows" or { distro: string }), absent on macOS and Linux.
+  // Fixed on this Windows computer ("windows" or { distro: string }), absent on macOS and Linux.
   place?: Place;
 }
 
 interface SessionExistsResponse {
-  exists: boolean;
+  exists: boolean; // Only the current owner claims the address after a Move.
 }
 
 // SessionRead
@@ -200,7 +199,7 @@ interface SessionRecord {
   id: SessionId;
   state: SessionState;
   shape: SessionShape;
-  place?: Place; // where it runs, written at its creation and never changed; absent on macOS and Linux
+  place?: Place; // fixed per computer, absent on macOS and Linux
   // The session's own name. Absent means untitled, which is the ordinary state: a surface listing an
   // untitled session shows its first message rather than a generated title, so no default is
   // materialized here.
@@ -544,7 +543,7 @@ interface SessionTargetRequest {
 // is refused `session.conversion.refused`, reason `conversionUnfinished`. The path is read in the
 // chat's own place: a Linux path in the chat's distribution, a drive path or its `/mnt/<drive>`
 // form on Windows; a folder in another place is refused `session.conversion.refused`, reason
-// `folderInAnotherPlace`, naming the chat's `place`, since a session's place never changes. A retry
+// `folderInAnotherPlace`, naming the chat's `place`, since conversion keeps the local place. A retry
 // with the key of a finished conversion answers it and copies nothing. Files whose copies land just
 // before the daemon stops, and so have no record yet, read as `repositoryHasFile` when the
 // conversion resumes.
@@ -742,6 +741,7 @@ type SessionListEntry = (
   sessionId: SessionId;
   name?: string; // absent while untitled; the row then shows firstMessagePreview
   firstMessagePreview?: string;
+  frozen?: boolean; // Transfer holds writes or another computer owns this session.
   state: SessionState;
   activity: "running" | "waiting" | "done" | "failed" | "idle";
   activityRenewedAt: string; // republished every 15 s while running or waiting; older than 45 s reads idle
@@ -852,7 +852,7 @@ The inspector opts one hosted session into an incoming webhook with `sessionId`,
 
 A local relay sends `POST /session-hooks/{subscriptionId}` on the shared loopback listener with `Authorization: Bearer <token>`, one `Idempotency-Key` of 1–128 visible ASCII characters without spaces and JSON containing `event`, plain-text `body` (up to 8,192 characters) and optional HTTPS `link` (up to 2,048 characters). Keep credentials out of the URL and body. HTTP 202 means queued, 200 an accepted retry and 409 a reused key with different content. The original event remains untrusted data. The sender has no session address, approval rights or reply route.
 
-The console's `session.*` operations beyond the [Plan-005](../../plans/005-local-ipc-and-daemon-control.md) Phase 3 rows registered in local-ipc-payloads.md §JSON-RPC Method-Name Registry. Names follow the [wire-name grammar](./local-ipc-payloads.md#wire-name-grammar). These ride the **daemon JSON-RPC transport only**: a session's name, its working folder, its draft, its staged files and its mute are machine-local state the terminal-owning daemon is the record authority for, so no control-plane route sibling exists — the `repoMount.*` / `project.*` / `worktree.*` / `workspace.*` / `approval.*` posture. Method strings stay imperative and disjoint-by-form from the past-participle [Spec-005](../../specs/005-session-event-taxonomy-and-audit-log.md) durable event names (`session.renamed`, `session.goal.updated`, `session.muted`).
+For transfer operations, see the [source controls](../../specs/027-remote-control.md#interfaces-and-contracts) and [machine-only calls](./remote-control-payloads.md#session-transfers). The following table lists the console's other `session.*` operations beyond the [Plan-005](../../plans/005-local-ipc-and-daemon-control.md) Phase 3 rows registered in local-ipc-payloads.md §JSON-RPC Method-Name Registry. Names follow the [wire-name grammar](./local-ipc-payloads.md#wire-name-grammar). These ride the **daemon JSON-RPC transport only**: a session's name, its working folder, its draft, its staged files and its mute are machine-local state the terminal-owning daemon is the record authority for, so no control-plane route sibling exists — the `repoMount.*` / `project.*` / `worktree.*` / `workspace.*` / `approval.*` posture. Method strings stay imperative and disjoint-by-form from the past-participle [Spec-005](../../specs/005-session-event-taxonomy-and-audit-log.md) durable event names (`session.renamed`, `session.goal.updated`, `session.muted`).
 
 | Method | Procedure type | Request schema | Response schema |
 | --- | --- | --- | --- |

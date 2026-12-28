@@ -96,6 +96,7 @@ type GitDiffReadRequest =
       sessionId: SessionId;
       scope: "changeRequest";
       changeRequestNumber: number;
+      requestUrl: string;
       commitId?: string;
       range?: GitDiffRange;
     }
@@ -400,18 +401,81 @@ interface GitChangeRequestTextGenerateResponse {
   unreadPaths: string[]; // as on GitCommitMessageGenerateResponse
 }
 
+interface ChangeRequestIdentity {
+  hostKind: "github" | "gitlab";
+  url: string; // canonical host, repository and request path
+  number: number;
+}
+type RequestWatch = "off" | "notify" | "followUp";
+type RequestCleanup = "ask" | "keep" | "remove";
+interface ChangeRequestLink {
+  request: ChangeRequestIdentity;
+  watch: RequestWatch;
+  paused: boolean;
+  cleanup: RequestCleanup;
+  merged: boolean;
+  cleanupResult?: string;
+}
+interface GitChangeRequestLinksResponse {
+  links: ChangeRequestLink[];
+}
+type ChangeRequestTarget = { kind: "url"; url: string } | { kind: "number"; number: number };
+// Review supplies an exact request and gets sessionIds. Search supplies a target and gets
+// matches grouped by canonical request, even when several repositories use the same number.
+type GitChangeRequestSessionsRequest =
+  | { request: ChangeRequestIdentity }
+  | { target: ChangeRequestTarget };
+interface ChangeRequestSessions {
+  request: ChangeRequestIdentity;
+  sessionIds: SessionId[];
+}
+type GitChangeRequestSessionsResponse =
+  | { sessionIds: SessionId[] }
+  | { matches: ChangeRequestSessions[] };
+interface GitChangeRequestProjectsRequest {
+  request: ChangeRequestIdentity;
+  headRepository?: string; // source repository reported by the host
+}
+interface ChangeRequestProject {
+  repoMountId: RepoMountId;
+  isSource: boolean;
+  isTarget: boolean;
+  checkoutHead?: string; // verified tip of the target project's root checkout
+}
+interface GitChangeRequestProjectsResponse {
+  projects: ChangeRequestProject[];
+}
+interface GitChangeRequestLinkRequest extends GitSessionRequest {
+  target: ChangeRequestTarget;
+}
+interface GitChangeRequestUnlinkRequest extends GitSessionRequest {
+  request: ChangeRequestIdentity;
+}
+interface GitChangeRequestConfigureRequest extends GitSessionRequest {
+  request: ChangeRequestIdentity;
+  change: { kind: "watch"; value: RequestWatch } | { kind: "cleanup"; value: RequestCleanup };
+}
+type MergeMethod = "merge" | "squash" | "rebase" | "fastForward";
+interface GitChangeRequestMergeRequest extends GitSessionRequest {
+  request: ChangeRequestIdentity;
+  headCommitId: string;
+  reviewContext: ReviewContext;
+  action:
+    | { type: "merge"; method: MergeMethod }
+    | { type: "enableAutoMerge"; method: MergeMethod }
+    | { type: "cancelAutoMerge" };
+}
+
 // GitChangeRequestSubscribe — the session's change requests, live. `summary` (state, can-merge,
 // review decision) feeds the header's request word; `full` adds the description, the reviews and
-// requested reviewers, the threads and the checks, for Review. While a subscriber holds it, the
-// daemon sends the hosting service a conditional request every 60 s (an unchanged answer costs no
-// quota); a `full` subscriber, the pull-request tab in view, re-reads every 60 s while the request
-// is open and every five minutes once it is merged or closed. It refreshes at once after the
-// person's own git and change-request acts; with no subscriber nothing asks the host. A failed read
-// keeps the last state and says when the read failed, rather than ending the stream, and the next
-// read waits as [Plan-008](../../plans/008-gitflow-pr-and-diff-attribution.md) D-008-10 sets out.
+// requested reviewers, discussion, checks and merge choices. A selected request shares its
+// reader with active watches and pending safe removal under the same account and execution
+// environment. A link alone starts no polling. Transient failure preserves the last reading.
+// Losing access clears private host details.
 interface GitChangeRequestSubscribeRequest {
   sessionId: SessionId;
   depth: "summary" | "full";
+  request?: ChangeRequestIdentity; // omit for current-branch discovery
 }
 interface ChangeRequestSummary {
   number: number;
@@ -421,7 +485,25 @@ interface ChangeRequestSummary {
   mergeable?: "mergeable" | "conflicting";
   reviewDecision?: "approved" | "changesRequested" | "reviewRequired";
 }
+interface ReviewThreadComment {
+  commentId: string;
+  author: string;
+  canWake: boolean;
+  body: string;
+  createdAt: string;
+}
 interface ChangeRequestDetail extends ChangeRequestSummary {
+  headRepository?: string;
+  viewerLogin: string;
+  comments: ReviewThreadComment[];
+  merge: {
+    methods: MergeMethod[];
+    autoMethods: MergeMethod[];
+    autoMerge: boolean;
+    autoMethod?: MergeMethod;
+    canCancel: boolean;
+    blockers: string[];
+  };
   url: string; // the hosting address binds review actions to this request
   title: string;
   headBranch: string; // the target is reviewContext.baseBranch
@@ -438,7 +520,7 @@ interface ChangeRequestDetail extends ChangeRequestSummary {
     line?: number;
     side?: "old" | "new";
     state: "open" | "resolved" | "outdated";
-    comments: Array<{ commentId: string; author: string; body: string; createdAt: string }>;
+    comments: ReviewThreadComment[];
   }>;
   checks: Array<{
     checkId: string;
@@ -636,25 +718,27 @@ interface ReviewNoteSet {
   pendingReviews: PendingReview[];
   notes: ReviewNote[]; // caught up, then followed; `stranded` recomputed against each note's comparison
 }
-// git.settled payload (Spec-005 §Artifact and Diff Publication). ONE record for the five git acts
-// the transcript records — committing, pushing, pulling, opening a change request and posting a
-// review — so those system messages survive a reload. Each `cause` carries exactly the reference
-// its system message names: the commit's identifier for `committed`, the branch for `pushed`, the
-// branch and the commit it landed on for `pulled`, the request's number plus its address on the
-// hosting service for `pullRequestOpened`, and the request's number plus the verdict for
-// `reviewPosted`. `runId` is present only on a `committed` record whose commit an agent made as an
-// ordinary tool call (read from its run trailer); a push, and every act the person pressed, carries
-// none.
-interface GitSettledPayload {
-  sessionId: SessionId;
-  runId?: RunId;
-  cause: "committed" | "pushed" | "pulled" | "pullRequestOpened" | "reviewPosted";
-  commitId?: string;
-  branch?: string;
-  requestNumber?: number;
-  requestUrl?: string;
-  verdict?: "comment" | "approve" | "requestChanges";
-}
+// Opening events retain their original destination after branch reuse or unlink.
+type GitSettledPayload = { sessionId: SessionId } & (
+  | { cause: "committed"; commitId: string; shortId: string; subject: string; runId?: RunId }
+  | { cause: "pushed"; branch: string }
+  | { cause: "pulled"; branch: string; commitId: string }
+  | {
+      cause: "pullRequestOpened";
+      hostKind: "github" | "gitlab";
+      requestNumber: number;
+      requestUrl: string;
+      runId?: RunId;
+    }
+  | {
+      cause: "reviewPosted";
+      hostKind: "github" | "gitlab";
+      requestNumber: number;
+      requestUrl?: string; // absent when the review did not record the repository
+      verdict: "comment" | "approve" | "requestChanges";
+    }
+  | { cause: "failed"; action: string; detail: string }
+);
 ```
 
 Plan-008's git flow is exposed as the `git.*` methods below. Method-name strings follow the wire-name grammar, dotted lowerCamelCase segments ([Local IPC Payload Contracts §Wire-Name Grammar](./local-ipc-payloads.md#wire-name-grammar)). The PascalCase request/response type symbols (such as `GitActionExecute`) are off that grammar, which leaves PascalCase to type names, so `is_wire_name` fails the build on one used as a method string and each wire name differs from its payload type symbol. Names register under the Plan-005-partial daemon `MethodRegistry` per the §5 substrate-vs-namespace carve-out. These methods ride the **daemon JSON-RPC transport only** — the ship facts, the diff and the held notes are this machine's git and daemon state, and the hosting service is reached from the daemon under the person's own signed-in identity, so no control-plane route sibling exists. Every session-scoped method is keyed by the session, and the daemon resolves the session's working folder itself.
@@ -671,6 +755,13 @@ Plan-008's git flow is exposed as the `git.*` methods below. Method-name strings
 | `git.action.subscribe` | `subscription` | `GitActionSubscribeRequest` | `GitActFrame` (stream) |
 | `git.commitMessage.generate` | `mutation` | `GitSessionRequest` | `GitCommitMessageGenerateResponse` |
 | `git.changeRequest.text.generate` | `mutation` | `GitChangeRequestTextGenerateRequest` | `GitChangeRequestTextGenerateResponse` |
+| `git.changeRequest.links` | `query` | `GitSessionRequest` | `GitChangeRequestLinksResponse` |
+| `git.changeRequest.sessions` | `query` | `GitChangeRequestSessionsRequest` | `GitChangeRequestSessionsResponse` |
+| `git.changeRequest.projects` | `query` | `GitChangeRequestProjectsRequest` | `GitChangeRequestProjectsResponse` |
+| `git.changeRequest.link` | `mutation` | `GitChangeRequestLinkRequest` | `ChangeRequestLink` |
+| `git.changeRequest.unlink` | `mutation` | `GitChangeRequestUnlinkRequest` | `EmptyPayload` |
+| `git.changeRequest.configure` | `mutation` | `GitChangeRequestConfigureRequest` | `ChangeRequestLink` |
+| `git.changeRequest.merge` | `mutation` | `GitChangeRequestMergeRequest` | `ChangeRequestDetail` |
 | `git.changeRequest.subscribe` | `subscription` | `GitChangeRequestSubscribeRequest` | `ChangeRequestFrame` (stream) |
 | `git.reviewer.list` | `query` | `GitReviewerListRequest` | `GitReviewerListResponse` |
 | `git.label.list` | `query` | `GitSessionRequest` | `GitLabelListResponse` |
@@ -683,7 +774,7 @@ Plan-008's git flow is exposed as the `git.*` methods below. Method-name strings
 | `git.host.add` | `mutation` | `GitHostAddRequest` | `GitHostAddResponse` |
 | `git.host.remove` | `mutation` | `GitHostRemoveRequest` | `GitHostRemoveResponse` |
 
-**One git-settlement record, whose cause names the act.** Committing, pushing, pulling, opening a change request and posting a review each settle into ONE durable record — `git.settled`, whose `cause` is one of `committed | pushed | pulled | pullRequestOpened | reviewPosted` and names which of the five it was — so those system messages survive a reload and the transcript says what left this machine and what came into it. The name and the taxonomy census are [Spec-005](../../specs/005-session-event-taxonomy-and-audit-log.md)'s; what is fixed here is that one record carries all five acts. A review posted with the comment verdict alone reads as a comment on the request. The record is what the flow renders; it is not a second copy of the hosting state, which `git.changeRequest.subscribe` keeps on its own. A result that arrives after the form it came from has closed, or after the pane has been pointed at another session, updates nothing on screen — and the record still lands, because the act happened.
+**One git-settlement record, whose cause names the act.** [Spec-005](../../specs/005-session-event-taxonomy-and-audit-log.md) records Git outcomes as `git.settled`. Confirmed openings contribute to the [request links](../../specs/009-gitflow-pr-and-diff-attribution.md#linked-requests) until explicitly unlinked. A review posted with the comment verdict alone reads as a comment on the request. The record is what the flow renders; it is not a second copy of the hosting state, which `git.changeRequest.subscribe` keeps on its own. A result that arrives after the form it came from has closed, or after the pane has been pointed at another session, updates nothing on screen — and the record still lands, because the act happened.
 
 **Interrupted submissions.** The session saves a receipt before publishing, including for a verdict or summary without notes. A repeated submission key with the same request returns the recorded result once settled. While the outcome is unknown, the daemon refuses new submissions to that request and edits or removal of the selected notes. `git.review.recover` checks the original host identifiers and can discard unchanged unpublished drafts without posting a second review. If the host cannot establish the outcome, the reviewer checks the original request in a browser and supplies `resolution` to settle only the confirmed items locally.
 

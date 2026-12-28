@@ -2,12 +2,16 @@
 
 The session tables of the daemon's one SQLite schema: the session directory, one row per session the daemon hosts with its groups, links, tags, related lists and the create and convert requests a retry resumes from, each session's console state, each chat's own tool server switch-offs, and each session's latest context reading. The [Local SQLite Schema](local-sqlite-schema.md) holds its pragmas, its conventions and every other area.
 
+## Session transfers
+
+For [Move or copy](../../specs/027-remote-control.md#moving-or-copying-a-session), `session_transfers` keeps the operation, phase and receipt. `session_transfer_blocks` tracks durable block progress. `session_owners` records the ownership revision and where a moved session belongs. `session_frozen` covers a nonlocal owner and the capture or handover phases that block writes. `session_transfer_runs` identifies imported runs on return. These records stay on the endpoints.
+
 ## Session Directory (Plan-001)
 
 The daemon keeps one row per session it hosts in `sessions`, the directory that `session.subscribe` and `session.read` answer from. [Spec-001 §State And Data Implications](../../specs/001-session-core.md#state-and-data-implications) owns the row, and the `CREATE TABLE sessions` block below declares every column. The columns other services read:
 
 - `shape` — whether the session is a chat, bound to its own managed workspace, or a session in an attached project. It is set when the session is created and changes only when a chat is converted to a project. The sessions list groups by it, and it reaches clients as `shape` on `session.read` and `session.subscribe`.
-- `place` — where the session runs, the place's wire JSON (`"windows"` or `{"distro":"Ubuntu"}`) on a Windows computer, NULL on macOS and Linux, as `projects.place` and `repo_mounts.place` are stored ([Workspace and Git Tables](local-sqlite-workspace-and-git-tables.md)). Written from `session.created` and never changed, so a rebuild restores it from that event; it reaches clients as `place` on `session.read`, on `session.create`'s answer and on `session.created`.
+- `place` — where the session runs, the place's wire JSON (`"windows"` or `{"distro":"Ubuntu"}`) on a Windows computer, NULL on macOS and Linux, as `projects.place` and `repo_mounts.place` are stored ([Workspace and Git Tables](local-sqlite-workspace-and-git-tables.md)). Fixed for this session on this computer. The local `session.created` records it on first arrival, and a returning Move must match it. A rebuild restores that place from the event. It reaches clients as `place` on `session.read`, on `session.create`'s answer and on `session.created`.
 - `muted_at` — RFC 3339 UTC; NULL while the session is not muted. `session.muted` sets it and `session.unmuted` clears it, and a rebuild restores it from those events; it reaches clients as `muted` on `session.read` and `session.subscribe`. While it is set, the session's `Finished` and `Failed` moments reach no channel and no device; `Waiting on you` and a workflow's Notify step are never silenced by it. The attention service reads it when it writes an entry.
 - `group_id` — the one group of its project the session sits in; NULL for a session in no group and for every chat. Indexed (`idx_sessions_group`), because the sessions list and search read a group's sessions by it. An archived session keeps it.
 - `pending_working_folder` — the folder a `session.workingFolder.update` move goes to, applied at the active run's next boundary; NULL while no move waits. Written by the session service, each change in one write with `session.pendingWorkingFolder.changed`, which the row's rebuild does not fold, so a rebuild, which rewrites only the row's event-derived columns, keeps it; it reaches clients as `pendingWorkingFolder` on `session.read`, and a purge keeps every worktree a pending move names.
@@ -137,6 +141,10 @@ CREATE TABLE session_create_requests (
   group_id                TEXT,
   provider_account_id     TEXT NOT NULL,
   fork_result             TEXT CHECK (fork_result IS NULL OR json_valid(fork_result)),
+  -- Review's original request, head commit and account context. Setup checks the pin
+  -- on every attempt until the first lead run starts. A retry must match this selection.
+  request_head            TEXT CHECK (request_head IS NULL OR
+                                     (project_id IS NOT NULL AND json_valid(request_head))),
   directory               TEXT,
   directory_required      INTEGER NOT NULL DEFAULT 0 CHECK (directory_required IN (0, 1)),
   provider_model_pending  INTEGER CHECK (provider_model_pending IN (0, 1)),

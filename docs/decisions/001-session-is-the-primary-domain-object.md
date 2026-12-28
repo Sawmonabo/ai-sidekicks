@@ -49,7 +49,7 @@ The single-device case, the person at the desktop app on the machine that runs t
 
 - **What:** Treat a provider-backed agent thread as the primary unit and attach other concerns later.
 - **Steel man:** Maps closely to existing provider runtimes and is fast for single-device execution.
-- **Why rejected:** It cannot cleanly model several devices driving one session, device liveness, or a session that stays on the machine it started on while any of those devices drives it, without semantic drift.
+- **Why rejected:** It cannot cleanly model several devices driving one session, device liveness, or a session whose execution stays on its current machine while any of those devices drives it, without semantic drift.
 
 ### Option C: Workspace-Centric Model (Rejected)
 
@@ -69,7 +69,7 @@ The single-device case, the person at the desktop app on the machine that runs t
 
 | Scenario | Likelihood | Impact | Detection | Mitigation |
 | --- | --- | --- | --- | --- |
-| Session model becomes over-complex for the common single-device flow | Med | Med | Product usage shows excessive setup and thin sessions | Keep defaults minimal: one owner, the machine it was started on, no setup step |
+| Session model becomes over-complex for the common single-device flow | Med | Med | Product usage shows excessive setup and thin sessions | Keep one owner and start on the machine in view without a setup step |
 | Teams still use agent or thread language inconsistently | Med | High | Spec wording and implementation names drift | Enforce glossary and domain-doc review gates |
 | Session projections become performance-heavy | Low | Med | Projection lag and large rebuild windows | Add compaction and projection tuning without changing session semantics |
 

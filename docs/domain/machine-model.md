@@ -17,7 +17,7 @@ This document covers the machine's ownership, registration, reachability, and it
 
 A machine is the computer where a session's work actually happens. It owns provider processes, tool execution, repo access, and local persistence. It carries no trust level of its own: trust is given per project, never per machine.
 
-It is the "one machine executing" half of the product model. A session runs on exactly one machine, the one it was started on, for its whole life, and a person may have any number of machines, each running its own sessions. The user's devices read a session and send it work, but they execute nothing themselves. The desktop app on a computer that runs the service acts with that machine's own key, so the computer is one machine under one name, never a machine and a device ([User And Device Model](./user-and-device-model.md)).
+It is the "one machine executing" half of the product model. A person can have several machines. Only the current execution owner can run a given session. The user's devices read a session and send it work, but they execute nothing themselves. The desktop app on a computer that runs the service acts with that machine's own key, so the computer is one machine under one name, never a machine and a device ([User And Device Model](./user-and-device-model.md)).
 
 ## What This Is Not
 
@@ -38,7 +38,7 @@ It is the "one machine executing" half of the product model. A session runs on e
 ## Relationships To Adjacent Concepts
 
 - `User` owns the machine.
-- A `Session` runs on exactly one machine, the one it was started on.
+- A `Session` starts on the machine in view. [Move or copy](../specs/027-remote-control.md#moving-or-copying-a-session) can hand execution to another linked machine or create a separate session there.
 - `Agent` instances are bound to a machine for execution.
 - `Run` instances execute on a machine.
 - `RepoMount`, `Workspace`, and `Worktree` are local resources made usable by a machine.
@@ -54,7 +54,7 @@ Reachability is read from the machine's relay connection and from nothing else, 
 
 ## Example Flows
 
-- Example: The user installs the app on their workstation. At its first start the service mints the machine's id and identity key and reads the computer's own friendly name; once it is signed in to the hosted account, through the sign-in its background service runs, it registers under that id and the user's account, and the user's other devices see it as `Reachable`. Every session started there runs there.
+- Example: The user installs the app on their workstation. At its first start the service mints the machine's id and identity key and reads the computer's own friendly name; once it is signed in to the hosted account, through the sign-in its background service runs, it registers under that id and the user's account, and the user's other devices see it as `Reachable`. Opening a workstation session from a phone leaves it running on the workstation.
 - Example: A machine loses provider connectivity but still has local repo access. The machine stays `Reachable`; the failure is reported for that provider and the runs that use it, not as a state of the machine.
 
 ## Edge Cases

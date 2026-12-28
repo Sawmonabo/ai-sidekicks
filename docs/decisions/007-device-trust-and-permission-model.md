@@ -11,7 +11,7 @@
 
 ## Context
 
-One user drives a session from any of their linked devices, and the work executes on the machine the session was started on. That creates a security challenge no single flat check answers: which device may act as the user, and what an agent may do once a run is under way, are related but not identical. A flat trust model would either let anything holding the account credential act on every machine, or turn every agent action into a prompt.
+One user drives a session from any of their linked devices, and the work executes on the session's current machine. [Move or copy](../specs/027-remote-control.md#moving-or-copying-a-session) requires a separate decision to authorize the destination. That creates a security challenge no single flat check answers: which device may act as the user, and what an agent may do once a run is under way, are related but not identical. A flat trust model would either let anything holding the account credential act on every machine, or turn every agent action into a prompt.
 
 ## Problem Statement
 
