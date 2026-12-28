@@ -150,14 +150,12 @@ impl PlanHandOff {
         let finish = self.creation.finish_handed_off(key.clone(), move |next| {
             *lock(&progress) = next;
         });
-        let finished = within_bound(deadline, || *lock(&step), async {
-            Ok::<_, Infallible>(finish.await)
-        })
-        .await?
-        .map_err(|failure| HandOffStepFailed {
-            step: failure.step,
-            cause: Box::new(failure.failure),
-        })?;
+        let finished = within_bound(deadline, || *lock(&step), finish.map(Ok::<_, Infallible>))
+            .await?
+            .map_err(|failure| HandOffStepFailed {
+                step: failure.step,
+                cause: Box::new(failure.failure),
+            })?;
         if finished != SessionState::Active {
             return Ok(());
         }
@@ -344,12 +342,14 @@ impl HandOffSeeding for PlanHandOff {
 
 /// Runs `work` until `deadline`. Fails naming the step `step_under_way` reads when it stops: with
 /// the work's own failure as the cause, or with [`StepsBoundPassed`] once the deadline passes.
-async fn within_bound<T, E: Into<Box<dyn Error + Send + Sync>>>(
+fn within_bound<T, E: Into<Box<dyn Error + Send + Sync>>>(
     deadline: Instant,
     step_under_way: impl Fn() -> PlanHandOffStep,
     work: impl Future<Output = Result<T, E>>,
-) -> Result<T, HandOffStepFailed> {
-    match tokio::time::timeout_at(deadline, work).await {
+) -> impl Future<Output = Result<T, HandOffStepFailed>> {
+    // Let the timer own the step directly. The create and finish futures each
+    // carry the work that will move into the task holding the create key.
+    tokio::time::timeout_at(deadline, work).map(move |result| match result {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(failure)) => Err(HandOffStepFailed {
             step: step_under_way(),
@@ -359,7 +359,7 @@ async fn within_bound<T, E: Into<Box<dyn Error + Send + Sync>>>(
             step: step_under_way(),
             cause: Box::new(StepsBoundPassed),
         }),
-    }
+    })
 }
 
 #[cfg(test)]

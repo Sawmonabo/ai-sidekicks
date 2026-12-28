@@ -14,6 +14,7 @@ use sidekicks_contracts::agent::provider_binding::{
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::run::control::AgentRunRecoveryRequestedPayload;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::session_control::ExportHandoverBriefParams;
 use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_provider::hand_over::brief::frame::ComposedBrief;
@@ -122,8 +123,11 @@ impl ProviderSwitches {
                 brief: Arc::new(brief),
             }))),
             Err(error) => {
-                tracing::warn!(session_id = %row.session_id, error = &*error,
-                    "the provider could not prepare the hand-over brief");
+                tracing::warn!(
+                    session_id = %row.session_id,
+                    error = &RedactedError::new(error.as_ref()) as &(dyn Error + 'static),
+                    "the provider could not prepare the hand-over brief"
+                );
                 self.settle_failed(
                     &row,
                     &pending,
@@ -167,7 +171,7 @@ impl ProviderSwitches {
                 )
                 .await?
         };
-        Ok(export_hand_over_brief(
+        Ok(Box::pin(export_hand_over_brief(
             driver.as_ref(),
             &self.transcripts,
             ExportHandoverBriefParams {
@@ -180,7 +184,7 @@ impl ProviderSwitches {
             self.providers
                 .descriptor(&target.lead.binding.provider_name)?,
             window,
-        )
+        ))
         .await?)
     }
 

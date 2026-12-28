@@ -197,15 +197,14 @@ impl SessionMessageService {
                                 | SessionMessageState::Held
                                 | SessionMessageState::Queued
                         ) {
-                            match service
-                                .stop
-                                .run_until_cancelled(service.recheck(
-                                    &mut send,
-                                    message,
-                                    &mut changes,
-                                ))
-                                .await
-                            {
+                            let result = {
+                                let recheck = service.recheck(&mut send, message, &mut changes);
+                                service
+                                    .stop
+                                    .run_until_cancelled(std::pin::pin!(recheck))
+                                    .await
+                            };
+                            match result {
                                 None => return,
                                 Some(Ok(true)) => {
                                     awaiting_evidence.push((send, message));

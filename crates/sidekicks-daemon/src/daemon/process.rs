@@ -316,16 +316,19 @@ impl DaemonProcess {
     // Releases what a failed start took, in the stop's order, for the reason `error` gives, keeping
     // each failure beside `error`. Why the start failed is recorded before the data folder's lock
     // goes last, so a start that takes the lock next meets no write of this one.
-    async fn release(mut self, error: DaemonStartError) -> DaemonStartFailure {
-        let release_started = Instant::now();
+    fn release(mut self, error: DaemonStartError) -> impl Future<Output = DaemonStartFailure> {
         let reason = DaemonStopReason::of_failed_start(&error);
-        let mut failures = stop_work(&mut self, reason, DAEMON_STOP_DRAIN_BOUND).await;
-        failures.extend(close_data_folder_contents(&mut self).await);
-        record_start_failure(&self.stop_record.run_folder, &error).await;
-        drop(self.data_folder_lock.take());
-        DaemonStartFailure {
-            failures: Box::new(CleanupFailures::new(error, failures, START_OPERATION)),
-            release_started,
+        // Capture the process directly so the drain can borrow it in place.
+        async move {
+            let release_started = Instant::now();
+            let mut failures = stop_work(&mut self, reason, DAEMON_STOP_DRAIN_BOUND).await;
+            failures.extend(close_data_folder_contents(&mut self).await);
+            record_start_failure(&self.stop_record.run_folder, &error).await;
+            drop(self.data_folder_lock.take());
+            DaemonStartFailure {
+                failures: Box::new(CleanupFailures::new(error, failures, START_OPERATION)),
+                release_started,
+            }
         }
     }
 }

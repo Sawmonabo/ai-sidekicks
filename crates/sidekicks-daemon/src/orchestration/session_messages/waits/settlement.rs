@@ -1,6 +1,9 @@
 //! The first result owns the wait until its caller takes it or loses its turn.
 
-use super::{SessionMessageService, SessionSendError, WaitKey};
+use std::error::Error;
+use std::sync::Arc;
+use std::time::Duration;
+
 use sidekicks_agent::tools::session::{send, start, wait};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::run::id::RunId;
@@ -8,6 +11,7 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::tool::{SessionToolUpdate, SessionToolUpdatedPayload};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::callback_tools::tasks::ChildWaitRegistration;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageKind, SessionWaitEnd, SessionWaitWording,
@@ -21,9 +25,9 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
-use std::sync::Arc;
-use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+
+use super::{SessionMessageService, SessionSendError, WaitKey};
 
 struct Settlement {
     key: WaitKey,
@@ -115,7 +119,9 @@ impl SessionMessageService {
                     committed: committed.clone(),
                 };
                 tokio::spawn(async move {
-                    let _ = stop.run_until_cancelled(service.settle(settlement)).await;
+                    let _ = stop
+                        .run_until_cancelled(std::pin::pin!(service.settle(settlement)))
+                        .await;
                 });
                 committed
             }
@@ -142,7 +148,7 @@ impl SessionMessageService {
                 }
                 Err(error) => {
                     tracing::warn!(
-                        error = &error as &(dyn std::error::Error + 'static),
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
                         "retrying the original session wait outcome"
                     );
                     tokio::time::sleep(delay).await;

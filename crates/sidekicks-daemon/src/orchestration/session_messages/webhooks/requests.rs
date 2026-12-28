@@ -4,7 +4,6 @@
 use std::error::Error;
 use std::sync::{Arc, Weak};
 
-use crate::orchestration::session_directory::SessionDirectory;
 use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::git::hosting::GitHostKind;
 use sidekicks_contracts::release_manifest::Sha256Hex;
@@ -39,6 +38,7 @@ use sidekicks_workspace::git::links::{self, PortableLink};
 use super::super::states::SendContext;
 use super::{Destination, SessionMessageService, SessionSendError};
 use crate::ipc::handlers::repo::actions::watch;
+use crate::orchestration::session_directory::SessionDirectory;
 
 impl SessionMessageService {
     /// Only a confirmed missing sign-in suspends the watch. Busy sessions and incomplete
@@ -150,9 +150,10 @@ impl SessionMessageService {
             .get()
             .and_then(Weak::upgrade)
             .ok_or(SessionSendError::RequestRefresh(HandlerError::Canceled))?;
+        // Keep the host refresh out of the inline state of every message delivery.
         let Some(verified) = self
             .stop
-            .run_until_cancelled(watch::verify(&actions, session, &record))
+            .run_until_cancelled(Box::pin(watch::verify(&actions, session, &record)))
             .await
         else {
             return Err(SessionSendError::RequestRefresh(HandlerError::Canceled));

@@ -1,6 +1,7 @@
 //! Messages, wait results and reminders use the same queue and provider delivery path.
 
 use std::collections::BTreeSet;
+use std::error::Error;
 use std::sync::{Arc, Weak};
 
 use sidekicks_artifact::staging::StagedAttachmentStore;
@@ -8,6 +9,7 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::SessionMessageState;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::SessionMessageDelivery;
@@ -216,7 +218,10 @@ impl SessionMessageService {
                 Err(error) if change.end.is_some() => {
                     // The original remains open. Retry the same answer after releasing
                     // both delivery holds, checking its durable id before any handoff.
-                    tracing::warn!(%error, "retrying the original session reply");
+                    tracing::warn!(
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                        "retrying the original session reply"
+                    );
                     if self
                         .stop
                         .run_until_cancelled(tokio::time::sleep(delay))
@@ -307,7 +312,7 @@ impl SessionMessageReadingPublisher for SessionMessageService {
     ) -> futures::future::BoxFuture<'_, Result<SessionInboxRoute, DriverError>> {
         Box::pin(async move {
             self.stop
-                .run_until_cancelled(self.receive_inbox(session_id, message))
+                .run_until_cancelled(std::pin::pin!(self.receive_inbox(session_id, message)))
                 .await
                 .unwrap_or(Ok(SessionInboxRoute::Consumed))
                 .map_err(|error| DriverError::Internal(Box::new(error)))
@@ -374,7 +379,7 @@ impl SessionMessageReadingPublisher for SessionMessageService {
             };
             if let Err(error) = result {
                 tracing::error!(
-                    error = &error as &(dyn std::error::Error + 'static),
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
                     "could not record a session message outcome"
                 );
             }

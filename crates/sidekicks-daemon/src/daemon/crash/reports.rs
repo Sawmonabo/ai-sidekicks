@@ -48,6 +48,7 @@ use sidekicks_std::scheduler::budget::{
 };
 use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::data_folder::removal::RemovalRoot;
+use sidekicks_store::database::stored_column::StoredJsonFault;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -176,7 +177,7 @@ enum DumpBuildError {
     PanicRead(#[source] io::Error),
     /// The panic record beside it is not a panic record.
     #[error("the panic record beside the crash dump does not parse")]
-    Panic(#[source] serde_json::Error),
+    Panic(#[source] StoredJsonFault),
 }
 
 /// The body of the pass the daemon's start schedules, metered against its processor budget:
@@ -427,6 +428,7 @@ pub(crate) fn read_crash_reports(data_folder: &RemovalRoot) -> io::Result<Vec<Cr
             };
             serde_json::from_slice::<CrashReport>(&report.read(REPORT_MAX_BYTES)?)
                 .map(Some)
+                .map_err(StoredJsonFault::from)
                 .map_err(io::Error::other)
         });
         match read {
@@ -541,9 +543,14 @@ async fn build_report(
     deps: &CrashReportDeps,
 ) -> Result<CrashReport, DumpBuildError> {
     let minidump = Minidump::read(bytes).map_err(DumpBuildError::Read)?;
-    let state = minidump_processor::process_minidump(&minidump, &MultiSymbolProvider::new())
-        .await
-        .map_err(DumpBuildError::Process)?;
+    // Keep the processor's unwind state out of the pass and its cancellation
+    // waits. Only a readable dump needs this allocation.
+    let state = Box::pin(minidump_processor::process_minidump(
+        &minidump,
+        &MultiSymbolProvider::new(),
+    ))
+    .await
+    .map_err(DumpBuildError::Process)?;
     let stack = crashing_stack(&state).ok_or(DumpBuildError::NoCrashingThread)?;
     let annotations = minidump
         .get_stream::<MinidumpCrashpadInfo>()
@@ -560,8 +567,9 @@ async fn build_report(
         annotation(APP_VERSION_ANNOTATION).unwrap_or_else(|| deps.app_version.clone());
     let panic = match panic_record.map_err(DumpBuildError::PanicRead)?.as_deref() {
         Some(bytes) => {
-            let record: PanicRecord =
-                serde_json::from_slice(bytes).map_err(DumpBuildError::Panic)?;
+            let record: PanicRecord = serde_json::from_slice(bytes)
+                .map_err(StoredJsonFault::from)
+                .map_err(DumpBuildError::Panic)?;
             Some(CrashPanic {
                 message: status_text(&strip(&record.message, key)),
                 location: status_text(&strip(&cut_to_file_name(&record.location), key)),
