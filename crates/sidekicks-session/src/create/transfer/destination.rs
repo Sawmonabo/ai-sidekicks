@@ -212,6 +212,7 @@ impl SessionForks {
             shape: capture.shape,
             project_id: plan.project_id,
             execution_mode: ExecutionMode::BoundRoot,
+            request_head: None,
             group_id: None,
             directory: Some(workspace.folder.to_str().ok_or_else(changed)?.to_owned()),
         };
@@ -423,7 +424,8 @@ fn update_location(
     Ok(WriteStatement {
         sql: Cow::Borrowed(
             "UPDATE session_create_requests SET project_id=?,execution_mode=?,
-            directory=?,group_id=NULL,provider_account_id=?,provider_model_pending=NULL
+            directory=?,group_id=NULL,provider_account_id=?,provider_model_pending=NULL,
+            request_head=NULL
             WHERE session_id=?",
         ),
         bindings: StatementBindings::Positional(vec![

@@ -1,0 +1,17 @@
+.meridian-review-links {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--meridian-space-2);
+  margin-block-start: var(--meridian-space-2);
+}
+
+.meridian-review-links select {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.meridian-review-links button {
+  overflow-wrap: anywhere;
+  text-align: start;
+}

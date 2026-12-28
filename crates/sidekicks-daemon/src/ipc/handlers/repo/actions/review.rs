@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use sidekicks_contracts::git::hosting::{
-    GitCheckLogReadRequest, GitHostKind, GitReviewRecoverRequest, GitReviewSubmitRequest,
+    ChangeRequestIdentity, GitCheckLogReadRequest, GitReviewRecoverRequest, GitReviewSubmitRequest,
     GitReviewSubmitResponse, GitReviewThreadReplyRequest, GitReviewThreadResolveRequest,
     ReviewSubmitVerdict,
 };
@@ -231,7 +231,7 @@ async fn submit(
     };
     actions.requests.refresh(checkout.folder());
     match response {
-        Ok(response) => settle(actions, *held, host.kind(), response).await,
+        Ok(response) => settle(actions, *held, selected, response).await,
         Err(error) => {
             held.record_refusal(&actions.appender, failure(request, error.to_string()))
                 .await?;
@@ -253,18 +253,20 @@ async fn recover(
         ReviewAttempt::Completed(result) => return Ok(result),
     };
     let receipt = held.pending().expect("recovery only opens a saved review");
-    let kind = receipt.kind();
+    let selected = links::identify(
+        &held.request().request_url,
+        held.request().change_request_number,
+    )
+    .map_err(refusal)?;
+    if selected.host_kind != receipt.kind() {
+        return Err(refusal(HostingError::Refused));
+    }
     let response = if let Some(resolution) = request.resolution {
         receipt
             .resolve(held.request(), resolution)
             .map_err(refusal)?
     } else {
         let checkout = actions.checkout(request.session_id).await?;
-        let selected = links::identify(
-            &held.request().request_url,
-            held.request().change_request_number,
-        )
-        .map_err(refusal)?;
         let host = checkout.request_host(&selected).await.map_err(refusal)?;
         let recovered = host
             .recover(held.request(), held.notes(), receipt)
@@ -273,13 +275,13 @@ async fn recover(
         actions.requests.refresh(checkout.folder());
         recovered
     };
-    settle(actions, *held, kind, response).await
+    settle(actions, *held, selected, response).await
 }
 
 async fn settle(
     actions: &Actions,
     held: HeldReview<'_>,
-    host_kind: GitHostKind,
+    selected: ChangeRequestIdentity,
     result: GitReviewSubmitResponse,
 ) -> Result<GitReviewSubmitResponse, HandlerError> {
     let request = held.request();
@@ -293,8 +295,9 @@ async fn settle(
     } else {
         GitSettledPayload::ReviewPosted {
             session_id: request.session_id,
-            host_kind,
-            request_number: request.change_request_number,
+            host_kind: selected.host_kind,
+            request_number: selected.number,
+            request_url: Some(selected.url),
             verdict: if result.verdict_failure.is_some() {
                 ReviewSubmitVerdict::Comment
             } else {

@@ -53,7 +53,7 @@ impl Operation for Request {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Work {
     Git(transport::Command),
-    GithubRemote(PathBuf),
+    MatchRemotes(PathBuf, Option<crate::git::repository::RequestRepositories>),
     PatchIndex(PathBuf),
     PatchDrain(Box<CheckoutSource>),
     Copies(crate::git::worktree::copies::Task),
@@ -128,10 +128,10 @@ pub async fn serve(
                 .reply(&sidekicks_std::file::real_location::resolve_real_path(&path).await?)
                 .await
         }
-        Work::GithubRemote(path) => {
+        Work::MatchRemotes(path, request) => {
             require_absolute(&path)?;
             stream
-                .reply(&crate::git::repository::has_github_remote(git, None, &path, false).await?)
+                .reply(&crate::git::repository::match_remotes(git, None, &path, request).await?)
                 .await
         }
         Work::PatchIndex(path) => {

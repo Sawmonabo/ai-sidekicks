@@ -9,6 +9,7 @@ import type { ReviewAnnotations } from "../review.js";
 import type { DiffModel } from "../model.js";
 import { comparisonKey, type ReviewSource, type ReviewView } from "../history.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
+import { actionFailure } from "../../acts/failure.js";
 import { useLineNotes } from "../hooks/useLineNotes.js";
 import { DiffChangeSet } from "./DiffChangeSet.js";
 import { ReviewDraft } from "./ReviewDraft.js";
@@ -60,7 +61,19 @@ export function ComparisonChanges({
         <Nothing
           kind="error"
           placement="block"
-          title={review ? "Couldn't load working folder" : "Couldn't load changes"}
+          title={
+            review?.comparison.scope === "changeRequest"
+              ? "Couldn't load request files"
+              : review
+                ? "Couldn't load working folder"
+                : "Couldn't load changes"
+          }
+          {...(review?.comparison.scope === "changeRequest" && {
+            detail: actionFailure(
+              state.refusal,
+              "Check repository access or open the request on its host",
+            ),
+          })}
           action={<TryAgainButton onPress={readAgain} />}
           attempt={state.refusal}
         />

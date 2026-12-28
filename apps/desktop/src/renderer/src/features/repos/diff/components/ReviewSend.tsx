@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import type { GitHostKind, ReviewSubmitVerdict } from "@ai-sidekicks/contracts/git/hosting";
+import type { ReviewSubmitVerdict } from "@ai-sidekicks/contracts/git/hosting";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
@@ -8,6 +8,7 @@ import { refusedActWords } from "#renderer/lib/code-words.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { reviewNoteVersion } from "#renderer/services/daemon/session/review-note.js";
 import { useDraftSaveLine } from "#renderer/store/session/hooks/useDraftSaveLine.js";
+import { draftKey, useHostedDraft } from "../hooks/useHostedDraft.js";
 import { useNotesTransfer, useReviewAct } from "../hooks/useReviewAct.js";
 import {
   noteLocation,
@@ -43,7 +44,7 @@ export function SteerWithNotes({
   const reason = edits.size
     ? "Save or cancel note edits first"
     : isLive && placed === undefined
-      ? "Send from the chat box while the sidekick is working"
+      ? "Send from the chat box while the Sidekick is working"
       : undefined;
   return (
     <div className="meridian-review__line">
@@ -86,7 +87,7 @@ export function SteerWithNotes({
               );
             }}
           >
-            {placed ? "Clear notes added to the draft" : "Steer the sidekick"}
+            {placed ? "Clear notes added to the draft" : "Steer the Sidekick"}
           </button>
         </HoverLabel>
       )}
@@ -116,33 +117,32 @@ export function SteerWithNotes({
 /** Keep the send result with its original locations after posted notes leave the session. */
 export function ReviewSend({
   review,
-  kind,
   posted,
   enabled,
-  initialSummary,
   awaitingConfirmation,
   olderCommit,
   target,
 }: {
   readonly review: HostedReview;
-  readonly kind: GitHostKind | undefined;
   readonly posted: () => void;
   readonly enabled: boolean;
-  readonly initialSummary: string;
   readonly awaitingConfirmation: boolean;
   readonly olderCommit: boolean;
   readonly target: ReviewTarget;
 }): React.JSX.Element {
   const { bridge, request, sessionId } = review;
   const { notes } = review.held;
-  const words = requestWords(kind);
+  const words = requestWords(review.identity.hostKind);
   // Keep the review text through a reload. A verdict belongs to the reviewed tip alone.
   const { value: verdict, publish: setVerdict } = useSubjectScopedState<ReviewSubmitVerdict>(
     review.session,
     JSON.stringify([target.headCommitId, target.reviewContext, olderCommit]),
     () => "comment",
   );
-  const [summary, setSummary] = useState(initialSummary);
+  const { body: summary = "", write: setSummary } = useHostedDraft(
+    review.session,
+    draftKey(target),
+  );
   const retry = useRef<{ content: string; clientIdempotencyKey: string } | undefined>(undefined);
   const [result, setResult] = useState<SubmittedReview>();
   const { pending, reading, run } = useReviewAct(review.session, target.requestUrl);
@@ -156,7 +156,9 @@ export function ReviewSend({
     (note) =>
       !note.stranded &&
       "headCommitId" in note.comparison &&
-      (note.comparison.requestNumber === undefined ||
+      ((review.currentBranch &&
+        note.comparison.scope === "branch" &&
+        note.comparison.headCommitId === request.headCommitId) ||
         (note.comparison.requestNumber === target.changeRequestNumber &&
           note.comparison.requestUrl === target.requestUrl)),
   );
@@ -203,7 +205,7 @@ export function ReviewSend({
           placeholder="Review summary"
           value={summary}
           disabled={busy}
-          onChange={(event) => setSummary(event.currentTarget.value)}
+          onChange={(event) => setSummary(event.currentTarget.value || undefined)}
         />
         <button
           type="button"
@@ -224,16 +226,18 @@ export function ReviewSend({
             retry.current = attempt;
             setResult(undefined);
             run(
-              () =>
-                callDaemon(bridge, "git.review.submit", {
+              async () => {
+                const reply = await callDaemon(bridge, "git.review.submit", {
                   ...submission,
                   clientIdempotencyKey: attempt.clientIdempotencyKey,
-                }),
+                });
+                if (reply.status === "served" && reply.value.summaryPosted) setSummary(undefined);
+                return reply;
+              },
               (answer) => {
                 retry.current = undefined;
                 const submission = submittedReview(answer, notes);
                 setResult(submission);
-                if (answer.summaryPosted) setSummary("");
                 if (
                   answer.verdictFailure === undefined &&
                   (answer.reviewUrl || submission.isComplete)

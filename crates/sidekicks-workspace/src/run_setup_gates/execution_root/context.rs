@@ -11,6 +11,7 @@ use futures::future::BoxFuture;
 use notify::Watcher;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::{
     ExecutionMode, RepoMountId, RepoMountState, WorkspaceId, WorkspaceState,
 };
@@ -41,6 +42,7 @@ use crate::row_guards::{
     CHECKOUT_ROOT_METADATA_PATH, CHECKOUT_TREE_METADATA_PATH, COMMON_DIR_METADATA_PATH,
 };
 use crate::run_setup_gates::RunSetupGateError;
+use crate::service::binding::verify_reviewed_checkout;
 use crate::service::checkout::{
     BOUND_OWNER_GUARD, CheckoutOwner, owner_bindings, verify_checkout_path,
 };
@@ -201,6 +203,8 @@ pub trait SessionRunBinder: Send + Sync {
 /// checkout whose lock that write holds.
 #[derive(Debug)]
 pub struct RunContextBinding {
+    /// A request draft keeps its pin through capture and the checkout lock wait.
+    reviewed_commit: Option<GitObjectId>,
     /// The run's id, an agent run's or a workflow run's, which the row is keyed by.
     pub(super) run_id: String,
     /// The source run and whether this admission requires its released checkout.
@@ -289,6 +293,10 @@ pub(super) async fn run_context_binding(
         return Err(RunSetupGateError::Refused(root_mismatch().into()));
     }
     let binding = RunContextBinding {
+        reviewed_commit: workspace
+            .request_head
+            .as_ref()
+            .map(|head| head.head_commit_id.clone()),
         bound,
         run_id: run.run_id.to_owned(),
         source: facts.source,
@@ -375,6 +383,10 @@ impl RunContextBinding {
         .map_err(failed)?;
         if &current != self.identity.as_ref() {
             return Err(mismatch());
+        }
+        if let Some(commit) = &self.reviewed_commit {
+            verify_reviewed_checkout(git, place, &self.checkout_root, self.execution_mode, commit)
+                .await?;
         }
         Ok(())
     }

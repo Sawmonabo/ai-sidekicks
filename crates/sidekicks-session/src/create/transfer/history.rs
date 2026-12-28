@@ -28,9 +28,12 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::run::queued::AgentRunQueuedPayload;
+use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::event_cursor::{decode_event_cursor, encode_event_cursor};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::messaging::{SessionMessageKind, SessionMessageOrigin};
 use sidekicks_contracts::session::restore::{SessionRestoreTarget, SnapshotId};
+use sidekicks_contracts::session::tool::SessionToolUpdate;
 use sidekicks_contracts::session::transfer::{SessionTransferMode, SessionTransferPlan};
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::True;
@@ -240,7 +243,7 @@ fn walk(
                 }
                 continue;
             }
-            if !portable(&mut event)? {
+            if !portable(&mut event, plan.session_id)? {
                 continue;
             }
             envelope.payload = payload_members(&event)?;
@@ -277,7 +280,7 @@ fn clean_agent(agent: &mut AgentSubscribeEntry) {
     agent.observed_output_speed = None;
 }
 
-fn portable(event: &mut SessionEvent) -> Result<bool, TransferError> {
+fn portable(event: &mut SessionEvent, session: SessionId) -> Result<bool, TransferError> {
     use SessionEvent as Event;
     match event {
         Event::AgentRunQueued(AgentRunQueuedPayload::SessionAgent(row)) => {
@@ -303,14 +306,37 @@ fn portable(event: &mut SessionEvent) -> Result<bool, TransferError> {
             proposal.plan_file_path = None;
         }
         Event::ArtifactPublished(row) if row.workflow_run_id.is_some() => return Ok(false),
+        Event::SessionNoticePosted(SessionNoticePostedPayload::Notice(
+            SessionNotice::RequestUpdated { request, .. },
+        )) => {
+            if request.repository().is_none() {
+                return Err(changed());
+            }
+        }
+        Event::SessionToolUpdated(SessionToolUpdate::Message(message)) => {
+            let watch = message.sender_origin == SessionMessageOrigin::RequestWatch;
+            let valid = match &message.content {
+                Some(SessionMessageKind::RequestUpdate { request, .. }) => {
+                    watch && request.repository().is_some()
+                }
+                Some(_) => !watch,
+                None => true, // A later receipt can omit the content.
+            };
+            if !valid || (watch && message.target_session_id != session) {
+                return Err(changed());
+            }
+        }
 
-        Event::SessionGoalUpdated(_)
+        Event::SessionNoticePosted(SessionNoticePostedPayload::Notice(
+            SessionNotice::ReviewStarted { .. } | SessionNotice::ReviewFinished { .. },
+        ))
+        | Event::SessionGoalUpdated(_)
         | Event::SessionGoalCleared(_)
         | Event::SessionContextCompacted(_)
         | Event::SessionExchangeEnded(_)
         | Event::SessionSideQuestionAnswered(_)
         | Event::SessionRestoreCompleted(_)
-        | Event::SessionToolUpdated(_)
+        | Event::SessionToolUpdated(SessionToolUpdate::Call(_))
         | Event::SessionRenamed(_)
         | Event::PlanAccepted(_)
         | Event::PlanKept(_)
@@ -443,7 +469,7 @@ pub(super) fn restore(
         }
         let mut original_event =
             SessionEvent::from_envelope(&row.envelope).map_err(ForkError::from)?;
-        if !portable(&mut original_event)? {
+        if !portable(&mut original_event, plan.session_id)? {
             return Err(changed());
         }
         collect_files(&original_event, &mut files);
@@ -477,6 +503,32 @@ pub(super) fn restore(
         }
         remap(&mut envelope.payload, &mut ids, native)?;
         let mut event = SessionEvent::from_envelope(envelope).map_err(ForkError::from)?;
+        if copy && let SessionEvent::SessionToolUpdated(update) = &mut event {
+            // Progress events find the original words by message id and the receiving endpoint.
+            // Keep external addresses and request identities intact. No delivery is enqueued.
+            if let SessionToolUpdate::Message(message) = update {
+                if message.target_session_id == plan.session_id {
+                    message.target_session_id = session;
+                    message.receiver_run_id = message
+                        .receiver_run_id
+                        .map(|id| RunId::new(&ids.map(id)).map_err(|_| changed()))
+                        .transpose()?;
+                }
+                if message.sender_origin == SessionMessageOrigin::Hosted
+                    && message.source_session_id == plan.session_id.text().as_str()
+                {
+                    message.source_session_id = session.to_string();
+                }
+                envelope.correlation_id =
+                    Some(FreeFormText::new(message.message_id.clone()).map_err(ForkError::from)?);
+            } else if let Some(link) = envelope.correlation_id.as_mut()
+                && let Some(message) = ids.mapped.get(link.as_str())
+            {
+                // A settled wait links its result to the earlier message.
+                *link = FreeFormText::new(message.clone()).map_err(ForkError::from)?;
+            }
+            envelope.payload = payload_members(&event)?;
+        }
         if let SessionEvent::SessionRestoreCompleted(restore) = &mut event {
             match &mut restore.target {
                 SessionRestoreTarget::Message { anchor_cursor }

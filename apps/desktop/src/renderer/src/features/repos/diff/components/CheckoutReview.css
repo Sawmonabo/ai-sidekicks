@@ -42,15 +42,6 @@
 .meridian-review__card summary {
   cursor: pointer;
 }
-.meridian-review__facts [role="option"] {
-  display: block;
-  inline-size: 100%;
-  text-align: start;
-}
-.meridian-review__facts [aria-selected="true"] {
-  background: var(--meridian-surface-raised);
-  color: var(--meridian-accent-text);
-}
 .meridian-review__summary,
 .meridian-review__quote {
   display: block;
@@ -148,4 +139,23 @@
   from {
     background: var(--meridian-accent);
   }
+}
+.meridian-review .meridian-review__request {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-2);
+  inline-size: 100%;
+  text-align: start;
+  white-space: normal;
+}
+.meridian-review__request > bdi {
+  min-inline-size: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.meridian-review__address {
+  flex: 1 1 auto;
+  min-inline-size: 0;
 }

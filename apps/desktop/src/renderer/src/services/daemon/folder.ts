@@ -1,6 +1,7 @@
 import type { ProjectId, ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { PlacedPath } from "@ai-sidekicks/contracts/place";
 import type { ExecutionMode, RepoMountId } from "@ai-sidekicks/contracts/repo/mount";
+import type { SessionRequestHead } from "@ai-sidekicks/contracts/session/directory";
 import type { SessionGroupId } from "@ai-sidekicks/contracts/session/groups";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
@@ -24,6 +25,7 @@ export interface ProjectDestination {
   readonly name: string;
   readonly groupId?: SessionGroupId;
   readonly executionMode?: ExecutionMode;
+  readonly requestHead?: SessionRequestHead;
 }
 
 /** A confirmed folder can repair this project, open another project or belong to a chat. */

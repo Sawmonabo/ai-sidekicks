@@ -1,15 +1,15 @@
-import { useState } from "react";
 import type { ReviewThread } from "@ai-sidekicks/contracts/git/hosting";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { formatDateTime } from "#renderer/lib/wire/figures.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
+import { draftKey, useHostedDraft } from "../hooks/useHostedDraft.js";
 import { useReviewAct } from "../hooks/useReviewAct.js";
 import type { HostedReview } from "../review.js";
 import { SendToAgent } from "./SendToAgent.js";
 
-/** A posted thread, at its line when available and in Conversation otherwise. */
+/** A posted thread, at its line when available and in Discussion otherwise. */
 export function ReviewThreadCard({
   review,
   thread,
@@ -23,8 +23,9 @@ export function ReviewThreadCard({
   const { threadId, comments } = thread;
   const first = comments[0];
   const locale = useClockLocale();
-  const [reply, setReply] = useState<string>();
-  const { pending, reading, run } = useReviewAct(bridge, threadId);
+  const key = draftKey(request, threadId);
+  const { body: reply, write: setReply } = useHostedDraft(review.session, key);
+  const { pending, reading, run } = useReviewAct(review.session, key);
   const target = {
     sessionId,
     changeRequestNumber: request.number,
@@ -39,7 +40,10 @@ export function ReviewThreadCard({
         ? thread.path
         : `${thread.path}:${thread.line}`;
   return (
-    <details className="meridian-review__card" open={selected || thread.state === "open"}>
+    <details
+      className="meridian-review__card"
+      open={selected || thread.state === "open" || reply !== undefined}
+    >
       <summary>
         {where} {first.author} <Chip label={thread.state} /> · {count}{" "}
         {count === 1 ? "reply" : "replies"}
@@ -51,15 +55,17 @@ export function ReviewThreadCard({
         </div>
       ))}
       <div className="meridian-review__line">
-        <button
-          type="button"
-          className="meridian-clickable-word"
-          disabled={pending}
-          onClick={() => setReply(reply === undefined ? "" : undefined)}
-        >
-          {reply === undefined ? "Reply" : "Cancel"}
-        </button>
-        {thread.state === "open" && (
+        {(review.writable || reply !== undefined) && (
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            disabled={pending}
+            onClick={() => setReply(reply === undefined ? "" : undefined)}
+          >
+            {reply === undefined ? "Reply" : "Cancel"}
+          </button>
+        )}
+        {review.writable && thread.state === "open" && (
           <button
             type="button"
             className="meridian-clickable-word"
@@ -71,7 +77,7 @@ export function ReviewThreadCard({
         )}
         <SendToAgent
           review={review}
-          label="Send to the sidekick"
+          label="Send to the Sidekick"
           content={() =>
             [where, ...comments.map(({ author, body }) => `${author}: ${body}`)].join("\n")
           }
@@ -81,13 +87,15 @@ export function ReviewThreadCard({
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            if (!reply.trim() || pending) return;
-            run(
-              () => callDaemon(bridge, "git.reviewThread.reply", { ...target, body: reply }),
-              () => {
-                setReply(undefined);
-              },
-            );
+            if (!review.writable || !reply.trim() || pending) return;
+            run(async () => {
+              const result = await callDaemon(bridge, "git.reviewThread.reply", {
+                ...target,
+                body: reply,
+              });
+              if (result.status === "served") setReply(undefined);
+              return result;
+            });
           }}
         >
           <textarea
@@ -100,7 +108,7 @@ export function ReviewThreadCard({
           <button
             type="submit"
             className="meridian-clickable-word"
-            disabled={pending || !reply.trim()}
+            disabled={!review.writable || pending || !reply.trim()}
           >
             Post reply
           </button>

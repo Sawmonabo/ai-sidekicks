@@ -368,6 +368,7 @@ pub(super) fn project_request(
             kind: ProjectBindingKind::Value,
             project_id: ProjectId::new(PROJECT_ID).expect("a project id"),
             execution_mode: ExecutionMode::BoundRoot,
+            request_head: None,
         },
         lead: lead(),
         use_provider_model: None,

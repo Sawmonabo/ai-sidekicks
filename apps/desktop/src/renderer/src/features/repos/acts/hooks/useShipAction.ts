@@ -11,9 +11,8 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import { GIT_ACTION_STREAM } from "#shared/daemon/streams.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
-import { refusalCause } from "#renderer/lib/code-words.js";
+import { actionFailure } from "../failure.js";
 import { REFRESH_DEBOUNCE_MS } from "#renderer/lib/reads/refresh/caps.js";
-import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import {
   answerLost,
   callDaemon,
@@ -159,12 +158,6 @@ export function useShipAction(
       setStreamFailed(false);
     },
   };
-}
-
-function actionFailure(refusal: ExtendedRefusal, fallback?: string): string {
-  return refusal.code === "git.action.unavailable"
-    ? refusal.detail
-    : (fallback ?? refusalCause(refusal.code, refusal.reason, refusal.detail));
 }
 
 type Submission = GitActionPreviewRequest &

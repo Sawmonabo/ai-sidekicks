@@ -1,41 +1,52 @@
 //! A retry uses the original draft choices to finish provisioning and reads back the live controls.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
+use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::session::directory::SessionCreateResponse;
+use sidekicks_contracts::session::directory::{
+    SessionBinding, SessionCreateRequest, SessionCreateResponse,
+};
 use sidekicks_contracts::session::groups::SessionGroupId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::True;
-use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::id::{ClientUuid, UuidText};
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::account::resolver::select_current_account;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, json_list_value, nullable_text_binding, text_binding,
+};
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::events::session::read::session_read_bound;
 
 use crate::agents::projection::read_agent_row;
 use crate::create::provisioning::SessionToFinish;
-use crate::create::{SessionCreateError, SessionCreation};
+use crate::create::{NewSession, ResolvedAccount, SessionCreateError, SessionCreation};
 use crate::run::agent::{LeadModelOrigin, lead_model_origin, read_lead_revision};
 use crate::run::stored_leg::read_lead_binding_on;
 use crate::service::read_session_record;
 
 /// Stores the request in the same transaction as the session's first event.
-pub(super) const RECORD_CREATE_REQUEST_SQL: &str = "INSERT INTO session_create_requests
+const RECORD_CREATE_REQUEST_SQL: &str = "INSERT INTO session_create_requests
   (client_idempotency_key, session_id, project_id, execution_mode, group_id, provider_account_id,
-   directory, directory_required, provider_model_pending, permission_level, session_mode)
+   directory, directory_required, provider_model_pending, permission_level, session_mode,
+   request_head)
   VALUES (@key, @sessionId, @projectId, @executionMode, @groupId, @providerAccountId,
-          @directory, @directoryRequired, @providerModelPending, @permissionLevel, @sessionMode)";
+          @directory, @directoryRequired, @providerModelPending, @permissionLevel, @sessionMode,
+          @requestHead)";
 
 // A create's record joined with the session it made as it reads now, the lead it was born on, the
 // account the record keeps it was born on and where in the mount it works.
@@ -48,7 +59,7 @@ static SELECT_RECORDED_CREATE_SQL: LazyLock<String> = LazyLock::new(|| {
         json_extract(created.payload, '$.mainAgent.binding'),
         json_extract(created.payload, '$.mainAgent.agentId'),
         request.provider_account_id, request.directory, request.directory_required,
-        session.scratch_for_definition_id IS NOT NULL
+        session.scratch_for_definition_id IS NOT NULL, request.request_head
    FROM session_create_requests AS request
    JOIN sessions AS session ON session.id = request.session_id
    JOIN session_events AS created
@@ -66,6 +77,38 @@ pub(crate) struct RecordedCreate {
     /// Only a provisioning session may still need to be bound.
     pub(super) state: SessionState,
     replay: CreationRead,
+}
+
+impl RecordedCreate {
+    /// A retry can recover the earlier choices, but cannot substitute a reviewed checkout.
+    pub(super) fn check_request_head(
+        &self,
+        request: &SessionCreateRequest,
+    ) -> Result<(), DomainError> {
+        let binding = match request {
+            SessionCreateRequest::Chat(_) => None,
+            SessionCreateRequest::Project(project) => Some(&project.binding),
+            SessionCreateRequest::Definition(definition) => match &definition.binding {
+                SessionBinding::Project(project) => Some(project),
+                SessionBinding::Chat(_) => None,
+            },
+        };
+        let expected = binding.and_then(|project| project.request_head.as_deref());
+        let recorded = &self.session;
+        if expected != recorded.request_head.as_deref()
+            || binding.is_some_and(|project| {
+                expected.is_some()
+                    && (Some(project.project_id) != recorded.project_id
+                        || project.execution_mode != recorded.execution_mode)
+            })
+        {
+            return Err(DomainError::new(
+                "The original session used a different checkout",
+                RefusalCode::GitActionUnavailable,
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A scratch replay answers with the current selection over the last applied settings.
@@ -203,6 +246,56 @@ impl SessionCreation {
     }
 }
 
+/// Keep the original choices, including a reviewed commit, through a restart or lost answer.
+pub(super) fn record_create_request(
+    new_session: &NewSession<'_>,
+    account: &ResolvedAccount,
+) -> WriteStatement {
+    let session_id = new_session.session_id;
+    let target = &new_session.target;
+    let project_text = target.project_id.map(|id| id.text());
+    let group_text = target.group_id.map(|id| id.text());
+    WriteStatement {
+        sql: Cow::Borrowed(RECORD_CREATE_REQUEST_SQL),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@key", target.key.as_str()),
+            text_binding("@sessionId", session_id.text().as_str()),
+            nullable_text_binding("@projectId", project_text.as_ref().map(UuidText::as_str)),
+            (
+                "@requestHead".into(),
+                target.request_head.map_or(Value::Null, json_list_value),
+            ),
+            text_binding("@executionMode", target.execution_mode.into()),
+            nullable_text_binding("@groupId", group_text.as_ref().map(UuidText::as_str)),
+            text_binding("@providerAccountId", account.provider_account_id.as_str()),
+            (
+                Cow::Borrowed("@providerModelPending"),
+                if target.use_provider_model {
+                    Value::Integer(1)
+                } else {
+                    Value::Null
+                },
+            ),
+            nullable_text_binding("@directory", target.directory.as_deref()),
+            (
+                Cow::Borrowed("@directoryRequired"),
+                Value::Integer(i64::from(
+                    new_session.repair.is_some() && target.directory.is_some(),
+                )),
+            ),
+            nullable_text_binding(
+                "@permissionLevel",
+                target.permission_level.map(<&'static str>::from),
+            ),
+            nullable_text_binding(
+                "@sessionMode",
+                target.session_mode.map(<&'static str>::from),
+            ),
+        ]),
+        expected_row_count: None,
+    }
+}
+
 fn read_recorded_create(
     connection: &Connection,
     key: &ClientUuid,
@@ -225,6 +318,9 @@ fn read_recorded_create(
                     provider_account_id: text_column(row, 9, closed_word::<ProviderAccountId>)?,
                     directory: optional_text_column(row, 10, FilesystemPath::new)?,
                     directory_required: row.get(11)?,
+                    request_head: optional_text_column(row, 13, |text| {
+                        serde_json::from_str(&text)
+                    })?,
                 },
                 state: text_column(row, 4, closed_word)?,
                 replay: if row.get(12)? {

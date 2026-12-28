@@ -1,6 +1,8 @@
 // One immutable selection for the entire Review. The opening read owns cancellation until
 // a store or mounted pane takes the result. Pages can never re-open a different selection.
 
+import type { ChangeRequestIdentity } from "@ai-sidekicks/contracts/git/hosting";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type {
   GitDiffFrame,
   GitDiffReadRequest,
@@ -40,6 +42,19 @@ export function comparisonReadFailure(error?: unknown): Refusal {
     : refuse("review", "git.readFailed", "Couldn't load changes");
 }
 
+/** The same host and repository must supply the diff and all its subsequent pages. */
+export function requestComparison(
+  sessionId: SessionId,
+  request: Pick<ChangeRequestIdentity, "url" | "number">,
+): Extract<GitDiffReadRequest, { scope: "changeRequest" }> {
+  return {
+    scope: "changeRequest",
+    sessionId,
+    changeRequestNumber: request.number,
+    requestUrl: request.url,
+  };
+}
+
 /** Stable identity across menu presses, restored addresses and refreshes of the same request. */
 export function comparisonRequestKey(request: GitDiffReadRequest): string {
   const { scope, sessionId } = request;
@@ -69,6 +84,7 @@ export function comparisonRequestKey(request: GitDiffReadRequest): string {
     scope,
     sessionId,
     scope === "branch" ? request.base : request.changeRequestNumber,
+    scope === "changeRequest" ? request.requestUrl : undefined,
     request.commitId,
     request.range?.baseCommitId,
     request.range?.headCommitId,

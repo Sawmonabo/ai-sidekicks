@@ -374,6 +374,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         hold: &WorkspacePreparationHold<'_>,
         agent_run_id: Option<RunId>,
         tail: Option<String>,
+        base_ref: Option<GitRefName>,
         cancel: Option<AppendCancellation>,
     ) -> Result<PreparedExecutionRoot, ExecutionRootError> {
         let name = tail
@@ -389,7 +390,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             RootRequest {
                 cancel,
                 name,
-                base_ref: None,
+                base_ref,
                 run_id: agent_run_id,
                 carry_uncommitted: false,
             },

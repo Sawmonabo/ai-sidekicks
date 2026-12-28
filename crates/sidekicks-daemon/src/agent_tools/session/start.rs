@@ -507,6 +507,7 @@ impl SessionToolExecutor {
                         kind: ProjectBindingKind::Value,
                         project_id,
                         execution_mode: ExecutionMode::BoundRoot,
+                        request_head: None,
                     },
                     lead,
                     use_provider_model,

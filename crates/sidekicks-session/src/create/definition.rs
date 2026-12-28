@@ -60,6 +60,7 @@ impl SessionCreation {
                 target.shape = SessionShape::Project;
                 target.project_id = Some(project.project_id);
                 target.execution_mode = project.execution_mode;
+                target.request_head = project.request_head.as_deref();
                 target.group_id = request.group_id;
             }
             match self

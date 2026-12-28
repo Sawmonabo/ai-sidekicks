@@ -765,6 +765,7 @@ impl SessionCreation {
             shape: planning_folder.shape,
             project_id,
             execution_mode: ExecutionMode::BoundRoot,
+            request_head: None,
             group_id: None,
             directory: directory.map(|path| path.to_string_lossy().into_owned()),
         };

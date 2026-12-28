@@ -226,6 +226,8 @@ CREATE TABLE session_request_links (
   UNIQUE(session_id, url)
 ) STRICT;
 CREATE INDEX idx_request_links_reverse ON session_request_links(url, session_id);
+CREATE INDEX idx_request_links_number
+  ON session_request_links(json_extract(record, '$.link.request.number'), url, session_id);
 CREATE INDEX idx_request_links_demand ON session_request_links(session_id) WHERE demanded = 1;
 
 CREATE TABLE workspaces (

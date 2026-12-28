@@ -33,6 +33,18 @@ export function openReview(
       options?.refresh();
       return missingWorkingFolderRefusal();
     }
+    // Historical opening events can contain the host's original repository casing.
+    // The service still verifies this page, its host kind and its number together.
+    if (typeof destination === "object") {
+      const { request } = destination;
+      const address = URL.parse(request.url);
+      if (address) {
+        address.search = "";
+        address.hash = "";
+        address.pathname = address.pathname.toLowerCase().replace(/\/+$/u, "");
+        destination = { request: { ...request, url: address.href } };
+      }
+    }
     showReview(frame, session, checkout.value, destination, options);
   });
 }

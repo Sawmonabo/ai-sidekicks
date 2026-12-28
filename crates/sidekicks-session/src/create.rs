@@ -32,7 +32,7 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountState};
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::directory::{
-    SessionCreateRequest, SessionCreateResponse, SessionLead,
+    SessionCreateRequest, SessionCreateResponse, SessionLead, SessionRequestHead,
 };
 use sidekicks_contracts::session::events::{SessionCreatedPayload, SessionRenameOrigin};
 use sidekicks_contracts::session::groups::SessionGroupId;
@@ -55,9 +55,7 @@ use sidekicks_std::settle_all::SettleFailures;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::database::statement::{
-    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
-};
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::place_column;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::session::appender::{
@@ -78,7 +76,6 @@ use crate::console_state::INSERT_CONSOLE_STATE_SQL;
 use crate::create::hand_off::HandOffSeeding;
 use crate::create::provisioning::{SessionFinishFailure, SessionToFinish};
 
-use crate::create::record::RECORD_CREATE_REQUEST_SQL;
 use sidekicks_contracts::agent::definition::AgentDefinitionId;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 
@@ -306,6 +303,7 @@ struct CreateTarget<'request> {
     shape: SessionShape,
     project_id: Option<ProjectId>,
     execution_mode: ExecutionMode,
+    request_head: Option<&'request SessionRequestHead>,
     group_id: Option<SessionGroupId>,
     // Where in the mount the session works, `None` at the mount's root.
     directory: Option<String>,
@@ -400,6 +398,7 @@ impl SessionCreation {
         client: Option<&scratch::CreationClient>,
     ) -> Result<SessionCreateResponse, SessionCreateError> {
         if let Some(recorded) = self.read_recorded(key.clone()).await? {
+            recorded.check_request_head(request)?;
             return self.answer_recorded(recorded).await;
         }
         let target = match request {
@@ -418,6 +417,7 @@ impl SessionCreation {
                 shape: SessionShape::Project,
                 project_id: Some(project.binding.project_id),
                 execution_mode: project.binding.execution_mode,
+                request_head: project.binding.request_head.as_deref(),
                 group_id: project.group_id,
                 directory: None,
             },
@@ -469,6 +469,15 @@ impl SessionCreation {
                     .into());
                 }
                 new_session.place = project_place;
+                if let Some(head) = new_session.target.request_head {
+                    let mount = self
+                        .read_session_mount(session_id, Some(project_id))
+                        .await?
+                        .ok_or_else(|| project_folder_not_attached(project_id))?;
+                    self.workspaces
+                        .verify_request_head(mount.id, new_session.target.execution_mode, head)
+                        .await?;
+                }
                 self.append_created(&new_session, account).await?
             }
         };
@@ -484,6 +493,7 @@ impl SessionCreation {
             session_id,
             project_id: new_session.target.project_id,
             execution_mode: new_session.target.execution_mode,
+            request_head: new_session.target.request_head.cloned().map(Box::new),
             group_id: new_session.target.group_id,
             agent_id,
             lead: lead_binding,
@@ -731,6 +741,7 @@ impl<'a> CreateTarget<'a> {
             shape: SessionShape::Chat,
             project_id: None,
             execution_mode: ExecutionMode::BoundRoot,
+            request_head: None,
             group_id: None,
             directory: None,
         }
@@ -806,41 +817,7 @@ fn created_prelude(
     let project = project_text.as_ref().map(UuidText::as_str);
     let group_text = target.group_id.map(|group_id| group_id.text());
     let mut prelude = vec![
-        WriteStatement {
-            sql: Cow::Borrowed(RECORD_CREATE_REQUEST_SQL),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@key", target.key.as_str()),
-                text_binding("@sessionId", session_id.text().as_str()),
-                nullable_text_binding("@projectId", project),
-                text_binding("@executionMode", target.execution_mode.into()),
-                nullable_text_binding("@groupId", group_text.as_ref().map(UuidText::as_str)),
-                text_binding("@providerAccountId", account.provider_account_id.as_str()),
-                (
-                    Cow::Borrowed("@providerModelPending"),
-                    if target.use_provider_model {
-                        Value::Integer(1)
-                    } else {
-                        Value::Null
-                    },
-                ),
-                nullable_text_binding("@directory", target.directory.as_deref()),
-                (
-                    Cow::Borrowed("@directoryRequired"),
-                    Value::Integer(i64::from(
-                        new_session.repair.is_some() && target.directory.is_some(),
-                    )),
-                ),
-                nullable_text_binding(
-                    "@permissionLevel",
-                    target.permission_level.map(<&'static str>::from),
-                ),
-                nullable_text_binding(
-                    "@sessionMode",
-                    target.session_mode.map(<&'static str>::from),
-                ),
-            ]),
-            expected_row_count: None,
-        },
+        record::record_create_request(new_session, account),
         account.guard.clone(),
     ];
     if let Some(project) = project {

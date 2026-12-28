@@ -201,6 +201,7 @@ impl SessionCreation {
             shape: SessionShape::Project,
             project_id: Some(import.project_id),
             execution_mode: ExecutionMode::BoundRoot,
+            request_head: None,
             group_id: None,
             directory: Some(import.directory.to_string_lossy().into_owned()),
         };

@@ -45,7 +45,7 @@ pub use creation::{
     ChatBindingKind, ProjectBindingKind, ScratchSessionFailure, SessionBinding, SessionChatBinding,
     SessionCreateChatRequest, SessionCreateDefinitionRequest, SessionCreateProjectRequest,
     SessionCreateReadRequest, SessionCreateReadResponse, SessionCreateRequest,
-    SessionCreateResponse, SessionLead, SessionProjectBinding,
+    SessionCreateResponse, SessionLead, SessionProjectBinding, SessionRequestHead,
 };
 pub use fork::{
     SessionForkPreviewRequest, SessionForkPreviewResponse, SessionForkRequest, SessionForkResponse,
@@ -639,6 +639,7 @@ methods! {
             params: SessionCreateRequest,
             result: SessionCreateResponse,
             refusals: [
+                GitActionUnavailable,
                 ProjectNotFound,
                 RepoMountNotFound,
                 SessionGroupRefused,
@@ -756,6 +757,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionSubscribeResponse>(),
         Definition::read::<SessionListChange>(),
         Definition::read::<SessionChatBinding>(),
+        Definition::read::<SessionRequestHead>(),
         Definition::read::<SessionProjectBinding>(),
         Definition::read::<SessionBinding>(),
         Definition::read::<SessionLead>(),

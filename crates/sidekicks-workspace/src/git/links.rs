@@ -2,7 +2,7 @@
 //! The same projection serves Review, reverse lookup and portable session capture.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -12,7 +12,9 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::git::hosting::{
     ChangeRequestDetail, ChangeRequestIdentity, ChangeRequestState,
 };
-use sidekicks_contracts::git::links::{ChangeRequestLink, RequestCleanup, RequestWatch};
+use sidekicks_contracts::git::links::{
+    ChangeRequestLink, ChangeRequestSessions, RequestCleanup, RequestWatch,
+};
 use sidekicks_contracts::git::local::GitSettledPayload;
 use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostHandle, HostingAddress};
 use sidekicks_contracts::place::Place;
@@ -33,13 +35,44 @@ use super::process::hosting::{GitHosting, HostingError};
 
 pub mod watch;
 
-/// Forward and reverse relationships, plus the active watch set.
-pub const GIT_LINKS_STATEMENT_CAPACITY: usize = 3;
+/// Forward relationships, both reverse lookups and the active watch set.
+pub const GIT_LINKS_STATEMENT_CAPACITY: usize = 5;
 
 static BY_SESSION: LazyLock<String> =
     LazyLock::new(|| projection("session_id = ?1", "session_id = ?1"));
-static BY_REQUEST: LazyLock<String> =
-    LazyLock::new(|| projection("json_extract(payload, '$.requestNumber') = ?1", "url = ?2"));
+const OPENED_NUMBER: &str = "json_extract(payload, '$.requestNumber') = ?1";
+static BY_REQUEST: LazyLock<String> = LazyLock::new(|| projection(OPENED_NUMBER, "url = ?2"));
+static BY_NUMBER: LazyLock<String> = LazyLock::new(|| {
+    projection(
+        OPENED_NUMBER,
+        "json_extract(record, '$.link.request.number') = ?1",
+    )
+});
+// A transcript receipt permits reopening its own page. It never appears in the link projection.
+static HISTORICAL_REQUESTS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT CASE type
+           WHEN '{settled}' THEN json_object(
+             'url',json_extract(payload,'$.requestUrl'),
+             'number',json_extract(payload,'$.requestNumber'),
+             'hostKind',json_extract(payload,'$.hostKind'))
+           WHEN '{notice}' THEN json_extract(payload,'$.request')
+           WHEN '{tool}' THEN json_extract(payload,'$.content.request')
+         END FROM {SESSION_EVENTS_TABLE}
+         WHERE session_id=?1 AND type IN ('{settled}','{notice}','{tool}') AND json_valid(payload)
+           AND ((type='{settled}' AND json_extract(payload,'$.cause')='reviewPosted'
+                 AND json_extract(payload,'$.requestNumber')=?2
+                 AND json_extract(payload,'$.requestUrl') IS NOT NULL)
+             OR (type='{notice}' AND json_extract(payload,'$.kind')='requestUpdated'
+                 AND json_extract(payload,'$.request.number')=?2)
+             OR (type='{tool}' AND json_extract(payload,'$.senderOrigin')='requestWatch'
+                 AND json_extract(payload,'$.content.kind')='requestUpdate'
+                 AND json_extract(payload,'$.content.request.number')=?2))",
+        settled = SessionEventType::GitSettled.as_str(),
+        notice = SessionEventType::SessionNoticePosted.as_str(),
+        tool = SessionEventType::SessionToolUpdated.as_str(),
+    )
+});
 
 /// The local choice and delivery cursor, including explicit removals. No credentials travel.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +194,22 @@ pub async fn selected_host<'a>(
                     }
                 }
             }
+            if !authorized && !write {
+                let mut history = reader.prepare_cached(&HISTORICAL_REQUESTS)?;
+                let mut records = history.query(rusqlite::params![
+                    session.text().as_str(),
+                    selected.number.get()
+                ])?;
+                while let Some(row) = records.next()? {
+                    let recorded: ChangeRequestIdentity = stored(row, 0)?;
+                    if recorded.host_kind == selected.host_kind
+                        && ChangeRequestIdentity::from_url(&recorded.url).as_ref()
+                            == Some(&selected)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
             Ok::<_, HostingError>(authorized)
         })
         .await?;
@@ -193,23 +242,53 @@ pub fn sessions(
     reader: &Connection,
     request: &ChangeRequestIdentity,
 ) -> Result<Vec<SessionId>, LinkError> {
-    let mut statement = reader.prepare_cached(&BY_REQUEST)?;
-    let mut rows = statement.query(rusqlite::params![
-        request.number.get(),
-        request.url.0.as_str()
-    ])?;
-    let mut links = BTreeMap::new();
+    Ok(matching_sessions(reader, request.number, Some(request))?
+        .pop()
+        .map_or_else(Vec::new, |group| group.session_ids))
+}
+
+/// Group results by canonical page before folding explicit choices, so unlinking one number
+/// never masks a request in another repository. Fails if SQLite cannot read the projection.
+pub fn matching_sessions(
+    reader: &Connection,
+    number: ChangeRequestNumber,
+    exact: Option<&ChangeRequestIdentity>,
+) -> Result<Vec<ChangeRequestSessions>, LinkError> {
+    let mut statement = reader.prepare_cached(if exact.is_some() {
+        &BY_REQUEST
+    } else {
+        &BY_NUMBER
+    })?;
+    let mut rows = match exact {
+        Some(request) => {
+            statement.query(rusqlite::params![number.get(), request.url.0.as_str()])?
+        }
+        None => statement.query([number.get()])?,
+    };
+    let mut groups = BTreeMap::new();
     while let Some(row) = rows.next()? {
         if let Some(link) = projected(row)?
-            && &link.link.request == request
+            && exact.is_none_or(|request| request == &link.link.request)
         {
             let session = text_column(row, 0, |text| SessionId::new(&text))?;
-            links.insert(session, link.linked);
+            let request = link.link.request;
+            let (_, sessions) = groups
+                .entry(request.url.0.as_str().to_owned())
+                .or_insert_with(|| (request, BTreeSet::new()));
+            if link.linked {
+                sessions.insert(session);
+            } else {
+                sessions.remove(&session);
+            }
         }
     }
-    Ok(links
-        .into_iter()
-        .filter_map(|(id, linked)| linked.then_some(id))
+    Ok(groups
+        .into_values()
+        .filter(|(_, sessions)| !sessions.is_empty())
+        .map(|(request, sessions)| ChangeRequestSessions {
+            request,
+            session_ids: sessions.into_iter().collect(),
+        })
         .collect())
 }
 

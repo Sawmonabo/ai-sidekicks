@@ -4,21 +4,25 @@
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use notify::Watcher;
 use rusqlite::{Connection, OptionalExtension, named_params};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::{
     ExecutionMode, RepoMountId, RepoMountState, VcsType, WorkspaceId, WorkspaceState,
 };
+use sidekicks_contracts::session::directory::SessionRequestHead;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
-use sidekicks_store::database::connection::read_pool::DatabaseReadError;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, place_column, text_column,
 };
 
+use super::{ExecutionRootSetupGate, cause_of_root, failed};
 use crate::git::worktree::creation::rebuild::PendingRebuild;
 use crate::git::worktree::occupancy::{repository_mounts_of, workspace_tree_id};
 use crate::git::worktree::rows::{
@@ -29,6 +33,51 @@ use crate::row_guards::{
     BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, CHECKOUT_TREE_METADATA_PATH,
     COMMON_DIR_METADATA_PATH, PENDING_CARRY_METADATA_PATH, PREPARING_WORKTREE_METADATA_PATH,
 };
+use crate::run_setup_gates::RunSetupGateError;
+use crate::service::{WorkspaceService, root_mismatch};
+
+// A failed setup leaves no running event. Keep the pin until a lead actually starts,
+// including when a restart or a lost reply forces another preparation.
+static PENDING_REQUEST_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT session_id, project_id, execution_mode, request_head FROM session_create_requests
+          WHERE session_id = @session_id AND request_head IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM session_events AS started
+                             JOIN runs ON runs.run_id = started.run_id
+                            WHERE started.session_id = @session_id AND started.type = '{running}'
+                              AND runs.parent_run_id IS NULL)",
+        running = SessionEventType::AgentRunRunning.as_str(),
+    )
+});
+
+impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
+    /// A project detach between enqueue and admission cannot turn a request into an unbound run.
+    pub(super) async fn allow_unbound_run(
+        &self,
+        session: SessionId,
+    ) -> Result<(), RunSetupGateError> {
+        let pinned = self
+            .reads
+            .read(ReadLength::Short, move |connection| {
+                Ok::<_, RunBindingReadError>(
+                    connection
+                        .query_row(
+                            &PENDING_REQUEST_SQL,
+                            named_params! { "@session_id": session.text().as_str() },
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some(),
+                )
+            })
+            .await
+            .map_err(failed)?;
+        if pinned {
+            return Err(self.refuse_no_live_workspace(session).await);
+        }
+        Ok(())
+    }
+}
 
 /// The session's live workspace the run names, else its newest, when a detach left an older one
 /// archived, among the session's own or, for a run-owned workspace, its run's; with its mount's
@@ -50,9 +99,14 @@ pub(crate) static SELECT_RUN_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| 
              THEN selected.fs_root END,
         CASE WHEN json_type(workspace.metadata, '{PENDING_CARRY_METADATA_PATH}') = 'object'
               AND json_type(workspace.metadata, '{PENDING_CARRY_METADATA_PATH}.claimed') IS NULL
-             THEN workspace.metadata END
+             THEN workspace.metadata END,
+        draft.request_head,
+        draft.request_head IS NOT NULL AND (draft.project_id IS NOT mount.project_id
+             OR draft.execution_mode <> workspace.execution_mode)
    FROM workspaces AS workspace
    JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
+   LEFT JOIN ({pending}) AS draft ON draft.session_id = workspace.session_id
+    AND workspace.workflow_run_id IS NULL
    LEFT JOIN worktrees AS selected ON selected.id = {owner}
     AND selected.repo_mount_id IN ({mounts})
    LEFT JOIN repo_mounts AS home ON home.id = selected.repo_mount_id AND home.state = '{attached}'
@@ -63,6 +117,7 @@ pub(crate) static SELECT_RUN_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| 
   ORDER BY workspace.created_at DESC, workspace.id DESC
   LIMIT 1",
         archived = <&'static str>::from(WorkspaceState::Archived),
+        pending = *PENDING_REQUEST_SQL,
         owner = workspace_tree_id("workspace"),
         made = made_worktree_state_predicate("selected"),
         attached = <&'static str>::from(RepoMountState::Attached),
@@ -98,6 +153,9 @@ static SELECT_STANDING_TREE_ROOT_SQL: LazyLock<String> = LazyLock::new(|| {
 /// The run's workspace as the binding reads it.
 #[derive(Clone, Debug)]
 pub(crate) struct RunWorkspace {
+    /// The draft pin survives failed setup and expires when the first lead run starts.
+    pub(super) request_head: Option<Box<SessionRequestHead>>,
+    request_moved: bool,
     /// The exact metadata when adoption may have stopped before stash release.
     pub(crate) carry_metadata: Option<String>,
     /// The workspace.
@@ -139,6 +197,28 @@ pub(crate) struct RunWorkspace {
 }
 
 impl RunWorkspace {
+    /// Resolve the reviewed commit on every setup attempt, even if a prior attempt made a tree.
+    pub(super) async fn reviewed_base(
+        &self,
+        workspaces: &WorkspaceService,
+    ) -> Result<Option<GitRefName>, RunSetupGateError> {
+        let Some(head) = &self.request_head else {
+            return Ok(None);
+        };
+        if self.request_moved {
+            return Err(RunSetupGateError::Refused(root_mismatch().into()));
+        }
+        workspaces
+            .load_request_head(self.repo_mount_id, head)
+            .await
+            .map_err(|error| cause_of_root(error.into()))?;
+        Ok(
+            (self.execution_mode == ExecutionMode::ProvisionedWorktree).then(|| {
+                GitRefName::new(head.head_commit_id.as_str().to_owned()).expect("a hex commit id")
+            }),
+        )
+    }
+
     /// A bound session follows a registered checkout without claiming its history.
     pub(crate) fn bound_tree(&self) -> Option<WorktreeId> {
         self.checkout_tree
@@ -205,6 +285,10 @@ pub(crate) fn read_run_workspace(
                     optional_text_column(row, 9, |text| WorktreeId::new(&text))?;
                 let owner = optional_text_column(row, 12, |text| RepoMountId::new(&text))?;
                 Ok(RunWorkspace {
+                    request_head: optional_text_column(row, 18, |text| {
+                        serde_json::from_str(&text)
+                    })?,
+                    request_moved: row.get(19)?,
                     carry_metadata: row.get(17)?,
                     id: text_column(row, 0, |text| WorkspaceId::new(&text))?,
                     repo_mount_id: text_column(row, 1, |text| RepoMountId::new(&text))?,

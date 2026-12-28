@@ -5,15 +5,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::free_form_string::FilesystemPath;
-use crate::git::hosting::{ChangeRequestSummary, GitHostKind, ReviewSubmitVerdict};
-use crate::git::shared::{ChangeRequestNumber, GitRefName, GitShortObjectId, HostingAddress};
+use crate::git::hosting::{ChangeRequestSummary, GitHostKind};
+use crate::git::shared::{ChangeRequestNumber, GitRefName, HostingAddress};
 use crate::internal::branded::branded_uuid_id;
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::release_manifest::Sha256Hex;
 use crate::repo::git_reads::{
     GitDiffRange, GitObjectId, ProjectFileGap, ReviewCheckout, ReviewComparisonTag,
 };
-use crate::run::id::RunId;
 use crate::session::draft::ProviderRefusedReason;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule};
@@ -25,9 +24,11 @@ use crate::wire::text::{FreeFormText, NonEmptyText};
 use crate::workflow::run::id::WorkflowRunId;
 use crate::workflow::run::snapshot::{WorkflowRunEpoch, WorkflowRunPauseNumber};
 pub mod pages;
+mod settlement;
 pub mod summary;
 
 pub use pages::{DiffCommit, DiffCommitAgent, DiffFileStep};
+pub use settlement::GitSettledPayload;
 
 branded_uuid_id! {
     /// One press, identified before submission so the same progress can be read on reconnect.
@@ -758,93 +759,6 @@ pub struct GitChangeRequestTextGenerateResponse {
     /// Each changed file no pass could read, which the text does not cover; empty when every file
     /// was read.
     pub unread_paths: Vec<FilesystemPath>,
-}
-
-/// The `git.settled` payload: one record per act that left or changed the session's branch, so its
-/// conversation row survives a reload. `runId` marks an agent's commit (from its run trailer) or
-/// opened request; a push carries none, because its row names the act and not the actor.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    tag = "cause",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum GitSettledPayload {
-    /// A command that stopped the action.
-    Failed {
-        /// The session.
-        session_id: SessionId,
-        /// The failed action.
-        action: NonEmptyText,
-        /// The last error line after removing credentials.
-        detail: String,
-    },
-    /// A commit.
-    Committed {
-        /// The session.
-        session_id: SessionId,
-        /// The commit.
-        commit_id: GitObjectId,
-        /// Git's own abbreviation.
-        short_id: GitShortObjectId,
-        /// The subject as committed, including any hook edits.
-        subject: String,
-        /// The agent's run that made it.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "RunId")]
-        run_id: Option<RunId>,
-    },
-    /// A push.
-    Pushed {
-        /// The session.
-        session_id: SessionId,
-        /// The branch pushed.
-        branch: GitRefName,
-    },
-    /// A pull.
-    Pulled {
-        /// The session.
-        session_id: SessionId,
-        /// The branch pulled.
-        branch: GitRefName,
-        /// The commit it pulled to.
-        commit_id: GitObjectId,
-    },
-    /// An opened change request.
-    PullRequestOpened {
-        /// The session.
-        session_id: SessionId,
-        /// The service whose request vocabulary the conversation uses.
-        host_kind: GitHostKind,
-        /// Its number.
-        request_number: ChangeRequestNumber,
-        /// Its address.
-        request_url: HostingAddress,
-        /// The agent's run that opened it.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "RunId")]
-        run_id: Option<RunId>,
-    },
-    /// A posted review.
-    ReviewPosted {
-        /// The session.
-        session_id: SessionId,
-        /// The service whose request vocabulary the conversation uses.
-        host_kind: GitHostKind,
-        /// The change request.
-        request_number: ChangeRequestNumber,
-        /// The verdict.
-        verdict: ReviewSubmitVerdict,
-    },
 }
 
 /// The TypeScript module of what local git answers.

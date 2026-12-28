@@ -8,9 +8,11 @@ use crate::agent::definition::binding::{
 };
 use crate::agent::definition::{AgentDefinitionId, AgentId, AgentResolvedConfiguration};
 use crate::agent::provider_binding::{EffortToggleSelection, SwitchId};
+use crate::git::hosting::{ChangeRequestIdentity, ReviewContext};
 use crate::method::KeyedRequest;
 use crate::place::Place;
 use crate::project::ProjectId;
+use crate::repo::git_reads::GitObjectId;
 use crate::repo::mount::ExecutionMode;
 use crate::session::controls::methods::{PermissionLevel, SessionMode};
 use crate::session::groups::SessionGroupId;
@@ -35,6 +37,18 @@ pub struct SessionChatBinding {
     pub kind: ChatBindingKind,
 }
 
+/// The reviewed revision a draft must open. The host verifies the selection on first send.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionRequestHead {
+    /// The request in the attached repository.
+    pub request: ChangeRequestIdentity,
+    /// The exact commit shown in Review, including a source fork's commit.
+    pub head_commit_id: GitObjectId,
+    /// The permanent request and account identities from the same reading.
+    pub review_context: ReviewContext,
+}
+
 /// A project session binds to the project's mount in the same step, working in a worktree of its
 /// own (`provisionedWorktree`) or in the project's checkout (`boundRoot`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -46,6 +60,14 @@ pub struct SessionProjectBinding {
     pub project_id: ProjectId,
     /// Where in it the session works.
     pub execution_mode: ExecutionMode,
+    /// Require this head in the existing checkout or start the new worktree from it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionRequestHead")]
+    pub request_head: Option<Box<SessionRequestHead>>,
 }
 
 /// Where a new session works, split on `kind`.

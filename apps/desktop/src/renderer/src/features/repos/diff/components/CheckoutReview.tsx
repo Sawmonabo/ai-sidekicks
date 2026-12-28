@@ -7,14 +7,16 @@ import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
-import { requestWords } from "#renderer/lib/change-request.js";
+import { requestRepository, requestWords } from "#renderer/lib/change-request.js";
 import {
   resolveReviewOpening,
   reviewMountId,
 } from "#renderer/services/daemon/session/review-opening.js";
 import { useBranchList } from "#renderer/services/daemon/hooks/useBranchList.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
-import { useChangeRequests } from "#renderer/services/daemon/session/hooks/useChangeRequests.js";
+import { useRequestLinks } from "#renderer/services/daemon/session/hooks/useRequestLinks.js";
+import { draftKey, recoverSummary } from "../hooks/useHostedDraft.js";
+import { useReviewRequests } from "../hooks/useReviewRequests.js";
 import { useReviewNotes } from "#renderer/services/daemon/session/hooks/useReviewNotes.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -26,6 +28,7 @@ import {
 import type { ReviewView } from "../history.js";
 import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
 import { useSessionPartition } from "#renderer/store/session/hooks/useOpenSessionStore.js";
+import { canEditSession } from "#renderer/store/session/directory/state.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
 import { BasePicker } from "#renderer/components/BasePicker/BasePicker.js";
@@ -43,7 +46,11 @@ import {
 import { CommitPicker } from "./CommitPicker.js";
 import { ComparisonChanges } from "./ComparisonChanges.js";
 import { HeldNote } from "./HeldNote.js";
+import { HostingLink } from "./HostingLink.js";
 import { HostedRequest } from "./HostedRequest.js";
+import { RequestPicker } from "./RequestPicker.js";
+import { RequestPreferences } from "./RequestPreferences.js";
+import { MergeActions } from "./MergeActions.js";
 import { ReviewRecovery, type RecoveredReview } from "./ReviewRecovery.js";
 import { ReviewSend, SteerWithNotes } from "./ReviewSend.js";
 
@@ -97,40 +104,59 @@ export function CheckoutReview({
   const cancelPendingOpen = (): void => paneRequests.cancelFileOpen(sessionId);
   const [base, setBase] = useState<string>();
   const branches = useBranchList(bridge, repoMountId, restored?.takeBranches, branch.change);
+  const relationships = useRequestLinks(
+    bridge,
+    session,
+    sessionId,
+    Boolean(repoMountId),
+    restored?.takeLinks,
+  );
+  const { links } = relationships;
+  const [linking, setLinking] = useState(false);
+  const canEdit = !!entry && canEditSession(entry);
   const scope = opening?.["scope"];
   const restoringBranch = scope === "branch" || scope === "changeRequest";
   const {
     restoredBase: selectedBase,
     comparison: openingComparison,
     missingHost,
+    request: restoredRequest,
   } = useMemo(
-    () => resolveReviewOpening(sessionId, opening, repoMountId, branches.listing, context, base),
-    [sessionId, opening, repoMountId, branches.listing, context, base],
+    () =>
+      resolveReviewOpening(sessionId, opening, repoMountId, branches.listing, context, links, base),
+    [sessionId, opening, repoMountId, branches.listing, context, links, base],
   );
-  const retryOpening = !restoringBranch
+  const needsOpening = restoringBranch && !restoredRequest;
+  const retryOpening = !needsOpening
     ? undefined
     : (retryProject ??
+      (scope === "changeRequest" ? relationships.retry : undefined) ??
       (scope === "branch" ? branches.retry : undefined) ??
       (missingHost || branch.state.kind === "failed"
         ? () => branch.read?.refresh("user-request")
         : undefined));
   const waiting =
-    restoringBranch &&
+    needsOpening &&
     (retryOpening ||
       reading ||
-      (repoMountId && ((scope === "branch" && !branches.listing) || !context)));
+      (repoMountId &&
+        ((scope === "branch" && !branches.listing) ||
+          (scope === "changeRequest" && !links) ||
+          !context)));
   const checkout = useCheckoutDiff(
     review,
     branch.change,
     cancelPendingOpen,
     waiting ? undefined : openingComparison,
+    restoredRequest,
     view.restoredReview,
     Boolean(view.restoredReview && !restored && !reading && !retryProject),
   );
   const { select, comparison, state, showNotes } = checkout;
   const diff = state.kind === "loaded" ? state.value : undefined;
   useEffect(() => {
-    if (comparison && diff && checkout.isCurrent) history?.rememberScope(comparison, diff);
+    if (comparison && (comparison.scope === "changeRequest" || (diff && checkout.isCurrent)))
+      history?.rememberScope(comparison, diff);
   }, [history, comparison, diff, checkout.isCurrent]);
   const showingRequest = comparison?.scope === "changeRequest";
   const showingBranch = comparison?.scope === "branch";
@@ -138,36 +164,25 @@ export function CheckoutReview({
   const branchCount =
     (showingBranch ? diff?.commits?.count : undefined) ??
     (selectedBase === context?.baseBranch ? context?.aheadOfBase : undefined);
-  const host = useChangeRequests(
-    bridge,
-    sessionId,
-    repoMountId && (showingRequest || (showNotes && context?.hostKind))
-      ? (context?.headBranch ?? repoMountId)
-      : undefined,
-    "full",
+  const choices = useReviewRequests(
+    review,
+    checkout,
+    context,
+    restoredRequest,
+    relationships,
+    repoMountId,
+    canEdit,
   );
-  const kind = host.hostKind ?? context?.hostKind;
+  const { host, hosted, selected, count, link } = choices;
+  const request = hosted?.request;
+  const kind = selected?.hostKind ?? choices.branchKind;
   const words = requestWords(kind);
-  const requests = host.requests ?? context?.changeRequests ?? [];
-  const newest = requests.find((item) => item.state === "open") ?? requests[0];
-  const defaultRequest = showingRequest ? comparison.changeRequestNumber : newest?.number;
-  const { value: picked, publish: setPicked } = useSubjectScopedState(
-    session,
-    showNotes && host.details && newest ? "notes" : undefined,
-    () => defaultRequest,
-  );
-  const number = showNotes ? picked : defaultRequest;
-  const request = host.details?.find((item) => item.number === number);
-  const hosted: HostedReview | undefined = request && {
-    ...review,
-    request,
-  };
-  const sameRequest = showingRequest && comparison.changeRequestNumber === number;
+  const sameRequest = showingRequest && comparison.requestUrl === selected?.url;
   const patch = sameRequest ? diff : undefined;
   // The Notes tab can post without opening this request's patch. Pin its form independently.
   const { value: target, publish: pin } = useSubjectScopedState(
     session,
-    request && String(request.number),
+    request?.url,
     () => request && reviewTarget(request, patch),
   );
   const requested = checkout.target;
@@ -201,20 +216,22 @@ export function CheckoutReview({
           patch.requestBaseCommitId !== request.reviewContext.baseCommitId ||
           patch.baseRef !== request.reviewContext.baseBranch ||
           wrongRequest)));
-  const form = (showNotes || showingRequest) && target ? reviewForm(target) : undefined;
-  const { value: draft, publish: revise } = useSubjectScopedState(session, form, () => ({
-    summary: "",
-    revision: "",
-  }));
   function checked(outcome: RecoveredReview): void {
     record(outcome);
-    if (form === reviewForm(outcome.request)) {
-      revise({
-        summary: outcome.response.summaryPosted ? "" : (outcome.request.body ?? ""),
-        revision: outcome.request.clientIdempotencyKey,
-      });
-    }
+    recoverSummary(
+      session,
+      outcome.request,
+      outcome.response.summaryPosted ? undefined : outcome.request.body,
+    );
   }
+  const outdated =
+    request &&
+    notes.filter(
+      ({ comparison: anchor, stranded }) =>
+        "headCommitId" in anchor &&
+        anchor.requestUrl === request.url &&
+        (stranded || anchor.headCommitId !== request.headCommitId),
+    ).length;
   const hasPendingReview = pendingReviews.some(
     (submission) => submission.request.requestUrl === target?.requestUrl,
   );
@@ -239,8 +256,9 @@ export function CheckoutReview({
       ? [reason, "Checked every few minutes on this repo"].filter(Boolean).join(" · ")
       : reason;
   const counts = diff?.totals;
-  function openRequest(changeRequestNumber: number): void {
-    select({ scope: "changeRequest", changeRequestNumber, sessionId });
+  function refresh(): void {
+    relationships.refresh();
+    branch.read?.refresh("user-request");
   }
   function reload(): void {
     if (request) pin(reviewTarget(request));
@@ -248,10 +266,11 @@ export function CheckoutReview({
       openBranch();
       return;
     }
-    checkout.reload(showNotes ? number : undefined);
+    checkout.reload(showNotes ? selected : undefined);
   }
   function openBranch(selected = selectedBase): void {
     if (selected === undefined) return;
+    setLinking(false);
     setBase(selected);
     select({ scope: "branch", sessionId, base: selected });
   }
@@ -262,7 +281,10 @@ export function CheckoutReview({
           type="button"
           className="meridian-diff-pane__toggle"
           aria-pressed={!showNotes && comparison?.scope === "changes"}
-          onClick={() => select({ scope: "changes", sessionId })}
+          onClick={() => {
+            setLinking(false);
+            select({ scope: "changes", sessionId });
+          }}
         >
           Changes{" "}
           {context?.uncommittedFileCount ??
@@ -282,17 +304,22 @@ export function CheckoutReview({
             <button
               type="button"
               className="meridian-diff-pane__toggle"
-              disabled={number === undefined}
+              disabled={!selected && !canEdit}
               aria-pressed={!showNotes && showingRequest}
               onClick={() => {
-                if (number !== undefined) openRequest(number);
+                if (selected) checkout.openRequest(selected);
+                else setLinking(true);
               }}
             >
-              {number === undefined
-                ? `No ${words.name.toLowerCase()} yet`
-                : requests.length > 1
-                  ? `${words.short}s ${requests.length}`
-                  : `${words.name} ${words.prefix}${number}`}
+              {!selected
+                ? canEdit
+                  ? "Link request…"
+                  : `No ${words.name.toLowerCase()} yet`
+                : count > 1
+                  ? choices.mixed
+                    ? `PRs & MRs ${count}`
+                    : `${words.short}s ${count}`
+                  : `${words.name} ${words.prefix}${selected.number}`}
             </button>
           </>
         )}
@@ -342,6 +369,11 @@ export function CheckoutReview({
           record={checked}
         />
         {moved && <div>{reason} before submitting a review</div>}
+        {!showNotes && !!outdated && (
+          <button className="meridian-clickable-word" type="button" onClick={checkout.openNotes}>
+            {outdated} {outdated === 1 ? "note" : "notes"} on an earlier version · Review notes
+          </button>
+        )}
         {held.failed && (
           <InlineRefusal
             isQuiet
@@ -381,6 +413,14 @@ export function CheckoutReview({
             words="Note refers to an earlier file version"
           />
         )}
+        {choices.retryBranch && (
+          <InlineRefusal
+            isQuiet
+            code="branch-requests"
+            detail="Couldn't load requests on this branch"
+            onTryAgain={choices.retryBranch}
+          />
+        )}
         {host.failed && (
           <div>
             <AnnouncedLine
@@ -388,7 +428,7 @@ export function CheckoutReview({
               politeness="assertive"
               words={`Couldn't load ${words.name.toLowerCase()}`}
             />{" "}
-            <TryAgainButton onPress={host.retry} />
+            {host.retry && <TryAgainButton onPress={host.retry} />}
           </div>
         )}
         {checkout.refreshFailed && !showNotes && (
@@ -402,21 +442,52 @@ export function CheckoutReview({
             <TryAgainButton onPress={checkout.retry} />
           </div>
         )}
-        {(showNotes || showingRequest) && (requests.length > 1 || (newest && !request)) && (
-          <div className="meridian-review__line">
-            {requests.map((item) => (
-              <button
-                type="button"
-                key={item.number}
-                className="meridian-diff-pane__toggle"
-                aria-pressed={item.number === number}
-                onClick={() => (showNotes ? setPicked(item.number) : openRequest(item.number))}
-              >
-                {words.prefix}
-                {item.number} · {item.state}
-              </button>
-            ))}
-          </div>
+        {relationships.failed && (
+          <InlineRefusal
+            isQuiet
+            code="request-links"
+            detail="Couldn't load linked requests"
+            onTryAgain={relationships.retry}
+          />
+        )}
+        {repoMountId && (showNotes || showingRequest || linking) && (
+          <RequestPicker
+            review={review}
+            choices={choices}
+            links={links}
+            linking={linking}
+            setLinking={setLinking}
+            canEdit={canEdit}
+            refresh={relationships.refresh}
+          />
+        )}
+        {(showNotes || showingRequest) &&
+          selected &&
+          !request &&
+          (host.failed || host.received) && (
+            <HostingLink
+              label={`Open ${words.prefix}${selected.number} on ${words.service}`}
+              url={selected.url}
+            />
+          )}
+        {(showNotes || showingRequest) &&
+          selected &&
+          !host.failed &&
+          !request &&
+          (host.received ? (
+            <div>{words.name} unavailable</div>
+          ) : (
+            <LoadingNotice clock={clock} title="Loading…" />
+          ))}
+        {(showNotes || showingRequest) && canEdit && selected && links && (
+          <RequestPreferences
+            key={selected.url}
+            review={review}
+            request={selected}
+            link={link}
+            state={host.failed ? undefined : request?.state}
+            refresh={relationships.refresh}
+          />
         )}
         {!showNotes && comparison && (
           <div className="meridian-review__line">
@@ -452,16 +523,29 @@ export function CheckoutReview({
         {showNotes ? (
           <>
             {held.ready && notes.length === 0 && <div>No held notes</div>}
-            {notes.map((note) => (
-              <HeldNote
-                key={note.noteId}
-                note={note}
-                review={review}
-                {...((note.comparison.scope !== "branch" || selectedBase) && {
-                  jump: () => checkout.openNote(note, selectedBase),
-                })}
-              />
-            ))}
+            {notes.map((note) => {
+              const identity = choices.forNote(note);
+              const anchor = note.comparison;
+              return (
+                <div key={note.noteId}>
+                  {identity ? (
+                    <bdi>
+                      {requestRepository(identity)} · {requestWords(identity.hostKind).prefix}
+                      {identity.number}
+                    </bdi>
+                  ) : (
+                    "headCommitId" in anchor && anchor.requestUrl && <bdi>{anchor.requestUrl}</bdi>
+                  )}
+                  <HeldNote
+                    note={note}
+                    review={review}
+                    {...((anchor.scope !== "branch" || selectedBase) && {
+                      jump: () => checkout.openNote(note, selectedBase, identity),
+                    })}
+                  />
+                </div>
+              );
+            })}
             {held.ready && !pendingReviews.some((entry) => entry.noteIds.length > 0) && (
               <SteerWithNotes review={review} />
             )}
@@ -472,26 +556,46 @@ export function CheckoutReview({
             <HostedRequest
               key={hosted.request.url}
               review={hosted}
-              kind={kind}
               diff={canPlaceThreads ? diff : undefined}
               retryLost={checkout.retryLost}
               jump={(line) => select(comparison, line)}
             />
           )
         )}
-        {(showNotes || showingRequest) && hosted?.request.state === "open" && target && (
-          <ReviewSend
-            key={JSON.stringify([sessionId, form, draft.revision])}
-            initialSummary={draft.summary}
-            awaitingConfirmation={hasPendingReview}
+        {!showNotes && showingRequest && !selected && (
+          <HostingLink label="Open request in browser" url={comparison.requestUrl} />
+        )}
+        {!showNotes && showingRequest && hosted && (
+          <MergeActions
+            key={hosted.identity.url}
             review={hosted}
-            kind={kind}
-            target={target}
-            enabled={held.ready && !held.edits.size && !host.failed && !moved && ready}
-            olderCommit={reviewingOlderCommit}
-            posted={() => openRequest(hosted.request.number)}
+            readAt={host.readAt}
+            reload={reload}
+            target={hosted.writable && canPlaceThreads && ready ? target : undefined}
+            refresh={refresh}
           />
         )}
+        {(showNotes || showingRequest) &&
+          hosted?.writable &&
+          hosted.request.state === "open" &&
+          target &&
+          draftKey(target) === draftKey(hosted.request) && (
+            <ReviewSend
+              key={JSON.stringify([
+                sessionId,
+                draftKey(target),
+                recovered && draftKey(recovered.request) === draftKey(target)
+                  ? recovered.request.clientIdempotencyKey
+                  : undefined,
+              ])}
+              awaitingConfirmation={hasPendingReview}
+              review={hosted}
+              target={target}
+              enabled={held.ready && !held.edits.size && !host.failed && !moved && ready}
+              olderCommit={reviewingOlderCommit}
+              posted={() => checkout.openRequest(hosted.identity)}
+            />
+          )}
       </div>
       {!showNotes &&
         !comparison &&
@@ -553,14 +657,6 @@ export function CheckoutReview({
       )}
     </div>
   );
-}
-
-function reviewForm(target: ReviewTarget): string {
-  return JSON.stringify([
-    target.requestUrl,
-    target.reviewContext.requestId,
-    target.reviewContext.viewerId,
-  ]);
 }
 
 function reviewTarget(request: HostedReview["request"], patch?: DiffModel): ReviewTarget {

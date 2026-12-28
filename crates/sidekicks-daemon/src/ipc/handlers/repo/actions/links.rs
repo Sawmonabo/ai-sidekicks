@@ -2,21 +2,23 @@
 
 use std::sync::Arc;
 
-use futures::FutureExt as _;
+use futures::{FutureExt as _, StreamExt as _, stream};
 use sidekicks_contracts::git::hosting::{
     ChangeRequestDetail, ChangeRequestIdentity, ChangeRequestState, GitSessionRequest,
 };
 use sidekicks_contracts::git::links::{
     ChangeRequestLink, ChangeRequestPreference, ChangeRequestTarget,
     GitChangeRequestConfigureRequest, GitChangeRequestLinkRequest, GitChangeRequestLinksResponse,
-    GitChangeRequestMergeRequest, GitChangeRequestSessionsRequest,
+    GitChangeRequestMergeRequest, GitChangeRequestProjectsRequest,
+    GitChangeRequestProjectsResponse, GitChangeRequestSessionsRequest,
     GitChangeRequestSessionsResponse, GitChangeRequestUnlinkRequest, RequestCleanup, RequestWatch,
 };
 use sidekicks_contracts::git::methods::{
     GitChangeRequestConfigure, GitChangeRequestLink, GitChangeRequestLinks, GitChangeRequestMerge,
-    GitChangeRequestSessions, GitChangeRequestUnlink,
+    GitChangeRequestProjects, GitChangeRequestSessions, GitChangeRequestUnlink,
 };
 use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_ipc::not_found::session::session_not_found;
@@ -31,8 +33,9 @@ use sidekicks_store::database::writer::WriteError;
 use sidekicks_store::events::session::ownership::{writable, writable_statement};
 use sidekicks_workspace::git::links::{self, LinkError, PortableLink};
 use sidekicks_workspace::git::process::hosting::HostingError;
-
+use sidekicks_workspace::git::repository::request_project;
 use sidekicks_workspace::git::worktree::service::cleanup::merged::cleanup_tree;
+use sidekicks_workspace::project::records::read_roots_on;
 
 use super::{Actions, read_failure, review::refusal, unavailable};
 
@@ -60,28 +63,26 @@ pub(super) fn register(
     )?;
     let actions = Arc::clone(service);
     builder.register::<GitChangeRequestSessions, _>(
-        move |request: GitChangeRequestSessionsRequest, _: HandlerContext| {
+        move |request: GitChangeRequestSessionsRequest, context: HandlerContext| {
             let actions = Arc::clone(&actions);
             async move {
-                let selection = canonical(request.request).map_err(read_failure)?;
-                let session_ids = actions
-                    .reads
-                    .read(ReadLength::Short, move |reader| {
-                        let mut available = Vec::new();
-                        for session in links::sessions(reader, &selection)? {
-                            if matches!(
-                                read_session_state(reader, &session)?,
-                                Some(SessionState::Active | SessionState::Archived)
-                            ) && writable(reader, session)?
-                            {
-                                available.push(session);
-                            }
-                        }
-                        Ok::<_, LinkError>(available)
-                    })
-                    .await
-                    .map_err(read_failure)?;
-                Ok(GitChangeRequestSessionsResponse { session_ids })
+                tokio::select! {
+                    () = context.cancellation.cancelled() => Err(HandlerError::Canceled),
+                    result = actions.linked_sessions(request) => result,
+                }
+            }
+            .boxed()
+        },
+    )?;
+    let actions = Arc::clone(service);
+    builder.register::<GitChangeRequestProjects, _>(
+        move |request: GitChangeRequestProjectsRequest, context: HandlerContext| {
+            let actions = Arc::clone(&actions);
+            async move {
+                tokio::select! {
+                    () = context.cancellation.cancelled() => Err(HandlerError::Canceled),
+                    result = actions.request_projects(request) => result,
+                }
             }
             .boxed()
         },
@@ -126,6 +127,89 @@ pub(super) fn register(
 }
 
 impl Actions {
+    async fn linked_sessions(
+        &self,
+        query: GitChangeRequestSessionsRequest,
+    ) -> Result<GitChangeRequestSessionsResponse, HandlerError> {
+        use GitChangeRequestSessionsRequest::{Request, Target};
+        use GitChangeRequestSessionsResponse::{Matches, SessionIds};
+
+        let searching = matches!(&query, Target(_));
+        let (number, exact) = match query {
+            Request(request) => (
+                request.number,
+                Some(canonical(request).map_err(read_failure)?),
+            ),
+            Target(ChangeRequestTarget::Url { url }) => {
+                let Some(request) = ChangeRequestIdentity::from_url(&url) else {
+                    // Ordinary web addresses can still match the text index.
+                    return Ok(Matches(Vec::new()));
+                };
+                (request.number, Some(request))
+            }
+            Target(ChangeRequestTarget::Number { number }) => (number, None),
+        };
+        self.reads
+            .read(ReadLength::Short, move |reader| {
+                let mut groups = links::matching_sessions(reader, number, exact.as_ref())?;
+                for group in &mut groups {
+                    let mut available = Vec::new();
+                    for session in group.session_ids.drain(..) {
+                        if matches!(
+                            read_session_state(reader, &session)?,
+                            Some(SessionState::Active | SessionState::Archived)
+                        ) && writable(reader, session)?
+                        {
+                            available.push(session);
+                        }
+                    }
+                    group.session_ids = available;
+                }
+                groups.retain(|group| !group.session_ids.is_empty());
+                Ok::<_, LinkError>(if searching {
+                    Matches(groups)
+                } else {
+                    SessionIds(
+                        groups
+                            .pop()
+                            .map_or_else(Vec::new, |group| group.session_ids),
+                    )
+                })
+            })
+            .await
+            .map_err(read_failure)
+    }
+
+    async fn request_projects(
+        &self,
+        input: GitChangeRequestProjectsRequest,
+    ) -> Result<GitChangeRequestProjectsResponse, HandlerError> {
+        let request = canonical(input.request).map_err(read_failure)?;
+        let target = request
+            .repository()
+            .ok_or_else(|| read_failure(HostingError::Refused))?;
+        let source = input.head_repository.as_ref().map(|name| name.as_str());
+        let roots = self
+            .reads
+            .read(ReadLength::Short, |reader| {
+                Ok::<_, LinkError>(read_roots_on(reader, None)?)
+            })
+            .await
+            .map_err(read_failure)?;
+        // Limit concurrent filesystem reads even for a machine with many attachments.
+        let projects = stream::iter(
+            roots
+                .into_iter()
+                .filter(|root| root.vcs_type == VcsType::Git),
+        )
+        .map(|root| request_project(&self.git, root, target, source))
+        .buffered(4)
+        .filter_map(std::future::ready)
+        .collect()
+        .await;
+        Ok(GitChangeRequestProjectsResponse { projects })
+    }
+
     /// Only an active session on its current computer may change a link or the host.
     pub(super) async fn require_owner(&self, session: SessionId) -> Result<(), HandlerError> {
         let active = self

@@ -1,5 +1,6 @@
 import type {
   ChangeRequestDetail,
+  ChangeRequestIdentity,
   GitReviewSubmitRequest,
   GitReviewSubmitResponse,
 } from "@ai-sidekicks/contracts/git/hosting";
@@ -36,6 +37,9 @@ export interface ReviewSession {
 /** The host facts and actions for the request whose diff is on screen. */
 export interface HostedReview extends ReviewSession {
   readonly request: ChangeRequestDetail;
+  readonly identity: ChangeRequestIdentity;
+  readonly currentBranch: boolean;
+  readonly writable: boolean;
 }
 
 /** Preserve the note locations the person saw even after posting removes the notes. */
@@ -153,7 +157,7 @@ export function submittedReview(
   };
 }
 
-/** A hosted discussion without all three coordinates belongs in Conversation alone. */
+/** A hosted discussion without all three coordinates belongs in Discussion alone. */
 export function threadLine(thread: ChangeRequestDetail["threads"][number]): ReviewLine | undefined {
   if (thread.path === undefined || thread.line === undefined || thread.state === "outdated") {
     return undefined;

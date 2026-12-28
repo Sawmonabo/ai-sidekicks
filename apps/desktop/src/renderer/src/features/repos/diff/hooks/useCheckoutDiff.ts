@@ -10,10 +10,14 @@ import {
 import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubjectScopedResource.js";
 import type { ServedDaemonCall } from "#shared/preload-api.js";
 import type { ReviewChange } from "#renderer/services/daemon/session/hooks/useBranchContext.js";
+import type { ChangeRequestIdentity } from "@ai-sidekicks/contracts/git/hosting";
 import type { ReviewNote } from "@ai-sidekicks/contracts/review-note";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
-import { comparisonRequestKey } from "#renderer/services/daemon/session/comparison.js";
+import {
+  comparisonRequestKey,
+  requestComparison,
+} from "#renderer/services/daemon/session/comparison.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import type { RestoredReview } from "#renderer/store/window/store.js";
@@ -34,6 +38,7 @@ export function useCheckoutDiff(
   change: ReviewChange | undefined,
   cancelPendingOpen: () => void,
   opening: CheckoutComparison | undefined,
+  openingRequest: ChangeRequestIdentity | undefined,
   restoredReview: RestoredReview | undefined,
   mountChanged: boolean,
 ): Reading & {
@@ -45,13 +50,20 @@ export function useCheckoutDiff(
   readonly select: (comparison: CheckoutComparison, target?: ReviewLine) => void;
   readonly pickCommit: (commit?: ReviewCommit) => void;
   readonly retryLost: (() => void) | undefined;
-  readonly openNote: (note: ReviewNote, branchBase?: string) => void;
+  readonly openNote: (
+    note: ReviewNote,
+    branchBase?: string,
+    request?: ChangeRequestIdentity,
+  ) => void;
   readonly retry: () => void;
   readonly openNotes: () => void;
-  readonly reload: (requestNumber?: number) => void;
+  readonly selectedRequest: ChangeRequestIdentity | undefined;
+  readonly openRequest: (request: ChangeRequestIdentity) => void;
+  readonly reload: (request?: ChangeRequestIdentity) => void;
 } {
   const { bridge, session, sessionId } = review;
   const [selection, setSelection] = useState<Selection>();
+  const [selectedRequest, setSelectedRequest] = useState<ChangeRequestIdentity>();
   const [showNotes, setShowNotes] = useState(false);
   const requests = session.composerRequests;
   const pending = useRef<{ readonly id: symbol; readonly reply: Supplied } | undefined>(undefined);
@@ -68,13 +80,10 @@ export function useCheckoutDiff(
           comparison: { sessionId, scope: "changes" },
           revision: (previous?.revision ?? 0) + 1,
         }));
-      } else if ("requestNumber" in destination) {
+      } else if ("request" in destination) {
+        setSelectedRequest(destination.request);
         setSelection((previous) => ({
-          comparison: {
-            sessionId,
-            scope: "changeRequest",
-            changeRequestNumber: destination.requestNumber,
-          },
+          comparison: requestComparison(sessionId, destination.request),
           revision: (previous?.revision ?? 0) + 1,
         }));
       } else {
@@ -103,8 +112,10 @@ export function useCheckoutDiff(
   useEffect(() => {
     if (!selection && opening) {
       setSelection((previous) => previous ?? { comparison: opening, revision: 0 });
+      if (opening.scope === "changeRequest")
+        setSelectedRequest((previous) => previous ?? openingRequest);
     }
-  }, [selection, opening]);
+  }, [selection, opening, openingRequest]);
   function select(
     comparison: CheckoutComparison,
     target?: ReviewLine,
@@ -287,36 +298,44 @@ export function useCheckoutDiff(
     },
     retry,
     retryLost: disconnected && !value.stale ? retry : undefined,
-    reload: (requestNumber) => {
+    selectedRequest,
+    openRequest: (request) => {
+      setSelectedRequest(request);
+      select(requestComparison(sessionId, request));
+    },
+    reload: (request) => {
       cancelPendingOpen();
+      if (request) setSelectedRequest(request);
       setShowNotes(false);
-      setSelection(
-        (previous) =>
-          previous && {
-            comparison:
-              requestNumber === undefined
-                ? selectAllCommits(previous.comparison)
-                : { scope: "changeRequest", sessionId, changeRequestNumber: requestNumber },
-            revision: previous.revision + 1,
-            ...(requestNumber === undefined &&
-              selectedCommit(previous.comparison) === undefined && {
-                ...(previous.file && { file: previous.file }),
-                ...(previous.target && { target: previous.target }),
-              }),
-          },
+      setSelection((previous) =>
+        previous
+          ? {
+              comparison:
+                request === undefined
+                  ? selectAllCommits(previous.comparison)
+                  : requestComparison(sessionId, request),
+              revision: previous.revision + 1,
+              ...(request === undefined &&
+                selectedCommit(previous.comparison) === undefined && {
+                  ...(previous.file && { file: previous.file }),
+                  ...(previous.target && { target: previous.target }),
+                }),
+            }
+          : request
+            ? { comparison: requestComparison(sessionId, request), revision: 1 }
+            : undefined,
       );
     },
-    openNote: (note, branchBase) => {
+    openNote: (note, branchBase, request) => {
       const anchor = note.comparison;
       const { scope, requestNumber } = anchor;
       if ("headCommitId" in anchor) {
         const range = { baseCommitId: anchor.base, headCommitId: anchor.headCommitId };
         if (scope === "changeRequest" && requestNumber !== undefined && anchor.requestUrl) {
+          setSelectedRequest(request);
           select(
             {
-              scope,
-              sessionId,
-              changeRequestNumber: requestNumber,
+              ...requestComparison(sessionId, { number: requestNumber, url: anchor.requestUrl }),
               range: { ...range, requestUrl: anchor.requestUrl },
             },
             note,

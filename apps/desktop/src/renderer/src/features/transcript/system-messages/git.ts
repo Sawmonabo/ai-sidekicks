@@ -1,5 +1,6 @@
 import type { GitSettledPayload } from "@ai-sidekicks/contracts/git/local";
 
+import { requestWords } from "#renderer/lib/change-request.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import type { SystemMessageContent } from "./content.js";
 
@@ -20,26 +21,22 @@ export function gitSystemMessage(row: ProjectedTranscriptRow): SystemMessageCont
       return { label: "Pushed" };
     case "pulled":
       return { label: "Pulled" };
-    case "pullRequestOpened":
-      return {
-        request: {
-          hostKind: payload.hostKind,
-          url: payload.requestUrl,
-          number: payload.requestNumber,
-        },
-        label: `${payload.hostKind === "gitlab" ? "MR !" : "PR #"}${payload.requestNumber} opened`,
-      };
     case "failed":
       return { label: `${payload.action} failed`, lastLines: payload.detail };
+    case "pullRequestOpened":
     case "reviewPosted": {
-      const request = `${payload.hostKind === "gitlab" ? "MR !" : "PR #"}${payload.requestNumber}`;
-      return {
-        label: {
-          approve: `${request} approved`,
-          comment: `Commented on ${request}`,
-          requestChanges: `Changes requested on ${request}`,
-        }[payload.verdict],
-      };
+      const { hostKind, requestNumber: number, requestUrl: url } = payload;
+      const { short, prefix } = requestWords(hostKind);
+      const request = `${short} ${prefix}${number}`;
+      const label =
+        payload.cause === "pullRequestOpened"
+          ? `${request} opened`
+          : {
+              approve: `${request} approved`,
+              comment: `Commented on ${request}`,
+              requestChanges: `Changes requested on ${request}`,
+            }[payload.verdict];
+      return url === undefined ? { label } : { label, request: { hostKind, number, url } };
     }
   }
 }

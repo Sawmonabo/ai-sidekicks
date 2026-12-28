@@ -20,7 +20,11 @@ import { effortHistoryFor } from "#renderer/store/providers/lead.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { SessionDraft } from "./destination-acts.js";
 import type { SessionStartFlight } from "./hooks/useSessionStartFlight.js";
-import { UnsettledCreate, type PendingCreate } from "./new-session/create.js";
+import {
+  changedRequestCheckout,
+  UnsettledCreate,
+  type PendingCreate,
+} from "./new-session/create.js";
 import { readAfterClone } from "./services/activation.js";
 
 /** Everything held by one first send, even if another screen takes focus before it settles. */
@@ -116,6 +120,9 @@ async function settleSessionStart(
   original: PendingCreate | undefined,
 ): Promise<DaemonReply<FirstSendDestination | undefined>> {
   const { context, draft, request, promote, recheckDirectory } = start;
+  if (original !== undefined && changedRequestCheckout(original, request)) {
+    return refusedStart("checkout-changed");
+  }
   const { frameStore, sessionStoreRegistry } = context;
   const { sessionId } = session;
   const store = sessionStoreRegistry.open(sessionId);

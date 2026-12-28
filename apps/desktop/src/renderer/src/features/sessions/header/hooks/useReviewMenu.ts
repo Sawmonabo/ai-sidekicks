@@ -4,7 +4,7 @@ import type { ReviewMenu } from "../panes.js";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
-import { requestWords } from "#renderer/lib/change-request.js";
+import { requestIdentity, requestWords } from "#renderer/lib/change-request.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { useWorkingChanges } from "#renderer/services/daemon/session/hooks/useWorkingChanges.js";
 import { useChangeRequests } from "#renderer/services/daemon/session/hooks/useChangeRequests.js";
@@ -51,10 +51,13 @@ export function useReviewMenu(
   const host = useChangeRequests(
     bridge,
     sessionId,
-    project?.vcsType === "git" ? project.projectId : undefined,
+    project?.vcsType === "git" ? project.repoMountId : undefined,
     "summary",
   );
-  const newest = host.requests?.find((request) => request.state === "open");
+  const newest = requestIdentity(
+    host.hostKind,
+    host.requests?.find((request) => request.state === "open"),
+  );
   const summary = state.kind === "loaded" ? state.value : undefined;
   const failure = state.kind === "failed" ? "Couldn't load review" : undefined;
   const reason =
@@ -64,7 +67,7 @@ export function useReviewMenu(
         ? undefined
         : summary === undefined
           ? (failure ?? "Loading…")
-          : summary.files === 0
+          : summary.files === 0 && project?.vcsType !== "git"
             ? "Nothing changed in this worktree yet."
             : undefined;
   const open = useCallback(
@@ -132,7 +135,7 @@ export function useReviewMenu(
       run: toggle,
       request: newest && {
         label: `${words.short} ${words.prefix}${newest.number}`,
-        open: () => void open({ requestNumber: newest.number }),
+        open: () => void open({ request: newest }),
       },
     }),
     [summary, reason, failure, retry, toggle, newest, words.short, words.prefix, open],

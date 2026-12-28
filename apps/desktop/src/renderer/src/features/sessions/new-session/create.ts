@@ -95,14 +95,31 @@ export function pendingCreate(choice: SessionStartChoice): PendingCreate | undef
   if (project === undefined) {
     return { ...controls, binding: { kind: "chat" } };
   }
-  const executionMode = project.executionMode ?? defaultCheckout;
+  const executionMode =
+    project.executionMode ??
+    (project.requestHead === undefined ? defaultCheckout : "provisionedWorktree");
   return executionMode === undefined
     ? undefined
     : {
         ...controls,
         ...(project.groupId === undefined ? {} : { groupId: project.groupId }),
-        binding: { kind: "project", projectId: project.projectId, executionMode },
+        binding: {
+          kind: "project",
+          projectId: project.projectId,
+          executionMode,
+          ...(project.requestHead === undefined ? {} : { requestHead: project.requestHead }),
+        },
       };
+}
+
+/** Recover changed controls only when the unanswered press still targets this reviewed checkout. */
+export function changedRequestCheckout(original: PendingCreate, next: PendingCreate): boolean {
+  const reviewed = (binding: PendingCreate["binding"]): boolean =>
+    binding.kind === "project" && binding.requestHead !== undefined;
+  return (
+    (reviewed(original.binding) || reviewed(next.binding)) &&
+    createIdentityOf(original.binding) !== createIdentityOf(next.binding)
+  );
 }
 
 type DraftCreateRequest = Extract<SessionCreateRequest, { lead: SessionLead }>;
@@ -115,7 +132,7 @@ interface CreatedSession {
 }
 
 // The key covers the entire request, with object members in name order, including driver options.
-function createIdentityOf(request: PendingCreate): string {
+function createIdentityOf(request: PendingCreate | PendingCreate["binding"]): string {
   return JSON.stringify(request, (_name: string, value: unknown): unknown =>
     typeof value === "object" && value !== null && !Array.isArray(value)
       ? Object.fromEntries(

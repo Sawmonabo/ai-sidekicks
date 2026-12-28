@@ -309,6 +309,8 @@ CREATE TABLE session_create_requests (
   group_id                TEXT,
   provider_account_id     TEXT NOT NULL,
   fork_result             TEXT CHECK(fork_result IS NULL OR json_valid(fork_result)),
+  request_head            TEXT CHECK(request_head IS NULL OR
+                                    (project_id IS NOT NULL AND json_valid(request_head))),
   directory               TEXT,
   -- A repair must never silently bind a different checkout when this directory disappears.
   directory_required      INTEGER NOT NULL DEFAULT 0 CHECK(directory_required IN (0, 1)),

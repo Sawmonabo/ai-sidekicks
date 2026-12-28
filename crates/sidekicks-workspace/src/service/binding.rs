@@ -3,11 +3,18 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+use sidekicks_contracts::git::hosting::ChangeRequestIdentity;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, WorkspaceId, WorkspaceState};
+use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::repo::mount::{
+    ExecutionMode, RepoMountId, VcsType, WorkspaceId, WorkspaceState,
+};
+use sidekicks_contracts::session::directory::SessionRequestHead;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
 };
@@ -19,9 +26,13 @@ use super::{
     WorkspaceServiceError, new_workspace_id, prelude, root_mismatch,
 };
 use crate::event_emitter::{EmitWorkspaceEventInput, preparing_draft};
+use crate::git::diff::checkout_head;
+use crate::git::process::GitRunner;
+use crate::git::process::hosting::{GitHosting, HostingError};
 use crate::git::turn_snapshot::source::CheckoutSource;
 use crate::git::worktree::creation::fork::ForkWorktree;
 use crate::git::worktree::occupancy::FolderWriteHold;
+use crate::git::worktree::uncommitted::has_uncommitted_work;
 use crate::repo::errors::RepoRefusal;
 use crate::trust_envelope::{AdmittedExecutionRoot, same_location};
 
@@ -39,7 +50,136 @@ pub(super) struct PendingBinding {
     pub(super) hold: FolderWriteHold,
 }
 
+fn request_refusal(message: &'static str) -> DomainError {
+    DomainError::new(message, RefusalCode::GitActionUnavailable)
+        .with_detail(serde_json::json!({ "fallbackAction": message }))
+}
+
+fn host_failure(error: HostingError) -> DomainError {
+    request_refusal("Couldn’t verify the request · Open the latest review").with_source(error)
+}
+
+/// Recheck the actual checkout before the first run can use it. Never switch a personal
+/// checkout or let its uncommitted edits obscure the selected revision.
+pub(crate) async fn verify_reviewed_checkout(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    mode: ExecutionMode,
+    expected: &GitObjectId,
+) -> Result<(), DomainError> {
+    let unreadable = || request_refusal("Couldn’t check the working folder");
+    let head = checkout_head(git, place, root)
+        .await
+        .map_err(|error| unreadable().with_source(error))?;
+    if head.as_ref() != Some(expected) {
+        return Err(request_refusal("Checkout differs · Choose a new worktree"));
+    }
+    if mode == ExecutionMode::BoundRoot
+        && has_uncommitted_work(git, place, root)
+            .await
+            .map_err(|error| unreadable().with_source(error))?
+    {
+        return Err(request_refusal(
+            "Uncommitted changes · Choose a new worktree",
+        ));
+    }
+    Ok(())
+}
+
 impl WorkspaceService {
+    /// Require a remote for the exact target repository even if Git already has both objects.
+    async fn request_host<'a>(
+        &'a self,
+        mount: &'a AttachedMount,
+        folder: &'a Path,
+        request: &ChangeRequestIdentity,
+    ) -> Result<GitHosting<'a>, DomainError> {
+        let mismatch = || request_refusal("Open the request’s repository");
+        if mount.vcs_type != VcsType::Git || mount.managed_session_id.is_some() {
+            return Err(mismatch());
+        }
+        let host = GitHosting::for_request(
+            &self.resolver.git,
+            mount.place.as_ref(),
+            folder,
+            &self.reads,
+            request,
+        )
+        .await
+        .map_err(host_failure)?;
+        host.comparison_remote()
+            .await
+            .map_err(|error| mismatch().with_source(error))?;
+        Ok(host)
+    }
+
+    /// Check the host's permanent request and viewer identities before recording a create.
+    /// Refuse a stale review or an unsuitable existing checkout without consuming the draft.
+    pub async fn verify_request_head(
+        &self,
+        repo_mount_id: RepoMountId,
+        mode: ExecutionMode,
+        expected: &SessionRequestHead,
+    ) -> Result<(), WorkspaceServiceError> {
+        let mount = self.require_attached_mount(repo_mount_id).await?;
+        let (_, folder) = self.resolve_binding(&mount, None).await?;
+        let host = self
+            .request_host(&mount, &folder, &expected.request)
+            .await?;
+        let detail = host
+            .detail(expected.request.number)
+            .await
+            .map_err(host_failure)?;
+        if detail.url != expected.request.url
+            || detail.head_commit_id != expected.head_commit_id
+            || detail.review_context.request_id != expected.review_context.request_id
+            || detail.review_context.viewer_id != expected.review_context.viewer_id
+        {
+            return Err(
+                request_refusal("Request or account changed · Open the latest review").into(),
+            );
+        }
+        if mode == ExecutionMode::BoundRoot {
+            verify_reviewed_checkout(
+                &self.resolver.git,
+                mount.place.as_ref(),
+                &folder,
+                mode,
+                &expected.head_commit_id,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Resolve the live head again when the first run actually prepares its workspace.
+    /// Only the host's comparison can supply fetch targets, including commits from forks.
+    pub(crate) async fn load_request_head(
+        &self,
+        repo_mount_id: RepoMountId,
+        expected: &SessionRequestHead,
+    ) -> Result<(), WorkspaceServiceError> {
+        let mount = self.require_attached_mount(repo_mount_id).await?;
+        let (_, folder) = self.resolve_binding(&mount, None).await?;
+        let host = self
+            .request_host(&mount, &folder, &expected.request)
+            .await?;
+        if host.viewer().await.map_err(host_failure)? != expected.review_context.viewer_id {
+            return Err(request_refusal("Account changed · Open the latest review").into());
+        }
+        let pair = host
+            .comparison(expected.request.number)
+            .await
+            .map_err(host_failure)?;
+        if pair.head.commit != expected.head_commit_id
+            || pair.request_url.as_ref() != Some(&expected.request.url)
+        {
+            return Err(request_refusal("Request changed · Open the latest review").into());
+        }
+        Ok(())
+    }
+
     /// The folder a new session would bind on this mount, using the attached
     /// checkout when no directory is named. Fails if the mount or folder is unavailable.
     pub async fn check_binding(

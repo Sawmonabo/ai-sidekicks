@@ -338,6 +338,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                 .map_err(cause_of_root)?;
             workspace = self.require_workspace(run).await?;
         }
+        let base = workspace.reviewed_base(&self.workspaces).await?;
         if workspace.state == WorkspaceState::Preparing {
             // Only a worktree's first root takes a name; a bound folder makes nothing.
             let tail = match workspace.execution_mode {
@@ -346,7 +347,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
             };
             let reservation = tail.as_ref().and_then(|_| cancel.take());
             self.execution_roots
-                .prepare_for_run_held(hold, run.agent_run_id, tail, reservation)
+                .prepare_for_run_held(hold, run.agent_run_id, tail, base, reservation)
                 .await
                 .map_err(cause_of_root)?;
         } else if let RootCheck::Unreached(unreached) = self
@@ -790,7 +791,7 @@ impl<W: Watcher + Send + Sync + 'static> RunSetupGate for ExecutionRootSetupGate
                             WorkspaceRefusal::NotFound { workspace_id }.into(),
                         ),
                     )),
-                    None => Ok(()),
+                    None => self.allow_unbound_run(run.session_id).await,
                 };
             };
             let bound = match context.parent_run {

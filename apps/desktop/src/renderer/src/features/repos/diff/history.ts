@@ -117,16 +117,16 @@ export class ReviewHistory {
   }
 
   /** Commit selection lasts only until the next reload or scope change. */
-  public rememberScope(comparison: CheckoutComparison, diff: DiffModel): void {
+  public rememberScope(comparison: CheckoutComparison, diff?: DiffModel): void {
     const previous = this.opening;
     const base =
-      comparison.scope === "branch"
+      comparison.scope === "branch" && diff
         ? wideHashOf([comparison.base ?? diff.baseRef])
         : previous["base"];
     const request =
       comparison.scope === "changeRequest" ? comparison.changeRequestNumber : undefined;
     const requestKey =
-      request !== undefined && diff.requestUrl ? wideHashOf([diff.requestUrl]) : undefined;
+      comparison.scope === "changeRequest" ? wideHashOf([comparison.requestUrl]) : undefined;
     if (
       previous["requestKey"] === requestKey &&
       previous["scope"] === comparison.scope &&
@@ -325,7 +325,7 @@ export function comparisonKey(model: DiffModel, source: ReviewSource | undefined
     source.range?.baseCommitId ?? "",
     ...(scope === "branch"
       ? [source.base ?? model.baseRef, model.headRef]
-      : [String(source.changeRequestNumber), model.requestUrl ?? ""]),
+      : [String(source.changeRequestNumber), source.requestUrl]),
   ]);
 }
 

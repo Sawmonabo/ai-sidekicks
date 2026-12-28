@@ -12,7 +12,8 @@ use crate::git::hosting::{
 };
 use crate::git::links::{
     ChangeRequestLink, GitChangeRequestConfigureRequest, GitChangeRequestLinkRequest,
-    GitChangeRequestLinksResponse, GitChangeRequestMergeRequest, GitChangeRequestSessionsRequest,
+    GitChangeRequestLinksResponse, GitChangeRequestMergeRequest, GitChangeRequestProjectsRequest,
+    GitChangeRequestProjectsResponse, GitChangeRequestSessionsRequest,
     GitChangeRequestSessionsResponse, GitChangeRequestUnlinkRequest,
 };
 use crate::git::local::pages::{GitDiffPageRequest, GitDiffPageResponse};
@@ -149,6 +150,13 @@ methods! {
             mutating: false,
             params: GitChangeRequestSessionsRequest,
             result: GitChangeRequestSessionsResponse,
+            refusals: [GitReadFailed],
+        },
+        /// Find attached projects for a request without fetching it from the host.
+        GitChangeRequestProjects = query "git.changeRequest.projects" {
+            mutating: false,
+            params: GitChangeRequestProjectsRequest,
+            result: GitChangeRequestProjectsResponse,
             refusals: [GitReadFailed],
         },
         /// Add a verified link.

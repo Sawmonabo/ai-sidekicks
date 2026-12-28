@@ -32,6 +32,7 @@ use sidekicks_contracts::session::controls::events::{
     ProviderWarningSource, SessionNotice, SessionNoticePostedPayload,
 };
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
+use sidekicks_contracts::session::directory::SessionRequestHead;
 use sidekicks_contracts::session::events::SessionLifecycleChangePayload;
 use sidekicks_contracts::session::groups::SessionGroupId;
 use sidekicks_contracts::session::id::SessionId;
@@ -51,6 +52,7 @@ use sidekicks_store::database::stored_column::{closed_word, place_column, text_c
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_store::events::session::read::session_read_bound;
 use sidekicks_workspace::clone::service::CloneAttachedListener;
+use sidekicks_workspace::git::links::{self, PortableLink};
 use sidekicks_workspace::schema::MountOrigin;
 use sidekicks_workspace::service::WorkspaceServiceError;
 
@@ -260,6 +262,8 @@ pub(crate) struct SessionToFinish {
     pub(crate) project_id: Option<ProjectId>,
     /// Where in the mount it works.
     pub(crate) execution_mode: ExecutionMode,
+    /// The reviewed revision to link when activation commits.
+    pub(crate) request_head: Option<Box<SessionRequestHead>>,
     /// The group of its project it asked for.
     pub(crate) group_id: Option<SessionGroupId>,
     /// The draft's access choice, if set before its first send.
@@ -595,6 +599,12 @@ impl SessionCreation {
             provider_warning,
         )?;
         appends[0].1.transactional_prelude.extend(guards);
+        if let Some(head) = &session.request_head {
+            appends[0].1.transactional_prelude.push(links::ensure(
+                session_id,
+                &PortableLink::new(head.request.clone()),
+            ));
+        }
         #[cfg(test)]
         self.activated_append_pause.pass().await;
         let appended = self.appender.append_together(appends).await;

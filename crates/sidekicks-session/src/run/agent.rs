@@ -349,11 +349,14 @@ pub fn first_send_guard(
                          ELSE COALESCE(session.requested_permission_level, session.permission_level)
                     END = COALESCE(@level, draft.permission_level)
                 AND controls.session_mode = COALESCE(@mode, draft.session_mode)
-                AND (NOT @enqueue OR NOT draft.directory_required OR (
+                AND (NOT @enqueue OR (NOT draft.directory_required AND draft.request_head IS NULL) OR (
                     session.pending_working_folder IS NULL AND EXISTS (
                         SELECT 1 FROM ({}) AS folder
-                        WHERE folder.root = draft.directory AND folder.project_id = draft.project_id
-                          AND folder.place IS session.place)))",
+                        JOIN workspaces AS workspace ON workspace.id = folder.workspace_id
+                        WHERE folder.project_id = draft.project_id AND folder.place IS session.place
+                          AND (NOT draft.directory_required OR folder.root = draft.directory)
+                          AND (draft.request_head IS NULL
+                               OR workspace.execution_mode = draft.execution_mode))))",
             *SELECT_SESSION_LEAD_SQL,
             run_folder_sql("@session_id", "NULL")
         )

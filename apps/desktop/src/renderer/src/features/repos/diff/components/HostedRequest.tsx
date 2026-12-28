@@ -1,9 +1,11 @@
 import { useMemo, useState } from "react";
-import type { GitHostKind } from "@ai-sidekicks/contracts/git/hosting";
+import { formatDateTime } from "#renderer/lib/wire/figures.js";
+import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
+import { LinkedSessions } from "./LinkedSessions.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
-import { requestWords } from "#renderer/lib/change-request.js";
+import { requestRepository, requestWords } from "#renderer/lib/change-request.js";
 import {
   CHANGE_REQUEST_REVIEW_DECISION_PRESENTATION,
   requestStatePresentation,
@@ -23,13 +25,11 @@ import { ReviewThreadCard } from "./ReviewThreadCard.js";
 /** Host updates change these rows independently of the patch the reader has open. */
 export function HostedRequest({
   review,
-  kind,
   diff,
   retryLost,
   jump,
 }: {
   readonly review: HostedReview;
-  readonly kind: GitHostKind | undefined;
   readonly diff: DiffModel | undefined;
   readonly retryLost: (() => void) | undefined;
   readonly jump: (line: ReviewLine) => void;
@@ -38,7 +38,8 @@ export function HostedRequest({
   const { reviews, requestedReviewers, state, mergeable, reviewDecision, threads, checks } =
     request;
   const [opened, setOpened] = useState<string>();
-  const words = requestWords(kind);
+  const locale = useClockLocale();
+  const words = requestWords(review.identity.hostKind);
   const summary = request.description?.trim().split(/\r?\n/u, 1)[0];
   const verdicts = new Map(reviews.map(({ reviewer, verdict }) => [reviewer, verdict]));
   const pending = new Set(requestedReviewers);
@@ -48,6 +49,7 @@ export function HostedRequest({
   return (
     <>
       <div className="meridian-review__line">
+        <bdi>{requestRepository(review.identity)}</bdi>
         <HostingLink
           label={`${words.service} ${words.prefix}${request.number}`}
           url={request.url}
@@ -151,7 +153,15 @@ export function HostedRequest({
         <InlineRefusal {...anchors.failure} onTryAgain={retryLost ?? anchors.retry} />
       )}
       <details open={unresolved > 0}>
-        <summary>Conversation · {unresolved} unresolved</summary>
+        <summary>
+          Discussion · {request.comments.length + threads.length} · {unresolved} unresolved
+        </summary>
+        {request.comments.map((comment) => (
+          <div key={comment.commentId} className="meridian-review__comment">
+            <bdi>{comment.author}</bdi> · {formatDateTime(comment.createdAt, locale)}
+            <div className="meridian-review__words">{comment.body}</div>
+          </div>
+        ))}
         {threads.map((thread, index) => {
           const line = lines[index];
           const anchored = anchors.matches[index];
@@ -171,6 +181,7 @@ export function HostedRequest({
           );
         })}
       </details>
+      <LinkedSessions review={review} />
     </>
   );
 }

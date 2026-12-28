@@ -2,6 +2,8 @@ import type {
   GitBranchContextReadResponse,
   GitDiffReadRequest,
 } from "@ai-sidekicks/contracts/git/local";
+import type { ChangeRequestLink } from "@ai-sidekicks/contracts/git/links";
+import { requestIdentity } from "#renderer/lib/change-request.js";
 import type { ProjectBranchListResponse } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
@@ -14,7 +16,7 @@ import { isWireRecord } from "#renderer/lib/wire/record.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { hasWorkingChanges } from "./working-changes.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
-import { comparisonRequestKey, readComparison } from "./comparison.js";
+import { comparisonRequestKey, readComparison, requestComparison } from "./comparison.js";
 import type { ReviewComparison } from "#renderer/store/session/composer-requests.js";
 import type { ServedDaemonCall } from "#shared/preload-api.js";
 import type { RestoredReview } from "#renderer/store/window/store.js";
@@ -71,6 +73,7 @@ export function resolveReviewOpening(
   repoMountId: RepoMountId | undefined,
   listing: ProjectBranchListResponse | undefined,
   context: GitBranchContextReadResponse | undefined,
+  links: readonly ChangeRequestLink[] | undefined,
   picked?: string,
 ) {
   const scope = opening?.["scope"];
@@ -80,20 +83,23 @@ export function resolveReviewOpening(
     (saved ? listing?.branches.find((item) => wideHashOf([item.name]) === saved)?.name : undefined);
   const restoredBase = reviewBase(listing, context?.headBranch, preferred);
   const requestKey = opening?.["requestKey"];
-  const request = context?.changeRequests.find(
-    (item) =>
-      item.number === opening?.["request"] &&
-      (!requestKey || (item.url && wideHashOf([item.url]) === requestKey)),
-  );
+  const matches = (item: { number: number; url?: string }) =>
+    item.number === opening?.["request"] &&
+    item.url !== undefined &&
+    wideHashOf([item.url]) === requestKey;
+  const request =
+    links?.find((link) => matches(link.request))?.request ??
+    requestIdentity(context?.hostKind, context?.changeRequests.find(matches));
   const comparison: Exclude<GitDiffReadRequest, { scope: "workflowRun" }> =
     scope === "branch" && repoMountId && restoredBase
       ? { scope, sessionId, base: restoredBase }
       : scope === "changeRequest" && request
-        ? { scope, sessionId, changeRequestNumber: request.number }
+        ? requestComparison(sessionId, request)
         : { scope: "changes", sessionId };
   return {
     comparison,
     restoredBase,
+    request,
     missingHost:
       scope === "changeRequest" &&
       context?.hasRemote &&
@@ -154,33 +160,55 @@ export async function hasReviewChanges(
   if (scope === "branch" || scope === "changeRequest") {
     const repoMountId = await readMount(bridge, sessionId, signal);
     if (isReadAbandoned(signal)) return;
-    const [branches, context] = await Promise.all([
+    const [branches, context, links] = await Promise.all([
       scope === "branch" && repoMountId
         ? callDaemon(bridge, "project.branch.list", { repoMountId }, { signal })
         : undefined,
       repoMountId
         ? callDaemon(bridge, "git.branchContext.read", { sessionId }, { signal })
         : undefined,
+      scope === "changeRequest" && repoMountId
+        ? callDaemon(bridge, "git.changeRequest.links", { sessionId }, { signal })
+        : undefined,
     ]);
-    if (branches?.status === "refused" || context?.status === "refused") return;
+    if (branches?.status === "refused") return;
     const { comparison, missingHost } = resolveReviewOpening(
       sessionId,
       opening,
       repoMountId,
       branches?.value,
-      context?.value,
+      context?.status === "served" ? context.value : undefined,
+      links?.status === "served" ? links.value.links : undefined,
     );
-    if (missingHost) return;
+    if (
+      missingHost ||
+      (comparison.scope !== "changeRequest" &&
+        (context?.status === "refused" || links?.status === "refused"))
+    )
+      return;
     if (repoMountId) {
       verified = {
         repoMountId,
         ...(branches && { takeBranches: takeOpeningRead(connection, repoMountId, branches.value) }),
-        ...(context && { takeContext: takeOpeningRead(connection, sessionId, context.value) }),
+        ...(links?.status === "served" && {
+          takeLinks: takeOpeningRead(connection, sessionId, links.value),
+        }),
+        ...(context?.status === "served" && {
+          takeContext: takeOpeningRead(connection, sessionId, context.value),
+        }),
       };
     }
     if (comparison.scope !== "changes") {
       const diff = await readComparison(bridge, comparison, signal);
-      if (diff.status === "refused") return;
+      // Another repository may have a discussion but no local files.
+      if (diff.status === "refused")
+        return comparison.scope === "changeRequest" && !isReadAbandoned(signal)
+          ? verified
+          : undefined;
+      if (comparison.scope === "changeRequest" && !diff.value.fileCount) {
+        diff.value.release();
+        return verified ?? true;
+      }
       const restored = restoredComparison(connection, comparison, diff);
       return restored && { ...verified, ...restored };
     }

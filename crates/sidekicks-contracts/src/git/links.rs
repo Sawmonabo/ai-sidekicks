@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::git::hosting::{ChangeRequestIdentity, MergeAction, ReviewContext};
 use crate::git::shared::{ChangeRequestNumber, HostingAddress};
 use crate::repo::git_reads::GitObjectId;
+use crate::repo::mount::RepoMountId;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::text::NonEmptyText;
@@ -137,22 +138,82 @@ pub struct GitChangeRequestLinksResponse {
     pub links: Vec<ChangeRequestLink>,
 }
 
-/// Find sessions linked to this exact request, independently of the current branch.
+/// Review supplies an exact identity. Search may match the same number in several repositories.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
-pub struct GitChangeRequestSessionsRequest {
+pub enum GitChangeRequestSessionsRequest {
     /// The exact target.
-    pub request: ChangeRequestIdentity,
+    Request(ChangeRequestIdentity),
+    /// A URL or number typed into session search.
+    Target(ChangeRequestTarget),
 }
 
-/// The locally available sessions linked to one request.
+/// A local reverse lookup, independent of the current checkout and host access.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
-pub struct GitChangeRequestSessionsResponse {
-    /// Session directory keys.
+pub enum GitChangeRequestSessionsResponse {
+    /// Directory keys for Review's exact request.
+    SessionIds(Vec<SessionId>),
+    /// One group per linked request found by session search.
+    Matches(Vec<ChangeRequestSessions>),
+}
+
+/// Keep similarly numbered requests distinct when they share one or more sessions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChangeRequestSessions {
+    /// The canonical request to open.
+    pub request: ChangeRequestIdentity,
+    /// Locally available linked sessions.
     pub session_ids: Vec<SessionId>,
+}
+
+/// Attached projects that can supply this request or identify sessions on its source branch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct GitChangeRequestProjectsRequest {
+    /// The request in the target repository.
+    pub request: ChangeRequestIdentity,
+    /// The host-reported source repository, absent for a missing fork.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "NonEmptyText")]
+    pub head_repository: Option<NonEmptyText>,
+}
+
+/// An attached Git folder matching the source, the target or both.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChangeRequestProject {
+    /// Identifies one attachment, even if a folder has since moved.
+    pub repo_mount_id: RepoMountId,
+    /// The preferred remote identifies the source repository.
+    pub is_source: bool,
+    /// A remote identifies the target repository used for review and first send.
+    pub is_target: bool,
+    /// The target project's root checkout tip, absent unless positively identified.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "GitObjectId")]
+    pub checkout_head: Option<GitObjectId>,
+}
+
+/// Matching attached folders from a local read that never starts a stopped distribution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct GitChangeRequestProjectsResponse {
+    /// Checked attachments only.
+    pub projects: Vec<ChangeRequestProject>,
 }
 
 /// One explicitly confirmed hosting action on the reviewed head.
@@ -187,7 +248,11 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<GitChangeRequestConfigureRequest>(),
         Definition::read::<GitChangeRequestLinksResponse>(),
         Definition::read::<GitChangeRequestSessionsRequest>(),
+        Definition::read::<ChangeRequestSessions>(),
         Definition::read::<GitChangeRequestSessionsResponse>(),
+        Definition::read::<ChangeRequestProject>(),
+        Definition::read::<GitChangeRequestProjectsRequest>(),
+        Definition::read::<GitChangeRequestProjectsResponse>(),
         Definition::read::<GitChangeRequestMergeRequest>(),
     ],
     constants: &[],

@@ -155,9 +155,6 @@ export function ShipStrip({
           />
         </div>
       )}
-      {!failure && context.changeRequests.some((item) => item.state === "open") && (
-        <span>Merge from {requestWords(context.hostKind).service} when checks are green.</span>
-      )}
     </section>
   );
 }

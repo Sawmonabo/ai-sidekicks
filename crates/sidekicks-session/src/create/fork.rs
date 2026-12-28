@@ -498,6 +498,7 @@ impl SessionForks {
             shape: source.session.shape,
             project_id: source.project.as_ref().map(|project| project.project_id),
             execution_mode: ExecutionMode::BoundRoot,
+            request_head: None,
             group_id: None,
             directory: destination
                 .tree
