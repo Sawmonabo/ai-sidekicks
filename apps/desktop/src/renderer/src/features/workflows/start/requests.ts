@@ -10,6 +10,16 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { DaemonParams, RegisteredDaemonMethod } from "#shared/daemon/method-bindings.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 
+/** The submitted command and the local source to which another press must still refer. */
+export type RunIntent =
+  | Start<"workflow.run.start">
+  | (Start<"workflow.node.execute"> & { readonly reuseRun: WorkflowRunId | undefined })
+  | (Start<"workflow.run.retry"> &
+      Pick<WorkflowStep, "attempt" | "executionIndex"> & {
+        readonly version: WorkflowVersionId;
+      })
+  | (Start<"workflow.run.rerun"> & { readonly version: WorkflowVersionId });
+
 /** A held start leaves the control that sent it. Runs keeps its refusal until dismissed or retried. */
 export interface HeldFailure {
   readonly name: string;
@@ -102,15 +112,6 @@ export class RunStarts {
 type PendingStart =
   | { readonly intent: RunIntent; readonly sending: Promise<StartReply>; heldName?: string }
   | { readonly intent: RunIntent; readonly refusal: ExtendedRefusal };
-
-type RunIntent =
-  | Start<"workflow.run.start">
-  | (Start<"workflow.node.execute"> & { readonly reuseRun: WorkflowRunId | undefined })
-  | (Start<"workflow.run.retry"> &
-      Pick<WorkflowStep, "attempt" | "executionIndex"> & {
-        readonly version: WorkflowVersionId;
-      })
-  | (Start<"workflow.run.rerun"> & { readonly version: WorkflowVersionId });
 
 type Start<Method extends RegisteredDaemonMethod> = {
   readonly method: Method;

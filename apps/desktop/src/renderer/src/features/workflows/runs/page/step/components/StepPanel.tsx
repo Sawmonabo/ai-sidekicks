@@ -352,7 +352,13 @@ function StepActs(
   return (
     <div className="meridian-workflow-step__acts" ref={goneFixSessionLine.controlRef}>
       {step !== undefined && (
-        <RetryStep run={run} step={step} bridge={bridge} onOpenRun={props.onOpenRun} />
+        <RetryStep
+          run={run}
+          step={step}
+          nodeName={props.nodeName(step.nodeId)}
+          bridge={bridge}
+          onOpenRun={props.onOpenRun}
+        />
       )}
       <span className="meridian-workflow-run__control">
         <label className="meridian-workflow-run__keep">

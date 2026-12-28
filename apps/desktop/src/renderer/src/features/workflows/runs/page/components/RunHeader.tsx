@@ -10,7 +10,6 @@ import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { WorkflowVersionsHandoff } from "#renderer/features/workflows/handoffs.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
-import { useRunStarts } from "#renderer/features/workflows/hooks/useRunStarts.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
@@ -18,7 +17,7 @@ import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigu
 import { MissedFire } from "#renderer/features/workflows/components/MissedFire.js";
 import { RunStatusChip } from "#renderer/features/workflows/components/RunStatusChip.js";
 import { useRunTimesNow } from "#renderer/features/workflows/hooks/useRunTimesNow.js";
-import { useWorkflowCall } from "#renderer/features/workflows/hooks/useWorkflowCall.js";
+import { useWorkflowStartCall } from "#renderer/features/workflows/hooks/useWorkflowStart.js";
 import { runDurationWords } from "../../duration.js";
 import { costFigures } from "../../cost.js";
 import type { PayerReading } from "#renderer/lib/provider-accounts/listing.js";
@@ -75,17 +74,16 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
   const clockLocale = useClockLocale();
   const workflowRunId = run.workflowRunId;
   const { review, startedBy, fixSessionId } = run;
-  const starts = useRunStarts(bridge);
-  const rerun = useWorkflowCall(
-    () =>
-      starts.send({
+  const { call: rerun } = useWorkflowStartCall<void>(
+    bridge,
+    () => ({
+      name: props.workflowName ?? "Re-run",
+      intent: {
         method: "workflow.run.rerun",
         params: { workflowRunId },
         version: run.workflowVersionId,
-      }),
-    (started) => {
-      props.onOpenRun(started.workflowRunId);
-    },
+      },
+    }),
     props.onOpenRun,
   );
   const { chainRoot } = run;

@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useLayoutEffect, useRef, useState } from "react";
 import { WorkflowServiceReadyContext } from "../service-ready.js";
 
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
@@ -24,11 +24,10 @@ export interface WorkflowCall<TRequest, TResult> {
 }
 
 /**
- * Hold one daemon call a person's press sends on the workflows screen, and how it settled. A
- * settlement after the view is gone sets nothing. `onDone` runs once per served answer, after the
- * state is set. A start may instead follow the run named by a key conflict, without
- * reporting that this request succeeded. A held start hands its promise to Runs before leaving
- * the control. The control then owns no pending answer, even if it stays mounted in a hidden tab.
+ * A hidden Activity keeps its state and tears down its effects. Always settle the control, but
+ * only the visible visit that made the call may follow its answer. A start may instead follow
+ * the run named by a key conflict. A held start hands its promise to Runs before leaving the
+ * control. The control then owns no pending answer, even if it stays mounted in a hidden tab.
  */
 export function useWorkflowCall<TRequest, TResult>(
   send: (request: TRequest) => Promise<DaemonReply<TResult>> | "handedOff",
@@ -36,20 +35,21 @@ export function useWorkflowCall<TRequest, TResult>(
   onExistingRun?: (id: WorkflowRunId) => void,
 ): WorkflowCall<TRequest, TResult> {
   const [state, setState] = useState<WorkflowCallState<TResult>>({ kind: "idle" });
-  const isMounted = useRef(true);
+  const visit = useRef<object | undefined>(undefined);
   const isSending = useRef(false);
   const ready = useContext(WorkflowServiceReadyContext);
   const latestSend = useLatestRef({ send, onExistingRun, ready });
   const latestOnDone = useLatestRef(onDone);
-  useEffect(() => {
-    isMounted.current = true;
+  useLayoutEffect(() => {
+    visit.current = {};
     return () => {
-      isMounted.current = false;
+      visit.current = undefined;
     };
   }, []);
   const take = useCallback(
     (request: TRequest) => {
-      if (!isMounted.current || !latestSend.current.ready || isSending.current) {
+      const owner = visit.current;
+      if (!owner || !latestSend.current.ready || isSending.current) {
         return;
       }
       isSending.current = true;
@@ -63,11 +63,9 @@ export function useWorkflowCall<TRequest, TResult>(
       setState({ kind: "sending" });
       void answer.then((reply) => {
         isSending.current = false;
-        if (!isMounted.current) {
-          return;
-        }
+        const canFollow = visit.current === owner;
         if (reply.status === "refused") {
-          if (latestSend.current.ready && call.onExistingRun !== undefined) {
+          if (canFollow && latestSend.current.ready && call.onExistingRun !== undefined) {
             const run = readConflictingWorkflowRun(reply.refusal);
             if (run !== undefined) {
               setState({ kind: "idle" });
@@ -79,7 +77,7 @@ export function useWorkflowCall<TRequest, TResult>(
           return;
         }
         setState({ kind: "done", result: reply.value });
-        latestOnDone.current?.(reply.value, request);
+        if (canFollow) latestOnDone.current?.(reply.value, request);
       });
     },
     [latestSend, latestOnDone],

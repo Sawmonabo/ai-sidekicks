@@ -400,6 +400,7 @@ export function Inspector(props: Inspection): React.JSX.Element {
                   key={run.workflowRunId}
                   run={run}
                   step={step}
+                  nodeName={node.name}
                   bridge={props.location.sources.bridge}
                   onOpenRun={props.location.openRun}
                 />
