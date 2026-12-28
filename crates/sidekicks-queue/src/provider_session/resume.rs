@@ -99,10 +99,10 @@ pub(crate) enum ContinueOutcome {
 
 /// How the driver should bring back a session's conversation.
 #[derive(Clone, Copy)]
-pub(super) enum Relaunch<'a> {
+pub(super) enum Relaunch<'request, 'delivery> {
     Resume,
     Restart(WriterRead),
-    Continue(&'a ContinuedWords<'a>),
+    Continue(&'request ContinuedWords<'delivery>),
 }
 
 /// The lead's own stored conversation and its resume material for a driver or a side question.
@@ -288,7 +288,7 @@ impl ProviderSessions {
     async fn relaunch_stored_leg(
         &self,
         session_id: SessionId,
-        relaunch: Relaunch<'_>,
+        relaunch: Relaunch<'_, '_>,
         cut: Option<RunId>,
     ) -> Result<ResumedSession, ProviderSessionError> {
         let mut account_hold: Option<StartAccountHold<'_>> = None;
@@ -381,7 +381,7 @@ impl ProviderSessions {
         &self,
         session_id: SessionId,
         mut leg: RuntimeBinding,
-        relaunch: Relaunch<'_>,
+        relaunch: Relaunch<'_, '_>,
         lead: SessionLead,
         returning_payer: Option<ProviderAccountId>,
     ) -> Result<ResumedSession, ProviderSessionError> {

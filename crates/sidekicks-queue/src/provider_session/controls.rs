@@ -769,7 +769,7 @@ impl ProviderSessions {
             ..SessionEventLinkage::default()
         };
         match self.deps.appender.append(draft, linkage).await {
-            Ok(receipt) => Ok(receipt.sequence.get()),
+            Ok(receipt) => Ok(i64::from(receipt.sequence)),
             Err(SessionEventAppendError::Append(EventAppendError::SessionWriteRefused(
                 refusal,
             ))) => Err(DomainError::from(refusal).into()),

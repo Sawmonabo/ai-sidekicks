@@ -16,7 +16,6 @@ use sidekicks_contracts::session::restore::{
     SessionRestoreScope, SessionRestoreStops, SessionRestoreTarget,
 };
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_session::checkpoints::put_back::PutBackError;
