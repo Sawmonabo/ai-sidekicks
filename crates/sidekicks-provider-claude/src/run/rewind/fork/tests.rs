@@ -104,7 +104,7 @@ async fn a_cut_before_the_last_compaction_answers_only_once_the_restart_on_the_f
     let RewindConversationResult::Applied { fork: Some(fork) } = result else {
         panic!("expected the cut applied on the fork, got {result:?}");
     };
-    assert_eq!(&fork.resume_handle, fork_id);
+    assert_eq!(fork.resume_handle.as_str(), fork_id.as_str());
     check_restarted_titles(&session, restart, &recorded, fork_id).await;
 }
 

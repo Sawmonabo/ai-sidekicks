@@ -15,6 +15,7 @@ use tokio::sync::watch;
 
 use super::error::DriverError;
 use super::params_and_results::ApplyRowValueParams;
+use crate::driver::session_inspector::{AppliedAutoMemory, UpdateAutoMemoryParams};
 
 /// One default per provider, independent of account, installation and project.
 pub const AUTO_MEMORY_ROW_ID: &str = "autoMemory";
@@ -112,6 +113,13 @@ pub trait ProviderSettings: Send + Sync {
         places: &'a [ProviderPlaceReading],
     ) -> BoxFuture<'a, Result<Vec<ProviderRow>, DriverError>>;
 
+    /// Applies one Auto memory choice and hands back any undo needed if the save fails.
+    /// Fails if the provider cannot complete or account for the change.
+    fn update_auto_memory(
+        &self,
+        params: UpdateAutoMemoryParams,
+    ) -> BoxFuture<'_, Result<AppliedAutoMemory<'_>, DriverError>>;
+
     /// Refreshes an installed command's settings after a check, leaving unchecked places asleep.
     fn refresh_place_settings(
         &self,
@@ -147,6 +155,13 @@ impl ProviderSettings for super::MockProviderDriver {
         _places: &'a [ProviderPlaceReading],
     ) -> BoxFuture<'a, Result<Vec<ProviderRow>, DriverError>> {
         Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    fn update_auto_memory(
+        &self,
+        _params: UpdateAutoMemoryParams,
+    ) -> BoxFuture<'_, Result<AppliedAutoMemory<'_>, DriverError>> {
+        unreachable!("the mock provider has no session memory to update")
     }
 
     fn refresh_place_settings(

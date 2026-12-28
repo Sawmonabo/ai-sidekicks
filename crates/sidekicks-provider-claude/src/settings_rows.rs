@@ -16,6 +16,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::settings::{
     AUTO_MEMORY_ROW_ID, ProviderAction, ProviderSettings, auto_memory_row,
 };
+use sidekicks_provider::driver::session_inspector::{AppliedAutoMemory, UpdateAutoMemoryParams};
 use sidekicks_std::text_cut::cut_to_code_points;
 
 use crate::lifecycle::ClaudeDriver;
@@ -108,6 +109,13 @@ impl ProviderSettings for ClaudeDriver {
             Ok(rows)
         }
         .boxed()
+    }
+
+    fn update_auto_memory(
+        &self,
+        params: UpdateAutoMemoryParams,
+    ) -> BoxFuture<'_, Result<AppliedAutoMemory<'_>, DriverError>> {
+        async move { self.update_auto_memory(&params).await }.boxed()
     }
 
     fn refresh_place_settings(

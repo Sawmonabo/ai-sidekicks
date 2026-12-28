@@ -81,9 +81,7 @@ use crate::driver::session_control::{
     StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
     UpdateSessionModeParams,
 };
-use crate::driver::session_inspector::{
-    AppliedAutoMemory, InspectedSession, UpdateAutoMemoryParams,
-};
+use crate::driver::session_inspector::InspectedSession;
 use crate::driver::session_messages::{
     SessionMessageDelivery, SessionMessageSent, SessionWaitWording,
 };
@@ -126,6 +124,9 @@ pub type ServiceWake = Box<
     dyn FnOnce(tokio_util::sync::CancellationToken) -> BoxFuture<'static, Result<(), DriverError>>
         + Send,
 >;
+
+/// Absent when unsupported. Otherwise the driver reports whether it accepted the answer.
+pub type UsageNoticeSettlement<'driver> = Option<BoxFuture<'driver, Result<bool, DriverError>>>;
 
 /// The daemon checks capabilities before dispatch. Drivers refuse via [`DriverError::Refused`].
 #[cfg_attr(any(test, feature = "test-support"), mockall::automock)]
@@ -172,13 +173,6 @@ pub trait ProviderDriver:
         &self,
         session: InspectedSession,
     ) -> BoxFuture<'_, Result<SessionHookListResponse, DriverError>>;
-
-    /// Applies one Auto memory choice and hands back any undo needed if the save fails.
-    /// Fails if the provider cannot complete or account for the change.
-    fn update_auto_memory(
-        &self,
-        params: UpdateAutoMemoryParams,
-    ) -> BoxFuture<'_, Result<AppliedAutoMemory<'_>, DriverError>>;
 
     /// Opens a provider session and binds its spawn-time legs.
     fn create_session(
@@ -778,11 +772,12 @@ pub trait ProviderDriver:
         params: AnswerSessionCommandParams,
     ) -> BoxFuture<'_, Result<SessionCommandAnswer, DriverError>>;
 
-    /// Settle an offered usage action on its originating lead. None where unsupported.
+    /// Settle an offered usage action on its originating lead. A stale offer returns
+    /// `false`. Failure to check or apply the answer returns an error.
     fn answer_usage_notice(
         &self,
         _request: SessionUsageAnswerRequest,
-    ) -> Option<BoxFuture<'_, Result<bool, DriverError>>> {
+    ) -> UsageNoticeSettlement<'_> {
         None
     }
 

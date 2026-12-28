@@ -45,6 +45,7 @@ use sidekicks_provider::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, RevokeRuleParams, SideQuestionPurpose,
     StartingLevel, StartingLevelParams, UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
+use sidekicks_provider::driver::session_inspector::{AppliedAutoMemory, UpdateAutoMemoryParams};
 use sidekicks_provider::installation::same_place;
 use sidekicks_provider::port::server_prompts::PromptRegistration;
 use tokio::sync::oneshot;
@@ -837,6 +838,13 @@ impl ProviderSettings for CodexDriver {
             ProviderRowValue::Places(switches),
         )]))
         .expect("a row id is never the prototype key")
+    }
+
+    fn update_auto_memory(
+        &self,
+        params: UpdateAutoMemoryParams,
+    ) -> BoxFuture<'_, Result<AppliedAutoMemory<'_>, DriverError>> {
+        async move { self.update_auto_memory(&params).await }.boxed()
     }
 
     fn refresh_place_settings(

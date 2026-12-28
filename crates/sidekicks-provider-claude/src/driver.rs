@@ -81,9 +81,7 @@ use sidekicks_provider::driver::session_control::{
     SessionGoalParams, SettleHeldToolCallsParams, StartingLevel, StartingLevelParams,
     SubscribeProviderCommandsParams, UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
-use sidekicks_provider::driver::session_inspector::{
-    AppliedAutoMemory, InspectedSession, UpdateAutoMemoryParams,
-};
+use sidekicks_provider::driver::session_inspector::InspectedSession;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageSent, SessionWaitWording,
 };
@@ -164,13 +162,6 @@ impl ProviderDriver for ClaudeDriver {
         session: InspectedSession,
     ) -> BoxFuture<'_, Result<SessionHookListResponse, DriverError>> {
         async move { self.list_session_hooks(&session).await }.boxed()
-    }
-
-    fn update_auto_memory(
-        &self,
-        params: UpdateAutoMemoryParams,
-    ) -> BoxFuture<'_, Result<AppliedAutoMemory<'_>, DriverError>> {
-        async move { self.update_auto_memory(&params).await }.boxed()
     }
 
     fn create_session(
