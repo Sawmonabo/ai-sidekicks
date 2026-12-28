@@ -2,6 +2,8 @@
 //! path in its provider's tree, with its newest own run's state and stop trigger, for the drivers'
 //! hooks through [`StoredAgentTreeLookup`].
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::error::Error;
 use std::sync::{Arc, LazyLock};
 
@@ -26,11 +28,12 @@ use crate::agent_tree::can_steer_native;
 use crate::agent_tree::read::{held_stop_exists_sql, own_run_state_with_held_stop};
 use crate::agent_tree::store::{read_child_handle, read_node};
 use crate::run::agent::{RunAgentReadError, RunAgentReader};
-use crate::run::read::{RunStateReader, read_helper_lead, read_run_provider};
+use crate::run::conversation_anchors::ConversationRuns;
+use crate::run::read::{RunStateReader, provider_lineage_sql, read_run_provider};
 use crate::run::stored_leg::read_agent_runtime_binding;
 
-/// One statement per way a helper is named and one to compare conversation origins.
-pub const AGENT_TREE_LOOKUP_STATEMENT_CAPACITY: usize = 4;
+/// One statement per way a helper is named, its carrier and the independent binding check.
+pub const AGENT_TREE_LOOKUP_STATEMENT_CAPACITY: usize = 5;
 
 // The provider's own key, which holds one node at most.
 static SELECT_HELPER_BY_SUBAGENT_ID_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -139,49 +142,193 @@ pub fn helper_owner(
     bound: i64,
 ) -> Result<Option<AgentId>, RunAgentReadError> {
     let agent = RunAgentReader::new(reader).read_agent_binding(&session, &run)?;
-    if agent.binding.provider_name != *provider {
-        return Ok(None);
-    }
-    let Some(selected) =
-        read_agent_runtime_binding(reader, &session, &agent.agent_id, bound, provider, true)?
-    else {
+    let Some(carrier) = HelperCarrier::read(reader, session, run)? else {
         return Ok(None);
     };
-    Ok(helper_on_binding(reader, run, provider, &selected.id)?.then_some(agent.agent_id))
+    Ok(HelperBindings::new(reader, session, bound)
+        .carries(
+            agent.agent_id,
+            &agent.binding.provider_name,
+            provider,
+            carrier,
+        )?
+        .then_some(agent.agent_id))
 }
 
-// A lead carries its origin across relaunches and account rotation. Each independent
-// agent turn opens a separate binding even when it resumes the exact same native handle.
-// Callers have already checked the owning agent, including for nested helpers.
-fn helper_on_binding(
-    reader: &Connection,
+/// The process that ran a native helper, following the original turn even for nested helpers.
+pub(super) struct HelperCarrier {
     run: RunId,
-    provider: &ProviderId,
-    binding: &RuntimeBindingId,
-) -> rusqlite::Result<bool> {
-    let Some(parent) = read_helper_lead(reader, &run)? else {
-        return Ok(false);
-    };
-    let Some(owner) = read_run_provider(reader, &parent)? else {
-        return Ok(false);
-    };
-    if owner.provider != *provider {
-        return Ok(false);
+    lead: bool,
+}
+
+impl HelperCarrier {
+    /// The outermost run in the provider's process. Independent agents have a parent.
+    pub(super) fn new(run: RunId, parent: Option<RunId>) -> Self {
+        Self {
+            run,
+            lead: parent.is_none(),
+        }
     }
-    reader
-        .prepare_cached(
-            "SELECT 1 FROM runtime_bindings original JOIN runtime_bindings selected
-            ON selected.provider_name = original.provider_name
-          WHERE original.id = ?1 AND selected.id = ?2
-            AND (coalesce(original.conversation_origin, original.id) =
-                 coalesce(selected.conversation_origin, selected.id)
-              OR (?3 AND original.resume_handle = selected.resume_handle))",
-        )?
-        .exists(rusqlite::params![
-            owner.binding_id.as_str(),
-            binding.as_str(),
-            owner.independent_owner.is_some()
-        ])
+
+    fn read(reader: &Connection, session: SessionId, run: RunId) -> rusqlite::Result<Option<Self>> {
+        static CARRIER: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "WITH RECURSIVE {}
+                 SELECT runs.run_id, runs.parent_run_id IS NULL
+                   FROM lineage JOIN runs ON runs.run_id = lineage.run_id
+                  WHERE lineage.depth > 0 AND runs.session_id = ?2
+                  ORDER BY lineage.depth DESC LIMIT 1",
+                provider_lineage_sql("SELECT ?1 AS run_id"),
+            )
+        });
+        reader
+            .prepare_cached(&CARRIER)?
+            .query_row([run.text().as_str(), session.text().as_str()], |row| {
+                Ok(Self {
+                    run: text_column(row, 0, |text| RunId::new(&text))?,
+                    lead: row.get(1)?,
+                })
+            })
+            .optional()
+    }
+}
+
+/// One selection per owning agent in the caller's snapshot, including a missing binding.
+pub(super) struct HelperBindings<'a> {
+    reader: &'a Connection,
+    session: SessionId,
+    bound: i64,
+    selected: HashMap<AgentId, Option<HelperBinding>>,
+}
+
+impl<'a> HelperBindings<'a> {
+    /// Reuse the selected conversation across every helper in its tree.
+    pub(super) fn new(reader: &'a Connection, session: SessionId, bound: i64) -> Self {
+        Self {
+            reader,
+            session,
+            bound,
+            selected: HashMap::new(),
+        }
+    }
+
+    /// A handover leaves the helper with its original provider.
+    pub(super) fn carries(
+        &mut self,
+        agent: AgentId,
+        current: &ProviderId,
+        provider: &ProviderId,
+        carrier: HelperCarrier,
+    ) -> rusqlite::Result<bool> {
+        if current != provider {
+            return Ok(false);
+        }
+        let binding = match self.selected.entry(agent) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(HelperBinding::selected(
+                self.reader,
+                self.session,
+                agent,
+                current,
+                self.bound,
+            )?),
+        };
+        match binding {
+            Some(binding) => binding.carries(self.reader, carrier),
+            None => Ok(false),
+        }
+    }
+}
+
+enum HelperBinding {
+    Lead(ConversationRuns),
+    Independent {
+        binding: RuntimeBindingId,
+        carriers: HashMap<RunId, bool>,
+    },
+}
+
+impl HelperBinding {
+    fn selected(
+        reader: &Connection,
+        session: SessionId,
+        agent: AgentId,
+        provider: &ProviderId,
+        bound: i64,
+    ) -> rusqlite::Result<Option<Self>> {
+        let Some(leg) =
+            read_agent_runtime_binding(reader, &session, &agent, bound, provider, true)?
+        else {
+            return Ok(None);
+        };
+        let Some(owner) = RunStateReader::new(reader)
+            .read_run_parentage(&leg.run_id)?
+            .filter(|row| row.session_id == session)
+        else {
+            return Ok(None);
+        };
+        Self::read(
+            reader,
+            session,
+            leg.id,
+            bound,
+            owner.parent_run_id.is_none(),
+        )
+        .map(Some)
+    }
+
+    fn read(
+        reader: &Connection,
+        session: SessionId,
+        binding: RuntimeBindingId,
+        bound: i64,
+        lead: bool,
+    ) -> rusqlite::Result<Self> {
+        if lead {
+            // A transfer may bind only a later turn of the same lead conversation.
+            Ok(Self::Lead(ConversationRuns::lead(
+                reader,
+                session,
+                &binding,
+                bound - 1,
+            )?))
+        } else {
+            Ok(Self::Independent {
+                binding,
+                carriers: HashMap::new(),
+            })
+        }
+    }
+
+    fn carries(&mut self, reader: &Connection, carrier: HelperCarrier) -> rusqlite::Result<bool> {
+        let (binding, carriers) = match self {
+            Self::Lead(runs) => return Ok(carrier.lead && runs.contains(carrier.run)),
+            Self::Independent { .. } if carrier.lead => return Ok(false),
+            Self::Independent { binding, carriers } => (binding, carriers),
+        };
+        let entry = match carriers.entry(carrier.run) {
+            Entry::Occupied(entry) => return Ok(*entry.get()),
+            Entry::Vacant(entry) => entry,
+        };
+        // An independent turn can mint a fresh binding on the same native handle.
+        let Some(owner) = read_run_provider(reader, &carrier.run)? else {
+            entry.insert(false);
+            return Ok(false);
+        };
+        let same = owner.independent_owner == Some(carrier.run)
+            && reader
+                .prepare_cached(
+                    "SELECT 1 FROM runtime_bindings original JOIN runtime_bindings selected
+                       ON selected.provider_name = original.provider_name
+                     WHERE original.id = ?1 AND selected.id = ?2
+                       AND (coalesce(original.conversation_origin, original.id) =
+                            coalesce(selected.conversation_origin, selected.id)
+                         OR original.resume_handle = selected.resume_handle)",
+                )?
+                .exists([owner.binding_id.as_str(), binding.as_str()])?;
+        entry.insert(same);
+        Ok(same)
+    }
 }
 
 // A message can arrive before or after its recipient's first frame. Resolve only the
@@ -202,17 +349,27 @@ fn read_resting_helper(
         || RunStateReader::new(reader)
             .read_run(&recipient.sender)?
             .is_none_or(|sender| sender.session_id != session || sender.state.is_terminal())
-        || read_run_provider(reader, &recipient.sender)?
-            .is_none_or(|sender| sender.binding_id != recipient.binding)
         || agents.read_agent(&session, &helper.own_run_id)?
             != agents.read_agent(&session, &recipient.sender)?
-        || !helper_on_binding(
-            reader,
-            helper.own_run_id,
-            &recipient.provider,
-            &recipient.binding,
-        )?
     {
+        return Ok(None);
+    }
+    let Some(sender) = read_run_provider(reader, &recipient.sender)?.filter(|sender| {
+        sender.binding_id == recipient.binding && sender.provider == recipient.provider
+    }) else {
+        return Ok(None);
+    };
+    let Some(carrier) = HelperCarrier::read(reader, session, helper.own_run_id)? else {
+        return Ok(None);
+    };
+    let mut binding = HelperBinding::read(
+        reader,
+        session,
+        sender.binding_id,
+        i64::MAX,
+        sender.independent_owner.is_none(),
+    )?;
+    if !binding.carries(reader, carrier)? {
         return Ok(None);
     }
     Ok(

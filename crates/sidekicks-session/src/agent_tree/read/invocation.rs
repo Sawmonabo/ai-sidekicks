@@ -7,6 +7,7 @@ use rusqlite::{Connection, named_params};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::{AgentProviderBinding, ProviderToken};
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::session::id::SessionId;
@@ -17,6 +18,7 @@ use sidekicks_store::events::session::read::readable_event_sql;
 
 use super::head::run_ids_json;
 use super::{AgentTreeReadError, LinkDraft, LinkSubject, SessionTree};
+use crate::agent_tree::lookup::HelperCarrier;
 use crate::agents::projection::AgentRow;
 use crate::queue_store::QueueItemReader;
 use crate::run::agent::{RunAgentReader, queued_run_agent_sql};
@@ -97,16 +99,26 @@ pub fn read_child_invocation(
     let Some(draft) = drafts.iter().find(|draft| draft.head_run == run_id) else {
         return Ok(None);
     };
-    let agent = Invocations::read(reader, &tree, read_bound, &drafts)?.agent(
+    let invocation = Invocations::read(reader, &tree, read_bound, &drafts)?.agent(
         reader,
         &tree,
         draft,
         &RunAgentReader::new(reader),
     )?;
-    Ok(Some(agent.binding))
+    Ok(Some(invocation.agent.binding))
 }
 
 type Readings = HashMap<RunId, (i64, Option<ProviderToken>)>;
+
+/// Settings displayed for the run and the facts a follow-up must check independently.
+pub(super) struct ChildInvocation {
+    /// The agent with the settings this run used.
+    pub(super) agent: AgentRow,
+    /// The provider the agent is on now, even after a handover.
+    pub(super) current_provider: ProviderId,
+    /// The actual turn that hosted this invocation.
+    pub(super) carrier: HelperCarrier,
+}
 
 /// The session's child bindings at admission and the provider reports that supersede them.
 pub(super) struct Invocations {
@@ -209,7 +221,7 @@ impl Invocations {
         tree: &SessionTree,
         draft: &LinkDraft,
         agents: &RunAgentReader<'_>,
-    ) -> Result<AgentRow, AgentTreeReadError> {
+    ) -> Result<ChildInvocation, AgentTreeReadError> {
         let session_id = &tree.session_id;
         let mut run_agent = agents.read_agent_binding(session_id, &draft.head_run)?;
         // Follow the actual run chain to the process that carried this turn. A parent
@@ -219,6 +231,7 @@ impl Invocations {
             carrier = super::own_run_parent(tree.run(carrier)?.parent_run_id)?;
         }
         let binding = &mut run_agent.binding;
+        let current_provider = binding.provider_name.clone();
         if let Some(admitted) = self.bindings.get(&carrier) {
             if let Some(admitted) = admitted {
                 binding.clone_from(admitted);
@@ -266,7 +279,11 @@ impl Invocations {
                 }
             }
         }
-        Ok(run_agent)
+        Ok(ChildInvocation {
+            agent: run_agent,
+            current_provider,
+            carrier: HelperCarrier::new(carrier, tree.run(carrier)?.parent_run_id),
+        })
     }
 }
 

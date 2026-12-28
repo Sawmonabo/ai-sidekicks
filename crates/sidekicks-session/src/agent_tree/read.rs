@@ -27,6 +27,7 @@ use sidekicks_store::database::stored_column::{
 use sidekicks_store::events::session::read::readable_event_sql;
 use sidekicks_store::events::session::usage::token_count_sum_sql;
 
+use crate::agent_tree::lookup::HelperBindings;
 use crate::agent_tree::read::ancestry::AncestryWalk;
 use crate::agent_tree::read::head::{HEAD_LOG_STATEMENT_CAPACITY, HeadLog, run_ids_json};
 use crate::agent_tree::read::invocation::Invocations;
@@ -304,8 +305,10 @@ pub fn read_agent_tree(
         agent_of_run: HashMap::new(),
     };
     let mut links = Vec::with_capacity(drafts.len());
+    let mut bindings = HelperBindings::new(reader, *session_id, read_bound);
     for draft in drafts {
-        let run_agent = invocations.agent(reader, &tree, &draft, &ancestry.agents)?;
+        let invocation = invocations.agent(reader, &tree, &draft, &ancestry.agents)?;
+        let run_agent = invocation.agent;
         // A run is named by its agent and asked by the send that started it; a helper by the role
         // its provider started it in, its nickname kept apart, and asked as its start named.
         let (agent_name, nickname, ask) = match &draft.subject {
@@ -361,13 +364,19 @@ pub fn read_agent_tree(
                 .get(&run_agent.agent_id)
                 .is_some_and(|run| run.can_steer),
             // Once a helper ends, its next message needs a conversation to carry it.
+            LinkSubject::Node { state, .. } if !state.is_terminal() => true,
             LinkSubject::Node { state, .. } => {
                 can_steer_native(state, stop_trigger)
-                    && (!state.is_terminal()
-                        || HelperConversation::resolve(run_agent.agent_id, lead, |agent| {
-                            Ok(standalone.get(&agent).copied())
-                        })?
-                        .is_some())
+                    && HelperConversation::resolve(run_agent.agent_id, lead, |agent| {
+                        Ok(standalone.get(&agent).copied())
+                    })?
+                    .is_some()
+                    && bindings.carries(
+                        run_agent.agent_id,
+                        &invocation.current_provider,
+                        &run_agent.binding.provider_name,
+                        invocation.carrier,
+                    )?
             }
         };
         let head = ChildRunHead {
