@@ -9,6 +9,7 @@ import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
+import { mentionActivityWords } from "#renderer/lib/conversation-status.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
@@ -179,7 +180,7 @@ export function RelatedSection({
                     <HoverLabel text={text} textRole="visible-text">
                       <span className="meridian-inspector__name">{text}</span>
                     </HoverLabel>
-                    <span>{activity === "waiting" ? "waiting on you" : activity}</span>
+                    <span>{mentionActivityWords(activity)}</span>
                   </button>
                 </li>
               ))}

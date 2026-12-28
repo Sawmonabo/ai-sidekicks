@@ -15,7 +15,8 @@ import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButt
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
 import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
-import { WAITING_ON_YOU_WORDS, runCountWords, spentAccountWords } from "../../words.js";
+import { WAITING_ON_YOU_WORDS } from "#renderer/lib/conversation-status.js";
+import { runCountWords, spentAccountWords } from "../../words.js";
 import { partOfDayAt } from "../part-of-day.js";
 
 /**

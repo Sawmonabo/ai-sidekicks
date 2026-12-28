@@ -124,7 +124,7 @@ function nodeView(
       ? ATTACHED_TOOL
       : waitCause === undefined
         ? STEP_STATUS_WORDS[status]
-        : `${STEP_STATUS_WORDS[status]} on ${WAIT_CAUSE_WORDS[waitCause]}`;
+        : WAIT_CAUSE_WORDS[waitCause];
   const isDisabled = node.disabled === true;
   const attemptWords =
     step === undefined || step.attempt === 1

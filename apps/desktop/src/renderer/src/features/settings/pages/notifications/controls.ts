@@ -2,6 +2,7 @@ import {
   NOTIFICATION_KINDS,
   type NotificationKindSwitches,
 } from "@ai-sidekicks/contracts/machine/settings";
+import { WAITING_ON_YOU_WORDS } from "#renderer/lib/conversation-status.js";
 import type { SettingsControl } from "../../types.js";
 
 const WEB_HEADING = "Send to a web address";
@@ -49,7 +50,7 @@ export const NOTIFICATION_CONTROLS: Readonly<
   waitingOnYou: {
     heading: COMPUTER_HEADING,
     id: "waiting-on-you",
-    label: "Waiting on you",
+    label: WAITING_ON_YOU_WORDS,
     hint: "A sidekick needs approval or an answer",
   },
   finished: {

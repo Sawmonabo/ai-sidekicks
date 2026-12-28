@@ -217,7 +217,7 @@ function waitingParts(
 ): RunLiveLinePart[] {
   const deadlineAt = waitDeadline(step);
   const blocker: RunLiveLinePart = {
-    words: [`waiting on ${WAIT_CAUSE_WORDS[cause]}${deadlineAt === undefined ? "" : " until"}`],
+    words: [`${WAIT_CAUSE_WORDS[cause].toLowerCase()}${deadlineAt === undefined ? "" : " until"}`],
     at: deadlineAt,
     isAttention: isPersonWaitCause(cause),
   };

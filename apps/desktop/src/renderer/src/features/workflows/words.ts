@@ -23,6 +23,7 @@ import type {
 } from "@ai-sidekicks/contracts/workflow/run/trigger";
 
 import { codeWords } from "#renderer/lib/code-words.js";
+import { WAITING_ON_YOU_WORDS } from "#renderer/lib/conversation-status.js";
 import { readFrozenRecord } from "#renderer/lib/frozen-record.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
@@ -59,12 +60,6 @@ export const RUN_STATUS_WORDS: Readonly<Record<WorkflowRunStatus, string>> = {
   crashed: "Crashed",
 };
 
-/**
- * A run or step waiting on a person, as its chip, its step's eyebrow, the chain's question and the
- * runs tab's waiting section read it.
- */
-export const WAITING_ON_YOU_WORDS = "Waiting on you";
-
 /** The chain's question on its first run's page, which a step held for it names. */
 export const CHAIN_QUESTION = "Keep going?";
 
@@ -72,7 +67,7 @@ export const CHAIN_QUESTION = "Keep going?";
 export const STEP_STATUS_WORDS: Readonly<Record<WorkflowStepStatus, string>> = {
   pending: "Idle",
   running: "Running",
-  waiting: "Waiting",
+  waiting: RUN_STATUS_WORDS.waiting,
   waitingMemory: "Waiting for memory",
   succeeded: "Succeeded",
   failed: "Failed",
@@ -83,12 +78,12 @@ export const STEP_STATUS_WORDS: Readonly<Record<WorkflowStepStatus, string>> = {
 
 /** What a waiting run or step waits on, as the header, the live line and a node's ring read it. */
 export const WAIT_CAUSE_WORDS: Readonly<Record<WorkflowWaitCause, string>> = {
-  approval: "an approval",
-  form: "an answer",
-  reply: "a reply",
-  account: "the account that is spent",
-  chain: "you",
-  timer: "a timer",
+  approval: "Waiting on an approval",
+  form: "Waiting on an answer",
+  reply: "Waiting on a reply",
+  account: "Waiting on the account that is spent",
+  chain: WAITING_ON_YOU_WORDS,
+  timer: "Waiting on a timer",
 };
 
 /**

@@ -10,6 +10,7 @@ import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/rec
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
+import { WAIT_CAUSE_WORDS } from "#renderer/features/workflows/words.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
@@ -144,7 +145,10 @@ function StepContent(props: StepBlockerProps): React.JSX.Element | null {
       return run.chainRoot === undefined ? null : (
         <p className="meridian-workflow-step__note">
           <FigureSentence
-            parts={["waiting on you · ", ...chainRunsWords(run.chainRoot.runCount)]}
+            parts={[
+              `${WAIT_CAUSE_WORDS.chain.toLowerCase()} · `,
+              ...chainRunsWords(run.chainRoot.runCount),
+            ]}
           />
         </p>
       );

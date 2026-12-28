@@ -1,5 +1,6 @@
 import type { ProjectId } from "@ai-sidekicks/contracts/project";
 import { useMemo } from "react";
+import { mentionActivityWords } from "#renderer/lib/conversation-status.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import type { ProjectListState } from "#renderer/store/projects/list.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
@@ -54,7 +55,7 @@ export function useMentionEntries(
       sessionId: id,
       text,
       name: text,
-      description: activity === "waiting" ? "waiting on you" : activity,
+      description: mentionActivityWords(activity),
     }));
   const files: CommandListEntry[] = [];
   if (search.results) {

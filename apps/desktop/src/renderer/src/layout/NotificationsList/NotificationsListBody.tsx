@@ -1,6 +1,7 @@
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { Clock } from "#renderer/lib/clock.js";
+import { WAITING_ON_YOU_WORDS } from "#renderer/lib/conversation-status.js";
 import { formatCount, formatWireString } from "#renderer/lib/wire/figures.js";
 import type { NotificationsListProps } from "./NotificationsList.js";
 import type { BellReading } from "#renderer/store/attention/bell.js";
@@ -44,9 +45,9 @@ export function NotificationsListBody(props: {
           ),
       )}
       {waiting.length === 0 ? null : (
-        <section className="meridian-attention__group" aria-label="Waiting on you">
+        <section className="meridian-attention__group" aria-label={WAITING_ON_YOU_WORDS}>
           <h3 className="meridian-attention__group-title">
-            Waiting on you <span>{formatCount(waiting.length)}</span>
+            {WAITING_ON_YOU_WORDS} <span>{formatCount(waiting.length)}</span>
           </h3>
           <NotificationEntryList
             sources={reading.sources}

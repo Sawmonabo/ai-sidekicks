@@ -4,8 +4,9 @@ import type {
 } from "@ai-sidekicks/contracts/workflow/run/status";
 
 import { Chip, type ChipTone } from "#renderer/components/Chip/Chip.js";
+import { WAITING_ON_YOU_WORDS } from "#renderer/lib/conversation-status.js";
 import { isPersonWaitCause } from "../runs/steps.js";
-import { RUN_STATUS_WORDS, WAITING_ON_YOU_WORDS } from "../words.js";
+import { RUN_STATUS_WORDS } from "../words.js";
 
 /**
  * A run's status as one chip. A run waiting on a person reads `Waiting on you` in amber, red marks

@@ -25,7 +25,8 @@ import { ActionButton } from "#renderer/features/workflows/components/ActionButt
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { WorkflowCommandTargetsContext } from "#renderer/features/workflows/command-target.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
-import { CHAIN_QUESTION, WAITING_ON_YOU_WORDS } from "#renderer/features/workflows/words.js";
+import { CHAIN_QUESTION } from "#renderer/features/workflows/words.js";
+import { WAITING_ON_YOU_WORDS } from "#renderer/lib/conversation-status.js";
 import { joinFigureSentence, type FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 import { chainReceipt } from "../step/receipts.js";
 

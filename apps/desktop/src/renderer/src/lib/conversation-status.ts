@@ -1,4 +1,15 @@
-import type { ConversationStatus } from "@ai-sidekicks/contracts/session/directory";
+import type {
+  ConversationStatus,
+  SessionActivity,
+} from "@ai-sidekicks/contracts/session/directory";
+
+/** The visible and spoken state of a session, child or workflow waiting on a person. */
+export const WAITING_ON_YOU_WORDS = "Waiting on you";
+
+/** Session pickers describe activity in lowercase alongside the mention. */
+export function mentionActivityWords(activity: SessionActivity): string {
+  return activity === "waiting" ? WAITING_ON_YOU_WORDS.toLowerCase() : activity;
+}
 
 /** Only the terminal's own report can say whether it is working or waiting. */
 export function terminalStatus(status: ConversationStatus): string {

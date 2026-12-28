@@ -11,6 +11,7 @@ import {
   childClockEnd,
   childFailureWords,
 } from "#renderer/lib/child-run-words.js";
+import { WAITING_ON_YOU_WORDS } from "#renderer/lib/conversation-status.js";
 import { nextSecondMark, parseInstant } from "#renderer/lib/instant.js";
 import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { isRunSettled } from "#renderer/lib/run-state.js";
@@ -248,7 +249,7 @@ function ChildRunRow(props: {
           )}
         </span>
         {isWaiting && !reveal ? (
-          <span className="meridian-child-runs__waiting">Waiting on you</span>
+          <span className="meridian-child-runs__waiting">{WAITING_ON_YOU_WORDS}</span>
         ) : null}
         {activityLine === undefined && !inBackground ? null : (
           <span className="meridian-child-runs__activity">
@@ -286,7 +287,7 @@ function ChildRunRow(props: {
           className="meridian-clickable-word meridian-child-runs__waiting"
           onClick={reveal}
         >
-          Waiting on you
+          {WAITING_ON_YOU_WORDS}
         </button>
       )}
       {props.preview === undefined ? null : (
