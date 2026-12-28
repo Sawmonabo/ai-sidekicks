@@ -31,6 +31,7 @@ use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id
 use tokio::time::timeout;
 
 use super::{Opening, WAIT, queue_on_test_account};
+use crate::provider_session::OpeningTarget;
 
 mod answer;
 mod reattach;
@@ -163,7 +164,10 @@ async fn a_failed_binding_after_a_resume_leaves_one_process_for_the_next_message
         opening.sessions.open_run_binding(
             next_run_id,
             opening.session_id,
-            Some((&first_provider(), DaemonTurnProcess::LiveOnly)),
+            Some(OpeningTarget::Daemon(
+                &first_provider(),
+                DaemonTurnProcess::LiveOnly,
+            )),
         ),
     )
     .await

@@ -131,7 +131,8 @@ impl ProviderSessions {
         self.account_starts.port()?.pending_move(target, provider)
     }
 
-    /// Wait only for this conversation, with no queue or provider locks held.
+    /// Wait only for this conversation, with no locks needed by the landing.
+    /// Fails if the session is unavailable or the daemon stops.
     pub(crate) async fn wait_for_landing(
         &self,
         target: MoveTarget,
@@ -184,6 +185,57 @@ impl ProviderSessions {
     /// A live turn uses the driver's boundary and can itself owe an answer.
     pub(crate) fn cold_lead_moving(&self, session_id: SessionId, provider: &ProviderId) -> bool {
         !self.is_opened(session_id) && self.pending_move(session_id.into(), provider).is_some()
+    }
+
+    /// Fail if the process closed or belongs to a different provider.
+    pub(super) fn require_turn_provider(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        expected: Option<&ProviderId>,
+    ) -> Result<ProviderId, ProviderSessionError> {
+        let session_id = *hold.key();
+        self.opened_provider(session_id)
+            .filter(|open| expected.is_none_or(|id| open == id))
+            .ok_or(ProviderSessionError::NotOpen { session_id })
+    }
+
+    /// A canceled capture can return an idle process before its account move lands.
+    /// Serialize the final binding read with a choice still publishing its moves.
+    /// Release both holds before waiting so the move can take the same locks.
+    /// Fails on an unavailable conversation or daemon shutdown.
+    pub(super) async fn hold_idle_turn(
+        &self,
+        session_id: SessionId,
+        expected: Option<&ProviderId>,
+    ) -> Result<(KeyHold<'_, SessionId>, Option<KeyReadHold<'_, ProviderId>>), ProviderSessionError>
+    {
+        loop {
+            let hold = self.hold_start(session_id).await?;
+            let Some(starts) = self.account_starts.port() else {
+                return Ok((hold, None));
+            };
+            let provider = self.require_turn_provider(&hold, expected)?;
+            let reader = starts.provider_locks().try_read(provider.clone());
+            if reader.is_some() && self.pending_move(session_id.into(), &provider).is_none() {
+                return Ok((hold, reader));
+            }
+            // An explicit pin never owes a move, even while a switch for
+            // other conversations holds the provider writer.
+            let (lead, _) = self
+                .read_resume_source(session_id, Some(provider.clone()))
+                .await?
+                .ok_or(ProviderSessionError::NoConversation { session_id })?;
+            if lead.binding.provider_account_id.is_some() {
+                return Ok((hold, None));
+            }
+            drop(hold);
+            if reader.is_some() {
+                drop(reader);
+                self.wait_for_landing(session_id.into(), &provider).await?;
+            } else {
+                drop(self.read_start_provider(session_id, provider).await?);
+            }
+        }
     }
 
     /// Waits for the session to finish moving or closing, unless shutdown cancels the start.

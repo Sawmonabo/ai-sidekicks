@@ -99,8 +99,9 @@ pub const PROVIDER_SESSIONS_STATEMENT_CAPACITY: usize = 13 + HELPER_REATTACH_STA
 /// A brief can open on a destination before the lead's binding changes.
 #[derive(Clone, Copy)]
 pub(crate) enum OpeningTarget<'a> {
-    /// A driver can start its own turn only on its own provider.
-    Daemon(&'a ProviderId),
+    /// A driver can start its own turn only on its own provider. Keep its
+    /// process requirement through binding, including on an already open process.
+    Daemon(&'a ProviderId, DaemonTurnProcess),
     /// The lead chosen for the run. Its payer is resolved again at launch.
     Admitted(&'a RunTarget),
     /// A switch or recovery that must deliver its brief on this destination.
@@ -302,7 +303,7 @@ impl ProviderSessions {
         opening: Option<OpeningTarget<'_>>,
     ) -> Result<(), ProviderSessionError> {
         let (target, hand_over, recovery, expected) = match opening {
-            Some(OpeningTarget::Daemon(provider)) => (None, false, None, Some(provider)),
+            Some(OpeningTarget::Daemon(provider, _)) => (None, false, None, Some(provider)),
             Some(OpeningTarget::Admitted(target)) => (Some(target), false, None, None),
             Some(OpeningTarget::HandOver(target, recovery)) => (Some(target), true, recovery, None),
             None => (None, false, None, None),
@@ -364,18 +365,6 @@ impl ProviderSessions {
                 self.require_writer(session_id, WriterRead::Current).await?;
             }
             if !is_fresh && opened_provider.as_ref() == Some(provider) {
-                // A canceled capture can return a still-open idle process. Its
-                // next turn waits for the switch, never a live turn's answer
-                // or the brief that must settle before the switch can run.
-                if matches!(opening, Some(OpeningTarget::Admitted(_)))
-                    && lead.binding.provider_account_id.is_none()
-                    && self.pending_move(session_id.into(), provider).is_some()
-                {
-                    drop(hold);
-                    drop(account_hold.take());
-                    self.wait_for_landing(session_id.into(), provider).await?;
-                    continue;
-                }
                 return self.check_reviewed(session_id, None).await;
             }
             let leg = if is_fresh {
@@ -451,23 +440,38 @@ impl ProviderSessions {
 
     /// Binds the run to the open conversation and returns its id and the committed lead
     /// together, including any model the provider chose during launch.
-    /// Fails if this daemon has no open process or the process has no conversation.
+    /// Fails if the process or conversation is missing or shutdown interrupts an idle start.
     /// A provider task cannot wait on a transition that might be calling it.
     pub(crate) async fn open_run_binding(
         &self,
         run_id: RunId,
         session_id: SessionId,
-        daemon: Option<(&ProviderId, DaemonTurnProcess)>,
+        opening: Option<OpeningTarget<'_>>,
     ) -> Result<(RuntimeBindingId, SessionLead), ProviderSessionError> {
-        let hold = if matches!(daemon, Some((_, DaemonTurnProcess::ProviderStarted))) {
-            self.try_hold_existing(session_id).await?
-        } else {
-            let hold = self.deps.transition_lock.acquire(session_id).await;
-            self.refuse_ended(session_id).await?;
-            hold
+        let expected = match opening {
+            Some(OpeningTarget::Daemon(provider, _)) => Some(provider),
+            Some(OpeningTarget::Admitted(_) | OpeningTarget::HandOver(..)) | None => None,
         };
-        self.bind_run(&hold, run_id, None, daemon.map(|(provider, _)| provider))
-            .await
+        let (hold, _provider) = match opening {
+            // A continue (no new target) still has unsent words.
+            None
+            | Some(
+                OpeningTarget::Admitted(_)
+                | OpeningTarget::Daemon(_, DaemonTurnProcess::OpenWhenAbsent),
+            ) => self.hold_idle_turn(session_id, expected).await?,
+            // The brief itself must settle before the destination can move.
+            Some(
+                OpeningTarget::HandOver(..) | OpeningTarget::Daemon(_, DaemonTurnProcess::LiveOnly),
+            ) => {
+                let hold = self.deps.transition_lock.acquire(session_id).await;
+                self.refuse_ended(session_id).await?;
+                (hold, None)
+            }
+            Some(OpeningTarget::Daemon(_, DaemonTurnProcess::ProviderStarted)) => {
+                (self.try_hold_existing(session_id).await?, None)
+            }
+        };
+        self.bind_run(&hold, run_id, None, expected).await
     }
 
     /// Keep the session on its current conversation without opening one. A caller
@@ -613,10 +617,7 @@ impl ProviderSessions {
         expected: Option<&ProviderId>,
     ) -> Result<(RuntimeBindingId, SessionLead), ProviderSessionError> {
         let session_id = *hold.key();
-        let provider = self
-            .opened_provider(session_id)
-            .filter(|open| expected.is_none_or(|id| open == id))
-            .ok_or(ProviderSessionError::NotOpen { session_id })?;
+        let provider = self.require_turn_provider(hold, expected)?;
         // Read after any landing, or publish in time to ride that same move.
         let _publication = self
             .deps

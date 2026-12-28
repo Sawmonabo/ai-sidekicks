@@ -555,15 +555,12 @@ impl QueueAdmission {
         } else {
             RecoveryOrigin::Continue
         };
-        self.deps
-            .provider_sessions
+        sessions
             .open_queued(session_id, run_id, target, origin)
             .await?;
         self.settle_session(session_id, driver.as_ref()).await?;
-        let (binding_id, committed) = self
-            .deps
-            .provider_sessions
-            .open_run_binding(run_id, session_id, None)
+        let (binding_id, committed) = sessions
+            .open_run_binding(run_id, session_id, target)
             .await?;
         // Only a brief opens on a destination that has not committed yet.
         let (agent_id, selection) = match binding {
@@ -746,10 +743,9 @@ impl DaemonTurnBindingResolver for QueueAdmission {
                     source: Box::new(NotPlaced { run_id }),
                 });
             }
-            // A process this daemon opened is bound as it stands: the turn may be opening on that
-            // process's own task, so it waits for no settle a transition queued behind it holds. A
-            // live-only turn opens none: the bind checks the process under its own lock, so one
-            // let go meanwhile answers `NoProviderSession`.
+            // Only settle a new process. A provider task may itself be needed by a
+            // pending transition. The bind checks the process under its own lock.
+            let target = Some(OpeningTarget::Daemon(&provider, process));
             if process == DaemonTurnProcess::OpenWhenAbsent
                 && !self.deps.provider_sessions.is_opened(session_id)
             {
@@ -776,7 +772,7 @@ impl DaemonTurnBindingResolver for QueueAdmission {
                 }
                 self.deps
                     .provider_sessions
-                    .open(session_id, run_id, Some(OpeningTarget::Daemon(&provider)))
+                    .open(session_id, run_id, target)
                     .await
                     .map_err(|error| binding_not_opened(session_id, error))?;
                 self.settle_session(session_id, driver.as_ref())
@@ -786,7 +782,7 @@ impl DaemonTurnBindingResolver for QueueAdmission {
             let (binding_id, _) = self
                 .deps
                 .provider_sessions
-                .open_run_binding(run_id, session_id, Some((&provider, process)))
+                .open_run_binding(run_id, session_id, target)
                 .await
                 .map_err(|error| binding_not_opened(session_id, error))?;
             let agent_id = self

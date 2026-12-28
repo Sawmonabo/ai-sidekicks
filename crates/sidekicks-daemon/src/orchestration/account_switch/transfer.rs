@@ -75,7 +75,7 @@ impl AccountSwitch {
             let previous_move = previous.get(&key).and_then(|groups| {
                 groups.iter().find(|group| {
                     let prior = &group.pending;
-                    intent.is_following()
+                    !intent.owns_choice()
                         && prior.intent.choice().ptr_eq(intent.choice())
                         && prior.to == plan.to
                         && prior.arrival == follower.arrival
@@ -87,14 +87,14 @@ impl AccountSwitch {
             if previous_move.is_none() && follower.ownership.is_some() {
                 return true;
             }
-            let manual = previous_move.filter(|group| !group.pending.intent.is_following());
-            let (actor, intent) = manual.map_or((actor, intent), |group| {
+            let initiator = previous_move.filter(|group| group.pending.intent.owns_choice());
+            let (actor, intent) = initiator.map_or((actor, intent), |group| {
                 (&group.pending.actor, &group.pending.intent)
             });
             let groups = held.frozen.entry(key).or_default();
             if let Some(group) = groups
                 .iter_mut()
-                .find(|group| group.pending.intent.is_following() == intent.is_following())
+                .find(|group| group.pending.intent.owns_choice() == intent.owns_choice())
             {
                 group.targets.insert(target);
             } else {

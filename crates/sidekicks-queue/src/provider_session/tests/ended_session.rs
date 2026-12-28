@@ -13,6 +13,7 @@ use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use super::{CLOSE_HELD, Opening, WAIT};
+use crate::provider_session::OpeningTarget;
 use crate::provider_session::errors::ProviderSessionError;
 // A run admitted before a close, whose open waits out the close, and an idle sleep's wake that
 // waits it out too, are refused once the close's `session.closed` is written, and no process comes
@@ -165,7 +166,10 @@ async fn an_ended_session_is_refused_an_opening_a_restart_a_binding_and_a_level_
             .open_run_binding(
                 run_id,
                 session_id,
-                Some((&first_provider(), DaemonTurnProcess::LiveOnly)),
+                Some(OpeningTarget::Daemon(
+                    &first_provider(),
+                    DaemonTurnProcess::LiveOnly,
+                )),
             )
             .await;
         assert!(

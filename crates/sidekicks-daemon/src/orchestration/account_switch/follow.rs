@@ -73,6 +73,12 @@ impl MoveIntent {
     pub(super) fn is_following(&self) -> bool {
         !matches!(self, Self::Manual(_))
     }
+
+    /// Removal uses the automatic retry policy. The deleting device still
+    /// owns the choice when a later health check finds the same work.
+    pub(super) fn owns_choice(&self) -> bool {
+        matches!(self, Self::Manual(_) | Self::Removal(_))
+    }
 }
 
 /// The switch as each session's start reaches it, its follows made for this machine's own device;

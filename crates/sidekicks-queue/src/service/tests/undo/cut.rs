@@ -45,6 +45,7 @@ use super::{
     applied_in_place, applied_on_fork, epoch_position, position, scene,
 };
 use crate::error::QueueError;
+use crate::provider_session::OpeningTarget;
 use crate::service::undo::{ConversationCut, ConversationCutError, ProviderCut};
 use crate::test_items::Form;
 
@@ -414,7 +415,10 @@ async fn a_target_in_an_earlier_run_rolls_back_every_later_run_in_one_write() {
         .open_run_binding(
             later_run_id,
             fixture.session_id,
-            Some((&first_provider(), DaemonTurnProcess::LiveOnly)),
+            Some(OpeningTarget::Daemon(
+                &first_provider(),
+                DaemonTurnProcess::LiveOnly,
+            )),
         )
         .await
         .expect("the later run continues the same conversation");

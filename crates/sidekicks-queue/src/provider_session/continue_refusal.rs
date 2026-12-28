@@ -30,7 +30,7 @@ impl ProviderSessions {
         {
             let target = match opening {
                 Some(OpeningTarget::HandOver(..)) => RecoveryTarget::SwitchDestination,
-                Some(OpeningTarget::Admitted(_) | OpeningTarget::Daemon(_)) | None => {
+                Some(OpeningTarget::Admitted(_) | OpeningTarget::Daemon(..)) | None => {
                     RecoveryTarget::Lead
                 }
             };
