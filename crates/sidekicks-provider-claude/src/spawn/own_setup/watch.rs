@@ -11,7 +11,8 @@ use std::sync::{Arc, Weak};
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::{LoginEnvironment, PathRules};
-use sidekicks_provider::account::credential_home::{is_managed_profile, prepare_setup_home};
+use sidekicks_provider::account::credential_home::prepare_setup_home;
+use sidekicks_provider::installation::UpdateSource;
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::file::real_location::real_location;
 use sidekicks_std::file::run_on_blocking_thread;
@@ -244,7 +245,7 @@ impl SetupCopies {
 
     async fn check_path(&self, path: &Path) -> Result<(), ClaudeOwnSetupError> {
         if !path.is_absolute()
-            || is_managed_profile(&self.data, path)
+            || UpdateSource::is_managed_native_profile(&self.data, path)
                 .await
                 .map_err(failure_at(path))?
         {
@@ -343,9 +344,13 @@ struct SourcePaths {
 impl SourcePaths {
     fn read(folder: &Path) -> io::Result<Self> {
         let mut links = BTreeSet::new();
-        let source = follow_links(folder.to_owned(), &mut links)?;
-        let settings = follow_links(source.join(CLAUDE_USER_SETTINGS_FILE), &mut links)?;
-        let skills = follow_links(source.join(SKILLS_FOLDER), &mut links)?;
+        let mut resolve = |path: PathBuf| {
+            UpdateSource::require_native_path(&path)?;
+            follow_links(path, &mut links)
+        };
+        let source = resolve(folder.to_owned())?;
+        let settings = resolve(source.join(CLAUDE_USER_SETTINGS_FILE))?;
+        let skills = resolve(source.join(SKILLS_FOLDER))?;
         let mut roots = BTreeSet::new();
         let external_skills = (!skills.starts_with(&source)).then_some(skills.as_path());
         let parents = links
