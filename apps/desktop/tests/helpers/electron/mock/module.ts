@@ -328,6 +328,8 @@ class ElectronMockImpl implements ElectronMock {
     // Arrows rather than an aliased `this`: each closure reads the live field at call time, so
     // `setPackaged` and `armReady` are seen by a module that captured `app` at import time.
     const readPackaged = (): boolean => this.#packaged;
+    // Test launches use an isolated profile even when packaged, so they skip the installed updater.
+    const switches = new Map([["user-data-dir", `${MOCK_APP_PATH_ROOT}/userData`]]);
     const displayAt = (id: number) => ({ id, workArea: this.#displayWorkAreas[id] });
     const awaitReady = (): Promise<void> => {
       this.record("app.whenReady");
@@ -358,6 +360,10 @@ class ElectronMockImpl implements ElectronMock {
       app: {
         get isPackaged(): boolean {
           return readPackaged();
+        },
+        commandLine: {
+          hasSwitch: (name: string) => switches.has(name),
+          getSwitchValue: (name: string) => switches.get(name) ?? "",
         },
         setAppUserModelId: vi.fn(),
         requestSingleInstanceLock: vi.fn(() => {
