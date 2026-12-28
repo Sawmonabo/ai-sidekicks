@@ -255,8 +255,7 @@ impl ScriptedCodexService {
         request
     }
 
-    /// Moves the service's supervisor to up on the scripted connection, as a start the daemon
-    /// made leaves it, so the silence watch and a crash's restart run on it.
+    /// Mark the scripted service as started so silence monitoring and crash recovery run.
     pub(crate) fn mark_started(&self) {
         let mut supervision = self.service.lock_supervision();
         let kind = supervision.kind();
@@ -275,7 +274,8 @@ impl ScriptedCodexService {
         );
         let ticket = *launch;
         drop(supervision);
-        self.service.remember_settings(ticket, &Default::default());
+        self.service
+            .remember_settings(ticket, &crate::privacy::LaunchSettings::default());
     }
 
     /// Publishes the service up again on `connection`.

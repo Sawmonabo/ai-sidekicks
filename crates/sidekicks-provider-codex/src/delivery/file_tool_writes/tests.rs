@@ -52,21 +52,23 @@ impl FileToolWritePort for KeptFileToolWrites {
 }
 
 // A session on a live turn whose file changes reach `kept`.
-async fn start_session(kept: &Arc<KeptFileToolWrites>) -> TestCodexSession {
-    let mut session = TestCodexSession::start().await;
-    assert!(
+fn start_session(kept: &Arc<KeptFileToolWrites>) -> impl Future<Output = TestCodexSession> {
+    Box::pin(async move {
+        let mut session = TestCodexSession::start().await;
+        assert!(
+            session
+                .task
+                .ports
+                .file_tool_writes
+                .register(Arc::clone(kept) as Arc<dyn FileToolWritePort>)
+                .is_ok()
+        );
+        let binding_id = session.record_binding().await;
+        session.daemon_turn_bindings.open_on(binding_id);
+        session.scripted.script.send(&turn_started(TURN));
+        session.task.handle_next().await;
         session
-            .task
-            .ports
-            .file_tool_writes
-            .register(Arc::clone(kept) as Arc<dyn FileToolWritePort>)
-            .is_ok()
-    );
-    let binding_id = session.record_binding().await;
-    session.daemon_turn_bindings.open_on(binding_id);
-    session.scripted.script.send(&turn_started(TURN));
-    session.task.handle_next().await;
-    session
+    })
 }
 
 // A `fileChange` item frame of `method` on the live turn, ending `status`: a file added and a

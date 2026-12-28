@@ -495,11 +495,8 @@ impl TestCodexTask {
         self.handle(item).await;
     }
 
-    /// Handles `item` on the record: a frame observed, routed and delivered, a call run on it, and
-    /// what each delivered applied through the session's intake; the waits settled after each.
-    /// Unlike the session's task it keeps no side question's frames apart, records no settled
-    /// output speed, acts on no step's end (so no pause is taken), refreshes no skills, delivers no
-    /// streamed text when it falls due, prices no exported response and shows no view.
+    /// Route frames and calls, apply delivery, then settle waits. The fixture omits
+    /// side-question isolation, speed, step pauses, skills, stream flushes, export pricing and views.
     pub(crate) async fn handle(&mut self, item: CodexSessionInbound) {
         match item {
             CodexSessionInbound::Frame(frame) => {
@@ -577,19 +574,21 @@ impl TestCodexTask {
         self.waiters.settle(&self.record);
     }
 
-    /// Runs `flow` while handling each item of the session's queue as the session's task does,
-    /// in arrival order, and answers `flow`'s output.
-    pub(crate) async fn drive<Output>(&mut self, flow: impl Future<Output = Output>) -> Output {
-        let mut flow = std::pin::pin!(flow);
-        loop {
-            tokio::select! {
-                biased;
-                output = &mut flow => return output,
-                item = self.items.recv() => {
-                    self.handle(item.expect("the session's queue is open")).await;
+    /// Run `flow` while handling the session queue in arrival order. Keep the combined
+    /// future off the test stack even when a scripted request retains a large reply.
+    pub(crate) fn drive<T>(&mut self, flow: impl Future<Output = T>) -> impl Future<Output = T> {
+        Box::pin(async move {
+            let mut flow = std::pin::pin!(flow);
+            loop {
+                tokio::select! {
+                    biased;
+                    output = &mut flow => return output,
+                    item = self.items.recv() => {
+                        self.handle(item.expect("the session's queue is open")).await;
+                    }
                 }
             }
-        }
+        })
     }
 
     // What a frame's delivery reported, applied as the session's intake applies it.

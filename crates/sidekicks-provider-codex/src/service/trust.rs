@@ -610,7 +610,7 @@ mod tests {
     use rstest::rstest;
     use serde_json::{Value, json};
 
-    use super::{HookRows, ThreadHooks, read_identities};
+    use super::{HookRows, PersonalHooks, ThreadHooks, read_identities};
     use crate::service::hook_listing::{HooksListReply, SESSION_FLAGS_HOOK_SOURCE};
     use crate::service::supervisor::test_service::listed_daemon_hook_rows;
     use crate::session::errors::CodexError;
@@ -699,7 +699,7 @@ mod tests {
                 .expect("the provider's identities");
             let prepared = ThreadHooks {
                 expected: Arc::new(HookRows { rows, identities }),
-                personal: Default::default(),
+                personal: PersonalHooks::default(),
                 inherited: false,
                 verify_empty: false,
                 has_daemon: true,

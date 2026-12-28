@@ -104,7 +104,10 @@ async fn a_held_conversation_checks_commands_without_loading_the_thread(
     let unsubscribe = next_thread_request(scripted, "thread/unsubscribe").await;
     scripted.script.answer(&unsubscribe, &json!({}));
     reconciling.await.expect("the idle thread is released");
-    assert!(scripted.service.threads_of(&session_id).is_empty());
+    assert_eq!(
+        scripted.service.threads_of(&session_id),
+        Vec::<String>::new()
+    );
     assert!(scripted.script.sent.try_recv().is_err());
 }
 

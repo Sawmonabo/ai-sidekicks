@@ -6,6 +6,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use rstest::rstest;
 use sidekicks_contracts::approval::{RememberedRuleSense, RememberedScopeKind};
+use sidekicks_contracts::provider::settings::rules::ProviderStandingRule;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::project_rule_folders::write_into_project_folders;
@@ -247,9 +248,12 @@ async fn an_allow_codex_would_stretch_or_refuse_leaves_the_file_untouched(
     assert_eq!(
         outcome
             .err()
-            .map(|error| match error {
-                CodexRulesError::Unloadable { reason, .. } => reason,
-                error => error.to_string(),
+            .map(|error| {
+                if let CodexRulesError::Unloadable { reason, .. } = error {
+                    reason
+                } else {
+                    error.to_string()
+                }
             })
             .as_deref(),
         refusal
@@ -272,7 +276,7 @@ async fn an_unavailable_checker_leaves_the_file_visible_without_running_it() {
         .await
         .expect("the app never runs the loop");
 
-    assert!(listed.rows.is_empty());
+    assert_eq!(listed.rows, Vec::<ProviderStandingRule>::new());
     assert_eq!(listed.ignored.len(), 1);
     assert_eq!(
         listed.ignored[0].file.as_ref().unwrap().as_str(),
@@ -345,19 +349,6 @@ impl Places {
         path
     }
 
-    // The sources of the project's sessions, with `rule_folders` as the folders Codex reported.
-    fn sources<'a>(
-        &self,
-        paths: &'a SourcePaths,
-        rule_folders: &'a [CodexRuleFolder],
-    ) -> CodexRuleSources<'a> {
-        CodexRuleSources {
-            rule_folders,
-            project_folder: &paths.1,
-            home_folder: &paths.2,
-        }
-    }
-
     fn paths(&self) -> SourcePaths {
         (self.path("home"), self.path("project"), self.path("person"))
     }
@@ -412,15 +403,14 @@ impl Places {
     }
 
     async fn remove_rule(&self, rule: &ProviderAskRule) -> Result<(), CodexRulesError> {
-        let paths = self.paths();
+        let (codex_home, project_folder, home_folder) = self.paths();
         let rule_folders = self.rule_folders();
-        remove_codex_project_rule(
-            &paths.0,
-            &self.sources(&paths, &rule_folders),
-            rule,
-            &self.checker,
-        )
-        .await
+        let sources = CodexRuleSources {
+            rule_folders: &rule_folders,
+            project_folder: &project_folder,
+            home_folder: &home_folder,
+        };
+        remove_codex_project_rule(&codex_home, &sources, rule, &self.checker).await
     }
 }
 

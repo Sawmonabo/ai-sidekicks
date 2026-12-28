@@ -24,6 +24,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::test_registry::first_provider;
 use sidekicks_provider::run::delivery::DeliveryOperation;
+use sidekicks_provider::runtime_binding::store::metadata::LiveRoutePatch;
 use sidekicks_provider::runtime_binding::store::{
     CreateRuntimeBindingInput, RuntimeBindingRelaunch, RuntimeBindingSpawnConfig,
     RuntimeBindingStoreError, read_binding,
@@ -167,7 +168,7 @@ async fn a_relaunch_dropped_before_its_record_ends_the_writes_waiting_on_its_bin
         .cursors
         .record_relaunch(RuntimeBindingRelaunch {
             returning_payer: None,
-            live_route: Default::default(),
+            live_route: LiveRoutePatch::default(),
             predecessor_id: leg.id.clone(),
             binding_id: minted.clone(),
             resume_handle: "conversation-2".to_owned(),

@@ -1,6 +1,7 @@
 //! The model, effort and provider a child actually used, shared by session starts and child heads.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, named_params};
@@ -94,19 +95,17 @@ pub fn read_child_invocation(
     run_id: RunId,
     read_bound: i64,
 ) -> Result<Option<AgentProviderBinding>, AgentTreeReadError> {
-    Ok(
-        read_child_invocations(reader, session_id, &HashSet::from([run_id]), read_bound)?
-            .remove(&run_id),
-    )
+    let heads = HashSet::<RunId>::from([run_id]);
+    Ok(read_child_invocations(reader, session_id, &heads, read_bound)?.remove(&run_id))
 }
 
 /// Resolve the requested child heads, including native helpers and independent agent
 /// invocations, from one session tree and one set of provider reports. Older heads are
 /// absent. Fails on a broken tree or an unreadable log.
-pub fn read_child_invocations(
+pub fn read_child_invocations<Hasher: BuildHasher>(
     reader: &Connection,
     session_id: &SessionId,
-    heads: &HashSet<RunId>,
+    heads: &HashSet<RunId, Hasher>,
     read_bound: i64,
 ) -> Result<HashMap<RunId, AgentProviderBinding>, AgentTreeReadError> {
     let tree = SessionTree::read(reader, session_id, read_bound)?;

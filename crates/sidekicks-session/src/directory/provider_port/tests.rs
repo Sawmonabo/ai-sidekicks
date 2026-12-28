@@ -20,6 +20,7 @@ use sidekicks_provider::driver::session_control::DriverResumeResult;
 use sidekicks_provider::driver::stand_in_providers::stand_in_descriptor_of;
 use sidekicks_provider::driver::test_registry::{first_provider, second_provider};
 use sidekicks_provider::left_conversations::read_left_conversations;
+use sidekicks_provider::runtime_binding::store::metadata::LiveRoutePatch;
 use sidekicks_provider::runtime_binding::store::{
     CreateRuntimeBindingInput, RUNTIME_BINDING_STORE_STATEMENT_CAPACITY, RuntimeBindingSpawnConfig,
     RuntimeBindingStore, mint_runtime_binding_id,
@@ -442,7 +443,7 @@ fn resumed_on(binding_id: RuntimeBindingId, resume_handle: &str) -> DriverResume
     DriverResumeResult::Resumed {
         runs_settled: false,
         carried_continue: None,
-        live_route: Default::default(),
+        live_route: LiveRoutePatch::default(),
         binding_id,
         resume_handle: NonEmptyText::new(resume_handle.to_owned()).expect("a resume handle"),
         spawned_version: spawned_build("1.1.0", "/opt/provider/bin"),

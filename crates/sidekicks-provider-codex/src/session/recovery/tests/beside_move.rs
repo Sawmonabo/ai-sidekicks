@@ -17,6 +17,7 @@ use sidekicks_provider::driver::session_control::{DriverResumeResult, ProviderBu
 use sidekicks_provider::driver::test_registry::new_session_id;
 use sidekicks_provider::port::run_host::test_host::{EngineCall, RecordingRunEngine};
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
+use sidekicks_provider::runtime_binding::store::metadata::LiveRoutePatch;
 use sidekicks_provider::runtime_binding::test_store::{spawned_build, test_provider_account_id};
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -283,7 +284,7 @@ async fn run_a_busy_session(
                     result: DriverResumeResult::Resumed {
                         runs_settled: false,
                         carried_continue: None,
-                        live_route: Default::default(),
+                        live_route: LiveRoutePatch::default(),
                         binding_id: resume.binding_id,
                         resume_handle: NonEmptyText::new(BUSY_THREAD.to_owned())
                             .expect("the conversation's id is text"),

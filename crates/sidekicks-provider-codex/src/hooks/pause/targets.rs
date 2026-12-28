@@ -256,6 +256,7 @@ mod tests {
 
     use crate::hooks::collaboration::{
         CODEX_FOLLOWUP_TASK_TOOL, CODEX_INTERRUPT_AGENT_TOOL, CODEX_SEND_MESSAGE_TOOL,
+        CollaborationTools,
     };
     use crate::hooks::pause::tests::{pause, pauses_over};
     use crate::hooks::server::{
@@ -334,7 +335,7 @@ mod tests {
             thread_id: CALLER.to_owned(),
             root_thread_id: Some(LEAD.to_owned()),
             turn_id: Some("turn-1".to_owned()),
-            collaboration: Default::default(),
+            collaboration: CollaborationTools::default(),
             tool_name: Some(tool_name.to_owned()),
             tool_use_id: Some("call-1".to_owned()),
             tool_input: Some(

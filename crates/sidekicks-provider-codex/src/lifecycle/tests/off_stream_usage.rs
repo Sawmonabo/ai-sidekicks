@@ -119,7 +119,10 @@ async fn a_charge_a_session_makes_as_the_daemon_stops_is_written_before_the_stop
         .answer(&region_read, &json!({"config": {}, "origins": {}}));
     shutdown.await;
 
-    assert!(sessionless(&session).is_empty());
+    assert_eq!(
+        sessionless(&session),
+        Vec::<(Option<u64>, Option<u64>)>::new()
+    );
     let rows = lock(&session.usage.metered);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].session_id, session.live.session_id);

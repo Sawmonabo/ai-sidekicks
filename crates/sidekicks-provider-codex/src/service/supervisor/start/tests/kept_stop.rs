@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
+use crate::privacy::LaunchSettings;
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::process::repin_lasting_codex_service;
 use crate::service::record::{LastingServiceRecord, LastingServiceRecordFile, LockedServiceRecord};
@@ -98,7 +99,7 @@ async fn prepare_beside_launch(folder: &Path, home_socket: PathBuf) -> Option<Be
     let Ok(process_launch) = compose_launch(
         &service,
         &executable,
-        &Default::default(),
+        &LaunchSettings::default(),
         service.launch_config_overrides(),
         &own_socket,
     )

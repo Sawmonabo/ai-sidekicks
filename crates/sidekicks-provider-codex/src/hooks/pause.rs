@@ -573,6 +573,7 @@ pub(super) mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{CodexHookPause, CodexPauseRunControl, CodexRunPauses, paused_denial};
+    use crate::hooks::collaboration::CollaborationTools;
     use crate::hooks::server::{
         CodexHookAnswer, CodexHookAnswerer, CodexHookCall, CodexHookDispatch, CodexHookEvent,
         CodexHookInput, CodexHookOwner,
@@ -722,7 +723,7 @@ pub(super) mod tests {
                     thread_id: HELPER.to_owned(),
                     root_thread_id: None,
                     turn_id: Some("turn-1".to_owned()),
-                    collaboration: Default::default(),
+                    collaboration: CollaborationTools::default(),
                     tool_name: None,
                     tool_use_id: None,
                     tool_input: None,

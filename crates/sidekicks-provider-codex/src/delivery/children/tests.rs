@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use super::{ChildRunLookup, CodexHelperStart};
 use crate::DESCRIPTOR;
 use crate::delivery::rows::{CodexRowRun, test_row_run};
+use crate::hooks::collaboration::CollaborationTools;
 use crate::hooks::server::{
     CodexHookAnswer, CodexHookAnswerer as _, CodexHookEvent, CodexHookInput, CodexHookOwner,
 };
@@ -360,7 +361,7 @@ fn pre_tool_call(
         thread_id: thread_id.to_owned(),
         root_thread_id: None,
         turn_id: None,
-        collaboration: Default::default(),
+        collaboration: CollaborationTools::default(),
         tool_name: None,
         tool_use_id: None,
         tool_input: None,

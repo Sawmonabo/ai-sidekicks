@@ -221,7 +221,7 @@ impl ToolServerRoute for EveryEntryRoute {
     ) -> Option<OpenedToolServerRoute> {
         let prior = match opening {
             ToolServerOpening::Adopt(previous) => Some(previous),
-            _ => None,
+            ToolServerOpening::New | ToolServerOpening::Rejoin(_) => None,
         };
         assert_eq!(prior, self.expected_adoption);
         let entries = server_names
