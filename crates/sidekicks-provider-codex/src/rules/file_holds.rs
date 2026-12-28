@@ -78,10 +78,9 @@ pub(super) async fn hold_codex_rule_files(
 pub(crate) async fn hold_codex_project_rule_files(
     project_folders: &[PathBuf],
 ) -> Result<CodexRuleFileHolds, CodexRulesError> {
-    hold_codex_rule_files(
-        project_folders
-            .iter()
-            .map(|project| (project_rule_file(project), None)),
-    )
-    .await
+    let files = project_folders
+        .iter()
+        .map(|project| (project_rule_file(project), None))
+        .collect::<Vec<_>>();
+    hold_codex_rule_files(files).await
 }

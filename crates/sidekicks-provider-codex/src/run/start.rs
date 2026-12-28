@@ -669,7 +669,8 @@ impl CodexRunStart {
                 held.answer.confirm();
             }
             outcome
-        } else if let Some(target) = approval {
+        } else if let Some(approval) = approval {
+            let target = &approval.conversation;
             if !Arc::ptr_eq(&send.connection, &target.connection)
                 || send.thread_id != target.thread_id
             {

@@ -331,12 +331,10 @@ async fn remove_codex_project_rule(
     if is_codex_home_project(sources.project_folder, codex_home).await {
         return Err(CodexRulesError::ProjectIsCodexHome);
     }
-    for source in sources
-        .rule_folders
-        .iter()
-        .filter_map(|layer| layer.personal.as_ref())
-    {
-        if is_codex_home_project(sources.project_folder, &source.home).await {
+    for layer in sources.rule_folders {
+        if let Some(source) = &layer.personal
+            && is_codex_home_project(sources.project_folder, &source.home).await
+        {
             return Err(CodexRulesError::ProjectIsCodexHome);
         }
     }
@@ -358,7 +356,8 @@ async fn remove_codex_project_rule(
         // Every file is held in one order, so two revokes never wait on each other.
         let paths = making
             .iter()
-            .map(|(file, _)| (file.path.clone(), file.selected.clone()));
+            .map(|(file, _)| (file.path.clone(), file.selected.clone()))
+            .collect::<Vec<_>>();
         let holds = hold_codex_rule_files(paths).await?;
         // Each file is read again under the holds; where one changed since, the files are read
         // and their calls located again.

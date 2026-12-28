@@ -32,7 +32,7 @@ enum Commands {
 
 /// Codex sends these events on the lead and independently on each helper. Root lifecycle
 /// events and a lead's explicit subscriptions to child starts and stops are distinct.
-pub(super) fn shared_event(event: &str) -> bool {
+pub(crate) fn shared_event(event: &str) -> bool {
     matches!(
         event,
         "PreToolUse"

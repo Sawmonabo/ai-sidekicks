@@ -445,18 +445,21 @@ impl ProviderCommandSearch {
         if admission || hits.len() <= 1 {
             return Ok(hits.into_iter().next());
         }
-        let versions =
-            futures::stream::iter(hits.iter().map(|hit| self.read_version(hit, descriptor)))
-                .buffered(PARALLEL_READS)
-                .collect::<Vec<_>>()
-                .await;
+        let ranked = futures::stream::iter(hits)
+            .map(|hit| async move {
+                let version = self.read_version(&hit, descriptor).await;
+                (hit, version)
+            })
+            .buffered(PARALLEL_READS)
+            .collect::<Vec<_>>()
+            .await;
         // A cache hit or a fast probe can wait behind another candidate. Keep
         // the first equal version, but never return a changed build as unreadable.
         let worker = self.spawner.clone();
         tokio::task::spawn_blocking(move || {
             let mut best: Option<(ProviderCommandSearchHit, Option<Version>)> = None;
             let mut failure = None;
-            for (hit, version) in hits.into_iter().zip(versions) {
+            for (hit, version) in ranked {
                 if let Err(error) = hit.stamp.program.verify(&worker, native) {
                     failure.get_or_insert(error);
                     continue;

@@ -491,7 +491,7 @@ impl CodexServiceRegistry {
         };
         let account = replacement.provider_account_id();
         let dial = replacement.connection()?;
-        let _admission = match &account {
+        let admission = match &account {
             Some(id) => Some(
                 replacement
                     .dependencies()
@@ -591,6 +591,7 @@ impl CodexServiceRegistry {
         if is_terminal_reach_home(replacement.home()) {
             self.terminal_membership.send_replace(());
         }
+        drop(admission);
         Ok(replacement)
     }
 

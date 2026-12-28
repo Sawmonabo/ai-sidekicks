@@ -83,7 +83,10 @@ impl ConversationReader for CodexDriver {
             else {
                 return Ok(None);
             };
-            selected.recorded.load_items(&connection, &native).await?;
+            selected
+                .recorded
+                .load_items(&connection, &native, None)
+                .await?;
             // The ordinary mapper needs a lead and binding. No run or event is stored.
             let speech = timeline::terminal(&connection, &native, &selected.recorded).await?;
             let turn = mapped_turn(
@@ -252,7 +255,7 @@ impl CodexDriver {
                 let mut source: RecordedTurn = serde_json::from_str(raw.get()).map_err(internal)?;
                 source
                     .recorded
-                    .load_items(connection, thread)
+                    .load_items(connection, thread, None)
                     .await
                     .map_err(CodexError::Driver)?;
                 turns.push(source);

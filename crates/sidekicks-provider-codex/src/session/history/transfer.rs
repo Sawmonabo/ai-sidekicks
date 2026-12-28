@@ -27,7 +27,7 @@ use sidekicks_workspace::wsl::distribution_place;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::record::{RecordedItems, visit_turns};
+use super::record::fold_turns;
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{THREAD_LIST_METHOD, THREAD_READ_METHOD, ThreadReadParams};
 use crate::auth_status::{AccountScope, history_scope};
@@ -549,26 +549,31 @@ async fn replay(
         hash.update((text.len() as u64).to_le_bytes());
         hash.update(text.as_bytes());
     }
-    let mut hash = Sha256::new();
-    visit_turns(connection, id, async |turn: RecordedItems| {
-        root.check_cancel().map_err(internal)?;
-        append(&mut hash, &turn.id);
-        hash.update((turn.items.len() as u64).to_le_bytes());
-        for item in &turn.items {
-            let kind = item_type(item).ok_or_else(|| internal(invalid()))?;
-            append(&mut hash, kind);
-            // Message text is independent of provider-assigned IDs and local file references.
-            if let Some(text) = item.get("text").and_then(serde_json::Value::as_str) {
-                append(&mut hash, text);
-            }
-            if let Some(parts) = item.get("content").and_then(serde_json::Value::as_array) {
-                for text in parts.iter().filter_map(|value| value["text"].as_str()) {
+    let hash = fold_turns(
+        connection,
+        id,
+        Some(root),
+        Sha256::new(),
+        |mut hash, turn| async move {
+            root.check_cancel().map_err(internal)?;
+            append(&mut hash, &turn.id);
+            hash.update((turn.items.len() as u64).to_le_bytes());
+            for item in &turn.items {
+                let kind = item_type(item).ok_or_else(|| internal(invalid()))?;
+                append(&mut hash, kind);
+                // Message text is independent of provider-assigned IDs and local file references.
+                if let Some(text) = item.get("text").and_then(serde_json::Value::as_str) {
                     append(&mut hash, text);
                 }
+                if let Some(parts) = item.get("content").and_then(serde_json::Value::as_array) {
+                    for text in parts.iter().filter_map(|value| value["text"].as_str()) {
+                        append(&mut hash, text);
+                    }
+                }
             }
-        }
-        Ok(())
-    })
+            Ok(hash)
+        },
+    )
     .await?;
     Ok(base16ct::lower::encode_string(&hash.finalize()))
 }

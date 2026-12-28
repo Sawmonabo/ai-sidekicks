@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::session_control::{DriverResumeResult, ResumeSessionParams};
 use tokio::sync::oneshot;
 

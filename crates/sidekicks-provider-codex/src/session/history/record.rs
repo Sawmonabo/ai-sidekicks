@@ -18,6 +18,7 @@ use sidekicks_policy::read_only_command::is_read_only_command;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::import::RecordedPrompt;
+use sidekicks_provider::driver::import::transfer::NativeStage;
 use sidekicks_provider::driver::record_reading::{
     ProviderStep, ReadRecordParams, RecordComparison, RecordReading, StepEffect, recorded_row,
 };
@@ -92,142 +93,147 @@ pub(crate) async fn read_codex_record_after(
     {
         return Err(incomplete());
     }
-    let run = CodexRowRun {
-        session_id: params.session_id,
-        run_id: params.run_id,
-        agent_id: params.agent_id,
-        binding_id: params.binding_id,
-    };
-    let mut comparison = RecordComparison::new(&params.anchors);
-    let mut steps = Vec::new();
-    let mut results = Vec::new();
-    visit_turns(connection, thread_id, async |turn: RecordedItems| {
-        // A helper may have no queued opener. Only its first unmatched item can
-        // authorize removing this turn, and never after a shared item in it.
-        let mut cut_before_turn = ProviderTurnId::new(turn.id).ok();
-        let mut opened = false;
-        for item in turn.items {
-            let kind = item_type(&item)
-                .filter(|name| !name.is_empty())
-                .ok_or_else(incomplete)?;
-            let id = read_non_empty_string(&item, "id").ok_or_else(incomplete)?;
-            // These frames belong to their own lifecycle handlers. They
-            // produce no transcript step and cannot establish agreement.
-            if matches!(
-                kind,
-                CONTEXT_COMPACTION_ITEM_TYPE
-                    | ENTERED_REVIEW_MODE_ITEM_TYPE
-                    | HOOK_PROMPT_ITEM_TYPE
-                    | SUB_AGENT_ACTIVITY_ITEM_TYPE
-            ) {
-                continue;
-            }
-            if kind == FUNCTION_CALL_OUTPUT_ITEM_TYPE {
-                // Codex can open a background turn with a terminal tool
-                // result instead of one of the daemon's prompts.
-                opened = false;
-                continue;
-            }
-            let mut key = item_key(run.run_id, id, &item);
-            if kind == USER_MESSAGE_ITEM_TYPE {
-                if is_helper_move_note(&item) {
+    let params = &params;
+    let comparison = RecordComparison::new(&params.anchors);
+    let start = (comparison, Vec::new(), Vec::new());
+    let reading = fold_turns(
+        connection,
+        thread_id,
+        None,
+        start,
+        |state, turn| async move {
+            let (mut comparison, mut steps, mut results) = state;
+            // A helper may have no queued opener. Only its first unmatched item can
+            // authorize removing this turn, and never after a shared item in it.
+            let mut cut_before_turn = ProviderTurnId::new(turn.id).ok();
+            let mut opened = false;
+            for item in turn.items {
+                let kind = item_type(&item)
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(incomplete)?;
+                let id = read_non_empty_string(&item, "id").ok_or_else(incomplete)?;
+                // These frames belong to their own lifecycle handlers. They
+                // produce no transcript step and cannot establish agreement.
+                if matches!(
+                    kind,
+                    CONTEXT_COMPACTION_ITEM_TYPE
+                        | ENTERED_REVIEW_MODE_ITEM_TYPE
+                        | HOOK_PROMPT_ITEM_TYPE
+                        | SUB_AGENT_ACTIVITY_ITEM_TYPE
+                ) {
                     continue;
                 }
-                let client = read_non_empty_string(&item, "clientId");
-                // A helper's native assignment and a delivered peer message
-                // belong to their own lifecycles. A client id alone proves neither.
-                if (params.subagent_id.is_some() && client.is_none())
-                    || client.is_some_and(|id| params.received.contains(conversation, id))
-                {
+                if kind == FUNCTION_CALL_OUTPUT_ITEM_TYPE {
+                    // Codex can open a background turn with a terminal tool
+                    // result instead of one of the daemon's prompts.
                     opened = false;
                     continue;
                 }
-                opened = comparison.expected_opening().is_some()
-                    && comparison.opening(client.unwrap_or_default()).is_some();
-                if opened {
+                let mut key = item_key(params.run_id, id, &item);
+                if kind == USER_MESSAGE_ITEM_TYPE {
+                    if is_helper_move_note(&item) {
+                        continue;
+                    }
+                    let client = read_non_empty_string(&item, "clientId");
+                    // A helper's native assignment and a delivered peer message
+                    // belong to their own lifecycles. A client id alone proves neither.
+                    if (params.subagent_id.is_some() && client.is_none())
+                        || client.is_some_and(|id| params.received.contains(conversation, id))
+                    {
+                        opened = false;
+                        continue;
+                    }
+                    opened = comparison.expected_opening().is_some()
+                        && comparison.opening(client.unwrap_or_default()).is_some();
+                    if opened {
+                        cut_before_turn = None;
+                        steps.clear();
+                        continue;
+                    }
+                    let prompt = recorded_prompt(&item, None)?.ok_or_else(incomplete)?;
+                    if comparison.imported_prompt(&prompt) {
+                        cut_before_turn = None;
+                        steps.clear();
+                        continue;
+                    }
+                    steps.push(ProviderStep {
+                        cut_before_turn: cut_before_turn.take(),
+                        item: key,
+                        effect: StepEffect::Changes,
+                        boundary: comparison.boundary(false),
+                        prompt: Some(prompt),
+                        rows: Vec::new(),
+                    });
+                    continue;
+                }
+                let tool = is_codex_tool_item(&item);
+                let shared = if tool {
+                    comparison.tool(id, recorded_server(&item))
+                } else {
+                    None
+                };
+                if let Some(call) = shared {
+                    cut_before_turn = None;
+                    steps.clear();
+                    key.run_id = call.run_id;
+                    if call.settled {
+                        continue;
+                    }
+                }
+                let owner = CodexRowRun {
+                    session_id: params.session_id,
+                    run_id: key.run_id,
+                    agent_id: params.agent_id,
+                    binding_id: params.binding_id.clone(),
+                };
+                let mut rows: Vec<_> = recorded_codex_item(&item, &owner, shells)?
+                    .into_iter()
+                    .map(|(row, at)| match at {
+                        Some(at) => row.with_occurred_at(at),
+                        None => row,
+                    })
+                    .collect();
+                if shared.is_some() {
+                    if rows.len() < 2 {
+                        continue;
+                    }
+                    // A complete native item carries both halves. Only the result
+                    // was missing, even if other parallel calls already agreed.
+                    rows.remove(0);
+                } else if !tool
+                    && comparison.step(id, rows.first().map(SessionEventDraft::event_type))
+                {
                     cut_before_turn = None;
                     steps.clear();
                     continue;
                 }
-                let prompt = recorded_prompt(&item, None)?.ok_or_else(incomplete)?;
-                if comparison.imported_prompt(&prompt) {
-                    cut_before_turn = None;
-                    steps.clear();
-                    continue;
-                }
-                steps.push(ProviderStep {
+                let effect = if rows.is_empty() {
+                    StepEffect::Unreadable
+                } else if !opened {
+                    StepEffect::Changes
+                } else {
+                    step_effect(&item, shell_lines, shells).await?
+                };
+                let destination = if shared.is_some() {
+                    &mut results
+                } else {
+                    &mut steps
+                };
+                destination.push(ProviderStep {
                     cut_before_turn: cut_before_turn.take(),
                     item: key,
-                    effect: StepEffect::Changes,
-                    boundary: comparison.boundary(false),
-                    prompt: Some(prompt),
-                    rows: Vec::new(),
+                    prompt: None,
+                    effect,
+                    boundary: comparison.boundary(opened),
+                    rows,
                 });
-                continue;
             }
-            let tool = is_codex_tool_item(&item);
-            let shared = if tool {
-                comparison.tool(id, recorded_server(&item))
-            } else {
-                None
-            };
-            if let Some(call) = shared {
-                cut_before_turn = None;
-                steps.clear();
-                key.run_id = call.run_id;
-                if call.settled {
-                    continue;
-                }
-            }
-            let owner = CodexRowRun {
-                run_id: key.run_id,
-                ..run.clone()
-            };
-            let mut rows: Vec<_> = recorded_codex_item(&item, &owner, shells)?
-                .into_iter()
-                .map(|(row, at)| match at {
-                    Some(at) => row.with_occurred_at(at),
-                    None => row,
-                })
-                .collect();
-            if shared.is_some() {
-                if rows.len() < 2 {
-                    continue;
-                }
-                // A complete native item carries both halves. Only the result
-                // was missing, even if other parallel calls already agreed.
-                rows.remove(0);
-            } else if !tool && comparison.step(id, rows.first().map(SessionEventDraft::event_type))
-            {
-                cut_before_turn = None;
-                steps.clear();
-                continue;
-            }
-            let effect = if rows.is_empty() {
-                StepEffect::Unreadable
-            } else if !opened {
-                StepEffect::Changes
-            } else {
-                step_effect(&item, shell_lines, shells).await?
-            };
-            let destination = if shared.is_some() {
-                &mut results
-            } else {
-                &mut steps
-            };
-            destination.push(ProviderStep {
-                cut_before_turn: cut_before_turn.take(),
-                item: key,
-                prompt: None,
-                effect,
-                boundary: comparison.boundary(opened),
-                rows,
-            });
-        }
 
-        Ok(())
-    })
+            Ok((comparison, steps, results))
+        },
+    )
     .await?;
+    let (comparison, steps, mut results) = reading;
     results.extend(steps);
     Ok(comparison.finish(results))
 }
@@ -239,31 +245,41 @@ pub(crate) async fn helper_history(
     connection: &CodexAppServerConnection,
     thread_id: &str,
 ) -> Result<Vec<(String, Sha256Hex)>, DriverError> {
-    let mut history = Vec::new();
-    visit_turns(connection, thread_id, async |mut turn: RecordedItems| {
-        for item in &mut turn.items {
-            item.remove("startedAtMs");
-            item.remove("completedAtMs");
-        }
-        let items = serde_json::to_value(turn.items).map_err(internal)?;
-        history.push((turn.id, digest_canonical_json(&items).map_err(internal)?));
-        Ok(())
-    })
-    .await?;
-    Ok(history)
+    fold_turns(
+        connection,
+        thread_id,
+        None,
+        Vec::new(),
+        |mut history, mut turn| async move {
+            for item in &mut turn.items {
+                item.remove("startedAtMs");
+                item.remove("completedAtMs");
+            }
+            let items = serde_json::to_value(turn.items).map_err(internal)?;
+            history.push((turn.id, digest_canonical_json(&items).map_err(internal)?));
+            Ok(history)
+        },
+    )
+    .await
 }
 
-/// Read every turn and item in order. Reject missing pages or a changing head.
-pub(super) async fn visit_turns(
+/// Pass the accumulated state through each turn in order. Reject missing pages or a changing head.
+pub(super) async fn fold_turns<State, Step>(
     connection: &CodexAppServerConnection,
     thread_id: &str,
-    mut visit: impl AsyncFnMut(RecordedItems) -> Result<(), DriverError>,
-) -> Result<(), DriverError> {
+    stage: Option<&NativeStage>,
+    mut state: State,
+    mut visit: impl FnMut(State, RecordedItems) -> Step,
+) -> Result<State, DriverError>
+where
+    Step: Future<Output = Result<State, DriverError>>,
+{
     let mut turns = HashSet::new();
     let mut cursor = None;
     let mut cursors = CodexPageCursors::default();
     let mut head = None;
     loop {
+        check_cancel(stage)?;
         let page = read_turns_page(
             connection,
             thread_id,
@@ -285,22 +301,29 @@ pub(super) async fn visit_turns(
             // A single full reply needs no other read. Full pages lack a revision,
             // so bracket continuations with the newest header and its native revision.
             if head.is_none() && (cursor.is_some() || turn.partial()) {
-                head = Some(record_head(connection, thread_id).await?);
+                head = Some(record_head(connection, thread_id, stage).await?);
             }
-            turn.load_items(connection, thread_id).await?;
+            turn.load_items(connection, thread_id, stage).await?;
             last = Some(turn.id.clone());
-            visit(turn).await?;
+            state = visit(state, turn).await?;
         }
         if cursor.is_none() {
             if let Some(before) = head
                 && (last.as_ref() != Some(&before.0)
-                    || record_head(connection, thread_id).await? != before)
+                    || record_head(connection, thread_id, stage).await? != before)
             {
                 return Err(incomplete());
             }
-            return Ok(());
+            return Ok(state);
         }
     }
+}
+
+// Let a queued write finish flushing on the shared connection before stopping a transfer.
+fn check_cancel(stage: Option<&NativeStage>) -> Result<(), DriverError> {
+    stage
+        .map_or(Ok(()), NativeStage::check_cancel)
+        .map_err(internal)
 }
 
 fn incomplete() -> DriverError {
@@ -320,7 +343,9 @@ fn check_page(page: &CodexPage, allow_empty: bool) -> Result<(), DriverError> {
 async fn record_head(
     connection: &CodexAppServerConnection,
     thread: &str,
+    stage: Option<&NativeStage>,
 ) -> Result<(String, Option<String>), DriverError> {
+    check_cancel(stage)?;
     let page = read_turns_page(connection, thread, None, 1, TurnItemsView::NotLoaded, None)
         .await?
         .ok_or_else(incomplete)?;
@@ -350,6 +375,7 @@ impl RecordedItems {
         &mut self,
         connection: &CodexAppServerConnection,
         thread_id: &str,
+        stage: Option<&NativeStage>,
     ) -> Result<(), DriverError> {
         if !self.partial() {
             return Ok(());
@@ -358,6 +384,7 @@ impl RecordedItems {
         let mut cursor = None;
         let mut cursors = CodexPageCursors::default();
         loop {
+            check_cancel(stage)?;
             let page =
                 read_items_page(connection, thread_id, &self.id, cursor, ItemReading::Full).await?;
             check_page(&page, false)?;
