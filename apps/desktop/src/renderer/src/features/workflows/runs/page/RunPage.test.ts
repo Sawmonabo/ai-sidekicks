@@ -110,14 +110,15 @@ describe("a run's page", () => {
       route: workflowRunsRoute(WORKFLOW_RUN_IDS.succeeded),
     });
     await advanceScenarioUntil(mounted.engine, () => {
-      expect(screen.getByRole("button", { name: "Cancel" }).getAttribute("aria-disabled")).toBe(
-        "true",
-      );
+      expect(screen.getByRole("button", { name: "Re-run" })).toBeDefined();
     });
+    const rerun = screen.getByRole("button", { name: "Re-run" });
+    fireEvent.click(rerun);
+    expect(rerun.getAttribute("aria-disabled")).toBe("true");
     expect(stepPanel()).toBeNull();
 
     // The disabled control cancels every key so none presses it; the Escape is still the page's.
-    await pressEscape(screen.getByRole("button", { name: "Cancel" }));
+    await pressEscape(rerun);
     expect(openRunId(mounted)).toBeUndefined();
   });
 

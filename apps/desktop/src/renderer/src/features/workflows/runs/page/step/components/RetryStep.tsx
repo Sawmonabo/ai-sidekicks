@@ -10,7 +10,7 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 export function RetryStep(props: {
   readonly bridge: PlatformBridge;
   readonly run: WorkflowRunReadResponse;
-  readonly step: WorkflowStep | undefined;
+  readonly step: WorkflowStep;
   readonly onOpenRun: (id: string) => void;
 }): React.JSX.Element {
   const { bridge, run, step, onOpenRun } = props;
@@ -30,7 +30,7 @@ export function RetryStep(props: {
       availability={retryAvailability(run, step)}
       act={retry.state}
       onPress={() => {
-        if (step !== undefined) retry.take(step);
+        retry.take(step);
       }}
     />
   );

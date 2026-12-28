@@ -23,7 +23,7 @@ import { runDurationWords } from "../../duration.js";
 import { costFigures } from "../../cost.js";
 import type { PayerReading } from "#renderer/lib/provider-accounts/listing.js";
 import { TRIGGER_KIND_WORDS, startedByWords } from "#renderer/features/workflows/words.js";
-import { isGoing, runHeaderControlAvailability, runHeaderControls } from "../../controls.js";
+import { isGoing, runHeaderControls } from "../../controls.js";
 import { runHeaderLines, runLiveLine } from "../header-lines.js";
 import { currentStep } from "../../steps.js";
 import {
@@ -251,18 +251,18 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
         )}
       </div>
       <div className="meridian-workflow-run__controls">
-        {controls.includes("rerun") ? (
-          <RunControl
-            label="Re-run"
-            availability={runHeaderControlAvailability("rerun", run)}
-            act={rerun.state}
-            onPress={() => {
-              rerun.take(undefined);
-            }}
-          />
-        ) : null}
         {controls.map((action) =>
-          action === "rerun" ? null : (
+          action === "rerun" ? (
+            <RunControl
+              key={action}
+              label="Re-run"
+              availability={{ kind: "allowed" }}
+              act={rerun.state}
+              onPress={() => {
+                rerun.take(undefined);
+              }}
+            />
+          ) : (
             <RunProgressControl key={action} run={run} bridge={bridge} action={action} />
           ),
         )}

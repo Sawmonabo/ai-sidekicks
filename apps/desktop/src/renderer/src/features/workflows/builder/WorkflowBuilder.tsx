@@ -20,7 +20,7 @@ import {
 } from "#renderer/services/daemon/reply.js";
 import { useWorkflowChecks } from "../param-form/hooks/useWorkflowChecks.js";
 import { useRunDocument } from "../runs/page/hooks/useRunDocument.js";
-import { pinAvailability, readPinnedItems } from "../runs/page/step/pin.js";
+import { copyPin, readPinnedItems } from "../runs/page/step/pin.js";
 import { ActionButton } from "../components/ActionButton.js";
 import { useWorkflowCall } from "../hooks/useWorkflowCall.js";
 import { useWorkflowQuery } from "../hooks/useWorkflowQuery.js";
@@ -173,9 +173,7 @@ export function WorkflowBuilder(
     restoredVersion: source?.versionNumber ?? draft?.restoredVersionNumber,
   };
   if (copy !== undefined && source !== undefined && saved !== undefined) {
-    const step = copy.steps.find((step) => step.nodeId === source.document.trigger.id);
-    const eligibility =
-      step === undefined ? undefined : pinAvailability(source.document, step, kinds);
+    const { step, availability } = copyPin(copy, source.document, kinds);
     const busy = pin.state.kind === "sending";
     return (
       <section className="meridian-workflow-empty">
@@ -183,10 +181,10 @@ export function WorkflowBuilder(
         <p>Load version {source.versionNumber} and pin its first output as test data.</p>
         {held !== null && <p>This replaces the draft for this workflow.</p>}
         <StandingContent>
-          {eligibility?.kind === "refused" && (
-            <AnnouncedLine element="p" words={eligibility.reason} politeness="assertive" />
+          {availability.kind === "refused" && (
+            <AnnouncedLine element="p" words={availability.reason} politeness="assertive" />
           )}
-          {step === undefined && (
+          {availability.kind === "hidden" && (
             <AnnouncedLine
               element="p"
               words="This run has no output to pin"
@@ -211,15 +209,17 @@ export function WorkflowBuilder(
           >
             Cancel
           </ActionButton>
-          <ActionButton
-            tone="primary"
-            disabled={busy || eligibility?.kind !== "allowed"}
-            onClick={() => {
-              if (step !== undefined) pin.take({ saved, step, next });
-            }}
-          >
-            Copy and pin
-          </ActionButton>
+          {step !== undefined && availability.kind !== "hidden" && (
+            <ActionButton
+              tone="primary"
+              disabled={busy || availability.kind !== "allowed"}
+              onClick={() => {
+                pin.take({ saved, step, next });
+              }}
+            >
+              Copy and pin
+            </ActionButton>
+          )}
         </div>
       </section>
     );

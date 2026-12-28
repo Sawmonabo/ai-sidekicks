@@ -14,7 +14,7 @@ import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { costFigures } from "../cost.js";
 import { restartLabel, spentAccountWords, stepSubject, WAIT_CAUSE_WORDS } from "../../words.js";
-import { isGoing, runHeaderControlAvailability } from "../controls.js";
+import { isGoing, runHeaderControls } from "../controls.js";
 import { blockingStep, currentStep, isPersonWaitCause } from "../steps.js";
 import { liveStepPosition, liveStepWords } from "../row.js";
 import { credentialRemedy, isPersonWaitTimeout } from "./step/receipts.js";
@@ -156,10 +156,7 @@ function waitDeadline(step: WorkflowStep): string | undefined {
 }
 
 function failedLines(run: WorkflowRunReadResponse, names: RunHeaderNames): RunHeaderLines {
-  const needs =
-    runHeaderControlAvailability("resume", run).kind === "allowed"
-      ? FIX_AND_RESUME
-      : NOTHING_FINISHED;
+  const needs = runHeaderControls(run).includes("resume") ? FIX_AND_RESUME : NOTHING_FINISHED;
   // A run cap can end a parked run without replacing its step's earlier failure.
   if (
     run.error?.code === WORKFLOW_STEP_TIMED_OUT_CODE &&

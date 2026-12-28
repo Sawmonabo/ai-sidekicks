@@ -1,19 +1,14 @@
-import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { useId } from "react";
 import { WorkflowRefusal } from "./WorkflowRefusal.js";
 import type { WorkflowCallState } from "../hooks/useWorkflowCall.js";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
-import { runHeaderControlAvailability, type RunControlAvailability } from "../runs/controls.js";
+import type { RunControlAvailability } from "../runs/controls.js";
 import { useWorkflowCall } from "../hooks/useWorkflowCall.js";
 import { ActionButton } from "./ActionButton.js";
 
-/**
- * One of a run's controls. It keeps its place in every state: where the state does not allow it,
- * it stands disabled, still reachable by Tab, and the reason is its description, read by a screen
- * reader and shown in its hover label, so the control never grows a second line; where the daemon
- * refused a press, its refusal stands beside it instead.
- */
+/** Explain a blocked action beside its button. A refused press stays at the action. */
 export function RunControl(props: {
   readonly label: string;
   readonly availability: RunControlAvailability;
@@ -21,22 +16,24 @@ export function RunControl(props: {
   readonly onPress: () => void;
   /** Extra classes for the button, such as the destructive face. */
   readonly className?: string;
-}): React.JSX.Element {
+}): React.JSX.Element | null {
+  const reasonId = useId();
   const { availability, act } = props;
+  if (availability.kind === "hidden") return null;
   const reason = availability.kind === "refused" ? availability.reason : undefined;
   return (
     <span className="meridian-workflow-run__control">
-      <HoverLabel text={reason} textRole="description">
-        <ActionButton
-          disabled={reason !== undefined || act.kind === "sending"}
-          focusableWhenDisabled
-          className={props.className}
-          onClick={props.onPress}
-        >
-          {props.label}
-        </ActionButton>
-      </HoverLabel>
-      {reason === undefined && act.kind === "refused" ? (
+      <ActionButton
+        disabled={reason !== undefined || act.kind === "sending"}
+        focusableWhenDisabled
+        aria-describedby={reason === undefined ? undefined : reasonId}
+        className={props.className}
+        onClick={props.onPress}
+      >
+        {props.label}
+      </ActionButton>
+      {reason !== undefined && <small id={reasonId}>{reason}</small>}
+      {act.kind === "refused" ? (
         <WorkflowRefusal action={props.label.toLowerCase()} refusal={act.refusal} />
       ) : null}
     </span>
@@ -57,7 +54,7 @@ export function RunProgressControl(props: {
   return (
     <RunControl
       label={action === "cancel" ? "Cancel" : "Resume"}
-      availability={runHeaderControlAvailability(action, run)}
+      availability={{ kind: "allowed" }}
       act={call.state}
       onPress={() => {
         call.take(undefined);

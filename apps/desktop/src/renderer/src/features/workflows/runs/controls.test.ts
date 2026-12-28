@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
 import { WORKFLOW_RUN_IDS, WORKFLOW_RUN_RECORDS } from "#fixtures/data/workflow/run/records.js";
-import { retryAvailability, runHeaderControlAvailability, runHeaderControls } from "./controls.js";
+import { builderRunControl, retryAvailability, runHeaderControls } from "./controls.js";
 
 function fixtureRun(workflowRunId: string): WorkflowRunReadResponse {
   const record = WORKFLOW_RUN_RECORDS.find((run) => run.read.workflowRunId === workflowRunId);
@@ -21,7 +21,7 @@ function failedRun(): WorkflowRunReadResponse {
 }
 
 describe("Retry from this step", () => {
-  it("acts on the latest failed execution of a node and refuses an earlier one", () => {
+  it("acts on the latest failed execution of a node and hides retry on an earlier one", () => {
     const run = failedRun();
     const latest = run.steps.find((step) => step.status === "failed");
     if (latest === undefined) {
@@ -32,12 +32,11 @@ describe("Retry from this step", () => {
 
     expect(retryAvailability(withEarlierPass, latest)).toStrictEqual({ kind: "allowed" });
     expect(retryAvailability(withEarlierPass, earlier)).toStrictEqual({
-      kind: "refused",
-      reason: "Retry · this step has a later run",
+      kind: "hidden",
     });
   });
 
-  it("refuses a run still going and a step that did not fail, each in its own words", () => {
+  it("explains why retry must wait and omits it on a successful step", () => {
     const run = failedRun();
     const failed = run.steps.find((step) => step.status === "failed");
     const succeeded = run.steps.find((step) => step.status === "succeeded");
@@ -51,8 +50,7 @@ describe("Retry from this step", () => {
       reason: "Retry · this run is still going",
     });
     expect(retryAvailability(run, succeeded)).toStrictEqual({
-      kind: "refused",
-      reason: "Retry · this step did not fail",
+      kind: "hidden",
     });
   });
 });
@@ -71,8 +69,6 @@ describe("a waiting run's header controls", () => {
     }
     const heldOnAccount = fixtureRun(WORKFLOW_RUN_IDS.waitingAccount);
     expect(runHeaderControls(heldOnAccount)).toStrictEqual(["rerun", "cancel", "resume"]);
-    expect(runHeaderControlAvailability("resume", heldOnAccount)).toStrictEqual({
-      kind: "allowed",
-    });
+    expect(builderRunControl(heldOnAccount)).toBe("resume");
   });
 });

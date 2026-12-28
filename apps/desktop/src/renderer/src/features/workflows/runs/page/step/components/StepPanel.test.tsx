@@ -99,7 +99,7 @@ function renderPanel(
 }
 
 describe("the step panel", () => {
-  it("pins output as stored, read from its artifact, and refuses a file or a second output", async () => {
+  it("pins output as stored, read from its artifact, and excludes a file or a second output", async () => {
     const succeeded = fixtureRun(WORKFLOW_RUN_IDS.succeeded);
     const step = succeeded.steps.find((entry) => entry.nodeId === "summary");
     if (step?.status !== "succeeded") throw new Error("the summary step must have succeeded");
@@ -178,10 +178,8 @@ describe("the step panel", () => {
 
     renderPanel(withOutput({ kind: "inline", items: fileItems }), options);
     expect(
-      screen
-        .getByRole("button", { name: "Pin this output as builder test data" })
-        .getAttribute("aria-disabled"),
-    ).toBe("true");
+      screen.queryByRole("button", { name: "Pin this output as builder test data" }),
+    ).toBeNull();
     cleanup();
 
     const output = withOutput({ kind: "inline", items });
@@ -219,7 +217,9 @@ describe("the step panel", () => {
     expect(screen.getByText(/Reused output from Save the notes in version/u).textContent).toBe(
       "Reused output from Save the notes in version v1.",
     );
-    expect(screen.getByText("Only a step with one main output can be pinned")).toBeDefined();
+    expect(
+      screen.queryByRole("button", { name: "Pin this output as builder test data" }),
+    ).toBeNull();
   });
 
   it("opens the run's fix session again rather than making a second one", () => {

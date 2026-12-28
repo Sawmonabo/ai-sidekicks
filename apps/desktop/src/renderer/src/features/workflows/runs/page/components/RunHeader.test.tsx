@@ -1,8 +1,5 @@
-// A run's header over contract-shaped runs from the fixture daemon: a control the run's state does
-// not allow stands refused with its reason and never reaches the daemon, a failed run parked on its
-// step offers Resume and Cancel and one that ended refuses both; Re-run asks the daemon to re-run
-// that very run and opens the run it starts; and a link into a session the background service
-// deleted stays on the page and says so on itself.
+// A run's header offers Resume and Cancel while parked and omits both once ended.
+// Re-run opens the run it starts. A deleted session's link stays and explains what happened.
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
@@ -97,26 +94,17 @@ function control(name: string): HTMLElement {
 }
 
 describe("a run's header", () => {
-  it("refuses the controls a run's state does not allow, and only an allowed press is sent", () => {
+  it("offers only actions the run can take in its current state", () => {
     const endedCalls = renderHeader(fixtureRun(WORKFLOW_RUN_IDS.succeeded)).calls;
-    const endedCancel = control("Cancel");
-    const endedResume = control("Resume");
-    expect(endedCancel.getAttribute("aria-disabled")).toBe("true");
-    expect(endedCancel.getAttribute("aria-describedby")).not.toBeNull();
-    expect(screen.getByText("Cancel · this run has already finished")).toBeDefined();
-    expect(endedResume.getAttribute("aria-disabled")).toBe("true");
-    expect(screen.getByText("Resume · this run is not parked")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
     // A new run of the pinned version can start beside a run in any state.
     expect(control("Re-run").getAttribute("aria-disabled")).toBe("false");
-    fireEvent.click(endedCancel);
-    fireEvent.click(endedResume);
     expect(endedCalls.map((call) => call.method)).toStrictEqual([]);
     cleanup();
 
     const goingCalls = renderHeader(fixtureRun(WORKFLOW_RUN_IDS.running)).calls;
-    expect(control("Resume").getAttribute("aria-disabled")).toBe("true");
-    expect(screen.getByText("Resume · this run is not parked")).toBeDefined();
-    fireEvent.click(control("Resume"));
+    expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
     fireEvent.click(control("Cancel"));
     expect(goingCalls.map((call) => call.method)).toStrictEqual(["workflow.run.cancel"]);
     cleanup();
@@ -135,14 +123,9 @@ describe("a run's header", () => {
     ]);
     cleanup();
 
-    // A failed run that ended refuses both, in words.
     const endedFailedCalls = renderHeader({ ...parked, finishedAt: parked.startedAt }).calls;
-    expect(control("Resume").getAttribute("aria-disabled")).toBe("true");
-    expect(control("Cancel").getAttribute("aria-disabled")).toBe("true");
-    expect(screen.getByText("Resume · this run is not parked")).toBeDefined();
-    expect(screen.getByText("Cancel · this run has already finished")).toBeDefined();
-    fireEvent.click(control("Resume"));
-    fireEvent.click(control("Cancel"));
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
     expect(endedFailedCalls.map((call) => call.method)).toStrictEqual([]);
   });
 

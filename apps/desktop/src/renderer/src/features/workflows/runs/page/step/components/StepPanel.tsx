@@ -22,7 +22,6 @@ import { useWorkflowChecks } from "#renderer/features/workflows/param-form/hooks
 import { costFigures } from "#renderer/features/workflows/runs/cost.js";
 import type { PayerReading } from "#renderer/lib/provider-accounts/listing.js";
 import { restartLabel, STEP_STATUS_WORDS } from "#renderer/features/workflows/words.js";
-import type { RunControlAvailability } from "#renderer/features/workflows/runs/controls.js";
 import {
   nodeExecution,
   nodePasses,
@@ -31,7 +30,7 @@ import {
 } from "#renderer/features/workflows/runs/steps.js";
 import type { HeldStepAnswer } from "../held-answer.js";
 import { stepKeyText, type StepAddress } from "../address.js";
-import { pinAvailability, readPinnedItems } from "../pin.js";
+import { copyPin, pinAvailability, readPinnedItems } from "../pin.js";
 import { RunControl } from "#renderer/features/workflows/components/RunControl.js";
 import { useGoneSessionLine } from "#renderer/features/workflows/hooks/useGoneSessionLine.js";
 import { MissingTargetLine } from "#renderer/components/MissingTargetLine/MissingTargetLine.js";
@@ -129,7 +128,7 @@ export function StepPanel(props: StepPanelProps): React.JSX.Element {
           </ActionButton>
         </header>
         {picked === undefined ? (
-          <StepActs {...props} attached={attached} step={undefined} document={undefined} />
+          <StepActs {...props} step={undefined} document={undefined} />
         ) : (
           <StepBody
             {...props}
@@ -272,23 +271,17 @@ function StepBody(
   );
 }
 
-/**
- * The acts on a node's step, standing whatever the run's state and whether the node ran:
- * `Retry from this step`, the run's Keep mark, `Pin this output as builder test data` and, on a
- * failed step, `Fix in a fresh session`. Each one the state does not allow refuses in words, and a
- * press the daemon refuses shows its words in place. A pin that lands is announced, and its label
- * stays, since a pin can be repeated. A pin still reading its artifact when the panel closes stops
- * there and sends nothing.
- */
+/** Keep and Copy belong to the run. Only an actual execution has step actions. */
 function StepActs(
   props: StepPanelProps & {
-    readonly attached?: boolean;
     readonly step: WorkflowStep | undefined;
     readonly document: WorkflowDocument | undefined;
   },
 ) {
   const { run, step, bridge } = props;
-  const checks = useWorkflowChecks(step !== undefined);
+  const checks = useWorkflowChecks(true);
+  const kinds = checks.state === "ready" ? props.kinds : undefined;
+  const copy = copyPin(run, props.documents?.versions.get(run.workflowVersionId), kinds);
   const goneFixSessionLine = useGoneSessionLine("step-fix-session");
   const fix = useWorkflowCall(
     (failed: WorkflowStep) =>
@@ -319,7 +312,7 @@ function StepActs(
   const fixSessionId = run.fixSessionId;
   return (
     <div className="meridian-workflow-step__acts" ref={goneFixSessionLine.controlRef}>
-      {!props.attached && (
+      {step !== undefined && (
         <RetryStep run={run} step={step} bridge={bridge} onOpenRun={props.onOpenRun} />
       )}
       <span className="meridian-workflow-run__control">
@@ -338,29 +331,20 @@ function StepActs(
           <WorkflowRefusal action="change Keep" refusal={keep.state.refusal} />
         ) : null}
       </span>
-      {!props.attached && (
+      {step !== undefined && (
         <RunControl
           label="Pin this output as builder test data"
-          availability={
-            step === undefined
-              ? PIN_NOT_REACHED
-              : pinAvailability(
-                  props.document,
-                  step,
-                  checks.state === "ready" ? props.kinds : undefined,
-                )
-          }
+          availability={pinAvailability(props.document, step, kinds)}
           act={pin.state}
-          onPress={() => {
-            if (step !== undefined) {
-              pin.take(step);
-            }
-          }}
+          onPress={() => pin.take(step)}
         />
       )}
-      <ActionButton onClick={() => props.onCopyRun(run)}>
-        Copy this run into the builder
-      </ActionButton>
+      <RunControl
+        label="Copy this run into the builder"
+        availability={copy.availability}
+        act={{ kind: "idle" }}
+        onPress={() => props.onCopyRun(run)}
+      />
       {step?.status === "failed" ? (
         <RunControl
           label="Fix in a fresh session"
@@ -382,12 +366,6 @@ function StepActs(
     </div>
   );
 }
-
-/** What the step's acts refuse with on a node the run never reached. */
-const PIN_NOT_REACHED: RunControlAvailability = {
-  kind: "refused",
-  reason: "Pin · this step was not reached",
-};
 
 function ViewToggle(props: {
   readonly view: StepPayloadView;
