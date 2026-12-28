@@ -57,6 +57,7 @@ pub(crate) enum AccountCommand {
     },
     /// Permanently delete the hosted account and sign out. Local data stays.
     Delete {
+        /// Whether the caller already confirmed permanent deletion.
         #[command(flatten)]
         confirmation: ConfirmationArgs,
         /// Write the service result as JSON.

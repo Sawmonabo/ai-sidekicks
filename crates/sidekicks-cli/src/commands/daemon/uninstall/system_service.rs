@@ -113,7 +113,7 @@ pub(crate) trait LoggedOutServiceUninstall: LoggedOutServiceRegistration {
 pub(crate) fn uninstall_logged_out_service<Output: Write, ErrorOutput: Write>(
     registration: &impl LoggedOutServiceUninstall,
     owner: ServiceOwner,
-    selected: Option<Arc<LoginAgentSelection>>,
+    selected: Option<LoginAgentSelection>,
     program: &Path,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
@@ -130,7 +130,8 @@ pub(crate) fn uninstall_logged_out_service<Output: Write, ErrorOutput: Write>(
     if has_secrets_in_files && runs_as_root {
         return Err(CommandFailure::SecretsKeychainLocked(None).into());
     }
-    verify_agent(selected.as_deref())?;
+    verify_agent(selected.as_ref())?;
+    let selected = selected.map(Arc::new);
     // A Ctrl-C reaches the modes and the prompt, which share the terminal, and the command still
     // reads how each ended; only the service's flush and stop watch the listener.
     run_listening_for_ctrl_c(async |ctrl_c| {

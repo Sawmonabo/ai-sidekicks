@@ -71,12 +71,14 @@ pub(super) fn saved(result: &McpServerMutationResponse) -> String {
 }
 
 fn application(
-    summary: String,
+    mut summary: String,
     applied: McpApplicationGrade,
     sessions: Option<&[McpLiveApplicationResult]>,
     reload_failure: Option<&str>,
 ) -> String {
-    let mut lines = vec![format!("{summary} · {}", grade(applied))];
+    summary.push_str(" · ");
+    summary.push_str(grade(applied));
+    let mut lines = vec![summary];
     for session in sessions.unwrap_or_default() {
         let outcome = match session.outcome {
             McpLiveApplicationOutcome::Applied => "applied",

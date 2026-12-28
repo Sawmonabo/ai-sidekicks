@@ -4,6 +4,7 @@
 //! account from a run with root's rights; and the line `daemon status` prints for it, this
 //! account's system service that runs while the person is logged out read before the login agent.
 
+use std::error::Error;
 use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
@@ -97,7 +98,7 @@ pub(super) fn read_schedule(schedule: ServiceSchedule) -> anyhow::Result<Schedul
         Err(error)
             if error
                 .get_ref()
-                .is_some_and(|cause| cause.is::<ServiceHomeMismatch>()) =>
+                .is_some_and(<dyn Error + Send + Sync>::is::<ServiceHomeMismatch>) =>
         {
             Err(CommandFailure::NotAccountHome.into())
         }

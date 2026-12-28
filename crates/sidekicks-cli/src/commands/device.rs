@@ -165,10 +165,10 @@ fn describe_switch(
     })
 }
 
-fn unique<T>(mut matches: impl Iterator<Item = T>) -> Result<T, CommandFailure> {
+fn unique<T>(mut matches: impl Iterator<Item = T>) -> anyhow::Result<T> {
     let first = matches.next().ok_or(CommandFailure::DeviceMissing)?;
     if matches.next().is_some() {
-        return Err(CommandFailure::DeviceAmbiguous);
+        return Err(CommandFailure::DeviceAmbiguous.into());
     }
     Ok(first)
 }

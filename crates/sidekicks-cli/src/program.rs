@@ -5,6 +5,7 @@
 //! canceled after a Ctrl-C writes no line and ends the process as the Ctrl-C does.
 
 use std::any::Any;
+use std::error::Error;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe};
@@ -199,7 +200,7 @@ pub(crate) fn run_program<Output: Write, ErrorOutput: Write>(
         {
             ProcessEnding::Exit(ExitCode::Unhealthy)
         }
-        other => other,
+        ProcessEnding::Exit(_) | ProcessEnding::CtrlC => ending,
     }
 }
 
@@ -385,7 +386,7 @@ pub(crate) fn report_failure<Output: Write, ErrorOutput: Write>(
         cause
             .downcast_ref::<io::Error>()
             .and_then(io::Error::get_ref)
-            .is_some_and(|source| source.is::<InteropDisabled>())
+            .is_some_and(<dyn Error + Send + Sync>::is::<InteropDisabled>)
     }) {
         return ProcessEnding::Exit(write_error_lines(
             &format!("{InteropDisabled}\n"),

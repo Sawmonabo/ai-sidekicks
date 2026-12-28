@@ -21,7 +21,7 @@ use crate::exit_codes::ExitCode;
 mod standalone;
 
 const MAX_REPLY_BYTES: u64 = 512;
-const APP_TIMEOUT: Duration = Duration::from_secs(16 * 60);
+const APP_TIMEOUT: Duration = Duration::from_mins(16);
 
 /// Update the service or stage the app update. Fail on an ambiguous owner,
 /// an unavailable feed or an answer inconsistent with the requested action.

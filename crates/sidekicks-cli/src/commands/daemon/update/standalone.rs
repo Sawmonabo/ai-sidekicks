@@ -287,7 +287,7 @@ impl Target {
             step.validate()?;
             match step {
                 DaemonIdleRestartNotification::Waiting { waiting_on } => {
-                    waiting(progress, waiting_on)?;
+                    waiting(progress, &waiting_on)?;
                 }
                 DaemonIdleRestartNotification::Ready {} => {
                     anyhow::bail!("The service did not commit its restart.");
@@ -378,7 +378,7 @@ fn owner(program: &Path, responder: Option<&ProcessIdentity>) -> anyhow::Result<
     Ok(owner)
 }
 
-fn waiting(output: &mut impl Write, work: DaemonWorkInFlight) -> io::Result<()> {
+fn waiting(output: &mut impl Write, work: &DaemonWorkInFlight) -> io::Result<()> {
     let mut parts = work
         .titles
         .as_slice()

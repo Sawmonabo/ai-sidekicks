@@ -123,12 +123,11 @@ async fn service_path(
 ) -> anyhow::Result<FilesystemPath> {
     let name = || one_line(&path.to_string_lossy());
     let resolve = async {
-        match guest {
-            Some(guest) => guest.service_path(path).await,
-            None => {
-                let file = path.to_owned();
-                tokio::task::spawn_blocking(move || path::absolute(file)).await?
-            }
+        if let Some(guest) = guest {
+            guest.service_path(path).await
+        } else {
+            let file = path.to_owned();
+            tokio::task::spawn_blocking(move || path::absolute(file)).await?
         }
     };
     let absolute = tokio::select! {

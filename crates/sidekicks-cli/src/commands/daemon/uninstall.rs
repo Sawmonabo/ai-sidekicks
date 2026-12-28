@@ -44,20 +44,21 @@ pub(crate) mod system_service;
 /// agent's put-back fails, a step the service manager refused as
 /// [`CommandFailure::RegistrationRefused`].
 pub(crate) fn uninstall<Output: Write, ErrorOutput: Write>(
-    registration: &ServiceRegistration,
+    registration: ServiceRegistration,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
-    let system_service_owner = read_system_service_owner(registration, None)?;
-    let owner = read_owner(registration)?;
-    let selected = select_agent(registration, owner)?.map(Arc::new);
+    let system_service_owner = read_system_service_owner(&registration, None)?;
+    let owner = read_owner(&registration)?;
+    let selected = select_agent(&registration, owner)?;
     match system_service_owner {
         SystemServiceOwner::ThisAccount | SystemServiceOwner::ThisAccountOtherProgram => {
-            let (program, _) = registration_program(registration, None)?;
-            return uninstall_logged_out_service(registration, owner, selected, &program, context);
+            let (program, _) = registration_program(&registration, None)?;
+            return uninstall_logged_out_service(&registration, owner, selected, &program, context);
         }
         SystemServiceOwner::NotInstalled | SystemServiceOwner::OtherAccount => {}
     }
-    if are_secrets_in_files(registration)? {
+    let selected = selected.map(Arc::new);
+    if are_secrets_in_files(&registration)? {
         // An uninstall of the system service stopped after its removal. With no agent loaded it
         // is finished here; a loaded agent's service is ended for the move and the agent removed
         // below, as asked.
@@ -65,12 +66,12 @@ pub(crate) fn uninstall<Output: Write, ErrorOutput: Write>(
             && registration.is_agent_loaded().map_err(|failure| {
                 registration_failure(failure, "could not read whether the login agent is loaded")
             })?;
-        let (program, _) = registration_program(registration, None)?;
+        let (program, _) = registration_program(&registration, None)?;
         verify_agent(selected.as_deref())?;
-        finish_moving_secrets_back(registration, &program, is_agent_loaded, selected.clone())?;
+        finish_moving_secrets_back(&registration, &program, is_agent_loaded, selected.clone())?;
         if !is_agent_loaded || owner == ServiceOwner::App {
             let line = put_agent_back(
-                registration,
+                &registration,
                 owner,
                 selected.as_deref(),
                 &program,
@@ -92,8 +93,7 @@ pub(crate) fn uninstall<Output: Write, ErrorOutput: Write>(
         // Stopped through the one ending, its flush first, so the removal's own stop finds
         // nothing unwritten; a service not running is already stopped.
         if registration.runs_as_root() {
-            let stopped =
-                run_as_account(*registration, ["daemon", "stop", "--yes"], Stdio::null())?;
+            let stopped = run_as_account(registration, ["daemon", "stop", "--yes"], Stdio::null())?;
             if stopped != ExitCode::Success {
                 return Ok(stopped);
             }

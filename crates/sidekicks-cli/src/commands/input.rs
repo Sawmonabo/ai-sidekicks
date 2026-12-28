@@ -64,9 +64,13 @@ pub(super) async fn read_request<T>(
                     .map(|snapshot| snapshot.bytes)
             })
             .await
-            .map_err(|failure| match failure.kind() {
-                io::ErrorKind::FileTooLarge => too_large(kind),
-                cause => CommandFailure::InputUnreadable(kind, cause),
+            .map_err(|failure| {
+                let cause = failure.kind();
+                if cause == io::ErrorKind::FileTooLarge {
+                    too_large(kind)
+                } else {
+                    CommandFailure::InputUnreadable(kind, cause)
+                }
             })
         }
     };

@@ -127,7 +127,7 @@ impl RegistrationMove {
         );
         let status = self.child.wait().await?;
         ensure!(
-            status.code() == Some(if success { 0 } else { 1 }),
+            status.code() == Some(i32::from(!success)),
             "the credential move ended unexpectedly ({status})"
         );
         Ok(())

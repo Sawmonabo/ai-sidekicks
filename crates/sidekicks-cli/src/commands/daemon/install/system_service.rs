@@ -357,9 +357,8 @@ pub(crate) fn install_while_signed_out<Output: Write, ErrorOutput: Write>(
         takeover
             .agent
             .map(|agent| {
-                Arc::try_unwrap(agent).map_err(|_| {
-                    anyhow::anyhow!("The login registration is still in use. Its file was kept")
-                })
+                Arc::into_inner(agent)
+                    .context("The login registration is still in use. Its file was kept")
             })
             .transpose()?,
         &mut context.stderr,

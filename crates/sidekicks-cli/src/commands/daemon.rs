@@ -48,7 +48,8 @@ pub(crate) enum DaemonCommand {
     /// Wake the distribution's terminal endpoint through the Windows CLI.
     #[command(hide = true)]
     Bridge {
-        #[arg(long, value_parser = parse_distribution)]
+        /// Distribution to wake on Windows. Omit when starting the bridge from the guest.
+        #[arg(long, value_parser = parse_distribution, help = None)]
         distribution: Option<DistroName>,
     },
     /// Stop the background service and start it again, asking first.
@@ -99,7 +100,15 @@ impl DaemonCommand {
                 }
                 (&restart.start.daemon_path, restart.start.timeout)
             }
-            _ => return Ok(original.to_vec()),
+            Self::Bridge { .. }
+            | Self::Status(_)
+            | Self::Stop(_)
+            | Self::Update { .. }
+            | Self::Registration(
+                _,
+                ServiceRegistrationCommand::Uninstall
+                | ServiceRegistrationCommand::WaitForLoginAgent,
+            ) => return Ok(original.to_vec()),
         };
         if let Some(path) = path {
             arguments.push("--daemon-path".into());
@@ -269,7 +278,7 @@ pub(crate) fn run_daemon_command<Output: Write, ErrorOutput: Write>(
                 }
                 ServiceRegistrationCommand::Uninstall => {
                     let _hold = hold()?;
-                    uninstall(registration, context)
+                    uninstall(*registration, context)
                 }
                 ServiceRegistrationCommand::WaitForLoginAgent => {
                     // The root process holds the registration and already started the agent.

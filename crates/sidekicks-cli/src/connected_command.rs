@@ -22,13 +22,24 @@ pub(crate) enum MissingGateway {
     /// Ask Windows to start the distribution, then use its socket.
     Start,
     /// Report the host's own state without waking a distribution.
-    Status { json: bool },
+    Status {
+        /// Request the host's status as JSON.
+        json: bool,
+    },
     /// Windows owns a sign-in when the service itself needs to start.
-    Login { no_browser: bool },
+    Login {
+        /// Require a pasted code even when the terminal can open a browser.
+        no_browser: bool,
+    },
     /// Windows owns a sign-out when the service itself needs to start.
     Logout,
     /// Windows owns this computer's switch even when the service is stopped.
-    Reach { enabled: bool, json: bool },
+    Reach {
+        /// Requested Remote Control setting for this computer.
+        enabled: bool,
+        /// Request the host's receipt as JSON.
+        json: bool,
+    },
 }
 
 enum Destination {
