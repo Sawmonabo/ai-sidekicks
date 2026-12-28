@@ -19,7 +19,7 @@ use sidekicks_ipc::redaction::sanitize_failure_chain;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpFailedAccount, McpFailedRoot, McpServersReadRequest,
+    McpAccountSignIn, McpFailedAccount, McpFailedRoot, McpNativeSignInState, McpServersReadRequest,
 };
 use sidekicks_provider::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS;
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
@@ -48,8 +48,57 @@ struct Decision {
     binding: McpServerBindingRef,
     reason: Option<String>,
     is_switched_off: bool,
-    is_signed_in: bool,
+    sign_in: McpNativeSignInState,
     is_address: bool,
+}
+
+#[derive(Clone, Copy)]
+enum PolicyRead<'a> {
+    Cached,
+    Refresh(Instant),
+    SignIn(Instant, &'a McpServerBindingRef),
+}
+
+// A project copy gets its own decision. A user or plugin declaration uses the home report,
+// even when it also appears in a project's listing.
+fn sign_in_location(binding: &McpServerBindingRef, root: Option<&PlacedPath>) -> bool {
+    match binding {
+        McpServerBindingRef::Local { .. } | McpServerBindingRef::Project { .. } => {
+            server_name_at(binding, root).is_some()
+        }
+        _ => root.is_none(),
+    }
+}
+
+async fn selected_account(service: &CodexService) -> Result<Option<ProviderAccountId>, CodexError> {
+    let accounts = service
+        .dependencies()
+        .provider_accounts
+        .require_port()
+        .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
+    Ok(
+        match accounts
+            .current_account(crate::DESCRIPTOR.provider_id())
+            .await
+            .map_err(|error| CodexError::Driver(DriverError::Internal(error)))?
+        {
+            CurrentProviderAccount::Current(account) => Some(account),
+            CurrentProviderAccount::NoneRegistered => None,
+        },
+    )
+}
+
+/// The live provider service must still own the account that authorized this native operation.
+pub(super) async fn check_native_account(
+    service: &CodexService,
+    expected: &ProviderAccountId,
+) -> Result<(), CodexError> {
+    if selected_account(service).await?.as_ref() != Some(expected)
+        || !service.serves_account(expected)
+    {
+        return Err(crate::service::command::changed_command_home());
+    }
+    Ok(())
 }
 
 /// Reads restrictions on the personal folder and each account in turn. A native sign-in
@@ -64,19 +113,7 @@ pub(super) async fn read_reports(
     if reading.declarations.is_empty() && !request.asks_plugin_verdicts {
         return Ok(());
     }
-    let accounts = service
-        .dependencies()
-        .provider_accounts
-        .require_port()
-        .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
-    let selected = match accounts
-        .current_account(crate::DESCRIPTOR.provider_id())
-        .await
-        .map_err(|error| CodexError::Driver(DriverError::Internal(error)))?
-    {
-        CurrentProviderAccount::Current(account) => Some(account),
-        CurrentProviderAccount::NoneRegistered => None,
-    };
+    let selected = selected_account(service).await?;
     let mut ids = request.provider_account_ids.clone();
     if let Some(account) = &selected
         && !ids.contains(account)
@@ -88,7 +125,13 @@ pub(super) async fn read_reports(
         .guest
         .as_ref()
         .map(|guest| Place::Wsl(guest.place.clone()));
-    let refreshed_since = request.is_refresh.then(Instant::now);
+    let policy = if request.is_refresh {
+        PolicyRead::Refresh(Instant::now())
+    } else if let Some(binding) = &request.sign_in_check {
+        PolicyRead::SignIn(Instant::now(), binding)
+    } else {
+        PolicyRead::Cached
+    };
     let locations = std::mem::take(&mut reading.config_versions);
     report_home(
         registry,
@@ -97,7 +140,7 @@ pub(super) async fn read_reports(
         &locations,
         None,
         selected.is_none(),
-        refreshed_since,
+        policy,
     )
     .await?;
     check_plugins(service, reading, request, plugins, &locations, None).await;
@@ -118,7 +161,7 @@ pub(super) async fn read_reports(
                 &locations,
                 Some(&account),
                 selected.as_ref() == Some(&account),
-                refreshed_since,
+                policy,
             )
             .await?;
             if request
@@ -259,7 +302,7 @@ async fn report_home(
     locations: &[PolicyLocation],
     account: Option<&ProviderAccountId>,
     selected: bool,
-    refreshed_since: Option<Instant>,
+    policy: PolicyRead<'_>,
 ) -> Result<(), CodexError> {
     // The account home can have settings of its own, separate from the personal config/read.
     let account_config = if account.is_some() {
@@ -269,6 +312,11 @@ async fn report_home(
     };
     for location in locations {
         let root = location.root.as_ref();
+        let refreshed_since = match policy {
+            PolicyRead::Cached => None,
+            PolicyRead::Refresh(since) => Some(since),
+            PolicyRead::SignIn(since, binding) => sign_in_location(binding, root).then_some(since),
+        };
         let declarations: Vec<_> = reading
             .transports
             .iter()
@@ -406,10 +454,7 @@ impl Decision {
             binding: binding.clone(),
             reason: server.requirement().map(str::to_owned),
             is_switched_off: !server.enabled && server.requirement().is_none(),
-            is_signed_in: matches!(
-                server.auth_status.as_deref(),
-                Some("o_auth" | "bearer_token")
-            ),
+            sign_in: server.sign_in_state(),
             is_address: matches!(transport, CodexServerTransport::Url(_)),
         }
     }
@@ -471,16 +516,17 @@ fn apply(
                 row.disabled_in.push(source.origin.clone());
             }
         }
-        if selected
-            && decision.is_address
-            && (matches!(binding, McpServerBindingRef::Plugin { .. }) || report.refusal.is_some())
-            && (root.is_none()
-                || matches!(
-                    binding,
-                    McpServerBindingRef::Local { .. } | McpServerBindingRef::Project { .. }
-                ))
-        {
-            row.native_signed_in = Some(account.is_some() && decision.is_signed_in);
+        if selected && decision.is_address && sign_in_location(binding, root) {
+            let native =
+                matches!(binding, McpServerBindingRef::Plugin { .. }) || report.refusal.is_some();
+            row.account_sign_in = Some(McpAccountSignIn {
+                selected: account.cloned(),
+                native: native.then_some(if account.is_some() {
+                    decision.sign_in
+                } else {
+                    McpNativeSignInState::SignedOut
+                }),
+            });
         }
         let Some(reason) = decision.reason.as_deref() else {
             continue;

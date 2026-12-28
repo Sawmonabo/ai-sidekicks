@@ -6,10 +6,11 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::mcp::server::McpServerName;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{LeftoverSweep, create_private_folder, replace_file_atomically};
 use sidekicks_provider::account::read_folder::ReadFolder;
-use sidekicks_provider::driver::mcp_server::read::McpServerToolDefaults;
+use sidekicks_provider::driver::mcp_server::read::{McpNativeSignInState, McpServerToolDefaults};
 use sidekicks_provider::driver::mcp_server::write::provider_words_without_values;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use tokio::time::Instant;
@@ -47,7 +48,7 @@ pub(super) struct ListedServer {
     pub(super) enabled: bool,
     disabled_reason: Option<String>,
     /// Codex's account-local credential state.
-    pub(super) auth_status: Option<String>,
+    auth_status: Option<String>,
     transport: Option<Transport>,
     // Only `mcp get` reports tool filters. Preserve a missing report separately
     // from a reported null (unrestricted) or an empty allowlist (none allowed).
@@ -77,6 +78,15 @@ enum Transport {
 }
 
 impl ListedServer {
+    /// Logout removes stored OAuth grants. A configured header or environment variable stays.
+    pub(super) fn sign_in_state(&self) -> McpNativeSignInState {
+        match self.auth_status.as_deref() {
+            Some("o_auth") => McpNativeSignInState::Revocable,
+            Some("bearer_token") => McpNativeSignInState::Configured,
+            _ => McpNativeSignInState::SignedOut,
+        }
+    }
+
     /// The verified selection may narrow Codex's effective filters to preserve
     /// personal limits. A missing or unreadable list never establishes permission.
     pub(super) fn matches_filters(&self, selected: &McpServerToolDefaults) -> bool {
@@ -123,7 +133,7 @@ impl ListedServer {
         name: &McpServerName,
     ) -> Result<Self, CodexError> {
         let args = ["get", "--json", "--", name.as_str()];
-        let output = run(service, Some(folder), Vec::new(), &args).await?;
+        let output = run(service, Some(folder), Vec::new(), &args, None).await?;
         parse(&output)
     }
 
@@ -250,12 +260,13 @@ async fn run(
     folder: Option<&Path>,
     overrides: Vec<(String, Value)>,
     arguments: &[&str],
+    logout_account: Option<&ProviderAccountId>,
 ) -> Result<String, CodexError> {
     let dependencies = service.dependencies();
     // Configuration belongs to the exact home that runs the conversation. Only logout
     // needs the persisted credentials of an account held in memory on another home.
-    let home = if arguments.first() == Some(&"logout") {
-        resolve_command_home(service, service.provider_account_id().as_ref()).await?
+    let home = if let Some(account) = logout_account {
+        resolve_command_home(service, Some(account)).await?
     } else {
         CommandHome::for_service(service)?
     };
@@ -263,6 +274,9 @@ async fn run(
         .executable(dependencies, dependencies.guest.as_ref())
         .await
         .map_err(CodexError::Driver)?;
+    if let Some(account) = logout_account {
+        super::policy::check_native_account(service, account).await?;
+    }
     Command {
         dependencies,
         executable: &executable,
@@ -301,7 +315,7 @@ impl Listing {
         let (name, entry) = Self::route_probe();
         let args = ["get", "--json", "--", name.as_str()];
         let config = vec![(MCP_SERVERS_KEY.to_owned(), json!({(name.as_str()):entry}))];
-        let answer = run(service, Some(folder), config, &args).await?;
+        let answer = run(service, Some(folder), config, &args, None).await?;
         let listed: ListedServer = parse(&answer)?;
         let transport = read_codex_server_transport(&entry).expect("probe names a command");
         if listed.name != name || !listed.at(&transport) {
@@ -333,6 +347,7 @@ impl Listing {
             folder,
             vec![(MCP_SERVERS_KEY.to_owned(), Value::Object(routes))],
             LIST,
+            None,
         )
         .await?;
         let servers: Vec<ListedServer> = parse(&output)?;
@@ -378,17 +393,22 @@ pub(super) fn unreported_identity() -> CodexError {
 /// instead, send the same identity through a private project layer.
 pub(super) async fn logout(
     service: &CodexService,
+    account: &ProviderAccountId,
     folder: &Path,
     name: &McpServerName,
     transport: &CodexServerTransport,
 ) -> Result<(), CodexError> {
     let list = Listing::read(service, Some(folder), Map::new()).await?;
-    if list.server(name.as_str(), transport).is_some() {
+    if let Some(server) = list.server(name.as_str(), transport) {
+        if server.sign_in_state() != McpNativeSignInState::Revocable {
+            return Err(unreported_identity());
+        }
         run(
             service,
             Some(folder),
             Vec::new(),
             &["logout", "--", name.as_str()],
+            Some(account),
         )
         .await?;
     } else if list
@@ -403,7 +423,7 @@ pub(super) async fn logout(
         supplemental(
             service,
             Map::from_iter([(name.as_str().to_owned(), identity(transport))]),
-            Some((name, transport)),
+            Some((name, transport, account)),
         )
         .await?;
     }
@@ -425,7 +445,7 @@ pub(super) fn identity(transport: &CodexServerTransport) -> Value {
 pub(super) async fn supplemental(
     service: &CodexService,
     identities: Map<String, Value>,
-    logout: Option<(&McpServerName, &CodexServerTransport)>,
+    logout: Option<(&McpServerName, &CodexServerTransport, &ProviderAccountId)>,
 ) -> Result<Vec<ListedServer>, CodexError> {
     let dependencies = service.dependencies();
     let guest = dependencies.guest.as_deref();
@@ -476,13 +496,14 @@ pub(super) async fn supplemental(
             json!({(folder.to_string_lossy()):{"trust_level":"trusted"}}),
         ),
     ];
-    let output = run(service, Some(&folder), settings.clone(), LIST).await?;
+    let output = run(service, Some(&folder), settings.clone(), LIST, None).await?;
     let servers: Vec<ListedServer> = parse(&output)?;
-    if let Some((name, transport)) = logout {
-        if !servers
-            .iter()
-            .any(|server| server.name == name.as_str() && server.at(transport))
-        {
+    if let Some((name, transport, account)) = logout {
+        if !servers.iter().any(|server| {
+            server.name == name.as_str()
+                && server.at(transport)
+                && server.sign_in_state() == McpNativeSignInState::Revocable
+        }) {
             return Err(unreported_identity());
         }
         run(
@@ -490,6 +511,7 @@ pub(super) async fn supplemental(
             Some(&folder),
             settings,
             &["logout", "--", name.as_str()],
+            Some(account),
         )
         .await?;
     }

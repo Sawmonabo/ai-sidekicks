@@ -236,6 +236,7 @@ async fn a_target_read_carries_its_bindings_environment_rows(
         .read(
             &binding,
             crate::mutation::receipts::tests::idempotency_key(),
+            None,
         )
         .await
         .expect("the target reads");
@@ -289,6 +290,7 @@ async fn a_sign_in_is_refused_not_found_first_then_for_a_metadata_address_not_ht
         .read(
             &binding,
             crate::mutation::receipts::tests::idempotency_key(),
+            None,
         )
         .await
     else {
@@ -314,7 +316,7 @@ fn declaration(binding: &McpServerBindingRef, config: McpServerConfigView) -> Mc
         config,
         superseded_in: Vec::new(),
         kept_out_by: Vec::new(),
-        native_signed_in: None,
+        account_sign_in: None,
         unreported_text: None,
         display_name: None,
         plugin_label: None,

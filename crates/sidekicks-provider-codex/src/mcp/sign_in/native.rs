@@ -66,18 +66,10 @@ impl McpNativeSignIn for CodexDriver {
                 .registry
                 .mcp_guest(&binding, Some(&provider_account_id))
                 .await?;
-            let service = self
-                .registry
-                .conversation_service(
-                    &provider_account_id,
-                    crate::service::home::CodexConversationHome::Account,
-                    guest,
-                )
-                .await?;
-            let folder = self.mcp_folder(&binding, service.dependencies().guest.as_ref());
+            let folder = self.mcp_folder(&binding, guest.as_ref());
             let mut reader =
                 CodexServerEntryReader::new(&self.registry, &self.project_rules.home_folder)
-                    .for_session(service.dependencies().guest.clone());
+                    .for_session(guest.clone());
             let address = reader
                 .read(&binding, Some(&folder))
                 .await?
@@ -88,13 +80,20 @@ impl McpNativeSignIn for CodexDriver {
                         binding: binding.clone(),
                     })
                 })?;
-            crate::mcp::inspection::logout(
-                &service,
-                &folder,
-                binding.server_name(),
-                &CodexServerTransport::Url(address),
-            )
-            .await?;
+            let account = &provider_account_id;
+            self.registry
+                .read_on_account_home(account, guest.as_ref(), |service| async move {
+                    crate::mcp::policy::check_native_account(&service, account).await?;
+                    crate::mcp::inspection::logout(
+                        &service,
+                        account,
+                        &folder,
+                        binding.server_name(),
+                        &CodexServerTransport::Url(address),
+                    )
+                    .await
+                })
+                .await?;
             self.registry
                 .mcp_observations
                 .forget_account(&provider_account_id);
@@ -104,12 +103,19 @@ impl McpNativeSignIn for CodexDriver {
     }
 }
 
+/// The settings and account a native request must still own when the login starts.
+pub(super) struct NativeLogin {
+    pub(super) folder: PathBuf,
+    pub(super) config: Map<String, Value>,
+    pub(super) account: ProviderAccountId,
+}
+
 impl CodexDriver {
     async fn sign_in_probe(
         &self,
         service: &Arc<CodexService>,
         request: &ProviderSignInTakeoverRequest,
-    ) -> Result<(PathBuf, Map<String, Value>), DriverError> {
+    ) -> Result<NativeLogin, DriverError> {
         let binding = &request.binding;
         let name = binding.server_name().as_str();
         let folder = self.mcp_folder(binding, service.dependencies().guest.as_ref());
@@ -184,6 +190,10 @@ impl CodexDriver {
             entry.insert(ENTRY_SWITCH_MEMBER.to_owned(), Value::Bool(true));
             config.entry(MCP_SERVERS_KEY).or_insert_with(|| json!({}))[name] = Value::Object(entry);
         }
-        Ok((folder, config))
+        Ok(NativeLogin {
+            folder,
+            config,
+            account: request.provider_account_id.clone(),
+        })
     }
 }

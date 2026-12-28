@@ -120,7 +120,7 @@ pub(crate) fn rank_claude_mcp_servers(
         disabled_in: Vec::new(),
         kept_out_by: Vec::new(),
         unreported_text: None,
-        native_signed_in: None,
+        account_sign_in: None,
         description: server.description.clone(),
         display_name: None,
         plugin_label: plugin_label(server),

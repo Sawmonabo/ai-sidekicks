@@ -1,5 +1,6 @@
 //! What one inventory read asks a provider's driver for, in the four shapes its callers ask.
 
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_provider::driver::mcp_server::read::{McpPluginCheck, McpProbeScope};
 
 use crate::binding::store::McpBindingLanding;
@@ -10,6 +11,8 @@ use crate::binding::store::McpBindingLanding;
 pub(super) struct McpProviderReadAsk<'landing> {
     /// Whether the driver reads again what it keeps between reads.
     pub(super) is_refresh: bool,
+    /// The one binding whose sign-in decision must be current for this command.
+    pub(super) sign_in_check: Option<&'landing McpServerBindingRef>,
     /// The bindings the driver probes.
     pub(super) probe: McpProbeScope,
     /// A change's row, laid over what the store keeps, for an answer read before it commits.
@@ -25,6 +28,7 @@ impl<'landing> McpProviderReadAsk<'landing> {
     pub(super) fn page() -> Self {
         Self {
             is_refresh: false,
+            sign_in_check: None,
             probe: McpProbeScope::None,
             landing: None,
             asks_plugin_verdicts: true,

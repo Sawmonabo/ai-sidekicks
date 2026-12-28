@@ -429,12 +429,13 @@ impl McpInventoryService {
     }
 
     /// Every declaration `provider` holds across the attached roots and its accounts, read as a
-    /// list reads it, with no probe and no refresh, and what part of its config the read could
+    /// list reads it, with no probe, and what part of its config the read could
     /// not take; a provider that is not registered declares none. Fails as a source or the
-    /// provider's driver cannot be read.
+    /// provider's driver cannot be read. Only a sign-in command requests a fresh policy check.
     pub(crate) async fn read_declarations(
         &self,
         provider: &ProviderId,
+        sign_in_check: Option<&McpServerBindingRef>,
     ) -> Result<McpProviderDeclarations, McpInventoryError> {
         let Some((provider, driver)) = self
             .sources
@@ -454,7 +455,10 @@ impl McpInventoryService {
                 provider,
                 driver.as_ref(),
                 &context,
-                McpProviderReadAsk::declarations(),
+                McpProviderReadAsk {
+                    sign_in_check,
+                    ..McpProviderReadAsk::declarations()
+                },
             )
             .await?;
         Ok(McpProviderDeclarations {
@@ -560,6 +564,7 @@ impl McpInventoryService {
                     attached_roots,
                     provider_account_ids,
                     is_refresh: false,
+                    sign_in_check: None,
                     asks_plugin_verdicts: false,
                     plugin_checks: Vec::new(),
                     probe: McpProbeScope::None,

@@ -258,7 +258,9 @@ type McpServerInventoryEntry = McpServerBindingRef & {
   organizationManaged?: boolean; // whether the account's organization manages the connector's sign-in, as the provider's own connector list reads it. Present only on a connector whose list was read; absent on every other row and where the list could not be read, which a client renders as unknown, never as not managed
   isSignedIn: boolean; // native status or a grant held by the service
   canSignIn: boolean; // an applicable account may sign in through this route
-  canSignOut: boolean; // a readable native sign-in or an existing shared grant can be revoked even when policy blocks signing in
+  canSignOut: boolean; // a readable, revocable native grant or an existing shared grant, even when policy blocks sign-in
+  signInByProvider: boolean; // the selected account handles this sign-in
+  observedSignIn?: Sha256Hex; // opaque comparison of the binding and sign-in owner, echoed on a displayed action
   keptOutBy?: McpPolicyKeepOut[]; // unique entries, each a policy a provider applies that keeps this server out of its sessions, with where it is set and, where it reaches one project or one account only, which; the page reads it as the dimmed `Off by policy` marker beside the state word, which stays one of the five. Absent where no policy keeps the server out; never empty
 } & (
     | {
@@ -480,7 +482,7 @@ interface McpLiveApplicationResult {
 // value (a Codex facet restored from the binding's baseline) and leaves the tool's other facets
 // set. Clearing a tool's last set facet drops its override row. The reply gives only the cleared
 // facet's grade.
-//   mcp.server.signIn        McpServerBindingRef & {clientIdempotencyKey: string} →
+//   mcp.server.signIn        McpServerBindingRef & {clientIdempotencyKey: string, observedSignIn?: Sha256Hex} →
 // {authorizationUrl?: string} // starts the daemon's own sign-in for that server, whatever kind of
 // server it is, and returns the address of the sign-in page for the client to open; it reads the
 // whole address the binding's entry declares, through the provider's driver, on every sign-in and
@@ -517,7 +519,7 @@ interface McpLiveApplicationResult {
 // material is never durable — Plan-022 I-022-1), so an identical-key retry returns a saved
 // acknowledgment with no URL: the sign-in already started, completion arrives as the event, and a
 // caller that never received the URL starts a new sign-in under a fresh key
-//   mcp.server.signOut       McpServerBindingRef & {clientIdempotencyKey: string} →
+//   mcp.server.signOut       McpServerBindingRef & {clientIdempotencyKey: string, observedSignIn?: Sha256Hex} →
 // EmptyPayload // `Sign out of this server`. It signs out of the server at the address the
 // binding's entry declares, read whole as mcp.server.signIn reads it: the daemon holds one sign-in
 // per server, shared by every provider and every binding at that address, and each of those
@@ -527,7 +529,12 @@ interface McpLiveApplicationResult {
 // demands proof-of-possession tokens, and ends the access tokens it handed out, so each provider's
 // next call to that server carries no token and the server reads `needsAuth` in every session on
 // every provider until the next sign-in; a credential store that refuses the deletion is refused
-// with mcp.server.signOutFailed, the sign-in then still held and in use
+// with mcp.server.signOutFailed, the sign-in then still held and in use.
+// Both commands compare the displayed owner with a fresh route decision before dispatch.
+// A changed native account or a change between shared and native custody is refused with
+// mcp.server.configUnreadable. A direct login without a displayed entry resolves the owner
+// at invocation. The comparison never grants authority. A configured bearer credential can
+// report isSignedIn without canSignOut because logout only removes stored grants.
 //   mcp.server.reconnect         McpServerBindingRef & {sessionId?: SessionId, bindingId?: string}
 // → {legs: McpServerLegStatus[]} // operational: restarts the binding's live provider leg(s),
 // LEG-ADDRESSABLE — exactly one leg when bindingId is given (with sessionId, both must name the

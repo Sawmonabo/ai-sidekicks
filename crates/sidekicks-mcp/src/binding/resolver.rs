@@ -694,7 +694,7 @@ mod tests {
             },
             superseded_in: Vec::new(),
             kept_out_by: Vec::new(),
-            native_signed_in: None,
+            account_sign_in: None,
             unreported_text: None,
             display_name: None,
             plugin_label: None,

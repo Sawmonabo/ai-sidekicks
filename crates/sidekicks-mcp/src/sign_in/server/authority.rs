@@ -6,6 +6,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::mcp::governance::McpServerSignInUnsupportedReason;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
@@ -67,6 +68,43 @@ pub(super) fn metadata_address(
     Ok(Some(url))
 }
 
+/// The displayed owner of this binding. Shared custody can use any permitted account.
+pub(crate) fn observed_sign_in(declaration: &McpServerDeclaration) -> Sha256Hex {
+    let native = declaration
+        .account_sign_in
+        .as_ref()
+        .filter(|route| route.native.is_some());
+    digest_canonical_json(&serde_json::json!({
+        "binding": declaration.binding,
+        "native": native.is_some(),
+        "account": native.and_then(|route| route.selected.as_ref()),
+    }))
+    .expect("a binding and its optional account have bounded JSON depth")
+}
+
+/// A route read under one selection cannot authorize a command under another. The optional
+/// comparison also catches a change between displaying the inventory and pressing its action.
+pub(super) fn check_route(
+    declaration: &McpServerDeclaration,
+    selected: Option<&ProviderAccountId>,
+    observed: Option<&Sha256Hex>,
+) -> Result<(), HandlerError> {
+    if declaration
+        .account_sign_in
+        .as_ref()
+        .is_some_and(|route| route.selected.as_ref() != selected)
+        || observed.is_some_and(|value| *value != observed_sign_in(declaration))
+    {
+        return Err(HandlerError::Refused(
+            McpRefusal::ServerConfigUnreadable {
+                binding: Box::new(declaration.binding.clone()),
+            }
+            .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn native_account<'a>(
     binding: &McpServerBindingRef,
     accounts: &[ProviderAccountId],
@@ -115,7 +153,7 @@ pub(super) fn permitted_account(
     let binding = &declaration.binding;
     let root = declared_root(binding);
     let check = |account| check_policy(binding, &declaration.kept_out_by, root.as_ref(), account);
-    if declaration.native_signed_in.is_some() {
+    if declaration.native_sign_in().is_some() {
         let selected = native_account(binding, accounts, selected)?;
         check(selected).map_err(|reason| HandlerError::Refused(reason.into()))?;
         return Ok(selected.cloned());
@@ -157,9 +195,12 @@ impl OwnerClientSecretReads for SignInTargetReads {
                     .into(),
                 )
             };
-            let (declaration, accounts, selected) = self.find_declaration(binding).await?;
+            let (declaration, accounts, selected) = self
+                .find_declaration(binding, super::SignInRead::Review)
+                .await?;
+            let native = declaration.native_sign_in().is_some();
             let settings = declaration.sign_in_settings;
-            if source.native != declaration.native_signed_in.is_some()
+            if source.native != native
                 || (owner_client.is_none()
                     && selected.get(binding.provider()) != source.selected.as_ref())
                 || source

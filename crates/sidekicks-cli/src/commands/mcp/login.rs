@@ -103,7 +103,7 @@ impl NoResult {
     }
 }
 
-// These two contract unions have the same six addresses. Add only the request key.
+// Direct login resolves the current sign-in owner when the command runs.
 fn request(
     binding: McpServerBindingRef,
     client_idempotency_key: ClientUuid,
@@ -114,6 +114,7 @@ fn request(
                 $(McpServerBindingRef::$scope { provider, server_name, $($field,)* } =>
                     McpServerSignInRequest::$scope {
                         provider, server_name, $($field,)* client_idempotency_key,
+                        observed_sign_in: None,
                     },)+
             }
         };

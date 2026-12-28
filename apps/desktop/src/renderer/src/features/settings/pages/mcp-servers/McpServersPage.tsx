@@ -40,7 +40,7 @@ import { SettingsToolInventoryContext } from "../../components/SettingsToolInven
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { policySource, serverPolicy } from "#renderer/lib/mcp/override-origins.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
-import { mcpBindingKeyOf } from "#renderer/lib/mcp/binding.js";
+import { bindingOf, mcpBindingKeyOf } from "#renderer/lib/mcp/binding.js";
 import {
   IDLE_MCP_MUTATION,
   mintIdempotencyKey,
@@ -252,16 +252,27 @@ export function McpServersPage(props: {
   };
   // The service answers the sign-in page's address and the system browser is handed it; the
   // sign-in itself then finishes in the browser, outside this press.
-  const signIn = (binding: McpServerBindingRef, id: McpServerBindingId): void => {
+  const changeSignIn = (entry: McpServerInventoryEntry): void => {
+    const binding = bindingOf(entry);
     const clientIdempotencyKey = mintKey();
+    const request = {
+      ...binding,
+      ...(entry.observedSignIn === undefined ? {} : { observedSignIn: entry.observedSignIn }),
+      clientIdempotencyKey,
+    };
+    const key = signInOutcomeKeyOf(entry.serverBindingId);
+    if (entry.isSignedIn) {
+      sendChange(key, binding, async () => {
+        await operations.sendSignOut(request);
+        return { kind: "settled", binding, settlement: { grades: [], liveResults: undefined } };
+      });
+      return;
+    }
     sendChange(
-      signInOutcomeKeyOf(id),
+      key,
       binding,
       async (isCurrent) => {
-        const { authorizationUrl } = await operations.sendSignIn({
-          ...binding,
-          clientIdempotencyKey,
-        });
+        const { authorizationUrl } = await operations.sendSignIn(request);
         if (authorizationUrl === undefined || !isCurrent()) {
           // A replay has no address. A superseded press no longer owns its page.
           return { kind: "settled", binding, settlement: { grades: [], liveResults: undefined } };
@@ -280,12 +291,6 @@ export function McpServersPage(props: {
       },
       clientIdempotencyKey,
     );
-  };
-  const signOut = (binding: McpServerBindingRef, id: McpServerBindingId): void => {
-    sendChange(signInOutcomeKeyOf(id), binding, async () => {
-      await operations.sendSignOut({ ...binding, clientIdempotencyKey: mintKey() });
-      return { kind: "settled", binding, settlement: { grades: [], liveResults: undefined } };
-    });
   };
   // The declaration travels only inside this send: the outcome keeps the binding alone.
   const saveServer = (
@@ -641,8 +646,7 @@ export function McpServersPage(props: {
                 ? IDLE_MCP_MUTATION
                 : (outcomes.get(signInOutcomeKeyOf(selected.serverBindingId)) ?? IDLE_MCP_MUTATION)
             }
-            onSignIn={signIn}
-            onSignOut={signOut}
+            onChangeSignIn={changeSignIn}
             reconnectOutcome={
               selected === undefined
                 ? IDLE_MCP_MUTATION

@@ -245,7 +245,7 @@ async fn read_at_home(
                     superseded_in: Vec::new(),
                     disabled_in: Vec::new(),
                     kept_out_by: Vec::new(),
-                    native_signed_in: None,
+                    account_sign_in: None,
                     display_name: None,
                     plugin_label: None,
                     unreported_text: None,

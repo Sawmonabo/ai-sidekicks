@@ -58,6 +58,7 @@ impl McpInventoryService {
     ) -> Result<McpProviderRows<McpBindingRow>, McpInventoryError> {
         let McpProviderReadAsk {
             is_refresh,
+            sign_in_check,
             probe,
             landing,
             asks_plugin_verdicts,
@@ -98,6 +99,7 @@ impl McpInventoryService {
             attached_roots,
             provider_account_ids,
             is_refresh,
+            sign_in_check: sign_in_check.cloned(),
             asks_plugin_verdicts,
             plugin_checks,
             probe,

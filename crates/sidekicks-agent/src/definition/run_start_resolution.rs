@@ -454,6 +454,7 @@ pub async fn check_agent_tools<'a>(
                 }],
                 provider_account_ids: vec![opening.provider_account_id.clone()],
                 is_refresh: false,
+                sign_in_check: None,
                 asks_plugin_verdicts: false,
                 plugin_checks: Vec::new(),
                 probe: McpProbeScope::None,

@@ -425,7 +425,7 @@ impl McpMutationParts {
     ) -> Result<McpProviderDeclarations, McpRefusal> {
         let read = self
             .inventory
-            .read_declarations(binding.provider())
+            .read_declarations(binding.provider(), None)
             .await
             .map_err(|error| {
                 tracing::warn!(
@@ -604,7 +604,10 @@ impl McpMutationParts {
         self.board.send_config_changed(binding);
         let mut warning = None;
         if operation == McpOperation::Delete
-            && let Err(error) = self.inventory.read_declarations(binding.provider()).await
+            && let Err(error) = self
+                .inventory
+                .read_declarations(binding.provider(), None)
+                .await
         {
             tracing::warn!(
                 error = &error as &(dyn Error + 'static),

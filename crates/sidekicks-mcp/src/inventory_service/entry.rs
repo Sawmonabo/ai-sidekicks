@@ -9,7 +9,7 @@ use sidekicks_contracts::mcp::server::inventory::{
 use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::list::UniqueList;
-use sidekicks_provider::driver::mcp_server::read::McpPluginVerdict;
+use sidekicks_provider::driver::mcp_server::read::{McpNativeSignInState, McpPluginVerdict};
 
 use super::tool::tool_readings;
 use super::{
@@ -36,6 +36,9 @@ impl McpInventoryService {
         } = row;
         let status_reading = self.sources.tracker.reading(key);
         let server_binding_id = key.server_binding_id();
+        let native = declaration.native_sign_in();
+        let observed_sign_in = (sign_in.permitted || sign_in.can_sign_out)
+            .then(|| crate::sign_in::server::observed_sign_in(&declaration));
         let mut config = declaration.config;
         let mut has_secret_args = false;
         if let McpServerConfigView::Stdio { args, .. } = &mut config
@@ -43,9 +46,11 @@ impl McpInventoryService {
         {
             has_secret_args = args.take().is_some();
         }
-        let sign_in_by_provider = declaration.native_signed_in.is_some();
+        let sign_in_by_provider = native.is_some();
         let can_sign_out = sign_in.can_sign_out;
-        let is_signed_in = declaration.native_signed_in.unwrap_or(can_sign_out);
+        let is_signed_in = native.map_or(can_sign_out, |state| {
+            state != McpNativeSignInState::SignedOut
+        });
         let proof_of_possession_required = sign_in.requires_proof;
         let description = declaration.description;
         let display_name = declaration.display_name;
@@ -107,6 +112,7 @@ impl McpInventoryService {
                     organization_managed,
                     is_signed_in,
                     sign_in_by_provider,
+                    observed_sign_in,
                     can_sign_in,
                     can_sign_out,
                     kept_out_by,
@@ -159,6 +165,7 @@ impl McpInventoryService {
                 organization_managed,
                 is_signed_in,
                 sign_in_by_provider,
+                observed_sign_in,
                 can_sign_in,
                 can_sign_out,
                 kept_out_by,

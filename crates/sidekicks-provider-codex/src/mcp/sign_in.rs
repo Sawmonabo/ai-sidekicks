@@ -648,7 +648,7 @@ async fn request_login(
 async fn run_login(
     service: &Arc<CodexService>,
     name: &McpServerName,
-    probe: Option<(PathBuf, Map<String, Value>)>,
+    probe: Option<native::NativeLogin>,
     lifetime: Duration,
     authorization_url: oneshot::Sender<Url>,
 ) -> Result<(), DriverError> {
@@ -656,10 +656,17 @@ async fn run_login(
     let connection = service.open_detached_connection(notices).await?;
     let login = async {
         let thread_id = match probe {
-            Some((folder, config)) => Some(
-                super::machine_probe::start_probe_thread(service, &connection, &folder, config)
-                    .await?,
-            ),
+            Some(native::NativeLogin {
+                folder,
+                config,
+                account,
+            }) => {
+                let thread =
+                    super::machine_probe::start_probe_thread(service, &connection, &folder, config)
+                        .await?;
+                super::policy::check_native_account(service, &account).await?;
+                Some(thread)
+            }
             None => None,
         };
         let (login_id, browser_url) = request_login(

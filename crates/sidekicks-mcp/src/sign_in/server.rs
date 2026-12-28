@@ -19,6 +19,7 @@ use sidekicks_contracts::mcp::server::config::{McpServerAddress, McpServerConfig
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::ProviderDriver;
@@ -27,7 +28,9 @@ use sidekicks_provider::driver::contract::sign_in::{
     McpServerAddressRead, McpServerAddressReading, McpSignInCallback, McpSignInPurpose,
     McpSignInSelection, RedirectAddress,
 };
-use sidekicks_provider::driver::mcp_server::read::{McpServerDeclaration, McpServerSignInSettings};
+use sidekicks_provider::driver::mcp_server::read::{
+    McpNativeSignInState, McpServerDeclaration, McpServerSignInSettings,
+};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::{CurrentProviderAccount, ProviderAccountReader};
 use sidekicks_std::port_registration::PortRegistration;
@@ -57,7 +60,13 @@ pub struct SignInTargetReads {
 }
 
 pub(super) mod authority;
+pub(crate) use authority::observed_sign_in;
 pub use authority::{OwnerClientSecretReads, SignInSource};
+
+pub(super) enum SignInRead<'a> {
+    Command(Option<&'a Sha256Hex>),
+    Review,
+}
 
 /// A sign-in's target as read: the target, the scopes its entry asks for and the account each
 /// provider's flow runs for.
@@ -152,6 +161,7 @@ impl SignInTargetReads {
         &self,
         binding: &McpServerBindingRef,
         client_idempotency_key: ClientUuid,
+        observed: Option<&Sha256Hex>,
     ) -> Result<SignInTargetRead, HandlerError> {
         let unsupported = |reason| {
             HandlerError::Refused(
@@ -172,7 +182,9 @@ impl SignInTargetReads {
         };
         let provider = binding.provider();
         // The inventory lists each account's connectors too, so a connector is looked up here.
-        let (declaration, accounts, mut provider_accounts) = self.find_declaration(binding).await?;
+        let (declaration, accounts, mut provider_accounts) = self
+            .find_declaration(binding, SignInRead::Command(observed))
+            .await?;
         let settings = declaration.sign_in_settings.as_ref();
         // Checked before every other check, the entry's read among them, which reads the owner's
         // secret and may run the administrator's helper.
@@ -195,7 +207,7 @@ impl SignInTargetReads {
             binding: binding.clone(),
             account,
             selected,
-            native: declaration.native_signed_in.is_some(),
+            native: declaration.native_sign_in().is_some(),
             profile: None,
         };
         let settings = declaration.sign_in_settings;
@@ -355,6 +367,7 @@ impl SignInTargetReads {
     pub(super) async fn find_declaration(
         &self,
         binding: &McpServerBindingRef,
+        purpose: SignInRead<'_>,
     ) -> Result<
         (
             McpServerDeclaration,
@@ -363,7 +376,14 @@ impl SignInTargetReads {
         ),
         HandlerError,
     > {
-        let read = self.inventory.read_declarations(binding.provider()).await?;
+        let (check, observed) = match purpose {
+            SignInRead::Command(observed) => (Some(binding), observed),
+            SignInRead::Review => (None, None),
+        };
+        let read = self
+            .inventory
+            .read_declarations(binding.provider(), check)
+            .await?;
         let provider_accounts = self.read_provider_accounts().await?;
         read.unread
             .check_binding(binding, None)
@@ -373,6 +393,11 @@ impl SignInTargetReads {
             .into_iter()
             .find(|declaration| declaration.binding == *binding)
         {
+            authority::check_route(
+                &declaration,
+                provider_accounts.get(binding.provider()),
+                observed,
+            )?;
             // An account without a policy answer cannot authorize a shared sign-in.
             let accounts = readable_accounts(&read.accounts, &read.unread).ok_or_else(|| {
                 HandlerError::Refused(
@@ -465,7 +490,7 @@ impl SignInTargetReads {
                         declarations
                             .declarations
                             .iter()
-                            .filter(|declaration| declaration.native_signed_in.is_none()),
+                            .filter(|declaration| declaration.native_sign_in().is_none()),
                         &declarations.accounts,
                         provider_accounts.get(&provider),
                     ),
@@ -548,7 +573,10 @@ impl SignInTargetReads {
             bindings
                 .iter()
                 .map(|(_, row)| &row.declaration)
-                .filter(|declaration| unread.check_binding(&declaration.binding, None).is_ok()),
+                .filter(|declaration| {
+                    unread.check_binding(&declaration.binding, None).is_ok()
+                        && authority::check_route(declaration, selected.as_ref(), None).is_ok()
+                }),
             &accounts,
             selected.as_ref(),
         );
@@ -557,7 +585,7 @@ impl SignInTargetReads {
         servers.retain(|server| {
             let declaration = server.declaration;
             let binding = &declaration.binding;
-            let native = declaration.native_signed_in;
+            let native = declaration.native_sign_in();
             let reachable = native.is_none()
                 || authority::native_flow(&driver, binding, &accounts, selected.as_ref()).is_ok();
             let permitted = reachable && server.account.is_ok();
@@ -565,7 +593,7 @@ impl SignInTargetReads {
                 McpBindingKey::of(binding),
                 InventorySignIn {
                     permitted,
-                    can_sign_out: native == Some(true) && reachable,
+                    can_sign_out: native == Some(McpNativeSignInState::Revocable) && reachable,
                     requires_proof: false,
                 },
             );
@@ -606,7 +634,7 @@ impl SignInTargetReads {
                 mark.can_sign_out = false;
                 continue;
             }
-            let native = row.declaration.native_signed_in.is_some();
+            let native = row.declaration.native_sign_in().is_some();
             if let (Some(Some(address)), Some(key)) = (address, &key) {
                 let digest = key.digest(address);
                 if signed.borrow().contains(&digest) {

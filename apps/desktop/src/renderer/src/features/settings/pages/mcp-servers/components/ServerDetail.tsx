@@ -12,7 +12,6 @@ import type { Clock } from "#renderer/lib/clock.js";
 import type { RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import type {
   McpRootReadFailure,
-  McpServerBindingId,
   McpServerBindingRef,
   McpServerConfigInput,
   McpServerInventoryEntry,
@@ -69,8 +68,7 @@ export function ServerDetail(props: {
   ) => void;
   /** The outcome of `Sign in to this server`. */
   readonly signInOutcome: McpMutationOutcome;
-  readonly onSignOut: (binding: McpServerBindingRef, id: McpServerBindingId) => void;
-  readonly onSignIn: (binding: McpServerBindingRef, id: McpServerBindingId) => void;
+  readonly onChangeSignIn: (entry: McpServerInventoryEntry) => void;
   /** The outcome of `Reconnect`. */
   readonly reconnectOutcome: McpMutationOutcome;
   readonly onReconnect: (binding: McpServerBindingRef) => void;
@@ -110,8 +108,7 @@ export function ServerDetail(props: {
     projectSwitchOutcomeFor,
     onSetEnabledIn,
     signInOutcome,
-    onSignIn,
-    onSignOut,
+    onChangeSignIn,
     reconnectOutcome,
     onReconnect,
     removalOutcome,
@@ -147,7 +144,6 @@ export function ServerDetail(props: {
   const { enabled } = entry;
   const displayName = entry.displayName ?? entry.serverName;
   const canChangeSignIn = entry.isSignedIn ? entry.canSignOut : entry.canSignIn;
-  const sign = entry.isSignedIn ? onSignOut : onSignIn;
   const isFailed = entry.status === "failed";
   return (
     <section className="meridian-mcp__detail" aria-label="Selected server">
@@ -283,7 +279,7 @@ export function ServerDetail(props: {
             type="button"
             className="meridian-settings-page__action meridian-action-button"
             disabled={signInOutcome.kind === "sending"}
-            onClick={() => sign(binding, entry.serverBindingId)}
+            onClick={() => onChangeSignIn(entry)}
           >
             {entry.isSignedIn
               ? "Sign out of this server"
@@ -305,7 +301,7 @@ export function ServerDetail(props: {
             onTryAgain={
               signInOutcome.kind === "refused" && isSignInUnsupported(signInOutcome.refusal)
                 ? undefined
-                : () => sign(binding, entry.serverBindingId)
+                : () => onChangeSignIn(entry)
             }
           />
         </div>

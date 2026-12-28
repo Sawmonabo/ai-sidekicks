@@ -17,6 +17,7 @@ use crate::place::{PlacedPath, WslPlace};
 use crate::provider::account::record::ProviderAccountId;
 use crate::provider::driver::runtime_binding::RuntimeBindingId;
 use crate::provider::id::ProviderId;
+use crate::release_manifest::Sha256Hex;
 use crate::session::id::SessionId;
 use crate::web_address::WebAddress;
 use crate::wire::id::ClientUuid;
@@ -119,10 +120,18 @@ binding_addressed! {
 impl KeyedRequest for McpServerEnabledUpdateRequest {}
 
 binding_addressed! {
-    /// A keyed command on one binding with nothing else to say: starting the daemon's sign-in.
+    /// Starts a sign-in on one binding.
     pub enum McpServerSignInRequest in every scope {
         /// The press's key; a retry reuses it.
         client_idempotency_key: ClientUuid,
+        /// The displayed sign-in owner. A direct command resolves it on invocation.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Sha256Hex")]
+        observed_sign_in: Option<Sha256Hex>,
     }
 }
 
@@ -162,6 +171,14 @@ binding_addressed! {
     pub enum McpServerSignOutRequest in every scope {
         /// The press's key; a retry reuses it.
         client_idempotency_key: ClientUuid,
+        /// The displayed sign-in owner. A direct command resolves it on invocation.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Sha256Hex")]
+        observed_sign_in: Option<Sha256Hex>,
     }
 }
 

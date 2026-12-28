@@ -270,7 +270,7 @@ impl McpSessionToolServers {
         }
         self.inventory
             .require_port()?
-            .read_declarations(provider)
+            .read_declarations(provider, None)
             .await
             .map_err(McpSessionToolServersError::ProviderUnread)?;
         Ok(())

@@ -55,6 +55,8 @@ pub struct McpServersReadRequest {
     /// Whether the person asked for a refresh, so the driver reads again what it keeps between
     /// reads.
     pub is_refresh: bool,
+    /// Recheck this binding's sign-in policy for a command without starting any server.
+    pub sign_in_check: Option<McpServerBindingRef>,
     /// Whether the driver also asks the provider's own plugin list for its verdict on each plugin
     /// that declares a server, which may start a provider process; a driver whose provider has
     /// no such list ignores it.
@@ -240,13 +242,33 @@ pub struct McpFailedRoot {
     pub cause: Option<McpRootReadFailureCause>,
 }
 
+/// A provider that chooses a sign-in route per account records its selection with the decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpAccountSignIn {
+    /// The selection at the time the provider read this declaration.
+    pub selected: Option<ProviderAccountId>,
+    /// Absent when this account uses the daemon's shared sign-in.
+    pub native: Option<McpNativeSignInState>,
+}
+
+/// A configured credential can be reported as signed in even when logout cannot remove it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpNativeSignInState {
+    /// The provider has no active sign-in.
+    SignedOut,
+    /// The account owns a grant that the provider can remove.
+    Revocable,
+    /// Credentials supplied externally, such as an authorization header.
+    Configured,
+}
+
 /// One server declaration, redacted.
 #[derive(Clone, Debug, PartialEq)]
 pub struct McpServerDeclaration {
     /// The provider's policies keeping this server out of some or all sessions.
     pub kept_out_by: Vec<McpPolicyKeepOut>,
-    /// The provider account's own sign-in. Absent when the daemon owns this flow.
-    pub native_signed_in: Option<bool>,
+    /// The account's route decision, absent for a provider with no account-specific route.
+    pub account_sign_in: Option<McpAccountSignIn>,
     /// The provider's own failure to list the declared server, for this read alone.
     pub unreported_text: Option<String>,
     /// The provider's description of a connector.
@@ -389,6 +411,11 @@ pub struct McpProbeReading {
 }
 
 impl McpServerDeclaration {
+    /// The provider's observed status on its own route. A shared flow uses daemon custody.
+    pub fn native_sign_in(&self) -> Option<McpNativeSignInState> {
+        self.account_sign_in.as_ref()?.native
+    }
+
     /// Whether the entry is a command that a session in a distribution cannot run.
     pub fn names_windows_program(&self) -> bool {
         matches!(&self.config, McpServerConfigView::Stdio {command, args, ..} if
@@ -415,6 +442,9 @@ impl McpServersReadRequest {
                 continue;
             }
             let mut group = self.clone();
+            group.sign_in_check = group
+                .sign_in_check
+                .filter(|binding| binding_distribution(binding) == Some(place));
             group.plugin_checks.retain(|check| {
                 check.root.as_ref().and_then(|root| root.place.as_ref()) == Some(place)
             });
@@ -430,6 +460,10 @@ impl McpServersReadRequest {
             group.attached_roots.push(root);
             groups.push((place, group));
         }
+        self.sign_in_check = self
+            .sign_in_check
+            .take()
+            .filter(|binding| binding_project(binding).is_none_or(|(_, place)| place == preferred));
         self.plugin_checks.retain(|check| {
             check
                 .root

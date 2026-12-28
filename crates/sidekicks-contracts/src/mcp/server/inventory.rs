@@ -16,6 +16,7 @@ use crate::mcp::server::{
 use crate::place::PlacedPath;
 use crate::provider::account::record::ProviderAccountId;
 use crate::provider::driver::runtime_binding::RuntimeBindingId;
+use crate::release_manifest::Sha256Hex;
 use crate::schema::{push_all_of, required_member};
 use crate::session::id::SessionId;
 use crate::wire::instant::WireInstant;
@@ -430,6 +431,14 @@ macro_rules! inventory_entry {
                 can_sign_out: bool,
                 /// Whether the provider runs the sign-in in its own service.
                 sign_in_by_provider: bool,
+                /// Opaque comparison of the binding and sign-in owner, echoed by its actions.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "Sha256Hex")]
+                observed_sign_in: Option<Sha256Hex>,
                 /// Each of the provider's policies that keeps the server out of sessions.
                 kept_out_by: Vec<crate::mcp::server::policy::McpPolicyKeepOut>,
                 /// Where another declaration of this provider takes this one's place, by the
