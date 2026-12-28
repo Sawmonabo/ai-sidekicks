@@ -235,15 +235,15 @@ impl Actions {
         Ok(())
     }
 
-    /// Protect a hosting action from a concurrent session transition.
-    pub(super) async fn change<T>(
+    /// Create the hosting operation only after the session is locked and authorized.
+    pub(super) async fn change<T, F: Future<Output = Result<T, HandlerError>>>(
         &self,
         session: SessionId,
-        operation: impl Future<Output = Result<T, HandlerError>>,
+        operation: impl FnOnce() -> F,
     ) -> Result<T, HandlerError> {
         let _held = self.transition_lock.acquire(session).await;
         self.require_owner(session).await?;
-        operation.await
+        operation().await
     }
 
     async fn records(&self, session: SessionId) -> Result<Vec<PortableLink>, HandlerError> {

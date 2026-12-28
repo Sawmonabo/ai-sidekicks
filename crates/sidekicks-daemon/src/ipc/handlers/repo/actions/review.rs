@@ -73,7 +73,7 @@ pub(super) fn register(
                 async move {
                     tokio::spawn(async move {
                         service
-                            .change(request.session_id, async {
+                            .change(request.session_id, || async {
                                 let checkout = service.checkout(request.session_id).await?;
                                 let selected = links::identify(
                                     &request.request_url,
@@ -119,7 +119,7 @@ pub(super) fn register(
             async move {
                 tokio::spawn(async move {
                     service
-                        .change(request.session_id, recover(&service, &notes, request))
+                        .change(request.session_id, || recover(&service, &notes, request))
                         .await
                 })
                 .await
@@ -136,7 +136,7 @@ pub(super) fn register(
             async move {
                 tokio::spawn(async move {
                     service
-                        .change(request.session_id, submit(&service, &notes, &request))
+                        .change(request.session_id, || submit(&service, &notes, &request))
                         .await
                 })
                 .await

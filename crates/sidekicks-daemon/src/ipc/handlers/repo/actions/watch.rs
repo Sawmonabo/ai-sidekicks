@@ -270,7 +270,12 @@ impl Worker {
     ) -> Result<Option<(SessionId, Lease)>, HandlerError> {
         let Some(observation) = self
             .stop
-            .run_until_cancelled(observe(&self.actions, session, &previous, false))
+            .run_until_cancelled(std::pin::pin!(observe(
+                &self.actions,
+                session,
+                &previous,
+                false
+            )))
             .await
         else {
             return Ok(None);

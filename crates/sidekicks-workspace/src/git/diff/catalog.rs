@@ -18,12 +18,13 @@ use sidekicks_std::utf8_stream::Utf8Check;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _};
 
 use super::capture::Sections;
-pub use super::layout::LayoutIndex;
 use super::working::Unreadable;
 use super::{DiffError, FilePatch, OPTIONS, Patch, Summary, blob};
 use crate::git::process::{
     GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitRunner, GitSpool, GitStorage, background_read,
 };
+
+pub use super::layout::LayoutIndex;
 
 pub(super) const BATCH_SIZE: usize = 256;
 const PATH_BYTES: usize = 4 * FILE_PATH_MAX_LEN;
@@ -46,7 +47,8 @@ pub struct FileStream {
     selected_bytes: usize,
     sections: Sections,
     ended: bool,
-    unreadable: Option<Unreadable>,
+    // Only a working comparison with unreadable files needs three extra lookahead records.
+    unreadable: Option<Box<Unreadable>>,
 }
 
 /// Only the selected comparison keeps the checkout offer. Metadata carries eligibility alone.
@@ -322,7 +324,7 @@ impl FileStream {
     pub(super) fn with_unreadable(mut self, unreadable: Unreadable) -> Self {
         if unreadable.bytes != 0 {
             self.selected_bytes += unreadable.bytes;
-            self.unreadable = Some(unreadable);
+            self.unreadable = Some(Box::new(unreadable));
         }
         self
     }

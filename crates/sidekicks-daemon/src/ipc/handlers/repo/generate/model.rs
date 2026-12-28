@@ -1,6 +1,7 @@
 //! Keep the exact listed model variant for the whole request. Prices only
 //! decide the automatic choice. They never determine how large a prompt the provider takes.
 
+use std::pin::pin;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
@@ -293,13 +294,15 @@ impl Model<'_> {
                 .run_until_cancelled(self.prepare())
                 .await
                 .ok_or(HandlerError::Canceled)??;
+            // Both cancellation and admission can await this same checkout read.
+            // Keep a single copy of its state across the provider setup.
             let check = async {
                 cancel
-                    .run_until_cancelled(self.admit())
+                    .run_until_cancelled(pin!(self.admit()))
                     .await
                     .ok_or(HandlerError::Canceled)?
             };
-            let reply = PassAdmission::run(check, |admission| {
+            let reply = PassAdmission::run(pin!(check), |admission| {
                 self.selection.driver.generate_text(GenerationRequest {
                     target: self.catalog.target.clone(),
                     admission,

@@ -212,15 +212,20 @@ impl Checkout {
             .ok_or(ActionError::Unavailable)?
             .repository_root;
         let place = self.place.as_ref();
-        let (head, remote_default, remotes) = tokio::try_join!(
-            async {
-                Ok::<_, ActionError>(read_current_branch(&self.git, place, &self.root).await?)
-            },
-            async {
-                Ok::<_, ActionError>(read_remote_default_branch(&self.git, place, main).await?)
-            },
-            self.read(&["remote"]),
-        )?;
+        // Both preview and branch context run other reads alongside this three-way join.
+        // Keep the three process futures together outside the enclosing task's frame.
+        let (head, remote_default, remotes) = Box::pin(async {
+            tokio::try_join!(
+                async {
+                    Ok::<_, ActionError>(read_current_branch(&self.git, place, &self.root).await?)
+                },
+                async {
+                    Ok::<_, ActionError>(read_remote_default_branch(&self.git, place, main).await?)
+                },
+                self.read(&["remote"]),
+            )
+        })
+        .await?;
         let head = head.unwrap_or_else(|| "HEAD".into());
         let default = match remote_default {
             Some(default) => default,
