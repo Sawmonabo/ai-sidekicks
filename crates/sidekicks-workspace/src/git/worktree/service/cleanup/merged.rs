@@ -210,8 +210,7 @@ impl Reservation {
     fn incomplete(&self) -> RequestCleanupResult {
         RequestCleanupResult::Incomplete {
             reason: NonEmptyText::new(format!(
-                "Removal incomplete · Some files may be gone. Check {} and save your changes. \
-                 If retrying fails, finish removing the worktree in Git, then retry to confirm.",
+                "Removal incomplete · Files may be missing in {} · Save changes before retrying",
                 self.folder
             ))
             .expect("a nonempty reason"),
@@ -236,7 +235,7 @@ pub async fn recover_retirement(
             // Revocation is local even when the guest still owns a write.
             RequestCleanupResult::Incomplete {
                 reason: NonEmptyText::new(format!(
-                    "Removal unconfirmed · WSL may still be working in {}. Retry when it finishes.",
+                    "Removal unconfirmed · Retry when WSL finishes working in {}",
                     reserved.folder
                 ))
                 .expect("a nonempty reason"),

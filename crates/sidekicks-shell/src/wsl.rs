@@ -43,7 +43,7 @@ pub enum Request {
     Inspect(Option<PathBuf>),
     /// Read only the folder of this distribution's still-registered PTY.
     WorkingFolder(TerminalId),
-    /// End processes in this distribution's folder before it moves.
+    /// Require an idle folder or close matching processes before a move or removal.
     CloseFolder(PathBuf, FolderAction),
     /// Start the user's login shell with the session's environment overrides.
     Open {
@@ -81,7 +81,8 @@ pub(crate) async fn inspect(
     wsl::request(spawner, place, &Request::Inspect(folder)).await
 }
 
-/// Ends descendants inside a canonical distribution folder and returns the shells to close.
+/// Ask a running distribution to check its folder without signaling processes (`RequireIdle`)
+/// or end matching descendants and return the shells for the host to close (`Close`).
 pub(crate) async fn close_folder(
     spawner: &Spawner,
     path: sidekicks_platforms::DistributionPath,

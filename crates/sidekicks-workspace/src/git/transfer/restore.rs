@@ -65,6 +65,12 @@ struct InstallationFiles {
     root: Arc<CopyRoot>,
 }
 
+struct Selection {
+    listing: Vec<u8>,
+    index: objects::Index,
+    paths: BTreeSet<PathBuf>,
+}
+
 // Losing the local receipt does not prove that the final rename never landed.
 // Preserve the mount and remaining evidence if any entry occupies its name.
 fn settle_unpublished_chat(payload: &WorkspacePayload, target: &Path) -> Result<(), TransferError> {
@@ -81,19 +87,6 @@ fn settle_unpublished_chat(payload: &WorkspacePayload, target: &Path) -> Result<
     stage::settle(payload, parent)?;
     held.flush(parent)?;
     require_absent()
-}
-
-fn checked_paths(inventory: &Inventory) -> Result<BTreeSet<FilesystemPath>, TransferError> {
-    let mut seen = BTreeSet::new();
-    for entry in &inventory.files {
-        files::relative(&entry.path)?;
-        if !seen.insert(entry.path.clone())
-            || (inventory.head.is_none() && matches!(entry.content, Content::Deleted))
-        {
-            return Err(TransferError::Invalid);
-        }
-    }
-    Ok(seen)
 }
 
 pub(super) async fn apply(
@@ -126,36 +119,28 @@ pub(super) async fn apply(
         }
     }
     let inventory = files::inventory(payload).await?;
-    if inventory.head.is_none()
-        && (inventory.execution.is_some()
-            || inventory.pack.is_some()
-            || inventory.excluded.is_some()
-            || !inventory.lfs.is_empty())
-    {
-        return Err(TransferError::Invalid);
-    }
-    let (inventory, chat_paths) = if abort {
+    let (inventory, prepared) = if abort {
         (inventory, None)
     } else {
+        let listing = if inventory.head.is_some() {
+            files::read(payload, INDEX).await?
+        } else {
+            Vec::new()
+        };
         let owner = payload.clone();
         let path = match &action {
             Installation::Objects(folder) => folder.clone(),
             _ => target.to_owned(),
         };
         tokio::task::spawn_blocking(move || {
-            journal::preflight(&path, &inventory, &owner, chat)?;
-            // A malformed chat cannot provide a valid listing for undo. Reject
-            // it before even the unpublished repository is created.
-            let paths = chat.then(|| checked_paths(&inventory)).transpose()?;
-            Ok::<_, TransferError>((inventory, paths))
+            let selection = journal::preflight(&path, &inventory, listing, &owner, chat)?;
+            Ok::<_, TransferError>((inventory, Some(selection)))
         })
         .await??
     };
     if matches!(action, Installation::Objects(_)) {
-        if let Some(id) = &inventory.pack {
-            objects::import(git, target, payload, id).await?;
-        }
-        return verify_objects(git, target, payload, &inventory).await;
+        let Selection { index, .. } = prepared.ok_or(TransferError::Invalid)?;
+        return install_objects(git, target, payload, &inventory, &index).await;
     }
     let registered = match (&action, &inventory.head) {
         (Installation::Checkout(registered), Some(head)) => Some((registered.as_ref(), head)),
@@ -201,49 +186,42 @@ pub(super) async fn apply(
         return Ok(());
     };
     copy::recover(git, &installation, registered.map(|(owner, _)| owner)).await?;
-    let listing = if checkout {
-        files::read(&installation.payload, INDEX).await?
-    } else {
-        Vec::new()
-    };
-    let mut index = objects::parse_index(&listing)?;
-    let mut by_object: BTreeMap<GitObjectId, Vec<WorkingFile>> = BTreeMap::new();
-    let mut literal = Vec::new();
-    let seen = match chat_paths {
-        Some(paths) => paths,
-        None => checked_paths(&inventory)?,
-    };
-    for entry in inventory.files {
-        if let Some(Some((object, _))) = index.remove(&entry.path) {
-            by_object.entry(object).or_default().push(entry);
-        } else if checkout && matches!(entry.content, Content::Deleted) {
-            return Err(TransferError::Invalid);
-        } else {
-            literal.push(entry);
-        }
-    }
-    if !index.is_empty()
-        || installation
-            .receipt
-            .files
-            .keys()
-            .any(|path| !seen.contains(path))
-    {
-        return Err(TransferError::Invalid);
-    }
-    if abort {
-        let mut entries = literal;
-        entries.extend(by_object.into_values().flatten());
+    let Some(Selection {
+        listing,
+        mut index,
+        paths,
+    }) = prepared
+    else {
+        // A rejected selection cannot block release. Only entries in the recovered
+        // local receipt need matching inventory evidence for removal.
+        let entries = inventory.files;
         let (mut installation, entries) = tokio::task::spawn_blocking(move || {
             installation.check_undo(&entries)?;
             Ok::<_, TransferError>((installation, entries))
         })
         .await??;
         if let Some((owner, head)) = registered {
-            installation.index(git, owner, head, &listing, true).await?;
+            installation.index(git, owner, head, None).await?;
         }
         return tokio::task::spawn_blocking(move || installation.undo(own_folder, &entries))
             .await?;
+    };
+    if installation
+        .receipt
+        .files
+        .keys()
+        .any(|path| !paths.contains(Path::new(path.as_str())))
+    {
+        return Err(TransferError::Invalid);
+    }
+    let mut by_object: BTreeMap<GitObjectId, Vec<WorkingFile>> = BTreeMap::new();
+    let mut literal = Vec::new();
+    for entry in inventory.files {
+        if let Some(Some((object, _))) = index.remove(&entry.path) {
+            by_object.entry(object).or_default().push(entry);
+        } else {
+            literal.push(entry);
+        }
     }
     let tree = installation.target.clone();
     let mut images =
@@ -301,9 +279,7 @@ pub(super) async fn apply(
         source.verify_bound(git, None).await?;
     }
     if let Some((owner, head)) = registered {
-        installation
-            .index(git, owner, head, &listing, false)
-            .await?;
+        installation.index(git, owner, head, Some(&listing)).await?;
     }
     Ok(())
 }
@@ -371,13 +347,17 @@ fn write_record(
     Ok(file_facts_of(snapshot.file())?)
 }
 
-async fn verify_objects(
+async fn install_objects(
     git: &GitRunner,
     target: &Path,
     payload: &WorkspacePayload,
     inventory: &Inventory,
+    index: &objects::Index,
 ) -> Result<(), TransferError> {
     let head = inventory.head.as_ref().ok_or(TransferError::Invalid)?;
+    if let Some(id) = &inventory.pack {
+        objects::import(git, target, payload, id).await?;
+    }
     git.run(
         None,
         objects::command(
@@ -387,8 +367,7 @@ async fn verify_objects(
     )
     .await?;
     payload.check()?;
-    let listing = files::read(payload, INDEX).await?;
-    let mut blobs = objects::blobs(git, target, &objects::parse_index(&listing)?).await?;
+    let mut blobs = objects::blobs(git, target, index).await?;
     blobs.lfs.extend(
         objects::history_lfs(
             git,
@@ -537,8 +516,7 @@ impl InstallationFiles {
         git: &GitRunner,
         owner: &RegisteredWorktree,
         head: &GitObjectId,
-        listing: &[u8],
-        abort: bool,
+        listing: Option<&[u8]>,
     ) -> Result<(), TransferError> {
         if destination_head(git, None, &self.target).await? != *head {
             return Err(TransferError::Conflict);
@@ -566,8 +544,13 @@ impl InstallationFiles {
         }
         // A retry can find either name of a retiring index, or neither after
         // unlink. Keep the prepared receipt identical to the durable checkpoint.
-        if abort && let Some((facts, digest)) = &self.receipt.index {
-            if current.is_some() && objects::index(git, &self.target).await? != listing {
+        if listing.is_none()
+            && let Some((facts, digest)) = &self.receipt.index
+        {
+            if current.is_some()
+                && objects::index(git, &self.target).await?
+                    != files::read(&self.payload, INDEX).await?
+            {
                 return Err(TransferError::Conflict);
             }
             owner.require_record(&record).await?;
@@ -579,10 +562,10 @@ impl InstallationFiles {
         if current != self.receipt.index.as_ref().map(|(facts, _)| *facts) {
             return Err(TransferError::Conflict);
         }
+        let Some(listing) = listing else {
+            return Ok(());
+        };
         if current.is_none() {
-            if abort {
-                return Ok(());
-            }
             // Build in private operation storage. Nothing inside the Git record can
             // be mistaken for a completed index until the atomic publication.
             let scratch =
@@ -811,20 +794,27 @@ impl InstallationFiles {
     }
 
     fn check_undo(&self, entries: &[WorkingFile]) -> Result<(), TransferError> {
+        let mut checked = BTreeSet::new();
         for entry in entries {
             let Some(facts) = self.receipt.files.get(&entry.path) else {
                 continue;
+            };
+            if !checked.insert(&entry.path) {
+                return Err(TransferError::Invalid);
+            }
+            let Content::File { digest, .. } = &entry.content else {
+                return Err(TransferError::Invalid);
             };
             let relative = files::relative(&entry.path)?;
             let Some((file, current)) = files::open(&self.target, relative)? else {
                 continue;
             };
-            let Content::File { digest, .. } = &entry.content else {
-                return Err(TransferError::Invalid);
-            };
             if current != *facts || files::digest(file, current)? != *digest {
                 return Err(TransferError::Conflict);
             }
+        }
+        if checked.len() != self.receipt.files.len() {
+            return Err(TransferError::Invalid);
         }
         for (path, identity) in &self.receipt.directories {
             if let Some(held) = self.root.folder_if_present(path)? {

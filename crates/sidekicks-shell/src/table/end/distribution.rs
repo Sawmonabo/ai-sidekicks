@@ -65,7 +65,8 @@ pub fn shell_process_ids(ids: &[TerminalId]) -> Vec<u32> {
         .collect()
 }
 
-/// Ends the distribution's descendants working in the folder and identifies live shells inside it.
+/// `RequireIdle` refuses a busy or uncertain folder without signaling processes.
+/// `Close` ends matching descendants and returns the live shells for the host to close.
 pub(crate) async fn close_folder(
     folder: &Path,
     action: FolderAction,

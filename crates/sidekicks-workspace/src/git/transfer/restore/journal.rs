@@ -13,9 +13,10 @@ use sidekicks_platforms::{FileFacts, HeldFolder, create_new_file, file_facts_of,
 use sidekicks_std::file::clone_or_copy::CopyRoot;
 
 use super::{
-    Content, GIT_OUTPUT_MAX_BYTES, InstallationFiles, Inventory, TransferError, WorkspacePayload,
+    Content, GIT_OUTPUT_MAX_BYTES, INDEX, InstallationFiles, Inventory, Selection, TransferError,
+    WorkspacePayload,
     copy::FileIdentity,
-    files,
+    files, objects,
     stage::{self, StagedFolder},
 };
 
@@ -24,19 +25,30 @@ const LOG: &str = "workspace-progress";
 // The template-free repository has at most 128 short relative names.
 pub(super) const CHAT_LIMIT: usize = 128 * 2048;
 
-/// Reserve the larger of a checkpoint entry and its journal line, including
-/// escaped names. Count shared parent paths once. An oversized selection must
-/// be refused before publishing even the first file or creating a chat.
+/// Check the entire selection before importing objects or publishing a folder.
+/// Reserve the larger of a checkpoint entry and its journal line, counting shared parents once.
 pub(super) fn preflight(
     target: &Path,
     inventory: &Inventory,
+    listing: Vec<u8>,
     payload: &WorkspacePayload,
     chat: bool,
-) -> Result<(), TransferError> {
+) -> Result<Selection, TransferError> {
     // Includes map separators, a full-width serialized FileFacts or directory
     // and parent generations (including 32-byte handles), and framing.
     const FILE: usize = 288;
     const DIRECTORY: usize = 832;
+
+    if inventory.head.is_none()
+        && (inventory.execution.is_some()
+            || inventory.pack.is_some()
+            || inventory.excluded.is_some()
+            || !inventory.lfs.is_empty()
+            || files::open(payload.path(), Path::new(INDEX))?.is_some())
+    {
+        return Err(TransferError::Invalid);
+    }
+    let index = objects::parse_index(&listing)?;
     // Two absolute names, the stage suffix, root, inventory and index proofs.
     let stage = serde_json::to_vec(target)?.len() + 64;
     let mut used = 4096 + 2 * stage + if chat { CHAT_LIMIT } else { 0 };
@@ -59,19 +71,47 @@ pub(super) fn preflight(
         }
         Ok(())
     };
+    let mut paths = BTreeSet::new();
     for entry in &inventory.files {
         super::super::payload::canceled(&payload.cancel)?;
+        let path = files::relative(&entry.path)?;
+        if !paths.insert(path.to_owned()) {
+            return Err(TransferError::Invalid);
+        }
         if let Content::File { permissions, .. } = &entry.content {
             if *permissions > 0o777 || *permissions & 0o400 == 0 {
                 return Err(TransferError::Invalid);
             }
-            reserve(files::relative(&entry.path)?, true)?;
+            reserve(path, true)?;
+        } else if !index.contains_key(&entry.path) {
+            // Only an indexed path can represent a working-tree deletion.
+            return Err(TransferError::Invalid);
         }
     }
     if let Some(path) = &inventory.execution {
-        reserve(files::relative(path)?, false)?;
+        let directory = files::relative(path)?;
+        reserve(directory, false)?;
+        if directory.ancestors().any(|parent| paths.contains(parent)) {
+            return Err(TransferError::Invalid);
+        }
     }
-    Ok(())
+    // In component order a parent file immediately precedes its first descendant.
+    // Neither a staged path nor a working file can also serve as a directory.
+    if index
+        .keys()
+        .any(|path| !paths.contains(Path::new(path.as_str())))
+        || paths
+            .iter()
+            .zip(paths.iter().skip(1))
+            .any(|(path, next)| next.starts_with(path))
+    {
+        return Err(TransferError::Invalid);
+    }
+    Ok(Selection {
+        listing,
+        index,
+        paths,
+    })
 }
 
 #[derive(Serialize, Deserialize)]
