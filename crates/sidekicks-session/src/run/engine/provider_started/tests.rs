@@ -172,7 +172,7 @@ async fn a_refused_continue_on_its_providers_turn_interrupts_the_turn_and_lets_i
         &database,
         log.service,
         home.path(),
-        registry_of_first_provider(Arc::new(driver)),
+        Arc::new(registry_of_first_provider(Arc::new(driver))),
         vec![Arc::new(RefusingGate)],
     );
     let session_postures = Arc::new(TestSessionPostures::default());

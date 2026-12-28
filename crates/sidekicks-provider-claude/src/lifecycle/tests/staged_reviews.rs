@@ -73,7 +73,7 @@ async fn the_stop_waits_out_a_staged_review_mid_turn_and_its_spend_is_recorded()
             Some(opus_spend(&[(1_000, 500)], None)),
         ));
     let run_id = new_run_id();
-    let mut params = start_params(session_id, run_id);
+    let mut params = start_params(&fixture, session_id, run_id);
     params.opening.item = RunOpeningItem::Review {
         target: SessionReviewTarget::Staged,
     };

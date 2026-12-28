@@ -11,12 +11,12 @@ use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::contract::params_and_results::{
     RunOpening, RunOpeningItem, StartRunParams,
 };
-use sidekicks_provider::driver::test_registry::new_agent_id;
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_provider::port::permission_ask::{McpToolAsk, ProviderAskAction};
 use sidekicks_provider::port::session_rules::{SessionRuleCheck, SessionRulePort};
 
 use crate::session::scripted::binding_id;
+use crate::session::scripted::driver::ScriptedDriver;
 
 mod account_switch;
 mod bring_up;
@@ -59,13 +59,21 @@ impl SessionRulePort for RecordedRule {
     }
 }
 
-fn start_params(session_id: SessionId, run_id: RunId) -> StartRunParams {
+// Each turn belongs to the agent that opened this session, even across a relaunch.
+fn start_params(fixture: &ScriptedDriver, session_id: SessionId, run_id: RunId) -> StartRunParams {
+    let live = fixture
+        .driver
+        .composed_parts()
+        .expect("composed")
+        .slots()
+        .live_session(session_id)
+        .expect("the session is live");
     StartRunParams {
         run_id,
         opening: RunOpening {
             session_id,
             binding_id: binding_id("lead"),
-            agent_id: new_agent_id(),
+            agent_id: live.agent_id,
             message_id: QueueItemId::new(&mint_uuid_v7().to_string())
                 .expect("a minted UUID is an item id"),
             item: RunOpeningItem::Message {

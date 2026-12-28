@@ -111,6 +111,8 @@ impl Fixture {
         }
         .register_on(&switching.dependencies.provider_accounts);
         let home_lock = Arc::new(AccountHomeLock::default());
+        let lock_port = &switching.dependencies.account_home_lock;
+        assert!(lock_port.register(Arc::clone(&home_lock)).is_ok());
         let legs = CodexAccountLegs::new(
             CodexServiceRegistry::holding_service_on(
                 &home.service,
@@ -121,7 +123,7 @@ impl Fixture {
             CodexRateLimitFiling::new(Arc::new(PortRegistration::new("usage"))),
             Arc::new(PortRegistration::new("provider account registry")),
             Arc::new(NothingServed),
-            registered_lock(&home_lock),
+            Arc::clone(lock_port),
         );
         Self {
             switching,
@@ -279,14 +281,6 @@ async fn a_dead_renewal_is_refused_and_its_retry_refused_with_no_second_read() {
     assert_eq!(after.credential_generation, before.credential_generation);
     assert_eq!(after.health, before.health);
     assert_logs_hold_no_token(&logs, &[refused.as_str()]);
-}
-
-fn registered_lock(
-    home_lock: &Arc<AccountHomeLock>,
-) -> Arc<PortRegistration<Arc<AccountHomeLock>>> {
-    let port = Arc::new(PortRegistration::new("account home lock"));
-    assert!(port.register(Arc::clone(home_lock)).is_ok());
-    port
 }
 
 async fn answer_login(scripted: &mut ScriptedCodexService) {

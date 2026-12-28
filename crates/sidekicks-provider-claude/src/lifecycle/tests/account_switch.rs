@@ -76,14 +76,6 @@ impl SwitchFixture {
         }
     }
 
-    async fn start_turn(&self) {
-        self.fixture
-            .driver
-            .start_run(start_params(self.session_id, new_run_id()))
-            .await
-            .expect("the run starts");
-    }
-
     async fn switch(&self) -> SessionAccountMove {
         self.switch_to(&self.to).await.expect("the move lands")
     }
@@ -157,13 +149,19 @@ fn environment_value<'a>(environment: &'a [(String, String)], name: &str) -> Opt
 #[tokio::test(start_paused = true)]
 async fn a_login_refusal_after_the_move_hands_the_previous_account_back() {
     let switch = SwitchFixture::new(None).await;
+    let turn = start_params(&switch.fixture, switch.session_id, new_run_id());
     let moved_channel = Arc::new(ScriptedChannel::default());
     switch
         .fixture
         .starts
         .script_session(Arc::clone(&moved_channel));
     let (moved, relaunched) = tokio::join!(switch.switch(), switch.fixture.next_start());
-    switch.start_turn().await;
+    switch
+        .fixture
+        .driver
+        .start_run(turn)
+        .await
+        .expect("the run starts");
     switch
         .fixture
         .starts

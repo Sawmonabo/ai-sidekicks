@@ -70,7 +70,7 @@ async fn a_reported_sandboxed_level_fails_closed_and_tells_only_where_the_sandbo
             .expect("the test run is admitted");
         StartRunParams {
             delivery: Some(RunDelivery::new(Arc::clone(authority))),
-            ..super::start_params(session_id, run_id)
+            ..super::start_params(&fixture, session_id, run_id)
         }
     };
     let plain_sandbox = compose_execution_posture(PermissionLevel::Sandboxed, None);

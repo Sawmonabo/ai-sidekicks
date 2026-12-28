@@ -21,6 +21,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::test_registry::NothingServed;
+use sidekicks_session::checkpoints::schema::schema_parts as checkpoint_schema_parts;
 use sidekicks_session::questions::schema::schema_parts;
 use sidekicks_session::queue_store::test_items::{test_queue_item, words};
 use sidekicks_session::queue_store::{
@@ -239,7 +240,7 @@ async fn a_read_over_a_damaged_log_reads_only_its_readable_changes() {
 }
 
 async fn fixture() -> Fixture {
-    let database = TestDatabase::new(schema_parts());
+    let database = TestDatabase::new(schema_parts().with_parts(checkpoint_schema_parts()));
     let log = open_log(&database, None).await;
     let session_id = test_session_id();
     insert_session_row(&database.reader(), session_id.text().as_str(), None, None);

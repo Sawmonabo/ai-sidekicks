@@ -95,14 +95,14 @@ impl ProviderSessions {
         let writer = driver.conversation_writer(session_id, leg, read).await;
         if writer != ConversationWriter::Available
             || leg.resume_handle.is_none()
-            || !matches!(
-                driver.session_process_state(&session_id),
-                SessionProcessState::Down | SessionProcessState::StoppedAfterCrashLoop
-            )
             || driver
                 .conversation_reader()
                 .and_then(|reader| reader.returned_history())
                 .is_none()
+            || !matches!(
+                driver.session_process_state(&session_id),
+                SessionProcessState::Down | SessionProcessState::StoppedAfterCrashLoop
+            )
         {
             return Ok(writer);
         }

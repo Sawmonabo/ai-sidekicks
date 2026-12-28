@@ -115,6 +115,7 @@ struct MethodInputs {
     _database: TestDatabase,
     _log: TestLog,
     data_folder: TempDir,
+    _home: TempDir,
     accounts: Arc<ProviderAccountRegistry>,
     _keychain_folder: TempDir,
     keychain: Arc<CountingKeychain>,
@@ -459,7 +460,10 @@ impl MethodInputs {
     async fn new(wake_helper: Arc<ScriptedWakeHelper>) -> Self {
         let database = TestDatabase::new(schema_parts());
         let log = open_log(&database, None).await;
-        let data_folder = tempfile::tempdir().expect("the test makes a data folder");
+        // Opening the settings watch writes defaults under the home. Keep the registry's
+        // data folder separate so every entry there counts toward a mint.
+        let home = tempfile::tempdir().expect("the test makes a home");
+        let data_folder = tempfile::tempdir_in(home.path()).expect("the test makes a data folder");
         let reads = Arc::new(DatabaseReadPool::new(
             database.path(),
             READ_STATEMENT_CAPACITY,
@@ -489,7 +493,7 @@ impl MethodInputs {
         let wake_helper = wake_helper as Arc<dyn MachineWakeHelper>;
         let publisher = Arc::new(ProviderAccountNotifications::new());
         let settings_file = Arc::new(MachineSettingsFile::new(machine_settings_file_path(
-            data_folder.path(),
+            home.path(),
         )));
         let observer = Arc::new(ProviderAccountObserver::new(ProviderAccountObserverDeps {
             settings: settings_file
@@ -594,6 +598,7 @@ impl MethodInputs {
             _database: database,
             _log: log,
             data_folder,
+            _home: home,
             accounts,
             _keychain_folder: keychain_folder,
             keychain: provider_tokens,

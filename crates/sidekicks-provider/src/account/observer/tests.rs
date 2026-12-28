@@ -488,12 +488,10 @@ async fn a_dictation_read_joins_the_five_minute_read_in_flight() {
     assert_eq!(fixture.legs.most_at_once.load(Ordering::SeqCst), 1);
 }
 
-// Each read with figures records its windows as the account's whole set and writes each identity
-// column and the renewal time from what that read reported, an absent one keeping the stored
-// value. Killed by the set not recorded or recorded as a push (the sink refuses a push), and by
-// an absent member written as NULL over the one an earlier read reported.
+// Both reads record the whole set. The second reports a plan but no email, so the first
+// read's email and organization stay together and its renewal time is preserved.
 #[tokio::test]
-async fn a_read_s_figures_record_the_whole_set_and_each_reported_identity_column() {
+async fn a_read_records_the_whole_set_and_keeps_the_login_together() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
     let refreshed_at =
@@ -562,7 +560,7 @@ async fn a_read_s_figures_record_the_whole_set_and_each_reported_identity_column
         [
             Some("the reported email".to_owned()),
             Some("max".to_owned()),
-            Some("org-2".to_owned()),
+            Some("org-1".to_owned()),
             None,
             Some(refreshed_at.as_str().to_owned()),
         ]

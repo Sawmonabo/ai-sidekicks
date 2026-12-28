@@ -130,7 +130,7 @@ async fn a_close_ends_the_run_in_flight_through_the_engines_close() {
         .await
         .expect("the session opens");
     fixture.next_start().await;
-    let mut params = start_params(session_id, run_id);
+    let mut params = start_params(&fixture, session_id, run_id);
     params.effort = Some(RequestedEffort::Level(test_token("xhigh")));
     channel.answer(
         "get_settings",
@@ -188,7 +188,7 @@ async fn the_frames_read_before_the_close_ended_the_process_end_their_run_as_int
         .expect("the session opens");
     let start = fixture.next_start().await;
     driver
-        .start_run(start_params(session_id, run_id))
+        .start_run(start_params(&fixture, session_id, run_id))
         .await
         .expect("the run starts");
     // The start's settings reading posts off the session's task first; the hold is for the first

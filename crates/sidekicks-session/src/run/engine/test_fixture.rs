@@ -73,7 +73,10 @@ pub fn test_engine_with(
     plan_holds: Arc<dyn PlanHolds>,
     setup_gates: Vec<Arc<dyn RunSetupGate>>,
 ) -> Arc<RunEngine> {
-    let providers = ProviderRegistry::register_from(&[], &test_driver_services());
+    let providers = Arc::new(ProviderRegistry::register_from(
+        &[],
+        &test_driver_services(),
+    ));
     build_test_engine(
         database,
         event_log,
@@ -90,7 +93,7 @@ pub fn test_engine_on(
     database: &TestDatabase,
     event_log: Arc<EventLogService>,
     home: &Path,
-    providers: ProviderRegistry,
+    providers: Arc<ProviderRegistry>,
     setup_gates: Vec<Arc<dyn RunSetupGate>>,
 ) -> Arc<RunEngine> {
     build_test_engine(
@@ -110,7 +113,7 @@ fn build_test_engine(
     home: &Path,
     plan_holds: Arc<dyn PlanHolds>,
     setup_gates: Vec<Arc<dyn RunSetupGate>>,
-    providers: ProviderRegistry,
+    providers: Arc<ProviderRegistry>,
 ) -> Arc<RunEngine> {
     let deps = RunEngineDeps {
         pool: Arc::new(DatabaseReadPool::new(
@@ -123,7 +126,7 @@ fn build_test_engine(
             home,
             home.join("session-token"),
         )),
-        providers: Arc::new(providers),
+        providers,
         plan_holds,
         held_choice_answers: Arc::new(HeldChoiceAnswers::default()),
         live_settings: tokio::sync::watch::channel(MachineSettings::default()).1,

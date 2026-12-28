@@ -19,7 +19,9 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::account::sign_in::{AccountsInFlight, InFlightGuard};
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
+use sidekicks_provider::driver::contract::params_and_results::{
+    ObservedBinding, SessionProcessState,
+};
 use sidekicks_provider::driver::idle_sleep::SessionSleepState;
 use sidekicks_provider::driver::registry::test_token;
 use sidekicks_provider::driver::session_control::ProviderSessionHandle;
@@ -179,6 +181,13 @@ async fn a_resume_or_a_restart_records_its_binding_under_its_own_hold(
 async fn a_process_whose_binding_row_fails_is_closed(#[case] is_create: bool) {
     let opening = Opening::new(Box::new(|_| {}), Box::new(|| {}), |driver, watch| {
         let (handed_ids, store) = (Arc::clone(&watch.handed_ids), Arc::clone(&watch.store));
+        if is_create {
+            driver
+                .expect_observed_binding_for()
+                .withf(|_, model| model == "test-model")
+                .times(1)
+                .returning(|_, _| ObservedBinding::default());
+        }
         driver.expect_create_session().returning(move |_params| {
             let binding_id = lock(&handed_ids)
                 .last()

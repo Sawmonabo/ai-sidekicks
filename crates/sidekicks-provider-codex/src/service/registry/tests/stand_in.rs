@@ -14,10 +14,11 @@ use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 
-use crate::service::home::{CodexHomeKind, CodexServiceHome};
+use crate::service::home::{CodexHomeKind, CodexServiceHome, PersonalHome};
 use crate::service::record::LastingServiceRecordFile;
 use crate::service::registry::OneHome;
 use crate::service::registry::{CodexServiceRegistry, home_socket_path};
+use crate::service::supervisor::events::CodexServiceEvents;
 use crate::service::supervisor::test_service::{
     APP_SERVER_STAND_IN, CODEX_HOME_NAME, CodexServiceScript, ExitsHeard, LAUNCH_ARGUMENTS_FILE,
     ProgramPerHome, StandInLaunch, TestCodexProgram, UnheardEvents,
@@ -108,8 +109,9 @@ pub(super) fn services_on(
 ) -> StandInServices {
     let (heard, _exits, recoveries) = ExitsHeard::new();
     let script = write_codex_service_script(folder.path(), APP_SERVER_STAND_IN, None);
-    let dependencies = test_codex_service_dependencies(
+    let dependencies = stand_in_dependencies(
         folder.path(),
+        &home,
         program(TestCodexProgram {
             program: script.path().to_owned(),
             environment: vec![(
@@ -118,7 +120,6 @@ pub(super) fn services_on(
             )],
         }),
         Arc::new(heard),
-        Arc::new(UnrecordedChildren),
     );
     StandInServices {
         home,
@@ -129,16 +130,31 @@ pub(super) fn services_on(
     }
 }
 
+// OneHome resolves personal reads to the service's own folder on both sides of a restart.
+fn stand_in_dependencies(
+    folder: &Path,
+    home: &CodexServiceHome,
+    program: Arc<dyn CodexProgramResolver>,
+    events: Arc<dyn CodexServiceEvents>,
+) -> Arc<CodexServiceDependencies> {
+    let mut dependencies =
+        test_codex_service_dependencies(folder, program, events, Arc::new(UnrecordedChildren));
+    Arc::get_mut(&mut dependencies)
+        .expect("the daemon has not shared its dependencies yet")
+        .personal_home = PersonalHome::Selected(home.codex_home.clone());
+    dependencies
+}
+
 /// A registry of another daemon on the same folders and program, with drains of its own, so its
 /// shutdown calls off none of the test's daemon's.
 pub(super) fn another_daemon(services: &StandInServices) -> CodexServiceRegistry {
     CodexServiceRegistry::new(
         Arc::new(OneHome(services.home.clone())),
-        test_codex_service_dependencies(
+        stand_in_dependencies(
             services.folder.path(),
+            &services.home,
             Arc::clone(&services.dependencies.program),
             Arc::new(UnheardEvents),
-            Arc::new(UnrecordedChildren),
         ),
     )
 }

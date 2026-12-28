@@ -44,7 +44,12 @@ async fn a_cancel_ends_the_flow_where_its_stop_fails() {
     let _running = tokio::spawn(flow.run());
 
     let input = ClaudeSignInInput { inputs };
-    let canceled = input.cancel().await;
+    // Skip the refused stop's grace, then give the OS real time to report the killed
+    // child's exit before the flow's final wait expires.
+    let (canceled, ()) = tokio::join!(input.cancel(), async {
+        tokio::time::sleep(STOP_GRACE).await;
+        tokio::time::resume();
+    });
 
     assert_eq!(
         canceled.expect("the cancel is answered once the flow ended"),

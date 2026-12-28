@@ -235,6 +235,7 @@ async fn an_api_key_accounts_service_is_handed_its_key_at_each_start() {
     assert_eq!(
         methods,
         [
+            "config/read",
             "environment/add",
             "account/login/start",
             "thread/loaded/list",
@@ -244,8 +245,8 @@ async fn an_api_key_accounts_service_is_handed_its_key_at_each_start() {
         "each start hands the key after the relay's environment"
     );
     let login = json!({"type": "apiKey", "apiKey": TEST_KEY});
-    assert_eq!(handed[1]["params"], login);
-    assert_eq!(handed[4]["params"], login);
+    assert_eq!(handed[2]["params"], login);
+    assert_eq!(handed[5]["params"], login);
     assert!(!codex_home.join("auth.json").exists());
 }
 

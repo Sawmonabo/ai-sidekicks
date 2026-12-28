@@ -75,7 +75,7 @@ use sidekicks_session::queue_store::test_items::{insert_item, words};
 use sidekicks_session::queue_store::{
     QueueItemBody, QueueItemReader, QueueItemRecord, RecordedQueueItemState,
 };
-use sidekicks_session::run::engine::test_fixture::{insert_run, stored_run_state, test_engine};
+use sidekicks_session::run::engine::test_fixture::{insert_run, stored_run_state, test_engine_on};
 use sidekicks_session::run::pause::RunPauseControl;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::pause_point::PausePoint;
@@ -516,7 +516,6 @@ fn queue_over(
         database.path(),
         READ_STATEMENT_CAPACITY,
     ));
-    let engine = test_engine(database, Arc::clone(&log.service), home.path());
     let providers = Arc::new(registry_of_first_provider(Arc::new(driver)));
     register_test_pack(
         &providers.session_packs,
@@ -535,6 +534,13 @@ fn queue_over(
         },
     );
     record_first_provider_capabilities(&providers, &[DriverCapabilityFlag::Resume]);
+    let engine = test_engine_on(
+        database,
+        Arc::clone(&log.service),
+        home.path(),
+        Arc::clone(&providers),
+        Vec::new(),
+    );
     let provider_sessions = test_provider_sessions(
         home.path(),
         Arc::clone(&pool),
