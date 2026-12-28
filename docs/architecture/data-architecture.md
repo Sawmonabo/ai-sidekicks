@@ -80,7 +80,7 @@ A user updates each device and each machine on its own schedule, and a self-host
 Key properties the rest of the architecture depends on:
 
 - **Wire version** is an envelope-level `EventEnvelope.version` field using semver string `"MAJOR.MINOR"`. Producer writes its own outgoing version at emit time.
-- **The app and the service agree a version range at the handshake.** Each app accepts its own service version and the previous one; outside that range the console is read-only and names the side that is behind. A session carries no version floor of its own.
+- **Separate clients negotiate a protocol.** Each side offers its current protocol and the previous one when available. Without a common version the remote console is read-only and names the side that is behind. The local desktop requires its exact bundled service release. A session carries no version floor of its own.
 - **Audit log is never rewritten.** Receivers encountering unknown event types persist the original bytes as **version stubs**, each retaining all its fields verbatim. A receiver that upgrades re-reads a stub's kept bytes with its own schema; nothing converts one version's shape to another's, and committed rows are never rewritten. Stubs also keep a newer service's events after the service is rolled back.
 - **MINOR bumps are additive-only.** New optional fields, new event types, new enum values. Any semantic or structural break requires a MAJOR bump.
 - **Version stubs are never compacted.** A stub keeps its bytes until its session is deleted, so a post-upgrade rebuild is lossless.

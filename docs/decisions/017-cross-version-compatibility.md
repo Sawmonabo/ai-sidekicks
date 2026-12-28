@@ -11,7 +11,7 @@
 
 ## Context
 
-AI Sidekicks is a distributed product. One user runs the background service on their own machines and drives it from their own devices through their own relay ([ADR-019: V1 Deployment Model and OSS License](./019-v1-deployment-model-and-oss-license.md)); the service writes `EventEnvelope` records to its local audit log (SQLite) and serves them to every client. The app and the service are updated separately, and a phone app takes each linked machine's console from that machine, staged for its next start, so **mixed versions are the normal case, not an edge case**.
+AI Sidekicks is a distributed product. One user runs the background service on their own machines and drives it from their own devices through their own relay ([ADR-019: V1 Deployment Model and OSS License](./019-v1-deployment-model-and-oss-license.md)); the service writes `EventEnvelope` records to its local audit log (SQLite) and serves them to every client. Each desktop updates with its bundled service. Separate clients can update independently. A phone stages each linked machine's console for its next start.
 
 The wire format the service writes and its clients read is the `EventEnvelope`, defined in [Spec-005: Session Event Taxonomy and Audit Log](../specs/005-session-event-taxonomy-and-audit-log.md). [Spec-005 §Interfaces And Contracts](../specs/005-session-event-taxonomy-and-audit-log.md#interfaces-and-contracts) declares `EventEnvelope` must be versioned and lists `version` as an envelope-level field. This record sets the **semantics** of that field — who sets it, who validates it, what happens on mismatch, and how event-type evolution interacts with it — which [Spec-005 §EventEnvelope Version Semantics](../specs/005-session-event-taxonomy-and-audit-log.md#eventenvelope-version-semantics) carries.
 
@@ -21,7 +21,7 @@ It is Type 2 because once an envelope version is emitted into a production audit
 
 ## Problem Statement
 
-How do we evolve `EventEnvelope` and event-type semantics when the app, the background service and the phone front ends are updated separately — so a user's devices and machines run different versions at the same time — without data loss, crashes, silent divergence, or audit-log rewrites?
+How can we evolve `EventEnvelope` and event types across machines and separate clients on different releases without losing data, crashing, diverging silently or rewriting the audit log?
 
 ### Trigger
 
@@ -35,21 +35,21 @@ How do we evolve `EventEnvelope` and event-type semantics when the app, the back
 
 2. **Producer writes its own outgoing wire version at emit time.** `.version` is never copied from a received event. Stubbed-unknown events record their original received version separately in stub metadata, so round-tripping cannot corrupt the field.
 
-3. **The app and the service agree a version range at the handshake.** Each app accepts its own service version and the previous one. The range is checked once per connection, in the `ConnectionInitializeRequest` / `ConnectionInitializeResponse` exchange; a session carries no version floor of its own.
+3. **Clients and services negotiate a protocol at each handshake.** Each offers its current protocol and the previous one when available. `ConnectionInitializeRequest` and `ConnectionInitializeResponse` establish whether they share a version. A session carries no version floor. The local desktop also requires its exact bundled release on every connection, including reconnects ([Spec-021](../specs/021-desktop-app-and-renderer.md#daemon-supervision-lifecycle)).
 
-4. **Outside the range, the console is read-only and names the side that is behind.** The service answers an out-of-range `ConnectionInitializeRequest` with `ConnectionInitializeResponse { compatible: false, reason }`, where `reason` is `connection.version.floorExceeded` (the app is older than the service accepts) or `connection.version.ceilingExceeded` (the app is newer than the service knows). The app draws that machine read-only ([Spec-021](../specs/021-desktop-app-and-renderer.md)), and the working line names the side that is behind, the app or the service, with a press to its fix: the app's own update, or `Update the background service` on Runtime. Nothing crashes and nothing is disconnected.
+4. **Without a common protocol, the service blocks mutations.** The service returns `ConnectionInitializeResponse { compatible: false, reason }`. `connection.version.floorExceeded` means the client is behind and `connection.version.ceilingExceeded` means the service is behind. The CLI can report the mismatch. A remote client shows the selected machine read-only and names the side that needs updating ([Spec-027](../specs/027-remote-control.md)). A local desktop never opens its console on a mismatched service. It waits for a verified idle restart or offers `Restart now` on its opening cover.
 
 5. **Unknown event types MUST persist as version stubs, never dropped.** A version stub preserves the full original canonical bytes verbatim, plus a version-stub-metadata record (`original_version`, `original_type`, `received_at`, `stub_reason`). The canonical row's `.version` field stays the producer's original — version-stubbing is a read-side behavior, not a rewrite. Stubs are what let a service rolled back to the previous version keep every event a newer one wrote.
 
 6. **Stubs are re-read, never converted, and the log is never rewritten.** When a receiver upgrades and now knows a stubbed event's type, it parses the stub's kept canonical bytes with its own schema at read time; that schema reads its own MAJOR version and the one before (item 7). There is no converter chain from one version's shape to another's, and the immutable log is never rewritten. This matches the event-sourcing rule that events are immutable ([event-driven.io's versioning guidance](https://event-driven.io/en/how_to_do_event_versioning/)).
 
-7. **MAJOR envelope bumps are breaking.** A MAJOR bump ships in a release whose app still reads the previous service version's envelopes, so the version range in item 3 holds across it. An envelope older than the previous MAJOR version is kept and shown as a version stub; it is never converted. Minor versions within the same MAJOR MUST be bidirectionally forward-compatible.
+7. **MAJOR envelope bumps are breaking.** A MAJOR bump ships in a release whose readers still understand the previous release's envelopes, so the version range in item 3 holds across it. An envelope older than the previous MAJOR version is kept and shown as a version stub; it is never converted. Minor versions within the same MAJOR MUST be bidirectionally forward-compatible.
 
 8. **MINOR envelope bumps are additive-only.** Additive = new optional fields with defaults, new event types, new enum values. Forbidden: renaming fields, changing field types, changing field semantics, adding required fields, adding required semantic invariants (e.g., "field X must now be a valid URL"). Semantic invariant changes REQUIRE a MAJOR bump — this is author discipline enforced via the reviewer checklist in §Decision Validation; there is no automated semantic-equivalence gate (Schema Registry cannot catch this either, per precedent).
 
-9. **The event union in `crates/sidekicks-contracts` is the event-type registry, and receivers accept and stub.** It is `SessionEventType` in `event/registry.rs` and `SessionEvent` in `event/session.rs`, and its TypeScript is generated into `crates/sidekicks-contracts/js`. Receivers stub anything they don't recognize. No central registry exists, because the app talks only to its own service version and the one before, so a central registry would govern nothing.
+9. **The event union in `crates/sidekicks-contracts` is the event-type registry, and receivers accept and stub.** It is `SessionEventType` in `event/registry.rs` and `SessionEvent` in `event/session.rs`, and its TypeScript is generated into `crates/sidekicks-contracts/js`. Receivers stub anything they don't recognize. The service and clients share that registry.
 
-10. **Version failures surface as handshake reasons, never crashes.** The only version refusals are the `connection.version.floorExceeded` and `connection.version.ceilingExceeded` reasons on `ConnectionInitializeResponse`, registered in [Error Contracts](../architecture/contracts/error-contracts.md), and the app reads each as the side that is behind (item 4). No write, join or envelope read carries a typed version error.
+10. **Version failures surface as handshake reasons, never crashes.** The only version refusals are the `connection.version.floorExceeded` and `connection.version.ceilingExceeded` reasons on `ConnectionInitializeResponse`, registered in [Error Contracts](../architecture/contracts/error-contracts.md), and the remote console reads each as the side that is behind (item 4). No write, join or envelope read carries a typed version error.
 
 11. **Retro-rebuild durability contract.** Version stubs remain parseable for the full audit-retention lifetime. The version-stub-metadata schema is versioned separately from envelope `.version` so future stub-schema evolution is itself versionable. A version stub keeps its bytes until its session is deleted, which deletes it with the session's other rows; background compaction never removes a version stub's bytes.
 
@@ -59,13 +59,13 @@ How do we evolve `EventEnvelope` and event-type semantics when the app, the back
 
 ### Thesis — Why This Option
 
-The approach composes three proven 2024–2026 industry patterns against the constraints of a product whose app, background service and phone front ends are updated separately:
+Three industry patterns inform how we handle clients and machines that update independently.
 
 - **Kubernetes version-skew policy** (v1.35) establishes the asymmetric read-tolerance principle — old components may read newer peers' output but may not write newer-format messages. AI Sidekicks borrows the asymmetry and the "no-skip-minors" discipline. ([Kubernetes Version Skew Policy](https://kubernetes.io/releases/version-skew-policy/), accessed 2026-04-18.)
 - **Confluent Schema Registry's FORWARD_TRANSITIVE** compatibility class establishes the additive-only-minor-bump discipline checked against _all_ historical versions, not just the immediately-prior one. AI Sidekicks borrows the transitivity (our event log is immutable, so every historical envelope must remain parseable by every future client). ([Schema Evolution and Compatibility](https://docs.confluent.io/platform/current/schema-registry/fundamentals/schema-evolution.html), accessed 2026-04-18.)
 - **Protobuf unknown-field preservation** (Editions / proto3) establishes the ignore-and-preserve round-trip discipline that makes stubs work. AI Sidekicks lifts this to the event-type granularity — whole unknown events are persisted verbatim for later re-interpretation. ([Proto Best Practices](https://protobuf.dev/best-practices/dos-donts/), accessed 2026-04-18.)
 
-Together, these give us a scheme that handles skew in both directions without a central schema-registration gate (which would govern nothing when the app talks only to its own service version and the one before) and without rewriting the log. Enforcement at each end fits a product whose one user updates the app and the service separately.
+Each endpoint enforces the shared contract. Readers can preserve unfamiliar events without a central schema registry or an audit-log rewrite.
 
 ### Antithesis — The Strongest Case Against
 
@@ -73,27 +73,27 @@ The simpler alternative is to pin the envelope version at session creation and r
 
 ### Synthesis — Why It Still Holds
 
-Pin-at-session assumes every client updates in the same step as the service, and nothing in the product does. The app and the service are updated separately — the app from its own update, the service from Runtime — and a phone app takes each linked machine's console from that machine, staged for its next start. There is no forced-update channel. The Kubernetes version-skew policy exists precisely because heterogeneous deployment is the reality of distributed systems — treating mixed versions as "the bad case" rather than "the normal case" has historically produced systems that are brittle at exactly the moment they need to be flexible. Taking on stub persistence and the version range now is the cost of shipping a product that can evolve its wire format at all after release. The alternative is either a frozen wire format (no new event types ever) or a forced-lockstep upgrade that leaves a device unable to reach its own machine between updates.
+A desktop and its local service update together. A phone can still be serving the console it staged before that update, and another computer or the web client can be on another release. Pinning a session would force these clients to upgrade together or lose access. Protocol negotiation and version stubs let readers preserve the original events across upgrades.
 
 ## Alternatives Considered
 
 ### Option A: Envelope version + the handshake version range + accept-and-stub (Chosen)
 
 - **What:** The decision above.
-- **Steel man:** Composes three proven industry patterns. Handles skew in both directions between the app, the service and the phone front ends. Preserves audit immutability. Needs no central registry. Enforcement at each end fits an app and a service that are updated separately.
+- **Steel man:** Separate clients can negotiate a common protocol and keep unfamiliar events intact. This preserves audit history and avoids a central registry.
 - **Weaknesses:** Author discipline burden (semantic breaks can slip past the structural checker). A MAJOR bump's release carries the previous version's reader. Stub storage grows with each stub until its session is deleted.
 
 ### Option B: Pin session version at creation; refuse mixed-version participation (Rejected)
 
 - **What:** Session metadata carries `wire_version` set at creation. Every device and daemon must run exactly that version. A version mismatch when one connects is a hard rejection.
 - **Steel man:** Dramatically simpler. No stub persistence. No negotiation protocol. No reviewer-checklist author discipline. Failure modes collapse to a single "version mismatch" error.
-- **Why rejected:** Forces lockstep upgrades across every device and machine at once. The app and the service are updated separately and a phone app's console for a machine can trail that machine until the phone app's next start, so a pinned session would lock a device out of its own machine between updates; the product has no forced-update channel.
+- **Why rejected:** A phone may load a machine's new console only on its next start. Pinning a session would lock the phone out in the meantime.
 
 ### Option C: Central control-plane event-type registry with publish-time rejection (Rejected)
 
 - **What:** Like Confluent Schema Registry — a control-plane-hosted registry accepts new event-type schemas and rejects incompatible registrations at publish time.
 - **Steel man:** Catches 100% of structural breaks before they reach the wire. Schema Registry's TRANSITIVE-compatibility enforcement is the gold standard for producer-side evolution.
-- **Why rejected:** The event union in `crates/sidekicks-contracts` is already the registry for every shape the service and its clients exchange, and the app talks only to its own service version and the one before, so a control-plane registry would govern nothing.
+- **Why rejected:** The event union in `crates/sidekicks-contracts` is already the registry for every shape the service and its clients exchange. A central registry would duplicate that role.
 
 ### Option D: Integer version field instead of semver (Rejected)
 
@@ -111,7 +111,7 @@ Pin-at-session assumes every client updates in the same step as the service, and
 
 | # | Assumption | Evidence | What Breaks If Wrong |
 | --- | --- | --- | --- |
-| 1 | Mixed versions are common in V1. | The app and the service are updated separately; a phone app's console for a machine may trail that machine until the phone app's next start; the user's devices and machines update independently. | Pin-at-session (Option B) becomes the better choice; most of this ADR collapses to "version must match exactly." |
+| 1 | Separate clients and machines can run different versions. | Each desktop updates with its service. Other computers, web clients and phones have their own update schedules. | If every endpoint updated together, pinning at session creation would cost less. |
 | 2 | Event-log durability guarantees stubs remain parseable for the full audit-retention lifetime. | Event-sourcing immutability rule; the daemon's one schema, with no upgrade steps, per [data-architecture.md §Schema Evolution](../architecture/data-architecture.md#schema-evolution). | Stubs become unparseable on storage-format evolution; an upgraded receiver cannot re-read them. |
 | 3 | Semver is sufficient to distinguish additive vs. breaking changes when paired with reviewer discipline. | Schema Registry FORWARD_TRANSITIVE uses exactly this split; Protobuf Editions relies on author discipline for semantic-equivalence. | Authors ship semantic breaks inside MINOR bumps; receivers crash or silently misinterpret. |
 
@@ -119,7 +119,7 @@ Pin-at-session assumes every client updates in the same step as the service, and
 
 | Scenario | Likelihood | Impact | Detection | Mitigation |
 | --- | --- | --- | --- | --- |
-| App outside the service's version range | High (expected) | Low | `ConnectionInitializeResponse` with `connection.version.floorExceeded` or `connection.version.ceilingExceeded` | The console draws the machine read-only; the working line names the side that is behind, with a press to its fix |
+| A separate client falls outside the service's protocol range | High | Low | `ConnectionInitializeResponse` with `connection.version.floorExceeded` or `connection.version.ceilingExceeded` | Refuse mutations. The CLI reports incompatibility. The remote console names the side that is behind and shows the machine read-only. |
 | MINOR bump ships a semantic invariant change (author mistake) | Low | High | Reviewer checklist miss; CI compat-test suite; bug report from an older client | Patch-release as MAJOR bump; issue advisory; invalidate the MINOR and re-release as MAJOR |
 | Version stub storage grows unbounded because MAJOR bumps are rare | Low | Med | Storage metrics on `session_events.version_stub_metadata` column | Version stubs keep their bytes and are removed only with their session; expected acceptable overhead at expected MAJOR cadence (1–2 per year) |
 
@@ -134,11 +134,11 @@ Pin-at-session assumes every client updates in the same step as the service, and
 
 ### Positive
 
-- Mixed versions supported without forced-lockstep upgrades; the app and the service update independently.
+- Separate clients can upgrade independently. Each desktop updates its bundled service with the app.
 - Wire format is evolvable after release without user-visible breakage on additive changes.
 - Audit log immutability preserved — stubs persist verbatim and are re-read, never converted.
 - Enforcement is at each end; the event union in `crates/sidekicks-contracts` is the only registry.
-- The handshake reasons (`connection.version.floorExceeded`, `connection.version.ceilingExceeded`) turn a version mismatch into a read-only console that names the side behind, rather than a crash.
+- The handshake reasons (`connection.version.floorExceeded`, `connection.version.ceilingExceeded`) tell a remote console which side is behind.
 
 ### Negative (accepted trade-offs)
 
@@ -171,15 +171,15 @@ Every proposed MINOR bump MUST be reviewed against this checklist before landing
 | Metric | Target | Measurement Method | Check Date |
 | --- | --- | --- | --- |
 | MINOR bump (e.g., `1.0` → `1.1`) preserves all existing rebuild output | 100% of rebuild test suite passes across all historical MINOR versions within the same MAJOR | CI rebuild-diff suite | First MINOR bump after release |
-| An app outside the service's version range gets `ConnectionInitializeResponse` with the matching reason and a read-only console, never a crash | 100% of out-of-range handshakes in the contract-test matrix | CI contract tests | The handshake's landing (Plan-005) |
+| A separate client outside the range gets the matching handshake reason and cannot mutate. A local desktop with a mismatched release cannot open the console. | All out-of-range handshakes and local release mismatches | Contract and desktop admission checks | When the handshake lands |
 | A version stub re-read by a receiver that knows its type equals the native read | Byte-identical diff = 0 across reserved event-type test fixtures | CI version-stub tests | First MINOR bump |
 | Unknown-type events persist as version stubs, never dropped | 100% of version stubs keep their original canonical bytes byte-identical | CI version-stub persistence tests | First MINOR bump |
 
 ### Tripwires (Revisit Triggers)
 
-1. **MAJOR bump required within 12 months of V1 launch.** — Reassess whether per-session wire-version pinning (Option B) is simpler in practice than carrying the previous version's reader across a MAJOR bump. Quantitative input: cost of that reader vs. cost of a forced app-and-service upgrade.
+1. **MAJOR bump required within 12 months of V1 launch.** — Reassess whether per-session wire-version pinning (Option B) is simpler in practice than carrying the previous version's reader across a MAJOR bump. Quantitative input: cost of that reader vs. cost of forcing all clients to upgrade.
 2. **Stub storage exceeds 5% of a session event log's size, or a provider driver ships an event type that triggers receiver stubbing across more than 10% of sessions.** — Reassess the stub-retention rule (item 11) and the MAJOR-bump cadence.
-3. **Apps repeatedly land outside their service's version range** (the person updates one side and not the other). — Reassess whether the range should reach further back than the previous service version.
+3. **Separate clients repeatedly fall outside the protocol range.** Reassess how many previous protocols each endpoint should support.
 
 ## References
 
@@ -198,7 +198,7 @@ Every proposed MINOR bump MUST be reviewed against this checklist before landing
 
 - [ADR-004: SQLite Local State And Hosted Account](./004-sqlite-local-state-and-hosted-account.md) — persistence substrates; the service's SQLite audit log holds the envelopes this ADR versions.
 - [ADR-016: Shared Event-Sourcing Scope](./016-shared-event-sourcing-scope.md) — V1 local-per-daemon audit-log topology; establishes that event log is not replicated to control plane, which keeps version checks on each machine's service.
-- [ADR-019: V1 Deployment Model and OSS License](./019-v1-deployment-model-and-oss-license.md) — the relay the person deploys for themself; nothing in the deployment makes the app and the service update together (Assumption #1).
+- [ADR-019: V1 Deployment Model and OSS License](./019-v1-deployment-model-and-oss-license.md) — the relay and web client can update independently of each desktop (Assumption #1).
 
 ### Related Specs
 

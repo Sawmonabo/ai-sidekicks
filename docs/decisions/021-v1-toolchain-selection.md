@@ -19,7 +19,7 @@ Constraints from accepted ADRs:
 - [ADR-004](./004-sqlite-local-state-and-hosted-account.md) — SQLite for local execution (`session_events`, `session_snapshots`), and SQLite inside the relay for the hosted account.
 - [ADR-013](./013-control-plane-api.md) — `axum` on `worker` for the Control Plane.
 - [ADR-009](./009-json-rpc-ipc-wire-format.md) — JSON-RPC 2.0 in the frame codec for daemon IPC.
-- [ADR-017](./017-cross-version-compatibility.md) — semver `MAJOR.MINOR` versions, with the app and the service agreeing a version range at the handshake; the toolchain pin and the `engines` declarations set the toolchain floors.
+- [ADR-017](./017-cross-version-compatibility.md) — semver `MAJOR.MINOR` versions, with protocol negotiation for separate clients and an exact release match for the local desktop; the toolchain pin and the `engines` declarations set the toolchain floors.
 
 The implementer is Claude Opus 4.7 (AI-implementation economics outweigh human-DX arguments). Multi-year maintenance horizon. Reversal cost is high once Plan-001 ships and later plans bind to the toolchain.
 

@@ -46,7 +46,7 @@ interface PlatformBridge {
     // Local file tokens and main's supervision controls stay on the local connection.
     call<M extends DaemonMethod>(method: M, params: DaemonParams<M>): Promise<DaemonResult<M>>;
     // one daemon subscription and its request; the `daemon.status` topic, opened with `{}`, carries
-    // the connection state and the version range. `onEnded` hears, once, a subscription that ended
+    // the connection state and any wait for work. `onEnded` hears, once, a subscription that ended
     // without the page closing it: `completed`, `refused` with the wire error, or `failed`
     // `DaemonWireTopic` is every `DaemonEvent` and `daemon.status`; the request and payload types follow the topic
     subscribe<E extends DaemonWireTopic>(
@@ -60,12 +60,8 @@ interface PlatformBridge {
     // macOS only, absent elsewhere: open System Settings on the Login Items pane, the act
     // `Open Login Items` beside `cannotStart {reason: turnedOffInLoginItems}`
     openLoginItems?(): Promise<void>;
-    // update the service; it waits for running work to finish and never stops it (Spec-006)
-    requestUpdate(): Promise<void>;
-    // cancel the service update, honored until main asks the old service to stop (Spec-006)
-    cancelUpdate(): Promise<void>;
-    // the service update's steps, the first delivery the current state (Spec-006)
-    subscribeUpdate(handler: (update: ServiceUpdateProgress) => void): Unsubscribe;
+    // Restart now from the current opening cover, or request an ordinary restart.
+    requestRestart(waitId?: string): Promise<void>;
     // `Restore…`: main stops the service, puts the backup's data in place and starts it again
     requestRestore(backupId: string): Promise<void>;
   };
@@ -264,8 +260,9 @@ interface PlatformBridge {
     requestCheck(): Promise<void>;
     // download the update found
     requestDownload(): Promise<void>;
-    // apply on relaunch, asking nothing: the service, every run and every shell keep running
+    // Wait for idle and restart into the verified app and service.
     requestRestart(): Promise<void>;
+    cancelRestart(): Promise<void>;
   };
 
   // app meta — read-only: the page writes none of it, and main pushes the region and clock as they change

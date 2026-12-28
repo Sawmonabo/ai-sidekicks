@@ -41,7 +41,7 @@ Recover the user-local execution daemon, the Local Runtime Daemon, when local ex
 ## Validation
 
 - `sidekicks daemon status` reads the service as running, with its store open
-- `sidekicks daemon status` reports the service's version, and each app accepts it: an app accepts its own service version and the one before it
+- `sidekicks daemon status` reports the service's version. Check that the local desktop connects to its exact release. A separate client must negotiate a common protocol before it can make changes.
 - Session read and live subscribe succeed through local IPC
 - One previously affected session can be rebuilt and show current state correctly
 

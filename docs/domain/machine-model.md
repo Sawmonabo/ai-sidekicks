@@ -50,7 +50,7 @@ It is the "one machine executing" half of the product model. A session runs on e
 | `reachable` | The machine's connection to the relay is up. Its card reads `Reachable`. |
 | `not reachable` | 45 seconds have passed without a frame on the machine's relay connection. Its card reads `Not reachable · last seen <when>`. |
 
-Reachability is read from the machine's relay connection and from nothing else, and nothing about it is written to a session's log. The machine card also shows the service version, and the version range decides whether another device drives the machine or only reads it: each app accepts its own service version and the one before it.
+Reachability is read from the machine's relay connection and from nothing else, and nothing about it is written to a session's log. The machine card also shows the service version, and another device needs a common protocol to drive the machine. Each side offers its current protocol and the previous one when available. Without a match the remote view is read-only.
 
 ## Example Flows
 

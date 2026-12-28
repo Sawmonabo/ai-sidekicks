@@ -48,7 +48,7 @@ Folder layout, ownership, naming and import rules: [`apps/desktop/AGENTS.md`](..
 ## Data Flow
 
 1. The renderer's features call their clients in `services/`, which reach the daemon through the renderer's `PlatformBridge` — on the desktop, the preload bridge's `daemon.call` and `daemon.subscribe`, carried over the `MessagePort` that main hands the page through the preload to the client helper — and the control plane through `controlPlane.call` and `controlPlane.subscribe` on the same port. Neither the page nor the preload holds a credential.
-2. The client helper talks to the local daemon over the daemon's socket on its own connection, which presented the session token or, on macOS, was admitted by the helper's code signature: the handshake, the liveness check, and every call main and the renderer send through it. It reports the link's state to main, which reports the link and the version range to the renderer on the `daemon.status` topic.
+2. The client helper talks to the local daemon over the daemon's socket on its own connection, which presented the session token or, on macOS, was admitted by the helper's code signature: the handshake, the liveness check, and every call main and the renderer send through it. It reports the link's state to main, which reports the link and any wait for work to the renderer on the `daemon.status` topic.
 3. The preload bridge and main process provide native dialogs, updater events, file picking, and safe OS interactions. A picked or dropped file reaches the page as a token main minted, never as a path.
 4. For each open session, the session-events service subscribes to the daemon and the store applies every event; the features draw the session screen from the store and the window's own view state.
 
@@ -61,7 +61,7 @@ Folder layout, ownership, naming and import rules: [`apps/desktop/AGENTS.md`](..
 ## Failure Modes
 
 - The renderer loses its connection to the daemon. The composer's working line says so once, with `Retry`, while the client helper reconnects; nothing else on screen changes and no control is disabled. Before the daemon has answered once, the boot card speaks instead.
-- The app and the daemon run different versions. Each app accepts its own daemon version and the one before it. Outside that range the app is read-only, and the working line names the side that is behind, the app or the background service, with a press that opens its fix.
+- The local service reports another release. Main holds the console on its opening cover until it can restart that service at idle or the person presses `Restart now`. Only a compatible handshake with the matching release opens the console. A separate remote client can show an out-of-range machine read-only.
 - Native bridge calls fail because the main process is unavailable or permissions are missing.
 
 ## Related Domain Docs
