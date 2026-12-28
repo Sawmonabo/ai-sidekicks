@@ -39,7 +39,7 @@ pub(in crate::create) struct CopiedRuns {
 struct CopiedRun {
     agent: AgentId,
     parent: Option<RunId>,
-    corrected: bool,
+    previous_parent: Option<RunId>,
     child: Option<ChildHandle>,
     version: SafeInt<0>,
     state: RunState,
@@ -176,7 +176,7 @@ impl CopiedRuns {
             CopiedRun {
                 agent,
                 parent,
-                corrected: false,
+                previous_parent: None,
                 child,
                 version: queued.run_version(),
                 state: RunState::Queued,
@@ -197,11 +197,10 @@ impl CopiedRuns {
             next = self.entries.get(&id).ok_or_else(invalid_tree)?.parent;
         }
         let run = self.entries.get_mut(&child).ok_or_else(invalid_tree)?;
-        if run.parent.is_none() || run.corrected {
+        if run.parent.is_none() || run.previous_parent.is_some() {
             return Err(invalid_tree());
         }
-        run.parent = Some(parent);
-        run.corrected = true;
+        run.previous_parent = run.parent.replace(parent);
         Ok(())
     }
 
@@ -217,21 +216,24 @@ impl CopiedRuns {
         let gap = || refused("The session has a gap in its run history");
         if let SessionEvent::AgentRunQueued(queued) = event {
             self.queue(queued)?;
-        } else if let SessionEvent::AgentSubagentStarted(start) = event
-            && let Some(child) = start.child_run_id
+        } else if let SessionEvent::AgentSubagentStarted(helper)
+        | SessionEvent::AgentSubagentCompleted(helper)
+        | SessionEvent::AgentSubagentStopped(helper)
+        | SessionEvent::AgentSubagentBackgrounded(helper)
+        | SessionEvent::AgentSubagentForegrounded(helper) = event
+            && let Some(child) = helper.child_run_id
         {
-            // The start can precede a parent correction or resume a previous
-            // invocation. Its child run must still belong to this provider helper.
+            // A late event such as a stop can still name the parent that carried
+            // this child before a correction. Neither run needs to be live.
+            let carrier = Some(helper.run_id);
             let (provider, id) = self
                 .entries
                 .get(&child)
+                .filter(|run| run.parent == carrier || run.previous_parent == carrier)
                 .and_then(|run| run.child.as_ref())
                 .and_then(|handle| self.children.get(handle))
                 .ok_or_else(invalid_tree)?;
-            if !self.contains(start.run_id)
-                || provider != &start.provider
-                || id != &start.subagent_id
-            {
+            if provider != &helper.provider || id != &helper.subagent_id {
                 return Err(invalid_tree());
             }
         } else if let SessionEvent::AgentRunParentCorrected(change) = event {
