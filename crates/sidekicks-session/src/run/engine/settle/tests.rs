@@ -227,6 +227,8 @@ fn interrupted_at(session_id: SessionId, run_id: RunId, version: u64) -> Session
         run_version: run_version(version),
         previous_state: RunState::Running,
         new_state: AgentRunInterruptedNewState::Value,
+        content_length: None,
+        content_encoding: None,
         usage_limit: None,
         failure_category: None,
         recovery_condition: None,

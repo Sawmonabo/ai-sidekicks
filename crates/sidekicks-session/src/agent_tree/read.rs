@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use rusqlite::types::Type;
-use rusqlite::{Connection, named_params};
+use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::agent::tree::{AgentTreeMember, ChildHandle};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::orchestration::{
@@ -131,9 +131,10 @@ static SELECT_HELD_STOP_SQL: LazyLock<String> = LazyLock::new(|| {
 /// The statements the tree read and [`resolve_child`] prepare on a read connection: the session's
 /// runs, nodes, helper starts, admitted bindings, newest models, reported efforts, token counts,
 /// refused creates, one node, one own run and whether a helper stop names it, the heads' log
-/// reads, the interrupted turns, the frozen working line, then the run agent reader's.
+/// reads, the interrupted turns, the frozen working line, an individual child status,
+/// then the run agent reader's.
 pub const AGENT_TREE_READ_STATEMENT_CAPACITY: usize =
-    13 + HEAD_LOG_STATEMENT_CAPACITY + RUN_AGENT_STATEMENT_CAPACITY;
+    14 + HEAD_LOG_STATEMENT_CAPACITY + RUN_AGENT_STATEMENT_CAPACITY;
 
 /// The SQL test that a stop of a helper already interrupted, an `agent.subagent.stopped` of the
 /// session `session_sql`, names the run `own_run_sql` as the helper's own; each argument is a
@@ -431,11 +432,40 @@ impl StoredRun {
     /// The tree and its stop confirmation present the pending turn as queued. Admission
     /// and the stop itself still check the persisted run state and version.
     pub(super) fn child_state(&self) -> RunState {
-        if self.pending_bridge_opening {
-            RunState::Queued
-        } else {
-            self.state
-        }
+        child_state(self.state, self.pending_bridge_opening)
+    }
+}
+
+/// The state and version a wait on this child should see, including an opening
+/// queued to continue an interrupted run. A missing run has no status.
+pub fn read_child_status(
+    reader: &Connection,
+    session_id: SessionId,
+    run_id: RunId,
+) -> rusqlite::Result<Option<(RunState, i64)>> {
+    static STATUS: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT state, run_version, {} FROM runs WHERE session_id = ?1 AND run_id = ?2",
+            pending_bridge_opening_sql("runs"),
+        )
+    });
+    reader
+        .prepare_cached(&STATUS)?
+        .query_row(
+            [session_id.text().as_str(), run_id.text().as_str()],
+            |row| {
+                let state = child_state(text_column(row, 0, closed_word)?, row.get(2)?);
+                Ok((state, row.get(1)?))
+            },
+        )
+        .optional()
+}
+
+fn child_state(state: RunState, pending_bridge_opening: bool) -> RunState {
+    if pending_bridge_opening {
+        RunState::Queued
+    } else {
+        state
     }
 }
 

@@ -85,11 +85,13 @@ static SELECT_ENDS_SQL: LazyLock<String> = LazyLock::new(|| {
 static SELECT_STRUCTURED_OUTPUT: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {} FROM session_events AS ended
+         JOIN runs AS current_run ON current_run.run_id = ended.run_id
+           AND current_run.session_id = ended.session_id AND current_run.run_version = ended.run_version
          WHERE ended.session_id = @session_id AND ended.run_id = @run_id
-           AND ended.type = '{}' AND {}
-         ORDER BY ended.sequence DESC LIMIT 1",
+           AND ended.type IN ('{}', '{}') AND {}",
         stored_body_columns_sql("ended"),
         SessionEventType::AgentRunCompleted.as_str(),
+        SessionEventType::AgentRunInterrupted.as_str(),
         readable_event_sql("ended"),
     )
 });
@@ -355,7 +357,7 @@ impl HeadLog {
     }
 }
 
-/// The JSON body of this run's readable completion, absent if the provider gave no typed answer.
+/// The JSON body of this run's current completion or step-limit report, if the provider gave one.
 /// Fails on a database error or damaged body.
 pub fn read_run_structured_output(
     reader: &Connection,

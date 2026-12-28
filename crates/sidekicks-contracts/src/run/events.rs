@@ -191,8 +191,8 @@ run_state_change_payloads! {
     }
 
     /// The `agent.run.interrupted` payload, with why the daemon interrupted the run where it did so
-    /// itself; the person's own interrupt carries none.
-    pub struct AgentRunInterruptedPayload: AgentRunInterruptedNewState {
+    /// itself; the person's own interrupt carries none. A step-limit report may have a local JSON body.
+    pub struct AgentRunInterruptedPayload: AgentRunInterruptedNewState, content {
         /// Present only on a terminal the daemon itself closed, which is never a crash.
         #[serde(
             default,

@@ -18,7 +18,6 @@ use sidekicks_contracts::run::queue::{
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
 use sidekicks_provider::command::running_set::should_wait_for_child;
 use sidekicks_provider::driver::callback_tool::{CallbackToolResult, CallbackToolStanding};
@@ -26,9 +25,9 @@ use sidekicks_session::agent_tree::agent_queue_handle;
 use sidekicks_session::agent_tree::read::head::{
     read_run_final_message, read_run_structured_output,
 };
+use sidekicks_session::agent_tree::read::read_child_status;
 use sidekicks_session::checkpoints::store::kept::KEPT_CHECKPOINT_SQL;
 use sidekicks_session::queue_store::{QUEUE_TARGET_SQL, QueueItemReader, RecordedQueueItemState};
-use sidekicks_session::run::read::{RunStateReader, read_run_through};
 use sidekicks_std::bounded_wait::wait_within;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -99,23 +98,31 @@ static CLAIM_STEER: LazyLock<String> = LazyLock::new(|| {
 
 // An interrupt that finds a run already ended can still record a verdict. Only one
 // issued against the preceding version and resolved before this end can explain it.
-// A continued run can have an older answer. Select its last turn before the interruption
-// and never fall back to an earlier turn if the opening is unreadable.
+// A continued run can have an older answer. Read the latest opening after the previous
+// interruption. An absent or unreadable opening never admits an older turn's report.
 static READ_OUTPUT: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT h.closed_at IS NOT NULL, json_extract(ended.payload, '$.providerFailureDetail'),
+        "WITH prior AS (
+           SELECT MAX(sequence) AS interrupted_at FROM session_events
+            WHERE session_id = @session_id AND run_id = @run_id AND run_version < @version
+              AND type = '{interrupted}'
+         )
+     SELECT h.closed_at IS NOT NULL, json_extract(ended.payload, '$.providerFailureDetail'),
        json_extract(ended.payload, '$.trigger'), json_extract(ended.payload, '$.previousState'),
        COUNT(i.id) = 1 AND i.device_id IS NOT NULL,
        COUNT(i.id) = 1 AND json_type(i.payload, '$.undoKey') IS NOT NULL,
-       CASE WHEN ended.type = '{interrupted}' THEN (
+       prior.interrupted_at IS NOT NULL,
+       CASE WHEN ended.type = '{interrupted}' OR prior.interrupted_at IS NOT NULL THEN (
          SELECT CASE WHEN {readable_start} THEN started.turn_number END
            FROM session_events AS started
-          WHERE started.session_id = ended.session_id AND started.run_id = ended.run_id
+          WHERE started.session_id = @session_id AND started.run_id = @run_id
             AND started.category = '{lifecycle}' AND started.type = '{started}'
-            AND started.sequence < ended.sequence
+            AND started.sequence > COALESCE(prior.interrupted_at, 0)
+            AND (ended.sequence IS NULL OR started.sequence < ended.sequence)
           ORDER BY started.turn_number DESC LIMIT 1
        ) END
      FROM agent_bridge_handles AS h
+     CROSS JOIN prior
      LEFT JOIN session_events AS ended ON ended.session_id = h.session_id
        AND ended.run_id = @run_id AND ended.run_version = @version
        AND ended.category = '{lifecycle}' AND ended.type IN ({terminal}) AND {readable_end}
@@ -150,7 +157,7 @@ pub(super) struct WaitDeadline {
 
 struct StopReason {
     words: &'static str,
-    report_turn: Option<SafeInt<1>>,
+    step_limit: bool,
 }
 
 impl WaitDeadline {
@@ -392,10 +399,13 @@ impl AgentBridge {
                     .prepare_bridge_wait(session, caller, run, deadline.poll_until);
             let current = || standing.is_current() && !self.stop.is_cancelled();
             let needs_wait = || async {
-                let state = read_run_through::<CallbackToolPortError>(&self.reads, run)
+                let (state, _) = self
+                    .reads
+                    .read(ReadLength::Short, move |reader| {
+                        Ok::<_, CallbackToolPortError>(read_child_status(reader, session, run)?)
+                    })
                     .await?
-                    .ok_or("the peer's run is no longer present")?
-                    .state;
+                    .ok_or("the peer's run is no longer present")?;
                 Ok::<_, CallbackToolPortError>(should_wait_for_child(state) && current())
             };
             changes.borrow_and_update();
@@ -437,26 +447,27 @@ impl AgentBridge {
         let bound = self.bound(session);
         let read = self.reads.read(ReadLength::Long, move |reader| {
             let snapshot = reader.unchecked_transaction()?;
-            let observed = RunStateReader::new(&snapshot)
-                .read_run(&run)?
+            let (state, version) = read_child_status(&snapshot, session, run)?
                 .ok_or("the peer's run is no longer present")?;
-            let state = observed.state;
-            let (closed, failure, stopped) = snapshot.prepare_cached(&READ_OUTPUT)?.query_row(
-                named_params! {
-                    "@session_id": session.text().as_str(),
-                    "@run_id": run.text().as_str(),
-                    "@number": i64::from(number),
-                    "@version": observed.version,
-                    "@read_bound": bound,
-                },
-                |row| {
-                    Ok((
-                        row.get::<_, bool>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        stop_reason(row, state)?,
-                    ))
-                },
-            )?;
+            let (closed, failure, stopped, continued, turn) =
+                snapshot.prepare_cached(&READ_OUTPUT)?.query_row(
+                    named_params! {
+                        "@session_id": session.text().as_str(),
+                        "@run_id": run.text().as_str(),
+                        "@number": i64::from(number),
+                        "@version": version,
+                        "@read_bound": bound,
+                    },
+                    |row| {
+                        Ok((
+                            row.get::<_, bool>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            stop_reason(row, state)?,
+                            row.get::<_, bool>(6)?,
+                            optional_safe_int_column::<1>(row, 7)?,
+                        ))
+                    },
+                )?;
             if closed {
                 return Ok::<_, CallbackToolPortError>(None);
             }
@@ -464,15 +475,21 @@ impl AgentBridge {
                 && QueueItemReader::new(&snapshot)
                     .bridge_task(&session, &run)?
                     .is_some_and(|task| task.output_schema.is_some());
-            let report_turn = stopped.as_ref().and_then(|stop| stop.report_turn);
-            let output = if state == RunState::WaitingForInput
-                || (stopped.is_some() && report_turn.is_none())
-            {
-                None
-            } else if structured {
+            let step_limit = stopped.as_ref().is_some_and(|stop| stop.step_limit);
+            let answer = if structured || step_limit {
                 read_run_structured_output(&snapshot, &session, run, bound)?
             } else {
-                read_run_final_message(&snapshot, &session, run, report_turn, bound)?
+                None
+            };
+            let output = if structured || answer.is_some() {
+                answer
+            } else if matches!(state, RunState::Queued | RunState::WaitingForInput)
+                || (stopped.is_some() && !step_limit)
+                || ((continued || step_limit) && turn.is_none())
+            {
+                None
+            } else {
+                read_run_final_message(&snapshot, &session, run, turn, bound)?
             };
             snapshot.commit()?;
             Ok(Some((state, output, failure, stopped, structured)))
@@ -528,11 +545,11 @@ impl AgentBridge {
 }
 
 fn stop_reason(row: &rusqlite::Row<'_>, state: RunState) -> rusqlite::Result<Option<StopReason>> {
-    let mut report_turn = None;
+    let mut step_limit = false;
     let words = match state {
         RunState::Interrupted => match optional_text_column(row, 2, closed_word)? {
             Some(InterruptReason::StepLimit) => {
-                report_turn = optional_safe_int_column(row, 6)?;
+                step_limit = true;
                 "was interrupted at its step limit"
             }
             Some(InterruptReason::SpendLimit) => "was interrupted at the spend limit",
@@ -570,5 +587,5 @@ fn stop_reason(row: &rusqlite::Row<'_>, state: RunState) -> rusqlite::Result<Opt
         | RunState::Completed
         | RunState::Failed => return Ok(None),
     };
-    Ok(Some(StopReason { words, report_turn }))
+    Ok(Some(StopReason { words, step_limit }))
 }

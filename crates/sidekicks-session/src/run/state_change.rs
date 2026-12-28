@@ -32,7 +32,9 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::account::usage_turns::sightings::release_ended_run_sightings_statement;
-use sidekicks_provider::run::state_entry::{ProviderProcessExit, RunStateEntry, RunStateReport};
+use sidekicks_provider::run::state_entry::{
+    ProviderProcessExit, RunStateEntry, RunStateReport, StructuredRunOutput,
+};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -121,6 +123,8 @@ pub struct RunStateChange {
     pub recovery_condition: Option<RecoveryCondition>,
     /// The structured limit that interrupted a workflow turn for a later resume.
     pub usage_limit: Option<ProviderUsageLimitSignal>,
+    /// A provider's typed answer when the application cap turns completion into interruption.
+    pub step_limit_report: Option<StructuredRunOutput>,
     /// The state it enters and that state's own members.
     pub entry: RunStateEntry,
 }
@@ -135,6 +139,7 @@ impl RunStateChange {
             failure_category: None,
             recovery_condition: None,
             usage_limit: None,
+            step_limit_report: None,
             entry,
         }
     }
@@ -194,6 +199,7 @@ impl RunStateChange {
             failure_category,
             recovery_condition,
             usage_limit,
+            step_limit_report,
             entry,
             ..
         } = self;
@@ -206,6 +212,8 @@ impl RunStateChange {
             recovery_condition,
         };
         let mut body = None;
+        let content_length = None;
+        let content_encoding = None;
         let event = match entry {
             RunStateEntry::Starting => SessionEvent::AgentRunStarting(state_change_payload!(
                 transition,
@@ -248,8 +256,6 @@ impl RunStateChange {
                 structured_output,
             } => {
                 body = structured_output;
-                let content_length = None;
-                let content_encoding = None;
                 SessionEvent::AgentRunCompleted(state_change_payload!(
                     transition,
                     AgentRunCompletedPayload,
@@ -263,15 +269,20 @@ impl RunStateChange {
             RunStateEntry::Interrupted {
                 intended_close,
                 trigger,
-            } => SessionEvent::AgentRunInterrupted(state_change_payload!(
-                transition,
-                AgentRunInterruptedPayload,
-                AgentRunInterruptedNewState {
-                    usage_limit,
-                    intended_close,
-                    trigger
-                }
-            )),
+            } => {
+                body = step_limit_report;
+                SessionEvent::AgentRunInterrupted(state_change_payload!(
+                    transition,
+                    AgentRunInterruptedPayload,
+                    AgentRunInterruptedNewState {
+                        usage_limit,
+                        intended_close,
+                        trigger,
+                        content_length,
+                        content_encoding
+                    }
+                ))
+            }
             RunStateEntry::Stopped {
                 intended_close,
                 trigger,
@@ -333,6 +344,7 @@ impl From<RunStateReport> for RunStateChange {
             failure_category,
             recovery_condition,
             usage_limit: None,
+            step_limit_report: None,
             entry,
         }
     }
