@@ -72,6 +72,7 @@ impl<L: PageLink + 'static> Browser<L> {
             .filter(|registration| registration.transport == owner)
             .ok_or(Refusal::NoPage)?;
         let partition = registration.partition.clone();
+        let resume = registration.resume;
         if previous.active == Some(owner) {
             return Ok(partition);
         }
@@ -97,10 +98,10 @@ impl<L: PageLink + 'static> Browser<L> {
         }
         self.inner
             .browsers
-            .with_primary(false, true, async |connection| {
+            .with_primary(false, true, |connection| async move {
                 // A canceled quit published a snapshot. The still-open partition can
                 // have newer data even when all its documents have since closed.
-                if registration.resume {
+                if resume {
                     return Ok(());
                 }
                 storage::enter(self, owner, &connection).await
@@ -108,7 +109,7 @@ impl<L: PageLink + 'static> Browser<L> {
             .await?;
         self.inner.relay.link.page_lifetime(Some(owner))?;
         let mut commit = vec![statement("DELETE FROM preview_pending_clears")];
-        if !registration.resume {
+        if !resume {
             commit.push(statement(
                 "UPDATE preview_origins SET desktop_copy=0 WHERE desktop_copy",
             ));
@@ -116,10 +117,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 sql: Cow::Borrowed(
                     "INSERT OR REPLACE INTO preview_desktop(singleton,partition_id) VALUES(1,@id)",
                 ),
-                bindings: StatementBindings::Named(vec![text_binding(
-                    "@id",
-                    registration.partition.as_str(),
-                )]),
+                bindings: StatementBindings::Named(vec![text_binding("@id", partition.as_str())]),
                 expected_row_count: None,
             });
         }

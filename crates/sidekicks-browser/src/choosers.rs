@@ -77,7 +77,7 @@ impl Selection {
         for copy in self.copies {
             copy.keep();
         }
-        drop(self.done.send(()));
+        let _unheard = self.done.send(());
     }
 }
 
@@ -351,7 +351,7 @@ async fn file_input(
         )
         .await?;
     lock(&document.files).extend(selection.copies);
-    drop(selection.done.send(()));
+    let _unheard = selection.done.send(());
     Ok(())
 }
 

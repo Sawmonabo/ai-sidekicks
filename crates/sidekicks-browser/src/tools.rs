@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::callback_tool::BROWSER_CALL_PAGE_TOOL;
@@ -569,25 +570,27 @@ impl<L: PageLink + 'static> Browser<L> {
 
     /// Run an approved tool with its original target and a bounded wait. An expired
     /// admission returns None. Browser failures keep their MCP error result.
-    pub async fn call_tool(
-        &self,
+    pub fn call_tool<'a>(
+        &'a self,
         session: SessionId,
         mode: PageTools,
-        name: &str,
+        name: &'a str,
         arguments: Map<String, Value>,
-        admission: Admission<'_>,
-    ) -> Option<CallToolResult> {
-        let timeout = Duration::from_secs(60);
-        let execute = self.execute(session, mode, name, Value::Object(arguments), &admission);
-        let message = match tokio::time::timeout(timeout, execute).await {
-            Ok(Ok(content)) => return Some(CallToolResult::success(content)),
-            Ok(Err(error)) if expired(error.as_ref()) => return None,
-            Ok(Err(error)) => error.to_string(),
-            Err(_) => "The browser call timed out.".to_owned(),
-        };
-        Some(CallToolResult::error(vec![ContentBlock::text(format!(
-            "### Error\n{message}"
-        ))]))
+        admission: Admission<'a>,
+    ) -> BoxFuture<'a, Option<CallToolResult>> {
+        Box::pin(async move {
+            let timeout = Duration::from_secs(60);
+            let execute = self.execute(session, mode, name, Value::Object(arguments), &admission);
+            let message = match tokio::time::timeout(timeout, execute).await {
+                Ok(Ok(content)) => return Some(CallToolResult::success(content)),
+                Ok(Err(error)) if expired(error.as_ref()) => return None,
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => "The browser call timed out.".to_owned(),
+            };
+            Some(CallToolResult::error(vec![ContentBlock::text(format!(
+                "### Error\n{message}"
+            ))]))
+        })
     }
 
     async fn execute(
@@ -796,7 +799,9 @@ impl<L: PageLink + 'static> Browser<L> {
         for file in pending {
             tokio::select! {
                 result = file => match result {
-                    Ok(path) => output.result(format_args!("Downloaded file saved to {}", path.display())),
+                    Ok(path) => output.result(format_args!(
+                        "Downloaded file saved to {}", path.display()
+                    )),
                     Err(_) => output.result("The download didn't complete."),
                 },
                 () = admission.cancel.cancelled() => return Err(Expired.into()),

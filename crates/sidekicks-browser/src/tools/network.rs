@@ -295,10 +295,8 @@ impl Changes {
         pending: &mut Option<&super::Admission<'_>>,
     ) -> Result<()> {
         // The first accepted command owns the whole change across live targets.
-        let mut send = async |method: &str, params: Value| {
-            connection
-                .call_checked(Some(session), method, params, pending.take(), || Ok(()))
-                .await
+        let mut send = |method: &'static str, params: Value| {
+            connection.call_checked(Some(session), method, params, pending.take(), || Ok(()))
         };
         if let Some(enabled) = self.intercept {
             send("Network.setCacheDisabled", json!({"cacheDisabled":enabled})).await?;

@@ -571,7 +571,7 @@ pub(super) async fn leave<L: PageLink + 'static>(browser: &Browser<L>, owner: u6
     browser
         .inner
         .browsers
-        .with_primary(needed, false, async |connection| {
+        .with_primary(needed, false, |connection| async move {
             let existing = Destination::Background(&connection).read().await?;
             let copies = Copies::reconcile(
                 store,

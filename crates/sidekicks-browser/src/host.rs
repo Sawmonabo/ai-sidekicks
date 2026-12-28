@@ -31,7 +31,7 @@ use crate::cdp::{Page, Result};
 use crate::dev_servers::{Discovery, Tracked, moved_from};
 use crate::headless::{Browsers, Launch};
 use crate::page_link::PageLink;
-use crate::pages::{self, LivePage, Refusal, Session, Store};
+use crate::pages::{self, LivePage, Session, Store};
 use crate::relay::Relay;
 use crate::tools::Admission;
 

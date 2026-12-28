@@ -4,6 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use futures::future::BoxFuture;
 use serde_json::value::RawValue;
 use sidekicks_browser::page_link::{PageLink, PageLinkError};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -136,11 +137,11 @@ impl PageLink for PageHostRole {
         Ok(state.lifetime.child_token())
     }
 
-    fn call_checked<M>(
+    fn call_checked<'a, M>(
         &self,
         params: &M::Params,
-        check: impl FnOnce() -> sidekicks_browser::cdp::Result<()> + Send,
-    ) -> impl Future<Output = Result<M::Result, PageLinkError>> + Send
+        check: impl FnOnce() -> sidekicks_browser::cdp::Result<()> + Send + 'a,
+    ) -> BoxFuture<'a, Result<M::Result, PageLinkError>>
     where
         M: Method + 'static,
     {
@@ -155,7 +156,7 @@ impl PageLink for PageHostRole {
             let json = String::from_utf8(json).expect("serde_json writes UTF-8");
             Ok((RawValue::from_string(json)?, attachments))
         });
-        async move {
+        Box::pin(async move {
             let (calls, closed) = calls.ok_or(PageLinkError::NoPageHost)?;
             let (params, attachments) =
                 written.map_err(|error| PageLinkError::Message(Box::new(error)))?;
@@ -179,7 +180,7 @@ impl PageLink for PageHostRole {
             // Main is another process: its answer is held to the method's contract here.
             parse_received::<M::Result>(answer.result.get().as_bytes(), answer.attachments)
                 .map_err(|error| PageLinkError::Message(Box::new(error)))
-        }
+        })
     }
 }
 

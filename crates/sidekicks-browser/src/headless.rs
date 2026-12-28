@@ -385,11 +385,11 @@ impl Browsers {
     }
 
     /// Hold the profile directory through the entire copy, including the desktop's reply.
-    pub(crate) async fn with_primary(
+    pub(crate) async fn with_primary<F: Future<Output = Result<()>> + Send>(
         &self,
         create: bool,
         entering: bool,
-        transfer: impl AsyncFnOnce(Arc<Connection>) -> Result<()>,
+        transfer: impl FnOnce(Arc<Connection>) -> F + Send,
     ) -> Result<()> {
         let mut active = self.active().await?;
         if entering
@@ -517,9 +517,9 @@ impl Browsers {
 
     /// Excludes profile creation and retirement while clearing site data, so
     /// carrying a temporary profile back cannot restore a just-cleared cookie.
-    pub(crate) async fn each_profile(
+    pub(crate) async fn each_profile<F: Future<Output = Result<()>> + Send>(
         &self,
-        clear: impl AsyncFn(Arc<Connection>) -> Result<()>,
+        clear: impl Fn(Arc<Connection>) -> F + Send,
     ) -> Result<()> {
         let mut active = self.active().await?;
         if let Some(primary) = self.primary_locked(&mut active, false).await? {

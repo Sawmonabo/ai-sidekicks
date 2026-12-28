@@ -468,10 +468,13 @@ impl<L: PageLink + 'static> Browser<L> {
         } else {
             self.inner.pages.partitions(&origins).await?
         };
+        let site = domain.as_deref();
+        let origins = origins.as_slice();
+        let partitions = partitions.as_slice();
         self.inner
             .browsers
-            .each_profile(async |connection| {
-                if let Some(site) = &domain {
+            .each_profile(|connection| async move {
+                if let Some(site) = site {
                     let mut expired = Vec::new();
                     for mut cookie in Destination::Background(&connection).read().await? {
                         if self::domain(field(&cookie, "domain")?) == site {
@@ -488,19 +491,15 @@ impl<L: PageLink + 'static> Browser<L> {
                         .await?;
                 }
                 if !cookies_only {
-                    storage::clear(&connection, &origins, &partitions).await?;
+                    storage::clear(&connection, origins, partitions).await?;
                 }
                 if let Some(copy) = connection.profile.secondary() {
-                    lock(copy)
-                        .cleared(if cookies_only { &[] } else { &origins }, domain.as_deref());
+                    lock(copy).cleared(if cookies_only { &[] } else { origins }, site);
                 }
                 Ok(())
             })
             .await?;
-        self.inner
-            .pages
-            .forget_cookie_copies(domain.as_deref())
-            .await?;
+        self.inner.pages.forget_cookie_copies(site).await?;
         if !cookies_only {
             // A target may have redirected while its storage was being cleared.
             // Leave the index intact for a retry if any part is unaccounted for.
@@ -529,7 +528,7 @@ impl<L: PageLink + 'static> Browser<L> {
                     ),
                     bindings: StatementBindings::Named(vec![text_binding(
                         "@origins",
-                        &serde_json::to_string(&origins)?,
+                        &serde_json::to_string(origins)?,
                     )]),
                     expected_row_count: None,
                 }])
