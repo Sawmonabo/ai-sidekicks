@@ -13,6 +13,7 @@ use sidekicks_contracts::git::hosting::{
     ChangeRequestDetail, ChangeRequestFrame, ChangeRequestIdentity, ChangeRequestReadDepth,
     ChangeRequestState, ChangeRequestSummary, GitChangeRequestSubscribeRequest, GitHostKind,
 };
+use sidekicks_contracts::git::local::GitBranchContextReadResponse;
 use sidekicks_contracts::git::methods::GitChangeRequestSubscribe;
 use sidekicks_contracts::git::shared::HostHandle;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
@@ -122,6 +123,7 @@ pub(super) struct Reader {
 struct Latest {
     frame: ChangeRequestFrame,
     cache: SummaryCache,
+    summary_branch: Option<String>,
     revision: u64,
     applied: u64,
     refresh_at: Instant,
@@ -241,6 +243,7 @@ impl Readers {
             latest: AsyncMutex::new(Latest {
                 frame: empty(depth, None),
                 cache: SummaryCache::default(),
+                summary_branch: None,
                 revision: 0,
                 applied: 0,
                 refresh_at: Instant::now(),
@@ -409,6 +412,38 @@ impl Readers {
         }
         drop(latest);
         (reader, failure)
+    }
+
+    /// Share Review's viewer, conditional list and host deadline. If the host is
+    /// unavailable the local actions still work, without offering a duplicate opening.
+    pub(super) async fn ship(
+        &self,
+        checkout: &Checkout,
+        context: &mut GitBranchContextReadResponse,
+    ) {
+        let depth = ChangeRequestReadDepth::Summary;
+        for refresh in [false, true] {
+            let (reader, error) = self.load(checkout, None, depth, None, None, refresh).await;
+            let latest = reader.latest.lock().await;
+            if error.is_some() || latest.access_lost || latest.applied != *reader.changed.borrow() {
+                return;
+            }
+            if let ChangeRequestFrame::Summary {
+                host_kind,
+                requests,
+                last_read_failed_at: None,
+                ..
+            } = &latest.frame
+            {
+                if latest.summary_branch.as_deref() != Some(context.head_branch.as_str()) {
+                    // The shared frame may still belong to the previous branch.
+                    continue;
+                }
+                context.host_kind = *host_kind;
+                context.change_requests.clone_from(requests);
+            }
+            return;
+        }
     }
 
     /// A watch keeps this reader alive until the next refresh. Never deliver from a stale frame.
@@ -777,6 +812,7 @@ impl Latest {
                 if let Some(rows) = host.refresh(&branch, viewer, &mut self.cache).await? {
                     *requests = rows;
                 }
+                self.summary_branch = Some(branch);
                 *host_kind = Some(host.kind());
                 *read_at = Some(WireInstant::now());
                 *last_read_failed_at = None;

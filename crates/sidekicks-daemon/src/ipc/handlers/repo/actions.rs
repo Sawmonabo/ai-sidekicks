@@ -205,15 +205,16 @@ impl Actions {
         session: SessionId,
     ) -> Result<GitBranchContextReadResponse, HandlerError> {
         let checkout = self.checkout(session).await?;
-        read_with_one_retry(
-            || checkout.context(),
-            |error| {
-                matches!(error, ActionError::Git(_) | ActionError::Read(_))
-                    || matches!(error, ActionError::Hosting(cause) if cause.is_retryable())
-            },
+        let mut context = read_with_one_retry(
+            || checkout.local_context(),
+            |error| matches!(error, ActionError::Git(_) | ActionError::Read(_)),
         )
         .await
-        .map_err(read_failure)
+        .map_err(read_failure)?;
+        if context.has_remote && context.head_branch.as_str() != "HEAD" {
+            self.requests.ship(&checkout, &mut context).await;
+        }
+        Ok(context)
     }
 
     async fn plan(

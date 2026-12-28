@@ -228,6 +228,7 @@ pub(in super::super) async fn apply(
         request.target_project_id,
         number.get()
     );
+    host.require_viewer(&confirmation.context.viewer_id).await?;
     let submitted = match confirmation.action {
         MergeAction::Merge { method } | MergeAction::EnableAutoMerge { method } => {
             let auto = matches!(confirmation.action, MergeAction::EnableAutoMerge { .. });

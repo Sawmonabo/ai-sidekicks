@@ -14,10 +14,7 @@ use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::web_address::WebAddress;
 use sidekicks_contracts::wire::text::NonEmptyText;
 
-use super::{
-    GitHosting, HostingError, Output, account_status, github, gitlab, invoke, request_order,
-    tool_name,
-};
+use super::{GitHosting, HostingError, Output, github, gitlab, invoke, request_order, tool_name};
 use crate::git::diff::DiffError;
 use crate::git::diff::branch::merge_base;
 use crate::git::diff::catalog::{FileStream, stream_patches};
@@ -57,17 +54,9 @@ struct Label {
 }
 
 impl GitHosting<'_> {
-    async fn require_account(&self) -> Result<(), HostingError> {
-        match account_status(self.git, self.kind, self.place, self.address().0).await {
-            Err(HostingError::Refused) => Err(HostingError::NotAvailable),
-            result => result,
-        }
-    }
-
     /// Lists a branch's requests with the newest open one first.
     pub async fn summaries(&self, branch: &str) -> Result<Vec<ChangeRequestSummary>, HostingError> {
         if self.kind == GitHostKind::Github {
-            self.require_account().await?;
             let mut rows = github::summaries(self, branch).await?;
             rows.sort_by_key(|row| request_order(row.state, row.number));
             return Ok(rows);
@@ -108,7 +97,6 @@ impl GitHosting<'_> {
         let tag = if cache.endpoint == endpoint && cache.viewer.as_ref() == Some(viewer) {
             cache.tag.as_deref()
         } else {
-            self.require_account().await?;
             None
         };
         let (mut summaries, tag) = match self.kind {

@@ -2,6 +2,7 @@
 //! retaining only noted paths and matching both ends of a rename.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde_json::{Value, json};
 use sha1::{Digest as _, Sha1};
@@ -18,6 +19,7 @@ const OUTSIDE: &str = "This file is outside the merge request diff.";
 /// Pairs each note with its host position. A stale head or unreadable file fails only its notes.
 pub(super) async fn prepare<'a>(
     host: &GitHosting<'_>,
+    root: &Path,
     request: &MergeRequest,
     notes: &'a [ReviewNote],
     failures: &mut Vec<ReviewNoteFailure>,
@@ -46,7 +48,7 @@ pub(super) async fn prepare<'a>(
         let files = stream_patches(
             host.git,
             host.place,
-            host.root,
+            root,
             refs.base_sha.as_str(),
             refs.head_sha.as_str(),
         )

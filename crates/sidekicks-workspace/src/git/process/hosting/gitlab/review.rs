@@ -2,6 +2,7 @@
 //! are different operations in GitLab, so a refused verdict must not requeue posted notes.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use semver::Version;
 use serde::Deserialize;
@@ -50,12 +51,13 @@ pub(in super::super) async fn submit(
     request: &GitReviewSubmitRequest,
     notes: &[ReviewNote],
     journal: &impl ReviewJournal,
+    root: &Path,
 ) -> Result<GitReviewSubmitResponse, HostingError> {
     let path = request_path(host, request.change_request_number);
     let (merge_request, viewer) = current(host, request).await?;
     let mut response = GitReviewSubmitResponse::default();
     let mut positions =
-        position::prepare(host, &merge_request, notes, &mut response.failures).await;
+        position::prepare(host, root, &merge_request, notes, &mut response.failures).await;
     let scoped = !positions.is_empty() && supports_draft_selection(host).await?;
     let drafts = format!("{path}/draft_notes");
     let mut selected = Vec::with_capacity(positions.len());
@@ -67,6 +69,8 @@ pub(in super::super) async fn submit(
             })
             .await?;
         for (note, position) in positions.drain(..) {
+            host.require_viewer(&request.review_context.viewer_id)
+                .await?;
             let input = json!({"note": note.body, "position": position});
             match host.api::<Draft>("POST", &drafts, Some(&input)).await {
                 Ok(draft) if draft.author_id == viewer && draft.note == note.body.as_str() => {
@@ -130,7 +134,12 @@ pub(in super::super) async fn submit(
             }
             response.verdict_failure = Some(reason(&error.to_string()));
         }
-        response.summary_posted = published.is_ok() && request.body.is_some();
+        if published.is_ok()
+            && let Some(body) = &request.body
+        {
+            discussions::confirm_summary(host, &path, viewer, body, after_note).await?;
+            response.summary_posted = true;
+        }
         confirm_drafts(
             host,
             &path,
@@ -142,8 +151,8 @@ pub(in super::super) async fn submit(
         )
         .await?;
     } else {
-        current(host, request).await?;
         for (note, position) in positions {
+            current(host, request).await?;
             let input = json!({"body": note.body, "position": position});
             match host
                 .api::<Discussion>("POST", &format!("{path}/discussions"), Some(&input))
@@ -167,9 +176,7 @@ pub(in super::super) async fn submit(
             }
         }
         if let Some(body) = &request.body {
-            if !selected.is_empty() {
-                current(host, request).await?;
-            }
+            current(host, request).await?;
             let input = json!({"body": body});
             match host
                 .api::<Published>("POST", &format!("{path}/notes"), Some(&input))
@@ -188,18 +195,16 @@ pub(in super::super) async fn submit(
         response.review_url = Some(merge_request.web_url);
     }
     if request.verdict != ReviewSubmitVerdict::Comment && response.verdict_failure.is_none() {
-        if !selected.is_empty() || request.body.is_some() {
-            current(host, request).await?;
-        }
+        current(host, request).await?;
         match decide(host, request, &path, viewer).await {
             Ok(()) => {
-                if request.verdict == ReviewSubmitVerdict::RequestChanges {
-                    current(host, request).await?;
-                    if !has_verdict(host, &path, viewer, request.verdict).await? {
-                        return Err(HostingError::Host(
-                            "GitLab couldn't confirm the request for changes.".into(),
-                        ));
-                    }
+                current(host, request).await?;
+                if request.verdict == ReviewSubmitVerdict::RequestChanges
+                    && !has_verdict(host, &path, viewer, request.verdict).await?
+                {
+                    return Err(HostingError::Host(
+                        "GitLab couldn't confirm the request for changes.".into(),
+                    ));
                 }
                 response.review_url = Some(request.request_url.clone());
             }
@@ -259,10 +264,8 @@ async fn current(
     host: &GitHosting<'_>,
     request: &GitReviewSubmitRequest,
 ) -> Result<(MergeRequest, u64), HostingError> {
-    let (merge, viewer) = tokio::try_join!(
-        read(host, request.change_request_number),
-        host.api::<User>("GET", "user", None),
-    )?;
+    let merge = read(host, request.change_request_number).await?;
+    let viewer: User = host.api("GET", "user", None).await?;
     if handle(viewer.id) != request.review_context.viewer_id {
         return Err(account_changed());
     }
@@ -401,6 +404,7 @@ async fn confirm_drafts(
     }
     for (note_id, draft) in unpublished {
         // A raced deletion cannot safely release the held note for another submission.
+        host.require_viewer(&handle(viewer)).await?;
         host.api_empty("DELETE", &format!("{drafts}/{draft}"), None)
             .await?;
         response

@@ -27,7 +27,22 @@ struct Mutation<T> {
 
 #[derive(Deserialize)]
 struct Pending {
-    review: Id,
+    review: AuthoredNode,
+}
+
+#[derive(Deserialize)]
+struct AuthoredNode {
+    id: HostHandle,
+    author: Option<Id>,
+}
+
+impl AuthoredNode {
+    fn verified_id(self, viewer: &HostHandle) -> Result<HostHandle, HostingError> {
+        if self.author.is_none_or(|author| author.id != *viewer) {
+            return Err(account_changed());
+        }
+        Ok(self.id)
+    }
 }
 
 #[derive(Deserialize)]
@@ -105,7 +120,9 @@ pub(in super::super) async fn submit(
         return Err(HostingError::Host("There are no comments to post.".into()));
     }
     let create = "mutation($input:AddPullRequestReviewInput!) {
-        result:addPullRequestReview(input:$input) { review:pullRequestReview { id } }
+        result:addPullRequestReview(input:$input) {
+            review:pullRequestReview { id author { ... on Node { id } } }
+        }
     }";
     let pending: Mutation<Pending> = graph(
         host,
@@ -115,7 +132,7 @@ pub(in super::super) async fn submit(
         }),
     )
     .await?;
-    let id = pending.result.review.id;
+    let id = pending.result.review.verified_id(&viewer)?;
     if !notes.is_empty() {
         journal
             .remember(&HostReview::Preparing {
@@ -124,7 +141,7 @@ pub(in super::super) async fn submit(
             })
             .await?;
     }
-    let (drafts, failures) = stage(host, notes, &id, &pull.head).await?;
+    let (drafts, failures) = stage(host, notes, &id, &pull.head, &viewer).await?;
     let mut response = GitReviewSubmitResponse {
         summary_posted: false,
         review_url: None,
@@ -143,7 +160,7 @@ pub(in super::super) async fn submit(
         return Err(HostingError::Refused);
     }
     if !review.pull.matches(request) {
-        discard(host, &id).await?;
+        discard(host, &id, &viewer).await?;
         response.verdict_failure = NonEmptyText::new("Pull request moved on — reload".into());
         return Ok(response);
     }
@@ -151,15 +168,16 @@ pub(in super::super) async fn submit(
         && request.body.is_none()
         && request.verdict == ReviewSubmitVerdict::Comment
     {
-        discard(host, &id).await?;
+        discard(host, &id, &viewer).await?;
         return Ok(response);
     }
+    host.require_viewer(&viewer).await?;
     let submitted = match publish(host, request, &id).await {
         Ok(review) => review,
         Err(error) => {
             let review = inspect(host, request, &id, &drafts, notes).await?;
             if review.state == "PENDING" {
-                discard(host, &id).await?;
+                discard(host, &id, &viewer).await?;
                 response.verdict_failure =
                     Some(NonEmptyText::new(error.to_string()).ok_or(HostingError::Refused)?);
                 return Ok(response);
@@ -178,6 +196,7 @@ async fn stage(
     notes: &[ReviewNote],
     id: &HostHandle,
     head: &GitObjectId,
+    viewer: &HostHandle,
 ) -> Result<(Drafts, Vec<ReviewNoteFailure>), HostingError> {
     #[derive(Deserialize)]
     struct Added {
@@ -189,14 +208,14 @@ async fn stage(
     }
     #[derive(Deserialize)]
     struct Comments {
-        nodes: [Id; 1],
+        nodes: [AuthoredNode; 1],
     }
 
     let mut drafts = Vec::new();
     let mut failures = Vec::new();
     let add = "mutation($input:AddPullRequestReviewThreadInput!) {
         result:addPullRequestReviewThread(input:$input) {
-            thread { comments(first:1) { nodes { id } } }
+            thread { comments(first:1) { nodes { id author { ... on Node { id } } } } }
         }
     }";
     for note in notes {
@@ -213,10 +232,11 @@ async fn stage(
             continue;
         }
         let input = thread_input(note, id);
+        host.require_viewer(viewer).await?;
         match graph::<Mutation<Added>>(host, add, json!({"input":input})).await {
             Ok(data) => {
                 let [comment] = data.result.thread.comments.nodes;
-                drafts.push((note.note_id, comment.id));
+                drafts.push((note.note_id, comment.verified_id(viewer)?));
             }
             Err(HostingError::Host(reason)) => {
                 failures.push(ReviewNoteFailure {
@@ -238,6 +258,7 @@ struct Review {
     body: String,
     commit: Option<Commit>,
     viewer_did_author: bool,
+    author: Option<Id>,
     url: HostingAddress,
     pull: ReviewedPull,
 }
@@ -274,7 +295,12 @@ impl Review {
         request: &GitReviewSubmitRequest,
         id: &HostHandle,
     ) -> Result<(), HostingError> {
-        if !self.viewer_did_author {
+        if !self.viewer_did_author
+            || self
+                .author
+                .as_ref()
+                .is_none_or(|author| author.id != request.review_context.viewer_id)
+        {
             return Err(account_changed());
         }
         if &self.id != id
@@ -328,7 +354,8 @@ fn account_changed() -> HostingError {
     HostingError::Host("The GitHub account changed. Check the account and reload.".into())
 }
 
-const REVIEW: &str = "id state body viewerDidAuthor url commit { oid }
+const REVIEW: &str =
+    "id state body viewerDidAuthor author { ... on Node { id } } url commit { oid }
     pull:pullRequest { id state url head:headRefOid base:baseRefOid target:baseRefName }";
 
 // Comments added in a browser while staging must not go out with this review.
@@ -394,13 +421,21 @@ async fn inspect(
     Ok(review)
 }
 
-async fn discard(host: &GitHosting<'_>, id: &HostHandle) -> Result<(), HostingError> {
+async fn discard(
+    host: &GitHosting<'_>,
+    id: &HostHandle,
+    viewer: &HostHandle,
+) -> Result<(), HostingError> {
+    host.require_viewer(viewer).await?;
     let discard = "mutation($id:ID!) {
         result:deletePullRequestReview(input:{pullRequestReviewId:$id}) {
-            review:pullRequestReview { id }
+            review:pullRequestReview { id author { ... on Node { id } } }
         }
     }";
-    let _: Mutation<Pending> = graph(host, discard, json!({"id":id})).await?;
+    let result: Mutation<Pending> = graph(host, discard, json!({"id":id})).await?;
+    if result.result.review.verified_id(viewer)? != *id {
+        return Err(HostingError::Refused);
+    }
     Ok(())
 }
 
@@ -421,7 +456,7 @@ pub(in super::super) async fn reconcile(
         failures: Vec::new(),
     };
     if review.state == "PENDING" {
-        discard(host, id).await?;
+        discard(host, id, &request.review_context.viewer_id).await?;
         response.verdict_failure = NonEmptyText::new(
             "The previous review was not posted. Submit again to send it.".into(),
         );
@@ -591,6 +626,7 @@ pub(in super::super) async fn resolve(
         id: HostHandle,
         pull: Id,
         resolved: bool,
+        resolver: Option<Id>,
     }
     if thread(
         host,
@@ -604,9 +640,15 @@ pub(in super::super) async fn resolve(
         return Ok(());
     }
     let query = "mutation($id:ID!) {
-        result:resolveReviewThread(input:{threadId:$id}) { thread { id pull:pullRequest { id } resolved:isResolved } }
+        result:resolveReviewThread(input:{threadId:$id}) {
+            thread { id pull:pullRequest { id } resolved:isResolved resolver:resolvedBy { id } }
+        }
     }";
     let data: Mutation<Resolution> = graph(host, query, json!({"id":request.thread_id})).await?;
+    let resolver = data.result.thread.resolver.ok_or(HostingError::Refused)?;
+    if resolver.id != request.review_context.viewer_id {
+        return Err(account_changed());
+    }
     if data.result.thread.id != request.thread_id
         || data.result.thread.pull.id != request.review_context.request_id
         || !data.result.thread.resolved
@@ -625,11 +667,12 @@ pub(in super::super) async fn reply(
     struct Reply {
         comment: Posted,
     }
-    if host.viewer().await? != request.review_context.viewer_id {
-        return Err(account_changed());
-    }
+    host.require_viewer(&request.review_context.viewer_id)
+        .await?;
     let query = "mutation($input:AddPullRequestReviewThreadReplyInput!) {
-        result:addPullRequestReviewThreadReply(input:$input) { comment { id url body author { ... on Node { id } } } }
+        result:addPullRequestReviewThreadReply(input:$input) {
+            comment { id url body author { ... on Node { id } } }
+        }
     }";
     let data: Mutation<Reply> = graph(
         host,
@@ -639,13 +682,15 @@ pub(in super::super) async fn reply(
         }),
     )
     .await?;
-    if !data
+    if data
         .result
         .comment
         .author
-        .is_some_and(|user| user.id == request.review_context.viewer_id)
-        || data.result.comment.body != request.body.as_str()
+        .is_none_or(|user| user.id != request.review_context.viewer_id)
     {
+        return Err(account_changed());
+    }
+    if data.result.comment.body != request.body.as_str() {
         return Err(HostingError::Refused);
     }
     Ok(GitReviewThreadReplyResponse {

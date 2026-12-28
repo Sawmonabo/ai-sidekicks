@@ -24,7 +24,6 @@ use sidekicks_session::review_note::store::{HeldReview, ReviewAttempt, SessionRe
 use sidekicks_std::retry::read::read_with_one_retry;
 use sidekicks_workspace::git::links;
 use sidekicks_workspace::git::process::hosting::HostingError;
-use sidekicks_workspace::git::repository::RequestSource;
 
 use super::{Actions, read_failure};
 
@@ -176,16 +175,15 @@ async fn submit(
     .await
     .map_err(refusal)?;
     held.select_branch_notes(&checkout).await.map_err(refusal)?;
+    let source = host
+        .note_source(&actions.reads, request, held.notes())
+        .await
+        .map_err(read_failure)?;
     let failures = if held
         .notes()
         .iter()
         .any(|note| note.side == ReviewNoteSide::Removed)
     {
-        let (place, root) = checkout.folder();
-        let source =
-            RequestSource::resolve(&actions.git, &actions.reads, place, root, &selected.url)
-                .await
-                .map_err(read_failure)?;
         let pair = host
             .comparison(number, source.as_ref())
             .await
@@ -206,7 +204,7 @@ async fn submit(
             ..GitReviewSubmitResponse::default()
         })
     } else {
-        host.submit(request, held.notes(), &*held)
+        host.submit(request, held.notes(), &*held, source.as_ref())
             .await
             .map(|mut result| {
                 result.failures.extend(failures);

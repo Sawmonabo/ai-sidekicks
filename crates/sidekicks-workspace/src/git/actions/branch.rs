@@ -134,31 +134,14 @@ impl Checkout {
         host.unambiguous_request(number).await
     }
 
-    /// Reads the ship strip, including the editable text offered for a request.
-    pub async fn context(&self) -> Result<GitBranchContextReadResponse, ActionError> {
+    /// Reads local Ship facts. The shared request reader adds any hosted branch summary.
+    pub async fn local_context(&self) -> Result<GitBranchContextReadResponse, ActionError> {
         let (branch, pending_operation, count) =
             tokio::try_join!(self.branch(), self.pending(), async {
                 Ok::<_, ActionError>(
                     count_changes(&self.git, self.place.as_ref(), &self.root).await?,
                 )
             },)?;
-        let mut change_requests = Vec::new();
-        let mut host_kind = None;
-        if branch.remote.is_some() && branch.head != "HEAD" {
-            let requests = async {
-                let host = self.hosting().await?;
-                Ok::<_, HostingError>((host.kind(), host.summaries(&branch.head).await?))
-            }
-            .await;
-            match requests {
-                Ok((kind, rows)) => {
-                    host_kind = Some(kind);
-                    change_requests = rows;
-                }
-                Err(HostingError::NotAvailable) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
         let (proposed_title, proposed_description) = if let Some(tip) = branch.tip {
             let text = self
                 .read(&[
@@ -188,8 +171,8 @@ impl Checkout {
             never_left_machine: !branch.pushed,
             has_remote: branch.remote.is_some(),
             pending_operation,
-            host_kind,
-            change_requests,
+            host_kind: None,
+            change_requests: Vec::new(),
             proposed_title,
             proposed_description,
             counts_as_of: self.counts_as_of.clone(),

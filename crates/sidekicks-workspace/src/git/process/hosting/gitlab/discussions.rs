@@ -40,6 +40,12 @@ struct Note {
     position: Option<Position>,
     resolvable: bool,
     resolved: Option<bool>,
+    resolved_by: Option<Resolver>,
+}
+
+#[derive(Deserialize)]
+struct Resolver {
+    id: u64,
 }
 
 #[derive(Deserialize)]
@@ -203,18 +209,18 @@ pub(super) async fn confirm_posts(
     Ok(())
 }
 
-// Resolve the request and viewer immediately before the operation. A project path
-// may be reassigned, so the discussion endpoint uses the verified numeric project.
+// A project path may be reassigned. Resolve the discussion on the numeric project
+// and check the selected viewer after the final request read.
 async fn thread_path(
     host: &GitHosting<'_>,
     number: ChangeRequestNumber,
     id: &HostHandle,
     context: &ReviewContext,
 ) -> Result<String, HostingError> {
-    let (merge, viewer) = tokio::try_join!(read(host, number), host.viewer())?;
-    if viewer != context.viewer_id || handle(merge.id) != context.request_id {
+    let merge = read(host, number).await?;
+    if handle(merge.id) != context.request_id {
         return Err(HostingError::Host(
-            "Request or account changed · Reload the review".into(),
+            "Request changed · Reload the review".into(),
         ));
     }
     discussion_path(
@@ -239,6 +245,8 @@ pub(in super::super) async fn previous_reply(
     )
     .await?;
     let current: Discussion = host.api("GET", &path, None).await?;
+    host.require_viewer(&request.review_context.viewer_id)
+        .await?;
     if current.id != request.thread_id {
         return Err(HostingError::Refused);
     }
@@ -273,6 +281,8 @@ pub(in super::super) async fn reply(
         &request.review_context,
     )
     .await?;
+    host.require_viewer(&request.review_context.viewer_id)
+        .await?;
     let reply: Reply = host
         .api(
             "POST",
@@ -304,6 +314,8 @@ pub(in super::super) async fn resolve(
     )
     .await?;
     let current: Discussion = host.api("GET", &path, None).await?;
+    host.require_viewer(&request.review_context.viewer_id)
+        .await?;
     if current.id != request.thread_id {
         return Err(HostingError::Refused);
     }
@@ -315,6 +327,27 @@ pub(in super::super) async fn resolve(
         .await?;
     if updated.id != request.thread_id || !updated.is_resolved() {
         return Err(HostingError::Host("GitLab left the thread open.".into()));
+    }
+    // Notes resolved earlier can legitimately belong to another reviewer.
+    let resolved: HashSet<_> = updated
+        .notes
+        .iter()
+        .filter(|note| {
+            note.resolved_by
+                .as_ref()
+                .is_some_and(|user| handle(user.id) == request.review_context.viewer_id)
+        })
+        .map(|note| note.id)
+        .collect();
+    let mut open = current
+        .notes
+        .iter()
+        .filter(|note| note.resolvable && note.resolved != Some(true))
+        .peekable();
+    if open.peek().is_none() || !open.all(|note| resolved.contains(&note.id)) {
+        return Err(HostingError::Host(
+            "Check who resolved the thread on GitLab.".into(),
+        ));
     }
     Ok(())
 }

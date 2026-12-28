@@ -14,7 +14,7 @@ use sidekicks_contracts::git::hosting::{
 use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostHandle, HostingAddress};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
-use sidekicks_contracts::review_note::{ReviewBranch, ReviewNote};
+use sidekicks_contracts::review_note::{ReviewBranch, ReviewNote, ReviewNoteSide};
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::redaction::{scrub_credentials, strip_url_queries};
 use sidekicks_platforms::find_executables;
@@ -112,28 +112,15 @@ pub async fn signed_in(
     kind: GitHostKind,
     host: &str,
 ) -> Result<bool, HostingError> {
-    match account_status(git, kind, None, host).await {
+    let args: &[&str] = match kind {
+        GitHostKind::Github => &["auth", "status", "--active", "--hostname", host],
+        GitHostKind::Gitlab => &["auth", "status", "--hostname", host],
+    };
+    match run(git, kind, None, None, args).await {
         Ok(_) => Ok(true),
         Err(HostingError::NotAvailable | HostingError::Refused) => Ok(false),
         Err(error) => Err(error),
     }
-}
-
-async fn account_status(
-    git: &GitRunner,
-    kind: GitHostKind,
-    place: Option<&Place>,
-    host: &str,
-) -> Result<(), HostingError> {
-    run(
-        git,
-        kind,
-        place,
-        None,
-        &["auth", "status", "--hostname", host],
-    )
-    .await
-    .map(|_| ())
 }
 
 /// One invocation of the hosting tool installed in the checkout's distribution.
@@ -508,6 +495,17 @@ impl<'repo> GitHosting<'repo> {
         ))
     }
 
+    // The CLI selects the active login for each invocation. Recheck after intervening
+    // reads or journal writes. The response must still confirm the intended actor.
+    async fn require_viewer(&self, expected: &HostHandle) -> Result<(), HostingError> {
+        if self.viewer().await? != *expected {
+            return Err(HostingError::Host(
+                "Account changed · Reload the request".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The authenticated account for this host in this execution environment.
     pub async fn viewer(&self) -> Result<HostHandle, HostingError> {
         match self.kind {
@@ -665,16 +663,41 @@ impl<'repo> GitHosting<'repo> {
         Ok(requests)
     }
 
+    /// Resolve object reads once for removed lines and GitLab's two-sided line positions.
+    /// Keep authentication and publication in the original session checkout.
+    pub async fn note_source(
+        &self,
+        pool: &DatabaseReadPool,
+        request: &GitReviewSubmitRequest,
+        notes: &[ReviewNote],
+    ) -> Result<Option<RequestSource>, HostingError> {
+        if !notes
+            .iter()
+            .any(|note| self.kind == GitHostKind::Gitlab || note.side == ReviewNoteSide::Removed)
+        {
+            return Ok(None);
+        }
+        let url = self.canonical_url(request.change_request_number, &request.request_url)?;
+        Ok(RequestSource::resolve(self.git, pool, self.place, self.root, &url).await?)
+    }
+
     /// Posts one verdict and the eligible notes, reporting partial failures by note.
     pub async fn submit(
         &self,
         request: &GitReviewSubmitRequest,
         notes: &[ReviewNote],
         journal: &impl ReviewJournal,
+        source: Option<&RequestSource>,
     ) -> Result<GitReviewSubmitResponse, HostingError> {
+        if source.is_some_and(|source| !request.targets(&source.url)) {
+            return Err(HostingError::Refused);
+        }
         match self.kind {
             GitHostKind::Github => github::submit(self, request, notes, journal).await,
-            GitHostKind::Gitlab => gitlab::submit(self, request, notes, journal).await,
+            GitHostKind::Gitlab => {
+                let root = source.map_or(self.root, |source| source.root.as_path());
+                gitlab::submit(self, request, notes, journal, root).await
+            }
         }
     }
 
