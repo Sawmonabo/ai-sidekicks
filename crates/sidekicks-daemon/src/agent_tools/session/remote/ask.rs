@@ -39,12 +39,14 @@ pub(super) fn register(
             let Some(other) = listing.selected(request.target) else {
                 return answer(Err(unavailable()));
             };
+            let authority = call.authority();
             let copy = call
                 .executor
                 .prepare_question(
                     other,
                     request.question.into_string(),
                     SideQuestionId::try_from(mint_uuid_v7()).expect("a minted question id"),
+                    move || authority.check(),
                 )
                 .await;
             call.check()?;

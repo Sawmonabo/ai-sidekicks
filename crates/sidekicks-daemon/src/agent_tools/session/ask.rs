@@ -5,6 +5,7 @@ use std::sync::Arc;
 use futures::future::Either;
 use sidekicks_agent::tools::session::ask::{SessionAskArguments, SessionAskResult, not_asked_self};
 use sidekicks_contracts::session::controls::methods::SideQuestionId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -12,13 +13,16 @@ use sidekicks_provider::driver::callback_tool::{
     CallbackToolInvocation, CallbackToolSessionLink, CallbackToolStanding,
 };
 use sidekicks_provider::driver::session_control::{AskSideQuestionParams, SideQuestionPurpose};
-use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_provider::runtime_binding::store::RuntimeBinding;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
+use sidekicks_store::events::session::ownership;
 
 use super::{
     CallerReference, Selected, SessionDirectoryEntry, SessionDirectoryListing, SessionToolExecutor,
     ToolResult, tool_error,
 };
 use crate::agent_tools::AgentToolError;
+use crate::orchestration::session_directory::SessionDirectory;
 
 impl SessionToolExecutor {
     /// Holds the answer while the provider can wait, then delivers it to the caller once.
@@ -57,8 +61,11 @@ impl SessionToolExecutor {
                 (name, Either::Left(copy), None)
             }
             Selected::Local(other) => {
+                let invocation = call.clone();
                 let copy = self
-                    .prepare_question(other, request.question.into_string(), copy_id)
+                    .prepare_question(other, request.question.into_string(), copy_id, move || {
+                        super::acting_level(&invocation).map(drop)
+                    })
                     .await?;
                 let link = if call.terminal.is_none() && other.has_record {
                     Some(other.hosted_id()?)
@@ -115,76 +122,108 @@ impl SessionToolExecutor {
         Ok(result)
     }
 
-    /// Resolve the owner's driver and original conversation before starting any
-    /// work. Both local and peer questions use the same restricted copy.
-    pub(super) async fn prepare_question(
+    /// Keep the target admission in the copy itself, including after a background
+    /// handoff. Both a local call and an inbound peer still own their own grant.
+    pub(super) async fn prepare_question<F>(
         &self,
         other: &SessionDirectoryEntry,
         question: String,
         side_question_id: SideQuestionId,
-    ) -> ToolResult<impl Future<Output = ToolResult> + Send + 'static + use<>> {
+        authorize: F,
+    ) -> ToolResult<impl Future<Output = ToolResult> + Send + 'static + use<F>>
+    where
+        F: Fn() -> ToolResult<()> + Send + 'static,
+    {
         let target = other.session_id()?;
-        let hosted = !other.origin.is_typed_in_terminal();
-        let (driver, resume) = if hosted {
-            let resume = self
-                .actions
-                .providers
-                .read_stored_resume(target)
-                .await
-                .map_err(tool_error)?
-                .ok_or_else(|| {
-                    AgentToolError::Refused(
-                        "The session has no conversation to ask about yet.".into(),
-                    )
-                })?;
-            // Composition may have overlapped a move to a different conversation
-            // or payer. Check the same leg and address before handing it to the driver.
-            let directory = Arc::clone(&self.directory);
-            let binding = resume.binding_id.clone();
-            let payer = resume.resume.provider_account_id.clone();
-            let expected = other.reference();
-            let current = self
-                .pool
-                .read(ReadLength::Short, move |reader| {
-                    let snapshot = reader.unchecked_transaction()?;
-                    let selected = directory
-                        .addressed_lead(&snapshot, target)
-                        .map_err(AgentToolError::failed)?;
-                    Ok::<_, AgentToolError>(selected.is_some_and(|(lead, conversation)| {
-                        Some(conversation) == expected
-                            && lead.binding.is_some_and(|leg| {
-                                leg.id == binding && leg.spawn_config.provider_account_id == payer
-                            })
-                    }))
-                })
-                .await?;
-            if !current {
-                return Err(AgentToolError::Refused(
-                    "The conversation changed. List sessions again.".into(),
-                ));
-            }
-            (resume.driver, Some((resume.binding_id, resume.resume)))
-        } else {
-            (
-                self.providers.lookup(&other.provider).map_err(tool_error)?,
-                None,
-            )
+        // A terminal can own a conversation with a hosted record. Its private
+        // routing reference is different from the session that can be moved.
+        let terminal = other.origin.is_typed_in_terminal();
+        let record = (!terminal || other.has_record)
+            .then(|| other.hosted_id())
+            .transpose()?;
+        let admission = match record {
+            Some(id) => Some(
+                ownership::admit::<AgentToolError>(&self.pool, id)
+                    .await?
+                    .ok_or_else(|| AgentToolError::Refused(ownership::READ_ONLY.into()))?,
+            ),
+            None => None,
         };
+        let provider = other.provider.clone();
+        let expected = other.reference();
+        let directory = Arc::clone(&self.directory);
+        let pool = Arc::clone(&self.pool);
+        let providers = Arc::clone(&self.actions.providers);
+        let drivers = Arc::clone(&self.providers);
         let cursors = Arc::clone(&self.actions.cursors);
+        // Keep preparation in the original call. Only waiting for a copy should
+        // consume the provider's foreground wait or create a background task.
+        let prepared = if terminal {
+            None
+        } else {
+            let expected = expected.ok_or_else(no_conversation)?;
+            let (leg, address) = read_target(&pool, &directory, target).await?;
+            if address != expected {
+                return Err(changed());
+            }
+            Some((
+                leg.spawn_config.provider_account_id,
+                providers.read_stored_resume(target).await,
+            ))
+        };
         Ok(async move {
-            let answer = if let Some((binding_id, resume)) = resume {
-                let _copy = cursors.hold_copy(target, binding_id.clone());
-                driver
-                    .ask_side_question(AskSideQuestionParams {
-                        session_id: target,
-                        purpose: SideQuestionPurpose::SessionAsk,
-                        binding_id,
-                        side_question_id,
-                        question,
-                        resume: Some(resume),
-                    })
-                    .await
+            let _admission = admission;
+            let answer = if let Some((mut payer, initial)) = prepared {
+                let mut first = Some(initial);
+                loop {
+                    let attempt = match first.take() {
+                        Some(initial) => initial,
+                        None => providers.read_stored_resume(target).await,
+                    };
+                    // The selected address includes the provider, home and native
+                    // conversation. A payer change can relaunch that same conversation.
+                    let publication = cursors.hold_binding_publication(target).await;
+                    let (current, address) = read_target(&pool, &directory, target).await?;
+                    if Some(address) != expected {
+                        return Err(changed());
+                    }
+                    authorize()?;
+                    if current.spawn_config.provider_account_id != payer {
+                        // Discard even a composition failure on the previous payer.
+                        payer = current.spawn_config.provider_account_id;
+                        continue;
+                    }
+                    let copy = attempt.map_err(tool_error)?.ok_or_else(no_conversation)?;
+                    if copy.binding_id != current.id
+                        || Some(&copy.resume.resume_handle) != current.resume_handle.as_ref()
+                    {
+                        return Err(changed());
+                    }
+                    if current.spawn_config.provider_account_id != copy.resume.provider_account_id {
+                        continue;
+                    }
+                    let _copy = cursors.hold_copy(target, copy.binding_id.clone());
+                    drop(publication);
+                    break copy
+                        .driver
+                        .ask_side_question(AskSideQuestionParams {
+                            session_id: target,
+                            purpose: SideQuestionPurpose::SessionAsk,
+                            binding_id: copy.binding_id,
+                            side_question_id,
+                            question,
+                            resume: Some(copy.resume),
+                        })
+                        .await;
+                }
             } else {
+                if let Some(id) = record
+                    && Some(read_target(&pool, &directory, id).await?.1) != expected
+                {
+                    return Err(changed());
+                }
+                let driver = drivers.lookup(&provider).map_err(tool_error)?;
+                authorize()?;
                 driver
                     .ask_terminal_session(target.to_string(), question)
                     .await
@@ -194,4 +233,29 @@ impl SessionToolExecutor {
             Ok(answer.into_string())
         })
     }
+}
+
+async fn read_target(
+    pool: &DatabaseReadPool,
+    directory: &Arc<SessionDirectory>,
+    session_id: SessionId,
+) -> ToolResult<(RuntimeBinding, SessionId)> {
+    let directory = Arc::clone(directory);
+    pool.read(ReadLength::Short, move |reader| {
+        let snapshot = reader.unchecked_transaction()?;
+        let (lead, address) = directory
+            .addressed_lead(&snapshot, session_id)
+            .map_err(AgentToolError::failed)?
+            .ok_or_else(changed)?;
+        Ok::<_, AgentToolError>((lead.binding.ok_or_else(changed)?, address))
+    })
+    .await
+}
+
+fn changed() -> AgentToolError {
+    AgentToolError::Refused("The conversation changed. List sessions again.".into())
+}
+
+fn no_conversation() -> AgentToolError {
+    AgentToolError::Refused("The session has no conversation to ask about yet.".into())
 }
