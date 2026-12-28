@@ -43,19 +43,55 @@ fn path_of(name: &[u8]) -> Result<FilesystemPath, GitError> {
         .map_err(|error| GitError::PathText(io::Error::other(error)))
 }
 
-pub(super) async fn scan(
+pub(super) async fn preview(
     git: &GitRunner,
     root: &Path,
     is_git: bool,
+) -> Result<WorkspaceTransferPreview, TransferError> {
+    let scan = scan(
+        git,
+        root,
+        is_git,
+        Purpose::Preview,
+        &CancellationToken::new(),
+    )
+    .await?;
+    if json_utf8_byte_length(&scan.preview)? > MAX_MESSAGE_BYTES {
+        return Err(TransferError::Unsupported);
+    }
+    Ok(scan.preview)
+}
+
+enum Purpose<'a> {
+    Preview,
+    Capture(Option<&'a WorkspaceTransferSelection>),
+}
+
+async fn scan(
+    git: &GitRunner,
+    root: &Path,
+    is_git: bool,
+    purpose: Purpose<'_>,
     cancel: &CancellationToken,
 ) -> Result<Scan, TransferError> {
+    let previewing = matches!(purpose, Purpose::Preview);
+    let selected = match purpose {
+        Purpose::Capture(Some(selection)) => {
+            Some(selection.files.iter().cloned().collect::<BTreeSet<_>>())
+        }
+        _ => None,
+    };
     let mut can_capture = true;
     let (head, index, local_commits, mut entries) = if is_git {
         let head = destination_head(git, None, root).await?;
         let index = objects::index(git, root).await?;
-        let count = read_unpushed_commit_count(git, None, root, Some(&head))
-            .await
-            .map_err(io::Error::other)?;
+        let count = if previewing {
+            read_unpushed_commit_count(git, None, root, Some(&head))
+                .await
+                .map_err(io::Error::other)?
+        } else {
+            SafeInt::ZERO
+        };
         let mut names = BTreeMap::new();
         let status = git
             .run(None, objects::command(root, &IgnoredFiles::Listed.status()))
@@ -64,7 +100,15 @@ pub(super) async fn scan(
             return Err(TransferError::Invalid);
         }
         changes(&status.stdout, |name, original, row| {
-            let key = path_of(name)?;
+            let key = if matches!(row, Change::Ignored | Change::Untracked) {
+                // An optional name outside the wire vocabulary cannot be chosen.
+                let Ok(path) = path_of(name) else {
+                    return Ok(());
+                };
+                path
+            } else {
+                path_of(name)?
+            };
             if original
                 && matches!(
                     row,
@@ -106,6 +150,9 @@ pub(super) async fn scan(
             })
             .await?;
         }
+        if let Some(wanted) = &selected {
+            names.retain(|key, entry| entry.staged || entry.unstaged || wanted.contains(key));
+        }
         (
             Some(head),
             index,
@@ -115,7 +162,8 @@ pub(super) async fn scan(
     } else {
         let path = root.to_owned();
         let stop = cancel.clone();
-        let names = tokio::task::spawn_blocking(move || plain(&path, &stop)).await??;
+        let names = tokio::task::spawn_blocking(move || plain(&path, selected, previewing, &stop))
+            .await??;
         (None, Vec::new(), SafeInt::ZERO, names)
     };
     entries.sort_unstable_by(|a, b| {
@@ -136,13 +184,16 @@ pub(super) async fn scan(
         hash.update(held.identity()?.to_string());
         for entry in &mut entries {
             canceled(&stop)?;
-            if entry.untracked
-                && !entry_identity(&root.join(files::relative(&entry.path)?))?
-                    .metadata
-                    .is_file()
-            {
-                entry.untracked = false;
-                entry.ignored = true;
+            if entry.untracked {
+                let file = match files::relative(&entry.path) {
+                    Ok(relative) => entry_identity(&root.join(relative))?.metadata.is_file(),
+                    Err(_) if previewing || is_git => false,
+                    Err(error) => return Err(error),
+                };
+                if !file {
+                    entry.untracked = false;
+                    entry.ignored = true;
+                }
             }
             // The offer records the eligible new names separately. Unselected files
             // cannot invalidate the mandatory Git state or reveal their contents.
@@ -180,9 +231,6 @@ pub(super) async fn scan(
         })
     })
     .await??;
-    if json_utf8_byte_length(&preview)? > MAX_MESSAGE_BYTES {
-        return Err(TransferError::Unsupported);
-    }
     Ok(Scan {
         preview,
         index,
@@ -204,11 +252,23 @@ fn new_entry(path: FilesystemPath) -> WorkspaceTransferFile {
 
 fn plain(
     root: &Path,
+    selected: Option<BTreeSet<FilesystemPath>>,
+    previewing: bool,
     cancel: &CancellationToken,
 ) -> Result<Vec<WorkspaceTransferFile>, TransferError> {
     let mut entries = Vec::new();
     let mut excluded = BTreeSet::new();
     let git_name = std::ffi::OsStr::new(GIT_ENTRY_NAME);
+    let included = selected.as_ref().map(|names| {
+        names
+            .iter()
+            .flat_map(|name| {
+                Path::new(name.as_str())
+                    .ancestors()
+                    .map(|part| root.join(part))
+            })
+            .collect::<BTreeSet<_>>()
+    });
     let walk = WalkBuilder::new(root)
         .hidden(false)
         .parents(false)
@@ -216,7 +276,12 @@ fn plain(
         .git_global(false)
         .git_exclude(false)
         .follow_links(false)
-        .filter_entry(move |entry| !entry.file_name().eq_ignore_ascii_case(git_name))
+        .filter_entry(move |entry| {
+            !entry.file_name().eq_ignore_ascii_case(git_name)
+                && included
+                    .as_ref()
+                    .is_none_or(|paths| paths.contains(entry.path()))
+        })
         .build();
     let relative = |path: &Path| -> Result<FilesystemPath, TransferError> {
         let name = path.strip_prefix(root).map_err(io::Error::other)?;
@@ -233,6 +298,9 @@ fn plain(
         }
         excluded.remove(entry.path());
         if entry.depth() == 0 || entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            if !previewing {
+                continue;
+            }
             // Only enumerate the entries of a folder the ignore walker admitted. A name that
             // the walker skips remains excluded, without opening it or descending inside.
             for child in std::fs::read_dir(entry.path())? {
@@ -243,13 +311,19 @@ fn plain(
                 }
             }
         } else {
-            let mut file = new_entry(relative(entry.path())?);
+            let name = match relative(entry.path()) {
+                Ok(name) => name,
+                Err(_) if previewing => continue,
+                Err(error) => return Err(error),
+            };
+            let mut file = new_entry(name);
             file.untracked = true;
             entries.push(file);
         }
     }
     for path in excluded {
-        let mut file = new_entry(relative(&path)?);
+        let Ok(name) = relative(&path) else { continue };
+        let mut file = new_entry(name);
         file.ignored = true;
         entries.push(file);
     }
@@ -358,7 +432,7 @@ pub(super) async fn fingerprint(
     cancel: &CancellationToken,
 ) -> Result<Sha256Hex, TransferError> {
     canceled(cancel)?;
-    let scan = scan(git, root, is_git, cancel).await?;
+    let scan = scan(git, root, is_git, Purpose::Capture(selection), cancel).await?;
     let (paths, _) = selected_paths(&scan, selection)?;
     let cancel = cancel.clone();
     let root = root.to_owned();
@@ -378,7 +452,14 @@ pub(super) async fn freeze(
     selection: Option<&WorkspaceTransferSelection>,
     payload: &WorkspacePayload,
 ) -> Result<Sha256Hex, TransferError> {
-    let scan = scan(git, root, input.is_git, &payload.cancel).await?;
+    let scan = scan(
+        git,
+        root,
+        input.is_git,
+        Purpose::Capture(selection),
+        &payload.cancel,
+    )
+    .await?;
     let (paths, staged) = selected_paths(&scan, selection)?;
     let Scan {
         head,

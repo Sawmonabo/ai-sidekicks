@@ -170,9 +170,7 @@ pub async fn preview(
     if let Some(guest) = distribution_place(place) {
         return distribution::preview(git, guest, root, is_git).await;
     }
-    Ok(capture::scan(git, root, is_git, &CancellationToken::new())
-        .await?
-        .preview)
+    capture::preview(git, root, is_git).await
 }
 
 /// Read the exact commit available at the chosen destination. Fail on a missing HEAD.

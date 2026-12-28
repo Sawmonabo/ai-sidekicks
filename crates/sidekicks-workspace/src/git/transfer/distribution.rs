@@ -135,10 +135,10 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
     match task {
         Task::Preview(root, is_git) => {
             require_absolute(&root)?;
-            let scan = capture::scan(git, &root, is_git, &cancel)
+            let preview = capture::preview(git, &root, is_git)
                 .await
                 .map_err(io::Error::other)?;
-            stream.reply(&scan.preview).await
+            stream.reply(&preview).await
         }
         Task::Capture(root, input, path) => {
             require_absolute(&root)?;
