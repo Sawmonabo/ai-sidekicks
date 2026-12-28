@@ -116,6 +116,9 @@ handed back, canceled or superseded (78). Check the receipt before sending anoth
 Run `sidekicks session watch <session-id>` for past and new events. Add `--after <cursor>`
 to resume after the last event received. Use `transcriptCursors.latest` from `show --json`
 to follow changes from that reading onward. With `--json`, watch writes one frame per line.
+Each `blockStarts` array contains bytes. Read each group of four bytes as a little-endian
+unsigned integer to get a Markdown block's offset in UTF-16 code units from the start of
+the row's text after removing terminal escape sequences.
 Save the last `changes[].cursor` for that session, keeping it across an empty `caughtUp`
 frame. A `behind` frame signals a gap and ends the watch with exit 75. Read the session
 again before resuming at its latest cursor. Ctrl-C stops the command and leaves the session

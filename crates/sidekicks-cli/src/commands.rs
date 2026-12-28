@@ -11,6 +11,7 @@ use sidekicks_client::transport::json_rpc::JsonRpcClient;
 use sidekicks_client::transport::subscription::Subscription;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::method::{Method, SubscriptionMethod};
+use sidekicks_contracts::wire::attachment;
 use sidekicks_platforms::wsl::GuestCli;
 use sidekicks_std::terminal_text::strip_terminal_controls;
 use tokio_util::sync::CancellationToken;
@@ -101,7 +102,7 @@ impl CommandClient<'_> {
         text: impl FnOnce(&T) -> anyhow::Result<String>,
     ) -> anyhow::Result<String> {
         if self.json {
-            Ok(serde_json::to_string(result)?)
+            Ok(attachment::to_standalone_json(result)?)
         } else {
             text(result)
         }

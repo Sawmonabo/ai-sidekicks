@@ -17,7 +17,7 @@ use crate::schema::{ReceivedCheckError, received_check};
 
 thread_local! {
     static INCOMING: RefCell<Option<Incoming>> = const { RefCell::new(None) };
-    static OUTGOING: RefCell<Option<Vec<ByteBuffer>>> = const { RefCell::new(None) };
+    static OUTGOING: RefCell<Option<Outgoing>> = const { RefCell::new(None) };
 }
 
 /// Why a message's attachments do not match its JSON.
@@ -39,6 +39,14 @@ pub enum AttachmentError {
 struct Incoming {
     attachments: Vec<ByteBuffer>,
     is_taken: Vec<bool>,
+}
+
+/// Where a typed byte member goes during this write.
+enum Outgoing {
+    /// The wire carries buffers beside the message in placeholder order.
+    Attachments(Vec<ByteBuffer>),
+    /// A standalone JSON document carries the bytes in the member itself.
+    StandaloneJson,
 }
 
 /// Restores the thread's previous attachment context when a parse or a write ends, a panic among
@@ -215,13 +223,24 @@ pub fn write<T: Serialize>(value: &T) -> Result<(Vec<u8>, Vec<ByteBuffer>), serd
     Ok((json?, attachments))
 }
 
+/// Render JSON for display with [`Bytes`] as byte arrays, propagating serialization errors.
+/// Use [`write()`] for wire messages.
+pub fn to_standalone_json<T: Serialize>(value: &T) -> serde_json::Result<String> {
+    let _guard = ContextGuard::enter(&OUTGOING, Outgoing::StandaloneJson);
+    serde_json::to_string(value)
+}
+
 /// Runs `serialize` as one message's write, so every byte member it serializes writes its
 /// placeholder, and returns its result with the attachments those members wrote, in order.
 pub(crate) fn collect_attachments<R>(serialize: impl FnOnce() -> R) -> (R, Vec<ByteBuffer>) {
-    let guard = ContextGuard::enter(&OUTGOING, Vec::new());
+    let guard = ContextGuard::enter(&OUTGOING, Outgoing::Attachments(Vec::new()));
     let written = serialize();
     let attachments = guard
         .take()
+        .and_then(|context| match context {
+            Outgoing::Attachments(buffers) => Some(buffers),
+            Outgoing::StandaloneJson => None,
+        })
         .expect("the guard holds this write's attachments");
     (written, attachments)
 }
@@ -290,14 +309,17 @@ impl<'de, const MIN: usize, const MAX: usize> Deserialize<'de> for Bytes<MIN, MA
 
 impl<const MIN: usize, const MAX: usize> Serialize for Bytes<MIN, MAX> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let index = OUTGOING.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            let outgoing = slot
-                .as_mut()
-                .ok_or_else(|| S::Error::custom("bytes written outside a message"))?;
-            outgoing.push(self.0.clone());
-            Ok(outgoing.len() - 1)
+        let index = OUTGOING.with(|slot| match slot.borrow_mut().as_mut() {
+            Some(Outgoing::Attachments(buffers)) => {
+                buffers.push(self.0.clone());
+                Ok(Some(buffers.len() - 1))
+            }
+            Some(Outgoing::StandaloneJson) => Ok(None),
+            None => Err(S::Error::custom("bytes written outside a message")),
         })?;
+        let Some(index) = index else {
+            return serializer.serialize_bytes(self.as_bytes());
+        };
         let mut placeholder = serde_json::Map::new();
         placeholder.insert("$bytes".into(), index.into());
         placeholder.serialize(serializer)
@@ -361,7 +383,9 @@ mod tests {
     use serde::de::DeserializeOwned;
     use serde::{Deserialize, Serialize};
 
-    use super::{AttachmentError, Bytes, ReceivedError, parse, parse_received, write};
+    use super::{
+        AttachmentError, Bytes, ReceivedError, parse, parse_received, to_standalone_json, write,
+    };
     use crate::artifacts::ingest::ArtifactIngestWriteRequest;
     use crate::jsonrpc::issue::IssuePathSegment;
     use crate::session::goal::SessionGoalUpdatedPayload;
@@ -392,6 +416,13 @@ mod tests {
         )
         .expect("both attachments are referenced once");
         assert_eq!(accepted.audio.as_bytes(), b"abc");
+        let displayed =
+            to_standalone_json(&accepted).expect("a standalone frame carries its bytes");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&displayed).expect("one JSON frame"),
+            serde_json::json!({"audio": b"abc", "marker": b"m"})
+        );
+        assert!(serde_json::to_string(&accepted).is_err());
 
         for (json, attachments) in [
             (
