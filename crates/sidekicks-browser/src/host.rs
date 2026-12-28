@@ -195,7 +195,7 @@ impl<L: PageLink + 'static> Browser<L> {
             .await?;
         self.selection_changed(session.id);
         page.commands(None)
-            .refresh(&mut frame.pages[at], None)
+            .refresh_restored(&mut frame.pages[at], false)
             .await?;
         self.inner.pages.save(&session, frame, None).await
     }
@@ -396,13 +396,9 @@ impl<L: PageLink + 'static> Browser<L> {
         page.commands(admission)
             .send("Page.bringToFront", json!({}))
             .await?;
-        if frame.pages[at].released
-            || !matches!(frame.pages[at].load_state, PreviewPageLoadState::Failed {})
-        {
-            page.commands(None)
-                .refresh(&mut frame.pages[at], None)
-                .await?;
-        }
+        page.commands(None)
+            .refresh_restored(&mut frame.pages[at], false)
+            .await?;
         frame.active_index = pages::active(Some(at));
         self.inner.pages.save(session, frame, None).await?;
         self.selection_changed(session.id);

@@ -4,14 +4,14 @@ use std::sync::Arc;
 
 use serde_json::json;
 use sidekicks_contracts::preview::page::{
-    PreviewPage, PreviewPageId, PreviewPageListFrame, PreviewPageRequest,
+    PreviewPage, PreviewPageId, PreviewPageListFrame, PreviewPageLoadState, PreviewPageRequest,
 };
 use sidekicks_std::mutex_lock::lock;
 use tokio::time::Instant;
 use url::Url;
 
 use super::{Browser, LivePages};
-use crate::cdp::{Page, Result, field};
+use crate::cdp::{Commands, Page, Result, field};
 use crate::page_link::PageLink;
 use crate::pages::{self, LivePage, Refusal, Session};
 use crate::tools::{Admission, Expired};
@@ -188,9 +188,10 @@ impl<L: PageLink + 'static> Browser<L> {
             page.events()
                 .initialize(&page.connection, &page.session)
                 .await?;
-            if let Some(destination) = restoring.as_ref()
-                && (!rejoined || destination.url.as_str() != tab.address.as_str())
-            {
+            let navigation = restoring.as_ref().filter(|destination| {
+                !rejoined || destination.url.as_str() != tab.address.as_str()
+            });
+            if let Some(destination) = navigation {
                 destination
                     .navigate(&page.commands(admission), "load")
                     .await?;
@@ -207,16 +208,18 @@ impl<L: PageLink + 'static> Browser<L> {
                 }
                 admission.check()?;
             }
+            // A viewer may never activate this tab. Commit a restored route or the
+            // new document that supersedes a failure before the observer starts.
+            let retried =
+                navigation.is_some() && matches!(tab.load_state, PreviewPageLoadState::Failed {});
             if let Some(destination) = restoring
                 .as_ref()
-                .filter(|destination| destination.routed())
+                .filter(|destination| destination.routed() || retried)
             {
-                // A restored target can move to another local port. A viewer may
-                // reattach without a subsequent activation or navigation write.
                 let mut frame = session.list();
                 let at = pages::index(&frame, id)?;
                 page.commands(admission)
-                    .refresh(&mut frame.pages[at], None)
+                    .refresh_restored(&mut frame.pages[at], navigation.is_some())
                     .await?;
                 self.inner
                     .pages
@@ -334,5 +337,20 @@ impl<L: PageLink + 'static> Browser<L> {
                 .await?;
         }
         Ok(())
+    }
+}
+
+impl Commands<'_> {
+    /// Reattaching a failed tab can expose its blank document without retrying the load.
+    pub(super) async fn refresh_restored(
+        &self,
+        tab: &mut PreviewPage,
+        navigated: bool,
+    ) -> Result<()> {
+        if !navigated && matches!(tab.load_state, PreviewPageLoadState::Failed {}) {
+            tab.released = false;
+            return Ok(());
+        }
+        self.refresh(tab, None).await
     }
 }
