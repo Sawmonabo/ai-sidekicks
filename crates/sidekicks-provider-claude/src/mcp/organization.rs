@@ -16,8 +16,8 @@ use url::{Position, Url};
 use crate::DESCRIPTOR;
 use crate::mcp::config::publication::digest;
 use crate::mcp::config::{
-    ClaudeDeclaredEntry, ClaudeMcpServer, ClaudeOAuthMember, MCP_SERVERS_MEMBER,
-    normalize_transport_type, read_json_file,
+    ClaudeDeclaredEntry, ClaudeMcpServer, ClaudeOAuthMember, HTTP_TYPE, MCP_SERVERS_MEMBER,
+    SSE_TYPE, normalize_transport_type, read_json_file,
 };
 use crate::session::transport::mcp_status::ClaudeMcpServerStatusRow;
 
@@ -46,7 +46,15 @@ pub(crate) struct ClaudeOrganizationServers {
     /// Each `managedMcpServers` entry the process loaded, as written, by its server's name.
     pub(crate) entries: BTreeMap<McpServerName, Map<String, Value>>,
     // A status row identifies the source Claude loaded, even when it masks the entry.
-    loaded: BTreeMap<McpServerName, ManagedSource>,
+    loaded: BTreeMap<McpServerName, ManagedStatus>,
+}
+
+/// Keep the transport evidence even when the status lacks enough detail for a config view.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ManagedStatus {
+    /// The source Claude reported loading.
+    pub(super) source: ManagedSource,
+    may_be_remote: bool,
 }
 
 /// Which organization source actually supplied the loaded row.
@@ -69,13 +77,22 @@ impl ManagedSource {
     }
 
     /// The administrator file wins a duplicate name in either reply order.
-    pub(super) fn record(self, loaded: &mut BTreeMap<McpServerName, Self>, name: McpServerName) {
+    pub(super) fn record(
+        self,
+        loaded: &mut BTreeMap<McpServerName, ManagedStatus>,
+        name: McpServerName,
+        row: &ClaudeMcpServerStatusRow,
+    ) {
+        let status = ManagedStatus {
+            source: self,
+            may_be_remote: permits_remote_transport(row, None),
+        };
         match self {
             Self::File => {
-                loaded.insert(name, self);
+                loaded.insert(name, status);
             }
             Self::Settings => {
-                loaded.entry(name).or_insert(self);
+                loaded.entry(name).or_insert(status);
             }
         }
     }
@@ -87,11 +104,31 @@ impl ManagedSource {
     ) -> LoadedEntry<'a> {
         LoadedEntry {
             source: Self::File,
+            may_be_remote: false,
             entry: file
                 .and_then(|file| file.get(name.as_str()))
                 .and_then(Value::as_object),
         }
     }
+}
+
+/// A status can omit its config. Reject explicit evidence of another transport
+/// even where there isn't enough information to display a program or address.
+pub(super) fn permits_remote_transport(
+    row: &ClaudeMcpServerStatusRow,
+    expected: Option<&str>,
+) -> bool {
+    let remote = |transport: Option<&str>| match normalize_transport_type(transport) {
+        None => true,
+        Some(kind @ (HTTP_TYPE | SSE_TYPE)) => expected.is_none_or(|expected| kind == expected),
+        Some(_) => false,
+    };
+    remote(row.transport.as_deref())
+        && row.config.as_ref().is_none_or(|config| {
+            config.command.is_none()
+                && config.connector_id.is_none()
+                && remote(config.transport.as_deref())
+        })
 }
 
 /// Only compare a distribution's effective settings with the approved source.
@@ -105,6 +142,7 @@ pub(super) fn settings_revisions(settings: &Value) -> BTreeMap<McpServerName, bl
         .filter_map(|(name, raw)| {
             let entry = LoadedEntry {
                 source: ManagedSource::Settings,
+                may_be_remote: false,
                 entry: raw.as_object(),
             };
             Some((McpServerName::new(name.clone()).ok()?, entry.revision()?))
@@ -119,7 +157,7 @@ impl ClaudeOrganizationServers {
             && self
                 .loaded
                 .get(name)
-                .is_some_and(|source| ManagedSource::of(row) == Some(*source))
+                .is_some_and(|status| ManagedSource::of(row) == Some(status.source))
     }
 
     /// A loaded row can authorize only the source named by Claude. Never fall back
@@ -129,23 +167,33 @@ impl ClaudeOrganizationServers {
         name: &McpServerName,
         file: Option<&'a Map<String, Value>>,
     ) -> Option<LoadedEntry<'a>> {
-        Some(match self.loaded.get(name)? {
-            ManagedSource::File => ManagedSource::file_entry(name, file),
-            ManagedSource::Settings => LoadedEntry {
-                source: ManagedSource::Settings,
-                entry: self.entries.get(name),
-            },
+        let status = self.loaded.get(name)?;
+        let entry = match status.source {
+            ManagedSource::File => ManagedSource::file_entry(name, file).entry,
+            ManagedSource::Settings => self.entries.get(name),
+        };
+        Some(LoadedEntry {
+            source: status.source,
+            may_be_remote: status.may_be_remote,
+            entry,
         })
     }
 }
 
 /// The entry can be unavailable even though the account reported this server.
 pub(super) struct LoadedEntry<'a> {
-    source: ManagedSource,
+    /// The authority the account actually loaded, even beside a same-name entry.
+    pub(super) source: ManagedSource,
+    may_be_remote: bool,
     entry: Option<&'a Map<String, Value>>,
 }
 
 impl LoadedEntry<'_> {
+    /// A status without its declaration can protect a previous grant only.
+    pub(super) fn may_have_remote_grant(&self) -> bool {
+        self.entry.is_none() && self.may_be_remote
+    }
+
     /// Copy only the selected entry, never a provider's masked status or another account's config.
     pub(super) fn declaration(&self) -> Option<ClaudeDeclaredEntry> {
         Some(ClaudeDeclaredEntry {
@@ -285,7 +333,7 @@ pub(crate) fn add_file_declarations(
             .organization
             .loaded
             .get(server.binding.server_name())
-            != Some(&ManagedSource::Settings)
+            .is_none_or(|status| status.source != ManagedSource::Settings)
         {
             if let Some(existing) = account
                 .organization
@@ -326,7 +374,7 @@ pub(crate) fn read_claude_organization_servers(
         else {
             continue;
         };
-        source.record(&mut loaded, name);
+        source.record(&mut loaded, name, row);
     }
     for (name, written, entry) in read_managed_server_entries(effective_settings) {
         let address = entry.url.as_deref().map(read_server_address);
@@ -340,7 +388,7 @@ pub(crate) fn read_claude_organization_servers(
             entry.url.as_deref().map(|url| (&entry.oauth, url)),
         ) {
             let server_name = server.binding.server_name();
-            match loaded.get(server_name) {
+            match loaded.get(server_name).map(|status| status.source) {
                 Some(ManagedSource::File) => continue,
                 Some(ManagedSource::Settings) => {
                     if let Some(written) = written.as_object() {

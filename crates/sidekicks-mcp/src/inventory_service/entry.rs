@@ -37,13 +37,12 @@ impl McpInventoryService {
         } = row;
         let account = declaration.managed_account().map(|(owner, _)| owner);
         let managed = account.is_some();
-        let status_reading = self.sources.tracker.inventory_reading(key, account, || {
-            stamp.is_some_and(|stamp| {
-                self.sources
-                    .attribution
-                    .is_current_read(&key.provider, stamp)
-            })
-        });
+        let status_reading = self
+            .sources
+            .tracker
+            .inventory_reading(key, account, stamp, || {
+                self.sources.attribution.probe_since(&declaration)
+            });
         let server_binding_id = key.server_binding_id();
         let native = declaration.native_sign_in();
         let observed_sign_in = sign_in

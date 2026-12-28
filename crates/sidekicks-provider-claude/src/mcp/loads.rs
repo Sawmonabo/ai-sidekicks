@@ -39,7 +39,9 @@ use crate::mcp::connectors::is_connector_row;
 use crate::mcp::machine_probe::{
     ClaudeMcpProbeHome, ClaudeMcpProbeProcessRequest, loaded_statuses,
 };
-use crate::mcp::organization::{ManagedSource, is_organization_row, settings_revisions};
+use crate::mcp::organization::{
+    ManagedSource, ManagedStatus, is_organization_row, settings_revisions,
+};
 use crate::mcp::precedence::ClaudeMcpAccountServers;
 use crate::mcp::timeouts::ClaudeMcpTimeouts;
 use crate::session::rules::compose_claude_tool_server_name;
@@ -200,7 +202,7 @@ pub(crate) struct ClaudeMcpLoad {
     pub(crate) restrictions: ClaudeMcpRestrictions,
     /// The winner of each name, including disabled servers.
     pub(crate) bindings: HashMap<McpServerName, McpServerBindingRef>,
-    managed: BTreeMap<McpServerName, ManagedSource>,
+    managed: BTreeMap<McpServerName, ManagedStatus>,
     /// Declarations visible only through the provider, including an ancestor project file.
     pub(crate) inherited: Vec<ClaudeMcpServer>,
     /// The names the process reports switched off.
@@ -236,7 +238,7 @@ impl ClaudeMcpLoad {
             }
             if let Some(binding) = load.binding(row, name.clone(), local_names) {
                 if let Some(source) = ManagedSource::of(row) {
-                    source.record(&mut load.managed, name.clone());
+                    source.record(&mut load.managed, name.clone(), row);
                 }
                 if row.status == Some(ClaudeMcpServerStatus::Disabled) {
                     load.disabled.push(name.clone());
@@ -305,7 +307,7 @@ impl ClaudeMcpLoad {
         if self.bindings.get(name) != Some(binding) || self.disabled.contains(name) {
             return None;
         }
-        match self.managed.get(name)? {
+        match self.managed.get(name)?.source {
             ManagedSource::File => ManagedSource::file_entry(name, file).revision(),
             ManagedSource::Settings => self.restrictions.managed.get(name).copied(),
         }

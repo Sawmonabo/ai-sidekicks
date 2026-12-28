@@ -27,6 +27,8 @@ use tokio::sync::Notify;
 use crate::binding::store::{McpBindingKey, McpStoredBinding, McpStoredBindings};
 use crate::errors::McpRefusal;
 
+mod probes;
+
 /// The scopes a session in no project root loads its servers from, in the order a name two of them
 /// declare resolves: an administrator's first, as both providers rank it above the person's.
 const ROOT_FREE_SCOPES: [McpBindingScope; 3] = [
@@ -112,6 +114,8 @@ struct McpAttributionRoots {
     config_declarations: HashMap<ProviderId, Vec<McpServerDeclaration>>,
     /// The bindings each provider's accounts declared at the newest read that asked them.
     account_declared: HashMap<ProviderId, Vec<McpAccountServers>>,
+    /// The uninterrupted lifetime of each source in those declarations.
+    probe_sources: HashMap<ProviderId, probes::ProbeSources>,
     /// Provider precedence and switches by root, independent of the displayed file origins.
     session_configs: HashMap<ProviderId, Vec<McpSessionConfig>>,
     /// The stamp of the newest read that replaced each provider's bindings.
@@ -124,6 +128,17 @@ struct McpAttributionRoots {
 }
 
 impl McpAttributionRoots {
+    fn bindings(
+        &self,
+        provider: &ProviderId,
+        root: Option<&PlacedPath>,
+    ) -> Option<&HashMap<McpServerName, McpServerBindingRef>> {
+        match root {
+            Some(root) => self.provider_loaded.get(provider)?.get(root),
+            None => self.root_free.get(provider),
+        }
+    }
+
     fn account_servers(
         &self,
         provider: &ProviderId,
@@ -265,6 +280,9 @@ impl McpAttributionTable {
     pub(crate) fn retire_binding(&self, binding: &McpServerBindingRef) {
         let mut roots = lock(&self.roots);
         let key = McpBindingKey::of(binding);
+        if let Some(sources) = roots.probe_sources.get_mut(&key.provider) {
+            sources.retire(&key, self.next_read_stamp.load(Ordering::SeqCst));
+        }
         // An unread declaration may not have an owner yet. Either way the
         // process must see a retired lifetime, never its replacement's.
         let lifetime = McpBindingLifetime::new(&roots.lifetimes.remove(&key).unwrap_or_default());
@@ -328,8 +346,8 @@ impl McpAttributionTable {
             if !is_newest && !takes_accounts {
                 return false;
             }
-            if takes_accounts {
-                let accounts = reading
+            let accounts = takes_accounts.then(|| {
+                reading
                     .account_servers
                     .iter()
                     .filter(|account| {
@@ -339,7 +357,14 @@ impl McpAttributionTable {
                             .any(|failed| failed.provider_account_id == account.provider_account_id)
                     })
                     .cloned()
-                    .collect();
+                    .collect::<Vec<_>>()
+            });
+            roots.index_probe_sources(
+                provider,
+                is_newest.then_some(reading.declarations.as_slice()),
+                accounts.as_deref(),
+            );
+            if let Some(accounts) = accounts {
                 roots.account_declared.insert(provider.clone(), accounts);
                 roots.applied_account_stamps.insert(provider.clone(), stamp);
             }
@@ -581,51 +606,58 @@ impl McpAttributionTable {
         provider: &ProviderId,
         root: Option<&PlacedPath>,
     ) -> HashMap<McpServerName, McpServerBindingRef> {
-        let roots = lock(&self.roots);
-        match root {
-            Some(root) => roots
-                .provider_loaded
-                .get(provider)
-                .and_then(|places| places.get(root)),
-            None => roots.root_free.get(provider),
-        }
-        .cloned()
-        .unwrap_or_default()
+        lock(&self.roots)
+            .bindings(provider, root)
+            .cloned()
+            .unwrap_or_default()
     }
 
-    /// A managed server loaded by this account owns its root-free name ahead
-    /// of the personal declaration, even if its switch prevents the call.
-    pub(crate) fn resolve_for_call(
+    /// A project report from this account takes precedence over the personal
+    /// reading. A missing name or report leaves the ordinary selection in force.
+    pub(crate) fn permits_call(
         &self,
         binding: &McpServerBindingRef,
         root: Option<&PlacedPath>,
         account: Option<&ProviderAccountId>,
-    ) -> Option<McpServerBindingRef> {
+    ) -> bool {
         let provider = binding.provider();
         let name = binding.server_name();
-        let (
-            None,
-            Some(account),
-            McpServerBindingRef::Managed { .. } | McpServerBindingRef::User { .. },
-        ) = (root, account, binding)
-        else {
-            return self.resolve(provider, root, name);
-        };
         let roots = lock(&self.roots);
-        let rows = roots
-            .account_servers(provider, account)
-            .and_then(|entry| entry.declarations.as_deref())
-            .unwrap_or_default();
-        rows.iter()
-            .find(|row| {
-                matches!(row.binding, McpServerBindingRef::Managed { .. })
-                    && row.binding.provider() == provider
-                    && row.binding.server_name() == name
-                    && row.managed_account() == Some((account, true))
-            })
-            .map(|row| &row.binding)
-            .or_else(|| roots.root_free.get(provider)?.get(name))
-            .cloned()
+        if let Some(account) = account
+            && let Some(servers) = roots.account_servers(provider, account)
+        {
+            if let Some(root) = root {
+                // Plugin reports use the provider's qualified name.
+                if !matches!(binding, McpServerBindingRef::Plugin { .. })
+                    && let Some(load) = servers.root_loads.get(root)
+                {
+                    if let Some(winner) = load.bindings.get(name) {
+                        return winner == binding && !load.disabled.contains(name);
+                    }
+                    if matches!(binding, McpServerBindingRef::Project { .. })
+                        && load.rejected_projects.contains(name)
+                    {
+                        return false;
+                    }
+                }
+            } else if matches!(
+                binding,
+                McpServerBindingRef::Managed { .. } | McpServerBindingRef::User { .. }
+            ) && let Some(rows) = &servers.declarations
+                && let Some(winner) = rows.iter().find(|row| {
+                    matches!(row.binding, McpServerBindingRef::Managed { .. })
+                        && row.binding.provider() == provider
+                        && row.binding.server_name() == name
+                        && row.managed_account() == Some((account, true))
+                })
+            {
+                return &winner.binding == binding;
+            }
+        }
+        roots
+            .bindings(provider, root)
+            .and_then(|bindings| bindings.get(name))
+            .is_none_or(|winner| winner == binding)
     }
 
     /// What the provider loads at this root without assuming an account.
@@ -636,16 +668,10 @@ impl McpAttributionTable {
         root: Option<&PlacedPath>,
         server_name: &McpServerName,
     ) -> Option<McpServerBindingRef> {
-        let roots = lock(&self.roots);
-        match root {
-            Some(root) => roots
-                .provider_loaded
-                .get(provider)?
-                .get(root)?
-                .get(server_name),
-            None => roots.root_free.get(provider)?.get(server_name),
-        }
-        .cloned()
+        lock(&self.roots)
+            .bindings(provider, root)?
+            .get(server_name)
+            .cloned()
     }
 }
 
@@ -723,176 +749,4 @@ fn find_root_free(
 }
 
 #[cfg(test)]
-mod tests {
-    use sidekicks_contracts::free_form_string::FilesystemPath;
-    use sidekicks_contracts::mcp::server::config::McpServerConfigView;
-    use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerBindingRef, McpServerName};
-    use sidekicks_contracts::place::PlacedPath;
-    use sidekicks_contracts::provider::id::ProviderId;
-    use sidekicks_provider::driver::mcp_server::read::{
-        McpAccountServers, McpRootReading, McpServerDeclaration, McpServerPolicy,
-        McpServerToolDefaults, McpSessionConfig, ProviderMcpServersReading,
-    };
-    use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
-
-    use super::{McpAccountsAsked, McpAttributionTable};
-
-    fn root(path: &str) -> PlacedPath {
-        PlacedPath {
-            path: FilesystemPath::new(path.to_owned()).expect("a test path is a path"),
-            place: None,
-        }
-    }
-
-    fn server_name(name: &str) -> McpServerName {
-        McpServerName::new(name.to_owned()).expect("a server name")
-    }
-
-    fn project_binding(
-        provider: &ProviderId,
-        root: &PlacedPath,
-        name: &str,
-    ) -> McpServerBindingRef {
-        McpServerBindingRef::Project {
-            provider: provider.clone(),
-            scope_ref: root.path.clone(),
-            place: None,
-            server_name: server_name(name),
-        }
-    }
-
-    fn declaration(binding: McpServerBindingRef) -> McpServerDeclaration {
-        McpServerDeclaration {
-            binding,
-            config: McpServerConfigView::Stdio {
-                command: "server".to_owned(),
-                args: None,
-                env_var_names: None,
-                enabled: None,
-                required: None,
-                startup_timeout_sec: None,
-                tool_timeout_sec: None,
-            },
-            superseded_in: Vec::new(),
-            kept_out_by: Vec::new(),
-            account_sign_in: None,
-            unreported_text: None,
-            display_name: None,
-            plugin_label: None,
-            description: None,
-            disabled_in: Vec::new(),
-            is_read_only: false,
-            sign_in_settings: None,
-            is_switch_kept_by_daemon: false,
-            tool_defaults: McpServerToolDefaults::with_approval_mode(McpApprovalMode::Auto),
-            organization_managed: None,
-            plugin_verdict: None,
-        }
-    }
-
-    // A provider's reading of `declarations`, with each of `roots` loading its own `docs` project
-    // binding by the provider's own config.
-    fn reading(
-        provider: &ProviderId,
-        roots: &[PlacedPath],
-        declarations: Vec<McpServerBindingRef>,
-    ) -> ProviderMcpServersReading {
-        ProviderMcpServersReading {
-            declarations: declarations.into_iter().map(declaration).collect(),
-            roots: roots
-                .iter()
-                .map(|root| McpRootReading {
-                    provider_loaded: vec![project_binding(provider, root, "docs")],
-                    root: root.clone(),
-                    kept_out_server_names: Vec::new(),
-                })
-                .collect(),
-            session_configs: vec![McpSessionConfig {
-                root: None,
-                servers: Vec::new(),
-            }],
-            is_machine_managed: false,
-            server_policy: McpServerPolicy::default(),
-            account_servers: Vec::new(),
-            probe_readings: Vec::new(),
-            failed_roots: Vec::new(),
-            failed_accounts: Vec::new(),
-            refused_config_files: Vec::new(),
-        }
-    }
-
-    /// A fill, which asks no account, stamped after a list and finishing first, leaves the list's
-    /// newly declared connector binding to take its place, while the fill's own bindings stand.
-    /// Killed by the list's replace skipped whole as stale, and by its accounts' bindings taken
-    /// over a later read that asked them.
-    #[test]
-    fn a_fill_finishing_before_an_older_list_keeps_the_lists_account_bindings() {
-        let provider = ProviderId::new("provider-a".to_owned()).expect("a provider id");
-        let root_a = root("/repos/a");
-        let connector = |name: &str| McpServerBindingRef::Connector {
-            provider: provider.clone(),
-            scope_ref: test_provider_account_id(),
-            server_name: server_name(name),
-        };
-        let user_docs = McpServerBindingRef::User {
-            provider: provider.clone(),
-            server_name: server_name("docs"),
-        };
-        let listing = |connector_name: &str| ProviderMcpServersReading {
-            account_servers: vec![McpAccountServers {
-                provider_account_id: test_provider_account_id(),
-                declarations: Some(vec![declaration(connector(connector_name))]),
-            }],
-            ..reading(&provider, std::slice::from_ref(&root_a), Vec::new())
-        };
-        let table = McpAttributionTable::default();
-        let list_stamp = table.stamp_read();
-        let fill_stamp = table.stamp_read();
-        let fill = reading(
-            &provider,
-            std::slice::from_ref(&root_a),
-            vec![user_docs.clone()],
-        );
-
-        assert!(table.replace_provider_loaded(
-            &provider,
-            &fill,
-            McpAccountsAsked::NotAsked,
-            fill_stamp
-        ));
-        assert!(!table.replace_provider_loaded(
-            &provider,
-            &listing("mail"),
-            McpAccountsAsked::Asked,
-            list_stamp
-        ));
-
-        let account_bindings = || {
-            table
-                .session_declarations(&provider, &test_provider_account_id(), None)
-                .into_iter()
-                .map(|(declaration, _)| declaration.binding)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(account_bindings(), vec![connector("mail")]);
-        assert_eq!(table.resolve(&provider, None, &server_name("mail")), None);
-        assert_eq!(
-            table.resolve(&provider, None, &server_name("docs")),
-            Some(user_docs)
-        );
-        let newer_list_stamp = table.stamp_read();
-        table.replace_provider_loaded(
-            &provider,
-            &listing("calendar"),
-            McpAccountsAsked::Asked,
-            newer_list_stamp,
-        );
-        assert!(!table.replace_provider_loaded(
-            &provider,
-            &listing("mail"),
-            McpAccountsAsked::Asked,
-            list_stamp
-        ));
-        assert_eq!(account_bindings(), vec![connector("calendar")]);
-    }
-}
+mod tests;

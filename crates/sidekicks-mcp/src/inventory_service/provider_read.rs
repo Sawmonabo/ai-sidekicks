@@ -1,7 +1,7 @@
 //! Joins driver observations and stored governance without exposing an old argument list
 //! under a replacement binding's privacy settings.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::error::Error;
 use std::mem;
 
@@ -152,13 +152,10 @@ impl McpInventoryService {
         } else {
             None
         };
-        let is_newest = stored.is_some()
-            && self.sources.attribution.replace_provider_loaded(
-                provider,
-                &reading,
-                McpAccountsAsked::Asked,
-                stamp,
-            );
+        let attribution = &self.sources.attribution;
+        if stored.is_some() {
+            attribution.replace_provider_loaded(provider, &reading, McpAccountsAsked::Asked, stamp);
+        }
         let rows: Vec<(McpBindingKey, McpBindingRow)> =
             resolve_binding_rows(&reading, stored.as_ref())
                 .into_iter()
@@ -193,56 +190,57 @@ impl McpInventoryService {
             })
             .map(|entry| entry.provider_account_id.clone())
             .collect();
-        if is_newest {
+        let unread = McpUnreadConfig {
+            stamp: stored.is_some().then_some(stamp),
+            roots: reading.failed_roots,
+            accounts: reading.failed_accounts,
+            connectors,
+            config_files: reading.refused_config_files,
+        };
+        if stored.is_some() {
             let listed = rows
                 .iter()
                 .map(|(key, row)| {
-                    (
-                        key,
-                        row.declaration.managed_account().map(|(owner, _)| owner),
-                    )
+                    let owner = row.declaration.managed_account().map(|(owner, _)| owner);
+                    ((key, owner), &row.declaration)
                 })
-                .collect::<HashSet<_>>();
-            let incomplete = !connectors.is_empty()
-                || !reading.failed_roots.is_empty()
-                || !reading.failed_accounts.is_empty()
-                || !reading.refused_config_files.is_empty();
-            // A partial report can omit a binding, but an account removed
-            // from the requested homes cannot supply another observation.
+                .collect::<HashMap<_, _>>();
+            // A later read without a probe can confirm this same declaration.
+            // Only the newest declaration set can prove that a source is gone.
             self.sources.tracker.record_probes(
                 provider,
+                stamp,
                 probes.into_iter().filter(|probe| {
-                    listed.contains(&(
-                        &McpBindingKey::of(&probe.binding),
-                        probe.managed_account.as_ref(),
-                    ))
+                    listed
+                        .get(&(
+                            &McpBindingKey::of(&probe.binding),
+                            probe.managed_account.as_ref(),
+                        ))
+                        .and_then(|row| attribution.probe_since(row))
+                        .is_some_and(|since| stamp >= since)
                 }),
-                || self.sources.attribution.is_current_read(provider, stamp),
-                |key, account| {
-                    listed.contains(&(key, account))
-                        || incomplete
+                || attribution.is_current_read(provider, stamp),
+                |key, account, observed| {
+                    if let Some(row) = listed.get(&(key, account)) {
+                        attribution
+                            .probe_since(row)
+                            .is_some_and(|since| observed >= since)
+                    } else {
+                        key.binding_ref()
+                            .is_some_and(|binding| unread.may_declare(&binding))
                             && account.is_none_or(|owner| {
                                 context.accounts.iter().any(|home| {
                                     home.provider == provider.as_str()
                                         && home.account_id == owner.as_str()
                                 })
                             })
+                    }
                 },
             );
         }
         if is_refresh {
             driver.reread_live_mcp_statuses().await;
         }
-        Ok((
-            rows,
-            McpUnreadConfig {
-                stamp: stored.is_some().then_some(stamp),
-                roots: reading.failed_roots,
-                accounts: reading.failed_accounts,
-                connectors,
-                config_files: reading.refused_config_files,
-            },
-            reading.server_policy.provider_policies,
-        ))
+        Ok((rows, unread, reading.server_policy.provider_policies))
     }
 }

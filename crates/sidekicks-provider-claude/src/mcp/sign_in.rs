@@ -4,9 +4,9 @@
 //! re-read from their config or a plugin's file, or an organization's as the account's managed
 //! settings declare it. Beside an administrator's MCP file the folder's file declares no server and
 //! the process is handed none, since Claude Code then loads only the file's and the organization's
-//! servers and exits at start when handed others: an organization's entry, the file's ahead of the
-//! managed settings', is read only to match its address, and a person's own server is not signed in
-//! to there. `mcp_authenticate` answers the authorization address the caller opens; where the
+//! servers and exits at start when handed others. The process must confirm it chose the same
+//! organization source as the account. A person's own server cannot sign in there.
+//! `mcp_authenticate` answers the authorization address the caller opens. Where the
 //! authorization server took the daemon's redirect address, the browser's return is handed back
 //! with `mcp_oauth_callback_url`, whose answer comes once the sign-in is saved, and where it
 //! refused that address Claude Code's own loopback listener takes the return, the saved sign-in
@@ -188,6 +188,18 @@ pub(crate) struct ClaudeMcpSignInSources<'sources> {
     pub(crate) guest: Option<std::sync::Arc<sidekicks_provider::wsl::GuestHome>>,
 }
 
+impl ClaudeMcpSignInSources<'_> {
+    fn injects_entries(&self) -> bool {
+        self.managed_mcp_servers.is_none()
+    }
+
+    // Without injection, a personal entry cannot supply a same-name
+    // organization server's address or launch.
+    fn shadowed(&self, binding: &McpServerBindingRef) -> bool {
+        !self.injects_entries() && !matches!(binding, McpServerBindingRef::Managed { .. })
+    }
+}
+
 // Removes, when dropped armed, the keychain item named for the sign-in's credential folder on a
 // task of its own, so a sign-in dropped or failed before its read leaves no token in the keychain.
 struct KeychainItemRemoval {
@@ -240,7 +252,7 @@ struct ReportedErrorFrame {
 /// MCP file a user, local, project or plugin server fails with
 /// [`DriverError::NoPersonServerEntry`] before its entry is read, a folder made or a process
 /// started, since Claude Code loads none of them there, and an organization's server is signed in
-/// to with no servers file, the process loading the file's and the organization's servers itself.
+/// to with no servers file after the process confirms the selected source.
 /// Fails with [`DriverError::NoPersonServerEntry`] for a connector or a binding whose entry is gone
 /// or declares another address, as the entry's read, the environment, the start or a control
 /// request fails, and with [`ClaudeSignInError`] for every other failure; the process is closed and
@@ -259,21 +271,13 @@ pub(crate) async fn sign_in_with_claude_client(
     // Claude Code loads no server of a person's own beside the administrator's file, a plugin's
     // included; whether a server can be loaded is asked here, the address read answering what its
     // entry declares.
-    if sources.managed_mcp_servers.is_some()
-        && matches!(
-            request.binding,
-            McpServerBindingRef::User { .. }
-                | McpServerBindingRef::Local { .. }
-                | McpServerBindingRef::Project { .. }
-                | McpServerBindingRef::Plugin { .. }
-        )
-    {
+    if sources.shadowed(&request.binding) {
         return Err(DriverError::from(NoPersonServerEntry {
             binding: request.binding,
         }));
     }
     let name = request.binding.server_name().clone();
-    let (entry, settings) = read_sign_in_entry(
+    let (entry, settings, origin) = read_sign_in_entry(
         &sources,
         &mut ClaudeServerEntryReader::new(&sources.person, &sources.plugin_home),
         &request.binding,
@@ -319,7 +323,7 @@ pub(crate) async fn sign_in_with_claude_client(
     let environment = keychain_item.environment.clone();
     let signed_in = async {
         if let Some(client_secret) = &request.owner_client_secret {
-            let effective = address::effective_entry(&sources, &read, &entry)
+            let effective = address::effective_entry(&sources, &read, &entry, origin)
                 .await?
                 .ok_or_else(no_entry)?;
             if !effective
@@ -347,7 +351,9 @@ pub(crate) async fn sign_in_with_claude_client(
             .starts
             .start_mcp_sign_in(prepared.start)
             .await?;
-        if variables {
+        // Without an injected file the process can pick another organization source
+        // of this name. Check its selection even when no variables need resolving.
+        if variables || matches!(origin, ReportOrigin::Managed(_)) {
             let reported = crate::mcp::loads::read_probe_load(
                 &*channel,
                 None,
@@ -355,13 +361,12 @@ pub(crate) async fn sign_in_with_claude_client(
             )
             .await;
             if !reported.as_ref().is_ok_and(|(_, reply)| {
-                address::reported_entry(reply, &name, &entry, sources.managed_mcp_servers.is_some())
-                    .is_some_and(|reported| {
-                        reported
-                            .get(URL_MEMBER)
-                            .and_then(Value::as_str)
-                            .is_some_and(|url| names_server_at(url, &request.server_address))
-                    })
+                address::reported_entry(reply, &name, &entry, origin).is_some_and(|reported| {
+                    reported
+                        .get(URL_MEMBER)
+                        .and_then(Value::as_str)
+                        .is_some_and(|url| names_server_at(url, &request.server_address))
+                })
             }) {
                 channel.close().await;
                 return Err(no_entry());
@@ -545,10 +550,16 @@ fn sign_in_parent(data_folder: &Path) -> PathBuf {
         .fold(data_folder.to_path_buf(), |folder, part| folder.join(part))
 }
 
+#[derive(Clone, Copy)]
+enum ReportOrigin {
+    Dynamic,
+    Managed(ManagedSource),
+}
+
 // A listed server can still name an existing grant even when the provider
 // withheld its entry. Only a full declaration can start a sign-in.
 enum SignInEntry {
-    Declared(ClaudeDeclaredEntry),
+    Declared(ClaudeDeclaredEntry, ReportOrigin),
     ListedOnly,
 }
 
@@ -564,7 +575,7 @@ async fn read_sign_in_entry(
             binding: binding.clone(),
         })
     };
-    let entry = match binding {
+    let (entry, origin) = match binding {
         McpServerBindingRef::Connector { .. } => return Err(no_entry()),
         McpServerBindingRef::Managed { server_name, .. } => {
             let file = sources.managed_mcp_servers.as_ref();
@@ -579,21 +590,36 @@ async fn read_sign_in_entry(
                     .organization
                     .loaded_entry(server_name, file)
                     .ok_or_else(no_entry)?;
-                return Ok(loaded
-                    .declaration()
-                    .map_or(SignInEntry::ListedOnly, SignInEntry::Declared));
+                if loaded.may_have_remote_grant() {
+                    return Ok(SignInEntry::ListedOnly);
+                }
+                let origin = if sources.injects_entries() {
+                    ReportOrigin::Dynamic
+                } else {
+                    ReportOrigin::Managed(loaded.source)
+                };
+                (loaded.declaration(), origin)
+            } else {
+                (
+                    ManagedSource::file_entry(server_name, file).declaration(),
+                    ReportOrigin::Managed(ManagedSource::File),
+                )
             }
-            ManagedSource::file_entry(server_name, file).declaration()
         }
         McpServerBindingRef::User { .. }
         | McpServerBindingRef::Local { .. }
         | McpServerBindingRef::Project { .. }
-        | McpServerBindingRef::Plugin { .. } => entries
-            .read(binding)
-            .await
-            .map_err(|error| DriverError::Internal(Box::new(error)))?,
+        | McpServerBindingRef::Plugin { .. } => (
+            entries
+                .read(binding)
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))?,
+            ReportOrigin::Dynamic,
+        ),
     };
-    entry.map(SignInEntry::Declared).ok_or_else(no_entry)
+    entry
+        .map(|entry| SignInEntry::Declared(entry, origin))
+        .ok_or_else(no_entry)
 }
 
 impl Drop for KeychainItemRemoval {

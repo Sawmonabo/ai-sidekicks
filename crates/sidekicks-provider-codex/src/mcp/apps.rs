@@ -87,6 +87,7 @@ pub(super) async fn read_accounts(
         reading.account_servers.push(McpAccountServers {
             provider_account_id: account.clone(),
             declarations,
+            root_loads: HashMap::new(),
         });
     }
 }

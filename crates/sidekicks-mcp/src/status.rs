@@ -178,57 +178,50 @@ impl McpServerStatusTracker {
         }
     }
 
-    /// Store and prune one provider's observations together so an older read
-    /// cannot bring back a removed source. Switch-off keeps the last report.
+    /// Recheck sources under the observation lock. A matching observation may
+    /// arrive after a newer list, but only the current list can prune reports.
     pub(crate) fn record_probes(
         &self,
         provider: &ProviderId,
+        stamp: u64,
         readings: impl Iterator<Item = McpProbeReading>,
         current: impl FnOnce() -> bool,
-        retain: impl Fn(&McpBindingKey, Option<&ProviderAccountId>) -> bool,
+        retain: impl Fn(&McpBindingKey, Option<&ProviderAccountId>, u64) -> bool,
     ) {
         let observed_at = WireInstant::now();
         let mut legs = lock(&self.legs);
-        if !current() {
-            return;
-        }
         for reading in readings {
-            if let McpServerReading::Observed(status) = reading.reading {
-                let outcome = legs.record_probe(
-                    &reading.binding,
-                    reading.managed_account,
-                    status,
-                    reading.failure_text,
-                    reading.tools,
-                    observed_at.clone(),
-                );
+            if let Some(outcome) = legs.record_probe(reading, stamp, observed_at.clone()) {
                 self.apply(outcome);
             }
         }
-        legs.forget_probes_of(provider, retain);
+        if current() {
+            legs.forget_probes_of(provider, retain);
+        }
     }
 
     /// The live observations for reconnect, independent of the selected account.
     pub(crate) fn reading(&self, binding: &McpBindingKey) -> McpBindingStatusReading {
-        lock(&self.legs).reading(binding, None)
+        lock(&self.legs).reading(binding, None, None)
     }
 
-    /// Read the selected declaration's fallback even on a superseded page read.
-    /// Only the current inventory can change what retiring live legs fall back to.
+    /// A superseded page can still use observations of an unchanged source.
+    /// A replacement cannot inherit its predecessor's tools.
     pub(crate) fn inventory_reading(
         &self,
         key: &McpBindingKey,
         account: Option<&ProviderAccountId>,
-        current: impl FnOnce() -> bool,
+        stamp: Option<u64>,
+        source_since: impl FnOnce() -> Option<u64>,
     ) -> McpBindingStatusReading {
         let mut legs = lock(&self.legs);
-        if let Some(account) = account
-            && current()
-            && let Some(change) = legs.select_probe(key, account)
+        let since = source_since().filter(|since| stamp.is_none_or(|stamp| stamp >= *since));
+        if let (Some(account), Some(stamp), Some(since)) = (account, stamp, since)
+            && let Some(change) = legs.select_probe(key, account, stamp, since)
         {
             self.send(change);
         }
-        legs.reading(key, account)
+        legs.reading(key, account, since)
     }
 
     /// What each live leg of `session_id` last read of each server it reports, by the server's

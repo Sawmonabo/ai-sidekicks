@@ -314,8 +314,16 @@ async fn a_sign_in_beside_a_managed_file_passes_no_servers_file(
     std::fs::create_dir_all(&scripted.home).expect("the person's home is made");
     std::fs::write(scripted.home.join(".claude.json"), PERSON_CONFIG)
         .expect("the person's config is written");
+    let status = json!({"mcpServers": [
+        {"name": SERVER_NAME, "scope": "enterprise", "status": "needs-auth"}
+    ]});
+    scripted
+        .starts
+        .script_account_servers(status.clone(), json!({"effective": {}}));
+    let channel = custom_scheme_channel();
+    channel.answer("mcp_status", ScriptedAnswer::Reply(status));
     scripted.starts.script_mcp_sign_in(
-        custom_scheme_channel(),
+        channel,
         json!({"mcpOAuth": {"docs|key": saved(SERVER_NAME, SERVER_ADDRESS, "access-one")}}),
         ScriptedSignInPlace::File,
     );

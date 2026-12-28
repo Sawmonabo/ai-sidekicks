@@ -173,6 +173,7 @@ async fn a_failing_store_leaves_its_rows_out_of_the_list_and_an_unknown_binding_
             is_machine_managed: false,
             server_policy: McpServerPolicy::default(),
             account_servers: vec![McpAccountServers {
+                root_loads: Default::default(),
                 provider_account_id: ProviderAccountId::new("account-1".to_owned())
                     .expect("an account id"),
                 declarations: Some(vec![McpServerDeclaration {

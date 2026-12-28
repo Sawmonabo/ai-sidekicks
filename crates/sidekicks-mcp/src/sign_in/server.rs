@@ -95,6 +95,37 @@ struct RemoteServer<'a> {
     account: Result<Option<ProviderAccountId>, HandlerError>,
 }
 
+// A loaded status may omit its config. It can protect the last declared
+// address through sign-out and cleanup, never authorize a new sign-in.
+fn check_grant_source(
+    declaration: &McpServerDeclaration,
+) -> Result<(), McpServerSignInUnsupportedReason> {
+    match (
+        &declaration.binding,
+        &declaration.config,
+        &declaration.account_sign_in,
+    ) {
+        (McpServerBindingRef::Connector { .. }, _, _)
+        | (_, McpServerConfigView::Stdio { .. }, _) => {
+            Err(McpServerSignInUnsupportedReason::NotReachedAtAddress)
+        }
+        (_, McpServerConfigView::Http { .. } | McpServerConfigView::Sse { .. }, _)
+        | (
+            McpServerBindingRef::Managed { .. },
+            McpServerConfigView::Unknown { .. },
+            Some(McpAccountSignIn::Managed {
+                loaded: true,
+                revision: None,
+                may_have_remote_grant: true,
+                ..
+            }),
+        ) => Ok(()),
+        (_, McpServerConfigView::Ws { .. } | McpServerConfigView::Unknown { .. }, _) => {
+            Err(McpServerSignInUnsupportedReason::AddressUnreadable)
+        }
+    }
+}
+
 // An address may be resolved only for an account that could authorize sign-in.
 // Keep denied declarations for sign-out by their last declared digest.
 fn remote_servers<'a>(
@@ -103,12 +134,7 @@ fn remote_servers<'a>(
     selected: Option<&ProviderAccountId>,
 ) -> Vec<RemoteServer<'a>> {
     declarations
-        .filter(|declaration| {
-            matches!(
-                declaration.config,
-                McpServerConfigView::Http { .. } | McpServerConfigView::Sse { .. }
-            ) && !matches!(declaration.binding, McpServerBindingRef::Connector { .. })
-        })
+        .filter(|declaration| check_grant_source(declaration).is_ok())
         .map(|declaration| RemoteServer {
             declaration,
             account: authority::permitted_account(declaration, accounts, selected),
@@ -341,34 +367,20 @@ impl SignInTargetReads {
                 binding: Box::new(binding.clone()),
             })
         };
-        if matches!(binding, McpServerBindingRef::Connector { .. }) {
-            return Err(unsupported(
-                McpServerSignInUnsupportedReason::NotReachedAtAddress,
-            ));
-        }
-        match declaration.config {
-            McpServerConfigView::Stdio { .. } => Err(unsupported(
-                McpServerSignInUnsupportedReason::NotReachedAtAddress,
-            )),
-            McpServerConfigView::Ws { .. } | McpServerConfigView::Unknown { .. } => Err(
-                unsupported(McpServerSignInUnsupportedReason::AddressUnreadable),
-            ),
-            McpServerConfigView::Http { .. } | McpServerConfigView::Sse { .. } => {
-                let driver = self.providers.lookup(binding.provider())?;
-                let Ok(account) = authority::permitted_account(
-                    declaration,
-                    accounts,
-                    provider_accounts.get(binding.provider()),
-                ) else {
-                    return Ok(None);
-                };
-                match self.read_address(driver.as_ref(), binding, account).await? {
-                    Ok(McpServerAddressReading::Declared(address)) => Ok(Some(address)),
-                    Ok(McpServerAddressReading::Unreadable) => Ok(None),
-                    Err(DriverError::NoPersonServerEntry(_)) => Err(not_found()),
-                    Err(error) => Err(HandlerError::from(error)),
-                }
-            }
+        check_grant_source(declaration).map_err(unsupported)?;
+        let driver = self.providers.lookup(binding.provider())?;
+        let Ok(account) = authority::permitted_account(
+            declaration,
+            accounts,
+            provider_accounts.get(binding.provider()),
+        ) else {
+            return Ok(None);
+        };
+        match self.read_address(driver.as_ref(), binding, account).await? {
+            Ok(McpServerAddressReading::Declared(address)) => Ok(Some(address)),
+            Ok(McpServerAddressReading::Unreadable) => Ok(None),
+            Err(DriverError::NoPersonServerEntry(_)) => Err(not_found()),
+            Err(error) => Err(HandlerError::from(error)),
         }
     }
 

@@ -17,12 +17,13 @@ use sidekicks_provider::driver::mcp_server::address::{McpSignInEndpoint, names_s
 use sidekicks_provider::driver::mcp_server::read::{McpServerSignInSettings, binding_distribution};
 
 use super::owner_client_secret::read_claude_owner_client_secret;
-use super::{ClaudeMcpSignInSources, SignInEntry, folder, read_sign_in_entry};
+use super::{ClaudeMcpSignInSources, ReportOrigin, SignInEntry, folder, read_sign_in_entry};
 use crate::lifecycle::ClaudeDriver;
 use crate::mcp::config::{
     ClaudeOAuthMember, ClaudeServerEntryReader, HEADERS_MEMBER, HTTP_TYPE, OAUTH_MEMBER, SSE_TYPE,
     URL_MEMBER, normalize_transport_type,
 };
+use crate::mcp::organization::{ManagedSource, permits_remote_transport};
 use crate::mcp::variables::{ClaudePluginPlaceholders, fill_entry_plugin_placeholders};
 use crate::session::transport::mcp_status::ClaudeMcpStatusReply;
 
@@ -42,16 +43,16 @@ pub(crate) async fn read_selected(
         request.provider_account_id.as_ref(),
     )
     .await?;
-    let (entry, settings) = match declared.into_sign_in(&request.binding) {
-        Ok(pair) => pair,
+    let (entry, settings, origin) = match declared.into_sign_in(&request.binding) {
+        Ok(selection) => selection,
         Err(DriverError::NoPersonServerEntry(_)) => return Ok(McpSignInEntryReading::Changed),
         Err(error) => return Err(error),
     };
-    if !remote(&entry) || Some(&settings) != selection.settings.as_ref() {
+    if remote_transport(&entry).is_none() || Some(&settings) != selection.settings.as_ref() {
         return Ok(McpSignInEntryReading::Changed);
     }
     let profile = profile(sources, &settings)?;
-    let effective = effective_entry(sources, request, &entry).await?;
+    let effective = effective_entry(sources, request, &entry, origin).await?;
     let address = reading(effective.as_ref());
     if !selection.accepts(Some(&settings), &address, &profile) {
         return Ok(McpSignInEntryReading::Changed);
@@ -78,13 +79,14 @@ impl SignInEntry {
     pub(super) fn into_sign_in(
         self,
         binding: &McpServerBindingRef,
-    ) -> Result<(Entry, McpServerSignInSettings), DriverError> {
-        let Self::Declared(declared) = &self else {
+    ) -> Result<(Entry, McpServerSignInSettings, ReportOrigin), DriverError> {
+        let Self::Declared(declared, origin) = &self else {
             return Err(NoPersonServerEntry {
                 binding: binding.clone(),
             }
             .into());
         };
+        let origin = *origin;
         let url = declared
             .entry
             .get(URL_MEMBER)
@@ -100,7 +102,7 @@ impl SignInEntry {
             .unwrap_or_default()
             .read_sign_in(endpoint)
             .0;
-        Ok((entry, settings))
+        Ok((entry, settings, origin))
     }
 
     /// Fill plugin paths for an entry Claude Code will receive outside its plugin.
@@ -108,7 +110,7 @@ impl SignInEntry {
         self,
         binding: &McpServerBindingRef,
     ) -> Result<Entry, DriverError> {
-        let Self::Declared(declared) = self else {
+        let Self::Declared(declared, _) = self else {
             return Err(NoPersonServerEntry {
                 binding: binding.clone(),
             }
@@ -193,7 +195,7 @@ pub(super) fn reported_entry(
     reply: &ClaudeMcpStatusReply,
     name: &McpServerName,
     entry: &Entry,
-    managed_file: bool,
+    origin: ReportOrigin,
 ) -> Option<Entry> {
     let mut matches = reply
         .servers
@@ -202,21 +204,20 @@ pub(super) fn reported_entry(
         .iter()
         .filter(|row| row.name.as_deref() == Some(name.as_str()));
     let row = matches.next()?;
-    let from_selected_file = if managed_file {
-        crate::mcp::organization::is_organization_row(row)
-    } else {
-        row.origin() == Some("dynamic")
+    let selected = match origin {
+        ReportOrigin::Managed(source) => ManagedSource::of(row) == Some(source),
+        ReportOrigin::Dynamic => row.origin() == Some("dynamic"),
     };
-    if !from_selected_file {
+    let transport = remote_transport(entry)?;
+    if !selected || matches.next().is_some() || !permits_remote_transport(row, Some(transport)) {
         return None;
+    }
+    // A native process may mask its URL or omit config altogether. Its origin
+    // confirms selection only. Keep the complete literal from the chosen entry.
+    if !requires_report(entry) {
+        return Some(entry.clone());
     }
     let config = row.config.as_ref()?;
-    if matches.next().is_some()
-        || normalize_transport_type(config.transport.as_deref())
-            != normalize_transport_type(entry.get("type").and_then(Value::as_str))
-    {
-        return None;
-    }
     let (address, headers) = config.sign_in_endpoint()?;
     let declared = entry.get(URL_MEMBER)?.as_str()?;
     if !declared.contains("${") && !names_server_at(declared, &address) {
@@ -250,40 +251,28 @@ pub(super) async fn effective_entry(
     sources: &ClaudeMcpSignInSources<'_>,
     request: &McpServerAddressRead,
     entry: &Entry,
+    origin: ReportOrigin,
 ) -> Result<Option<Entry>, DriverError> {
-    if !remote(entry) {
+    if remote_transport(entry).is_none() {
         return Ok(None);
     }
     if !requires_report(entry) {
         return Ok(Some(entry.clone()));
     }
-    if shadowed(sources, request) {
+    if sources.shadowed(&request.binding) {
         return Ok(None);
     }
     let name = request.binding.server_name();
     let mut servers = Map::new();
     servers.insert(name.as_str().to_owned(), Value::Object(entry.clone()));
     let reply = report(sources, request, &servers).await?;
-    Ok(reported_entry(
-        &reply,
-        name,
-        entry,
-        sources.managed_mcp_servers.is_some(),
-    ))
+    Ok(reported_entry(&reply, name, entry, origin))
 }
 
-// A deployed MCP file disables injected entries. Never answer for a personal entry
-// using a different server with the same name from the deployment.
-fn shadowed(sources: &ClaudeMcpSignInSources<'_>, request: &McpServerAddressRead) -> bool {
-    sources.managed_mcp_servers.is_some()
-        && !matches!(request.binding, McpServerBindingRef::Managed { .. })
-}
-
-fn remote(entry: &Entry) -> bool {
-    matches!(
-        normalize_transport_type(entry.get("type").and_then(Value::as_str)),
-        Some(HTTP_TYPE | SSE_TYPE)
-    ) && entry.get(URL_MEMBER).is_some_and(Value::is_string)
+fn remote_transport(entry: &Entry) -> Option<&str> {
+    entry.get(URL_MEMBER)?.as_str()?;
+    normalize_transport_type(entry.get("type").and_then(Value::as_str))
+        .filter(|kind| matches!(*kind, HTTP_TYPE | SSE_TYPE))
 }
 
 async fn report(
@@ -370,43 +359,41 @@ pub(crate) async fn read_claude_server_addresses(
                 request.provider_account_id.as_ref(),
             )
             .await;
-            if matches!(result, Ok(SignInEntry::ListedOnly)) {
-                continue;
-            }
-            match result.and_then(|entry| entry.into_sign_in_values(binding)) {
+            let (entry, origin) = match result {
+                Ok(SignInEntry::ListedOnly) => continue,
+                Ok(entry @ SignInEntry::Declared(_, origin)) => (entry, origin),
+                Err(error) => {
+                    readings[i] = Err(error);
+                    continue;
+                }
+            };
+            match entry.into_sign_in_values(binding) {
                 Err(error) => readings[i] = Err(error),
-                Ok(entry) if !remote(&entry) => {
+                Ok(entry) if remote_transport(&entry).is_none() => {
                     readings[i] = Err(NoPersonServerEntry {
                         binding: binding.clone(),
                     }
                     .into())
                 }
                 Ok(entry) if requires_report(&entry) => {
-                    if shadowed(&sources, request) {
+                    if sources.shadowed(binding) {
                         continue;
                     }
                     let name = binding.server_name();
                     servers.insert(name.as_str().to_owned(), Value::Object(entry));
-                    pending.push((i, name));
+                    pending.push((i, name, origin));
                 }
                 Ok(entry) => readings[i] = Ok(reading(Some(&entry))),
             }
         }
         if !pending.is_empty() {
             let reply = report(&sources, first, &servers).await.map_err(Arc::new);
-            for (i, name) in pending {
+            for (i, name, origin) in pending {
                 readings[i] = reply.as_ref().map_err(DriverError::shared).map(|reply| {
                     let effective = servers
                         .get(name.as_str())
                         .and_then(Value::as_object)
-                        .and_then(|entry| {
-                            reported_entry(
-                                reply,
-                                name,
-                                entry,
-                                sources.managed_mcp_servers.is_some(),
-                            )
-                        });
+                        .and_then(|entry| reported_entry(reply, name, entry, origin));
                     reading(effective.as_ref())
                 });
             }

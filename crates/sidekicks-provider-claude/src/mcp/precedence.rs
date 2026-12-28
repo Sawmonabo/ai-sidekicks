@@ -1,5 +1,5 @@
 //! What Claude Code loaded in each folder and which declarations those names displaced.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
@@ -15,8 +15,8 @@ use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::plugin::PluginToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpAccountServers, McpAccountSignIn, McpPluginVerdict, McpProbeReading, McpRootReading,
-    McpServerDeclaration, McpServerPolicy, McpServerToolDefaults,
+    McpAccountRootLoad, McpAccountServers, McpAccountSignIn, McpPluginVerdict, McpProbeReading,
+    McpRootReading, McpServerDeclaration, McpServerPolicy, McpServerToolDefaults,
 };
 
 use crate::DESCRIPTOR;
@@ -239,6 +239,9 @@ pub(crate) fn rank_claude_mcp_servers(
                         declaration.account_sign_in = Some(McpAccountSignIn::Managed {
                             account: account.provider_account_id.clone(),
                             loaded,
+                            may_have_remote_grant: entry
+                                .as_ref()
+                                .is_some_and(|entry| entry.may_have_remote_grant()),
                             revision: entry.and_then(|entry| entry.revision()),
                             verified_guest_roots: Vec::new(),
                         });
@@ -264,6 +267,7 @@ pub(crate) fn rank_claude_mcp_servers(
             McpAccountServers {
                 provider_account_id: account.provider_account_id.clone(),
                 declarations: Some(declarations),
+                root_loads: account_root_loads(&account.provider_account_id, reports),
             }
         })
         .collect();
@@ -283,6 +287,9 @@ pub(super) fn verify_guest_roots(
     file: Option<&Map<String, Value>>,
 ) {
     for servers in accounts {
+        servers
+            .root_loads
+            .extend(account_root_loads(&servers.provider_account_id, reports));
         for declaration in servers.declarations.iter_mut().flatten() {
             let Some(McpAccountSignIn::Managed {
                 account,
@@ -303,6 +310,27 @@ pub(super) fn verify_guest_roots(
             }
         }
     }
+}
+
+fn account_root_loads(
+    account: &ProviderAccountId,
+    reports: &[Arc<ClaudeMcpLoad>],
+) -> HashMap<PlacedPath, McpAccountRootLoad> {
+    reports
+        .iter()
+        .filter(|report| report.account.as_ref() == Some(account))
+        .filter_map(|report| {
+            let root = report.root.as_ref()?;
+            Some((
+                root.clone(),
+                McpAccountRootLoad {
+                    bindings: report.bindings.clone(),
+                    disabled: report.disabled.clone(),
+                    rejected_projects: report.restrictions.rejected.clone(),
+                },
+            ))
+        })
+        .collect()
 }
 
 fn exclusion(

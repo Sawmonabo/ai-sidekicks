@@ -36,11 +36,11 @@ pub(super) async fn prepare(
     let driver = sources.driver;
     let data = &driver.sources.data_folder;
     let guest = sources.guest.as_deref();
-    let managed = sources.managed_mcp_servers.is_some();
-    let contents = if managed {
-        String::new()
-    } else {
+    let inject = sources.injects_entries();
+    let contents = if inject {
         json!({MCP_SERVERS_MEMBER:servers}).to_string()
+    } else {
+        String::new()
     };
     let folder = SignInFolder::make(
         &sign_in_parent(data),
@@ -92,7 +92,7 @@ pub(super) async fn prepare(
         provider_account_id: request.provider_account_id.clone(),
         guest: sources.guest.clone(),
         folder: working,
-        servers_file: (!managed)
+        servers_file: inject
             .then(|| process_path(&folder.path().join(SIGN_IN_SERVERS_FILE)))
             .transpose()?,
     };

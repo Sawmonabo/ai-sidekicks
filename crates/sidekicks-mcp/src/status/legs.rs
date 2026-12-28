@@ -14,6 +14,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_provider::driver::mcp_server::read::McpProbeReading;
 use sidekicks_provider::driver::mcp_server::status::{
     McpListedTool, McpServerReading, McpServerStatusUpdate,
 };
@@ -68,6 +69,7 @@ struct Leg {
 
 /// The machine probe's newest reading of a binding.
 struct ProbeReading {
+    stamp: u64,
     managed_account: Option<ProviderAccountId>,
     status: McpServerStatus,
     failure_text: Option<String>,
@@ -84,6 +86,8 @@ struct BindingStatus {
     /// One observation per declared account. The inventory selects the fallback
     /// only after it has resolved policy and the account in use.
     managed: HashMap<ProviderAccountId, Arc<ProbeReading>>,
+    /// A list can select an account before its first probe has returned.
+    selection: Option<(u64, ProviderAccountId)>,
     /// The aggregate the last change left, the previous status of the next `sessionEnded`.
     aggregate: McpServerStatus,
 }
@@ -348,35 +352,51 @@ impl McpLegs {
     /// probe's own status or the binding's current tool list moved.
     pub(super) fn record_probe(
         &mut self,
-        binding: &McpServerBindingRef,
-        managed_account: Option<ProviderAccountId>,
-        status: McpServerStatus,
-        failure_text: Option<String>,
-        tools: Vec<McpListedTool>,
+        reading: McpProbeReading,
+        stamp: u64,
         observed_at: WireInstant,
-    ) -> ObservationOutcome {
-        let key = McpBindingKey::of(binding);
-        let probe = Arc::new(ProbeReading {
-            managed_account,
-            status,
-            failure_text,
-            tools: Arc::from(tools),
-            observed_at,
-        });
+    ) -> Option<ObservationOutcome> {
+        let McpServerReading::Observed(status) = reading.reading else {
+            return None;
+        };
+        let key = McpBindingKey::of(&reading.binding);
         let held = self
             .bindings
             .entry(key.clone())
             .or_insert_with(BindingStatus::new);
-        let changes = if let Some(account) = &probe.managed_account {
-            held.managed.insert(account.clone(), probe);
-            Vec::new()
-        } else {
-            self.replace_probe(&key, Some(probe)).into_iter().collect()
+        let previous = match &reading.managed_account {
+            Some(owner) => held.managed.get(owner),
+            None => held.probe.as_ref(),
         };
-        ObservationOutcome {
-            changes,
-            observed_binding: Some(binding.clone()),
+        if previous.is_some_and(|probe| probe.stamp > stamp) {
+            return None;
         }
+        let probe = Arc::new(ProbeReading {
+            stamp,
+            managed_account: reading.managed_account,
+            status,
+            failure_text: reading.failure_text,
+            tools: Arc::from(reading.tools),
+            observed_at,
+        });
+        let selected = if let Some(account) = &probe.managed_account {
+            held.managed.insert(account.clone(), Arc::clone(&probe));
+            // A newer page has already picked the account. Otherwise let
+            // this refresh pick it before sending any account's notice.
+            held.selection
+                .as_ref()
+                .is_some_and(|(chosen, owner)| *chosen > stamp && owner == account)
+        } else {
+            true
+        };
+        Some(ObservationOutcome {
+            changes: if selected {
+                self.replace_probe(&key, Some(probe)).into_iter().collect()
+            } else {
+                Vec::new()
+            },
+            observed_binding: Some(reading.binding),
+        })
     }
 
     /// A switch can change the fallback even on a read without a new probe.
@@ -385,9 +405,26 @@ impl McpLegs {
         &mut self,
         key: &McpBindingKey,
         account: &ProviderAccountId,
+        stamp: u64,
+        since: u64,
     ) -> Option<StatusChange> {
-        let held = self.bindings.get(key)?;
-        let selected = held.managed.get(account).cloned();
+        let held = self
+            .bindings
+            .entry(key.clone())
+            .or_insert_with(BindingStatus::new);
+        if held
+            .selection
+            .as_ref()
+            .is_some_and(|(chosen, _)| *chosen > stamp)
+        {
+            return None;
+        }
+        held.selection = Some((stamp, account.clone()));
+        let selected = held
+            .managed
+            .get(account)
+            .filter(|probe| probe.stamp >= since)
+            .cloned();
         self.replace_probe(key, selected)
     }
 
@@ -432,7 +469,7 @@ impl McpLegs {
     pub(super) fn forget_probes_of(
         &mut self,
         provider: &ProviderId,
-        retain: impl Fn(&McpBindingKey, Option<&ProviderAccountId>) -> bool,
+        retain: impl Fn(&McpBindingKey, Option<&ProviderAccountId>, u64) -> bool,
     ) {
         let forgotten: Vec<McpBindingKey> = self
             .bindings
@@ -440,11 +477,17 @@ impl McpLegs {
             .filter(|(key, _)| &key.provider == provider)
             .filter_map(|(key, binding)| {
                 let before = binding.managed.len();
-                binding.managed.retain(|owner, _| retain(key, Some(owner)));
+                binding
+                    .managed
+                    .retain(|owner, probe| retain(key, Some(owner), probe.stamp));
+                let selection = binding
+                    .selection
+                    .take_if(|(stamp, owner)| !retain(key, Some(owner), *stamp));
                 let removed = binding
                     .probe
-                    .take_if(|probe| !retain(key, probe.managed_account.as_ref()));
-                (removed.is_some() || before != binding.managed.len()).then(|| key.clone())
+                    .take_if(|probe| !retain(key, probe.managed_account.as_ref(), probe.stamp));
+                (removed.is_some() || selection.is_some() || before != binding.managed.len())
+                    .then(|| key.clone())
             })
             .collect();
         for key in forgotten {
@@ -469,6 +512,7 @@ impl McpLegs {
         &self,
         key: &McpBindingKey,
         account: Option<&ProviderAccountId>,
+        since: Option<u64>,
     ) -> McpBindingStatusReading {
         let Some(binding_status) = self.bindings.get(key) else {
             return McpBindingStatusReading {
@@ -485,7 +529,8 @@ impl McpLegs {
                 .probe
                 .as_deref()
                 .filter(|probe| probe.managed_account.is_none()),
-        };
+        }
+        .filter(|probe| since.is_some_and(|since| probe.stamp >= since));
         let fold = fold(&self.legs, key, binding_status, probe);
         let legs: Vec<McpServerLegStatus> = live_servers(&self.legs, key, binding_status)
             .map(|(leg_id, server, status)| leg_status(leg_id, server, status))
@@ -554,6 +599,7 @@ impl McpLegs {
         if binding_status.legs.is_empty()
             && binding_status.probe.is_none()
             && binding_status.managed.is_empty()
+            && binding_status.selection.is_none()
         {
             self.bindings.remove(key);
         } else if let Some(binding_status) = self.bindings.get_mut(key) {
@@ -594,6 +640,7 @@ impl BindingStatus {
             legs: HashSet::new(),
             probe: None,
             managed: HashMap::new(),
+            selection: None,
             aggregate: McpServerStatus::Unknown,
         }
     }

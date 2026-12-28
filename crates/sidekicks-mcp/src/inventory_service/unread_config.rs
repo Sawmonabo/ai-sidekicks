@@ -172,10 +172,7 @@ impl McpInventoryService {
         if driver.session_mcp_servers().is_none()
             || matches!(binding, McpServerBindingRef::Connector { .. })
         {
-            if table
-                .resolve_for_call(binding, root, account)
-                .is_some_and(|winner| &winner != binding)
-            {
+            if !table.permits_call(binding, root, account) {
                 return Err(refused());
             }
             return Ok(None);

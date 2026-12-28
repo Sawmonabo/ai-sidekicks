@@ -2,7 +2,7 @@
 //! answers. Nothing here holds a secret value: a declaration crosses redacted, and a probed
 //! server's declaration is re-read inside the driver, never sent in the request.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -253,6 +253,8 @@ pub enum McpAccountSignIn {
         account: ProviderAccountId,
         /// Whether the provider reported loading this server for that account.
         loaded: bool,
+        /// A status-only row may still name an existing remote grant for sign-out.
+        may_have_remote_grant: bool,
         /// The complete source and entry for a private launch, absent for status-only reports.
         revision: Option<blake3::Hash>,
         /// Distribution roots where this account reported the same enabled declaration.
@@ -418,6 +420,19 @@ pub struct McpAccountServers {
     /// Its read-only declarations. An unavailable connector catalog leaves account
     /// policy intact. A read that positively found no servers supplies an empty list.
     pub declarations: Option<Vec<McpServerDeclaration>>,
+    /// Only folders that reported a load for this account, including the distribution.
+    pub root_loads: HashMap<PlacedPath, McpAccountRootLoad>,
+}
+
+/// The effective names from one provider process for an account and project.
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpAccountRootLoad {
+    /// The winning binding of each reported name, even when switched off.
+    pub bindings: HashMap<McpServerName, McpServerBindingRef>,
+    /// Names the process reported as switched off.
+    pub disabled: Vec<McpServerName>,
+    /// Rejected project declarations. Another scope may still win the name.
+    pub rejected_projects: Vec<McpServerName>,
 }
 
 /// What the probe read for one binding it started.
