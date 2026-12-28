@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
 use serde_json::value::RawValue;
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -21,7 +22,7 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::command::helper_background::HelperBackgroundParams;
-use sidekicks_provider::driver::contract::account::FirstRequestAfterMove;
+use sidekicks_provider::driver::contract::account::{FirstRequestAfterMove, MoveTarget};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::native_helpers::{HelperRewind, HelperRewindResult};
 use sidekicks_provider::driver::record_reading::WrittenItems;
@@ -136,8 +137,8 @@ pub(crate) enum CodexSessionInbound {
 pub(crate) struct CodexAccountMove {
     /// The supervisor whose ordered login acknowledgment this move follows.
     pub(crate) service: CodexServiceId,
-    /// An agent has its own binding but does not report the lead's switch.
-    pub(crate) is_agent: bool,
+    /// The independent conversation whose binding moved, absent for the lead.
+    pub(crate) independent_agent: Option<AgentId>,
     /// The account the session moved onto.
     pub(crate) provider_account_id: ProviderAccountId,
     /// The bindings this login moves or hands back alongside the session's current record.
@@ -485,7 +486,8 @@ pub(crate) struct CodexSessionInboundSender {
     pub(crate) answer_echo: Arc<AnswerEcho>,
     /// An independent conversation owns its own transition queue, even on the lead's service.
     pub(crate) agent_slots: Option<std::sync::Weak<crate::session::slots::CodexSessionSlots>>,
-    session_id: SessionId,
+    /// The owner of this queue across thread forks and service changes.
+    pub(crate) target: MoveTarget,
     sender: mpsc::UnboundedSender<CodexSessionInbound>,
     depth: Arc<QueueDepth>,
 }
@@ -547,9 +549,9 @@ pub(crate) trait CodexSessionInboundHandler: Send {
     fn deadline_reached(&mut self, now: Instant) -> BoxFuture<'_, ()>;
 }
 
-/// A new queue for `session_id`.
+/// A new queue for one conversation.
 pub(crate) fn codex_session_inbound(
-    session_id: SessionId,
+    target: impl Into<MoveTarget>,
 ) -> (CodexSessionInboundSender, CodexSessionInboundReceiver) {
     let (sender, receiver) = mpsc::unbounded_channel();
     let depth = Arc::new(QueueDepth {
@@ -560,7 +562,7 @@ pub(crate) fn codex_session_inbound(
         CodexSessionInboundSender {
             answer_echo: Arc::default(),
             agent_slots: None,
-            session_id,
+            target: target.into(),
             sender,
             depth: Arc::clone(&depth),
         },
@@ -630,7 +632,7 @@ impl CodexSessionInboundSender {
 
     /// The session the queue is for.
     pub(crate) fn session_id(&self) -> SessionId {
-        self.session_id
+        self.target.session_id
     }
 
     /// Queues `item`; hands it back when the session's task has ended, so nothing reads it.
@@ -660,7 +662,7 @@ impl CodexSessionInboundSender {
                 .is_ok()
         {
             tracing::warn!(
-                session_id = %self.session_id,
+                session_id = %self.target.session_id,
                 depth,
                 "a Codex session's inbound queue is deep; its task is behind the service"
             );
@@ -670,7 +672,7 @@ impl CodexSessionInboundSender {
 
     /// An open conversation owns its queue. Its session id alone survives replacement.
     pub(crate) fn same_receiver(&self, other: &Self) -> bool {
-        self.session_id == other.session_id && self.sender.same_channel(&other.sender)
+        self.target == other.target && self.sender.same_channel(&other.sender)
     }
 }
 

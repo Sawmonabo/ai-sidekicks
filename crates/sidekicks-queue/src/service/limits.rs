@@ -37,7 +37,7 @@ use super::RunQueue;
 use super::receipts::SendKey;
 use crate::error::QueueError;
 use crate::read;
-use crate::send::{QueueSendItem, QueueSendMessage, SendTarget, continue_words};
+use crate::send::{QueueSendItem, QueueSendMessage, SendDestination, SendTarget, continue_words};
 
 static LIMITED_RUNS: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -485,10 +485,10 @@ impl RunQueue {
         {
             return Ok(());
         }
-        let (_, provider_account_id, _) = prepared?;
+        let (destination, _) = prepared?;
         let message = QueueSendMessage {
             item_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),
-            provider_account_id,
+            destination: SendDestination::Prepared(Box::new(destination)),
             run_config: self.admission.lead_run_config(session_id).await?,
             body: QueueMessageBody::words(continue_words()),
             client_idempotency_key: SendKey::internal(mint_client_key()),

@@ -141,7 +141,6 @@ pub(super) async fn read_turn(
                 parent,
                 queued.run_id,
                 queued.resolved_agent,
-                queued.admitted_provider_account_id,
                 opening,
                 message,
                 node_key,
@@ -149,9 +148,7 @@ pub(super) async fn read_turn(
             )))
         })
         .await?;
-    let Some((session_id, parent, run_id, agent, account, opening, message, node_key, state)) =
-        read
-    else {
+    let Some((session_id, parent, run_id, agent, opening, message, node_key, state)) = read else {
         return Ok(None);
     };
     let driver = admission
@@ -165,7 +162,6 @@ pub(super) async fn read_turn(
             session_id,
             run_id,
             agent,
-            account,
             parent,
             calls: Default::default(),
             scope,
@@ -173,7 +169,7 @@ pub(super) async fn read_turn(
             message,
             node_key,
             signals: Default::default(),
-            prepared: tokio::sync::OnceCell::new(),
+            prepared: Default::default(),
         },
         state,
     )))

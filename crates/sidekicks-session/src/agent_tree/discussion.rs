@@ -6,7 +6,6 @@ use std::collections::HashSet;
 use rusqlite::Connection;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::tree::ChildHandle;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
@@ -18,16 +17,16 @@ use super::{agent_queue_handle, child_queue_agent, latest_child_run};
 use crate::agents::projection::AgentRow;
 use crate::queue_store::{AgentMessageRoute, QueueItemReader, bridge};
 use crate::run::agent::{RunAgentReader, read_session_lead};
-use crate::run::read::RunStateReader;
+use crate::run::read::{RunStateReader, read_run_provider};
 
 /// Where a message can enter this conversation. A native helper stays
-/// on its original parent's provider and account.
+/// on its original parent's provider and follows that process's payer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Participant {
     /// The session's original lead.
-    Lead(ProviderAccountId),
+    Lead,
     /// A conversation started by a delegation.
-    Direct(ProviderAccountId),
+    Direct,
     /// A provider-owned helper, including the last run its parent carried.
     Native(IdleHelperTarget),
 }
@@ -109,12 +108,7 @@ pub fn resolve_discussion(
             let Some(run) = QueueItemReader::new(reader).read_current_lead_run(&session)? else {
                 return Ok(None);
             };
-            (
-                run.run_id,
-                run.state,
-                Participant::Lead(agents.read_admitted_account(&session, &run.run_id)?),
-                None,
-            )
+            (run.run_id, run.state, Participant::Lead, None)
         }
         Some(id) => {
             let Some((run, state, ChildRunProvenance::BridgeRun)) =
@@ -125,15 +119,13 @@ pub fn resolve_discussion(
             if !bridge::is_open(reader, session, id)? {
                 return Ok(None);
             }
-            (
-                run,
-                state,
-                Participant::Direct(agents.read_admitted_account(&session, &run)?),
-                None,
-            )
+            (run, state, Participant::Direct, None)
         }
         None => {
             let Some(child) = resolve_child(reader, &session, recipient)? else {
+                return Ok(None);
+            };
+            let Some(carrier) = read_run_provider(reader, &child.node.own_run_id)? else {
                 return Ok(None);
             };
             (
@@ -144,7 +136,7 @@ pub fn resolve_discussion(
                     subagent_id: child.node.subagent_id,
                     parent: child.parent_run_id,
                     previous: child.node.own_run_id,
-                    payer: agents.read_admitted_account(&session, &child.node.own_run_id)?,
+                    payer: carrier.account,
                 }),
                 child.node.name.or(child.node.role),
             )

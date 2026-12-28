@@ -11,6 +11,7 @@ use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::CallbackToolHost;
 use sidekicks_provider::driver::SessionSpawnContextResolver;
+use sidekicks_provider::driver::contract::account::MoveTarget;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{
     CreateSessionParams, DriverResumeResult, ProviderSessionHandle, ResumeSessionParams,
@@ -361,7 +362,10 @@ impl CodexSessionEstablishment {
         &self,
         session: SessionId,
     ) -> (CodexSessionInboundSender, CodexSessionInboundReceiver) {
-        let (mut sender, receiver) = codex_session_inbound(session);
+        let (mut sender, receiver) = codex_session_inbound(MoveTarget {
+            session_id: session,
+            independent_agent: self.dependencies.agent.as_ref().map(|agent| agent.agent_id),
+        });
         if self.dependencies.agent.is_some() {
             sender.agent_slots = Some(Arc::downgrade(&self.dependencies.slots));
         }

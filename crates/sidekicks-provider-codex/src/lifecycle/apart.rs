@@ -9,8 +9,8 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::agent_run::{
-    AgentConversationStart, AgentRunDriver, OpenAgentRunParams, report_initial_goal,
-    resumed_agent_handle, stored_agent_handle,
+    AgentConversationStart, AgentRunDriver, AgentWorkspace, OpenAgentRunParams,
+    report_initial_goal, resumed_agent_handle, stored_agent_handle,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
@@ -22,6 +22,7 @@ use sidekicks_provider::driver::session_control::{
 
 use super::{CodexDriver, CodexDriverLink, CodexDriverParts, CodexSessions, internal};
 use crate::run::turn_end_waiters::CodexRecordExit;
+use crate::service::home::CodexConversationHome;
 use crate::session::lifecycle_call::{CodexLifecycleCall, let_go_codex_session_record};
 
 impl AgentRunDriver for CodexDriver {
@@ -44,10 +45,37 @@ impl AgentRunDriver for CodexDriver {
         &self,
         agent_id: AgentId,
         provider_account_id: ProviderAccountId,
-        _opening: Option<&CreateSessionParams>,
+        opening: Option<&CreateSessionParams>,
+        workspace: Option<&AgentWorkspace>,
     ) -> BoxFuture<'_, bool> {
-        self.starts_agent_process(agent_id, provider_account_id)
-            .boxed()
+        let loaded = self
+            .agents
+            .live(agent_id)
+            .and_then(|(session, parts)| parts.views.service(session));
+        let proposed = opening.map(|session| {
+            (
+                self.registry
+                    .conversation_place(session.session_id, workspace),
+                CodexConversationHome::for_pin(session.account_pin),
+            )
+        });
+        async move {
+            let service = if loaded.is_some() {
+                loaded
+            } else if let Some((location, home)) = proposed {
+                let Ok(place) = location.await else {
+                    return true;
+                };
+                self.registry
+                    .registered_service(&provider_account_id, home, place.as_ref())
+            } else {
+                None
+            };
+            service.is_none_or(|service| {
+                service.personal_home_changed() || service.connection().is_err()
+            })
+        }
+        .boxed()
     }
 
     fn needs_helper_resume(&self, agent_id: AgentId) -> bool {
@@ -183,23 +211,6 @@ impl CodexDriver {
                 Ok((parts, handle))
             })
             .await
-    }
-
-    /// A live agent reuses its service. A new conversation needs only the account's service.
-    pub(crate) async fn starts_agent_process(
-        &self,
-        agent_id: AgentId,
-        account: ProviderAccountId,
-    ) -> bool {
-        if let Some((session, parts)) = self.agents.live(agent_id)
-            && let Some(service) = parts.views.service(session)
-        {
-            return !service.serves_account(&account);
-        }
-        match self.registry.service_for(&account).await {
-            Ok(service) => service.connection().is_err(),
-            Err(_) => true,
-        }
     }
 
     /// The process shared by the threads on this account's service, where it is pinned.

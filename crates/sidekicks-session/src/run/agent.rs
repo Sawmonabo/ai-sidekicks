@@ -12,13 +12,11 @@ use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::FirstSendDestination;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::{IdError, UuidText};
-use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -28,16 +26,14 @@ use sidekicks_store::database::statement::{
 use sidekicks_store::database::stored_column::{
     StoredJsonFault, optional_text_column, text_column,
 };
-use sidekicks_store::events::session::read::{
-    DamagedFromSequenceReader, readable_event_sql, session_read_bound,
-};
+use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 
 use crate::agent_tree::store::read_child_handle;
 use crate::agents::projection::{AgentRow, read_agent_row};
 use crate::directory::provider_port::run_folder_sql;
-use crate::run::stored_leg::read_agent_runtime_binding;
 
+pub mod followers;
 mod opening;
 
 pub use opening::{LeadOpening, read_composer_start, record_opening};
@@ -131,13 +127,6 @@ static SELECT_SESSION_LEAD_SQL: LazyLock<String> = LazyLock::new(|| {
 SELECT lead.agent_id, bindings.binding, bindings.sequence AS sequence
   FROM lead CROSS JOIN bindings WHERE lead.agent_id IS NOT NULL
  ORDER BY bindings.sequence DESC LIMIT 1"
-    )
-});
-
-static SELECT_ACTIVE_SESSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT id FROM sessions WHERE state = '{}' ORDER BY id",
-        <&'static str>::from(SessionState::Active)
     )
 });
 
@@ -395,86 +384,6 @@ pub fn first_send_guard(
     }
 }
 
-/// An active session whose lead follows a provider's current account: its lead as its log leaves
-/// it, and the binding of the lead's own newest conversation on its provider, `None` for a session
-/// whose lead has not run there.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ProviderSessionLead {
-    /// The session.
-    pub session_id: SessionId,
-    /// Its lead.
-    pub lead: SessionLead,
-    /// The binding of its newest conversation, whose spawn account is the one it runs on.
-    pub conversation: Option<RuntimeBinding>,
-}
-
-/// A session whose lead or newest conversation could not be read, which a read of every session
-/// skips and names.
-#[derive(Debug, thiserror::Error)]
-#[error("the lead of session \"{session_id}\" could not be read")]
-pub struct UnreadableSessionLead {
-    /// The session.
-    pub session_id: SessionId,
-    /// Why its read failed.
-    #[source]
-    pub source: rusqlite::Error,
-}
-
-/// Every active session whose lead runs on `provider` and follows its current account, pinned to
-/// none, in id order, each lead read from its log outside the skipped ranges
-/// `read_damaged_from_sequence` answers; a session whose stored id or binding does not read
-/// stands as an [`UnreadableSessionLead`] in its place, so the rest still read. Fails as
-/// SQLite fails to list the sessions.
-pub fn read_provider_session_leads(
-    reader: &Connection,
-    provider: &ProviderId,
-    read_damaged_from_sequence: &DamagedFromSequenceReader,
-) -> rusqlite::Result<Vec<Result<ProviderSessionLead, UnreadableSessionLead>>> {
-    let session_ids = reader
-        .prepare_cached(&SELECT_ACTIVE_SESSIONS_SQL)?
-        .query_map([], |row| text_column(row, 0, |text| SessionId::new(&text)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut leads = Vec::new();
-    for session_id in session_ids {
-        match read_following_lead(reader, session_id, provider, read_damaged_from_sequence) {
-            Ok(Some(lead)) => leads.push(Ok(lead)),
-            Ok(None) => {}
-            Err(source) => leads.push(Err(UnreadableSessionLead { session_id, source })),
-        }
-    }
-    Ok(leads)
-}
-
-// `session_id`'s lead with its own newest conversation on `provider` where it runs there and
-// follows its current account; `None` where it does not, or its log names no lead.
-fn read_following_lead(
-    reader: &Connection,
-    session_id: SessionId,
-    provider: &ProviderId,
-    read_damaged_from_sequence: &DamagedFromSequenceReader,
-) -> rusqlite::Result<Option<ProviderSessionLead>> {
-    let read_bound = session_read_bound(read_damaged_from_sequence, &session_id, None);
-    let Some(lead) = read_session_lead(reader, &session_id, read_bound)? else {
-        return Ok(None);
-    };
-    if lead.binding.provider_name != *provider || lead.binding.provider_account_id.is_some() {
-        return Ok(None);
-    }
-    let conversation = read_agent_runtime_binding(
-        reader,
-        &session_id,
-        &lead.agent_id,
-        read_bound,
-        provider,
-        true,
-    )?;
-    Ok(Some(ProviderSessionLead {
-        session_id,
-        lead,
-        conversation,
-    }))
-}
-
 /// Whether the session's log names `agent_id`, as its lead or on a run queued for it, in its
 /// events before `read_bound` outside its skipped ranges. Fails when SQLite refuses the read.
 pub(crate) fn is_agent_named(
@@ -495,7 +404,7 @@ pub(crate) fn is_agent_named(
 
 /// Statements for the run's agent, its row and admitted account, the session's
 /// lead, model origin, draft destination and the lead's first prompt and saved goal.
-pub const RUN_AGENT_STATEMENT_CAPACITY: usize = 7;
+pub const RUN_AGENT_STATEMENT_CAPACITY: usize = 9;
 
 /// Why the agent of a run, or a session's lead, could not be read.
 #[derive(Debug, thiserror::Error)]

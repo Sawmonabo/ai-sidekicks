@@ -119,7 +119,7 @@ impl QueueAdmission {
         let posture = self
             .deps
             .provider_sessions
-            .read_execution_posture(session_id, target.account.clone(), Some(target))
+            .read_execution_posture(session_id, self.work_payer(session_id).await?, Some(target))
             .await?;
         Ok(LeadAdmission::Ready(driver, posture))
     }

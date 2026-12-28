@@ -422,6 +422,17 @@ async fn an_opening_handed_a_provider_opens_on_it_before_the_binding_moves(
             [opening.run_id.text().as_str()],
         )
         .expect("the old admission names a different account");
+    opening
+        .database
+        .reader()
+        .execute(
+            "UPDATE provider_accounts SET provider = ?1 WHERE account_id = ?2",
+            [
+                second_provider().as_str(),
+                test_provider_account_id().as_str(),
+            ],
+        )
+        .expect("the target provider has the current account");
     let target = hand_over_target(&opening, &second_provider());
     after_sign_in(
         &opening,

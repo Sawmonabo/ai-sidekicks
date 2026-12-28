@@ -5,6 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use rusqlite::Connection;
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::tree::AgentTreeMember;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
@@ -27,7 +28,7 @@ pub use self::stops::{AgentTreeSweep, AgentTreeSweepError};
 pub const AGENT_TREE_SWEEP_STATEMENT_CAPACITY: usize = 3 + RUN_AGENT_STATEMENT_CAPACITY;
 
 /// Where a sweep of the session's agents starts; the root itself is never listed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SweepRoot {
     /// Below every run with no parent: every agent the session dispatched, a helper an earlier
     /// lead run left running included.
@@ -35,6 +36,8 @@ pub enum SweepRoot {
     /// The lead's native helpers on this provider, including those still running
     /// under an earlier lead turn. Independent agents have their own processes.
     LeadProvider(ProviderId),
+    /// Native helpers of one independent agent, including earlier turns.
+    IndependentProvider(AgentId, ProviderId),
     /// Below this run.
     Run(RunId),
 }
@@ -110,14 +113,33 @@ pub fn read_descendants(
             roots
         }
         SweepRoot::LeadProvider(_) => roots,
+        SweepRoot::IndependentProvider(agent, _) => {
+            crate::run::ids::read_agent_run_ids(reader, session_id, agent, read_bound)?
+                .into_iter()
+                .filter(|id| {
+                    tree.runs.get(id).is_some_and(|run| {
+                        matches!(
+                            run.reached_by,
+                            Some(ChildRunProvenance::BridgeRun | ChildRunProvenance::WorkflowStep)
+                        )
+                    })
+                })
+                .collect()
+        }
         SweepRoot::Run(run_id) => VecDeque::from([*run_id]),
     };
 
+    let native_provider = match root {
+        SweepRoot::LeadProvider(provider) | SweepRoot::IndependentProvider(_, provider) => {
+            Some(provider)
+        }
+        SweepRoot::Session | SweepRoot::Run(_) => None,
+    };
     let agents = RunAgentReader::new(reader);
     let mut listed: Vec<(WireInstant, String, Descendant)> = Vec::new();
     while let Some(parent_run_id) = walk.pop_front() {
         for &(run_id, run) in children_of.get(&parent_run_id).into_iter().flatten() {
-            if matches!(root, SweepRoot::LeadProvider(_))
+            if native_provider.is_some()
                 && run.reached_by != Some(ChildRunProvenance::ProviderSubagent)
             {
                 continue;
@@ -160,7 +182,7 @@ pub fn read_descendants(
                     };
                     let node = &tree.nodes[place];
                     if node.own_run_id != run_id
-                        || matches!(root, SweepRoot::LeadProvider(id) if id != &node.provider_name)
+                        || native_provider.is_some_and(|id| id != &node.provider_name)
                     {
                         continue;
                     }

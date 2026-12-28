@@ -21,7 +21,7 @@ use crate::error::QueueError;
 use crate::read;
 use crate::recorder::SendRoute;
 use crate::refusals::queue_item_not_found;
-use crate::send::{QueueSendItem, QueueSendMessage, SendTarget};
+use crate::send::{QueueSendItem, QueueSendMessage, SendDestination, SendTarget};
 use crate::service::RunQueue;
 use crate::service::receipts::SendKey;
 
@@ -68,7 +68,15 @@ impl RunQueue {
                     .map_err(|error| QueueError::Child(Box::new(ChildRunControlError::Tree(error))))
             })
             .await?;
-        if !current.is_some_and(|current| {
+        if !current.is_some_and(|mut current| {
+            // A payer landing updates the projection timestamp without changing the
+            // recipient. Compare every binding and grant field, including an explicit pin.
+            if current.agent.binding.provider_account_id.is_none() {
+                current
+                    .agent
+                    .updated_at
+                    .clone_from(&expected.agent.updated_at);
+            }
             current.run_id == expected.run_id
                 && current.route.same_address(&expected.route)
                 && current.agent == expected.agent
@@ -102,11 +110,11 @@ impl RunQueue {
         }
         QueueError::check_admission(Some(&cancel))?;
         self.refuse_unchangeable(session_id).await?;
-        if matches!(target.participant, Participant::Direct(_))
+        if matches!(target.participant, Participant::Direct)
             && target.state.is_terminal()
             && target.state != RunState::Interrupted
         {
-            // The original run supplies parentage and payer. Its sender can
+            // The original run supplies parentage. Its sender can
             // be a different sibling. Dispatch reacquires the hold and
             // repeats the relationship, grant, limit and receipt checks.
             drop(hold);
@@ -154,16 +162,21 @@ impl RunQueue {
         if !self.accepts_queue_input(&target) {
             return Err(QueueError::Canceled);
         }
-        if let Participant::Lead(provider_account_id) = target.participant {
+        if let Participant::Lead = target.participant {
             self.lost_folders
                 .refuse_lost_folder(session_id, None)
                 .await?;
+            let current = self.admission.work_target(session_id).await?;
+            if current.provider != target.agent.binding.provider_name {
+                return Err(QueueError::Canceled);
+            }
+            let provider_account_id = current.launch.provider_account_id;
             let mut body = QueueMessageBody::words(message.content);
             body.agent_message = Some(Box::new(target.route));
             let message = QueueSendMessage {
                 item_id: QueueItemId::try_from(mint_uuid_v7())
                     .expect("a minted UUID is an item id"),
-                provider_account_id,
+                destination: SendDestination::Addressed(provider_account_id),
                 run_config: self.admission.lead_run_config(session_id).await?,
                 body,
                 client_idempotency_key: key,
@@ -212,7 +225,7 @@ impl RunQueue {
         target: &Discussion,
         key: &SendKey,
     ) -> Result<Option<QueueItemId>, QueueError> {
-        let child = !matches!(target.participant, Participant::Lead(_));
+        let child = !matches!(target.participant, Participant::Lead);
         let Some(item) = key
             .read_for(&self.pool, target.agent.session_id, child)
             .await?

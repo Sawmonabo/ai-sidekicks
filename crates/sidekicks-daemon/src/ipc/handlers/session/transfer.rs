@@ -56,6 +56,8 @@ pub(crate) const SESSION_TRANSFER_STATEMENT_CAPACITY: usize = 7;
 
 /// Shared session services, using the same transition gate as every other writer.
 pub(crate) struct TransferStart {
+    /// Resume deferred local account moves after a capture releases its source.
+    pub(crate) account_switch: Arc<crate::orchestration::account_switch::AccountSwitch>,
     /// Native and local history publication.
     pub(crate) forks: Arc<SessionForks>,
     /// Session and operation snapshots.
@@ -90,6 +92,7 @@ pub(crate) struct TransferStart {
 
 /// Registered once. Only the enabled Remote Control lifetime drives outbound work.
 pub(crate) struct SessionTransfers {
+    account_switch: Arc<crate::orchestration::account_switch::AccountSwitch>,
     reads: Arc<DatabaseReadPool>,
     writer: Arc<DatabaseWriter>,
     forks: Arc<SessionForks>,
@@ -120,6 +123,7 @@ pub(crate) fn register(
     start: TransferStart,
 ) -> Result<(), RegistrationError> {
     let transfers = Arc::new(SessionTransfers {
+        account_switch: start.account_switch,
         reads: start.reads,
         writer: start.writer,
         forks: start.forks,

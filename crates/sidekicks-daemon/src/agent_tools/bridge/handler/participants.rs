@@ -141,7 +141,7 @@ impl AgentBridge {
             .find(|handle| handle.bridged_agent_id == target.agent.agent_id);
         let hold = match handle {
             Some(handle) => Some(self.operations.acquire((session, handle.number)).await),
-            None if matches!(target.participant, Participant::Direct(_)) => {
+            None if matches!(target.participant, Participant::Direct) => {
                 return Ok(failed("That conversation is closed.".into()));
             }
             None => None,
@@ -192,8 +192,8 @@ impl AgentBridge {
 
 fn label(target: &Discussion) -> String {
     let name = match target.participant {
-        Participant::Lead(_) => "lead",
-        Participant::Direct(_) => target.agent.name.as_str(),
+        Participant::Lead => "lead",
+        Participant::Direct => target.agent.name.as_str(),
         Participant::Native(_) => target.helper_name.as_deref().unwrap_or("native helper"),
     };
     format!(

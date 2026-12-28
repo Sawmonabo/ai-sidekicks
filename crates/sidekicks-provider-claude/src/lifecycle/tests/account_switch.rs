@@ -95,7 +95,8 @@ impl SwitchFixture {
             .move_sessions(
                 to.clone(),
                 vec![SessionToMove {
-                    session_id: self.session_id,
+                    target: self.session_id.into(),
+                    run_id: new_run_id(),
                     binding_id: binding_id("resting"),
                 }],
                 switching_person(),
@@ -272,7 +273,8 @@ async fn a_held_restart_whose_binding_cannot_move_stays_on_the_old_account() {
         .move_sessions(
             switch.to.clone(),
             vec![SessionToMove {
-                session_id: switch.session_id,
+                target: switch.session_id.into(),
+                run_id: new_run_id(),
                 binding_id: binding_id("resting"),
             }],
             switching_person(),

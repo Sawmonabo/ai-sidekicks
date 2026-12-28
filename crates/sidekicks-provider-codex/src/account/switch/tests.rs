@@ -19,7 +19,7 @@ use sidekicks_provider::driver::contract::account::{
 };
 use sidekicks_provider::driver::diagnostics::RecordedEvents;
 use sidekicks_provider::driver::schema::schema_parts;
-use sidekicks_provider::driver::test_registry::{NothingServed, new_session_id};
+use sidekicks_provider::driver::test_registry::{NothingServed, new_run_id, new_session_id};
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::writer::test_file::TestDatabase;
@@ -148,7 +148,8 @@ impl Fixture {
             scripted,
             database,
             session: SessionToMove {
-                session_id,
+                target: session_id.into(),
+                run_id: new_run_id(),
                 binding_id: RuntimeBindingId::new(mint_uuid_v7().to_string())
                     .expect("a binding id"),
             },
@@ -253,7 +254,7 @@ async fn a_switch_is_one_login_whose_answer_moves_each_session_in_its_place() {
     let mut settled = Vec::new();
     for moved in moved {
         let moved = moved.expect("the move lands");
-        assert_eq!(moved.session_id, fixture.session.session_id);
+        assert_eq!(moved.target, fixture.session.target);
         settled.push(first_request(moved).await);
     }
 
@@ -350,14 +351,14 @@ async fn a_refused_login_moves_nothing_and_fails_every_move_with_the_refusal() {
     let readings = fixture.scripted.service.rate_limit_reading().observation;
     let left = fixture.left.clone();
     let token = fixture.tokens[&fixture.to].clone();
-    let session_id = fixture.session.session_id;
+    let target = fixture.session.target;
     let seen = fixture.seen_by_the_session().await;
 
     assert_eq!(moved.len(), 1);
     let Some(Err((failed, error))) = moved.into_iter().next() else {
         panic!("the move landed though the login was refused");
     };
-    assert_eq!(failed, session_id);
+    assert_eq!(failed, target);
     let written = format!("{error} {error:?}");
     assert!(
         !written.contains(token.as_str()),

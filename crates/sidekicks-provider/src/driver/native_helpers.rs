@@ -349,7 +349,7 @@ pub struct IdleHelperTarget {
     pub parent: RunId,
     /// Only this run may be continued.
     pub previous: RunId,
-    /// The account admitted for that run.
+    /// The current payer of the carrying conversation.
     pub payer: ProviderAccountId,
 }
 

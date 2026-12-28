@@ -336,6 +336,7 @@ impl ClaudeDriver {
                 Arc::clone(&launcher),
                 usage_probe_models,
                 own_setup,
+                Arc::downgrade(&agents),
             )),
             launcher,
             capability_read: tokio::sync::Mutex::default(),

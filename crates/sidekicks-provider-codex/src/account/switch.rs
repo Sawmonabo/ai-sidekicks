@@ -6,11 +6,10 @@ use std::sync::Arc;
 
 use futures::future::join_all;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
-    SessionAccountMove, SessionMoveReport, SessionToMove, SwitchMovesAccepted,
+    MoveTarget, SessionAccountMove, SessionMoveReport, SessionToMove, SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::runtime_binding::store::RuntimeBindingMove;
@@ -37,14 +36,27 @@ pub(crate) async fn move_codex_sessions(
     let mut groups: HashMap<CodexServiceId, (Arc<CodexService>, Vec<SessionToMove>)> =
         HashMap::new();
     for session in sessions {
-        match service_for_move(legs, &to, session.session_id).await {
-            Ok(service) => {
+        match service_for_move(legs, &to, session.target).await {
+            Ok(None) => {
+                // A resting agent can belong to a workflow in another place. Its next
+                // opening selects the service there. No live queue needs a login now.
+                let result = legs
+                    .bindings
+                    .move_account(session.binding_id.into(), to.clone())
+                    .await
+                    .map(|previous| {
+                        SessionAccountMove::unobserved(session.target, to.clone(), previous)
+                    })
+                    .map_err(|error| (session.target, DriverError::Internal(error)));
+                report(result).await;
+            }
+            Ok(Some(service)) => {
                 let (_, sessions) = groups
                     .entry(service.id())
                     .or_insert_with(|| (service, Vec::new()));
                 sessions.push(session);
             }
-            Err(error) => report(Err((session.session_id, error))).await,
+            Err(error) => report(Err((session.target, error))).await,
         }
     }
     let mut waits = Vec::new();
@@ -74,7 +86,7 @@ pub(crate) async fn move_codex_sessions(
 fn attached_service(
     legs: &CodexAccountLegs,
     to: &ProviderAccountId,
-    session: SessionId,
+    target: MoveTarget,
 ) -> Result<Option<Arc<CodexService>>, DriverError> {
     let mut owners = legs
         .registry
@@ -86,7 +98,7 @@ fn attached_service(
                     .attached_sessions()
                     .into_iter()
                     .chain(service.attached_agents())
-                    .any(|sender| sender.session_id() == session)
+                    .any(|sender| sender.target == target)
         });
     let first = owners.next();
     if owners.next().is_some() {
@@ -106,13 +118,18 @@ pub(crate) fn changed_service() -> DriverError {
 async fn service_for_move(
     legs: &CodexAccountLegs,
     to: &ProviderAccountId,
-    session: SessionId,
-) -> Result<Arc<CodexService>, DriverError> {
-    if let Some(service) = attached_service(legs, to, session)? {
-        return Ok(service);
+    target: MoveTarget,
+) -> Result<Option<Arc<CodexService>>, DriverError> {
+    let attached = attached_service(legs, to, target)?;
+    if attached.is_some() || target.independent_agent.is_some() {
+        return Ok(attached);
     }
-    let place =
-        session_distribution(&legs.dependencies.spawner, &legs.dependencies.pool, session).await?;
+    let place = session_distribution(
+        &legs.dependencies.spawner,
+        &legs.dependencies.pool,
+        target.session_id,
+    )
+    .await?;
     let guest = match place {
         Some(place) => Some(legs.registry.personal_guest(&place).await?),
         None => None,
@@ -120,6 +137,7 @@ async fn service_for_move(
     legs.registry
         .conversation_service(to, CodexConversationHome::Switching, guest)
         .await
+        .map(Some)
 }
 
 async fn move_on_service(
@@ -133,7 +151,7 @@ async fn move_on_service(
 ) {
     let ids = sessions
         .iter()
-        .map(|session| session.session_id)
+        .map(|session| session.target)
         .collect::<Vec<_>>();
     let named = sessions
         .into_iter()
@@ -146,18 +164,14 @@ async fn move_on_service(
             landed_on,
             replaced,
         }) => {
-            for session_id in replaced {
-                report(Ok(SessionAccountMove::replaced(
-                    session_id,
-                    landed_on.clone(),
-                )))
-                .await;
+            for target in replaced {
+                report(Ok(SessionAccountMove::replaced(target, landed_on.clone()))).await;
             }
         }
         Err(error) => {
             let error = Arc::new(DriverError::from(error));
-            for session_id in ids {
-                report(Err((session_id, DriverError::shared(&error)))).await;
+            for target in ids {
+                report(Err((target, DriverError::shared(&error)))).await;
             }
         }
     }
@@ -168,12 +182,12 @@ async fn move_on_service(
 pub(crate) async fn move_detached(
     legs: &CodexAccountLegs,
     service: &Arc<CodexService>,
-    session: SessionId,
+    target: MoveTarget,
     bindings: RuntimeBindingMove,
     to: ProviderAccountId,
 ) -> CodexBindingMoveResult {
-    let _enrolled = legs.registry.enroll(service, session)?;
-    if attached_service(legs, &to, session)?.is_some_and(|current| current.id() != service.id()) {
+    let _enrolled = legs.registry.enroll(service, target.session_id)?;
+    if attached_service(legs, &to, target)?.is_some_and(|current| current.id() != service.id()) {
         return Err(changed_service());
     }
     legs.bindings
@@ -231,7 +245,7 @@ async fn switch_service(
         service.connection()?;
     }
     for (session, _) in &named {
-        if attached_service(legs, &to, session.session_id)
+        if attached_service(legs, &to, session.target)
             .map_err(CodexError::Driver)?
             .is_some_and(|current| !Arc::ptr_eq(&service, &current))
         {

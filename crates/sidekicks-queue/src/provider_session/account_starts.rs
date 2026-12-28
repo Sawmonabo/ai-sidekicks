@@ -38,14 +38,14 @@ pub trait SessionAccountStarts: Send + Sync {
 }
 
 /// A switch to a different account can change the stored leg even while this account is held.
-pub(super) struct StartAccountHold<'lock> {
+pub(crate) struct StartAccountHold<'lock> {
     provider: ProviderId,
     account: ProviderAccountId,
     _guards: Option<(Arc<InFlightGuard>, KeyReadHold<'lock, ProviderId>)>,
 }
 
 impl StartAccountHold<'_> {
-    pub(super) fn covers(&self, provider: &ProviderId, account: &ProviderAccountId) -> bool {
+    pub(crate) fn covers(&self, provider: &ProviderId, account: &ProviderAccountId) -> bool {
         &self.provider == provider && &self.account == account
     }
 }
@@ -104,7 +104,7 @@ impl ProviderSessions {
     }
 
     /// Keep sign-ins and switches off the target account until the start finishes.
-    pub(super) async fn hold_start_account_free(
+    pub(crate) async fn hold_start_account_free(
         &self,
         session_id: SessionId,
         provider: ProviderId,

@@ -313,12 +313,14 @@ impl ClaudeSessionRestarts {
             return Ok(relaunch_failure("The Claude Code driver has stopped."));
         };
         let session_id = params.session_id;
-        match self
-            .open_relaunch_legs(session_id, params.binding_id.clone(), is_recorded)
-            .await
-        {
-            Ok(legs) => params.on_mcp_server_status = legs.on_mcp_server_status,
-            Err(error) => return Ok(relaunch_failure_with(&error)),
+        if establishment.sources.agent.is_none() {
+            match self
+                .open_relaunch_legs(session_id, params.binding_id.clone(), is_recorded)
+                .await
+            {
+                Ok(legs) => params.on_mcp_server_status = legs.on_mcp_server_status,
+                Err(error) => return Ok(relaunch_failure_with(&error)),
+            }
         }
         match establishment.resume(params, conversation).await {
             Ok(answer) => Ok(answer),
@@ -457,9 +459,9 @@ fn relaunch_answer(result: DriverResumeResult) -> ClaudeResumeAnswer {
 /// The resume that brings `live` back on the legs and level it ran at, the person's later moves
 /// included, under the account it runs on now, in the home that holds its conversation, asking for
 /// the callback tools and Settings rows its process was asked for, which the session's own advisor
-/// and style still override, under a binding minted for it. It carries no status sink: the ended
-/// process's leg ends with it, and the relaunch hands in the one the session directory answers
-/// for the new binding. `None` when the model it moved to has no name a resume carries.
+/// and style still override, under a binding minted for it. An independent agent
+/// keeps its status sink. The session directory supplies a new one for a lead. Returns `None`
+/// when the model it moved to has no name a resume carries.
 pub(crate) fn compose_claude_relaunch(live: &LiveClaudeSession) -> Option<ResumeSessionParams> {
     let settings = lock(&live.settings).clone();
     let legs = &live.spawn_bound_legs;
@@ -494,7 +496,11 @@ pub(crate) fn compose_claude_relaunch(live: &LiveClaudeSession) -> Option<Resume
         tool_servers: Some(legs.tool_servers.clone()),
         output_schema: legs.output_schema.clone(),
         provider_account_id: live.admitted_provider_account_id(),
-        on_mcp_server_status: None,
+        on_mcp_server_status: legs
+            .agent
+            .as_ref()
+            .and(legs.on_mcp_server_status.as_ref())
+            .cloned(),
         // This daemon's idle sleep still holds the session's jobs across the relaunch.
         kept_schedules: Vec::new(),
         // A relaunch the driver takes itself names no runs for the daemon to settle.

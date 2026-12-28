@@ -113,9 +113,9 @@ impl ProviderSwitchLegs for RecordedSwitchLegs {
                 gate.await.expect("the test opens the gate");
             }
             for session in sessions {
-                let session_id = session.session_id;
+                let session_id = session.target.session_id;
                 if replaced.contains(&session_id) {
-                    report(Ok(SessionAccountMove::replaced(session_id, to.clone()))).await;
+                    report(Ok(SessionAccountMove::replaced(session.target, to.clone()))).await;
                     continue;
                 }
                 let scripted = script
@@ -129,17 +129,17 @@ impl ProviderSwitchLegs for RecordedSwitchLegs {
                     }
                     ScriptedMove::FirstRequestNeverComes => futures::future::pending().boxed(),
                     ScriptedMove::Refused => {
-                        report(Err((session_id, refused_login()))).await;
+                        report(Err((session.target, refused_login()))).await;
                         continue;
                     }
                 };
                 let previous = self
                     .bindings
-                    .move_account(&session.binding_id.into(), &[], &to)
+                    .move_account(Some(session_id), &session.binding_id.into(), &[], &to)
                     .await
                     .expect("the conversation moves");
                 report(Ok(SessionAccountMove::landed(
-                    session_id,
+                    session.target,
                     to.clone(),
                     previous,
                     first_request,

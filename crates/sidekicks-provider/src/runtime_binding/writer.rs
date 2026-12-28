@@ -110,7 +110,7 @@ impl RuntimeBindingWriter for RuntimeBindingStore {
     ) -> BoxFuture<'_, Result<Option<ProviderAccountId>, Box<dyn Error + Send + Sync>>> {
         async move {
             Ok(
-                RuntimeBindingStore::move_account(self, &bindings, &[], &provider_account_id)
+                RuntimeBindingStore::move_account(self, None, &bindings, &[], &provider_account_id)
                     .await?,
             )
         }

@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::driver::contract::account::SessionAccountMove;
+use sidekicks_provider::driver::contract::account::{MoveTarget, SessionAccountMove};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::port::session_account_move::SessionAccountMoveRecorder;
 use sidekicks_provider::runtime_binding::store::RuntimeBindingMove;
@@ -158,10 +158,9 @@ impl CodexBindingMove {
                 return;
             }
         };
-        if account_move.is_agent
-            || previous
-                .as_ref()
-                .is_none_or(|id| *id == account_move.provider_account_id)
+        if previous
+            .as_ref()
+            .is_none_or(|id| *id == account_move.provider_account_id)
         {
             return;
         }
@@ -172,12 +171,16 @@ impl CodexBindingMove {
             );
             return;
         };
+        let target = MoveTarget {
+            session_id,
+            independent_agent: account_move.independent_agent,
+        };
         let landed_on = account_move.provider_account_id;
         let moved = match account_move.first_request {
             Some(first_request) => {
-                SessionAccountMove::watched(session_id, landed_on, previous, first_request)
+                SessionAccountMove::watched(target, landed_on, previous, first_request)
             }
-            None => SessionAccountMove::unobserved(session_id, landed_on, previous),
+            None => SessionAccountMove::unobserved(target, landed_on, previous),
         };
         recorder
             .record_account_moved(moved, account_move.actor)

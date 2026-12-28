@@ -7,7 +7,9 @@ use sidekicks_contracts::orchestration::AgentRunCreateRequest;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_provider::account::resolver::registered_provider_account;
+use sidekicks_provider::account::resolver::{
+    current_registered_account, registered_provider_account,
+};
 use sidekicks_provider::driver::callback_tool::{BridgeChoice, BridgeOpening, BridgeScope};
 use sidekicks_session::queue_store::{BridgeTask, QueueItemReader};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
@@ -62,7 +64,7 @@ pub(super) struct BridgeAdmission {
 }
 
 // The session lock spans this read and the child receipt. No two starts can
-// spend a single composer choice. A credential or folder change cancels the
+// spend a single composer choice. A pinned credential or folder change cancels the
 // proposal instead of changing the approved destination.
 pub(super) async fn check_destination(
     pool: &DatabaseReadPool,
@@ -71,21 +73,28 @@ pub(super) async fn check_destination(
     dispatch: &Dispatch,
     destination: Arc<BridgeOpening>,
 ) -> Result<(), QueueError> {
-    if dispatch.account != destination.payer.account_id
+    if destination
+        .pinned_payer
+        .as_ref()
+        .is_some_and(|payer| dispatch.account != payer.account_id)
         || destination.folder.working_folder.as_ref() != Some(&dispatch.working_folder)
     {
         return Err(QueueError::Canceled);
     }
     pool.read(ReadLength::Short, move |reader| {
         let snapshot = reader.unchecked_transaction()?;
-        let current = registered_provider_account(
-            &snapshot,
-            &destination.payer.provider,
-            &destination.payer.account_id,
-        )?;
+        if let Some(payer) = &destination.pinned_payer {
+            let current =
+                registered_provider_account(&snapshot, &payer.provider, &payer.account_id)?;
+            if !payer.same_payer_as(&current) {
+                return Err(QueueError::Canceled);
+            }
+        } else {
+            current_registered_account(&snapshot, &destination.resolved.binding.provider_name)?;
+        }
         let folder = read_working_folder(&snapshot, &session_id)
             .map_err(|error| QueueError::AgentStart(Box::new(error)))?;
-        if !destination.payer.same_payer_as(&current) || folder != destination.folder {
+        if folder != destination.folder {
             return Err(QueueError::Canceled);
         }
         if let BridgeChoice::Saved {

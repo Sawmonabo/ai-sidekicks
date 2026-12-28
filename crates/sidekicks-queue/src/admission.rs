@@ -11,9 +11,7 @@ use std::time::Duration;
 
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::orchestration::OrchestrationRunConfig;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{
     MessageContent, QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason, read_message_words,
@@ -28,12 +26,10 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::process_identity::ProviderProcessIds;
-use sidekicks_session::driver_resolution::read_session_driver;
 use sidekicks_session::queue_store::{
     QueueItemBody, QueueItemOutcome, QueueItemReader, QueueItemRecord, RecordedQueueItemState,
     session_takes_messages,
 };
-use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::read::read_turn_taken_through;
@@ -789,32 +785,6 @@ impl QueueAdmission {
         Ok(token_limit.map(|token_limit| OrchestrationRunConfig {
             token_limit: Some(token_limit),
         }))
-    }
-
-    // The provider `session_id`'s lead runs on, the account `run_id` was admitted against, as its
-    // creation names it, and the provider's driver.
-    async fn read_run_driver(
-        &self,
-        session_id: SessionId,
-        run_id: RunId,
-    ) -> Result<(ProviderId, ProviderAccountId, Arc<dyn ProviderDriver>), QueueError> {
-        let (provider, _bound, driver) = read_session_driver::<QueueError>(
-            &self.deps.pool,
-            &self.deps.providers,
-            self.deps.read_damaged_from_sequence.as_ref(),
-            session_id,
-        )
-        .await?;
-        let provider_account_id = self
-            .deps
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>(
-                    RunAgentReader::new(reader).read_admitted_account(&session_id, &run_id)?,
-                )
-            })
-            .await?;
-        Ok((provider, provider_account_id, driver))
     }
 
     /// Includes a workflow opening when checking if a queued run has any work left.

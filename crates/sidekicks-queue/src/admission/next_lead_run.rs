@@ -3,7 +3,6 @@
 //! such as a turn its provider started, that run takes them. A lead run that ends between the reads
 //! leaves the write or the retarget to try once more, so the items never stay on a run that ended.
 
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -26,15 +25,13 @@ pub(crate) enum NextLeadRun {
 }
 
 impl QueueAdmission {
-    /// Queues the session's next lead run for the waiting `items` on `provider_account_id`'s
-    /// account, the one the run they waited for ran on, pointing each at it; a lead run opened
+    /// Queue the waiting items on the lead's current payer. A lead run opened
     /// since takes them instead and is handed what waits for it. Called under `hold`; fails as a
     /// read or a write fails, or as the second write is refused.
     pub(crate) async fn queue_next_lead_run(
         &self,
         hold: &KeyHold<'_, SessionId>,
         items: &[QueueItemRecord],
-        provider_account_id: ProviderAccountId,
     ) -> Result<NextLeadRun, QueueError> {
         let session_id = *hold.key();
         let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
@@ -45,7 +42,7 @@ impl QueueAdmission {
             run_id,
             agent_id,
             None,
-            provider_account_id,
+            self.work_payer(session_id).await?,
             run_config,
         );
         let now = WireInstant::now();

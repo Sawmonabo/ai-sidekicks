@@ -82,11 +82,11 @@ impl QueueAdmission {
         }
         let pending = self.pending_reservation(run_id);
         let (provider, provider_account_id, driver) =
-            self.read_run_driver(session_id, run_id).await?;
+            self.admit_session_account(session_id).await?;
         if !self
             .admit_continue(
                 &provider,
-                provider_account_id.clone(),
+                provider_account_id,
                 driver.as_ref(),
                 session_id,
                 run_id,
@@ -110,9 +110,7 @@ impl QueueAdmission {
             // and handed back what it took, so it does not go on: the messages left waiting for it
             // open the session's next lead run instead; the run's reservation goes with `pending`.
             self.release(run_id);
-            return self
-                .queue_rolled_back_run_waiting(session_id, run_id, provider_account_id)
-                .await;
+            return self.queue_rolled_back_run_waiting(session_id, run_id).await;
         }
         if !self.wait_for_lead(session_id, run_id, &mut spend).await? {
             self.release(run_id);
@@ -121,7 +119,7 @@ impl QueueAdmission {
         let execution_posture = self
             .deps
             .provider_sessions
-            .read_execution_posture(session_id, provider_account_id.clone(), None)
+            .read_execution_posture(session_id, self.work_payer(session_id).await?, None)
             .await?;
         // A compaction first among the waiting items, `Send now`'s among them, runs before the
         // continue; one refused for now waits, first, until what it waits on changes, and one
@@ -164,10 +162,7 @@ impl QueueAdmission {
             }
             let head = self.take_opening(pending, &messages);
             let own_run_id = if head.is_none() && !own_run_items.is_empty() {
-                match self
-                    .queue_next_lead_run(&hold, &own_run_items, provider_account_id)
-                    .await?
-                {
+                match self.queue_next_lead_run(&hold, &own_run_items).await? {
                     NextLeadRun::Queued(own_run_id) => Some(own_run_id),
                     NextLeadRun::Live(_) => None,
                 }
@@ -354,14 +349,12 @@ impl QueueAdmission {
         }
     }
 
-    // Moves the lead items left waiting for `run_id`, which a cut rolled back whole, to the
-    // session's next lead run, on `provider_account_id`'s account, and starts that run; a lead run
-    // opened since takes them instead. Fails as a read or a write fails.
+    // Start a new run for the waiting items of a rolled-back turn. A lead run opened
+    // since takes those items instead.
     async fn queue_rolled_back_run_waiting(
         self: &Arc<Self>,
         session_id: SessionId,
         run_id: RunId,
-        provider_account_id: ProviderAccountId,
     ) -> Result<(), QueueError> {
         let next_run = {
             let hold = self.hold_session_for_opening(session_id, run_id).await?;
@@ -374,10 +367,7 @@ impl QueueAdmission {
             if waiting.is_empty() {
                 None
             } else {
-                Some(
-                    self.queue_next_lead_run(&hold, &waiting, provider_account_id)
-                        .await?,
-                )
+                Some(self.queue_next_lead_run(&hold, &waiting).await?)
             }
         };
         if let Some(NextLeadRun::Queued(next_run_id)) = next_run {
@@ -438,7 +428,7 @@ impl QueueAdmission {
         match self
             .take_place(
                 provider,
-                provider_account_id.clone(),
+                provider_account_id,
                 None,
                 driver,
                 session_id,
@@ -460,9 +450,8 @@ impl QueueAdmission {
                 }
                 // The run rests; its held compactions go to a run of their own.
                 if !compactions.is_empty()
-                    && let NextLeadRun::Queued(own_run_id) = self
-                        .queue_next_lead_run(&hold, &compactions, provider_account_id)
-                        .await?
+                    && let NextLeadRun::Queued(own_run_id) =
+                        self.queue_next_lead_run(&hold, &compactions).await?
                 {
                     self.start(session_id, own_run_id);
                 }

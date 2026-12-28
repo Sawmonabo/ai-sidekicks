@@ -25,6 +25,7 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_platforms::Spawner;
+use sidekicks_provider::account::resolver::select_current_account;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
@@ -47,7 +48,7 @@ use sidekicks_session::agent_tree::reattach::HELPER_REATTACH_STATEMENT_CAPACITY;
 use sidekicks_session::agent_tree::sweep::AgentTreeSweep;
 use sidekicks_session::directory::provider_port::{OpeningSource, SessionProviderOpening};
 use sidekicks_session::idle_sleep::openings::SessionProcessFollower;
-use sidekicks_session::run::agent::{RunAgentReader, SessionLead};
+use sidekicks_session::run::agent::SessionLead;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
 use sidekicks_session::run::session_posture::SessionPostureSource;
 use sidekicks_session::run::stored_leg::read_agent_leg;
@@ -100,7 +101,7 @@ pub const PROVIDER_SESSIONS_STATEMENT_CAPACITY: usize = 12 + HELPER_REATTACH_STA
 pub(crate) enum OpeningTarget<'a> {
     /// A driver can start its own turn only on its own provider.
     Daemon(&'a ProviderId),
-    /// The lead and payer admitted for the run.
+    /// The lead chosen for the run. Its payer is resolved again at launch.
     Admitted(&'a RunTarget),
     /// A switch or recovery that must deliver its brief on this destination.
     HandOver(&'a RunTarget, Option<&'a hand_over::RecoveryHandOver>),
@@ -377,12 +378,12 @@ impl ProviderSessions {
                 )
                 .await?
             };
-            let account = match &leg {
+            // Stored conversations follow the driver's landing, including a failed switch.
+            // A fresh recovery is tied to its source. Other first openings follow the
+            // current choice even if the message waited at a gate or across a restart.
+            let account = match leg.as_ref().or_else(|| recovery.map(|claim| &claim.source)) {
                 Some(leg) => leg.spawn_config.provider_account_id.clone(),
-                None => match target {
-                    Some(target) => target.account.clone(),
-                    None => self.read_admitted_account(session_id, run_id).await?,
-                },
+                None => self.first_account(&lead).await?,
             };
             // Wait without blocking a close or holding the previous account. A move can change
             // the target while we wait, so check it again before stopping the old process.
@@ -638,17 +639,19 @@ impl ProviderSessions {
         Ok((binding.id, lead))
     }
 
-    // The account `run_id` was admitted against.
-    async fn read_admitted_account(
+    async fn first_account(
         &self,
-        session_id: SessionId,
-        run_id: RunId,
+        lead: &SessionLead,
     ) -> Result<ProviderAccountId, ProviderSessionError> {
+        if let Some(pin) = &lead.binding.provider_account_id {
+            return Ok(pin.clone());
+        }
+        let provider = lead.binding.provider_name.clone();
         self.deps
             .pool
             .read(ReadLength::Short, move |reader| {
                 Ok::<_, ProviderSessionError>(
-                    RunAgentReader::new(reader).read_admitted_account(&session_id, &run_id)?,
+                    select_current_account(reader, &provider)?.into_required()?,
                 )
             })
             .await
@@ -776,7 +779,6 @@ impl StoredSessionPosture for ProviderSessions {
                     Box::new(cause) as Box<dyn Error + Send + Sync>
                 }
                 failure @ (ProviderSessionError::Compose { .. }
-                | ProviderSessionError::AdmittedAccount(_)
                 | ProviderSessionError::NoPosture { .. }
                 | ProviderSessionError::NoContractVersion { .. }
                 | ProviderSessionError::Provider(_)

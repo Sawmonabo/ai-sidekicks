@@ -26,40 +26,42 @@ pub(super) fn relaunch_on_resupplied_token(
     provider_account_id: &ProviderAccountId,
 ) -> Result<(), DriverError> {
     // A driver that has not composed its sessions, or has stopped, runs no process.
-    let Some(establishment) = legs.sessions.get().and_then(Weak::upgrade) else {
+    let owners = legs.establishments();
+    if owners.is_empty() {
         return Ok(());
-    };
-    let restarts = &establishment.task_services.restarts;
-    let admissions = restarts.retire_token_watches(provider_account_id);
+    }
     let run_engine = legs
         .ports
         .run_engine
         .require_port()
         .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    for (session_id, admission) in admissions {
-        let restarts = Arc::clone(restarts);
-        let run_engine = Arc::clone(run_engine);
-        let bindings = Arc::clone(&legs.bindings);
-        let provider_account_id = provider_account_id.clone();
-        tokio::spawn(async move {
-            let relaunched = relaunch_session(
-                &restarts,
-                &*run_engine,
-                bindings,
-                session_id,
-                admission,
-                provider_account_id,
-            )
-            .await;
-            if let Err(error) = relaunched {
-                record_unheard_claude_failure(
-                    DriverDiagnosticKind::ProcessReportFailed,
+    for establishment in owners {
+        let restarts = &establishment.task_services.restarts;
+        for (session_id, admission) in restarts.retire_token_watches(provider_account_id) {
+            let restarts = Arc::clone(restarts);
+            let run_engine = Arc::clone(run_engine);
+            let bindings = Arc::clone(&legs.bindings);
+            let provider_account_id = provider_account_id.clone();
+            tokio::spawn(async move {
+                let relaunched = relaunch_session(
+                    &restarts,
+                    &*run_engine,
+                    bindings,
                     session_id,
-                    "the start on a re-supplied token",
-                    &error,
-                );
-            }
-        });
+                    admission,
+                    provider_account_id,
+                )
+                .await;
+                if let Err(error) = relaunched {
+                    record_unheard_claude_failure(
+                        DriverDiagnosticKind::ProcessReportFailed,
+                        session_id,
+                        "the start on a re-supplied token",
+                        &error,
+                    );
+                }
+            });
+        }
     }
     Ok(())
 }
@@ -77,17 +79,23 @@ async fn relaunch_session(
 ) -> Result<(), DriverError> {
     // A starting process may already have read the old token. Wait for its binding before
     // reading the leg. A draining process will have yielded to a new admission by then.
-    if restarts.settle(session_id).await.is_err()
-        || restarts
-            .slots()
-            .live_session(session_id)
-            .and_then(|live| live.account.admission())
-            .is_none_or(|(_, current)| !current.ptr_eq(&admission))
-    {
+    if restarts.settle(session_id).await.is_err() {
         return Ok(());
     }
+    let Some(live) = restarts.slots().live_session(session_id).filter(|live| {
+        live.account
+            .admission()
+            .is_some_and(|(_, current)| current.ptr_eq(&admission))
+    }) else {
+        return Ok(());
+    };
+    let agent = live
+        .spawn_bound_legs
+        .agent
+        .as_ref()
+        .map(|agent| agent.agent_id);
     let leg = run_engine
-        .read_session_leg(session_id, crate::DESCRIPTOR.provider_id(), None)
+        .read_session_leg(session_id, crate::DESCRIPTOR.provider_id(), agent)
         .await
         .map_err(DriverError::Internal)?
         .ok_or_else(|| DriverError::Internal("the session has no stored leg to resume".into()))?;

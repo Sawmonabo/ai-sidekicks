@@ -194,18 +194,17 @@ impl PermissionCheck {
                     Err(error) => return Err(error.into()),
                 };
                 let driver = providers.descriptor(&destination)?;
-                let account = resolved
-                    .binding
-                    .provider_account_id
-                    .clone()
-                    .expect("an independent agent has a resolved payer");
+                let pin = resolved.binding.provider_account_id.clone();
                 let (payer, folder) = self
                     .deps
                     .reads
                     .read(ReadLength::Short, move |reader| {
                         let snapshot = reader.unchecked_transaction()?;
                         Ok::<_, CallbackToolPortError>((
-                            registered_provider_account(&snapshot, &destination, &account)?,
+                            pin.map(|account| {
+                                registered_provider_account(&snapshot, &destination, &account)
+                            })
+                            .transpose()?,
                             read_working_folder(&snapshot, &session_id)?,
                         ))
                     })
@@ -215,12 +214,16 @@ impl PermissionCheck {
                         "Choose a working folder before starting a Sidekick.",
                     )));
                 }
-                if let Some(label) = account_label(
-                    &payer.to_provider_account().label_fields(),
-                    driver.name,
-                    &driver.plan_words(),
-                ) {
-                    write!(words, " · {label}").expect("writing to a string");
+                if let Some(payer) = &payer {
+                    if let Some(label) = account_label(
+                        &payer.to_provider_account().label_fields(),
+                        driver.name,
+                        &driver.plan_words(),
+                    ) {
+                        write!(words, " · {label}").expect("writing to a string");
+                    }
+                } else {
+                    words.push_str(" · Default account");
                 }
                 write!(words, " · Model {}", resolved.binding.model_id.as_str())
                     .expect("writing to a string");
@@ -231,7 +234,7 @@ impl PermissionCheck {
                     choice,
                     request_digest,
                     resolved,
-                    payer,
+                    pinned_payer: payer,
                     folder,
                 })));
             }
@@ -260,8 +263,10 @@ impl PermissionCheck {
                     .saved()
                     .map(|agent| (agent.definition_id, &agent.updated_at)),
                 target.resolved.binding,
-                target.payer.credential_generation,
-                target.payer.observed_auth_mode,
+                target
+                    .pinned_payer
+                    .as_ref()
+                    .map(|payer| (&payer.credential_generation, &payer.observed_auth_mode)),
                 target.folder.place,
                 target.folder.working_folder,
                 target.folder.repository.as_ref().map(|repo| (

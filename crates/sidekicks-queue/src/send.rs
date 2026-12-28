@@ -8,12 +8,11 @@ use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSummary;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::orchestration::OrchestrationRunConfig;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::refusals::AgentQueueItemChangeRefusedReason;
 use sidekicks_contracts::run::queue::summary::LeadTurnRetry;
 use sidekicks_contracts::run::queue::{
-    FirstSendDestination, MessageContent, PlanMessage, PlanMessageKind, QueueItemId,
+    FirstSendDestination, MessageContent, PlanMessage, QueueItemId,
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
@@ -25,9 +24,8 @@ use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::session_control::PermissionCheck;
 use sidekicks_session::changes::refuse_unchangeable_session;
-use sidekicks_session::create::hand_off::read_hand_off_by_session;
 use sidekicks_session::queue_store::limits::LimitRelease;
-use sidekicks_session::queue_store::plan_message::{PlanPrompt, require_seed_destination};
+use sidekicks_session::queue_store::plan_message::PlanPrompt;
 use sidekicks_session::queue_store::summary::read_attachment_summaries;
 use sidekicks_session::queue_store::{
     NewQueueItem, QueueItemBody, QueueItemReader, QueueItemRecord, QueueMessageBody,
@@ -40,7 +38,7 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLen
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 
-use self::item::{admitted_with, message_extras, new_item};
+use self::item::{message_extras, new_item};
 use crate::admission::QueueAdmission;
 use crate::delivery::{QueueDelivery, QueueWithdrawal};
 use crate::error::QueueError;
@@ -58,6 +56,8 @@ use crate::service::receipts::SendKey;
 
 mod item;
 
+pub(crate) use item::SendDestination;
+
 /// Reads and writes of a send before a lead run that keeps moving under it is refused.
 const SEND_ATTEMPTS: usize = 3;
 
@@ -66,8 +66,8 @@ const SEND_ATTEMPTS: usize = 3;
 pub(crate) struct QueueSendMessage {
     /// The new item.
     pub(crate) item_id: QueueItemId,
-    /// The account the run this message opens is admitted against, resolved before the send.
-    pub(crate) provider_account_id: ProviderAccountId,
+    /// The destination checked before taking the queue lock.
+    pub(crate) destination: SendDestination,
     /// The limits the run this message opens is admitted with, read before the send.
     pub(crate) run_config: Option<OrchestrationRunConfig>,
     /// What it carries.
@@ -93,8 +93,8 @@ pub(crate) enum QueueSendItem {
         target: SessionReviewTarget,
         /// The start's own key.
         client_idempotency_key: SendKey,
-        /// The account the run this review opens is admitted against, resolved before the send.
-        provider_account_id: ProviderAccountId,
+        /// The destination checked before taking the queue lock.
+        destination: SendDestination,
         /// The limits the run this review opens is admitted with, read before the send.
         run_config: Option<OrchestrationRunConfig>,
     },
@@ -104,8 +104,8 @@ pub(crate) enum QueueSendItem {
         item_id: QueueItemId,
         /// The call's own key.
         client_idempotency_key: SendKey,
-        /// The account a run its leftovers move to is admitted against, resolved before the send.
-        provider_account_id: ProviderAccountId,
+        /// The destination checked before taking the queue lock.
+        destination: SendDestination,
         /// The limits that run is admitted with, read before the send.
         run_config: Option<OrchestrationRunConfig>,
     },
@@ -123,8 +123,8 @@ pub(crate) enum QueueSendItem {
         device_id: DeviceId,
         /// The send's own key.
         client_idempotency_key: SendKey,
-        /// The account the run it opens is admitted against, resolved before the send.
-        provider_account_id: ProviderAccountId,
+        /// The destination checked before taking the queue lock.
+        destination: SendDestination,
         /// The limits the run it opens is admitted with, read before the send.
         run_config: Option<OrchestrationRunConfig>,
     },
@@ -228,29 +228,7 @@ impl QueueSends {
             if retry_turn.is_some() && (live_run_id.is_some() || interrupted_run_id.is_some()) {
                 return Err(run_changed(session_id).into());
             }
-            // The route can change while admission is waiting for a provider or skills.
-            // A parent's child dispatch has its own target checks.
-            let follows_child = matches!(
-                &item, QueueSendItem::Message { message, .. } if message.body.followup.is_some()
-            );
-            if !follows_child {
-                let target = self.deps.admission.work_target(session_id).await?;
-                if let QueueSendItem::PlanMessage { plan_message, .. } = &item
-                    && plan_message.kind == PlanMessageKind::Seed
-                {
-                    let hand_off = self
-                        .deps
-                        .pool
-                        .read(ReadLength::Short, move |reader| {
-                            Ok::<_, QueueError>(read_hand_off_by_session(reader, session_id)?)
-                        })
-                        .await?;
-                    require_seed_destination(hand_off.as_ref(), plan_message, &target.provider)?;
-                }
-                if target.launch.provider_account_id != *admitted_with(&item).0 {
-                    return Err(run_changed(session_id).into());
-                }
-            }
+            let (provider_account_id, run_config) = self.admitted_with(session_id, &item).await?;
             // A pending edit only settles when a new run opens. Never steer the old one.
             if first_send
                 .as_ref()
@@ -274,13 +252,12 @@ impl QueueSends {
                         RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
                     let agent_id =
                         read_lead_agent_through::<QueueError>(&self.deps.pool, session_id).await?;
-                    let (provider_account_id, run_config) = admitted_with(&item);
                     let queued = session_agent_queued(
                         session_id,
                         run_id,
                         agent_id,
                         None,
-                        provider_account_id.clone(),
+                        provider_account_id,
                         run_config.clone(),
                     );
                     (run_id, SendRoute::NewRun { queued, retry_turn })
@@ -421,7 +398,7 @@ impl QueueSends {
                     item_id: message.item_id,
                     target: *target,
                     client_idempotency_key: message.client_idempotency_key,
-                    provider_account_id: message.provider_account_id,
+                    destination: message.destination,
                     run_config: message.run_config,
                 };
                 self.send(hold, item, Some(SendTarget::Retry(Box::new(replaces))))
@@ -448,7 +425,7 @@ impl QueueSends {
                 let item = QueueSendItem::Compaction {
                     item_id: message.item_id,
                     client_idempotency_key: message.client_idempotency_key,
-                    provider_account_id: message.provider_account_id,
+                    destination: message.destination,
                     run_config: message.run_config,
                 };
                 self.send(hold, item, Some(SendTarget::Retry(Box::new(replaces))))
@@ -487,7 +464,7 @@ impl QueueSends {
                     text: text.clone(),
                     device_id,
                     client_idempotency_key: message.client_idempotency_key,
-                    provider_account_id: message.provider_account_id,
+                    destination: message.destination,
                     run_config: message.run_config,
                 };
                 self.send(hold, item, Some(SendTarget::Retry(Box::new(replaces))))
@@ -531,6 +508,10 @@ impl QueueSends {
             (QueueItemBody::Message(_), RecordedQueueItemState::Queued) => {
                 if !replaces.goes_to_lead() {
                     return Err(run_changed(session_id).into());
+                }
+                if let SendDestination::Prepared(expected) = &message.destination {
+                    expected
+                        .require_destination(&self.deps.admission.work_target(session_id).await?)?;
                 }
                 // An edit goes into its message's run; a waiting message the daemon wrote for no
                 // run has none.
@@ -593,7 +574,7 @@ impl QueueSends {
                         edited.bridge_task.clone_from(&original.bridge_task);
                     }
                     item.replaces_queue_item_id = Some(id);
-                    let edited = self.edit(hold, &old, item, Vec::new(), Vec::new()).await;
+                    let edited = self.edit(hold, &old, item, Vec::new()).await;
                     self.deps.lifecycle.hand_or_continue(hold, run_id).await?;
                     return edited;
                 }
@@ -872,7 +853,7 @@ fn not_own_words_refusal(queue_item_id: QueueItemId) -> DomainError {
     )
 }
 
-/// The intended run or payer moved before this send could commit.
+/// The intended run or destination moved before this send could commit.
 pub(crate) fn run_changed(session_id: SessionId) -> DomainError {
     DomainError::new(
         "The target run changed while the message was queued. Nothing was queued.",

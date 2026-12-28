@@ -78,7 +78,9 @@ use crate::recorder::{QueueRecorder, QueueRecorderDeps};
 use crate::run_lifecycle::hand_back::refused_runs::{read_refused_runs, read_refused_session_ids};
 use crate::run_lifecycle::{QueueRunLifecycle, QueueRunLifecycleDeps, RunLifecycleListener};
 use crate::run_token_limit::RunTokenLimitReader;
-use crate::send::{QueueSendItem, QueueSendMessage, QueueSends, QueueSendsDeps, SendTarget};
+use crate::send::{
+    QueueSendItem, QueueSendMessage, QueueSends, QueueSendsDeps, SendDestination, SendTarget,
+};
 use crate::session_lock::{QueueSessionLock, UnreleasedInterrupts};
 
 pub use crate::recorder::PlanVerdictWrite;
@@ -441,7 +443,7 @@ impl RunQueue {
 
     async fn create_message(
         &self,
-        mut request: AgentQueueItemCreateRequest,
+        request: AgentQueueItemCreateRequest,
         device_id: DeviceId,
         staged_edit: Option<&sidekicks_contracts::session::restore::SessionRestoreResend>,
     ) -> Result<AgentQueueItemCreateResponse, QueueError> {
@@ -485,22 +487,15 @@ impl RunQueue {
         self.provider_sessions
             .require_writer(session_id, read)
             .await?;
-        let (provider, provider_account_id, driver) =
-            self.admission.admit_new_work(session_id).await?;
+        let (target, driver) = self.admission.admit_new_work(session_id).await?;
+        let provider = &target.provider;
         let run_config = self.admission.lead_run_config(session_id).await?;
-        self.check_agent_picks(&request, &provider, source).await?;
-        let skills = self
-            .admission
-            .resolve_skill_picks(
-                session_id,
-                &provider,
-                provider_account_id.clone(),
-                driver.as_ref(),
-                request.skills.clone(),
-                &mut request.content,
-            )
-            .await?;
-        let (written, is_lead_held) = {
+        self.check_agent_picks(&request, provider, source).await?;
+        let (written, is_lead_held) = loop {
+            let resolved = self
+                .admission
+                .resolve_skill_picks(&target, driver.as_ref(), &request)
+                .await?;
             let hold = self.session_lock.hold_checked(session_id).await?;
             if let Some(saved) = key.read(&self.pool, session_id).await? {
                 return Ok(created_response_of(saved));
@@ -509,18 +504,28 @@ impl RunQueue {
                 return Err(PermissionCheck::expired().into());
             }
             if let Some(turn) = request.retry_turn {
-                self.require_failed_turn(&request, &provider, turn).await?;
+                self.require_failed_turn(&request, provider, turn).await?;
             }
+            let (destination, content, skills) = if let Some(checked) = resolved {
+                let current = self.admission.work_target(session_id).await?;
+                checked.target.require_destination(&current)?;
+                if checked.target.launch.provider_account_id != current.launch.provider_account_id {
+                    continue;
+                }
+                (current, checked.content, Some(checked.skills))
+            } else {
+                (target, request.content, None)
+            };
             let undo = staged_edit.map(|_| key.clone());
             let message = QueueSendMessage {
                 item_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),
-                provider_account_id,
+                destination: SendDestination::Prepared(Box::new(destination)),
                 run_config,
                 body: QueueMessageBody {
                     followup: None,
                     bridge_task: None,
                     agent_message: None,
-                    content: request.content,
+                    content,
                     mentions: request.mentions,
                     file_mentions: request.file_mentions,
                     agent_picks: request.agents,
@@ -568,7 +573,7 @@ impl RunQueue {
             // Read under the lock, which a lead hold and its release both take, so a resume owed
             // here goes either now or at the release, once; a hold dropped off the runtime lets
             // go without the lock and opens nothing, so its owed resume waits for the next send.
-            (written, self.delivery.is_lead_held(session_id))
+            break (written, self.delivery.is_lead_held(session_id));
         };
         if let Some((run_id, run)) = written.resumes
             && !is_lead_held
@@ -601,7 +606,7 @@ impl RunQueue {
             return Ok(created_response_of(saved));
         }
         self.refuse_unchangeable(session_id).await?;
-        let (_, provider_account_id, _) = self.admission.admit_new_work(session_id).await?;
+        let (destination, _) = self.admission.admit_new_work(session_id).await?;
         let run_config = self.admission.lead_run_config(session_id).await?;
         let hold = self.session_lock.hold_checked(session_id).await?;
         if let Some(saved) = key.read(&self.pool, session_id).await? {
@@ -611,7 +616,7 @@ impl RunQueue {
             item_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),
             target,
             client_idempotency_key: key,
-            provider_account_id,
+            destination: SendDestination::Prepared(Box::new(destination)),
             run_config,
         };
         let written = self.sends.send(&hold, item, None).await?;
@@ -638,7 +643,7 @@ impl RunQueue {
             return saved_plan_message(saved, &plan_message);
         }
         self.refuse_unchangeable(session_id).await?;
-        let (_, provider_account_id, _) = self.admission.admit_new_work(session_id).await?;
+        let (destination, _) = self.admission.admit_new_work(session_id).await?;
         let run_config = self.admission.lead_run_config(session_id).await?;
         // A hand-off timeout can cancel a wait for the lock. Once writing starts, the queue
         // must still start the run even if the caller leaves during the commit.
@@ -664,7 +669,7 @@ impl RunQueue {
                 text,
                 device_id,
                 client_idempotency_key: key,
-                provider_account_id,
+                destination: SendDestination::Prepared(Box::new(destination)),
                 run_config,
             };
             let written = queue

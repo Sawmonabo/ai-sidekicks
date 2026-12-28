@@ -250,7 +250,10 @@ async fn a_switch_moves_each_session_off_the_target_and_settles_each_lead_at_its
     assert_eq!(calls.len(), 1, "one batch for the provider");
     let (called_to, sessions) = &calls[0];
     assert_eq!(called_to, &to);
-    let mut sent: Vec<SessionId> = sessions.iter().map(|session| session.session_id).collect();
+    let mut sent: Vec<SessionId> = sessions
+        .iter()
+        .map(|session| session.target.session_id)
+        .collect();
     sent.sort_by_key(|session| session.text().as_str().to_owned());
     assert_eq!(sent, moved);
 
@@ -491,7 +494,7 @@ async fn a_session_left_off_the_current_account_moves_onto_it(#[case] mark_left:
     let calls = lock(&fixture.legs.calls).clone();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, current);
-    assert_eq!(calls[0].1[0].session_id, left_behind);
+    assert_eq!(calls[0].1[0].target.session_id, left_behind);
     let events = fixture.appended(left_behind);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0, "agent.providerBinding.changed");

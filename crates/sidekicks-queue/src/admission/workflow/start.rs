@@ -1,5 +1,5 @@
 //! The queue's first opening and the next turn of an interrupted step use the same agent,
-//! account, workspace, and checked setup gates.
+//! workspace, and checked setup gates. Account changes refresh only the launch settings.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,6 +27,7 @@ use sidekicks_session::queue_store::{
     NewQueueItem, QueueItemBody, QueueItemRecord, QueueMessageBody,
 };
 use sidekicks_session::run::agent::SessionLead;
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_workflow::engine::ports::attached::AgentStepTools;
@@ -149,6 +150,32 @@ impl QueueAdmission {
 }
 
 impl WorkflowTurn {
+    // One step owns the tools and workspace even if it changes accounts while queued.
+    pub(in crate::admission) async fn prepare_on(
+        &self,
+        account: ProviderAccountId,
+    ) -> Result<Arc<SessionProviderOpening>, PortError> {
+        if let Some(prepared) = lock(&self.prepared)
+            .as_ref()
+            .filter(|prepared| prepared.create_params.provider_account_id == account)
+        {
+            return Ok(Arc::clone(prepared));
+        }
+        let prepared = Arc::new(
+            self.admission
+                .prepare_agent(
+                    self.session_id,
+                    &self.agent,
+                    account,
+                    &self.opening,
+                    self.scope.tools.as_deref(),
+                )
+                .await?,
+        );
+        *lock(&self.prepared) = Some(Arc::clone(&prepared));
+        Ok(prepared)
+    }
+
     async fn opening_after_raise(&self) -> Result<QueueItemRecord, PortError> {
         let session_id = self.session_id;
         let run_id = self.run_id;
@@ -216,21 +243,11 @@ impl WorkflowTurn {
 
     /// Runs setup and starts the provider before marking the opening delivered.
     pub(super) async fn start(self: &Arc<Self>, is_continue: bool) -> Result<(), PortError> {
-        let prepared = self
-            .prepared
-            .get_or_try_init(|| async {
-                self.admission
-                    .prepare_agent(
-                        self.session_id,
-                        &self.agent,
-                        self.account.clone(),
-                        &self.opening,
-                        self.scope.tools.as_deref(),
-                    )
-                    .await
-                    .map(Arc::new)
-            })
+        let account = self
+            .admission
+            .agent_account(self.session_id, self.agent.agent_id, &self.agent.binding)
             .await?;
+        let prepared = self.prepare_on(account).await?;
         let workflow_run_id = self.opening.step.workflow_run_id;
         let message = Arc::new(
             if is_continue
@@ -254,7 +271,7 @@ impl WorkflowTurn {
             run_id: self.run_id,
             agent: self.agent.clone(),
             input: AgentInput::Message(Arc::clone(&message)),
-            prepared: Arc::clone(prepared),
+            prepared,
             working_folder: PathBuf::from(self.opening.working_folder.as_str()),
             parent: self.parent,
             workflow_run_id: Some(workflow_run_id),

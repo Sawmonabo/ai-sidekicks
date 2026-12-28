@@ -8,8 +8,7 @@ use std::time::Duration;
 
 use futures::future::join_all;
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
-use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::driver::contract::account::FirstRequestAfterMove;
+use sidekicks_provider::driver::contract::account::{FirstRequestAfterMove, MoveTarget};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
@@ -23,7 +22,7 @@ use crate::service::command::catalog::CatalogCredential;
 use crate::service::supervisor::CodexService;
 use crate::service::switching::{
     CarriedAccount, CarriedSignIn, CodexBindingMoveResult, CodexSwitchingAccount, PreparedLogin,
-    attached_by_session, carry, queue_agent_moves, queue_attached_move, queue_watched_move,
+    attached_by_target, carry, queue_attached_move, queue_watched_move,
 };
 use crate::session::errors::CodexError;
 use crate::session::inbound::CodexSessionInbound;
@@ -46,7 +45,7 @@ type WatchedSessionMoves = Vec<(WatchedSession, oneshot::Receiver<CodexBindingMo
 /// A session a switch moved, whose first request the window watches.
 pub(crate) struct WatchedSession {
     /// The session.
-    pub(crate) session_id: SessionId,
+    pub(crate) target: MoveTarget,
     /// No binding is eligible for detached rollback until the session confirms its write.
     pub(crate) committed: Arc<OnceLock<CommittedMove>>,
     /// Where its first request settles.
@@ -530,14 +529,7 @@ impl CodexSwitchingAccount {
                 (Some(bindings), Some(previous)) => {
                     let mut restore = bindings.clone();
                     restore.required_payer = Some(refused.clone());
-                    move_detached(
-                        &legs,
-                        service,
-                        session.session_id,
-                        restore,
-                        previous.clone(),
-                    )
-                    .await
+                    move_detached(&legs, service, session.target, restore, previous.clone()).await
                 }
                 (Some(_), None) => Err(DriverError::Internal(
                     "the previous Codex account of the stored binding is unknown".into(),
@@ -580,15 +572,15 @@ fn land_hand_back(
         );
     });
     service.dependencies().switching.confirm_key(&previous);
-    let mut attached_since = attached_by_session(service);
+    let mut attached_since = attached_by_target(service);
     let mut landings = Vec::new();
     let mut detached = Vec::new();
     for session in sessions {
-        attached_since.remove(&session.session_id);
+        let queue = attached_since.remove(&session.target);
         let (moved, landed) = oneshot::channel();
         if queue_watched_move(
             service,
-            session.session_id,
+            queue,
             &previous,
             CodexMoveBindings::Restore {
                 refused: to.clone(),
@@ -604,9 +596,8 @@ fn land_hand_back(
         }
     }
     for session in attached_since.into_values() {
-        queue_attached_move(service, &session, &previous, None, None, false);
+        queue_attached_move(service, &session, &previous, None, None);
     }
-    queue_agent_moves(service, &previous);
     service
         .dependencies()
         .tasks

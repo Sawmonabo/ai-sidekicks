@@ -17,7 +17,6 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::method::KEYED_CALL_RESEND_WINDOW;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::compaction::{
     CompactionAnswer, CompactionNotApplied, CompactionRefusal, SessionContextCompactResponse,
 };
@@ -53,12 +52,13 @@ use tokio::time::Instant;
 use super::RunQueue;
 use super::receipts::{SendKey, SendRequest};
 use crate::admission::compactions::{FirstCompaction, QueuedCompactions};
+use crate::admission::start::WorkTarget;
 use crate::delivery::run_end::failed_delivery;
 use crate::delivery::{CompactionCall, LeadHoldId};
 use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::read;
-use crate::send::{QueueSendItem, SendTarget};
+use crate::send::{QueueSendItem, SendDestination, SendTarget};
 
 /// Holds a session's provider process up through a compaction, waking it first where it sleeps,
 /// so the idle sleep never stops it under the compaction.
@@ -180,7 +180,7 @@ impl RunQueue {
         };
         // A process already admitted can need the queue lock to release its
         // place. Recheck the receipt and the waiting items after admission.
-        let mut prepared: Option<Result<ProviderAccountId, QueueError>> = None;
+        let mut prepared: Option<Result<WorkTarget, QueueError>> = None;
         let (hold, driver) = loop {
             let hold = self
                 .session_lock
@@ -206,7 +206,7 @@ impl RunQueue {
             drop(hold);
             prepared = Some(
                 cancel
-                    .prepare(self.compaction_account(session_id))
+                    .prepare(self.compaction_target(session_id))
                     .await
                     .ok_or(QueueError::Canceled)?,
             );
@@ -229,7 +229,7 @@ impl RunQueue {
         let fallback = match &answered {
             Err(error) if is_refused_for_now(error) => Some(
                 cancel
-                    .prepare(self.compaction_account(session_id))
+                    .prepare(self.compaction_target(session_id))
                     .await
                     .unwrap_or(Err(QueueError::Canceled)),
             ),
@@ -241,8 +241,8 @@ impl RunQueue {
                 Err(error) => Err(error),
                 Ok(Some(saved)) => Ok(held_of(&saved)),
                 Ok(None) => match settled.and(admitted) {
-                    Ok(account) => {
-                        self.hold_compaction(&queue_hold, key, account, cancel)
+                    Ok(destination) => {
+                        self.hold_compaction(&queue_hold, key, destination, cancel)
                             .await
                     }
                     Err(error) => Err(error),
@@ -396,15 +396,14 @@ impl RunQueue {
         })
     }
 
-    async fn compaction_account(
-        &self,
-        session_id: SessionId,
-    ) -> Result<ProviderAccountId, QueueError> {
+    async fn compaction_target(&self, session_id: SessionId) -> Result<WorkTarget, QueueError> {
         self.refuse_unchangeable(session_id).await?;
-        let (provider, account, _) = self.admission.admit_new_work(session_id).await?;
-        self.providers
-            .check_capability(&provider, DriverCapabilityFlag::ContextCompaction)?;
-        Ok(account)
+        let (destination, _) = self.admission.admit_new_work(session_id).await?;
+        self.providers.check_capability(
+            &destination.provider,
+            DriverCapabilityFlag::ContextCompaction,
+        )?;
+        Ok(destination)
     }
 
     // Sends the compaction under `key` behind the lead's waiting items and answers it `held`, the
@@ -414,7 +413,7 @@ impl RunQueue {
         &self,
         hold: &KeyHold<'_, SessionId>,
         key: SendKey,
-        provider_account_id: ProviderAccountId,
+        destination: WorkTarget,
         cancel: AppendCancellation,
     ) -> Result<SessionContextCompactResponse, QueueError> {
         let session_id = *hold.key();
@@ -423,7 +422,7 @@ impl RunQueue {
         let item = QueueSendItem::Compaction {
             item_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),
             client_idempotency_key: key,
-            provider_account_id,
+            destination: SendDestination::Prepared(Box::new(destination)),
             run_config,
         };
         let written = self

@@ -132,7 +132,7 @@ impl RunQueue {
         }
         let _place = if press
             .driver
-            .starts_agent_process(owner.agent_id, press.params.account.clone(), None)
+            .starts_agent_process(owner.agent_id, press.params.account.clone(), None, None)
             .await
         {
             Some(
@@ -181,7 +181,6 @@ impl QueueAdmission {
         let run = leg.run_id;
         let bound = session_read_bound(&*self.deps.read_damaged_from_sequence, &session, None);
         let provider = leg.provider_name.clone();
-        let account = press.params.account.clone();
         let (agent, task) = self
             .deps
             .pool
@@ -193,7 +192,6 @@ impl QueueAdmission {
                 if agent.agent_id != id
                     || agent.pending_switch.is_some()
                     || helper_owner(reader, session, denied, &provider, bound)? != Some(id)
-                    || agents.read_admitted_account(&session, &run)? != account
                     || !bridge::can_reattach(reader, session, id, task.is_some())?
                     || !live_child_runs(reader, session, id, bound, ChildRunScope::Conversation)?
                         .is_empty()

@@ -17,6 +17,7 @@ use sidekicks_provider::account::command::preferred_guest;
 use sidekicks_provider::account::credential_home::{CredentialHome, home_account};
 use sidekicks_provider::account::read_folder::{ReadFolder, ReadFolderSelection};
 use sidekicks_provider::account::registry::{ProviderAccountRegistry, RegisteredAccount};
+use sidekicks_provider::driver::agent_run::AgentRuns;
 use sidekicks_provider::driver::child_records::ChildIntent;
 use sidekicks_provider::driver::contract::account::{
     MemoryImportStore, ProviderAccountLegs, ProviderHomeSetupLegs, ProviderMemoryImportLegs,
@@ -38,6 +39,7 @@ use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::DESCRIPTOR;
+use crate::lifecycle::ClaudeSessionParts;
 use crate::rate_limit_windows::ClaudeUsageProbeModels;
 use crate::session::establishment::ClaudeSessionEstablishment;
 use crate::session::process::ClaudeLaunchToken;
@@ -275,6 +277,7 @@ pub(crate) struct ClaudeAccountLegs {
     pub(crate) own_setup: Arc<ClaudeOwnSetup>,
     usage_probe_models: Arc<ClaudeUsageProbeModels>,
     sessions: OnceLock<Weak<ClaudeSessionEstablishment>>,
+    agents: Weak<AgentRuns<ClaudeSessionParts>>,
     bindings: Arc<dyn RuntimeBindingWriter>,
     ports: Arc<DriverPorts>,
 }
@@ -289,6 +292,7 @@ impl ClaudeAccountLegs {
         launcher: Arc<ClaudeProcessLauncher>,
         usage_probe_models: Arc<ClaudeUsageProbeModels>,
         own_setup: Arc<ClaudeOwnSetup>,
+        agents: Weak<AgentRuns<ClaudeSessionParts>>,
     ) -> Self {
         Self {
             sources: ClaudeAccountProcessSources(helper_mode_services_over(services)),
@@ -298,6 +302,7 @@ impl ClaudeAccountLegs {
             own_setup,
             usage_probe_models,
             sessions: OnceLock::new(),
+            agents,
             bindings: Arc::clone(&services.runtime_bindings),
             ports: Arc::clone(&services.ports),
         }
@@ -513,41 +518,61 @@ impl ClaudeAccountLegs {
         .boxed()
     }
 
+    // A session and each of its independent conversations have separate slots and routes.
+    fn establishments(&self) -> Vec<Arc<ClaudeSessionEstablishment>> {
+        let mut owners = Vec::new();
+        if let Some(lead) = self.sessions.get().and_then(Weak::upgrade) {
+            owners.push(lead);
+        }
+        if let Some(agents) = self.agents.upgrade() {
+            owners.extend(
+                agents
+                    .all_parts()
+                    .into_iter()
+                    .map(|parts| Arc::clone(&parts.establishment)),
+            );
+        }
+        owners
+    }
+
     fn stop_account_sessions(
         &self,
         account: &ProviderAccountId,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        let sessions = self.sessions.get().and_then(Weak::upgrade)?;
-        let services = &sessions.task_services;
         let mut closes = Vec::new();
-        for live in sessions.slots.live_sessions() {
-            if live.admitted_provider_account_id() != *account {
-                continue;
+        for sessions in self.establishments() {
+            let services = &sessions.task_services;
+            for live in sessions.slots.live_sessions() {
+                if live.admitted_provider_account_id() != *account {
+                    continue;
+                }
+                let Some(close) = services.restarts.begin_own_close(&live) else {
+                    continue;
+                };
+                if let Some(stream) = sessions.streams.get(live.session_id) {
+                    stream.signal_intended_close();
+                }
+                // Independent runs reopen through their own admission, never the lead's wake.
+                if sessions.sources.agent.is_none()
+                    && let Some(resume) = compose_claude_relaunch(&live)
+                {
+                    services.idle_sleep.keep_for_wake(live.session_id, resume);
+                }
+                services.restarts.keep_ended_conversation(&live);
+                closes.push((close, Arc::clone(&sessions)));
             }
-            let Some(close) = services.restarts.begin_own_close(&live) else {
-                continue;
-            };
-            if let Some(stream) = sessions.streams.get(live.session_id) {
-                stream.signal_intended_close();
-            }
-            if let Some(resume) = compose_claude_relaunch(&live) {
-                services.idle_sleep.keep_for_wake(live.session_id, resume);
-            }
-            services.restarts.keep_ended_conversation(&live);
-            closes.push(close);
         }
         if closes.is_empty() {
             return None;
         }
         // Finish these closes even if logout times out. Closing input normally can
         // start another turn on the old credential, so terminate each process directly.
-        let ports = Arc::clone(&self.ports);
         Some(tokio::spawn(async move {
-            futures::future::join_all(
-                closes
-                    .into_iter()
-                    .map(|close| close.retire_terminated_for_bring_up(&sessions.routes, &ports)),
-            )
+            futures::future::join_all(closes.into_iter().map(|(close, sessions)| async move {
+                close
+                    .retire_terminated_for_bring_up(&sessions.routes, &sessions.sources.ports)
+                    .await;
+            }))
             .await;
         }))
     }
@@ -755,6 +780,7 @@ pub(crate) fn test_account_legs(
         crate::lifecycle::compose_claude_launcher(services, &own_setup),
         Arc::default(),
         own_setup,
+        Weak::new(),
     );
     legs.attach_sessions(sessions);
     legs

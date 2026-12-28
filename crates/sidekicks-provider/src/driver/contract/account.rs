@@ -43,8 +43,9 @@ use crate::wsl::{GuestDispatch, GuestHome};
 mod moves;
 pub mod usage_actions;
 pub use moves::{
-    FirstRequestAfterMove, ProviderSwitchLegs, SessionAccountMove, SessionAccountMoveOutcome,
-    SessionMoveReport, SessionMoveResult, SessionToMove, SwitchMovesAccepted,
+    FirstRequestAfterMove, MoveTarget, ProviderSwitchLegs, SessionAccountMove,
+    SessionAccountMoveOutcome, SessionMoveReport, SessionMoveResult, SessionToMove,
+    SwitchMovesAccepted,
 };
 mod window_turn;
 pub use window_turn::WindowTurnReceipt;

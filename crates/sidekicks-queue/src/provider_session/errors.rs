@@ -45,9 +45,6 @@ pub enum ProviderSessionError {
         #[source]
         cause: Box<dyn Error + Send + Sync>,
     },
-    /// The account the session's first run was admitted against could not be read.
-    #[error(transparent)]
-    AdmittedAccount(#[from] RunAgentReadError),
     /// The session's lead runs at no posture.
     #[error("the lead of session {session_id} runs at no posture")]
     NoPosture {
@@ -413,7 +410,6 @@ impl ProviderSessionError {
             }
             Self::Compose { .. }
             | Self::GitFolder { .. }
-            | Self::AdmittedAccount(_)
             | Self::NoPosture { .. }
             | Self::NoContractVersion { .. }
             | Self::ResumeRefused { .. }

@@ -125,8 +125,7 @@ impl AgentResolutionError {
     }
 }
 
-/// An independent run takes its resolved account for the run. A session keeps only an explicit
-/// account pin in its live binding so it can follow a later change to the current account.
+/// The context in which a saved or general agent will open.
 pub enum AgentResolutionTarget {
     /// The saved definition leading a new conversation.
     Lead(AgentDefinitionId),
@@ -315,7 +314,8 @@ pub async fn resolve_agent(
             None,
         ),
     };
-    if matches!(start, AgentResolutionTarget::Lead(_)) && pin == SessionAccountPin::FollowsCurrent {
+    // The snapshot records the catalog we checked. Only an explicit choice pins the conversation.
+    if pin == SessionAccountPin::FollowsCurrent {
         binding.provider_account_id = None;
     }
     let agent = AgentSubscribeEntry {

@@ -23,7 +23,7 @@ use super::errors::ProviderSessionError;
 use super::{OpenedSession, ProviderSessions, close_unrecorded, posture_of, spawn_config_of};
 
 impl ProviderSessions {
-    /// Open on the admitted payer, installing the cursor before the provider can deliver.
+    /// Open on the held payer, installing the cursor before the provider can deliver.
     /// A failed recording closes the process. Access must settle before the first turn.
     pub(super) async fn create(
         &self,
@@ -180,7 +180,7 @@ impl ProviderSessions {
         Ok(())
     }
 
-    // All first bindings require the admitted payer. Consume a preview in that same write.
+    // All first bindings require the held payer. Consume a preview in that same write.
     async fn record_first_binding(
         &self,
         session_id: SessionId,

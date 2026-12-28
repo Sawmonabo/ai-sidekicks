@@ -57,7 +57,8 @@ impl ProviderSessions {
         Err(failed)
     }
 
-    /// Recover the admitted conversation or, without one, its failed shared service.
+    /// Recover the admitted conversation or its failed shared service. Return a new
+    /// payer for a fresh launch check only before dispatching any recovery.
     pub(crate) async fn wake_service(
         &self,
         admission: &QueueAdmission,
@@ -65,10 +66,10 @@ impl ProviderSessions {
         canceled: CancellationToken,
         driver: &dyn ProviderDriver,
         wake: Option<ServiceWake>,
-    ) -> Result<(), QueueError> {
+    ) -> Result<Option<WorkTarget>, QueueError> {
         let session_id = expected.launch.session_id;
         let provider = &expected.provider;
-        let (_account, _start) = canceled
+        let (account, _start, current) = canceled
             .run_until_cancelled(async {
                 let account = self
                     .hold_start_account_free(
@@ -78,15 +79,20 @@ impl ProviderSessions {
                     )
                     .await?;
                 let start = self.hold_start(session_id).await?;
-                if &admission.work_target(session_id).await? != expected {
-                    return Err(QueueError::from(run_changed(session_id)));
-                }
-                Ok::<_, QueueError>((account, start))
+                let current = admission.work_target(session_id).await?;
+                expected.require_destination(&current)?;
+                Ok::<_, QueueError>((account, start, current))
             })
             .await
             .ok_or(QueueError::Stopped)??;
         if canceled.is_cancelled() {
             return Err(QueueError::Stopped);
+        }
+        if !account.covers(provider, &current.launch.provider_account_id) {
+            return Ok(Some(current));
+        }
+        if &current != expected {
+            return Err(run_changed(session_id).into());
         }
         let Some(wake) = wake else {
             self.restart_after_crash_loop(
@@ -96,7 +102,7 @@ impl ProviderSessions {
                 driver,
             )
             .await?;
-            return Ok(());
+            return Ok(None);
         };
         if let Err(error) = wake(canceled).await {
             return Err(self
@@ -104,7 +110,7 @@ impl ProviderSessions {
                 .await
                 .into());
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Read the session's process while an opening cannot cross the read.

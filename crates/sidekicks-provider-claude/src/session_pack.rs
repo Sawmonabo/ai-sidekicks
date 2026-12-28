@@ -83,11 +83,7 @@ impl ClaudeDriver {
         if let Some(lead) = self.composed_parts() {
             parts.push(Arc::clone(lead));
         }
-        for run in self.agents.bound_runs() {
-            if let Some(agent) = self.agents.running(run) {
-                parts.push(agent);
-            }
-        }
+        parts.extend(self.agents.all_parts());
         for conversations in parts {
             for live in conversations.slots().live_sessions() {
                 if let Err(error) = self

@@ -10,7 +10,8 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::agent_run::{
-    AgentConversationStart, AgentRunDriver, OpenAgentRunParams, resumed_agent_handle,
+    AgentConversationStart, AgentRunDriver, AgentWorkspace, OpenAgentRunParams,
+    resumed_agent_handle,
 };
 use sidekicks_provider::driver::agent_tools::{AgentToolCaller, AgentToolRoute};
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -48,6 +49,7 @@ impl AgentRunDriver for ClaudeDriver {
         agent_id: AgentId,
         provider_account_id: ProviderAccountId,
         opening: Option<&CreateSessionParams>,
+        _workspace: Option<&AgentWorkspace>,
     ) -> BoxFuture<'_, bool> {
         let current = opening
             .filter(|session| {

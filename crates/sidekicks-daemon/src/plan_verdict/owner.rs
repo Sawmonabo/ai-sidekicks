@@ -22,7 +22,7 @@ use super::resolve::PlanResolveError;
 pub(super) struct PlanningDriver {
     /// The provider that receives the verdict.
     pub(super) provider: ProviderId,
-    /// The run's admitted account for a held request, otherwise the lead's pin.
+    /// The run's current account for a held request, otherwise the lead's pin.
     pub(super) bound_account: Option<ProviderAccountId>,
     /// The registered driver for this provider.
     pub(super) driver: Arc<dyn ProviderDriver>,
@@ -55,7 +55,7 @@ impl PlanningDriver {
             .map(|(owner, _)| owner)
     }
 
-    /// The writer's vocabulary follows its run and admitted payer even after the lead changes.
+    /// The writer's vocabulary follows its run and current payer even after the lead changes.
     /// Missing bindings fail the read. Native helpers run on their parent process.
     pub(super) async fn proposer(
         plan: &StoredPlan,
@@ -66,29 +66,24 @@ impl PlanningDriver {
         let session_id = plan.session_id;
         let run_id = plan.run_id;
         let bound = session_read_bound(damaged, &session_id, None);
-        let (binding, account, independent) = reads
+        let (binding, independent) = reads
             .read(ReadLength::Short, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
                 let binding = read_run_provider(&snapshot, &run_id)?
                     .ok_or(LiveRunDriverError::Unbound { run_id })?;
                 let agents = RunAgentReader::new(&snapshot);
                 let agent = agents.read_agent(&session_id, &run_id)?;
-                let account = agents.read_admitted_account(&session_id, &run_id)?;
                 let lead = read_session_lead(&snapshot, &session_id, bound)?
                     .ok_or_else(|| session_not_found(&session_id))?;
                 snapshot.commit()?;
-                Ok::<_, PlanResolveError>((
-                    binding,
-                    account,
-                    (agent != lead.agent_id).then_some(agent),
-                ))
+                Ok::<_, PlanResolveError>((binding, (agent != lead.agent_id).then_some(agent)))
             })
             .await?;
         Ok((
             Self {
                 driver: providers.lookup(&binding.provider)?,
                 provider: binding.provider,
-                bound_account: Some(account),
+                bound_account: Some(binding.account),
                 independent,
             },
             binding.binding_id,

@@ -85,7 +85,6 @@ fn restart_failure(error: ProviderSessionError, session_id: SessionId) -> Handle
                 .into()
         }
         other @ (ProviderSessionError::Compose { .. }
-        | ProviderSessionError::AdmittedAccount(_)
         | ProviderSessionError::NoPosture { .. }
         | ProviderSessionError::NoContractVersion { .. }
         | ProviderSessionError::Provider(_)

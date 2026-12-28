@@ -1,12 +1,11 @@
 //! The move of a provider's running sessions onto the account made its current one: the refusals
-//! that keep the mark where it is, the mark moved, then each session whose lead follows the current
-//! account and whose conversation runs on another moved by the provider's own switch legs. A
-//! session pinned to an account, or one that has not run, is left: its next run opens on the
-//! account it names or on the current one.
+//! that keep the mark where it is, the mark moved, then each following lead and independent
+//! agent moved by the provider. Pinned conversations stay put. New ones resolve the payer
+//! at dispatch.
 //!
 //! - A switch runs under its provider's lock until the driver has accepted every move.
 //!   A later switch can then join pending moves in the driver. It compares its target with
-//!   each session's pending destination, so switching back can replace a pending move too.
+//!   each conversation's pending destination, so switching back can replace a pending move too.
 //!   Each effective move records its own result. A refused login hands back
 //!   the account on which the conversation ran.
 //! - A dead target refuses before the mark moves or any session is sent anything: an account not
@@ -18,17 +17,17 @@
 //!   second switch onto the same account shares that hold. An account a sign-in or a reset holds
 //!   takes the mark at the press all the same, and its sessions move once that act lets it go: the
 //!   switch waits without the provider's lock, then takes the account's hold and the lock again,
-//!   and moves the leads it reads only if this choice still holds the mark, so a newer
+//!   and moves the followers it reads only if this choice still holds the mark, so a newer
 //!   switch meanwhile leaves this one nothing to move and nothing to record.
 //! - Claude Code restarts between turns. Codex switches before the next model request once
 //!   outstanding answers finish on the shared service. The driver moves the bindings of live
-//!   or interrupted helpers and bridged runs in the same write as the lead's binding. The lead
+//!   or interrupted native helpers in the same write as their parent. Each conversation
 //!   records `agent.providerBinding.changed` for the account the driver reports or
 //!   `agent.providerBinding.changeFailed` if the move failed.
 //!   A first request the provider then refuses for the new account's login hands the previous
 //!   account back, recorded by one `changeFailed`, which also records a hand-back that could not
 //!   be made.
-//! - The leads to move are read against each session's own binding, so a switch to the account
+//! - The followers to move are read against each session's own binding, so a switch to the account
 //!   already current still moves a session a failed move left on another; a session whose lead
 //!   cannot be read is skipped and logged, and the rest move.
 //! - A landing guards the latest lead binding and payer in the same write as its event,
@@ -37,7 +36,7 @@
 //! - At the daemon's start the same move reaches every session the last stop left on another
 //!   account than its provider's current one, before the runs the stop left waiting are admitted;
 //!   the start waits for the moves, never for a moved lead's first request.
-//! - The follow of a provider's current account moves the leads that follow it and stand on
+//! - The follow of a provider's current account moves the followers that follow it and stand on
 //!   another account onto it the same way, on a task of its own: after every removal, each lead's
 //!   binding naming from its start the home that holds its conversation; each time the account
 //!   notices show the current account able to run, a sign-in on it
@@ -64,7 +63,6 @@ use sidekicks_contracts::provider::account::methods::{
 };
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::account::record::readiness::ProviderReadiness;
-use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -78,10 +76,11 @@ use sidekicks_provider::account::registry::{CurrentAccountMark, ProviderAccountR
 use sidekicks_provider::account::sign_in::{
     AccountsInFlight, InFlightGuard, SignedInAccountWatcher,
 };
-use sidekicks_provider::driver::contract::account::{ProviderSwitchLegs, SessionToMove};
+use sidekicks_provider::driver::contract::account::{MoveTarget, ProviderSwitchLegs};
 use sidekicks_provider::driver::{CurrentProviderAccount, ProviderAccountReader};
 use sidekicks_queue::provider_session::ProviderSessions;
-use sidekicks_session::run::agent::{SessionLead, read_provider_session_leads};
+use sidekicks_session::run::agent::SessionLead;
+use sidekicks_session::run::agent::followers::{Follower, MoveOwnership, read_followers};
 use sidekicks_std::keyed_lock::read_write::{KeyWriteHold, KeyedReadWriteLock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{
@@ -99,6 +98,7 @@ mod dead_target;
 pub(crate) mod follow;
 mod landing;
 pub(crate) mod move_record;
+mod transfer;
 
 /// Rechecks a lead's permission level against its actual account after a move.
 pub(crate) trait SessionLevelMoves: Send + Sync {
@@ -152,7 +152,7 @@ pub(crate) struct AccountSwitch {
     // Each provider whose last follow of its current account saw a move fail, so a later reading
     // of that account as signed in runs the follow again, with the sessions a follow's failure was
     // already recorded for, which a retry that fails again only logs.
-    follows_owed: Mutex<HashMap<ProviderId, HashSet<SessionId>>>,
+    follows_owed: Mutex<HashMap<ProviderId, HashSet<MoveTarget>>>,
     // Each provider a failed resume asked to follow and whose follow is under way, so a resume
     // failing meanwhile asks no second one.
     follows_asked: Mutex<HashSet<ProviderId>>,
@@ -163,7 +163,8 @@ pub(crate) struct AccountSwitch {
 #[derive(Default)]
 struct HeldMoves {
     next_switch: u64,
-    targets: HashMap<SessionId, (u64, ProviderAccountId)>,
+    targets: HashMap<MoveTarget, (u64, ProviderAccountId)>,
+    frozen: HashMap<(SessionId, ProviderId), Arc<transfer::DeferredMove>>,
 }
 
 /// A direct choice changes only the mark. A registration already committed an account change.
@@ -190,7 +191,7 @@ pub(crate) struct CurrentAccountMade {
     pub(crate) settled: JoinHandle<()>,
 }
 
-// The driver may report on different tasks. Each lead can settle only once. Startup
+// The driver may report on different tasks. Each conversation can settle only once. Startup
 // waits for the level checks and failure records, never for a first request.
 struct NamedLandings {
     switch: Arc<AccountSwitch>,
@@ -199,30 +200,36 @@ struct NamedLandings {
     actor: DeviceId,
     switch_number: u64,
     is_following: bool,
-    leads: Mutex<HashMap<SessionId, LandingLead>>,
+    followers: Mutex<HashMap<MoveTarget, PendingLanding>>,
     settlements: Mutex<Vec<JoinHandle<()>>>,
     watches: Mutex<Vec<JoinHandle<()>>>,
 }
 
-// One lead whose move lands: its session, the lead, and its declared binding.
-struct LandingLead {
+// Keep ownership only until the driver settles the move, never through a first-request wait.
+struct PendingLanding {
+    landing: Landing,
+    ownership: MoveOwnership,
+}
+
+// One conversation whose move lands, with its declared binding.
+struct Landing {
     // A later hand-back corrects this landing, even after it has been recorded.
     switch_id: SwitchId,
-    session_id: SessionId,
+    target: MoveTarget,
     lead: SessionLead,
 }
 
-// A lead and the conversation the driver moves. The driver reports the payer at handoff.
-struct LeadToMove {
-    landing: LandingLead,
-    binding_id: RuntimeBindingId,
+enum MoveSource {
+    Manual,
+    Follow,
+    Thaw,
 }
 
 // What a switch moves once the mark stands on `to`.
 struct SwitchPlan {
     provider: ProviderId,
     to: ProviderAccountId,
-    leads: Vec<LeadToMove>,
+    followers: Vec<Follower>,
 }
 
 // A successful write keeps the order of publications until both rows have been sent.
@@ -236,9 +243,9 @@ struct StartedSwitch<'a> {
 // The switch's answer to its caller, sent before the moves land.
 type SwitchAnswer = Result<(CurrentAccountMark, Vec<SessionId>), HandlerError>;
 
-// Why the leads could not be read.
+// Why the followers could not be read.
 #[derive(Debug, thiserror::Error)]
-enum SessionLeadsReadError {
+enum ConversationReadError {
     #[error("no connection could read the sessions")]
     Read(#[from] DatabaseReadError),
     #[error("the sessions could not be read")]
@@ -356,18 +363,21 @@ impl AccountSwitch {
                             .changed_default(&provider, &account_id)
                             .await;
                     }
-                    let moving = plan
-                        .leads
+                    let mut moving = plan
+                        .followers
                         .iter()
-                        .map(|lead| lead.landing.session_id)
-                        .collect();
+                        .filter(|follower| follower.ownership.is_some())
+                        .map(|follower| follower.conversation.target.session_id)
+                        .collect::<Vec<_>>();
+                    moving.dedup();
                     let _unheard = answer.send(Ok((mark, moving)));
                     let first_requests = if let Some(in_flight_guard) = guard {
                         let _choice = choice;
                         switch
-                            .carry_out(plan, actor, Some(in_flight_guard), hold, false)
+                            .carry_out(plan, actor, Some(in_flight_guard), hold, MoveSource::Manual)
                             .await
                     } else {
+                        drop(plan);
                         drop(hold);
                         switch
                             .carry_out_once_free(
@@ -405,7 +415,9 @@ impl AccountSwitch {
         let followed = join_all(self.deps.switch_legs.keys().map(|provider| async move {
             let hold = self.locks.write(provider.clone()).await;
             if let Some(plan) = self.plan_follow(provider.clone()).await? {
-                let first_requests = self.carry_out(plan, actor.clone(), None, hold, true).await;
+                let first_requests = self
+                    .carry_out(plan, actor.clone(), None, hold, MoveSource::Follow)
+                    .await;
                 // The watch settles on its own; the start goes on.
                 drop(tokio::spawn(first_requests));
             }
@@ -421,8 +433,8 @@ impl AccountSwitch {
         provider: ProviderId,
         account_id: ProviderAccountId,
     ) -> Result<StartedSwitch<'_>, HandlerError> {
-        let leads = self
-            .read_leads(provider.clone(), account_id.clone())
+        let followers = self
+            .read_targets(provider.clone(), account_id.clone(), None)
             .await
             .map_err(HandlerError::Internal)?;
         let mut rechecked = false;
@@ -452,7 +464,7 @@ impl AccountSwitch {
                     let plan = SwitchPlan {
                         provider,
                         to: account_id,
-                        leads,
+                        followers,
                     };
                     return Ok(StartedSwitch {
                         plan,
@@ -476,7 +488,7 @@ impl AccountSwitch {
         }
     }
 
-    // The leads to move onto `provider`'s current account at the start, `None` where it has none.
+    // The followers to move onto `provider`'s current account at the start, `None` where it has none.
     async fn plan_follow(
         &self,
         provider: ProviderId,
@@ -489,37 +501,39 @@ impl AccountSwitch {
         else {
             return Ok(None);
         };
-        let leads = self.read_leads(provider.clone(), to.clone()).await?;
+        let followers = self
+            .read_targets(provider.clone(), to.clone(), None)
+            .await?;
         Ok(Some(SwitchPlan {
             provider,
             to,
-            leads,
+            followers,
         }))
     }
 
-    // The leads on `provider` that follow its current account and whose conversation neither runs
+    // The followers on `provider` that follow its current account and whose conversation neither runs
     // on nor is being moved onto `to`, a conversation being moved by a switch held in its driver
-    // read as on the account it heads for. Log and skip unreadable leads.
-    async fn read_leads(
+    // read as on the account it heads for. Log and skip unreadable followers.
+    async fn read_targets(
         &self,
         provider: ProviderId,
         to: ProviderAccountId,
-    ) -> Result<Vec<LeadToMove>, Box<dyn Error + Send + Sync>> {
+        thawed: Option<(SessionId, MoveOwnership)>,
+    ) -> Result<Vec<Follower>, Box<dyn Error + Send + Sync>> {
         let damaged_from = Arc::clone(&self.deps.read_damaged_from_sequence);
-        let heading: HashMap<SessionId, ProviderAccountId> = lock(&self.held_moves)
+        let heading: HashMap<MoveTarget, ProviderAccountId> = lock(&self.held_moves)
             .targets
             .iter()
-            .map(|(session_id, (_switch, target))| (*session_id, target.clone()))
+            .map(|(target, (_switch, account))| (*target, account.clone()))
             .collect();
-        let leads = self
+        let followers = self
             .deps
             .reads
             .read(
                 ReadLength::Short,
-                move |reader| -> Result<_, SessionLeadsReadError> {
-                    let mut leads = Vec::new();
-                    for standing in read_provider_session_leads(reader, &provider, &*damaged_from)?
-                    {
+                move |reader| -> Result<_, ConversationReadError> {
+                    let mut followers = Vec::new();
+                    for standing in read_followers(reader, &provider, &*damaged_from, thawed)? {
                         let standing = match standing {
                             Ok(standing) => standing,
                             Err(unreadable) => {
@@ -527,27 +541,19 @@ impl AccountSwitch {
                                 continue;
                             }
                         };
-                        let Some(conversation) = standing.conversation else {
-                            continue;
-                        };
-                        let from = conversation.spawn_config.provider_account_id;
-                        if heading.get(&standing.session_id).unwrap_or(&from) == &to {
-                            continue;
+                        if heading
+                            .get(&standing.conversation.target)
+                            .unwrap_or(&standing.account)
+                            != &to
+                        {
+                            followers.push(standing);
                         }
-                        leads.push(LeadToMove {
-                            landing: LandingLead {
-                                switch_id: mint_switch_id(),
-                                session_id: standing.session_id,
-                                lead: standing.lead,
-                            },
-                            binding_id: conversation.id,
-                        });
                     }
-                    Ok(leads)
+                    Ok(followers)
                 },
             )
             .await?;
-        Ok(leads)
+        Ok(followers)
     }
 
     // Wait outside the provider lock. Once back inside, check the choice as well as the
@@ -570,8 +576,8 @@ impl AccountSwitch {
             }
         };
         let hold = self.locks.write(provider.clone()).await;
-        let Some(leads) = self
-            .read_current_leads(provider.clone(), to.clone(), &intent)
+        let Some(followers) = self
+            .read_current_followers(provider.clone(), to.clone(), &intent)
             .await
         else {
             drop(hold);
@@ -581,26 +587,30 @@ impl AccountSwitch {
         let plan = SwitchPlan {
             provider,
             to,
-            leads,
+            followers,
         };
         self.carry_out(
             plan,
             actor,
             Some(in_flight_guard),
             hold,
-            !matches!(intent, MoveIntent::Manual(_)),
+            if matches!(intent, MoveIntent::Manual(_)) {
+                MoveSource::Manual
+            } else {
+                MoveSource::Follow
+            },
         )
         .await
     }
 
-    // Only the latest choice can move leads. A change while waiting for the home may have
+    // Only the latest choice can move followers. A change while waiting for the home may have
     // invalidated either its mark or its login.
-    async fn read_current_leads(
+    async fn read_current_followers(
         &self,
         provider: ProviderId,
         to: ProviderAccountId,
         intent: &MoveIntent,
-    ) -> Option<Vec<LeadToMove>> {
+    ) -> Option<Vec<Follower>> {
         if !self
             .deps
             .accounts
@@ -648,8 +658,8 @@ impl AccountSwitch {
                 return None;
             }
         }
-        match self.read_leads(provider, to).await {
-            Ok(leads) => Some(leads),
+        match self.read_targets(provider, to, None).await {
+            Ok(followers) => Some(followers),
             Err(error) => {
                 tracing::warn!(
                     error = &*error as &(dyn Error + 'static),
@@ -694,9 +704,9 @@ impl AccountSwitch {
         let mut held = lock(&self.held_moves);
         let switch_number = held.next_switch;
         held.next_switch += 1;
-        for lead in &plan.leads {
+        for lead in &plan.followers {
             held.targets
-                .insert(lead.landing.session_id, (switch_number, plan.to.clone()));
+                .insert(lead.conversation.target, (switch_number, plan.to.clone()));
         }
         // Retire failures no longer eligible for a retry while the plan still owns the writer.
         // Clearing them when a whole batch ends could erase failures from a newer switch.
@@ -708,7 +718,11 @@ impl AccountSwitch {
         switch_number
     }
 
-    fn update_failures(&self, provider: &ProviderId, update: impl FnOnce(&mut HashSet<SessionId>)) {
+    fn update_failures(
+        &self,
+        provider: &ProviderId,
+        update: impl FnOnce(&mut HashSet<MoveTarget>),
+    ) {
         let mut owed = lock(&self.follows_owed);
         if let Some(told) = owed.get_mut(provider) {
             update(told);
@@ -731,14 +745,18 @@ impl AccountSwitch {
     // and retry state alone. Failed follows report once and log repeats until success.
     async fn carry_out(
         self: &Arc<Self>,
-        plan: SwitchPlan,
+        mut plan: SwitchPlan,
         actor: DeviceId,
         in_flight_guard: Option<Arc<InFlightGuard>>,
         hold: KeyWriteHold<'_, ProviderId>,
-        is_following: bool,
+        source: MoveSource,
     ) -> BoxFuture<'static, ()> {
+        if !matches!(source, MoveSource::Thaw) {
+            self.defer_transfers(&mut plan, &actor);
+        }
+        let is_following = matches!(source, MoveSource::Follow);
         let Some(legs) = self.deps.switch_legs.get(&plan.provider) else {
-            if !plan.leads.is_empty() {
+            if !plan.followers.is_empty() {
                 tracing::warn!(
                     provider = plan.provider.as_str(),
                     "the provider moves no session between accounts, so its sessions stay"
@@ -749,7 +767,7 @@ impl AccountSwitch {
             return futures::future::ready(()).boxed();
         };
         // Automatic moves can also follow a removal or a restored login.
-        if is_following && !plan.leads.is_empty() {
+        if is_following && !plan.followers.is_empty() {
             self.deps
                 .accounts_in_flight
                 .changed_default(&plan.provider, &plan.to)
@@ -759,23 +777,33 @@ impl AccountSwitch {
         let SwitchPlan {
             provider,
             to,
-            leads,
+            followers,
         } = plan;
-        if leads.is_empty() {
+        if followers.is_empty() {
             self.let_go_in_flight(in_flight_guard);
             drop(hold);
             return futures::future::ready(()).boxed();
         }
-        let (sessions, leads): (Vec<_>, HashMap<_, _>) = leads
+        let (sessions, followers): (Vec<_>, HashMap<_, _>) = followers
             .into_iter()
-            .map(|lead| {
-                let session_id = lead.landing.session_id;
+            .map(|follower| {
+                let target = follower.conversation.target;
+                let landing = Landing {
+                    switch_id: mint_switch_id(),
+                    target,
+                    lead: follower.agent,
+                };
                 (
-                    SessionToMove {
-                        session_id,
-                        binding_id: lead.binding_id,
-                    },
-                    (session_id, lead.landing),
+                    follower.conversation,
+                    (
+                        target,
+                        PendingLanding {
+                            landing,
+                            ownership: follower
+                                .ownership
+                                .expect("transfer holds were checked before dispatch"),
+                        },
+                    ),
                 )
             })
             .unzip();
@@ -786,7 +814,7 @@ impl AccountSwitch {
             actor: actor.clone(),
             switch_number,
             is_following,
-            leads: Mutex::new(leads),
+            followers: Mutex::new(followers),
             settlements: Mutex::default(),
             watches: Mutex::default(),
         });
@@ -851,7 +879,7 @@ fn skip_unreadable(session_id: SessionId, error: &(dyn Error + 'static)) {
     tracing::warn!(
         %session_id,
         error,
-        "a session whose lead could not be read was left on its account"
+        "a conversation whose binding could not be read was left on its account"
     );
 }
 

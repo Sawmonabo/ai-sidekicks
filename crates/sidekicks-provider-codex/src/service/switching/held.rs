@@ -9,12 +9,11 @@ use std::time::Duration;
 use futures::future::join_all;
 use secrecy::SecretString;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::account::home_lock::AccountHomeLock;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
-    SessionAccountMove, SessionMoveReport, SessionToMove,
+    MoveTarget, SessionAccountMove, SessionMoveReport, SessionToMove,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_std::keyed_lock::KeyHold;
@@ -38,9 +37,8 @@ pub(crate) enum CodexSwitchAsker {
     Person(DeviceId),
     /// A session start's carry onto the current account, which joins a held switch as it is.
     SessionStart,
-    /// A replacement may learn the source payer only if no conversation
-    /// has already attached to it on a different account.
-    Transfer,
+    /// A transferred or resting conversation can change an empty service's payer.
+    Adoption,
 }
 
 /// Where a held switch landed for one caller: the account the service carries by it, and the
@@ -49,7 +47,7 @@ pub(crate) struct CodexSwitchLanding {
     /// The account.
     pub(crate) landed_on: ProviderAccountId,
     /// The sessions the newer switch reports.
-    pub(crate) replaced: Vec<SessionId>,
+    pub(crate) replaced: Vec<MoveTarget>,
 }
 
 /// Keep the reporter with the requested session so a replacement also replaces its reporter.
@@ -70,7 +68,7 @@ pub(super) struct HeldSwitch {
 // switch named too.
 struct HeldCaller {
     landing: oneshot::Sender<Result<CodexSwitchLanding, CodexError>>,
-    replaced: Vec<SessionId>,
+    replaced: Vec<MoveTarget>,
 }
 
 impl HeldSwitch {
@@ -87,10 +85,10 @@ impl HeldSwitch {
             if let Some(at) = self
                 .named
                 .iter()
-                .position(|(_, (held, _))| held.session_id == session.session_id)
+                .position(|(_, (held, _))| held.target == session.target)
             {
                 let (older, _) = self.named.remove(at);
-                self.callers[older].replaced.push(session.session_id);
+                self.callers[older].replaced.push(session.target);
             }
             self.named.push((caller, (session, report)));
         }
@@ -100,7 +98,7 @@ impl HeldSwitch {
                 self.actor = Some(actor);
                 self.requires_empty = false;
             }
-            CodexSwitchAsker::SessionStart | CodexSwitchAsker::Transfer => {}
+            CodexSwitchAsker::SessionStart | CodexSwitchAsker::Adoption => {}
         }
         self.callers.push(HeldCaller {
             landing,
@@ -231,7 +229,7 @@ impl CodexSwitchingAccount {
             } else {
                 let mut first = HeldSwitch {
                     hold: self.hold_requests(),
-                    requires_empty: matches!(asker, CodexSwitchAsker::Transfer),
+                    requires_empty: matches!(asker, CodexSwitchAsker::Adoption),
                     to: to.clone(),
                     named: Vec::new(),
                     actor: None,
@@ -284,12 +282,12 @@ impl CodexSwitchingAccount {
         let (named, reports): (Vec<_>, Vec<_>) = named
             .into_iter()
             .map(|(_, (session, report))| {
-                let session_id = session.session_id;
+                let target = session.target;
                 let landed_on = to.clone();
                 let (moved, landed) = oneshot::channel();
                 let (watch, first_request) = oneshot::channel();
                 let movement = CodexNamedMove {
-                    session_id,
+                    target,
                     binding_id: session.binding_id,
                     moved,
                     first_request: watch,
@@ -299,14 +297,9 @@ impl CodexSwitchingAccount {
                         .await
                         .unwrap_or_else(|error| Err(DriverError::Internal(Box::new(error))))
                         .map(|previous| {
-                            SessionAccountMove::watched(
-                                session_id,
-                                landed_on,
-                                previous,
-                                first_request,
-                            )
+                            SessionAccountMove::watched(target, landed_on, previous, first_request)
                         })
-                        .map_err(|error| (session_id, error));
+                        .map_err(|error| (target, error));
                     report(result).await;
                 };
                 (movement, settle)

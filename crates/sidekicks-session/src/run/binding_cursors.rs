@@ -816,7 +816,7 @@ impl RuntimeBindingWriter for RunBindingCursors {
             }
             let previous = self
                 .store
-                .move_account(&bindings, &riders, &provider_account_id)
+                .move_account(Some(*held.key()), &bindings, &riders, &provider_account_id)
                 .await?;
             let mut epochs = lock(&self.epochs);
             for id in bindings.ids().chain(&riders) {

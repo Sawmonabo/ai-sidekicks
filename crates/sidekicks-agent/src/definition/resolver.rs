@@ -203,7 +203,7 @@ pub(super) fn select_binding(
     Ok((provider, binding))
 }
 
-// The account used to list the models also pays for this run, even if the current mark moves.
+// The model catalog needs a concrete account even when the conversation follows the default.
 async fn resolve_account(
     pool: &DatabaseReadPool,
     definition_id: Option<AgentDefinitionId>,

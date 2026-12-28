@@ -12,7 +12,7 @@ use sidekicks_provider::account::home_lock::AccountHomeLock;
 use sidekicks_provider::driver::contract::account::{
     FirstRequestAfterMove, SessionAccountMove, SessionToMove,
 };
-use sidekicks_provider::driver::test_registry::new_session_id;
+use sidekicks_provider::driver::test_registry::{new_run_id, new_session_id};
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_std::port_registration::PortRegistration;
@@ -132,7 +132,8 @@ impl Fixture {
         let _named_drained = named.attach(&switching.service);
         let _unnamed_drained = unnamed.attach(&switching.service);
         let lead = SessionToMove {
-            session_id: named.session_id,
+            target: named.session_id.into(),
+            run_id: new_run_id(),
             binding_id: RuntimeBindingId::new(mint_uuid_v7().to_string()).expect("a binding id"),
         };
         Self {

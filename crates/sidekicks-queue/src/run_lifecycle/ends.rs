@@ -1,7 +1,7 @@
 //! What a run's end leaves of its place at the memory gate and of the lead's messages still
 //! waiting for it: the place parked for an interrupted run that rests for its continue, else
 //! released, and the messages moved on to the run before it resting again, else a next run queued
-//! for them on the account the ended run was admitted against; a lead run opened since, such as a
+//! for them on the current choice. A lead run opened since, such as a
 //! turn its provider started, takes them instead.
 
 use std::collections::HashSet;
@@ -388,20 +388,30 @@ impl QueueRunLifecycle {
         parent: RunId,
         waiting: &[QueueItemRecord],
     ) -> Result<RunId, QueueError> {
-        let (agent, account) = self
+        let agent = self
             .deps
             .pool
             .read(ReadLength::Short, move |reader| {
-                let agents = RunAgentReader::new(reader);
-                Ok::<_, QueueError>((
-                    agents.read_agent(&session_id, &run_id)?,
-                    agents.read_admitted_account(&session_id, &run_id)?,
-                ))
+                Ok::<_, QueueError>(
+                    RunAgentReader::new(reader).read_agent_binding(&session_id, &run_id)?,
+                )
             })
+            .await?;
+        let account = self
+            .deps
+            .admission
+            .agent_account(session_id, agent.agent_id, &agent.binding)
             .await?;
         let next = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
         let config = self.deps.admission.lead_run_config(session_id).await?;
-        let queued = session_agent_queued(session_id, next, agent, Some(parent), account, config);
+        let queued = session_agent_queued(
+            session_id,
+            next,
+            agent.agent_id,
+            Some(parent),
+            account,
+            config,
+        );
         self.deps
             .recorder
             .record_next_run(queued, waiting, &WireInstant::now())
@@ -472,8 +482,8 @@ impl QueueRunLifecycle {
             };
             message.followup = Some(helper_followup(driver.as_ref(), &node, &words, &owner));
         }
-        let account = match owner {
-            HelperParent::Lead(account) => account,
+        match owner {
+            HelperParent::Lead(_) => {}
             HelperParent::Agent {
                 run_id,
                 state,
@@ -527,9 +537,8 @@ impl QueueRunLifecycle {
             } else {
                 self.hand_waiting(hold, current.run_id).await?;
             }
-        } else if let NextLeadRun::Queued(next) = admission
-            .queue_next_lead_run(hold, &followups, account)
-            .await?
+        } else if let NextLeadRun::Queued(next) =
+            admission.queue_next_lead_run(hold, &followups).await?
         {
             admission.start(session_id, next);
         }
@@ -568,21 +577,8 @@ impl QueueRunLifecycle {
         if waiting.is_empty() {
             return Ok(());
         }
-        // The messages go on in the session the ended run ran in, so on the account it ran on.
-        let provider_account_id = self
-            .deps
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>(
-                    RunAgentReader::new(reader).read_admitted_account(&session_id, &run_id)?,
-                )
-            })
-            .await?;
         let admission = &self.deps.admission;
-        match admission
-            .queue_next_lead_run(hold, &waiting, provider_account_id)
-            .await?
-        {
+        match admission.queue_next_lead_run(hold, &waiting).await? {
             NextLeadRun::Queued(next_run_id) => {
                 self.note_moved(session_id, run_id, next_run_id, &waiting);
                 admission.start(session_id, next_run_id);

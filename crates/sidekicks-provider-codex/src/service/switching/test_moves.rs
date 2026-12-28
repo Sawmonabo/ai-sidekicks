@@ -151,7 +151,7 @@ impl SessionAccountMoveRecorder for RecordedMoves {
         else {
             panic!("a reported move lands");
         };
-        lock(&self.reported).push((moved.session_id, provider_account_id, actor));
+        lock(&self.reported).push((moved.target.session_id, provider_account_id, actor));
         lock(&self.first_requests).push(first_request);
         async {}.boxed()
     }

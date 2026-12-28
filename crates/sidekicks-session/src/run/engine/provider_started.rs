@@ -61,8 +61,8 @@ pub enum KeptRunContinuation {
 impl RunEngine {
     /// Starts the run of the subagent `subagent` the provider started beneath `parent_run_id`,
     /// sharing its process and so its provider and account: `agent.run.queued` naming the parent,
-    /// the parent's agent, which asked its provider for the subagent, the account the parent was
-    /// admitted against and the subagent's node, which the same append writes or binds to this
+    /// the parent's agent, which asked its provider for the subagent, the parent's current
+    /// payer and the subagent's node, which the same append writes or binds to this
     /// run, then `starting`, every setup gate at the parent's live posture, and `running`
     /// stamped with the posture the gates resolved. A gate's refusal ends the
     /// run `failed` with no posture stamped and answers [`SubagentRunStart::Refused`]. Returns
@@ -99,11 +99,12 @@ impl RunEngine {
                         run_id: parent_run_id,
                     }))?;
                 let agents = RunAgentReader::new(reader);
-                let provider = read_run_provider(reader, &parent_run_id)?
-                    .ok_or(LiveRunDriverError::Unbound {
+                let binding = read_run_provider(reader, &parent_run_id)?.ok_or(
+                    LiveRunDriverError::Unbound {
                         run_id: parent_run_id,
-                    })?
-                    .provider;
+                    },
+                )?;
+                let provider = binding.provider;
                 let node = find_node(reader, parent.session_id, &provider, subagent_id.as_str())?;
                 let parent_node = match &parent_subagent_id {
                     Some(parent_subagent_id) => find_node(
@@ -117,7 +118,7 @@ impl RunEngine {
                 Ok::<_, RunEngineError>((
                     parent.session_id,
                     agents.read_agent(&parent.session_id, &parent_run_id)?,
-                    agents.read_admitted_account(&parent.session_id, &parent_run_id)?,
+                    binding.account,
                     provider,
                     node,
                     parent_node,

@@ -774,14 +774,6 @@ fn read_denied_conversation(
         _ => return Err(missing()),
     };
     let agents = RunAgentReader::new(reader);
-    if agents.read_admitted_account(&session_id, &binding.run_id)?
-        != binding.spawn_config.provider_account_id
-    {
-        return Err(
-            sidekicks_provider::driver::error_causes::session_process_unavailable(session_id)
-                .into(),
-        );
-    }
     let independent = if let Some(owner) = provider.independent_owner {
         if binding.run_id != owner {
             return Err(missing());

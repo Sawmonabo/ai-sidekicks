@@ -16,6 +16,7 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::event::envelope::EventCategory;
 use sidekicks_contracts::event::registry::{RUN_LIFECYCLE_EVENT_TYPES, SessionEventType};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::WorkspaceId;
@@ -31,7 +32,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::session_control::{LiveRunResume, OpenTurnResume};
-use sidekicks_provider::runtime_binding::store::StoredBindingIdInvalid;
+use sidekicks_provider::runtime_binding::store::{PROVIDER_ACCOUNT_MEMBER, StoredBindingIdInvalid};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -249,7 +250,8 @@ static LIVE_OWNER_SQL: LazyLock<String> = LazyLock::new(|| {
 static SELECT_RUN_PROVIDER_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "WITH RECURSIVE {lineage}
-  SELECT binding.id, binding.provider_name, ({INDEPENDENT_OWNER_SQL})
+  SELECT binding.id, binding.provider_name, ({INDEPENDENT_OWNER_SQL}),
+         json_extract(binding.spawn_config, '$.{PROVIDER_ACCOUNT_MEMBER}')
   FROM lineage JOIN runtime_bindings AS binding ON binding.run_id = lineage.run_id
   {NEAREST_LINEAGE_BINDING_ORDER_SQL}",
         lineage = provider_lineage_sql("SELECT @run_id AS run_id"),
@@ -665,6 +667,8 @@ pub struct RunProvider {
     pub binding_id: RuntimeBindingId,
     /// The provider the binding runs on.
     pub provider: ProviderId,
+    /// The payer on the current leg, including any handoff since queue admission.
+    pub account: ProviderAccountId,
 }
 
 /// The provider `run_id` runs on, read on `reader`, with the binding that names it: its own newest
@@ -684,6 +688,7 @@ pub fn read_run_provider(
                     RuntimeBindingId::new(text).ok_or(StoredBindingIdInvalid)
                 })?,
                 provider: text_column(row, 1, closed_word::<ProviderId>)?,
+                account: text_column(row, 3, closed_word::<ProviderAccountId>)?,
             })
         })
         .optional()

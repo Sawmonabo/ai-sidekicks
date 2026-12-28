@@ -308,6 +308,8 @@ impl SessionTransfers {
         let list = self.list_feed.clone();
         let schedule = self.wake.clone();
         let wake = self.watch_wake.clone();
+        let switch = self.account_switch.clone();
+        let runtime = tokio::runtime::Handle::current();
         self.writer
             .write_then(
                 statements,
@@ -317,6 +319,7 @@ impl SessionTransfers {
                     }
                     list.refresh([session]);
                     wake.notify_one();
+                    runtime.spawn(async move { switch.follow_after_thaw(session) });
                     schedule.send_replace(());
                 }),
             )

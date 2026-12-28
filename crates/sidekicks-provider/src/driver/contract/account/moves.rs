@@ -4,21 +4,42 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use tokio::sync::oneshot;
 
 use crate::driver::contract::error::DriverError;
 
-/// One running session a switch moves: the session, and the binding its lead runs on, which moves
-/// with it.
+/// The conversation that owns a provider queue. Native helpers share their owner's queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MoveTarget {
+    /// The owning session.
+    pub session_id: SessionId,
+    /// An independent conversation, or none for the session lead.
+    pub independent_agent: Option<AgentId>,
+}
+
+impl From<SessionId> for MoveTarget {
+    fn from(session_id: SessionId) -> Self {
+        Self {
+            session_id,
+            independent_agent: None,
+        }
+    }
+}
+
+/// A conversation and its last known binding when a switch begins.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionToMove {
-    /// The session.
-    pub session_id: SessionId,
-    /// The binding its lead runs on.
+    /// The queue that owns the conversation.
+    pub target: MoveTarget,
+    /// The run that opened this binding.
+    pub run_id: RunId,
+    /// The binding to move with the conversation.
     pub binding_id: RuntimeBindingId,
 }
 
@@ -36,8 +57,8 @@ pub enum FirstRequestAfterMove {
 
 /// One session's move onto another account, settled once the move landed.
 pub struct SessionAccountMove {
-    /// The session.
-    pub session_id: SessionId,
+    /// The conversation the driver moved.
+    pub target: MoveTarget,
     /// How the move ended for the switch that asked it.
     pub outcome: SessionAccountMoveOutcome,
 }
@@ -69,7 +90,7 @@ pub enum SessionAccountMoveOutcome {
 pub type SwitchMovesAccepted = oneshot::Sender<()>;
 
 /// One session's result, including its identity on failure.
-pub type SessionMoveResult = Result<SessionAccountMove, (SessionId, DriverError)>;
+pub type SessionMoveResult = Result<SessionAccountMove, (MoveTarget, DriverError)>;
 
 /// Acknowledge an effective move before admitting work on the new payer. The callback
 /// records the landing without calling back into the driver or awaiting the first request.
@@ -91,16 +112,16 @@ pub trait ProviderSwitchLegs: Send + Sync {
 }
 
 impl SessionAccountMove {
-    /// `session_id`'s move onto `provider_account_id`'s account whose first request settles as
+    /// `target`'s move onto `provider_account_id`'s account whose first request settles as
     /// `first_request` does.
     pub fn landed(
-        session_id: SessionId,
+        target: impl Into<MoveTarget>,
         provider_account_id: ProviderAccountId,
         previous_provider_account_id: Option<ProviderAccountId>,
         first_request: BoxFuture<'static, Result<FirstRequestAfterMove, DriverError>>,
     ) -> Self {
         Self {
-            session_id,
+            target: target.into(),
             outcome: SessionAccountMoveOutcome::Landed {
                 provider_account_id,
                 previous_provider_account_id,
@@ -109,32 +130,32 @@ impl SessionAccountMove {
         }
     }
 
-    /// `session_id`'s move onto `provider_account_id`'s account whose first request the driver
+    /// `target`'s move onto `provider_account_id`'s account whose first request the driver
     /// does not watch, which settles at once as [`FirstRequestAfterMove::Unobserved`].
     pub fn unobserved(
-        session_id: SessionId,
+        target: impl Into<MoveTarget>,
         provider_account_id: ProviderAccountId,
         previous_provider_account_id: Option<ProviderAccountId>,
     ) -> Self {
         Self::landed(
-            session_id,
+            target,
             provider_account_id,
             previous_provider_account_id,
             futures::future::ready(Ok(FirstRequestAfterMove::Unobserved)).boxed(),
         )
     }
 
-    /// `session_id`'s move onto `provider_account_id`'s account whose first request settles as
+    /// `target`'s move onto `provider_account_id`'s account whose first request settles as
     /// `first_request` answers, a dropped sender settling it as
     /// [`FirstRequestAfterMove::Unobserved`].
     pub fn watched(
-        session_id: SessionId,
+        target: impl Into<MoveTarget>,
         provider_account_id: ProviderAccountId,
         previous_provider_account_id: Option<ProviderAccountId>,
         first_request: oneshot::Receiver<Result<FirstRequestAfterMove, DriverError>>,
     ) -> Self {
         Self::landed(
-            session_id,
+            target,
             provider_account_id,
             previous_provider_account_id,
             first_request
@@ -143,10 +164,10 @@ impl SessionAccountMove {
         )
     }
 
-    /// `session_id`'s move a newer one replaced, the session landing on `landed_on`'s account.
-    pub fn replaced(session_id: SessionId, landed_on: ProviderAccountId) -> Self {
+    /// `target`'s move a newer one replaced, the session landing on `landed_on`'s account.
+    pub fn replaced(target: impl Into<MoveTarget>, landed_on: ProviderAccountId) -> Self {
         Self {
-            session_id,
+            target: target.into(),
             outcome: SessionAccountMoveOutcome::Replaced { landed_on },
         }
     }

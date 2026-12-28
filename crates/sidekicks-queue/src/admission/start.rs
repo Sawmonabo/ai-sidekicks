@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::state::RunState;
@@ -13,16 +15,14 @@ use sidekicks_provider::driver::binding_switch::target_binding;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::contract::{ProviderDriver, SessionLaunch};
-use sidekicks_provider::driver::session_control::SessionAccountPin;
+use sidekicks_provider::driver::session_control::{SessionAccountPin, conversation_key};
 use sidekicks_provider::driver::session_messages::{WriterRead, require_desktop_writer};
 use sidekicks_provider::runtime_binding::store::{RuntimeBinding, read_binding};
 use sidekicks_session::agents::projection::read_agent_row;
-use sidekicks_session::driver_resolution::{
-    read_session_provider, resolve_admitted_account, resolve_session_driver,
-};
+use sidekicks_session::driver_resolution::{resolve_admitted_account, resolve_session_driver};
 use sidekicks_session::run::agent::read_session_lead;
 use sidekicks_session::run::read::{read_run_provider, read_session_live_runs};
-use sidekicks_session::run::stored_leg::read_lead_binding_on;
+use sidekicks_session::run::stored_leg::{read_lead_binding, read_lead_binding_on};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::log_service::SessionAppendRefusal;
 use sidekicks_store::events::session::ownership::writable;
@@ -31,19 +31,43 @@ use tokio_util::sync::CancellationToken;
 
 use super::QueueAdmission;
 use crate::error::QueueError;
-use crate::send::lead_runs;
+use crate::provider_session::errors::ProviderSessionError;
+use crate::send::{lead_runs, run_changed};
 
 /// The next run's destination, or the active run's original provider when steering.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct WorkTarget {
+    /// The driver whose launch was checked.
     pub(crate) provider: ProviderId,
+    /// The process and account selection checked for this send.
     pub(crate) launch: SessionLaunch,
+    agent: AgentId,
+    pin: Option<ProviderAccountId>,
+    conversation: Option<ProviderToken>,
     committed: bool,
+}
+
+impl WorkTarget {
+    /// The first conversation can open while admission waits. An existing conversation
+    /// cannot be replaced, and only following work can cross a payer change.
+    pub(crate) fn require_destination(&self, current: &Self) -> Result<(), QueueError> {
+        if self.agent != current.agent
+            || self.provider != current.provider
+            || self.pin != current.pin
+            || (self.pin.is_some()
+                && self.launch.provider_account_id != current.launch.provider_account_id)
+            || (self.conversation.is_some() && self.conversation != current.conversation)
+        {
+            return Err(run_changed(self.launch.session_id).into());
+        }
+        Ok(())
+    }
 }
 
 // Only admission reports a missing driver. Later checks read the same
 // destination and payer without posting a notice.
 struct WorkRoute {
+    agent: AgentId,
     provider: ProviderId,
     committed: bool,
     pin: Option<ProviderAccountId>,
@@ -103,6 +127,7 @@ impl QueueAdmission {
                             .and_then(|source| source.binding);
                 }
                 Ok::<_, QueueError>(WorkRoute {
+                    agent: lead.agent_id,
                     provider,
                     pin: binding.provider_account_id,
                     committed,
@@ -140,6 +165,30 @@ impl QueueAdmission {
         Ok(current)
     }
 
+    /// The account for a queued lead's next start. A gate or restart may separate
+    /// this read from the opening, which resolves the actual payer under the provider hold.
+    pub(super) async fn work_payer(
+        &self,
+        session_id: SessionId,
+    ) -> Result<ProviderAccountId, QueueError> {
+        let route = self.work_route(session_id).await?;
+        self.route_payer(&route).await
+    }
+
+    async fn route_payer(&self, route: &WorkRoute) -> Result<ProviderAccountId, QueueError> {
+        let bound = route
+            .leg
+            .as_ref()
+            .map(|leg| &leg.spawn_config.provider_account_id)
+            .or(route.pin.as_ref());
+        Ok(resolve_admitted_account(
+            &self.deps.provider_accounts,
+            &route.provider,
+            bound.cloned(),
+        )
+        .await?)
+    }
+
     /// Re-read a destination after a wait without starting a provider or posting a notice.
     pub(crate) async fn work_target(
         &self,
@@ -154,33 +203,27 @@ impl QueueAdmission {
         session_id: SessionId,
         route: WorkRoute,
     ) -> Result<WorkTarget, QueueError> {
-        let WorkRoute {
-            provider,
-            pin,
-            committed,
-            leg,
-        } = route;
-        if let Some(target) = &leg {
+        if let Some(target) = &route.leg {
             self.deps
                 .providers
                 .lookup(&target.provider_name)?
                 .require_leg_writer(session_id, target, WriterRead::Current)
                 .await?;
         }
-        let account_pin = SessionAccountPin::for_binding(pin.as_ref());
-        let (provider_account_id, runtime_metadata) = match leg {
-            Some(leg) => (
-                leg.spawn_config.provider_account_id,
-                Some(leg.runtime_metadata),
-            ),
-            None => (
-                resolve_admitted_account(&self.deps.provider_accounts, &provider, pin).await?,
-                None,
-            ),
-        };
+        let provider_account_id = self.route_payer(&route).await?;
+        let account_pin = SessionAccountPin::for_binding(route.pin.as_ref());
+        let conversation = route
+            .leg
+            .as_ref()
+            .and_then(|leg| leg.resume_handle.as_deref())
+            .map(conversation_key);
+        let runtime_metadata = route.leg.map(|leg| leg.runtime_metadata);
         Ok(WorkTarget {
-            provider,
-            committed,
+            agent: route.agent,
+            pin: route.pin,
+            provider: route.provider,
+            committed: route.committed,
+            conversation,
             launch: SessionLaunch {
                 is_fresh: false,
                 session_id,
@@ -207,7 +250,7 @@ impl QueueAdmission {
     pub(crate) async fn admit_new_work(
         self: &Arc<Self>,
         session_id: SessionId,
-    ) -> Result<(ProviderId, ProviderAccountId, Arc<dyn ProviderDriver>), QueueError> {
+    ) -> Result<(WorkTarget, Arc<dyn ProviderDriver>), QueueError> {
         let route = self.work_route(session_id).await?;
         let provider = &route.provider;
         let sessions = &self.deps.provider_sessions;
@@ -220,24 +263,34 @@ impl QueueAdmission {
                     .into());
             }
         };
-        let target = self.resolve_work_target(session_id, route).await?;
-        let provider = &target.provider;
-        let state = sessions
-            .session_process_state(session_id, driver.as_ref())
-            .await;
-        let wake = match driver.check_session_start(target.launch.clone()).await {
-            Ok(wake) => wake,
-            Err(error) => {
-                return Err(sessions
-                    .answer_failed_start(session_id, provider, error.into())
-                    .await
-                    .into());
+        let mut target = self.resolve_work_target(session_id, route).await?;
+        loop {
+            let provider = &target.provider;
+            let state = sessions
+                .session_process_state(session_id, driver.as_ref())
+                .await;
+            let checked = driver.check_session_start(target.launch.clone()).await;
+            let current = self.work_target(session_id).await?;
+            target.require_destination(&current)?;
+            if current.launch.provider_account_id != target.launch.provider_account_id {
+                target = current;
+                continue;
             }
-        };
-        let restart = state == SessionProcessState::StoppedAfterCrashLoop
-            && target.committed
-            && (target.launch.runtime_metadata.is_some() || wake.is_none());
-        if restart || wake.is_some() {
+            let wake = match checked {
+                Ok(wake) => wake,
+                Err(error) => {
+                    return Err(sessions
+                        .answer_failed_start(session_id, provider, error.into())
+                        .await
+                        .into());
+                }
+            };
+            let restart = state == SessionProcessState::StoppedAfterCrashLoop
+                && target.committed
+                && (target.launch.runtime_metadata.is_some() || wake.is_none());
+            if !restart && wake.is_none() {
+                break;
+            }
             let wake = if restart { None } else { wake };
             let place = self.wait_for_start(session_id, provider).await?;
             let admission = Arc::clone(self);
@@ -245,7 +298,8 @@ impl QueueAdmission {
             let driver = Arc::clone(&driver);
             let canceled = CancellationToken::new();
             let _cancel = canceled.clone().drop_guard();
-            self.tasks
+            let changed = self
+                .tasks
                 .spawn(async move {
                     let _place = place;
                     let sessions = &admission.deps.provider_sessions;
@@ -255,27 +309,31 @@ impl QueueAdmission {
                 })
                 .await
                 .map_err(|error| DriverError::Internal(Box::new(error)))??;
+            let Some(current) = changed else { break };
+            target = current;
         }
-        Ok((target.provider, target.launch.provider_account_id, driver))
+        Ok((target, driver))
     }
 
-    /// The provider `session_id`'s lead runs on, the account a new run of it is admitted against
-    /// and the provider's driver: the account the session is bound to, else the provider's current
-    /// account, resolved before any driver call. Refuses `provider.notFound` for a provider no
-    /// driver answers, once the session's `providerMissing` notice is posted, and
-    /// `provider.account.notRegistered` for a provider with no account to run on; fails as the
-    /// reads and the notice's post do.
+    /// Resolve the committed lead's driver and actual conversation payer. Before the first
+    /// conversation, use the explicit pin or current account. A missing driver posts the
+    /// session's notice before refusing the start.
     pub(crate) async fn admit_session_account(
         &self,
         session_id: SessionId,
     ) -> Result<(ProviderId, ProviderAccountId, Arc<dyn ProviderDriver>), QueueError> {
-        let (provider, bound) = read_session_provider::<QueueError>(
+        let source = read_lead_binding(
             &self.deps.pool,
             self.deps.read_damaged_from_sequence.as_ref(),
             session_id,
+            None,
+            true,
         )
-        .await?
-        .unzip();
+        .await
+        .map_err(ProviderSessionError::from)?;
+        let provider = source
+            .as_ref()
+            .map(|source| source.lead.binding.provider_name.clone());
         let (provider, driver) =
             match resolve_session_driver(&self.deps.providers, &session_id, provider.clone()) {
                 Ok(resolved) => resolved,
@@ -291,7 +349,7 @@ impl QueueAdmission {
                         .into());
                 }
             };
-        let bound = bound.flatten();
+        let bound = source.as_ref().and_then(|source| source.payer().cloned());
         let provider_account_id =
             resolve_admitted_account(&self.deps.provider_accounts, &provider, bound).await?;
         Ok((provider, provider_account_id, driver))

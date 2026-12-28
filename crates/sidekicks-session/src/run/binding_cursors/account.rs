@@ -7,6 +7,7 @@ use std::sync::Arc;
 use rusqlite::OptionalExtension as _;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::runtime_binding::store::{
     RuntimeBindingStoreError, read_binding, read_bindings_of_runs,
@@ -17,7 +18,9 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
 
 use super::{RunBindingCursorError, RunBindingCursors};
+use crate::agent_tree::read::AgentTreeReadError;
 use crate::agent_tree::sweep::{DescendantStop, SweepRoot, read_descendants};
+use crate::run::agent::RunAgentReader;
 use crate::run::read::{RunStateReader, session_run_of_row};
 
 const SELECT_BINDING_SESSION_SQL: &str = "
@@ -80,25 +83,34 @@ impl RunBindingCursors {
                 }
                 let is_lead = run.parent_run_id.is_none() && run.reached_by.is_none();
                 let mut ridden = HashSet::from([moved.run_id]);
-                if is_lead {
-                    let bound = session_read_bound(&*read_damaged_from_sequence, &session_id, None);
-                    let root = SweepRoot::LeadProvider(moved.provider_name.clone());
-                    for child in read_descendants(reader, &session_id, &root, None, bound)? {
-                        let DescendantStop::Helper {
-                            carrying_run_id, ..
-                        } = child.stop
-                        else {
-                            continue;
-                        };
-                        // A live helper can still ride a completed lead through an ended parent.
-                        let mut parent = Some(carrying_run_id);
-                        while let Some(id) = parent
-                            && ridden.insert(id)
-                        {
-                            parent = runs
-                                .read_run_parentage(&id)?
-                                .and_then(|row| row.parent_run_id);
-                        }
+                let bound = session_read_bound(&*read_damaged_from_sequence, &session_id, None);
+                let root = if is_lead {
+                    SweepRoot::LeadProvider(moved.provider_name.clone())
+                } else {
+                    let agent = RunAgentReader::new(reader)
+                        .read_agent(&session_id, &moved.run_id)
+                        .map_err(AgentTreeReadError::from)?;
+                    SweepRoot::IndependentProvider(agent, moved.provider_name.clone())
+                };
+                for child in read_descendants(reader, &session_id, &root, None, bound)? {
+                    let DescendantStop::Helper {
+                        carrying_run_id, ..
+                    } = child.stop
+                    else {
+                        continue;
+                    };
+                    // A native helper can outlive an earlier turn. Stop at its independent
+                    // conversation, even if that turn also has a parent in this session.
+                    let mut parent = Some(carrying_run_id);
+                    while let Some(id) = parent
+                        && ridden.insert(id)
+                    {
+                        parent = runs
+                            .read_run_parentage(&id)?
+                            .filter(|row| {
+                                row.reached_by == Some(ChildRunProvenance::ProviderSubagent)
+                            })
+                            .and_then(|row| row.parent_run_id);
                     }
                 }
                 let ridden: Vec<RunId> = ridden.into_iter().collect();

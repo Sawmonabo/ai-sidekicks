@@ -51,9 +51,12 @@ impl LeadOpening {
     ) -> Result<Self, ProviderSessionError> {
         let agent = read_agent_row(reader, &agent_id)?
             .filter(|row| row.session_id == session_id)
-            .ok_or(RunAgentReadError::NoAgentBinding {
+            .ok_or(ProviderSessionError::RunAgent {
                 session_id,
-                agent_id,
+                cause: RunAgentReadError::NoAgentBinding {
+                    session_id,
+                    agent_id,
+                },
             })?;
         let saved = if agent.resolved_configuration.is_some() {
             let folder = read_working_folder(reader, &session_id)
@@ -159,9 +162,9 @@ impl ProviderSessions {
         working_folder: PathBuf,
         source: AgentOpening<'_>,
     ) -> Result<RuntimeBindingId, PortError> {
-        let (origin, expected_handle, reattach) = match source {
-            AgentOpening::Message(origin) => (origin, None, None),
-            AgentOpening::Approval(handle) => (RecoveryOrigin::RunStart, Some(handle), None),
+        let (origin, expected_handle, reattach, held) = match source {
+            AgentOpening::Message(origin, hold) => (origin, None, None, Some(hold)),
+            AgentOpening::Approval(handle) => (RecoveryOrigin::RunStart, Some(handle), None, None),
             AgentOpening::Helper(leg) => (
                 RecoveryOrigin::RunStart,
                 Some(
@@ -170,6 +173,7 @@ impl ProviderSessions {
                         .ok_or("the agent cannot resume")?,
                 ),
                 Some(leg),
+                None,
             ),
         };
         let mut session = opening.create_params.clone();
@@ -179,9 +183,13 @@ impl ProviderSessions {
         // A helper reattaches inside run_with_lead_free. Never wait again for a
         // provider switch or a session transition while holding the queue.
         let holds = if reattach.is_none() {
-            let account = self
-                .hold_start_account_free(session_id, provider.clone(), account.clone())
-                .await?;
+            let account = match held {
+                Some(hold) => hold,
+                None => {
+                    self.hold_start_account_free(session_id, provider.clone(), account.clone())
+                        .await?
+                }
+            };
             Some((self.hold_start(session_id).await?, account))
         } else {
             None

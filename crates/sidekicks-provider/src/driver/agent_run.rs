@@ -58,6 +58,7 @@ pub trait AgentRunDriver {
         agent_id: AgentId,
         provider_account_id: ProviderAccountId,
         opening: Option<&CreateSessionParams>,
+        workspace: Option<&AgentWorkspace>,
     ) -> BoxFuture<'_, bool>;
 
     /// Whether this driver can restore an absent independent conversation
@@ -92,6 +93,7 @@ impl AgentRunDriver for super::contract::MockProviderDriver {
         _agent_id: AgentId,
         _account: ProviderAccountId,
         _opening: Option<&CreateSessionParams>,
+        _workspace: Option<&AgentWorkspace>,
     ) -> BoxFuture<'_, bool> {
         Box::pin(std::future::ready(false))
     }
@@ -675,6 +677,15 @@ impl<Parts> AgentRuns<Parts> {
             .agents
             .values()
             .filter(|live| live.session_id == session_id)
+            .map(|live| Arc::clone(&live.parts))
+            .collect()
+    }
+
+    /// Snapshot every live independent conversation once, even when several runs share it.
+    pub fn all_parts(&self) -> Vec<Arc<Parts>> {
+        lock(&self.routes)
+            .agents
+            .values()
             .map(|live| Arc::clone(&live.parts))
             .collect()
     }

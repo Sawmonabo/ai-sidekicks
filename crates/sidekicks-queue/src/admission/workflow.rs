@@ -14,7 +14,6 @@ use sidekicks_contracts::agent::definition::binding::AgentBindingOverrides;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::agent::tree::AgentTreeMember;
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageContent, QueueItemDeliveryFailureCause, QueueItemId};
 use sidekicks_contracts::run::queued::{
@@ -33,7 +32,6 @@ use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::run_control::InterruptRunRequest;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_session::directory::provider_port::SessionProviderOpening;
-use sidekicks_session::driver_resolution::resolve_admitted_account;
 use sidekicks_session::queue_store::{
     NewQueueItem, QueueItemBody, QueueItemOutcome, QueueItemRecord, QueueMessageBody,
     RecordedQueueItemState,
@@ -53,7 +51,7 @@ use sidekicks_workflow::engine::ports::{
     AdmissionOutcome, AgentStepOutcome, AgentStepRefusal, AgentStepRequest, AgentStepRun,
     AgentStepRunner, AgentStepStart, PortError, WorkflowNodeKey, step_timeout_error,
 };
-use tokio::sync::{OnceCell, watch};
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -105,12 +103,11 @@ pub(super) struct WorkflowTurn {
     session_id: SessionId,
     run_id: RunId,
     agent: AgentSubscribeEntry,
-    account: ProviderAccountId,
     opening: WorkflowAgentOpening,
     message: QueueItemRecord,
     node_key: WorkflowNodeKey,
     signals: WorkflowSignals,
-    prepared: OnceCell<Arc<SessionProviderOpening>>,
+    prepared: Mutex<Option<Arc<SessionProviderOpening>>>,
     // Serialize only redeliveries of the very same native request.
     calls: KeyedLock<ClientUuid>,
 }
@@ -158,12 +155,9 @@ impl RunQueue {
             };
             let binding = &agent.binding;
             let driver = deps.providers.lookup(&binding.provider_name)?;
-            let account = resolve_admitted_account(
-                &deps.provider_accounts,
-                &binding.provider_name,
-                binding.provider_account_id.clone(),
-            )
-            .await?;
+            let account = admission
+                .agent_account(session_id, agent.agent_id, binding)
+                .await?;
             let run_id = RunId::try_from(mint_uuid_v7())?;
             let message_id = QueueItemId::try_from(mint_uuid_v7())?;
             let mut opening = WorkflowAgentOpening {
@@ -208,7 +202,7 @@ impl RunQueue {
                     workflow: Some(opening.clone()),
                     effective_run_config: admission.lead_run_config(session_id).await?,
                     admitted_model_family: None,
-                    admitted_provider_account_id: account.clone(),
+                    admitted_provider_account_id: account,
                 }));
             let item = NewQueueItem {
                 id: message_id,
@@ -243,14 +237,13 @@ impl RunQueue {
                 session_id,
                 run_id,
                 agent,
-                account,
                 opening,
                 message,
                 node_key: request.node_key,
                 parent,
                 scope,
                 signals: WorkflowSignals::default(),
-                prepared: OnceCell::new_with(Some(Arc::new(prepared))),
+                prepared: Mutex::new(Some(Arc::new(prepared))),
                 calls: KeyedLock::new(),
             };
             Ok::<_, PortError>((send, attach))
@@ -529,9 +522,9 @@ impl WorkflowTurn {
         let peak = if let Some(place) = place
             && let Some(process_id) = self.driver.agent_process_id(self.agent.agent_id)
         {
-            let workspace = self
-                .prepared
-                .get()
+            let prepared = lock(&self.prepared).clone();
+            let workspace = prepared
+                .as_ref()
                 .and_then(|opening| opening.workspace.as_deref());
             if let Some(sidekicks_contracts::place::Place::Wsl(guest)) =
                 workspace.and_then(|workspace| workspace.place.as_ref())
@@ -576,12 +569,17 @@ impl AgentRun {
     async fn enqueue(&self, is_continue: bool) -> Result<(), PortError> {
         let turn = &self.turn;
         let admission = &turn.admission;
+        let account = admission
+            .agent_account(turn.session_id, turn.agent.agent_id, &turn.agent.binding)
+            .await?;
+        let prepared = turn.prepare_on(account.clone()).await?;
         let starts_process = turn
             .driver
             .starts_agent_process(
                 turn.agent.agent_id,
-                turn.account.clone(),
-                turn.prepared.get().map(|opening| &opening.create_params),
+                account,
+                Some(&prepared.create_params),
+                prepared.workspace.as_deref(),
             )
             .await;
         let work = provider_work(
@@ -727,10 +725,8 @@ impl AgentStepRun for AgentRun {
         Box::pin(async move {
             self.turn.signals.wait_started().await?;
             Ok(AgentStepStart {
-                permission_level: self
-                    .turn
-                    .prepared
-                    .get()
+                permission_level: lock(&self.turn.prepared)
+                    .as_ref()
                     .map_or(self.turn.opening.permission_level, |prepared| {
                         prepared_level(prepared)
                     }),

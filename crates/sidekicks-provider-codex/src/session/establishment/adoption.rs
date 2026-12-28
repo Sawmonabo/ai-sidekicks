@@ -133,17 +133,18 @@ impl CodexSessionEstablishment {
             .compose_thread_settings(compose_resume_settings_request(params))
             .await?;
         let execution_posture = require_execution_posture(params.execution_posture.as_ref())?;
-        let service = Arc::clone(
-            started.insert(
-                self.start_service(&params.provider_account_id, home, composed.guest)
-                    .await?,
-            ),
-        );
+        let account = &params.provider_account_id;
+        let service = self.start_service(account, home, composed.guest).await?;
+        *started = Some(Arc::clone(&service));
         let session_id = params.session_id;
         let enrollment = self.dependencies.services.enroll(&service, session_id)?;
-        // A dormant binding never changes the payer of a shared service.
+        // A resting agent's switch can land before its workflow opens the original checkout.
+        if self.dependencies.agent.is_some() {
+            let switching = &service.dependencies().switching;
+            switching.carry_for_adoption(&service, account).await?;
+        }
         let connection = service.connection()?;
-        let call = CodexCall::new(&service, &params.provider_account_id, &connection)?;
+        let call = CodexCall::new(&service, account, &connection)?;
         self.prepare_launch(&mut composed.thread_settings, session_id, call)
             .await?;
         let loaded = read_codex_loaded_threads(&connection, Some(&service)).await?;
@@ -176,7 +177,7 @@ impl CodexSessionEstablishment {
             &mut composed.thread_settings,
             &service,
             session_id,
-            &params.provider_account_id,
+            account,
             daemon_tool_servers.as_ref(),
         )
         .await?;
@@ -188,7 +189,7 @@ impl CodexSessionEstablishment {
             inbound,
             thread_id: thread_id.clone(),
             binding_id: Some(params.binding_id.clone()),
-            provider_account_id: params.provider_account_id.clone(),
+            provider_account_id: account.clone(),
             turn_boundaries: Vec::new(),
             thread_settings: composed.thread_settings,
             execution_posture,

@@ -185,12 +185,21 @@ impl ProviderSwitches {
         to: &AgentProviderBinding,
         landing: &SwitchLanding,
     ) -> Result<(), ProviderSwitchError> {
-        if self.read_row(row.agent_id).await?.binding != row.binding
-            || self.switch_landing(row, to).await? != *landing
-        {
+        if self.current_landing(row, to).await? != *landing {
             return Err(PermissionCheck::expired().into());
         }
         Ok(())
+    }
+
+    async fn current_landing(
+        &self,
+        row: &AgentRow,
+        to: &AgentProviderBinding,
+    ) -> Result<SwitchLanding, ProviderSwitchError> {
+        if self.read_row(row.agent_id).await?.binding != row.binding {
+            return Err(PermissionCheck::expired().into());
+        }
+        self.switch_landing(row, to).await
     }
 
     /// Hold the payer through the write. On a first opening the pin or the current
@@ -245,7 +254,7 @@ impl ProviderSwitches {
             admitted.lead.binding.provider_name == to.provider_name
                 && admitted.lead.binding.provider_account_id == to.provider_account_id
         });
-        let landing = match self.switch_landing(&row, &to).await {
+        let mut landing = match self.switch_landing(&row, &to).await {
             Ok(landing) => landing,
             Err(ProviderSwitchError::Driver(error)) => {
                 let Some((reason, account_state)) = failure_of(&error, target) else {
@@ -260,14 +269,30 @@ impl ProviderSwitches {
             }
             Err(error) => return Err(error),
         };
-        // Only a first opening uses the admitted account. A failed account switch
-        // can leave an existing conversation on its original payer.
-        if landing.leg.is_none() && admitted.is_some_and(|start| start.account != landing.payer) {
+        // Only a pin fixes the payer before a conversation opens.
+        if landing.leg.is_none()
+            && to.provider_account_id.is_some()
+            && admitted.is_some_and(|start| start.account != landing.payer)
+        {
             return Err(PermissionCheck::expired().into());
         }
         let toggle = pending.effort_toggle.as_ref();
-        let answer = self.check_landing(&row, target, &landing, toggle).await;
-        self.verify_landing(&row, &to, &landing).await?;
+        let answer = loop {
+            let answer = self.check_landing(&row, target, &landing, toggle).await;
+            let current = self.current_landing(&row, &to).await?;
+            if current == landing {
+                break answer;
+            }
+            // A payer change invalidates the catalog result, including a refusal.
+            // Keep the pending selection only for the same unpinned conversation.
+            if to.provider_account_id.is_some()
+                || landing.leg != current.leg
+                || landing.conversation != current.conversation
+            {
+                return Err(PermissionCheck::expired().into());
+            }
+            landing = current;
+        };
         if let Some(selection) = toggle
             && (selection.source_model_id != row.binding.model_id
                 || self.read_mode(row.session_id).await? != selection.mode)

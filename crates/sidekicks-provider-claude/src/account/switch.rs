@@ -12,7 +12,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::account::{
-    FirstRequestAfterMove, SessionAccountMove, SessionMoveReport, SessionToMove,
+    FirstRequestAfterMove, MoveTarget, SessionAccountMove, SessionMoveReport, SessionToMove,
     SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -39,7 +39,7 @@ enum ClaudeMoveAsked {
 struct ClaudeMoveWaiting {
     establishment: Arc<ClaudeSessionEstablishment>,
     bindings: Arc<dyn RuntimeBindingWriter>,
-    session_id: SessionId,
+    target: MoveTarget,
     heard: oneshot::Receiver<ClaudeFirstRequest>,
     landing: oneshot::Receiver<Result<ClaudeAccountLanding, DriverError>>,
 }
@@ -68,7 +68,7 @@ pub(super) async fn move_claude_sessions(
     let moves = sessions
         .into_iter()
         .map(|session| {
-            let session_id = session.session_id;
+            let target = session.target;
             let to = to.clone();
             let report = Arc::clone(&report);
             let (held, wait) = oneshot::channel();
@@ -78,14 +78,14 @@ pub(super) async fn move_claude_sessions(
                     Ok(ClaudeMoveAsked::Waiting(waiting, recorded)) => {
                         // A newer switch may now replace this request while the turn runs.
                         drop(held);
-                        let landing = waiting.land().await.map_err(|error| (session_id, error));
+                        let landing = waiting.land().await.map_err(|error| (target, error));
                         report(landing).await;
                         drop(recorded);
                     }
                     // A cold binding has no relaunch reservation. Keep the provider writer
                     // until the daemon has seen its move.
                     Ok(ClaudeMoveAsked::Landed(moved)) => report(Ok(moved)).await,
-                    Err(error) => report(Err((session_id, error))).await,
+                    Err(error) => report(Err((target, error))).await,
                 }
             }
         })
@@ -103,21 +103,39 @@ async fn ask_claude_move(
     to: ProviderAccountId,
     session: SessionToMove,
 ) -> Result<ClaudeMoveAsked, DriverError> {
-    let establishment = legs
-        .sessions
-        .get()
-        .and_then(Weak::upgrade)
-        .ok_or_else(|| DriverError::Internal("the Claude Code driver has stopped".into()))?;
+    let target = session.target;
+    let session_id = target.session_id;
+    let stopped = || DriverError::Internal("the Claude Code driver has stopped".into());
+    let establishment = if let Some(agent) = target.independent_agent {
+        let agents = legs.agents.upgrade().ok_or_else(stopped)?;
+        // An open bridge can outlive the run that supplied its last binding.
+        let Some((owner, parts)) = agents.live(agent) else {
+            return move_resting(legs, &session, to).await;
+        };
+        if owner != session_id
+            || agents
+                .running(session.run_id)
+                .is_some_and(|running| !Arc::ptr_eq(&running, &parts))
+        {
+            return Err(session_process_unavailable(session_id).into());
+        }
+        Arc::clone(&parts.establishment)
+    } else {
+        legs.sessions
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(stopped)?
+    };
     let restarts = &establishment.task_services.restarts;
     loop {
-        match restarts.standing(session.session_id) {
+        match restarts.standing(session_id) {
             ClaudeSessionStanding::Live(_) => break,
             // Its restart composes its start from the moved account, as does its next open. The
             // binding moves first, so a failure leaves the restart on its original payer.
             ClaudeSessionStanding::Held { ended, .. } => {
                 restarts.check_stored_move(&session).await?;
                 if !matches!(
-                    restarts.standing(session.session_id),
+                    restarts.standing(session_id),
                     ClaudeSessionStanding::Held { ended: ref now, .. }
                         if Arc::ptr_eq(now, &ended)
                 ) {
@@ -130,7 +148,7 @@ async fn ask_claude_move(
                 .await?;
                 if is_moved {
                     return Ok(ClaudeMoveAsked::Landed(SessionAccountMove::unobserved(
-                        session.session_id,
+                        target,
                         to,
                         Some(previous),
                     )));
@@ -141,22 +159,14 @@ async fn ask_claude_move(
             }
             ClaudeSessionStanding::Down => {
                 restarts.check_stored_move(&session).await?;
-                if !matches!(
-                    restarts.standing(session.session_id),
-                    ClaudeSessionStanding::Down
-                ) {
+                if !matches!(restarts.standing(session_id), ClaudeSessionStanding::Down) {
                     continue;
                 }
-                let previous = move_binding(&*legs.bindings, &session, &to).await?;
-                return Ok(ClaudeMoveAsked::Landed(SessionAccountMove::unobserved(
-                    session.session_id,
-                    to,
-                    previous,
-                )));
+                return move_resting(legs, &session, to).await;
             }
         }
     }
-    // The lead's binding moves just before the new process starts, after every frame of the turn
+    // The binding moves just before the new process starts, after every frame of the turn
     // the relaunch waited for, so each reading of that turn stays on the account it ran on.
     let leg = ClaudeLegBinding {
         bindings: Arc::clone(&legs.bindings),
@@ -166,7 +176,7 @@ async fn ask_claude_move(
     let (recorded, wait) = oneshot::channel();
     let landing = restarts
         .ask_account_move(
-            session.session_id,
+            session_id,
             to,
             leg,
             ClaudeAccountMoveAsker::Person(watch),
@@ -177,7 +187,7 @@ async fn ask_claude_move(
         ClaudeMoveWaiting {
             bindings: Arc::clone(&legs.bindings),
             establishment,
-            session_id: session.session_id,
+            target,
             heard,
             landing,
         },
@@ -189,14 +199,15 @@ impl ClaudeMoveWaiting {
     // Answers once the relaunch landed, with how the session's first request goes after; a move a
     // newer one replaced answers where the session landed, its first request that move's.
     async fn land(self) -> Result<SessionAccountMove, DriverError> {
-        let session_id = self.session_id;
+        let target = self.target;
+        let session_id = target.session_id;
         let landing = self
             .landing
             .await
             .unwrap_or_else(|_dropped| Err(session_process_unavailable(session_id).into()))?;
         if landing.is_replaced {
             return Ok(SessionAccountMove::replaced(
-                session_id,
+                target,
                 landing.provider_account_id,
             ));
         }
@@ -218,7 +229,7 @@ impl ClaudeMoveWaiting {
             }
         });
         Ok(SessionAccountMove::landed(
-            session_id,
+            target,
             landing.provider_account_id,
             Some(landing.previous),
             async move {
@@ -267,8 +278,20 @@ impl ClaudeHandBack {
     }
 }
 
-// The binding the session's lead runs on, moved onto `provider_account_id`'s account at once, for
-// a session with no process whose frames it could move among.
+// With no process, the next opening will read the new payer and the original home.
+async fn move_resting(
+    legs: &ClaudeAccountLegs,
+    session: &SessionToMove,
+    to: ProviderAccountId,
+) -> Result<ClaudeMoveAsked, DriverError> {
+    let previous = move_binding(&*legs.bindings, session, &to).await?;
+    Ok(ClaudeMoveAsked::Landed(SessionAccountMove::unobserved(
+        session.target,
+        to,
+        previous,
+    )))
+}
+
 async fn move_binding(
     bindings: &dyn RuntimeBindingWriter,
     session: &SessionToMove,

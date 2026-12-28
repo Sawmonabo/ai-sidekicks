@@ -40,7 +40,10 @@ impl HoldingSwitchLegs {
         accepted
             .send(())
             .expect("the daemon waits for the moves to be held");
-        let named: HashSet<SessionId> = sessions.iter().map(|session| session.session_id).collect();
+        let named: HashSet<SessionId> = sessions
+            .iter()
+            .map(|session| session.target.session_id)
+            .collect();
         let held = lock(&self.held).take();
         if let Some(first) = held {
             first

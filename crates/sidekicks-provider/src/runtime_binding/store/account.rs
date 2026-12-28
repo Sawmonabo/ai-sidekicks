@@ -5,7 +5,9 @@ use std::borrow::Cow;
 use rusqlite::types::Value;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::events::session::ownership::writable_statement;
 
 use super::{
     PROVIDER_ACCOUNT_MEMBER, RuntimeBindingStore, RuntimeBindingStoreError, set_spawn_config_member,
@@ -54,9 +56,11 @@ impl RuntimeBindingMove {
 
 impl RuntimeBindingStore {
     /// Move all explicit bindings and their riders, returning the first binding's prior payer.
-    /// An unrelated payer during hand-back, missing binding or failed write leaves all rows intact.
+    /// Session-backed writers check local ownership in this transaction, including unnamed
+    /// moves on a shared service. A refusal or a missing binding leaves all rows intact.
     pub async fn move_account(
         &self,
+        session: Option<SessionId>,
         bindings: &RuntimeBindingMove,
         riders: &[RuntimeBindingId],
         provider_account_id: &ProviderAccountId,
@@ -84,6 +88,9 @@ impl RuntimeBindingStore {
             );
             update.expected_row_count = Some(1);
             statements.push(update);
+        }
+        if let Some(session) = session {
+            statements.push(writable_statement(session));
         }
         let results = match self.writer.write(statements).await {
             Ok(results) => results,

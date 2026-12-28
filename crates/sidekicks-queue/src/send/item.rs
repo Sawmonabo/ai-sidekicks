@@ -3,13 +3,26 @@
 use sidekicks_contracts::orchestration::OrchestrationRunConfig;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::queue::{PlanMessageKind, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_session::create::hand_off::read_hand_off_by_session;
+use sidekicks_session::queue_store::plan_message::require_seed_destination;
 use sidekicks_session::queue_store::{NewQueueItem, QueueItemBody, QueueMessageBody};
+use sidekicks_store::database::connection::read_pool::ReadLength;
 
-use super::{QueueSendItem, QueueSendMessage};
+use super::{QueueSendItem, QueueSendMessage, QueueSends};
+use crate::admission::start::WorkTarget;
+use crate::error::QueueError;
+
+/// The destination selected before queue admission.
+pub(crate) enum SendDestination {
+    /// A send prepared outside the queue hold.
+    Prepared(Box<WorkTarget>),
+    /// The parent or peer whose address was checked under the queue hold.
+    Addressed(ProviderAccountId),
+}
 
 impl QueueSendItem {
     /// Keep the originating device on every send or retry by the person.
@@ -35,29 +48,52 @@ pub(super) fn message_extras(body: &QueueMessageBody) -> Vec<&'static str> {
     .collect()
 }
 
-/// The account and limits used to admit the run this item opens.
-pub(super) fn admitted_with(
-    item: &QueueSendItem,
-) -> (&ProviderAccountId, &Option<OrchestrationRunConfig>) {
-    match item {
-        QueueSendItem::Message { message, .. } => {
-            (&message.provider_account_id, &message.run_config)
-        }
-        QueueSendItem::Review {
-            provider_account_id,
-            run_config,
-            ..
-        }
-        | QueueSendItem::Compaction {
-            provider_account_id,
-            run_config,
-            ..
-        }
-        | QueueSendItem::PlanMessage {
-            provider_account_id,
-            run_config,
-            ..
-        } => (provider_account_id, run_config),
+impl QueueSends {
+    /// Recheck the prepared route at the write, keeping the limits selected before the wait.
+    pub(super) async fn admitted_with<'item>(
+        &self,
+        session_id: SessionId,
+        item: &'item QueueSendItem,
+    ) -> Result<(ProviderAccountId, &'item Option<OrchestrationRunConfig>), QueueError> {
+        let (destination, run_config) = match item {
+            QueueSendItem::Message { message, .. } => (&message.destination, &message.run_config),
+            QueueSendItem::Review {
+                destination,
+                run_config,
+                ..
+            }
+            | QueueSendItem::Compaction {
+                destination,
+                run_config,
+                ..
+            }
+            | QueueSendItem::PlanMessage {
+                destination,
+                run_config,
+                ..
+            } => (destination, run_config),
+        };
+        let provider_account_id = match destination {
+            SendDestination::Addressed(account) => account.clone(),
+            SendDestination::Prepared(expected) => {
+                let current = self.deps.admission.work_target(session_id).await?;
+                expected.require_destination(&current)?;
+                if let QueueSendItem::PlanMessage { plan_message, .. } = item
+                    && plan_message.kind == PlanMessageKind::Seed
+                {
+                    let hand_off = self
+                        .deps
+                        .pool
+                        .read(ReadLength::Short, move |reader| {
+                            Ok::<_, QueueError>(read_hand_off_by_session(reader, session_id)?)
+                        })
+                        .await?;
+                    require_seed_destination(hand_off.as_ref(), plan_message, &current.provider)?;
+                }
+                current.launch.provider_account_id
+            }
+        };
+        Ok((provider_account_id, run_config))
     }
 }
 

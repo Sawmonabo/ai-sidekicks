@@ -93,14 +93,8 @@ impl ClaudeProjectServers {
             .parts
             .get()
             .map_or_default(|parts| parts.slots().live_sessions());
-        for id in self.agents.bound_runs() {
-            if let Some(parts) = self.agents.running(id) {
-                for live in parts.slots().live_sessions() {
-                    if !sessions.iter().any(|known| Arc::ptr_eq(known, &live)) {
-                        sessions.push(live);
-                    }
-                }
-            }
+        for parts in self.agents.all_parts() {
+            sessions.extend(parts.slots().live_sessions());
         }
         sessions
     }

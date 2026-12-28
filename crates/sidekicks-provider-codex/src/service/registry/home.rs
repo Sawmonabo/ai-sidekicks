@@ -4,10 +4,13 @@ use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{PathRules, create_missing_private_folders, create_private_run_folder};
 use sidekicks_provider::account::read_folder::ReadFolderSelection;
 use sidekicks_provider::driver::ProviderAccountFolders;
+use sidekicks_provider::driver::agent_run::AgentWorkspace;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::{ServiceWake, SessionLaunch};
 use sidekicks_provider::wsl::GuestHome;
@@ -30,20 +33,8 @@ impl CodexServiceRegistry {
         &self,
         launch: &SessionLaunch,
         loaded: Option<Arc<CodexService>>,
-    ) -> Result<
-        (
-            Option<Arc<CodexService>>,
-            Option<sidekicks_contracts::place::WslPlace>,
-        ),
-        DriverError,
-    > {
-        let deps = &self.dependencies;
-        let place = sidekicks_provider::wsl::session_distribution(
-            &deps.spawner,
-            &deps.pool,
-            launch.session_id,
-        )
-        .await?;
+    ) -> Result<(Option<Arc<CodexService>>, Option<WslPlace>), DriverError> {
+        let place = self.conversation_place(launch.session_id, None).await?;
         if loaded.is_some() {
             return Ok((loaded, place));
         }
@@ -51,25 +42,54 @@ impl CodexServiceRegistry {
             launch.account_pin,
             launch.runtime_metadata.as_ref(),
         )?;
-        let service = self
-            .lock()
+        let service = self.registered_service(&launch.provider_account_id, home, place.as_ref());
+        Ok((service, place))
+    }
+
+    /// A workflow may have its own checkout. Otherwise read the session's place without
+    /// starting a distribution. Fails if that session cannot be read.
+    pub(crate) fn conversation_place<'a>(
+        &'a self,
+        session: SessionId,
+        workspace: Option<&AgentWorkspace>,
+    ) -> impl Future<Output = Result<Option<WslPlace>, DriverError>> + use<'a> {
+        // Retain only the checkout's location, leaving environment rows with the opening.
+        let checkout = workspace.map(|workspace| workspace.place.clone());
+        async move {
+            if let Some(place) = checkout {
+                return Ok(match place {
+                    Some(Place::Wsl(place)) => Some(place),
+                    Some(Place::Windows(_)) | None => None,
+                });
+            }
+            let deps = &self.dependencies;
+            sidekicks_provider::wsl::session_distribution(&deps.spawner, &deps.pool, session).await
+        }
+    }
+
+    /// Find the supervisor for this conversation without preparing a home or starting it.
+    pub(crate) fn registered_service(
+        &self,
+        account: &ProviderAccountId,
+        home: CodexConversationHome,
+        place: Option<&WslPlace>,
+    ) -> Option<Arc<CodexService>> {
+        self.lock()
             .by_home
             .values()
             .find(|service| {
                 let guest = service.dependencies().guest.as_ref();
-                guest.map(|guest| &guest.place) == place.as_ref()
+                guest.map(|guest| &guest.place) == place
                     && match home {
                         CodexConversationHome::Switching => {
                             service.home().kind == CodexHomeKind::Switching
                         }
                         CodexConversationHome::Account => {
-                            service.home().provider_account_id()
-                                == Some(&launch.provider_account_id)
+                            service.home().provider_account_id() == Some(account)
                         }
                     }
             })
-            .cloned();
-        Ok((service, place))
+            .cloned()
     }
 
     /// Only an unavailable service needs an executable. A running one must

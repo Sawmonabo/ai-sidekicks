@@ -350,21 +350,20 @@ impl QueueAdmission {
         }
     }
 
-    /// Read the lead, opening settings and admitted account before settling a pending move.
+    /// Use the latest payer for the queued lead, even when admission predates a switch.
     pub(super) async fn settle_before_run(
         &self,
         session_id: SessionId,
         run_id: RunId,
     ) -> Result<(SettledRunBinding, LeadOpening), QueueError> {
-        let (agent, account, opening) = self
+        let (agent, opening) = self
             .deps
             .pool
             .read(ReadLength::Short, move |reader| {
                 let runs = RunAgentReader::new(reader);
                 let agent = runs.read_agent_binding(&session_id, &run_id)?;
-                let account = runs.read_admitted_account(&session_id, &run_id)?;
                 let opening = runs.read_lead_opening(&agent)?;
-                Ok::<_, QueueError>((agent, account, opening))
+                Ok::<_, QueueError>((agent, opening))
             })
             .await?;
         let target = RunTarget {
@@ -373,7 +372,7 @@ impl QueueAdmission {
                 agent_id: agent.agent_id,
                 binding: agent.binding,
             },
-            account,
+            account: self.work_payer(session_id).await?,
         };
         let binding = if let Some(pending) = agent.pending_switch {
             Arc::clone(self.switches.require_port()?)

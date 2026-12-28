@@ -123,7 +123,6 @@ impl RunEngine {
                     if runtime.provider_name != *provider
                         || runtime.resume_handle.as_ref() != Some(&approval.root)
                         || runtime.spawn_config.provider_account_id != approval.account
-                        || agents.read_admitted_account(&session, &id)? != approval.account
                     {
                         return Err(unavailable());
                     }

@@ -61,7 +61,7 @@ use crate::error::QueueError;
 use crate::read;
 use crate::recorder::{SendRoute, session_agent_queued};
 use crate::refusals::queue_item_not_found;
-use crate::send::{QueueSendItem, QueueSendMessage, SendTarget};
+use crate::send::{QueueSendItem, QueueSendMessage, SendDestination, SendTarget};
 
 mod message;
 mod start;
@@ -215,7 +215,7 @@ impl RunQueue {
                     let message = QueueSendMessage {
                         item_id: QueueItemId::try_from(mint_uuid_v7())
                             .expect("a minted UUID is a queue item id"),
-                        provider_account_id,
+                        destination: SendDestination::Addressed(provider_account_id),
                         run_config: self.admission.lead_run_config(session_id).await?,
                         body,
                         client_idempotency_key: key,
@@ -489,8 +489,9 @@ impl RunQueue {
         if let Some(expected) = discussion.as_deref() {
             self.check_discussion(expected).await?;
             if let Ok((_, dispatch)) = &prepared
-                && (!matches!(&expected.participant, Participant::Direct(payer) if payer == &dispatch.account)
-                    || expected.agent.binding.provider_name != dispatch.agent.binding.provider_name)
+                && (!matches!(expected.participant, Participant::Direct)
+                    || expected.agent.agent_id != dispatch.agent.agent_id
+                    || expected.agent.binding != dispatch.agent.binding)
             {
                 return Err(QueueError::Canceled);
             }
@@ -702,12 +703,6 @@ impl RunQueue {
         followup: Option<&ChildFollowup>,
     ) -> Result<(RunId, Dispatch), QueueError> {
         let previous = followup.map(|request| request.previous);
-        let payer = followup
-            .and_then(|request| request.discussion.as_ref())
-            .and_then(|target| match &target.participant {
-                Participant::Direct(account) => Some(account.clone()),
-                _ => None,
-            });
         let (parent, ancestry, agent) = self
             .pool
             .read(ReadLength::Short, move |reader| {
@@ -793,7 +788,7 @@ impl RunQueue {
             .await?;
         let dispatch = self
             .admission
-            .prepare_dispatch(session_id, agent, payer, task, cancel, narrow)
+            .prepare_dispatch(session_id, agent, None, task, cancel, narrow)
             .await?;
         Ok((parent, dispatch))
     }

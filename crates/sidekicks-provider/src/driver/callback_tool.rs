@@ -99,8 +99,8 @@ pub struct BridgeOpening {
     pub request_digest: Option<Sha256Hex>,
     /// The fully resolved independent run, before applying the caller's tool limits.
     pub resolved: AgentSubscribeEntry,
-    /// The sign-in that would pay for this choice.
-    pub payer: RegisteredAccount,
+    /// An explicit account choice also fixes its credentials through the permission wait.
+    pub pinned_payer: Option<RegisteredAccount>,
     /// The session's working folder and placement at selection.
     pub folder: SessionWorkingFolder,
 }

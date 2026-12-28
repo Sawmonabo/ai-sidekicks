@@ -19,6 +19,7 @@ use sidekicks_provider::driver::error_causes::{failed_resume_error, session_proc
 use sidekicks_provider::driver::session_control::DriverResumeResult;
 use sidekicks_provider::driver::session_messages::{WriterRead, require_desktop_writer};
 use sidekicks_provider::port::run_host::RunHost;
+use sidekicks_provider::runtime_binding::store::RuntimeBindingMove;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
@@ -95,9 +96,7 @@ pub(crate) struct ClaudeAccountLanding {
     pub(crate) is_replaced: bool,
 }
 
-/// The binding a session's lead runs on, which a relaunch onto another account moves once the old
-/// process has ended and before the new one starts, so nothing the old process charged lands on the
-/// new account and the binding the relaunch records carries the account its process starts on.
+/// The binding to move after the old process drains and before the next process starts.
 pub(crate) struct ClaudeLegBinding {
     /// Where the move is written.
     pub(crate) bindings: Arc<dyn RuntimeBindingWriter>,
@@ -106,22 +105,30 @@ pub(crate) struct ClaudeLegBinding {
 }
 
 impl ClaudeLegBinding {
-    // Another account or build may have relaunched the session after the person picked it.
-    // A settings restart also mints a launch id, but keeps the prior stored binding.
-    async fn follow_relaunch(
-        &mut self,
+    // A person's request can follow a maintenance relaunch. An agent can also adopt a
+    // new run's binding before the provider refuses its first request on the new account.
+    async fn bindings_to_move(
+        &self,
         engine: &dyn RunHost,
         live: &LiveClaudeSession,
-    ) -> Result<(), DriverError> {
-        if live
-            .resumed_binding_id
+        asker: &ClaudeAccountMoveAsker,
+    ) -> Result<RuntimeBindingMove, DriverError> {
+        let agent = live
+            .spawn_bound_legs
+            .agent
             .as_ref()
-            .is_none_or(|launch| launch == &self.binding_id)
-        {
-            return Ok(());
+            .map(|agent| agent.agent_id);
+        let restore_agent = agent.is_some() && matches!(asker, ClaudeAccountMoveAsker::HandBack(_));
+        let relaunched = matches!(asker, ClaudeAccountMoveAsker::Person(_))
+            && live
+                .resumed_binding_id
+                .as_ref()
+                .is_some_and(|launch| launch != &self.binding_id);
+        if !restore_agent && !relaunched {
+            return Ok(self.binding_id.clone().into());
         }
         let current = engine
-            .read_session_leg(live.session_id, crate::DESCRIPTOR.provider_id(), None)
+            .read_session_leg(live.session_id, crate::DESCRIPTOR.provider_id(), agent)
             .await
             .map_err(DriverError::Internal)?
             .filter(|leg| {
@@ -129,14 +136,22 @@ impl ClaudeLegBinding {
                     && leg.spawn_config.provider_account_id == live.admitted_provider_account_id()
             })
             .ok_or_else(|| session_process_unavailable(live.session_id))?;
-        self.binding_id = current.id;
-        Ok(())
+        let mut bindings = RuntimeBindingMove::from(current.id);
+        if restore_agent {
+            bindings.include(self.binding_id.clone());
+            bindings.required_payer = Some(live.admitted_provider_account_id());
+        }
+        Ok(bindings)
     }
 
     // Moves the binding onto `provider_account_id`'s account. Fails when nothing was recorded.
-    async fn move_to(&self, provider_account_id: ProviderAccountId) -> Result<(), DriverError> {
+    async fn move_to(
+        &self,
+        bindings: RuntimeBindingMove,
+        provider_account_id: ProviderAccountId,
+    ) -> Result<(), DriverError> {
         self.bindings
-            .move_account(self.binding_id.clone().into(), provider_account_id)
+            .move_account(bindings, provider_account_id)
             .await
             .map(drop)
             .map_err(DriverError::Internal)
@@ -324,12 +339,16 @@ impl ClaudeSessionRestarts {
         &self,
         session: &SessionToMove,
     ) -> Result<(), DriverError> {
-        let id = session.session_id;
+        let id = session.target.session_id;
         let missing = || session_process_unavailable(id);
         let establishment = self.establishment.upgrade().ok_or_else(missing)?;
         let leg = self
             .engine
-            .read_session_leg(id, crate::DESCRIPTOR.provider_id(), None)
+            .read_session_leg(
+                id,
+                crate::DESCRIPTOR.provider_id(),
+                session.target.independent_agent,
+            )
             .await
             .map_err(DriverError::Internal)?
             .filter(|leg| leg.id == session.binding_id)
@@ -542,25 +561,27 @@ impl ClaudeSessionRestarts {
         close: ClaudeSlotClose,
         relaunching: &ClaudeRelaunchMark<'_>,
         provider_account_id: ProviderAccountId,
-        mut leg: ClaudeLegBinding,
+        leg: ClaudeLegBinding,
         asker: ClaudeAccountMoveAsker,
     ) -> Result<ClaudeAccountLanding, DriverError> {
         let live = Arc::clone(close.session());
         let session_id = live.session_id;
         let previous = live.admitted_provider_account_id();
+        // Only the session directory opens a new binding. Agent runs keep their own
+        // binding and use a fresh launch id to distinguish successive refusal watches.
+        let is_recorded = live.spawn_bound_legs.agent.is_none();
         let mut relaunch = self.retire_for_relaunch(close, &live).await;
         // The relaunch resumes on the build installed now, so a build move that waited lands here.
         let pending_build = lock(&self.table).pending_build_moves.remove(&session_id);
-        // Resolve the person's target after the old process drains. Driver requests already
-        // resolved their exact binding at dispatch. On a failed read resume on the old payer.
+        // After the process drains, resolve its binding. On a failed read keep the old payer.
         let moved = async {
-            if matches!(asker, ClaudeAccountMoveAsker::Person(_)) {
-                leg.follow_relaunch(&*self.engine, &live).await?;
-            }
-            leg.move_to(provider_account_id.clone()).await
+            let bindings = leg.bindings_to_move(&*self.engine, &live, &asker).await?;
+            leg.move_to(bindings.clone(), provider_account_id.clone())
+                .await?;
+            Ok::<_, DriverError>(bindings)
         }
         .await;
-        if moved.is_ok() {
+        if let Ok(bindings) = &moved {
             live.account.move_to(provider_account_id.clone());
             if let Some(relaunch) = relaunch.as_mut() {
                 relaunch.provider_account_id = provider_account_id.clone();
@@ -569,7 +590,11 @@ impl ClaudeSessionRestarts {
                         Some(ClaudeAccountWatch {
                             owner: relaunch.binding_id.clone(),
                             launch: relaunch.binding_id.clone(),
-                            binding_id: relaunch.binding_id.clone(),
+                            binding_id: if is_recorded {
+                                relaunch.binding_id.clone()
+                            } else {
+                                bindings.binding_id.clone()
+                            },
                             account: provider_account_id.clone(),
                             answer: Some(answer),
                         })
@@ -578,7 +603,7 @@ impl ClaudeSessionRestarts {
             }
         }
         let resumed = self
-            .resume(relaunch, true, ClaudeResumedConversation::Kept)
+            .resume(relaunch, is_recorded, ClaudeResumedConversation::Kept)
             .await;
         let target = provider_account_id.clone();
         let (answer, relaunched) = match resumed {
@@ -611,12 +636,14 @@ impl ClaudeSessionRestarts {
         // Moved back before the session reads down, so a run waiting on it never composes on a
         // target that is gone.
         if !is_resumed
-            && moved.is_ok()
+            && let Ok(bindings) = &moved
             && self.is_account_gone(&target).await
             && !self.is_account_gone(&previous).await
         {
             live.account.move_to(previous.clone());
-            if let Err(error) = leg.move_to(previous).await {
+            let mut restore = bindings.clone();
+            restore.required_payer = Some(target);
+            if let Err(error) = leg.move_to(restore, previous).await {
                 tracing::warn!(
                     %session_id,
                     error = &error as &(dyn Error + 'static),
@@ -631,7 +658,7 @@ impl ClaudeSessionRestarts {
         let relaunched = moved.and(relaunched);
         let build_change =
             pending_build.and_then(|pending| pending.change.landed_on(&answer.as_ref()?.result));
-        if let Some(answer) = answer {
+        if is_recorded && let Some(answer) = answer {
             self.record_relaunch(session_id, answer).await?;
         }
         if let Some(change) = &build_change {

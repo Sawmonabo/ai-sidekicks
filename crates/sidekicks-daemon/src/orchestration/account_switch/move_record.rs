@@ -12,12 +12,12 @@ use sidekicks_provider::driver::contract::account::{
     SessionAccountMove, SessionAccountMoveOutcome,
 };
 use sidekicks_provider::port::session_account_move::SessionAccountMoveRecorder;
-use sidekicks_session::run::agent::read_session_lead;
+use sidekicks_session::run::agent::followers::read_move_binding;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
 use tokio::task::JoinHandle;
 
-use super::{AccountSwitch, LandingLead, SessionLeadsReadError, skip_unreadable};
+use super::{AccountSwitch, ConversationReadError, Landing, skip_unreadable};
 
 /// The record of each session a driver moved onto another account with no switch waiting on the
 /// move: it lands as a switch's lead lands, through the switch's own landing. It holds the switch
@@ -38,16 +38,17 @@ impl SessionAccountMoveRecord {
         }
     }
 
-    /// Reads `moved`'s session's lead, then records the move by `actor` or this machine's
+    /// Reads the agent that received `moved`, then records the move by `actor` or this machine's
     /// own device and returns the task watching its first request; `None`
     /// for a move a newer one replaced, which that one records, and, logged, where the switch is
-    /// gone, as while the daemon stops, the lead cannot be read or the log names no lead.
+    /// gone, as while the daemon stops, the agent cannot be read or the log names no agent.
     pub(crate) async fn land(
         &self,
         moved: SessionAccountMove,
         actor: Option<DeviceId>,
     ) -> Option<JoinHandle<()>> {
-        let session_id = moved.session_id;
+        let target = moved.target;
+        let session_id = target.session_id;
         let SessionAccountMoveOutcome::Landed {
             provider_account_id: to,
             previous_provider_account_id,
@@ -63,7 +64,7 @@ impl SessionAccountMoveRecord {
             );
             return None;
         };
-        // Capture the lead that received the report. The guarded append checks its identity
+        // Capture the agent that received the report. The guarded append checks its identity
         // again and uses the binding and payer current at the write.
         let damaged_from = Arc::clone(&switch.deps.read_damaged_from_sequence);
         let read = switch
@@ -71,15 +72,16 @@ impl SessionAccountMoveRecord {
             .reads
             .read(
                 ReadLength::Short,
-                move |reader| -> Result<_, SessionLeadsReadError> {
+                move |reader| -> Result<_, ConversationReadError> {
                     let read_bound = session_read_bound(&*damaged_from, &session_id, None);
-                    let Some(lead) = read_session_lead(reader, &session_id, read_bound)? else {
+                    let snapshot = reader.unchecked_transaction()?;
+                    let Some(current) = read_move_binding(&snapshot, target, read_bound)? else {
                         return Ok(None);
                     };
-                    Ok(Some(LandingLead {
+                    Ok(Some(Landing {
                         switch_id: mint_switch_id(),
-                        session_id,
-                        lead,
+                        target,
+                        lead: current.lead,
                     }))
                 },
             )
@@ -89,7 +91,7 @@ impl SessionAccountMoveRecord {
             Ok(None) => {
                 tracing::warn!(
                     %session_id,
-                    "a session moved onto another account names no lead, so nothing records it"
+                    "an account move names no readable agent, so nothing records it"
                 );
                 return None;
             }
@@ -104,7 +106,9 @@ impl SessionAccountMoveRecord {
             .await;
         let watch = switch.watch_first_request(lead, to, actor, first_request);
         Some(tokio::spawn(async move {
-            switch.reconcile_reviewed(session_id).await;
+            if target.independent_agent.is_none() {
+                switch.reconcile_reviewed(session_id).await;
+            }
             super::finish_landings(vec![watch]).await;
         }))
     }
