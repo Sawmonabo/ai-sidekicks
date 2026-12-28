@@ -7,16 +7,17 @@ import type { DeviceId } from "@ai-sidekicks/contracts/trust-statement";
 import { describe, expect, it, vi } from "vitest";
 
 import type { ClientHelperConnectAnswer, ClientHelperDaemonClient } from "./addon.js";
-import {
-  serveClientHelper,
-  type ClientHelperParentPort,
-  type ClientHelperWindowPort,
-} from "./helper.js";
+import { serveClientHelper } from "./helper.js";
 import { scriptedAddon } from "./helper.test-support.js";
 import type { ClientHelperRequest, ClientHelperWindowAnswer } from "#shared/daemon/port-message.js";
 import type { FilePathRef } from "#shared/preload-api.js";
 
-import type { ClientHelperToMainMessage, MainToClientHelperMessage } from "./messages.js";
+import type {
+  ClientHelperParentPort,
+  ClientHelperToMainMessage,
+  ClientHelperWindowPort,
+  MainToClientHelperMessage,
+} from "./messages.js";
 
 const WINDOW_ID = 3;
 

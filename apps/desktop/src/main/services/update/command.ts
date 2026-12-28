@@ -17,13 +17,19 @@ import { readOwnedPath } from "../../operating-system/ownership.js";
 import { OWNER_ONLY_FOLDER_MODE, writeOwnerOnlyFile } from "../owner-only-file.js";
 import type { AppUpdates } from "./updater.js";
 
-const REQUEST = z.strictObject({
-  action: z.enum(["inspect", "stage"]),
+const COMMAND_ACTIONS = ["inspect", "stage"] as const;
+type UpdateCommand = {
+  action: (typeof COMMAND_ACTIONS)[number];
+  id: string;
+  program: string;
+  version: string;
+};
+const REQUEST: z.ZodMiniType<UpdateCommand> = z.strictObject({
+  action: z.enum(COMMAND_ACTIONS),
   id: z.uuid(),
   program: z.string(),
   version: z.string(),
 });
-type UpdateCommand = z.infer<typeof REQUEST>;
 type OpenUpdates = () => Promise<AppUpdates>;
 const REPLY = "answer";
 const FAILED: AppUpdateReply = { kind: "failed" };

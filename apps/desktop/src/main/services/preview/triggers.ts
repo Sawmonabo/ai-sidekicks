@@ -98,7 +98,7 @@ export class MenuTriggers {
     ) {
       mark = this.#mark("keyboard", id);
     }
-    const pending = {
+    const pending: Dispatch = {
       mouse,
       button: button ?? (typeof input["key"] === "string" ? input["key"] : undefined),
       mark,

@@ -24,7 +24,6 @@ import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
 
 import type { FilePathRefOwner } from "#main/bridge/file-path/refs.js";
-import type { PreparedRestore } from "#main/operating-system/contract.js";
 import { DiagnosticRateLimit } from "#shared/app-diagnostic/rate-limit.js";
 import {
   REQUEST_UNSENDABLE_MESSAGE,
@@ -298,7 +297,7 @@ export class ClientHelperProcess implements MainDaemonClient {
 
   /** Only the helper that observed the absent listener can hold the service
    * through the exchange. Never tell a replacement helper to release its lock. */
-  public async withStoppedService(restore: PreparedRestore): Promise<void> {
+  public async withStoppedService(operation: () => void | Promise<void>): Promise<void> {
     const owner = this.#helper;
     if (!owner || this.#isDisposed) throw new Error(HELPER_ENDED_MESSAGE);
     const hold = (acquire: boolean) =>
@@ -310,7 +309,7 @@ export class ClientHelperProcess implements MainDaemonClient {
     await hold(true);
     try {
       if (this.#helper !== owner || this.#isDisposed) throw new Error(HELPER_ENDED_MESSAGE);
-      await restore();
+      await operation();
     } finally {
       if (this.#helper === owner && !this.#isDisposed) {
         try {

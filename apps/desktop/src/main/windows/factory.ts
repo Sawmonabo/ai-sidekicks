@@ -301,7 +301,14 @@ export function openHiddenWindow(options: HiddenWindowOptions): RendererWindow {
 
   const url = resolveRendererDocumentUrl();
   view.webContents.loadURL(url).catch((error: unknown) => {
-    reportLoadFailure(hiddenWindow, url, error, options.log, options.operatingSystem);
+    reportLoadFailure(
+      baseWindow,
+      view.webContents,
+      url,
+      error,
+      options.log,
+      options.operatingSystem,
+    );
   });
   return hiddenWindow;
 }

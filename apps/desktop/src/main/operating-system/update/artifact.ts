@@ -13,13 +13,26 @@ import { OWNER_ONLY_FOLDER_MODE } from "../../services/owner-only-file.js";
 import { offeredRelease, UnverifiedRelease } from "../../services/update/release.js";
 import { readOwnedPath } from "../ownership.js";
 
+interface Configuration {
+  provider: "github";
+  host?: "github.com" | undefined;
+  protocol?: "https" | undefined;
+  owner: string;
+  repo: string;
+  channel?: string | undefined;
+  tagNamePrefix?: string | undefined;
+  vPrefixedTagName?: boolean | undefined;
+  updaterCacheDirName: string;
+  publisherName?: string | string[] | undefined;
+}
+
 // The receipt detects a different installation. It never authorizes executable
 // bytes. On each side of the restart use the installed package's own feed.
 const MAX_METADATA_BYTES = 512 * 1024;
 const MAX_ARTIFACT_BYTES = 2 * 1024 ** 3;
 const segment = z.string().check(z.regex(/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/u));
 const publisher = z.string().check(z.minLength(1));
-const configSchema = z.object({
+const configSchema: z.ZodMiniType<Configuration> = z.object({
   provider: z.literal("github"),
   host: z.optional(z.literal("github.com")),
   protocol: z.optional(z.literal("https")),
@@ -157,7 +170,6 @@ export async function discardArtifact(copy: string): Promise<void> {
   await rmdir(root);
 }
 
-type Configuration = z.infer<typeof configSchema>;
 type Format = "exe" | "AppImage";
 
 async function channelText(url: URL): Promise<string> {

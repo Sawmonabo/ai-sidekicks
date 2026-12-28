@@ -2,7 +2,6 @@
 import type { PresenceHeartbeatSendRequest } from "@ai-sidekicks/contracts/presence";
 import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
 import { describeFailure } from "#shared/failure-message.js";
-import type { ClientHelperWindowAnswer } from "#shared/daemon/port-message.js";
 import {
   desktopHandshake,
   type ClientHelperAddon,
@@ -15,32 +14,13 @@ import { Targets } from "./targets.js";
 import type {
   ClientHelperHandshake,
   ClientHelperLinkState,
-  ClientHelperToMainMessage,
+  ClientHelperParentPort,
+  ClientHelperWindowPort,
   MainToClientHelperMessage,
 } from "./messages.js";
 import { PageRequests } from "./page-requests.js";
 import { answerServiceAsk } from "./service-asks.js";
 import { wireErrorOf } from "./wire-error.js";
-/** A window's port as the helper serves it: Electron's `MessagePortMain`. */
-export interface ClientHelperWindowPort {
-  on(event: "message", listener: (messageEvent: { data: unknown }) => void): unknown;
-  on(event: "close", listener: () => void): unknown;
-  postMessage(message: ClientHelperWindowAnswer): void;
-  start(): void;
-  close(): void;
-}
-
-/** The helper's port to main: Electron's `ParentPort` in the utility process. */
-export interface ClientHelperParentPort {
-  on(
-    event: "message",
-    listener: (messageEvent: {
-      data: MainToClientHelperMessage;
-      ports: readonly ClientHelperWindowPort[];
-    }) => void,
-  ): unknown;
-  postMessage(message: ClientHelperToMainMessage): void;
-}
 
 /** Serves main and every window main hands a port for, on one connection through `addon`. */
 export function serveClientHelper(

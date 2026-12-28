@@ -39,9 +39,10 @@ import type {
 import type { FilePathRef } from "#shared/preload-api.js";
 
 import type { ClientHelperDaemonClient } from "./addon.js";
-import type { ClientHelperParentPort, ClientHelperWindowPort } from "./helper.js";
 import type {
+  ClientHelperParentPort,
   ClientHelperToMainMessage,
+  ClientHelperWindowPort,
   MainToClientHelperMessage,
   PageSaveOffer,
 } from "./messages.js";

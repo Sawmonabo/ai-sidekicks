@@ -16,7 +16,7 @@ const groundSchema = z.string().check(z.regex(new RegExp(HEX_COLOR_PATTERN)));
 const { grounds: _grounds, ...defaultChoice } = DEFAULT_APPEARANCE_RECORD;
 
 /** Check the complete shape using defaults for omitted fields, but forward only explicit edits. */
-export const appearanceChoiceSchema = z.custom<AppearanceChange>(
+export const appearanceChoiceSchema: z.ZodMiniType<AppearanceChange> = z.custom<AppearanceChange>(
   (value: unknown) =>
     value === CYCLE_SCHEME ||
     (typeof value === "object" &&

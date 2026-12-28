@@ -7,7 +7,12 @@
 // `AssertNever<T extends never>` is the guard rather than `const _: Offenders = null as never`,
 // because `never` is assignable to any type and that assignment would typecheck regardless.
 
+import type {
+  PreviewScreencastAcknowledgmentToken,
+  PreviewScreencastElement,
+} from "@ai-sidekicks/contracts/preview/methods";
 import type { QuestionPrompt } from "@ai-sidekicks/contracts/question";
+import type { WorkflowSpend } from "@ai-sidekicks/contracts/workflow/run/step/record";
 import type {
   DaemonResult,
   DaemonStreamEmission,
@@ -23,14 +28,22 @@ import type { DaemonWire, PreloadApi, ServedDaemonCall, Unsubscribe } from "./pr
  */
 type WalkDepthLimit = 12;
 
-/** A prompt's mask flag contains no answer. A secret value still trips the guard. */
+/** Only these owners and value types carry a mask flag, frame receipt or usage count. */
+interface CredentialFreeFields {
+  secret: [QuestionPrompt, boolean];
+  ackToken: [
+    Extract<PreviewScreencastElement, { kind: "frame" }>,
+    PreviewScreencastAcknowledgmentToken,
+  ];
+  unpricedTokens: [WorkflowSpend, number | null];
+}
+
+/** The same name in another shape or carrying a credential still trips the guard. */
 type VisibleKey<T, K extends keyof T> = string extends K
   ? never
-  : K extends "secret"
-    ? T extends QuestionPrompt
-      ? T[K] extends boolean
-        ? never
-        : K
+  : K extends keyof CredentialFreeFields
+    ? [T, T[K]] extends CredentialFreeFields[K]
+      ? never
       : K
     : K;
 

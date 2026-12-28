@@ -21,8 +21,7 @@ import type { UpdateSelfBlock } from "#shared/preload-api.js";
 
 import type { MachineClockReader } from "../bridge/machine-clock/reader.js";
 import type { ClipboardOperatingSystem } from "../bridge/native/clipboard/host.js";
-import type { InstalledEditors } from "../bridge/native/editors/installed.js";
-import type { ProgramRunner } from "../bridge/native/editors/program-runner.js";
+import type { InstalledEditorsFactory } from "../bridge/native/editors/installed.js";
 import type { WhileSignedOut } from "#shared/daemon/status-topic.js";
 import type { ClientHelperProcess } from "../services/daemon/client/process.js";
 import type { StartedService } from "../services/daemon/service/start.js";
@@ -165,7 +164,7 @@ export interface MainOperatingSystem
   /** Read the host's app colors where Electron sees only a guest desktop. */
   readonly readHostColorScheme?: () => Promise<ColorScheme | undefined>;
   /** Read installed editors on demand so changes to the system's register are visible. */
-  readonly installedEditors: (runProgram: ProgramRunner) => InstalledEditors;
+  readonly installedEditors: InstalledEditorsFactory;
   /** The title bar every window is built with. */
   readonly titleBar: Pick<
     BaseWindowConstructorOptions,

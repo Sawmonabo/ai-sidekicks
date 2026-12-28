@@ -16,13 +16,11 @@ import { lastUsedWindowIdSwitch } from "#shared/window/last-used.js";
 import type { DaemonConnection } from "#shared/daemon/status-topic.js";
 import type { PreloadApi } from "#shared/preload-api.js";
 import type { ClientHelperDaemonClient } from "../services/daemon/client/addon.js";
-import {
-  serveClientHelper,
-  type ClientHelperWindowPort,
-} from "../services/daemon/client/helper.js";
+import { serveClientHelper } from "../services/daemon/client/helper.js";
 import { scriptedAddon } from "../services/daemon/client/helper.test-support.js";
 import type {
   ClientHelperToMainMessage,
+  ClientHelperWindowPort,
   MainToClientHelperMessage,
 } from "../services/daemon/client/messages.js";
 import type {

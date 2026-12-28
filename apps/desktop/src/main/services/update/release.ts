@@ -15,11 +15,36 @@ import { writeOwnerOnlyJsonFile } from "../owner-only-file.js";
 
 const MAX_RECORD_BYTES = 512 * 1024;
 const MAX_NOTES = 64 * 1024;
+const INSTALL_PHASES = ["installing", "restoring", "rolledBack"] as const;
+
+/** The release identity used for display and update ordering. */
+export interface Release {
+  version: string;
+  releasedAt: string;
+  notes?: string | undefined;
+  digests: string[];
+}
+
+/** The last accepted release and any staged or unfinished installation. */
+export interface UpdateRecord {
+  latest: Release;
+  staged?: { version: string; cacheFile: string } | undefined;
+  install?:
+    | {
+        from: string;
+        phase: (typeof INSTALL_PHASES)[number];
+        cause?: "serviceStartFailed" | undefined;
+        copyId?: string | undefined;
+        fingerprint?: string | undefined;
+      }
+    | undefined;
+}
+
 const version = z.string().check(
   z.maxLength(RELEASE_VERSION_MAX_LEN),
   z.refine((text) => semver.valid(text) !== null && !text.startsWith("v") && text.trim() === text),
 );
-const releaseSchema = z.strictObject({
+const releaseSchema: z.ZodMiniType<Release> = z.strictObject({
   version,
   releasedAt: z.iso.datetime({ offset: true }),
   notes: z.optional(z.string().check(z.maxLength(MAX_NOTES))),
@@ -27,7 +52,7 @@ const releaseSchema = z.strictObject({
     .array(z.base64().check(z.length(88), z.endsWith("==")))
     .check(z.minLength(1), z.maxLength(32)),
 });
-const recordSchema = z.strictObject({
+const recordSchema: z.ZodMiniType<UpdateRecord> = z.strictObject({
   latest: releaseSchema,
   staged: z.optional(z.strictObject({ version, cacheFile: z.string() })),
   // The target is always latest.version. No executable or restore path is read from disk.
@@ -35,7 +60,7 @@ const recordSchema = z.strictObject({
     z
       .strictObject({
         from: version,
-        phase: z.enum(["installing", "restoring", "rolledBack"]),
+        phase: z.enum(INSTALL_PHASES),
         cause: z.optional(z.literal("serviceStartFailed")),
         copyId: z.optional(z.uuid()),
         fingerprint: z.optional(z.string().check(z.regex(/^[0-9a-f]{64}$/u))),
@@ -52,10 +77,6 @@ const recordSchema = z.strictObject({
   ),
 });
 
-/** The release identity used for display and update ordering. */
-export type Release = z.infer<typeof releaseSchema>;
-/** The last accepted release and any staged or unfinished installation. */
-export type UpdateRecord = z.infer<typeof recordSchema>;
 /** A release without verified identity or unchanged checksums. */
 export class UnverifiedRelease extends Error {
   public override readonly name = "UnverifiedRelease";

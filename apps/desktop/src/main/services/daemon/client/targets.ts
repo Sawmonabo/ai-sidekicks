@@ -15,7 +15,7 @@ import { selectionKey } from "#shared/daemon/selection.js";
 import type { LinkedAttention } from "./linked-attention.js";
 import type { ClientHelperDaemonClient } from "./addon.js";
 import { ClientConnection } from "./connection.js";
-import type { ClientHelperParentPort, ClientHelperWindowPort } from "./helper.js";
+import type { ClientHelperParentPort, ClientHelperWindowPort } from "./messages.js";
 import { wireErrorOf } from "./wire-error.js";
 
 /** Documents choosing the same verified machine share one port owner. */

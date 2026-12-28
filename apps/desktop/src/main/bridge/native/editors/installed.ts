@@ -5,12 +5,11 @@
 // path of the person's to search.
 
 import { access, stat } from "node:fs/promises";
-import type { MainOperatingSystem } from "#main/operating-system/contract.js";
 import { isMissingPath } from "#main/services/missing-path.js";
 import type { DistributionFile } from "@ai-sidekicks/contracts/repo/folders";
 import type { EditorEntry } from "#shared/preload-api.js";
 import { EDITOR_CATALOG, editorEntriesOf, type EditorDefinition } from "#shared/editor-catalog.js";
-import { runProgram } from "./program-runner.js";
+import { runProgram, type ProgramRunner } from "./program-runner.js";
 
 /** Where each installed editor lives, by editor id; an editor this machine lacks is absent. */
 export type InstalledEditorLocations = ReadonlyMap<string, string>;
@@ -45,9 +44,12 @@ export interface InstalledEditors {
   ): Promise<EditorLaunch>;
 }
 
+/** Bind the selected operating system's editor operations to the program runner. */
+export type InstalledEditorsFactory = (runProgram: ProgramRunner) => InstalledEditors;
+
 /** Every catalog editor in list order, each saying whether this machine has it. */
 export async function listEditors(
-  installedEditors: MainOperatingSystem["installedEditors"],
+  installedEditors: InstalledEditorsFactory,
 ): Promise<EditorEntry[]> {
   const locations = await installedEditors(runProgram).locate(EDITOR_CATALOG);
   return editorEntriesOf((editorId) => locations.has(editorId));

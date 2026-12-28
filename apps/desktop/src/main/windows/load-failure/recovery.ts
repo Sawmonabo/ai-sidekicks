@@ -8,7 +8,6 @@ import {
   type MainDiagnosticLog,
 } from "../../services/diagnostic-log.js";
 import { describeFailure } from "#shared/failure-message.js";
-import type { RendererWindow } from "../factory.js";
 import { buildLoadFailureUrl } from "./document.js";
 import { revealWindow } from "../reveal.js";
 import type { MainOperatingSystem } from "../../operating-system/contract.js";
@@ -39,7 +38,8 @@ export function describeLoadFailure(error: unknown): string {
 
 /** Log a failed console load and show its reason in the otherwise hidden window. */
 export function reportLoadFailure(
-  { baseWindow, view }: RendererWindow,
+  baseWindow: BaseWindow,
+  webContents: WebContents,
   documentUrl: string,
   error: unknown,
   log: LoadFailureLog,
@@ -51,7 +51,7 @@ export function reportLoadFailure(
     source: LOG_SOURCE,
     message: `failed to load ${documentUrl}: ${reason}`,
   });
-  serveLoadFailureDocument(baseWindow, view.webContents, reason, log, () => {
+  serveLoadFailureDocument(baseWindow, webContents, reason, log, () => {
     revealWindow(baseWindow, { isMaximized: false, isFullScreen: false }, operatingSystem);
   });
 }

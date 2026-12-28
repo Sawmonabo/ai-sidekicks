@@ -26,7 +26,32 @@ import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
 
 import type { WhileSignedOut } from "#shared/daemon/status-topic.js";
 import type { DesktopPageSave, FilePathRef } from "#shared/preload-api.js";
-import type { ClientHelperAnswer, ClientHelperRequest } from "#shared/daemon/port-message.js";
+import type {
+  ClientHelperAnswer,
+  ClientHelperRequest,
+  ClientHelperWindowAnswer,
+} from "#shared/daemon/port-message.js";
+
+/** A window's port as the helper serves it: Electron's `MessagePortMain`. */
+export interface ClientHelperWindowPort {
+  on(event: "message", listener: (messageEvent: { data: unknown }) => void): unknown;
+  on(event: "close", listener: () => void): unknown;
+  postMessage(message: ClientHelperWindowAnswer): void;
+  start(): void;
+  close(): void;
+}
+
+/** The helper's port to main: Electron's `ParentPort` in the utility process. */
+export interface ClientHelperParentPort {
+  on(
+    event: "message",
+    listener: (messageEvent: {
+      data: MainToClientHelperMessage;
+      ports: readonly ClientHelperWindowPort[];
+    }) => void,
+  ): unknown;
+  postMessage(message: ClientHelperToMainMessage): void;
+}
 
 /** The helper only mirrors authenticated, existing streams. A window can neither
  * supply notification words nor select a device banner on another window's behalf. */

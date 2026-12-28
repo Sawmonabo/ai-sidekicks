@@ -134,7 +134,7 @@ export class OpenWindows {
   #isQuitting = false;
   #quitPending: (() => boolean) | undefined;
   /** Menu and pane requests for the console that survives startup or replacement. */
-  public readonly windowActions = new WindowActions((action) => {
+  public readonly windowActions: WindowActions = new WindowActions((action) => {
     if (!this.#canDeliver) return false;
     if (action === "new" && this.#navigationSubscribed && this.#heldNavigationRequest) return false;
     return this.#sendToConsoleDocument(WINDOW_ACTION_CHANNEL, action);
@@ -540,7 +540,14 @@ export class OpenWindows {
           const reloading = import.meta.env.DEV && this.#finishReload !== undefined;
           this.#consoleDocumentReplaced();
           if (reloading) {
-            reportLoadFailure(hiddenWindow, url, description, this.#log, this.#operatingSystem);
+            reportLoadFailure(
+              hiddenWindow.baseWindow,
+              hiddenWindow.view.webContents,
+              url,
+              description,
+              this.#log,
+              this.#operatingSystem,
+            );
           }
         }
       },

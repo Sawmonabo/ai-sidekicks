@@ -21,10 +21,9 @@ import { MAX_MESSAGE_BYTES } from "@ai-sidekicks/contracts/jsonrpc/framing";
 import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 
-import { DaemonRefusal } from "../client/process.js";
+import { DaemonRefusal, type ClientHelperProcess } from "../client/process.js";
 import type { ServiceProgram } from "./program.js";
 import type { IsolatedService } from "./start.js";
-import type { DaemonSupervisorOptions } from "./supervision.js";
 
 /** The offline operations the supervisor can run against this installation's store. */
 export interface OfflineBackups {
@@ -149,7 +148,7 @@ export function offlineBackups(
 
 /** Keep live listing on the connected service, which chooses its configured folder. */
 export async function serviceBackupList(
-  helper: DaemonSupervisorOptions["helper"],
+  helper: Pick<ClientHelperProcess, "call">,
 ): Promise<OfflineBackupListing> {
   const { location } = await helper.call("daemon.backup.read", {});
   if (location.status === "unavailable") throw new Error("Couldn't read the backup folder");
@@ -160,7 +159,13 @@ export async function serviceBackupList(
 /** Restore only the selected listing on the original service, or offline if it
  * was selected offline. A later Stop always wins over the implicit restart. */
 export async function restoreListedBackup(
-  { helper, backups }: Pick<DaemonSupervisorOptions, "helper" | "backups">,
+  {
+    helper,
+    backups,
+  }: {
+    readonly helper: Pick<ClientHelperProcess, "wasStopped">;
+    readonly backups: Pick<OfflineBackups, "check" | "restore">;
+  },
   backup: BackupListEntry,
   restore: {
     list: () => Promise<OfflineBackupListing>;
