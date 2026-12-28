@@ -121,12 +121,15 @@ const RESOLVED: &str =
 
 impl AttentionService {
     /// Claim each resolved iPhone wait once and send a background removal.
-    pub(super) async fn withdraw_waits(
+    pub(super) async fn withdraw_waits<F>(
         self: &Arc<Self>,
         owner: &RemoteControlOwner,
         through: u64,
-        send: &impl AsyncFn(DevicePush) -> bool,
-    ) -> Result<(), AttentionServiceError> {
+        send: &(impl Fn(DevicePush) -> F + Sync),
+    ) -> Result<(), AttentionServiceError>
+    where
+        F: Future<Output = bool> + Send,
+    {
         loop {
             let target = owner.clone();
             let next = self

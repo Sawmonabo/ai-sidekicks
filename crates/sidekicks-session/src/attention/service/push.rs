@@ -203,11 +203,13 @@ impl AttentionService {
     /// Run inside one approved connection scope. A new scope starts at the current
     /// decision, never replaying notices raised while the computer was disabled.
     /// Previously delivered waits can still need withdrawal after a restart.
-    pub async fn follow_push(
+    pub async fn follow_push<F>(
         self: &Arc<Self>,
         owner: &RemoteControlOwner,
-        send: impl AsyncFn(DevicePush) -> bool,
-    ) {
+        send: impl Fn(DevicePush) -> F + Send + Sync,
+    ) where
+        F: Future<Output = bool> + Send,
+    {
         let mut changes = self.follow(None);
         let mut after = *changes.borrow_and_update();
         if after == 0 {
@@ -243,13 +245,16 @@ impl AttentionService {
         }
     }
 
-    async fn deliver_changes(
+    async fn deliver_changes<F>(
         self: &Arc<Self>,
         owner: &RemoteControlOwner,
         mut after: u64,
         through: u64,
-        send: &impl AsyncFn(DevicePush) -> bool,
-    ) -> Result<(), AttentionServiceError> {
+        send: &(impl Fn(DevicePush) -> F + Sync),
+    ) -> Result<(), AttentionServiceError>
+    where
+        F: Future<Output = bool> + Send,
+    {
         while after < through {
             let Some(batch) = self
                 .pool
