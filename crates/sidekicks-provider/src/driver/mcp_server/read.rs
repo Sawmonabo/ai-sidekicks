@@ -16,6 +16,7 @@ use sidekicks_contracts::mcp::server::{
 use sidekicks_contracts::place::{PlacedPath, WslPlace};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 
+use crate::driver::mcp_server::address::McpSignInEndpoint;
 use crate::driver::mcp_server::status::{McpListedTool, McpServerReading};
 
 /// An exact server on one status registration. Its id need not identify a stored run.
@@ -244,11 +245,18 @@ pub struct McpFailedRoot {
 
 /// A provider that chooses a sign-in route per account records its selection with the decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct McpAccountSignIn {
-    /// The selection at the time the provider read this declaration.
-    pub selected: Option<ProviderAccountId>,
-    /// Absent when this account uses the daemon's shared sign-in.
-    pub native: Option<McpNativeSignInState>,
+pub enum McpAccountSignIn {
+    /// The selected account did not report this server's route.
+    Unread,
+    /// A decision from the selected account's own report.
+    Reported {
+        /// The selection at the time the provider read this declaration.
+        selected: Option<ProviderAccountId>,
+        /// Absent when this account uses the daemon's shared sign-in.
+        native: Option<McpNativeSignInState>,
+        /// The complete address behind the redacted declaration.
+        endpoint: McpSignInEndpoint,
+    },
 }
 
 /// A configured credential can be reported as signed in even when logout cannot remove it.
@@ -413,7 +421,10 @@ pub struct McpProbeReading {
 impl McpServerDeclaration {
     /// The provider's observed status on its own route. A shared flow uses daemon custody.
     pub fn native_sign_in(&self) -> Option<McpNativeSignInState> {
-        self.account_sign_in.as_ref()?.native
+        match self.account_sign_in.as_ref()? {
+            McpAccountSignIn::Unread => None,
+            McpAccountSignIn::Reported { native, .. } => *native,
+        }
     }
 
     /// Whether the entry is a command that a session in a distribution cannot run.

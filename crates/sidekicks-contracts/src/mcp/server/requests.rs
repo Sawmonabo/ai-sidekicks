@@ -124,7 +124,7 @@ binding_addressed! {
     pub enum McpServerSignInRequest in every scope {
         /// The press's key; a retry reuses it.
         client_idempotency_key: ClientUuid,
-        /// The displayed sign-in owner. A direct command resolves it on invocation.
+        /// The displayed sign-in owner and target. A direct command resolves both on invocation.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -166,12 +166,12 @@ binding_addressed! {
 impl KeyedRequest for McpToolOverrideClearRequest {}
 
 binding_addressed! {
-    /// Signs out of the server at the address the binding's entry declares: the one sign-in every
-    /// binding at that address shares.
+    /// Removes the selected account's native grant or the shared grant for the
+    /// binding's complete server address, according to the provider's route.
     pub enum McpServerSignOutRequest in every scope {
         /// The press's key; a retry reuses it.
         client_idempotency_key: ClientUuid,
-        /// The displayed sign-in owner. A direct command resolves it on invocation.
+        /// The displayed sign-in owner and target. A direct command resolves both on invocation.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",

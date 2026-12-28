@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 use url::Url;
 
 use crate::driver::contract::error::DriverError;
-use crate::driver::mcp_server::address::names_server_at;
+use crate::driver::mcp_server::address::{McpSignInEndpoint, names_server_at};
 use crate::driver::mcp_server::read::McpServerSignInSettings;
 
 /// Sign-ins that stay in a single provider account, including its own credential storage.
@@ -36,6 +36,7 @@ pub trait McpNativeSignIn: Send + Sync {
         &self,
         provider_account_id: ProviderAccountId,
         binding: McpServerBindingRef,
+        endpoint: McpSignInEndpoint,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 }
 

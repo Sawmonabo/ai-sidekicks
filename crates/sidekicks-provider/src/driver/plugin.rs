@@ -42,19 +42,10 @@ pub struct PluginTarget {
 /// Bind a reviewed row to provider-owned evidence. Use a daemon-local key to keep
 /// paths, configuration revisions and account names private even on a small input space.
 pub fn plugin_revision(evidence: impl serde::Serialize) -> Result<PluginToken, DriverError> {
-    static KEY: std::sync::LazyLock<Result<[u8; 32], getrandom::Error>> =
-        std::sync::LazyLock::new(|| {
-            let mut bytes = [0_u8; 32];
-            getrandom::fill(&mut bytes)?;
-            Ok(bytes)
-        });
-    let key = KEY
-        .as_ref()
-        .map_err(|_| plugin_failure("Couldn't identify the plugin installation."))?;
-    let mut hash = blake3::Hasher::new_keyed(key);
-    serde_json::to_writer(&mut hash, &evidence)
-        .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    token(hash.finalize().to_hex().as_str())
+    let hash = super::private_revision(evidence, || {
+        plugin_failure("Couldn't identify the plugin installation.")
+    })?;
+    token(hash.to_hex().as_str())
 }
 
 /// Refuse to apply a confirmation to a replacement installation, account or source.

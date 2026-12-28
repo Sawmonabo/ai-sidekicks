@@ -28,6 +28,7 @@ use sidekicks_provider::driver::contract::sign_in::{
     McpServerAddressRead, McpServerAddressReading, McpSignInCallback, McpSignInPurpose,
     McpSignInSelection, RedirectAddress,
 };
+use sidekicks_provider::driver::mcp_server::address::McpSignInEndpoint;
 use sidekicks_provider::driver::mcp_server::read::{
     McpNativeSignInState, McpServerDeclaration, McpServerSignInSettings,
 };
@@ -60,11 +61,11 @@ pub struct SignInTargetReads {
 }
 
 pub(super) mod authority;
-pub(crate) use authority::observed_sign_in;
+use authority::{ObservedTarget, observed_sign_in};
 pub use authority::{OwnerClientSecretReads, SignInSource};
 
-pub(super) enum SignInRead<'a> {
-    Command(Option<&'a Sha256Hex>),
+pub(super) enum SignInRead {
+    Command,
     Review,
 }
 
@@ -80,8 +81,9 @@ pub(crate) struct SignInTargetRead {
 }
 
 /// The action the inventory may offer, independently of an existing sign-in.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(crate) struct InventorySignIn {
+    pub(crate) observed: Option<Sha256Hex>,
     pub(crate) permitted: bool,
     pub(crate) can_sign_out: bool,
     pub(crate) requires_proof: bool,
@@ -182,12 +184,15 @@ impl SignInTargetReads {
         };
         let provider = binding.provider();
         // The inventory lists each account's connectors too, so a connector is looked up here.
-        let (declaration, accounts, mut provider_accounts) = self
-            .find_declaration(binding, SignInRead::Command(observed))
-            .await?;
+        let (declaration, accounts, mut provider_accounts) =
+            self.find_declaration(binding, SignInRead::Command).await?;
+        // A provider that supplied the endpoint in its own report can reject a
+        // stale selection before reading any private registration settings.
+        if declaration.account_sign_in.is_some() {
+            authority::check_target(&declaration, observed, ObservedTarget::Declaration)?;
+        }
         let settings = declaration.sign_in_settings.as_ref();
-        // Checked before every other check, the entry's read among them, which reads the owner's
-        // secret and may run the administrator's helper.
+        // Validate metadata before reading the owner's secret or running a helper.
         let authorization_server_metadata =
             authority::metadata_address(settings).map_err(unsupported)?;
         if matches!(binding, McpServerBindingRef::Connector { .. }) {
@@ -210,9 +215,8 @@ impl SignInTargetReads {
             native: declaration.native_sign_in().is_some(),
             profile: None,
         };
-        let settings = declaration.sign_in_settings;
         let root_folder = root.as_ref().map(root_folder);
-        let (server, scopes, every_project_rows, project_rows) = match declaration.config {
+        let (server, scopes, every_project_rows, project_rows) = match &declaration.config {
             McpServerConfigView::Stdio { .. } => {
                 (SignInServer::Stdio, Vec::new(), Vec::new(), Vec::new())
             }
@@ -250,7 +254,7 @@ impl SignInTargetReads {
                     .read_mcp_sign_in_entry(
                         entry_read,
                         McpSignInSelection {
-                            settings: settings.clone(),
+                            settings: settings.cloned(),
                             purpose: McpSignInPurpose::Launch,
                         },
                     )
@@ -270,17 +274,18 @@ impl SignInTargetReads {
                         ));
                     }
                 };
-                let asks_offline_access_where_listed = settings
-                    .as_ref()
-                    .is_some_and(|settings| settings.asks_offline_access_where_listed);
-                let mut owner_client = match owner_client_of(settings, entry.callback) {
-                    Ok(owner_client) => owner_client,
-                    Err(OwnerCallbackUnparsed) => {
-                        return Err(unsupported(
-                            McpServerSignInUnsupportedReason::OwnerCallbackUnserved,
-                        ));
-                    }
-                };
+                authority::check_launch(&declaration, observed, &address)?;
+                let asks_offline_access_where_listed =
+                    settings.is_some_and(|settings| settings.asks_offline_access_where_listed);
+                let mut owner_client =
+                    match owner_client_of(declaration.sign_in_settings, entry.callback) {
+                        Ok(owner_client) => owner_client,
+                        Err(OwnerCallbackUnparsed) => {
+                            return Err(unsupported(
+                                McpServerSignInUnsupportedReason::OwnerCallbackUnserved,
+                            ));
+                        }
+                    };
                 if let Some(owner) = owner_client.as_mut() {
                     owner.client_secret = entry.owner_client_secret;
                 }
@@ -288,11 +293,11 @@ impl SignInTargetReads {
                     SignInServer::Address(Box::new(AddressedServer::new(
                         address,
                         owner_client,
-                        oauth_resource,
+                        oauth_resource.clone(),
                         authorization_server_metadata,
                         asks_offline_access_where_listed,
                     ))),
-                    oauth_scopes.unwrap_or_default(),
+                    oauth_scopes.clone().unwrap_or_default(),
                     every_project_rows,
                     project_rows,
                 )
@@ -367,7 +372,7 @@ impl SignInTargetReads {
     pub(super) async fn find_declaration(
         &self,
         binding: &McpServerBindingRef,
-        purpose: SignInRead<'_>,
+        purpose: SignInRead,
     ) -> Result<
         (
             McpServerDeclaration,
@@ -376,9 +381,9 @@ impl SignInTargetReads {
         ),
         HandlerError,
     > {
-        let (check, observed) = match purpose {
-            SignInRead::Command(observed) => (Some(binding), observed),
-            SignInRead::Review => (None, None),
+        let check = match purpose {
+            SignInRead::Command => Some(binding),
+            SignInRead::Review => None,
         };
         let read = self
             .inventory
@@ -393,11 +398,7 @@ impl SignInTargetReads {
             .into_iter()
             .find(|declaration| declaration.binding == *binding)
         {
-            authority::check_route(
-                &declaration,
-                provider_accounts.get(binding.provider()),
-                observed,
-            )?;
+            authority::check_route(&declaration, provider_accounts.get(binding.provider()))?;
             // An account without a policy answer cannot authorize a shared sign-in.
             let accounts = readable_accounts(&read.accounts, &read.unread).ok_or_else(|| {
                 HandlerError::Refused(
@@ -575,7 +576,7 @@ impl SignInTargetReads {
                 .map(|(_, row)| &row.declaration)
                 .filter(|declaration| {
                     unread.check_binding(&declaration.binding, None).is_ok()
-                        && authority::check_route(declaration, selected.as_ref(), None).is_ok()
+                        && authority::check_route(declaration, selected.as_ref()).is_ok()
                 }),
             &accounts,
             selected.as_ref(),
@@ -592,6 +593,7 @@ impl SignInTargetReads {
             marks.insert(
                 McpBindingKey::of(binding),
                 InventorySignIn {
+                    observed: Some(observed_sign_in(declaration, ObservedTarget::Declaration)),
                     permitted,
                     can_sign_out: native == Some(McpNativeSignInState::Revocable) && reachable,
                     requires_proof: false,
@@ -644,16 +646,32 @@ impl SignInTargetReads {
                             .map_err(|error| HandlerError::Internal(Box::new(error)))?;
                     } else {
                         mark.can_sign_out = true;
+                        mark.observed = Some(observed_sign_in(
+                            &row.declaration,
+                            ObservedTarget::SharedGrant(&digest),
+                        ));
                     }
+                } else if row.declaration.account_sign_in.is_none() {
+                    mark.observed = Some(observed_sign_in(
+                        &row.declaration,
+                        ObservedTarget::Reached(McpSignInEndpoint::of(address.as_str())?),
+                    ));
                 }
             } else if !native {
                 // A keep-out or an unreadable address leaves the previous address
                 // available to sign-out. A different resolved address never does.
-                mark.can_sign_out = row
+                if let Some(digest) = row
                     .stored
                     .as_ref()
                     .and_then(|stored| stored.last_declared_address_digest.as_ref())
-                    .is_some_and(|digest| signed.borrow().contains(digest));
+                    .filter(|digest| signed.borrow().contains(*digest))
+                {
+                    mark.can_sign_out = true;
+                    mark.observed = Some(observed_sign_in(
+                        &row.declaration,
+                        ObservedTarget::SharedGrant(digest),
+                    ));
+                }
             }
         }
         Ok(marks)

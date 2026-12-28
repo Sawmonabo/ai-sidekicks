@@ -431,7 +431,7 @@ macro_rules! inventory_entry {
                 can_sign_out: bool,
                 /// Whether the provider runs the sign-in in its own service.
                 sign_in_by_provider: bool,
-                /// Opaque comparison of the binding and sign-in owner, echoed by its actions.
+                /// Opaque comparison of the binding, sign-in owner and target, echoed by its actions.
                 #[serde(
                     default,
                     skip_serializing_if = "Option::is_none",

@@ -14,12 +14,13 @@ use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_provider::driver::mcp_server::read::McpNativeSignInState;
+use sidekicks_provider::driver::mcp_server::read::{McpAccountSignIn, McpNativeSignInState};
 use tokio_util::sync::CancellationToken;
 
 use crate::errors::McpRefusal;
 use crate::mutation::service::command::{McpCommand, McpCommandAnswer};
 use crate::mutation::service::{McpMutationService, response_of, response_value};
+use crate::sign_in::server::authority::{ObservedTarget, check_target};
 use crate::sign_in::server::{SignInRead, SignInTargetReads};
 use crate::sign_in::service::{SignInService, SignInTarget, addressed_server};
 use crate::sign_in::sign_out::owed::OwedSignOuts;
@@ -130,10 +131,16 @@ impl McpSignInCommands {
                     let driver = self.sign_ins.providers.lookup(binding.provider())?;
                     let (declaration, candidates, accounts) = self
                         .targets
-                        .find_declaration(&binding, SignInRead::Command(observed))
+                        .find_declaration(&binding, SignInRead::Command)
                         .await?;
-                    if let Some(state) = declaration.native_sign_in() {
-                        if state != McpNativeSignInState::Revocable {
+                    if let Some(McpAccountSignIn::Reported {
+                        native: Some(state),
+                        endpoint,
+                        ..
+                    }) = &declaration.account_sign_in
+                    {
+                        check_target(&declaration, observed, ObservedTarget::Declaration)?;
+                        if *state != McpNativeSignInState::Revocable {
                             return Err(HandlerError::Refused(
                                 McpRefusal::ServerSignInUnsupported {
                                     binding: Box::new(binding.clone()),
@@ -149,7 +156,9 @@ impl McpSignInCommands {
                             accounts.get(binding.provider()),
                         )?;
                         self.sign_ins.end_native_flow(&binding, &account).await;
-                        native.sign_out_native(account, binding.clone()).await?;
+                        native
+                            .sign_out_native(account, binding.clone(), *endpoint)
+                            .await?;
                         driver.reread_live_mcp_statuses().await;
                     } else {
                         let address = self
@@ -158,9 +167,8 @@ impl McpSignInCommands {
                             .await?;
                         let digest = self
                             .owed
-                            .sign_out_digest(&binding, address.as_ref())
-                            .await
-                            .map_err(|error| HandlerError::Refused(McpRefusal::from(error).into()))?
+                            .sign_out_digest(&declaration, address.as_ref(), observed)
+                            .await?
                             .ok_or_else(|| {
                                 HandlerError::Refused(
                                     McpRefusal::ServerSignInUnsupported {

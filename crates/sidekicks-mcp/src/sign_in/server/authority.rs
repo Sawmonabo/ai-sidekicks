@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::mcp::governance::McpServerSignInUnsupportedReason;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
-use sidekicks_contracts::mcp::server::config::McpServerAddress;
+use sidekicks_contracts::mcp::server::config::{McpServerAddress, McpServerConfigView};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_ipc::registry::HandlerError;
@@ -17,11 +17,15 @@ use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::sign_in::{
     McpNativeSignIn, McpServerAddressRead, McpSignInPurpose, McpSignInSelection,
 };
-use sidekicks_provider::driver::mcp_server::read::{McpServerDeclaration, McpServerSignInSettings};
+use sidekicks_provider::driver::mcp_server::address::McpSignInEndpoint;
+use sidekicks_provider::driver::mcp_server::read::{
+    McpAccountSignIn, McpServerDeclaration, McpServerSignInSettings,
+};
 
 use super::{EnvironmentRowReads, SignInTargetReads};
 use crate::binding::{check_policy, declared_root, root_folder};
 use crate::errors::McpRefusal;
+use crate::sign_in::address_digest::ServerAddressDigest;
 
 /// The source of the original sign-in. Only an owner-issued client needs this saved
 /// beside the grant, to resolve the current secret again without changing accounts.
@@ -68,41 +72,112 @@ pub(super) fn metadata_address(
     Ok(Some(url))
 }
 
-/// The displayed owner of this binding. Shared custody can use any permitted account.
-pub(crate) fn observed_sign_in(declaration: &McpServerDeclaration) -> Sha256Hex {
-    let native = declaration
-        .account_sign_in
-        .as_ref()
-        .filter(|route| route.native.is_some());
-    digest_canonical_json(&serde_json::json!({
-        "binding": declaration.binding,
-        "native": native.is_some(),
-        "account": native.and_then(|route| route.selected.as_ref()),
-    }))
-    .expect("a binding and its optional account have bounded JSON depth")
+/// A sign-out follows the exact held grant, including when a later policy change
+/// prevents resolving its address. A sign-in follows the best available declaration.
+pub(in crate::sign_in) enum ObservedTarget<'a> {
+    /// A provider decision or the displayed declaration before address expansion.
+    Declaration,
+    /// The inventory already resolved this endpoint during its credential lookup.
+    Reached(McpSignInEndpoint),
+    /// The exact revocable shared grant.
+    SharedGrant(&'a ServerAddressDigest),
 }
 
-/// A route read under one selection cannot authorize a command under another. The optional
-/// comparison also catches a change between displaying the inventory and pressing its action.
+fn changed(binding: &McpServerBindingRef) -> HandlerError {
+    McpRefusal::ServerConfigUnreadable {
+        binding: Box::new(binding.clone()),
+    }
+    .into()
+}
+
+/// Shared grants can use another permitted account. A native grant never can.
+pub(super) fn observed_sign_in(
+    declaration: &McpServerDeclaration,
+    target: ObservedTarget<'_>,
+) -> Sha256Hex {
+    let (native, endpoint) = match &declaration.account_sign_in {
+        Some(McpAccountSignIn::Reported {
+            selected,
+            endpoint,
+            native,
+        }) => (native.and(selected.as_ref()), Some(*endpoint)),
+        _ => (None, None),
+    };
+    let (grant, endpoint) = match target {
+        ObservedTarget::SharedGrant(digest) => (Some(digest.as_str()), None),
+        ObservedTarget::Reached(address) => (None, Some(address)),
+        ObservedTarget::Declaration => (None, endpoint),
+    };
+    // With no held credentials, inventory need not expand a private address.
+    let declared = match &declaration.config {
+        McpServerConfigView::Http { url, .. } | McpServerConfigView::Sse { url, .. }
+            if endpoint.is_none() && grant.is_none() =>
+        {
+            Some(url)
+        }
+        _ => None,
+    };
+    digest_canonical_json(&serde_json::json!({
+        "binding": declaration.binding,
+        "native": declaration.native_sign_in().is_some(),
+        "account": native,
+        "endpoint": endpoint,
+        "declared": declared,
+        "grant": grant,
+    }))
+    .expect("sign-in comparisons have bounded JSON depth")
+}
+
+/// Refuse a stale displayed action. Direct commands resolve their target afresh.
+pub(in crate::sign_in) fn check_target(
+    declaration: &McpServerDeclaration,
+    observed: Option<&Sha256Hex>,
+    target: ObservedTarget<'_>,
+) -> Result<(), HandlerError> {
+    if observed.is_some_and(|value| *value != observed_sign_in(declaration, target)) {
+        return Err(changed(&declaration.binding));
+    }
+    Ok(())
+}
+
+/// Verify the provider's report against the actual entry used to start authorization.
+pub(super) fn check_launch(
+    declaration: &McpServerDeclaration,
+    observed: Option<&Sha256Hex>,
+    address: &McpServerAddress,
+) -> Result<(), HandlerError> {
+    if let Some(McpAccountSignIn::Reported { endpoint, .. }) = &declaration.account_sign_in {
+        if McpSignInEndpoint::of(address.as_str())? != *endpoint {
+            return Err(changed(&declaration.binding));
+        }
+        return Ok(());
+    }
+    // Some shared entries were already expanded by the inventory's custody lookup.
+    // Compare that evidence to the actual address read for launch.
+    if observed
+        .is_some_and(|value| *value != observed_sign_in(declaration, ObservedTarget::Declaration))
+    {
+        check_target(
+            declaration,
+            observed,
+            ObservedTarget::Reached(McpSignInEndpoint::of(address.as_str())?),
+        )?;
+    }
+    Ok(())
+}
+
+/// A missing selected report has no authority, including over shared grants.
 pub(super) fn check_route(
     declaration: &McpServerDeclaration,
     selected: Option<&ProviderAccountId>,
-    observed: Option<&Sha256Hex>,
 ) -> Result<(), HandlerError> {
-    if declaration
-        .account_sign_in
-        .as_ref()
-        .is_some_and(|route| route.selected.as_ref() != selected)
-        || observed.is_some_and(|value| *value != observed_sign_in(declaration))
-    {
-        return Err(HandlerError::Refused(
-            McpRefusal::ServerConfigUnreadable {
-                binding: Box::new(declaration.binding.clone()),
-            }
-            .into(),
-        ));
+    match &declaration.account_sign_in {
+        None => Ok(()),
+        Some(McpAccountSignIn::Reported {
+            selected: account, ..
+        }) if account.as_ref() == selected => Ok(()),
+        Some(_) => Err(changed(&declaration.binding)),
     }
-    Ok(())
 }
 
 fn native_account<'a>(
@@ -111,12 +186,7 @@ fn native_account<'a>(
     selected: Option<&'a ProviderAccountId>,
 ) -> Result<Option<&'a ProviderAccountId>, HandlerError> {
     if selected.is_some_and(|id| !accounts.contains(id)) {
-        return Err(HandlerError::Refused(
-            McpRefusal::ServerConfigUnreadable {
-                binding: Box::new(binding.clone()),
-            }
-            .into(),
-        ));
+        return Err(changed(binding));
     }
     Ok(selected)
 }
@@ -150,6 +220,7 @@ pub(super) fn permitted_account(
     accounts: &[ProviderAccountId],
     selected: Option<&ProviderAccountId>,
 ) -> Result<Option<ProviderAccountId>, HandlerError> {
+    check_route(declaration, selected)?;
     let binding = &declaration.binding;
     let root = declared_root(binding);
     let check = |account| check_policy(binding, &declaration.kept_out_by, root.as_ref(), account);

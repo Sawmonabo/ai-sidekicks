@@ -116,6 +116,25 @@ pub mod test_registry;
 pub mod unified_diff;
 pub mod written_name;
 
+// Process-local comparisons keep private evidence out of action tokens, even for
+// low-entropy values. Each consumer supplies its own evidence and typed failure.
+fn private_revision(
+    evidence: impl serde::Serialize,
+    unavailable: impl FnOnce() -> DriverError,
+) -> Result<blake3::Hash, DriverError> {
+    static KEY: std::sync::LazyLock<Result<[u8; 32], getrandom::Error>> =
+        std::sync::LazyLock::new(|| {
+            let mut bytes = [0_u8; 32];
+            getrandom::fill(&mut bytes)?;
+            Ok(bytes)
+        });
+    let key = KEY.as_ref().map_err(|_| unavailable())?;
+    let mut hash = blake3::Hasher::new_keyed(key);
+    serde_json::to_writer(&mut hash, &evidence)
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    Ok(hash.finalize())
+}
+
 /// The fixed facts a provider's driver declares about itself, the same for every installed build,
 /// account, model and session; what depends on those comes from the driver's methods.
 #[expect(

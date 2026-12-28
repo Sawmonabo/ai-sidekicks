@@ -12,7 +12,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::sign_in::{
     McpNativeSignIn, NoPersonServerEntry, ProviderSignInTakeoverRequest,
 };
-use sidekicks_provider::driver::mcp_server::address::names_server_at;
+use sidekicks_provider::driver::mcp_server::address::{McpSignInEndpoint, names_server_at};
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 
 use super::{CodexServerEntryReader, run_login};
@@ -60,6 +60,7 @@ impl McpNativeSignIn for CodexDriver {
         &self,
         provider_account_id: ProviderAccountId,
         binding: McpServerBindingRef,
+        endpoint: McpSignInEndpoint,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
         async move {
             let guest = self
@@ -80,6 +81,9 @@ impl McpNativeSignIn for CodexDriver {
                         binding: binding.clone(),
                     })
                 })?;
+            if McpSignInEndpoint::of(&address)? != endpoint {
+                return Err(unreported_identity().into());
+            }
             let account = &provider_account_id;
             self.registry
                 .read_on_account_home(account, guest.as_ref(), |service| async move {

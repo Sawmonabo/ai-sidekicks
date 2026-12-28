@@ -7,6 +7,8 @@ use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_ipc::redaction::{scrub_credentials, strip_url_queries};
 use url::{Position, Url};
 
+use crate::driver::contract::error::DriverError;
+
 /// A remote server's address read from a config: the stripped address a reading carries, the
 /// names of the query parameters stripped from it, and its folded whole form where it parses.
 pub struct ServerAddressReading {
@@ -26,6 +28,25 @@ pub struct ServerAddressReading {
 /// lives only in memory, is never stored, and its `Debug` prints none of it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServerAddressIdentity(String);
+
+/// The endpoint observed in one provider report. A query or credential can
+/// distinguish two endpoints without leaving the process in a declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct McpSignInEndpoint([u8; 32]);
+
+impl McpSignInEndpoint {
+    /// Compare the same complete address as a server lookup, including its query.
+    pub fn of(address: &str) -> Result<Self, DriverError> {
+        let identity = read_server_address(address).identity;
+        let folded = identity.as_ref().map_or(address, |value| value.0.as_str());
+        let revision = crate::driver::private_revision(("mcp-sign-in-endpoint", folded), || {
+            DriverError::Internal(Box::new(std::io::Error::other(
+                "Could not identify the MCP sign-in endpoint",
+            )))
+        })?;
+        Ok(Self(*revision.as_bytes()))
+    }
+}
 
 /// Reads `address`, a remote server's address as a config writes it, into its stripped form and
 /// its folded identity. An address that does not parse is scrubbed as text and gets no identity.

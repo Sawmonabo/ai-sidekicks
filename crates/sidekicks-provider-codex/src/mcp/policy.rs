@@ -7,6 +7,7 @@ use std::time::SystemTime;
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
+use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_contracts::mcp::server::inventory::{
     McpManagedLayer, McpManagedLayerKind, McpOverrideOrigin,
 };
@@ -18,6 +19,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_ipc::redaction::sanitize_failure_chain;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::mcp_server::address::McpSignInEndpoint;
 use sidekicks_provider::driver::mcp_server::read::{
     McpAccountSignIn, McpFailedAccount, McpFailedRoot, McpNativeSignInState, McpServersReadRequest,
 };
@@ -49,7 +51,7 @@ struct Decision {
     reason: Option<String>,
     is_switched_off: bool,
     sign_in: McpNativeSignInState,
-    is_address: bool,
+    endpoint: Option<McpSignInEndpoint>,
 }
 
 #[derive(Clone, Copy)]
@@ -112,6 +114,16 @@ pub(super) async fn read_reports(
 ) -> Result<(), CodexError> {
     if reading.declarations.is_empty() && !request.asks_plugin_verdicts {
         return Ok(());
+    }
+    // A different account's successful report cannot stand in for a missing
+    // decision on this selection. Only apply can confirm shared or native custody.
+    for declaration in &mut reading.declarations {
+        if matches!(
+            declaration.config,
+            McpServerConfigView::Http { .. } | McpServerConfigView::Sse { .. }
+        ) {
+            declaration.account_sign_in = Some(McpAccountSignIn::Unread);
+        }
     }
     let selected = selected_account(service).await?;
     let mut ids = request.provider_account_ids.clone();
@@ -401,7 +413,7 @@ impl Report {
             let (binding, transport) = declaration;
             let name = binding.server_name().as_str();
             if let Some(server) = list.server(name, transport) {
-                decisions.push(Decision::new(binding, transport, server));
+                decisions.push(Decision::new(binding, transport, server)?);
                 continue;
             }
             // Different declarations of one name must never overwrite each other.
@@ -433,7 +445,7 @@ impl Report {
                 // The scratch layer answers policy and never sets a user's switch.
                 decisions.push(Decision {
                     is_switched_off: false,
-                    ..Decision::new(binding, transport, server)
+                    ..Decision::new(binding, transport, server)?
                 });
             }
         }
@@ -449,14 +461,19 @@ impl Decision {
         binding: &McpServerBindingRef,
         transport: &CodexServerTransport,
         server: &ListedServer,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, CodexError> {
+        Ok(Self {
             binding: binding.clone(),
             reason: server.requirement().map(str::to_owned),
             is_switched_off: !server.enabled && server.requirement().is_none(),
             sign_in: server.sign_in_state(),
-            is_address: matches!(transport, CodexServerTransport::Url(_)),
-        }
+            endpoint: match transport {
+                CodexServerTransport::Url(address) => {
+                    Some(McpSignInEndpoint::of(address).map_err(CodexError::Driver)?)
+                }
+                CodexServerTransport::Command { .. } => None,
+            },
+        })
     }
 }
 
@@ -516,10 +533,14 @@ fn apply(
                 row.disabled_in.push(source.origin.clone());
             }
         }
-        if selected && decision.is_address && sign_in_location(binding, root) {
+        if selected
+            && let Some(endpoint) = decision.endpoint
+            && sign_in_location(binding, root)
+        {
             let native =
                 matches!(binding, McpServerBindingRef::Plugin { .. }) || report.refusal.is_some();
-            row.account_sign_in = Some(McpAccountSignIn {
+            row.account_sign_in = Some(McpAccountSignIn::Reported {
+                endpoint,
                 selected: account.cloned(),
                 native: native.then_some(if account.is_some() {
                     decision.sign_in

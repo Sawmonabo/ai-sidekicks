@@ -35,6 +35,7 @@ use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::mcp_server::read::McpServerDeclaration;
 use sidekicks_provider::driver::mcp_server::write::McpWriteFailureWords;
@@ -58,6 +59,7 @@ use crate::sign_in::address_digest::{
     MovedDigest, ServerAddressDigest, ServerAddressKey, ServerAddressKeyError, ServerDigestRows,
 };
 use crate::sign_in::server::SignInTargetReads;
+use crate::sign_in::server::authority::{ObservedTarget, check_target};
 use crate::sign_in::service::SignInService;
 
 /// The statements the owed sign-outs' reads run: the list of records and whether any binding
@@ -424,29 +426,56 @@ impl OwedSignOuts {
         address: &McpServerAddress,
     ) -> Result<ServerAddressDigest, OwedSignOutError> {
         let digest = self.sign_ins.custody.digest(address).await?;
-        self.stamp_press(&digest).await;
-        self.keep_declared_digest(binding, &digest).await?;
+        self.stamp_declared(binding, &digest).await?;
         Ok(digest)
     }
 
-    /// The digest of the server a sign-out of `binding` reaches: `address`'s, kept as the
-    /// binding's last declared one, or where the address no longer reads, the one it last read
-    /// as; `None` where it never read. The server is stamped as [`Self::note_declared`] stamps it.
-    /// Fails with [`OwedSignOutError`] when the address key or the binding store does not read or
-    /// keep.
-    pub(crate) async fn sign_out_digest(
+    async fn stamp_declared(
         &self,
         binding: &McpServerBindingRef,
+        digest: &ServerAddressDigest,
+    ) -> Result<(), OwedSignOutError> {
+        self.stamp_press(digest).await;
+        self.keep_declared_digest(binding, digest).await
+    }
+
+    /// Verify the exact grant before recording a change of address or owing a sign-out.
+    /// Only an unreadable address can fall back to the last declared server.
+    pub(crate) async fn sign_out_digest(
+        &self,
+        declaration: &McpServerDeclaration,
         address: Option<&McpServerAddress>,
-    ) -> Result<Option<ServerAddressDigest>, OwedSignOutError> {
-        if let Some(address) = address {
-            return self.note_declared(binding, address).await.map(Some);
+        observed: Option<&Sha256Hex>,
+    ) -> Result<Option<ServerAddressDigest>, HandlerError> {
+        let binding = &declaration.binding;
+        let digest = match address {
+            Some(address) => self
+                .sign_ins
+                .custody
+                .digest(address)
+                .await
+                .map_err(McpRefusal::from)?,
+            None => {
+                let Some(last) = self
+                    .read_last_declared(binding)
+                    .await
+                    .map_err(McpRefusal::from)?
+                else {
+                    check_target(declaration, observed, ObservedTarget::Declaration)?;
+                    return Ok(None);
+                };
+                last
+            }
+        };
+        check_target(declaration, observed, ObservedTarget::SharedGrant(&digest))?;
+        if address.is_some() {
+            self.stamp_declared(binding, &digest)
+                .await
+                .map_err(McpRefusal::from)?;
+        } else {
+            self.stamp_press(&digest).await;
         }
-        let last = self.read_last_declared(binding).await?;
-        if let Some(last) = &last {
-            self.stamp_press(last).await;
-        }
-        Ok(last)
+        Ok(Some(digest))
     }
 
     // Stamps `digest`'s server for a press, once no settle is signing it out.

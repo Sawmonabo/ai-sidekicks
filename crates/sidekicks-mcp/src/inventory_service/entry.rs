@@ -37,8 +37,9 @@ impl McpInventoryService {
         let status_reading = self.sources.tracker.reading(key);
         let server_binding_id = key.server_binding_id();
         let native = declaration.native_sign_in();
-        let observed_sign_in = (sign_in.permitted || sign_in.can_sign_out)
-            .then(|| crate::sign_in::server::observed_sign_in(&declaration));
+        let observed_sign_in = sign_in
+            .observed
+            .filter(|_| sign_in.permitted || sign_in.can_sign_out);
         let mut config = declaration.config;
         let mut has_secret_args = false;
         if let McpServerConfigView::Stdio { args, .. } = &mut config

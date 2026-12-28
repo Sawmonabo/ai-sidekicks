@@ -520,21 +520,20 @@ interface McpLiveApplicationResult {
 // acknowledgment with no URL: the sign-in already started, completion arrives as the event, and a
 // caller that never received the URL starts a new sign-in under a fresh key
 //   mcp.server.signOut       McpServerBindingRef & {clientIdempotencyKey: string, observedSignIn?: Sha256Hex} →
-// EmptyPayload // `Sign out of this server`. It signs out of the server at the address the
-// binding's entry declares, read whole as mcp.server.signIn reads it: the daemon holds one sign-in
-// per server, shared by every provider and every binding at that address, and each of those
-// bindings' change after the sign-out arrives as its status notice on mcp.subscribe; a binding no
-// sign-in reaches is refused with mcp.server.signInUnsupported, as mcp.server.signIn is.
-// It deletes the daemon's refresh token for the server, and its signing key where the server
-// demands proof-of-possession tokens, and ends the access tokens it handed out, so each provider's
-// next call to that server carries no token and the server reads `needsAuth` in every session on
-// every provider until the next sign-in; a credential store that refuses the deletion is refused
-// with mcp.server.signOutFailed, the sign-in then still held and in use.
-// Both commands compare the displayed owner with a fresh route decision before dispatch.
-// A changed native account or a change between shared and native custody is refused with
-// mcp.server.configUnreadable. A direct login without a displayed entry resolves the owner
-// at invocation. The comparison never grants authority. A configured bearer credential can
-// report isSignedIn without canSignOut because logout only removes stored grants.
+// EmptyPayload // A native sign-out removes the stored grant from the selected provider
+// account for this server. A configured bearer credential can report isSignedIn without
+// canSignOut because logout only removes stored grants. A shared sign-out removes the
+// daemon's refresh token, any proof-of-possession key and the access tokens for this
+// server. Every binding using that grant receives its changed status on mcp.subscribe.
+// A shared grant follows the complete address. When policy or an unreadable address
+// prevents resolution, the last declared address can still identify the held grant.
+// A resolved different address never inherits it. A missing flow or target is refused
+// with mcp.server.signInUnsupported. A credential store that refuses removal returns
+// mcp.server.signOutFailed and the grant remains in use.
+// Both commands compare the displayed owner and target before dispatch. A missing
+// account decision, changed native account, route or endpoint is refused with
+// mcp.server.configUnreadable. The comparison grants no authority. Direct commands
+// without a displayed entry resolve the owner and target at invocation.
 //   mcp.server.reconnect         McpServerBindingRef & {sessionId?: SessionId, bindingId?: string}
 // → {legs: McpServerLegStatus[]} // operational: restarts the binding's live provider leg(s),
 // LEG-ADDRESSABLE — exactly one leg when bindingId is given (with sessionId, both must name the

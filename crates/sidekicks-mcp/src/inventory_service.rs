@@ -689,7 +689,7 @@ impl McpInventoryService {
         let (rows, unread, policies) = self
             .read_resolved_rows(provider, driver, context, ask)
             .await?;
-        let sign_ins = if let Some((targets, custody)) = self.sign_ins.get()
+        let mut sign_ins = if let Some((targets, custody)) = self.sign_ins.get()
             && let (Some(targets), Some(custody)) = (targets.upgrade(), custody.upgrade())
         {
             let accounts = provider_account_ids(provider, context)?;
@@ -709,7 +709,7 @@ impl McpInventoryService {
                     row,
                     context,
                     &read_at,
-                    sign_ins.get(&key).copied().unwrap_or_default(),
+                    sign_ins.remove(&key).unwrap_or_default(),
                 );
                 (key, entry)
             })
