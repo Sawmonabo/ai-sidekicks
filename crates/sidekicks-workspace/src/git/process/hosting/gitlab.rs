@@ -152,14 +152,18 @@ pub(super) async fn details(
         return Ok(Vec::new());
     }
     let viewer: User = host.api("GET", "user", None).await?;
-    let mut requests = Vec::with_capacity(summaries.len());
-    for summary in summaries {
-        let current = Box::pin(read_detail(host, summary.number, &viewer)).await?;
-        if current.head_branch.as_str() == branch {
-            requests.push(current);
+    // Each read reuses the same space in the boxed loop for its parallel requests.
+    Box::pin(async {
+        let mut requests = Vec::with_capacity(summaries.len());
+        for summary in summaries {
+            let current = std::pin::pin!(read_detail(host, summary.number, &viewer)).await?;
+            if current.head_branch.as_str() == branch {
+                requests.push(current);
+            }
         }
-    }
-    Ok(requests)
+        Ok(requests)
+    })
+    .await
 }
 
 /// Reads one request without assuming its head belongs to the checked-out project.
