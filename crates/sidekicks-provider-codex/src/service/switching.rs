@@ -84,15 +84,15 @@ type AttachedWatch = (
 
 /// A session a switch names, moved at the switch's acknowledgment with its lead's binding, and
 /// where the switch waits on that move.
-pub(crate) struct CodexNamedMove {
+struct CodexNamedMove {
     /// The session to move.
-    pub(crate) session_id: SessionId,
+    session_id: SessionId,
     /// The binding its lead runs on, which moves with it.
-    pub(crate) binding_id: RuntimeBindingId,
+    binding_id: RuntimeBindingId,
     /// Where the move reports its previous payer after recording the spend before it.
-    pub(crate) moved: oneshot::Sender<CodexBindingMoveResult>,
+    moved: oneshot::Sender<CodexBindingMoveResult>,
     /// Where its first request on the account moved to settles, kept by the hand-back window.
-    pub(crate) first_request: FirstRequestWatch,
+    first_request: FirstRequestWatch,
 }
 
 /// The account the switching service carries, the sign-in it was last handed for it, the renewer
@@ -430,7 +430,7 @@ impl CodexSwitchingAccount {
     /// nothing. A refusal after sign-out for a key restores the prior account
     /// only through a confirmed login. A switch off another account then checks
     /// its hand-back window. Answers where it landed, with the sessions of `named`
-    /// a newer switch named too, once the login is answered, and fails as
+    /// a newer switch named too, once each named landing is recorded. Fails as
     /// [`Self::hand_at_start`] does, before anything is sent where the account has no sign-in to
     /// hand, and while the service has no connection; a caller whose switch another joined gets a
     /// copy of the failure.
@@ -438,7 +438,7 @@ impl CodexSwitchingAccount {
         &self,
         service: &Arc<CodexService>,
         to: ProviderAccountId,
-        named: Vec<CodexNamedMove>,
+        named: Vec<held::NamedSwitch>,
         actor: DeviceId,
         accepted: oneshot::Sender<()>,
     ) -> Result<CodexSwitchLanding, CodexError> {

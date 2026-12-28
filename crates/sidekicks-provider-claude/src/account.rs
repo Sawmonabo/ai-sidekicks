@@ -11,7 +11,6 @@ use futures::future::BoxFuture;
 use secrecy::SecretString;
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_contracts::provider::account::sign_in::ProviderSignInArm;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_provider::account::command::preferred_guest;
@@ -23,7 +22,7 @@ use sidekicks_provider::driver::contract::account::{
     MemoryImportStore, ProviderAccountLegs, ProviderHomeSetupLegs, ProviderMemoryImportLegs,
     ProviderObserveLegs, ProviderSignInHandle, ProviderSignInLegs, ProviderSignInObservation,
     ProviderSignInStart, ProviderSignOutProgress, ProviderSwitchLegs, ProviderTokenLimitsLegs,
-    ProviderTokenStatusLegs, ProviderWindowTurnLegs, SessionAccountMove, SessionToMove,
+    ProviderTokenStatusLegs, ProviderWindowTurnLegs, SessionMoveReport, SessionToMove,
     SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -471,11 +470,12 @@ impl ProviderSwitchLegs for ClaudeAccountLegs {
         &self,
         to: ProviderAccountId,
         sessions: Vec<SessionToMove>,
-        // Each session moves on its own process, so every one moved is named and none reported.
+        // Each session moves on its own process, so every move is named.
         _actor: DeviceId,
         accepted: SwitchMovesAccepted,
-    ) -> BoxFuture<'_, Vec<Result<SessionAccountMove, (SessionId, DriverError)>>> {
-        switch::move_claude_sessions(self, to, sessions, accepted).boxed()
+        report: SessionMoveReport,
+    ) -> BoxFuture<'_, ()> {
+        switch::move_claude_sessions(self, to, sessions, accepted, report).boxed()
     }
 }
 

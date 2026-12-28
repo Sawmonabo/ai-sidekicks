@@ -90,8 +90,8 @@ impl SwitchFixture {
 
     // The session's move from the default account onto `to`, as the switch leg answers it.
     async fn switch_to(&self, to: &ProviderAccountId) -> Result<SessionAccountMove, DriverError> {
-        let mut moves = self
-            .legs
+        let (report, results) = SessionAccountMove::collect_reports();
+        self.legs
             .move_sessions(
                 to.clone(),
                 vec![SessionToMove {
@@ -100,8 +100,10 @@ impl SwitchFixture {
                 }],
                 switching_person(),
                 oneshot::channel().0,
+                report,
             )
             .await;
+        let mut moves = results();
         assert_eq!(moves.len(), 1);
         moves.remove(0).map_err(|(_, error)| error)
     }
@@ -264,7 +266,8 @@ async fn a_held_restart_whose_binding_cannot_move_stays_on_the_old_account() {
     };
     switch.fixture.bindings.refuse_moves();
 
-    let moved = switch
+    let (report, results) = SessionAccountMove::collect_reports();
+    switch
         .legs
         .move_sessions(
             switch.to.clone(),
@@ -274,8 +277,10 @@ async fn a_held_restart_whose_binding_cannot_move_stays_on_the_old_account() {
             }],
             switching_person(),
             oneshot::channel().0,
+            report,
         )
         .await;
+    let moved = results();
 
     assert!(matches!(moved.as_slice(), [Err(_)]), "the switch fails");
     assert_eq!(

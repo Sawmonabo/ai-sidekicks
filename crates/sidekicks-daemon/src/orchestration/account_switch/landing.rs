@@ -5,7 +5,6 @@ use std::collections::hash_map::Entry;
 use std::error::Error;
 use std::sync::Arc;
 
-use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::agent::provider_binding::{
     AgentBindingChangeSource, AgentBindingContinuity, AgentBindingSwitchAccountState,
@@ -14,47 +13,127 @@ use sidekicks_contracts::agent::provider_binding::{
 };
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_provider::driver::contract::account::FirstRequestAfterMove;
+use sidekicks_provider::driver::contract::account::{
+    FirstRequestAfterMove, SessionAccountMoveOutcome, SessionMoveResult,
+};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_session::run::agent::lead_binding_guard;
 use sidekicks_session::run::stored_leg::{read_lead_binding, runtime_payer_guard};
-use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::events::session::appender::{
     SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
 };
 use sidekicks_store::events::session::read::session_read_bound;
 
-use super::{AccountSwitch, LandingLead};
+use super::{AccountSwitch, LandingLead, NamedLandings};
 use crate::orchestration::binding_switch::account_state_of;
 
-impl AccountSwitch {
-    // A cold lead may have moved several times while a busy peer waited. A matching payer
-    // alone cannot distinguish two moves to the same account. Claim only our own move and
-    // keep newer plans out through the guarded append, including its retries.
-    pub(super) async fn claim_move(
-        &self,
-        provider: &ProviderId,
-        session_id: SessionId,
-        switch_number: u64,
-    ) -> Option<KeyReadHold<'_, ProviderId>> {
-        let hold = self.locks.read(provider.clone()).await;
-        let mut held = lock(&self.held_moves);
-        let Entry::Occupied(entry) = held.targets.entry(session_id) else {
-            return None;
+impl NamedLandings {
+    // A provider keeps this session at the handoff until the guarded append completes.
+    // Neither the provider lock (possibly still held for acceptance) nor another driver
+    // call may stand between it and this acknowledgement.
+    pub(super) async fn settle(self: Arc<Self>, moved: SessionMoveResult) {
+        let (session_id, landing) = match moved {
+            Ok(moved) => (moved.session_id, Ok(moved.outcome)),
+            Err((session_id, error)) => (session_id, Err(error)),
         };
-        if entry.get().0 != switch_number {
-            return None;
+        let Some(mut lead) = lock(&self.leads).remove(&session_id) else {
+            return;
+        };
+        let switch = Arc::clone(&self.switch);
+        match landing {
+            Ok(SessionAccountMoveOutcome::Landed {
+                provider_account_id,
+                previous_provider_account_id,
+                first_request,
+            }) => {
+                // A newer plan can own the pending target already. Only the driver can
+                // say whether it replaced this move or followed an effective landing.
+                self.claim_move(session_id, true);
+                switch
+                    .land(
+                        &mut lead,
+                        previous_provider_account_id,
+                        &provider_account_id,
+                        &self.actor,
+                    )
+                    .await;
+                let watch = switch.watch_first_request(
+                    lead,
+                    provider_account_id,
+                    self.actor.clone(),
+                    first_request,
+                );
+                lock(&self.watches).push(watch);
+                lock(&self.settlements).push(tokio::spawn(async move {
+                    switch.reconcile_reviewed(session_id).await;
+                }));
+            }
+            Ok(SessionAccountMoveOutcome::Replaced { landed_on }) => {
+                tracing::debug!(
+                    %session_id,
+                    landed_on = landed_on.as_str(),
+                    "a newer switch replaced a session's move and records its landing"
+                );
+            }
+            Err(error) => {
+                // Never wait for the provider read lock on the acceptance path.
+                let landing = Arc::clone(&self);
+                lock(&self.settlements).push(tokio::spawn(async move {
+                    landing.fail(lead, error).await;
+                }));
+            }
         }
-        entry.remove();
-        Some(hold)
     }
 
-    // The driver has moved the conversation. A named switch still holds its provider for
-    // reading, while an independent report relies on the binding and payer guards alone.
+    // Retire only this plan's target and retry state, under the same lock as hold_moves.
+    fn claim_move(&self, session_id: SessionId, succeeded: bool) -> bool {
+        let mut held = lock(&self.switch.held_moves);
+        let Entry::Occupied(entry) = held.targets.entry(session_id) else {
+            return false;
+        };
+        if entry.get().0 != self.switch_number {
+            return false;
+        }
+        entry.remove();
+        if succeeded {
+            self.switch.update_failures(&self.provider, |told| {
+                told.remove(&session_id);
+            });
+        }
+        true
+    }
+
+    async fn fail(&self, lead: LandingLead, error: DriverError) {
+        let session_id = lead.session_id;
+        let _hold = self.switch.locks.read(self.provider.clone()).await;
+        if !self.claim_move(session_id, false) {
+            return;
+        }
+        // A retry of an owed follow tells each session of its failure once.
+        let is_told = self.is_following
+            && !lock(&self.switch.follows_owed)
+                .entry(self.provider.clone())
+                .or_default()
+                .insert(session_id);
+        if is_told {
+            tracing::warn!(
+                %session_id,
+                error = &error as &(dyn Error + 'static),
+                "a session following the current account failed to move onto it again"
+            );
+        } else {
+            self.switch
+                .record_failed(&lead, &self.to, &self.actor, &error)
+                .await;
+        }
+    }
+}
+
+impl AccountSwitch {
+    // The driver keeps this landing ordered with later moves of the same conversation.
     pub(super) async fn land(
         &self,
         lead: &mut LandingLead,
@@ -69,19 +148,6 @@ impl AccountSwitch {
                 "an account move's settlement was not appended"
             );
         }
-    }
-
-    // Keep the first request's result even if a newer move superseded the landing. The
-    // level control and hand-back can call the driver again, so neither holds the provider.
-    pub(super) async fn after_landing(
-        self: &Arc<Self>,
-        lead: LandingLead,
-        to: ProviderAccountId,
-        actor: DeviceId,
-        first_request: BoxFuture<'static, Result<FirstRequestAfterMove, DriverError>>,
-    ) -> BoxFuture<'static, ()> {
-        self.reconcile_reviewed(lead.session_id).await;
-        Arc::clone(self).watch_first_request(lead, to, actor, first_request)
     }
 
     // A model edit can land while the provider waits for a turn or another session. Preserve
@@ -143,7 +209,7 @@ impl AccountSwitch {
 
     // A prior move may have settled late. The level control reads the actual binding and the
     // person's current choice together rather than applying the landing's old snapshot.
-    async fn reconcile_reviewed(&self, session_id: SessionId) {
+    pub(super) async fn reconcile_reviewed(&self, session_id: SessionId) {
         if let Err(error) = self.deps.level_moves.reconcile_reviewed(session_id).await {
             tracing::warn!(
                 %session_id,
@@ -157,18 +223,19 @@ impl AccountSwitch {
     // account's login was handed the previous account back, which one `changeFailed` records. A
     // hand-back that could not be made leaves the session on `to`, whose login is gone, so it is
     // the same failure to the person, and its cause is logged.
-    fn watch_first_request(
-        self: Arc<Self>,
+    pub(super) fn watch_first_request(
+        self: &Arc<Self>,
         lead: LandingLead,
         to: ProviderAccountId,
         actor: DeviceId,
         first_request: BoxFuture<'static, Result<FirstRequestAfterMove, DriverError>>,
-    ) -> BoxFuture<'static, ()> {
-        async move {
+    ) -> tokio::task::JoinHandle<()> {
+        let switch = Arc::clone(self);
+        tokio::spawn(async move {
             match first_request.await {
                 Ok(FirstRequestAfterMove::Ran | FirstRequestAfterMove::Unobserved) => return,
                 Ok(FirstRequestAfterMove::HandedBack) => {
-                    self.reconcile_reviewed(lead.session_id).await
+                    switch.reconcile_reviewed(lead.session_id).await
                 }
                 Err(error) => tracing::warn!(
                     session_id = %lead.session_id,
@@ -176,18 +243,18 @@ impl AccountSwitch {
                     "a refused login after an account switch could not be handed back"
                 ),
             }
-            self.record_failed_with(
-                &lead,
-                &to,
-                &actor,
-                AgentBindingSwitchAccountState::ReauthRequired,
-            )
-            .await;
-        }
-        .boxed()
+            switch
+                .record_failed_with(
+                    &lead,
+                    &to,
+                    &actor,
+                    AgentBindingSwitchAccountState::ReauthRequired,
+                )
+                .await;
+        })
     }
 
-    pub(super) async fn record_failed(
+    async fn record_failed(
         &self,
         lead: &LandingLead,
         to: &ProviderAccountId,

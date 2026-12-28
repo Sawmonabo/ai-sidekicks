@@ -10,7 +10,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
-    SessionAccountMove, SessionToMove, SwitchMovesAccepted,
+    SessionAccountMove, SessionMoveReport, SessionToMove, SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::runtime_binding::store::RuntimeBindingMove;
@@ -20,8 +20,8 @@ use tokio::sync::oneshot;
 use super::CodexAccountLegs;
 use crate::service::home::{CodexConversationHome, CodexHomeKind};
 use crate::service::supervisor::{CodexService, CodexServiceId};
-use crate::service::switching::held::CodexSwitchLanding;
-use crate::service::switching::{CodexBindingMoveResult, CodexNamedMove};
+use crate::service::switching::CodexBindingMoveResult;
+use crate::service::switching::held::{CodexSwitchLanding, NamedSwitch};
 use crate::session::errors::CodexError;
 
 /// Moves each session on its own switching service. A failure in one place leaves the other
@@ -32,10 +32,10 @@ pub(crate) async fn move_codex_sessions(
     sessions: Vec<SessionToMove>,
     actor: DeviceId,
     accepted: SwitchMovesAccepted,
-) -> Vec<Result<SessionAccountMove, (SessionId, DriverError)>> {
+    report: SessionMoveReport,
+) {
     let mut groups: HashMap<CodexServiceId, (Arc<CodexService>, Vec<SessionToMove>)> =
         HashMap::new();
-    let mut results = Vec::new();
     for session in sessions {
         match service_for_move(legs, &to, session.session_id).await {
             Ok(service) => {
@@ -44,7 +44,7 @@ pub(crate) async fn move_codex_sessions(
                     .or_insert_with(|| (service, Vec::new()));
                 sessions.push(session);
             }
-            Err(error) => results.push(Err((session.session_id, error))),
+            Err(error) => report(Err((session.session_id, error))).await,
         }
     }
     let mut waits = Vec::new();
@@ -59,15 +59,14 @@ pub(crate) async fn move_codex_sessions(
             sessions,
             actor.clone(),
             held,
+            Arc::clone(&report),
         ));
     }
-    let (landings, ()) = tokio::join!(join_all(moves), async move {
+    tokio::join!(join_all(moves), async move {
         // A failed start drops its sender before any session waits on the provider.
         join_all(waits).await;
-        let _ = accepted.send(());
+        let _sent = accepted.send(());
     });
-    results.extend(landings.into_iter().flatten());
-    results
 }
 
 // Never treat an attached session as dormant just because its supervisor
@@ -130,60 +129,38 @@ async fn move_on_service(
     sessions: Vec<SessionToMove>,
     actor: DeviceId,
     accepted: SwitchMovesAccepted,
-) -> Vec<Result<SessionAccountMove, (SessionId, DriverError)>> {
-    let (named, landings): (Vec<_>, Vec<_>) = sessions
+    report: SessionMoveReport,
+) {
+    let ids = sessions
+        .iter()
+        .map(|session| session.session_id)
+        .collect::<Vec<_>>();
+    let named = sessions
         .into_iter()
-        .map(|session| {
-            let (moved, landed) = oneshot::channel();
-            let (watch, first_request) = oneshot::channel();
-            let named = CodexNamedMove {
-                session_id: session.session_id,
-                binding_id: session.binding_id,
-                moved,
-                first_request: watch,
-            };
-            (named, (session.session_id, landed, first_request))
-        })
-        .unzip();
-    let CodexSwitchLanding {
-        landed_on,
-        replaced,
-    } = match switch_service(legs, service, to, named, actor, accepted).await {
-        Ok(landing) => landing,
+        .map(|session| (session, Arc::clone(&report)))
+        .collect();
+    // The service records successful moves before releasing its login. Only a failure
+    // or a move replaced while it waited still needs an answer from this caller.
+    match switch_service(legs, service, to, named, actor, accepted).await {
+        Ok(CodexSwitchLanding {
+            landed_on,
+            replaced,
+        }) => {
+            for session_id in replaced {
+                report(Ok(SessionAccountMove::replaced(
+                    session_id,
+                    landed_on.clone(),
+                )))
+                .await;
+            }
+        }
         Err(error) => {
             let error = Arc::new(DriverError::from(error));
-            return landings
-                .into_iter()
-                .map(|(session_id, _landed, _first_request)| {
-                    Err((session_id, DriverError::shared(&error)))
-                })
-                .collect();
+            for session_id in ids {
+                report(Err((session_id, DriverError::shared(&error)))).await;
+            }
         }
-    };
-    join_all(
-        landings
-            .into_iter()
-            .map(|(session_id, landed, first_request)| {
-                let landed_on = landed_on.clone();
-                let is_replaced = replaced.contains(&session_id);
-                async move {
-                    if is_replaced {
-                        return Ok(SessionAccountMove::replaced(session_id, landed_on));
-                    }
-                    let previous = landed
-                        .await
-                        .unwrap_or_else(|error| Err(DriverError::Internal(Box::new(error))))
-                        .map_err(|error| (session_id, error))?;
-                    Ok(SessionAccountMove::watched(
-                        session_id,
-                        landed_on,
-                        previous,
-                        first_request,
-                    ))
-                }
-            }),
-    )
-    .await
+    }
 }
 
 /// Move a binding no queue took while the login hand still orders the write. A replacement
@@ -237,7 +214,7 @@ async fn switch_service(
     legs: &CodexAccountLegs,
     service: Arc<CodexService>,
     to: ProviderAccountId,
-    named: Vec<CodexNamedMove>,
+    named: Vec<NamedSwitch>,
     actor: DeviceId,
     accepted: SwitchMovesAccepted,
 ) -> Result<CodexSwitchLanding, CodexError> {
@@ -253,7 +230,7 @@ async fn switch_service(
         // A replacement must never cause this retired supervisor to relaunch.
         service.connection()?;
     }
-    for session in &named {
+    for (session, _) in &named {
         if attached_service(legs, &to, session.session_id)
             .map_err(CodexError::Driver)?
             .is_some_and(|current| !Arc::ptr_eq(&service, &current))

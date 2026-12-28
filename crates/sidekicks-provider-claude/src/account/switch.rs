@@ -12,7 +12,8 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::account::{
-    FirstRequestAfterMove, SessionAccountMove, SessionToMove, SwitchMovesAccepted,
+    FirstRequestAfterMove, SessionAccountMove, SessionMoveReport, SessionToMove,
+    SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
@@ -30,7 +31,7 @@ use crate::session::restart::account_move::{
 // A session's move once asked: landed already, or waiting in the restarts for its relaunch.
 enum ClaudeMoveAsked {
     Landed(SessionAccountMove),
-    Waiting(ClaudeMoveWaiting),
+    Waiting(ClaudeMoveWaiting, oneshot::Sender<()>),
 }
 
 // A move waiting for its relaunch: where its landing is told, and what a login refusal on its
@@ -61,30 +62,38 @@ pub(super) async fn move_claude_sessions(
     to: ProviderAccountId,
     sessions: Vec<SessionToMove>,
     accepted: SwitchMovesAccepted,
-) -> Vec<Result<SessionAccountMove, (SessionId, DriverError)>> {
-    let asked = join_all(sessions.into_iter().map(|session| {
-        let session_id = session.session_id;
-        let to = to.clone();
-        async move {
-            ask_claude_move(legs, to, session)
-                .await
-                .map_err(|error| (session_id, error))
-        }
-    }))
-    .await;
-    // The daemon may stop waiting for the answer.
-    accepted.send(()).unwrap_or(());
-    join_all(asked.into_iter().map(|asked| async move {
-        match asked {
-            Ok(ClaudeMoveAsked::Landed(moved)) => Ok(moved),
-            Ok(ClaudeMoveAsked::Waiting(waiting)) => {
-                let session_id = waiting.session_id;
-                waiting.land().await.map_err(|error| (session_id, error))
+    report: SessionMoveReport,
+) {
+    let mut waits = Vec::new();
+    let moves = sessions
+        .into_iter()
+        .map(|session| {
+            let session_id = session.session_id;
+            let to = to.clone();
+            let report = Arc::clone(&report);
+            let (held, wait) = oneshot::channel();
+            waits.push(wait);
+            async move {
+                match ask_claude_move(legs, to, session).await {
+                    Ok(ClaudeMoveAsked::Waiting(waiting, recorded)) => {
+                        // A newer switch may now replace this request while the turn runs.
+                        drop(held);
+                        let landing = waiting.land().await.map_err(|error| (session_id, error));
+                        report(landing).await;
+                        drop(recorded);
+                    }
+                    // A cold binding has no relaunch reservation. Keep the provider writer
+                    // until the daemon has seen its move.
+                    Ok(ClaudeMoveAsked::Landed(moved)) => report(Ok(moved)).await,
+                    Err(error) => report(Err((session_id, error))).await,
+                }
             }
-            Err(failed) => Err(failed),
-        }
-    }))
-    .await
+        })
+        .collect::<Vec<_>>();
+    tokio::join!(join_all(moves), async move {
+        join_all(waits).await;
+        let _sent = accepted.send(());
+    });
 }
 
 // Asks one session's move: a session with no live process moves at once, a live one's relaunch
@@ -107,8 +116,11 @@ async fn ask_claude_move(
             // binding moves first, so a failure leaves the restart on its original payer.
             ClaudeSessionStanding::Held { ended, .. } => {
                 restarts.check_stored_move(&session).await?;
-                if !matches!(restarts.standing(session.session_id), ClaudeSessionStanding::Held { ended: ref now, .. } if Arc::ptr_eq(now, &ended))
-                {
+                if !matches!(
+                    restarts.standing(session.session_id),
+                    ClaudeSessionStanding::Held { ended: ref now, .. }
+                        if Arc::ptr_eq(now, &ended)
+                ) {
                     continue;
                 }
                 let previous = ended.admitted_provider_account_id();
@@ -151,21 +163,26 @@ async fn ask_claude_move(
         binding_id: session.binding_id.clone(),
     };
     let (watch, heard) = oneshot::channel();
+    let (recorded, wait) = oneshot::channel();
     let landing = restarts
         .ask_account_move(
             session.session_id,
             to,
             leg,
             ClaudeAccountMoveAsker::Person(watch),
+            Some(wait),
         )
         .await;
-    Ok(ClaudeMoveAsked::Waiting(ClaudeMoveWaiting {
-        bindings: Arc::clone(&legs.bindings),
-        establishment,
-        session_id: session.session_id,
-        heard,
-        landing,
-    }))
+    Ok(ClaudeMoveAsked::Waiting(
+        ClaudeMoveWaiting {
+            bindings: Arc::clone(&legs.bindings),
+            establishment,
+            session_id: session.session_id,
+            heard,
+            landing,
+        },
+        recorded,
+    ))
 }
 
 impl ClaudeMoveWaiting {

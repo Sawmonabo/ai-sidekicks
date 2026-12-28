@@ -229,16 +229,19 @@ async fn a_switch_is_one_login_whose_answer_moves_each_session_in_its_place() {
         send_frame(scripted, "item/completed");
         login
     };
-    let (moved, login) = tokio::join!(
+    let (report, results) = SessionAccountMove::collect_reports();
+    let ((), login) = tokio::join!(
         move_codex_sessions(
             &fixture.legs,
             to,
             sessions,
             switching_person(),
-            oneshot::channel().0
+            oneshot::channel().0,
+            report
         ),
         script
     );
+    let moved = results();
     let replies = format!(
         "{:?}",
         moved
@@ -329,16 +332,19 @@ async fn a_refused_login_moves_nothing_and_fails_every_move_with_the_refusal() {
             "error": {"code": -32600, "message": "the workspace is not allowed"},
         }));
     };
-    let (moved, ()) = tokio::join!(
+    let (report, results) = SessionAccountMove::collect_reports();
+    let ((), ()) = tokio::join!(
         move_codex_sessions(
             &fixture.legs,
             to,
             sessions,
             switching_person(),
-            oneshot::channel().0
+            oneshot::channel().0,
+            report
         ),
         script
     );
+    let moved = results();
 
     let carried = fixture.scripted.service.provider_account_id();
     let readings = fixture.scripted.service.rate_limit_reading().observation;
@@ -400,17 +406,20 @@ async fn a_renewal_waiting_on_a_switch_hands_nothing_once_the_switch_lands() {
             .answer(&login, &json!({"type": "chatgptAuthTokens"}));
         renewal_login
     };
-    let (moved, renewed, renewal_login) = tokio::join!(
+    let (report, results) = SessionAccountMove::collect_reports();
+    let ((), renewed, renewal_login) = tokio::join!(
         move_codex_sessions(
             legs,
             to.clone(),
             sessions,
             switching_person(),
-            oneshot::channel().0
+            oneshot::channel().0,
+            report
         ),
         renewal,
         script
     );
+    let moved = results();
     answer_check(&mut fixture.scripted).await;
     let after = fixture.unread_requests();
 
@@ -437,16 +446,19 @@ async fn a_switch_login_never_answered_leaves_the_carried_account_unknown() {
     let sessions = vec![fixture.session.clone()];
     tokio::time::pause();
     let scripted = &mut fixture.scripted;
-    let (moved, _login) = tokio::join!(
+    let (report, results) = SessionAccountMove::collect_reports();
+    let ((), _login) = tokio::join!(
         move_codex_sessions(
             &fixture.legs,
             to,
             sessions,
             switching_person(),
-            oneshot::channel().0
+            oneshot::channel().0,
+            report
         ),
         scripted.next_request(ACCOUNT_LOGIN_START_METHOD)
     );
+    let moved = results();
     tokio::time::resume();
 
     assert!(moved.iter().all(Result::is_err));

@@ -15,7 +15,6 @@ use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, ProviderAccountId, ProviderAuthMode,
 };
 use sidekicks_contracts::provider::account::sign_in::ProviderSignInArm;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::account::home_lock::AccountHomeLock;
@@ -26,7 +25,7 @@ use sidekicks_provider::driver::contract::account::{
     MemoryImportStore, ProviderAccountLegs, ProviderMemoryImportLegs, ProviderObservation,
     ProviderObserveLegs, ProviderSignInHandle, ProviderSignInLegs, ProviderSignInObservation,
     ProviderSignInStart, ProviderSignOutProgress, ProviderSwitchLegs, ProviderTokenLimitsLegs,
-    ProviderTokenStatusLegs, ProviderWindowTurnLegs, SessionAccountMove, SessionToMove,
+    ProviderTokenStatusLegs, ProviderWindowTurnLegs, SessionMoveReport, SessionToMove,
     SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -304,8 +303,9 @@ impl ProviderSwitchLegs for CodexAccountLegs {
         sessions: Vec<SessionToMove>,
         actor: DeviceId,
         accepted: SwitchMovesAccepted,
-    ) -> BoxFuture<'_, Vec<Result<SessionAccountMove, (SessionId, DriverError)>>> {
-        switch::move_codex_sessions(self, to, sessions, actor, accepted).boxed()
+        report: SessionMoveReport,
+    ) -> BoxFuture<'_, ()> {
+        switch::move_codex_sessions(self, to, sessions, actor, accepted, report).boxed()
     }
 }
 

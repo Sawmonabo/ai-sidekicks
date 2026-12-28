@@ -38,8 +38,8 @@ impl SessionAccountMoveRecord {
         }
     }
 
-    /// Reads `moved`'s session's lead, then lands it on the account its move names on a
-    /// task of its own, by `actor` or else this machine's own device, answering that task; `None`
+    /// Reads `moved`'s session's lead, then records the move by `actor` or this machine's
+    /// own device and returns the task watching its first request; `None`
     /// for a move a newer one replaced, which that one records, and, logged, where the switch is
     /// gone, as while the daemon stops, the lead cannot be read or the log names no lead.
     pub(crate) async fn land(
@@ -63,7 +63,7 @@ impl SessionAccountMoveRecord {
             );
             return None;
         };
-        // Capture the lead that received the report. The detached task checks its identity
+        // Capture the lead that received the report. The guarded append checks its identity
         // again and uses the binding and payer current at the write.
         let damaged_from = Arc::clone(&switch.deps.read_damaged_from_sequence);
         let read = switch
@@ -99,12 +99,13 @@ impl SessionAccountMoveRecord {
             }
         };
         let actor = actor.unwrap_or_else(|| self.machine_device_id.clone());
+        switch
+            .land(&mut lead, previous_provider_account_id, &to, &actor)
+            .await;
+        let watch = switch.watch_first_request(lead, to, actor, first_request);
         Some(tokio::spawn(async move {
-            switch
-                .land(&mut lead, previous_provider_account_id, &to, &actor)
-                .await;
-            let watch = switch.after_landing(lead, to, actor, first_request).await;
-            watch.await;
+            switch.reconcile_reviewed(session_id).await;
+            super::finish_landings(vec![watch]).await;
         }))
     }
 }

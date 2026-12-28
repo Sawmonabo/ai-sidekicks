@@ -7,7 +7,7 @@
 //! - A switch runs under its provider's lock until the driver has accepted every move.
 //!   A later switch can then join pending moves in the driver. It compares its target with
 //!   each session's pending destination, so switching back can replace a pending move too.
-//!   Only the latest move for a session records its result. A refused login hands back
+//!   Each effective move records its own result. A refused login hands back
 //!   the account on which the conversation ran.
 //! - A dead target refuses before the mark moves or any session is sent anything: an account not
 //!   registered or being removed, a home that is gone, or a sign-in its stored reading says is
@@ -48,9 +48,8 @@
 //!   that changes account outside a switch or one a switch did not name, lands through
 //!   [`move_record::SessionAccountMoveRecord`] as a switch's lead lands: the same `changed`, by
 //!   the person whose switch moved it or else this machine's own device, the level move and the
-//!   first request's hand-back. The record only reads the session's lead and lands it
-//!   on a task of its own, so a driver may report from inside its own session's task or its
-//!   service's start.
+//!   first request's hand-back. Only the guarded append runs on the caller. Level changes and
+//!   first-request watches run independently so a driver can report on its own session task.
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -79,9 +78,7 @@ use sidekicks_provider::account::registry::{CurrentAccountMark, ProviderAccountR
 use sidekicks_provider::account::sign_in::{
     AccountsInFlight, InFlightGuard, SignedInAccountWatcher,
 };
-use sidekicks_provider::driver::contract::account::{
-    ProviderSwitchLegs, SessionAccountMoveOutcome, SessionToMove,
-};
+use sidekicks_provider::driver::contract::account::{ProviderSwitchLegs, SessionToMove};
 use sidekicks_provider::driver::{CurrentProviderAccount, ProviderAccountReader};
 use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_session::run::agent::{SessionLead, read_provider_session_leads};
@@ -191,6 +188,20 @@ pub(crate) struct CurrentAccountMade {
     /// been answered or is no longer to come; where a sign-in or a reset held the account at the
     /// press, not before that act let it go.
     pub(crate) settled: JoinHandle<()>,
+}
+
+// The driver may report on different tasks. Each lead can settle only once. Startup
+// waits for the level checks and failure records, never for a first request.
+struct NamedLandings {
+    switch: Arc<AccountSwitch>,
+    provider: ProviderId,
+    to: ProviderAccountId,
+    actor: DeviceId,
+    switch_number: u64,
+    is_following: bool,
+    leads: Mutex<HashMap<SessionId, LandingLead>>,
+    settlements: Mutex<Vec<JoinHandle<()>>>,
+    watches: Mutex<Vec<JoinHandle<()>>>,
 }
 
 // One lead whose move lands: its session, the lead, and its declared binding.
@@ -755,7 +766,7 @@ impl AccountSwitch {
             drop(hold);
             return futures::future::ready(()).boxed();
         }
-        let (sessions, mut leads): (Vec<_>, HashMap<_, _>) = leads
+        let (sessions, leads): (Vec<_>, HashMap<_, _>) = leads
             .into_iter()
             .map(|lead| {
                 let session_id = lead.landing.session_id;
@@ -768,12 +779,29 @@ impl AccountSwitch {
                 )
             })
             .unzip();
+        let landings = Arc::new(NamedLandings {
+            switch: Arc::clone(self),
+            provider,
+            to: to.clone(),
+            actor: actor.clone(),
+            switch_number,
+            is_following,
+            leads: Mutex::new(leads),
+            settlements: Mutex::default(),
+            watches: Mutex::default(),
+        });
+        let recorder = Arc::clone(&landings);
         let (accepted, is_accepted) = oneshot::channel();
-        let moves = legs.move_sessions(to.clone(), sessions, actor.clone(), accepted);
+        let moves = legs.move_sessions(
+            to,
+            sessions,
+            actor,
+            accepted,
+            Arc::new(move |moved| Arc::clone(&recorder).settle(moved).boxed()),
+        );
         let landed = async {
-            let results = moves.await;
+            moves.await;
             self.let_go_in_flight(in_flight_guard);
-            results
         };
         let let_go_lock = async move {
             // A dropped sender also leaves no outstanding admission.
@@ -781,77 +809,14 @@ impl AccountSwitch {
             drop(hold);
         };
         // When the driver accepts and lands together, release the target first.
-        let (results, ()) = futures::join!(landed, let_go_lock);
-        let mut first_requests = Vec::new();
-        for moved in results {
-            let (session_id, landing) = match moved {
-                Ok(moved) => (moved.session_id, Ok(moved.outcome)),
-                Err((session_id, error)) => (session_id, Err(error)),
-            };
-            let Some(mut lead) = leads.remove(&session_id) else {
-                continue;
-            };
-            let hold = self.claim_move(&provider, session_id, switch_number).await;
-            if hold.is_some() && landing.is_ok() {
-                self.update_failures(&provider, |told| {
-                    told.remove(&session_id);
-                });
-            }
-            match landing {
-                Ok(SessionAccountMoveOutcome::Landed {
-                    provider_account_id,
-                    previous_provider_account_id,
-                    first_request,
-                }) => {
-                    if hold.is_some() {
-                        self.land(
-                            &mut lead,
-                            previous_provider_account_id,
-                            &provider_account_id,
-                            &actor,
-                        )
-                        .await;
-                    }
-                    drop(hold);
-                    let watch = self
-                        .after_landing(lead, provider_account_id, actor.clone(), first_request)
-                        .await;
-                    first_requests.push(watch);
-                }
-                Ok(SessionAccountMoveOutcome::Replaced { landed_on }) => {
-                    tracing::debug!(
-                        %session_id,
-                        landed_on = landed_on.as_str(),
-                        "a newer switch replaced a session's move and records its landing"
-                    );
-                }
-                Err(error) => {
-                    if hold.is_none() {
-                        continue;
-                    }
-                    // A retry of an owed follow tells each session of its failure once.
-                    let is_told = is_following
-                        && !lock(&self.follows_owed)
-                            .entry(provider.clone())
-                            .or_default()
-                            .insert(session_id);
-                    if is_told {
-                        tracing::warn!(
-                            %session_id,
-                            error = &error as &(dyn Error + 'static),
-                            "a session following the current account failed to move onto it \
-                             again"
-                        );
-                    } else {
-                        self.record_failed(&lead, &to, &actor, &error).await;
-                    }
-                }
-            }
-        }
+        futures::join!(landed, let_go_lock);
+        let settlements = std::mem::take(&mut *lock(&landings.settlements));
+        finish_landings(settlements).await;
+        let first_requests = std::mem::take(&mut *lock(&landings.watches));
         lock(&self.held_moves)
             .targets
             .retain(|_session_id, (switch, _target)| *switch != switch_number);
-        join_all(first_requests).map(drop).boxed()
+        finish_landings(first_requests).boxed()
     }
 }
 
@@ -866,6 +831,18 @@ impl SessionLevelMoves for ProviderSessions {
                 .map_err(Into::into)
         }
         .boxed()
+    }
+}
+
+// These tasks are already running independently of the other sessions in the switch.
+async fn finish_landings(tasks: Vec<JoinHandle<()>>) {
+    for result in join_all(tasks).await {
+        if let Err(error) = result {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "an account move stopped during settlement"
+            );
+        }
     }
 }
 

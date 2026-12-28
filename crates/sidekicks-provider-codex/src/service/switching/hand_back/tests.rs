@@ -154,16 +154,19 @@ impl Fixture {
     // Switches from the account left onto the other for `person`, naming the lead's session, and
     // answers the named session's move once it landed.
     async fn switch(&mut self, person: DeviceId) -> SessionAccountMove {
-        let (moved, _login) = tokio::join!(
+        let (report, results) = SessionAccountMove::collect_reports();
+        let ((), _login) = tokio::join!(
             move_codex_sessions(
                 &self.legs,
                 self.to.clone(),
                 vec![self.lead.clone()],
                 person,
-                oneshot::channel().0
+                oneshot::channel().0,
+                report
             ),
             answer_through_login(&mut self.switching, false)
         );
+        let moved = results();
         let mut moved = moved.into_iter();
         let named = moved
             .next()

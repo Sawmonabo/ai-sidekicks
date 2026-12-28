@@ -16,8 +16,8 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::account::sign_in::AccountsInFlight;
 use sidekicks_provider::driver::contract::account::{
-    FirstRequestAfterMove, ProviderSwitchLegs, SessionAccountMove, SessionToMove,
-    SwitchMovesAccepted,
+    FirstRequestAfterMove, ProviderSwitchLegs, SessionAccountMove, SessionMoveReport,
+    SessionToMove, SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStore;
@@ -95,7 +95,8 @@ impl ProviderSwitchLegs for RecordedSwitchLegs {
         sessions: Vec<SessionToMove>,
         _actor: DeviceId,
         accepted: SwitchMovesAccepted,
-    ) -> BoxFuture<'_, Vec<Result<SessionAccountMove, (SessionId, DriverError)>>> {
+        report: SessionMoveReport,
+    ) -> BoxFuture<'_, ()> {
         lock(&self.is_target_in_flight).push(self.accounts_in_flight.is_in_flight(&to));
         lock(&self.calls).push((to.clone(), sessions.clone()));
         let script = lock(&self.script).clone();
@@ -111,11 +112,10 @@ impl ProviderSwitchLegs for RecordedSwitchLegs {
             if let Some(gate) = gate {
                 gate.await.expect("the test opens the gate");
             }
-            let mut moves = Vec::new();
             for session in sessions {
                 let session_id = session.session_id;
                 if replaced.contains(&session_id) {
-                    moves.push(Ok(SessionAccountMove::replaced(session_id, to.clone())));
+                    report(Ok(SessionAccountMove::replaced(session_id, to.clone()))).await;
                     continue;
                 }
                 let scripted = script
@@ -129,7 +129,7 @@ impl ProviderSwitchLegs for RecordedSwitchLegs {
                     }
                     ScriptedMove::FirstRequestNeverComes => futures::future::pending().boxed(),
                     ScriptedMove::Refused => {
-                        moves.push(Err((session_id, refused_login())));
+                        report(Err((session_id, refused_login()))).await;
                         continue;
                     }
                 };
@@ -138,14 +138,14 @@ impl ProviderSwitchLegs for RecordedSwitchLegs {
                     .move_account(&session.binding_id.into(), &[], &to)
                     .await
                     .expect("the conversation moves");
-                moves.push(Ok(SessionAccountMove::landed(
+                report(Ok(SessionAccountMove::landed(
                     session_id,
                     to.clone(),
                     previous,
                     first_request,
-                )));
+                )))
+                .await;
             }
-            moves
         }
         .boxed()
     }

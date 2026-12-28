@@ -6,12 +6,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use futures::future::join_all;
 use secrecy::SecretString;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::account::home_lock::AccountHomeLock;
 use sidekicks_provider::driver::ProviderAccountFolders;
+use sidekicks_provider::driver::contract::account::{
+    SessionAccountMove, SessionMoveReport, SessionToMove,
+};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
@@ -48,13 +52,16 @@ pub(crate) struct CodexSwitchLanding {
     pub(crate) replaced: Vec<SessionId>,
 }
 
+/// Keep the reporter with the requested session so a replacement also replaces its reporter.
+pub(crate) type NamedSwitch = (SessionToMove, SessionMoveReport);
+
 // A switch held until every model request finishes: the account it moves to, the
 // sessions it names, the person whose switch it is and each caller it lands for.
 pub(super) struct HeldSwitch {
     hold: LoginHold,
     requires_empty: bool,
     to: ProviderAccountId,
-    named: Vec<(usize, CodexNamedMove)>,
+    named: Vec<(usize, NamedSwitch)>,
     actor: Option<DeviceId>,
     callers: Vec<HeldCaller>,
 }
@@ -71,21 +78,21 @@ impl HeldSwitch {
     fn join(
         &mut self,
         to: ProviderAccountId,
-        named: Vec<CodexNamedMove>,
+        named: Vec<NamedSwitch>,
         asker: CodexSwitchAsker,
         landing: oneshot::Sender<Result<CodexSwitchLanding, CodexError>>,
     ) {
         let caller = self.callers.len();
-        for session in named {
+        for (session, report) in named {
             if let Some(at) = self
                 .named
                 .iter()
-                .position(|(_, held)| held.session_id == session.session_id)
+                .position(|(_, (held, _))| held.session_id == session.session_id)
             {
                 let (older, _) = self.named.remove(at);
                 self.callers[older].replaced.push(session.session_id);
             }
-            self.named.push((caller, session));
+            self.named.push((caller, (session, report)));
         }
         match asker {
             CodexSwitchAsker::Person(actor) => {
@@ -211,7 +218,7 @@ impl CodexSwitchingAccount {
         &self,
         service: &Arc<CodexService>,
         to: ProviderAccountId,
-        named: Vec<CodexNamedMove>,
+        named: Vec<NamedSwitch>,
         asker: CodexSwitchAsker,
         accepted: Option<oneshot::Sender<()>>,
     ) -> Result<CodexSwitchLanding, CodexError> {
@@ -274,7 +281,37 @@ impl CodexSwitchingAccount {
         } = lock(&self.held)
             .take()
             .expect("a held switch is taken once, by the task its hold started");
-        let named: Vec<_> = named.into_iter().map(|(_, session)| session).collect();
+        let (named, reports): (Vec<_>, Vec<_>) = named
+            .into_iter()
+            .map(|(_, (session, report))| {
+                let session_id = session.session_id;
+                let landed_on = to.clone();
+                let (moved, landed) = oneshot::channel();
+                let (watch, first_request) = oneshot::channel();
+                let movement = CodexNamedMove {
+                    session_id,
+                    binding_id: session.binding_id,
+                    moved,
+                    first_request: watch,
+                };
+                let settle = async move {
+                    let result = landed
+                        .await
+                        .unwrap_or_else(|error| Err(DriverError::Internal(Box::new(error))))
+                        .map(|previous| {
+                            SessionAccountMove::watched(
+                                session_id,
+                                landed_on,
+                                previous,
+                                first_request,
+                            )
+                        })
+                        .map_err(|error| (session_id, error));
+                    report(result).await;
+                };
+                (movement, settle)
+            })
+            .unzip();
         let mut restore = None;
         let landed = if named.is_empty()
             && actor.is_none()
@@ -310,6 +347,11 @@ impl CodexSwitchingAccount {
                 Err(error) => Err(error),
             }
         };
+        // The queue returns its ordered binding write without waiting for another
+        // login. Keep later hands and model requests out through the daemon's append.
+        if landed.is_ok() {
+            join_all(reports).await;
+        }
         // Release our admission hold only after the payer can be verified again.
         let revision = self.windows.revision();
         drop(hand);

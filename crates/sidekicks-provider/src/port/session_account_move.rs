@@ -13,9 +13,9 @@ use crate::driver::contract::account::SessionAccountMove;
 pub trait SessionAccountMoveRecorder: Send + Sync {
     /// Lands `moved`'s session on the account its move names, its bindings moved there already, as
     /// a switch's move lands: by `actor`, the person whose switch moved it, or this machine's own
-    /// device where `None`, with its level and its first request's hand-back. The landing runs on
-    /// a task of its own, so a driver may report from inside its own session's task; it never
-    /// fails back into the driver, which has nothing to undo.
+    /// device where `None`. Records before returning to the session queue. The level check and
+    /// first request's hand-back run separately so the driver can report on its own task.
+    /// A recording failure is logged. The driver has nothing to undo.
     fn record_account_moved(
         &self,
         moved: SessionAccountMove,

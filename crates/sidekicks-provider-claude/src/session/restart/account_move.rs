@@ -48,6 +48,7 @@ struct ClaudeAskedAccountMove {
     asker: ClaudeAccountMoveAsker,
     landed: AccountLandingSender,
     joined: Vec<AccountLandingSender>,
+    recorded: Option<oneshot::Receiver<()>>,
 }
 
 // One queued move after it reserved both the idle process and its successor.
@@ -347,7 +348,7 @@ impl ClaudeSessionRestarts {
         asker: ClaudeAccountMoveAsker,
     ) -> Result<bool, DriverError> {
         let landing = self
-            .ask_account_move(session_id, provider_account_id, leg, asker)
+            .ask_account_move(session_id, provider_account_id, leg, asker, None)
             .await;
         match landing.await {
             Ok(result) => result.map(|landing| !landing.is_replaced),
@@ -363,6 +364,7 @@ impl ClaudeSessionRestarts {
         provider_account_id: ProviderAccountId,
         leg: ClaudeLegBinding,
         asker: ClaudeAccountMoveAsker,
+        recorded: Option<oneshot::Receiver<()>>,
     ) -> oneshot::Receiver<Result<ClaudeAccountLanding, DriverError>> {
         let (landed, landing) = oneshot::channel();
         let is_started = loop {
@@ -392,6 +394,7 @@ impl ClaudeSessionRestarts {
                         leg,
                         asker,
                         landed,
+                        recorded,
                         joined: Vec::new(),
                     });
                     // Turn release checks the same table before starting a parked move.
@@ -422,13 +425,19 @@ impl ClaudeSessionRestarts {
                 let landed = restarts
                     .relaunch_now_on_account(
                         next.close,
-                        next.relaunching,
+                        &next.relaunching,
                         asked.provider_account_id,
                         asked.leg,
                         asked.asker,
                     )
                     .await;
                 answer_account_landing(asked.landed, asked.joined, landed);
+                // Keep the reservation through the guarded append. A replacement or a
+                // caller that stopped waiting drops its sender and never holds a turn.
+                if let Some(recorded) = asked.recorded {
+                    let _finished = recorded.await;
+                }
+                drop(next.relaunching);
             }
         });
     }
@@ -528,7 +537,7 @@ impl ClaudeSessionRestarts {
     async fn relaunch_now_on_account(
         &self,
         close: ClaudeSlotClose,
-        relaunching: ClaudeRelaunchMark<'_>,
+        relaunching: &ClaudeRelaunchMark<'_>,
         provider_account_id: ProviderAccountId,
         mut leg: ClaudeLegBinding,
         asker: ClaudeAccountMoveAsker,
@@ -622,7 +631,6 @@ impl ClaudeSessionRestarts {
         if let Some(answer) = answer {
             self.record_relaunch(session_id, answer).await?;
         }
-        drop(relaunching);
         if let Some(change) = &build_change {
             self.post_notice(
                 session_id,
