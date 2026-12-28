@@ -87,30 +87,48 @@ pub struct SupersededTurns {
     pub cuts: Vec<SupersedingCut>,
 }
 
+/// A run's rollback targets in log order. Wait for the whole batch before
+/// lowering earlier epochs, so reading a long history takes linear time.
+#[derive(Default)]
+pub struct RollbackCuts(Vec<SupersedingCut>);
+
+impl RollbackCuts {
+    /// Append one accepted rollback of the next epoch.
+    pub fn push(&mut self, point: SourcePosition) {
+        let source_epoch = u64::try_from(self.0.len())
+            .ok()
+            .and_then(SafeInt::new)
+            .map(SourceEpoch)
+            .expect("a run's rollbacks number far fewer than 2^53");
+        self.0.push(SupersedingCut {
+            source_epoch,
+            point,
+        });
+    }
+
+    /// Each epoch keeps positions through the lowest target from that epoch onward.
+    pub fn finish(mut self, run_id: RunId) -> SupersededTurns {
+        if let Some((last, earlier)) = self.0.split_last_mut() {
+            let mut end = last.point;
+            for cut in earlier.iter_mut().rev() {
+                end = end.min(cut.point);
+                cut.point = end;
+            }
+        }
+        SupersededTurns {
+            run_id,
+            cuts: self.0,
+        }
+    }
+}
+
 /// Adds the run's next accepted rollback, which rewound epoch `turns.cuts.len()` to `point`. An
 /// earlier epoch's point drops to it when it lies lower.
 pub fn add_superseding_cut(turns: &SupersededTurns, point: SourcePosition) -> SupersededTurns {
-    let next_epoch = u64::try_from(turns.cuts.len())
-        .ok()
-        .and_then(SafeInt::new)
-        .map(SourceEpoch)
-        .expect("a run's rollbacks number far fewer than 2^53");
-    let mut cuts: Vec<SupersedingCut> = turns
-        .cuts
-        .iter()
-        .map(|cut| SupersedingCut {
-            source_epoch: cut.source_epoch,
-            point: cut.point.min(point),
-        })
-        .collect();
-    cuts.push(SupersedingCut {
-        source_epoch: next_epoch,
-        point,
-    });
-    SupersededTurns {
-        run_id: turns.run_id,
-        cuts,
-    }
+    let mut batch = RollbackCuts(Vec::with_capacity(turns.cuts.len() + 1));
+    batch.0.extend_from_slice(&turns.cuts);
+    batch.push(point);
+    batch.finish(turns.run_id)
 }
 
 /// The stamp a row of the run made at `source` carries, superseded when its epoch's cut lies

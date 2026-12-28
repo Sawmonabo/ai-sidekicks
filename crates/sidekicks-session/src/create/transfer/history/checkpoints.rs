@@ -31,6 +31,8 @@ impl From<SupersededTurnsReadError> for TransferError {
     }
 }
 
+// Bound the temporary run and rollback cache separately from the retained anchors.
+// A skipped checkpoint can grow the cache without adding bytes to the transfer.
 fn budget(cancel: &CancellationToken) -> impl FnMut(usize) -> Result<(), TransferError> + '_ {
     let mut remaining = METADATA_BYTES;
     move |bytes| {
@@ -53,27 +55,21 @@ pub(super) fn capture(
     // A steer may already have been undone. Choose the last surviving position
     // of each Git turn, even if its opening and steers were sent out of order.
     let mut last = HashMap::new();
-    visit_fork_checkpoints(
-        reader,
-        damaged,
-        session,
-        || check_cancel(cancel),
-        |stored| {
-            let point = stored.checkpoint;
-            if point.is_bring_back() {
-                return Ok(());
-            }
-            // Reserve both separators now. WorkReader charges the report as it reads it.
-            charge(json_utf8_byte_length(&(&point, &stored.turn_opening_id))? + 2)?;
-            let position = (point.turn.position, point.message_sequence);
-            let end = last
-                .entry((point.run_id, point.turn_number))
-                .or_insert(position);
-            *end = (*end).max(position);
-            points.push((point, stored.turn_opening_id));
-            Ok(())
-        },
-    )?;
+    visit_fork_checkpoints(reader, damaged, session, budget(cancel), |stored| {
+        let point = stored.checkpoint;
+        if point.is_bring_back() {
+            return Ok(());
+        }
+        // Reserve both separators now. WorkReader charges the report as it reads it.
+        charge(json_utf8_byte_length(&(&point, &stored.turn_opening_id))? + 2)?;
+        let position = (point.turn.position, point.message_sequence);
+        let end = last
+            .entry((point.run_id, point.turn_number))
+            .or_insert(position);
+        *end = (*end).max(position);
+        points.push((point, stored.turn_opening_id));
+        Ok(())
+    })?;
     points
         .into_iter()
         .map(|(point, opening)| {
@@ -122,20 +118,14 @@ pub(super) fn restore(
     if !cuts.0.is_empty() {
         let mut retired = Vec::new();
         charge(2)?;
-        visit_fork_checkpoints(
-            reader,
-            damaged,
-            session,
-            || check_cancel(cancel),
-            |stored| {
-                let point = stored.checkpoint;
-                if !point.is_bring_back() && cuts.reaches(&point) {
-                    charge(json_utf8_byte_length(&point.checkpoint_id)? + 1)?;
-                    retired.push(point.checkpoint_id);
-                }
-                Ok(())
-            },
-        )?;
+        visit_fork_checkpoints(reader, damaged, session, budget(cancel), |stored| {
+            let point = stored.checkpoint;
+            if !point.is_bring_back() && cuts.reaches(&point) {
+                charge(json_utf8_byte_length(&point.checkpoint_id)? + 1)?;
+                retired.push(point.checkpoint_id);
+            }
+            Ok(())
+        })?;
         if !retired.is_empty() {
             statements.extend(retire_returned_points(session, &retired));
         }

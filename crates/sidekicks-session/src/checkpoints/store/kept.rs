@@ -40,7 +40,8 @@ use super::{
     Checkpoint, CheckpointBoundary, ReachedBindings, StoredCheckpoint, stored_checkpoint_of,
 };
 use crate::run::superseded::{
-    StoredRollbackMismatchError, SupersededTurnsReadError, read_superseded_turns,
+    StoredRollbackMismatchError, SupersededTurnsReadError, read_run_rollbacks,
+    read_superseded_turns,
 };
 
 // The provider's id of the turn of `@run_id` numbered `@turn_number` that the message at
@@ -538,7 +539,7 @@ pub(crate) fn fork_checkpoints(
         connection,
         damaged,
         session_id,
-        || Ok(()),
+        |_| Ok(()),
         |stored| {
             points.push(stored);
             Ok(())
@@ -548,13 +549,13 @@ pub(crate) fn fork_checkpoints(
 }
 
 /// Read visible checkpoints in prompt order, allowing the caller to stop before
-/// retaining each one. Poll even for rows hidden by a rollback. Propagate read,
-/// cancellation and visitor errors immediately.
+/// retaining each one. Charge the selection cache even for rows hidden by a
+/// rollback. Propagate read, cancellation, budget and visitor errors immediately.
 pub(crate) fn visit_fork_checkpoints<E: From<SupersededTurnsReadError>>(
     connection: &Connection,
     damaged: &DamagedFromSequenceReader,
     session_id: SessionId,
-    mut check: impl FnMut() -> Result<(), E>,
+    mut charge: impl FnMut(usize) -> Result<(), E>,
     mut visit: impl FnMut(StoredCheckpoint) -> Result<(), E>,
 ) -> Result<(), E> {
     static SQL: LazyLock<String> = LazyLock::new(|| {
@@ -567,23 +568,24 @@ pub(crate) fn visit_fork_checkpoints<E: From<SupersededTurnsReadError>>(
             readable_event_sql("event")
         )
     });
+    let read_bound = session_read_bound(damaged, &session_id, None);
     let mut query = connection
         .prepare_cached(&SQL)
         .map_err(SupersededTurnsReadError::from)?;
     let mut rows = query
         .query(named_params! {
             "@sessionId": session_id.text().as_str(),
-            "@read_bound": session_read_bound(damaged, &session_id, None),
+            "@read_bound": read_bound,
         })
         .map_err(SupersededTurnsReadError::from)?;
-    let mut kept = kept_filter(connection, damaged, session_id);
+    let mut kept = kept_filter(connection, session_id, read_bound);
     loop {
-        check()?;
+        charge(0)?;
         let Some(row) = rows.next().map_err(SupersededTurnsReadError::from)? else {
             return Ok(());
         };
         let stored = stored_checkpoint_of(row).map_err(SupersededTurnsReadError::from)?;
-        if kept(&stored.checkpoint)? {
+        if kept(&stored.checkpoint, &mut charge)? {
             visit(stored)?;
         }
     }
@@ -802,32 +804,38 @@ fn kept_of(
     session_id: SessionId,
     checkpoints: Vec<StoredCheckpoint>,
 ) -> Result<Vec<StoredCheckpoint>, SupersededTurnsReadError> {
-    let mut visible = kept_filter(connection, read_damaged_from_sequence, session_id);
+    let read_bound = session_read_bound(read_damaged_from_sequence, &session_id, None);
+    let mut visible = kept_filter(connection, session_id, read_bound);
+    let mut charge = |_| Ok::<_, SupersededTurnsReadError>(());
     let mut kept = Vec::with_capacity(checkpoints.len());
     for stored in checkpoints {
-        if visible(&stored.checkpoint)? {
+        if visible(&stored.checkpoint, &mut charge)? {
             kept.push(stored);
         }
     }
     Ok(kept)
 }
 
-fn kept_filter(
+fn kept_filter<E, Charge>(
     connection: &Connection,
-    read_damaged_from_sequence: impl Fn(&SessionId) -> Option<i64>,
     session_id: SessionId,
-) -> impl FnMut(&Checkpoint) -> Result<bool, SupersededTurnsReadError> {
+    read_bound: i64,
+) -> impl FnMut(&Checkpoint, &mut Charge) -> Result<bool, E>
+where
+    E: From<SupersededTurnsReadError>,
+    Charge: FnMut(usize) -> Result<(), E>,
+{
     let mut turns_by_run: HashMap<RunId, SupersededTurns> = HashMap::new();
-    move |checkpoint| {
+    move |checkpoint, charge| {
         let run_id = checkpoint.run_id;
         let turns = match turns_by_run.entry(run_id) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(read_superseded_turns(
-                connection,
-                &read_damaged_from_sequence,
-                &session_id,
-                &run_id,
-            )?),
+            Entry::Vacant(entry) => {
+                charge(size_of::<(RunId, SupersededTurns)>())?;
+                let (turns, _) =
+                    read_run_rollbacks(connection, &session_id, &run_id, read_bound, charge)?;
+                entry.insert(turns)
+            }
         };
         Ok(!is_superseded(turns, checkpoint))
     }

@@ -1,5 +1,5 @@
 //! Which turns of a run an undo superseded, read from the log. Undone turns stay in the log, and
-//! every accepted `agent.run.rolledBack` of the run adds its cut (`add_superseding_cut`).
+//! every accepted `agent.run.rolledBack` of the run adds its cut to `RollbackCuts`.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -12,7 +12,9 @@ use sidekicks_contracts::run::control::AgentRunRolledBackEvent;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::row::TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE;
-use sidekicks_contracts::transcript::turn_attribution::{SupersededTurns, add_superseding_cut};
+use sidekicks_contracts::transcript::turn_attribution::{
+    RollbackCuts, SupersededTurns, SupersedingCut,
+};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::json_object_column;
 use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
@@ -86,7 +88,7 @@ pub(crate) fn read_superseded_turns(
     run_id: &RunId,
 ) -> Result<SupersededTurns, SupersededTurnsReadError> {
     let read_bound = session_read_bound(read_damaged_from_sequence, session_id, None);
-    read_run_rollbacks(reader, session_id, run_id, read_bound).map(|(turns, _)| turns)
+    read_run_rollbacks(reader, session_id, run_id, read_bound, |_| Ok(())).map(|(turns, _)| turns)
 }
 
 /// A run's superseded turns as [`read_superseded_turns`] reads them, with the guard that refuses
@@ -99,7 +101,13 @@ pub(crate) fn read_superseded_turns_guarded(
     run_id: &RunId,
 ) -> Result<(SupersededTurns, WriteStatement), SupersededTurnsReadError> {
     let read_bound = session_read_bound(read_damaged_from_sequence, session_id, None);
-    let (turns, last_sequence) = read_run_rollbacks(reader, session_id, run_id, read_bound)?;
+    let (turns, last_sequence) = read_run_rollbacks::<SupersededTurnsReadError>(
+        reader,
+        session_id,
+        run_id,
+        read_bound,
+        |_| Ok(()),
+    )?;
     let guard = WriteStatement {
         sql: Cow::Borrowed(SELECT_RUN_ROLLBACKS_SQL.as_str()),
         bindings: StatementBindings::Named(vec![
@@ -117,33 +125,42 @@ pub(crate) fn read_superseded_turns_guarded(
     Ok((turns, guard))
 }
 
-// The run's superseded turns from its readable rollbacks before `read_bound`, with the sequence
-// of the last one, or the sequence below every event's when it has none.
-fn read_run_rollbacks(
+/// The run's superseded turns before `read_bound`, with the last readable rollback's
+/// sequence or the sequence below every event's when it has none. Poll before each read
+/// and charge each retained cut. Propagate read, cancellation and budget errors.
+pub(crate) fn read_run_rollbacks<E: From<SupersededTurnsReadError>>(
     reader: &Connection,
     session_id: &SessionId,
     run_id: &RunId,
     read_bound: i64,
-) -> Result<(SupersededTurns, i64), SupersededTurnsReadError> {
-    let mut statement = reader.prepare_cached(SELECT_RUN_ROLLBACKS_SQL.as_str())?;
-    let mut rows = statement.query(named_params! {
-        "@session_id": session_id.text().as_str(),
-        "@type": TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE,
-        "@run_id": run_id.text().as_str(),
-        "@after_sequence": BEFORE_EVERY_SEQUENCE,
-        "@read_bound": read_bound,
-    })?;
-    let mut turns = SupersededTurns {
-        run_id: *run_id,
-        cuts: Vec::new(),
-    };
+    mut charge: impl FnMut(usize) -> Result<(), E>,
+) -> Result<(SupersededTurns, i64), E> {
+    let mut statement = reader
+        .prepare_cached(SELECT_RUN_ROLLBACKS_SQL.as_str())
+        .map_err(SupersededTurnsReadError::from)?;
+    let mut rows = statement
+        .query(named_params! {
+            "@session_id": session_id.text().as_str(),
+            "@type": TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE,
+            "@run_id": run_id.text().as_str(),
+            "@after_sequence": BEFORE_EVERY_SEQUENCE,
+            "@read_bound": read_bound,
+        })
+        .map_err(SupersededTurnsReadError::from)?;
+    let mut cuts = RollbackCuts::default();
     let mut last_sequence = BEFORE_EVERY_SEQUENCE;
-    while let Some(row) = rows.next()? {
-        let sequence: i64 = row.get(0)?;
-        let payload = json_object_column(row, 1)?;
-        let rollback = parse_stored_rollback(&payload, session_id, sequence)?;
-        turns = add_superseding_cut(&turns, rollback.target_position);
+    loop {
+        charge(0)?;
+        let Some(row) = rows.next().map_err(SupersededTurnsReadError::from)? else {
+            break;
+        };
+        charge(size_of::<SupersedingCut>())?;
+        let sequence: i64 = row.get(0).map_err(SupersededTurnsReadError::from)?;
+        let payload = json_object_column(row, 1).map_err(SupersededTurnsReadError::from)?;
+        let rollback = parse_stored_rollback(&payload, session_id, sequence)
+            .map_err(SupersededTurnsReadError::from)?;
+        cuts.push(rollback.target_position);
         last_sequence = sequence;
     }
-    Ok((turns, last_sequence))
+    Ok((cuts.finish(*run_id), last_sequence))
 }
