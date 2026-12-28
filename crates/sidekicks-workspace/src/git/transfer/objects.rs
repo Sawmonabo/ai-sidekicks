@@ -312,7 +312,7 @@ pub(super) async fn import(
         owner.check()?;
         let to = CopyRoot::open(&common)?;
         let folder = common.join("objects/pack");
-        to.folder(&folder)?;
+        let held = to.folder(&folder)?;
         for (source, extension) in [(payload.join(PACK), "pack"), (index, "idx")] {
             let name = format!("pack-{}.{extension}", id.as_str());
             let destination = folder.join(name);
@@ -322,9 +322,15 @@ pub(super) async fn import(
                     &to,
                     &destination,
                     CopyPolicy::Create,
-                    || owner.check(),
+                    || {
+                        owner.check()?;
+                        held.require_named_entry(&folder)
+                    },
                 )?;
             }
+            // clone_or_copy flushes the bytes before publishing the entry.
+            // Repeat the parent flush even when a retry finds the file.
+            held.flush(&folder)?;
         }
         scratch.close()
     })

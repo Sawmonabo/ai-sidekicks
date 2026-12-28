@@ -129,14 +129,30 @@ impl HeldFolder {
         if change == RegularFileChange::Skip {
             return Ok(false);
         }
-        require_entry(&self.folder, name, file)?;
         if change == RegularFileChange::Replace {
+            require_entry(&self.folder, name, file)?;
             renameat(&self.folder, name, &self.folder, target)?;
         } else {
-            let descriptor = self.folder.as_raw_fd();
-            rename_exclusive(descriptor, name, descriptor, target)?;
+            self.publish_selected_file(name, file, self, target)?;
         }
         Ok(true)
+    }
+
+    /// Move the verified entry between the two selected directory descriptors.
+    pub(crate) fn publish_selected_file(
+        &self,
+        name: &Path,
+        file: &File,
+        destination: &Self,
+        target: &Path,
+    ) -> io::Result<()> {
+        require_entry(&self.folder, name, file)?;
+        rename_exclusive(
+            self.folder.as_raw_fd(),
+            name,
+            destination.folder.as_raw_fd(),
+            target,
+        )
     }
 
     pub(crate) fn claim_stage(

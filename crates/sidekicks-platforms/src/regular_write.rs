@@ -517,27 +517,57 @@ impl HeldFolder {
         target: &Path,
         check: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
+        check_child_name(target.as_os_str())?;
+        self.move_regular_file_while(parent, name, file, self, &parent.join(target), check)
+    }
+
+    /// Publish a single-link file under a fresh name in a selected folder on the
+    /// same volume. Refuse a changed source or destination, or a failed check.
+    pub fn move_regular_file_while(
+        &self,
+        parent: &Path,
+        name: &Path,
+        file: &File,
+        destination: &HeldFolder,
+        path: &Path,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let target = Path::new(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
         check_child_name(name.as_os_str())?;
         check_child_name(target.as_os_str())?;
         if !file.metadata()?.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         self.require_named_entry(parent)?;
+        destination.require_named_entry(folder)?;
         #[cfg(target_os = "windows")]
         let pinned = crate::windows::file_system::pin_for_removal(&parent.join(name), file)?;
         #[cfg(target_os = "windows")]
         let file = &pinned;
-        self.publish_temporary(parent, name, file, target, || {
+        let ready = || -> io::Result<()> {
             check()?;
             self.require_named_entry(parent)?;
+            destination.require_named_entry(folder)?;
             crate::entry_identity::require_named_entry(&parent.join(name), file)?;
             if crate::file_facts_of(file)?.link_count != 1 {
                 return Err(io::ErrorKind::InvalidData.into());
             }
+            Ok(())
+        };
+        #[cfg(target_os = "windows")]
+        destination.publish_temporary(folder, target, file, target, || {
+            ready()?;
             Ok(RegularFileChange::Create)
         })?;
+        #[cfg(unix)]
+        {
+            ready()?;
+            self.publish_selected_file(name, file, destination, target)?;
+        }
         self.require_named_entry(parent)?;
-        crate::entry_identity::require_named_entry(&parent.join(target), file)
+        destination.require_named_entry(folder)?;
+        crate::entry_identity::require_named_entry(path, file)
     }
 
     /// Remove only the open file in this selected parent if `check` still permits it.

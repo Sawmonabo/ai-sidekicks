@@ -12,8 +12,8 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_platforms::{
-    ConditionalWrite, CopyAccess, DirectoryIdentity, EntryIdentity, FileFacts, HeldFolder,
-    file_facts_of, file_mode_of,
+    ConditionalWrite, DirectoryIdentity, EntryIdentity, FileFacts, HeldFolder, file_facts_of,
+    file_mode_of,
 };
 use sidekicks_std::file::atomic_write::write_and_flush_while;
 use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot};
@@ -268,7 +268,7 @@ async fn verify_objects(
                 return Err(TransferError::Invalid);
             }
         }
-        folders.check()?;
+        folders.flush()?;
         Ok(())
     })
     .await?
@@ -287,6 +287,7 @@ impl InstallationFiles {
         let (inventory, facts) = files::open(payload.path(), Path::new(super::INVENTORY))?
             .ok_or(TransferError::Invalid)?;
         let digest = files::digest_cancelable(inventory, facts, &payload.cancel)?;
+        let staging = target.parent().ok_or(TransferError::Invalid)?;
         let mut receipt = if let Some((file, facts)) = files::open(local, Path::new(RECEIPT))? {
             if facts.size > GIT_OUTPUT_MAX_BYTES as u64 {
                 return Err(TransferError::Invalid);
@@ -302,7 +303,7 @@ impl InstallationFiles {
                 return Ok(None);
             }
             let creating = own_folder
-                .then(|| StagedFolder::create(&target, true))
+                .then(|| StagedFolder::create(staging, true))
                 .transpose()?;
             let root = match &creating {
                 Some(stage) => stage.identity,
@@ -324,12 +325,13 @@ impl InstallationFiles {
         };
         if let Some(stage) = receipt.creating.take() {
             payload.check()?;
-            if !stage.finish(&target, abort)? {
+            if !stage.finish(staging, &target, abort)? {
                 return Ok(None);
             }
             receipt.write(&receipt_path, &payload)?;
         }
         if abort && own_folder && CopyRoot::open_if_present(&target)?.is_none() {
+            HeldFolder::open(staging)?.flush(staging)?;
             return Ok(None);
         }
         let root = Arc::new(CopyRoot::open(&target)?);
@@ -374,9 +376,11 @@ impl InstallationFiles {
                 }
                 self.receipt.index = Some(facts);
             }
+            HeldFolder::open(&record)?.flush(&record)?;
             self.receipt.write(&self.receipt_path, &self.payload)?;
         }
         if self.receipt.removing_index && abort && current.is_none() {
+            HeldFolder::open(&record)?.flush(&record)?;
             self.receipt.index = None;
             self.receipt.removing_index = false;
             self.receipt.write(&self.receipt_path, &self.payload)?;
@@ -396,7 +400,7 @@ impl InstallationFiles {
             objects::write_index(git, &self.target, &index, listing).await?;
             owner.require_record(&record).await?;
             owner.registration.require_checkout(&self.target)?;
-            self.publish_index(&record, &index)?;
+            self.publish_index(&owner.common, &record, &index)?;
             scratch.close()?;
         }
         if objects::index(git, &self.target).await? != listing {
@@ -408,7 +412,7 @@ impl InstallationFiles {
             self.receipt.removing_index = true;
             self.receipt.write(&self.receipt_path, &self.payload)?;
             self.payload.check()?;
-            CopyRoot::open(&record)?.remove_copy(&path, facts)?;
+            journal::remove_file(&CopyRoot::open(&record)?, &path, facts)?;
             self.receipt.index = None;
             self.receipt.removing_index = false;
             self.receipt.write(&self.receipt_path, &self.payload)?;
@@ -416,40 +420,38 @@ impl InstallationFiles {
         Ok(())
     }
 
-    fn publish_index(&mut self, record: &Path, index: &Path) -> Result<(), TransferError> {
+    fn publish_index(
+        &mut self,
+        staging: &Path,
+        record: &Path,
+        index: &Path,
+    ) -> Result<(), TransferError> {
         let held = HeldFolder::open(record)?;
         let mut source = std::fs::File::open(index)?;
         let path = record.join(INDEX_FILE_NAME);
         let mode = held
             .creation_mode(0o600)?
             .ok_or(TransferError::Unsupported)?;
-        let created = held
-            .copy_file_while(
-                &path,
-                CopyAccess::Exact {
-                    mode,
-                    replacing: None,
-                },
-                None,
-                |_, _| Err(io::ErrorKind::Unsupported.into()),
-                |output, _| {
-                    let digest = copy_with_sha256(
-                        &mut files::CheckedReader(&mut source, &self.payload.cancel),
-                        output,
-                        |_| {},
-                    )?;
-                    self.payload.check()?;
-                    self.receipt.installing_index =
-                        Some((file_facts_of(output)?.identity, files::hex(&digest)));
-                    self.receipt
-                        .write(&self.receipt_path, &self.payload)
-                        .map_err(io::Error::other)
-                },
-                || self.payload.check(),
-            )
-            .map_err(io::Error::other)?
-            .ok_or(TransferError::Conflict)?;
-        let saved = file_facts_of(&created)?;
+        let saved = journal::publish_file(
+            staging,
+            &held,
+            &path,
+            mode,
+            |output| {
+                let digest = copy_with_sha256(
+                    &mut files::CheckedReader(&mut source, &self.payload.cancel),
+                    output,
+                    |_| {},
+                )?;
+                self.payload.check()?;
+                self.receipt.installing_index =
+                    Some((file_facts_of(output)?.identity, files::hex(&digest)));
+                self.receipt
+                    .write(&self.receipt_path, &self.payload)
+                    .map_err(io::Error::other)
+            },
+            || self.payload.check(),
+        )?;
         if link_facts(record, INDEX_FILE_NAME)? != Some(saved) {
             return Err(TransferError::Conflict);
         }
@@ -511,19 +513,15 @@ impl InstallationFiles {
         if self.receipt.files.contains_key(&entry.path) {
             return Err(TransferError::Conflict);
         }
-        let created = held
-            .copy_file_while(
-                &path,
-                CopyAccess::Exact {
-                    mode,
-                    replacing: None,
-                },
-                None,
-                |_, _| Err(io::ErrorKind::Unsupported.into()),
-                |output, _| {
-                    let actual = if let Some((_, bytes)) =
-                        blob.filter(|(expected, _)| expected == digest)
-                    {
+        let staging = self.target.parent().ok_or(TransferError::Invalid)?;
+        let saved = journal::publish_file(
+            staging,
+            &held,
+            &path,
+            mode,
+            |output| {
+                let actual =
+                    if let Some((_, bytes)) = blob.filter(|(expected, _)| expected == digest) {
                         let mut input = *bytes;
                         copy_with_sha256(&mut input, output, |_| {})?
                     } else {
@@ -536,27 +534,24 @@ impl InstallationFiles {
                             |_| {},
                         )?
                     };
-                    if files::hex(&actual) != *digest {
-                        return Err(io::ErrorKind::InvalidData.into());
-                    }
-                    self.payload.check()?;
-                    let local = self
-                        .receipt_path
-                        .parent()
-                        .ok_or(io::ErrorKind::InvalidInput)?;
-                    self.journal
-                        .file(local, &entry.path, file_facts_of(output)?.identity, mode)
-                },
-                || {
-                    self.payload.check()?;
-                    self.root
-                        .folder(&self.target)?
-                        .require_identity(&self.target, self.receipt.root)
-                },
-            )
-            .map_err(io::Error::other)?
-            .ok_or(TransferError::Conflict)?;
-        let saved = file_facts_of(&created)?;
+                if files::hex(&actual) != *digest {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                self.payload.check()?;
+                let local = self
+                    .receipt_path
+                    .parent()
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                self.journal
+                    .file(local, &entry.path, file_facts_of(output)?.identity, mode)
+            },
+            || {
+                self.payload.check()?;
+                self.root
+                    .folder(&self.target)?
+                    .require_identity(&self.target, self.receipt.root)
+            },
+        )?;
         self.receipt.files.insert(entry.path.clone(), saved);
         let (file, facts) = files::open(&self.target, relative)?.ok_or(TransferError::Conflict)?;
         if saved != facts || files::digest_cancelable(file, facts, &self.payload.cancel)? != *digest
@@ -638,20 +633,27 @@ impl InstallationFiles {
             self.payload.check()?;
             let relative = files::relative(path)?;
             if files::open(&self.target, relative)?.is_some() {
-                self.root.remove_copy(&self.target.join(relative), *facts)?;
+                journal::remove_file(&self.root, &self.target.join(relative), *facts)?;
             }
         }
         for (path, identity) in self.receipt.directories.iter().rev() {
             self.payload.check()?;
             if let Some(held) = self.root.folder_if_present(path)? {
                 held.require_identity(path, *identity)?;
+                let parent = path.parent().ok_or(TransferError::Invalid)?;
+                let selected = self.root.folder(parent)?;
                 held.remove_empty(path)?;
+                selected.flush(parent)?;
             }
         }
+        let held = self.root.folder(&self.target)?;
+        held.require_identity(&self.target, self.receipt.root)?;
+        held.flush(&self.target)?;
         if own_folder {
-            let held = self.root.folder(&self.target)?;
-            held.require_identity(&self.target, self.receipt.root)?;
+            let parent = self.target.parent().ok_or(TransferError::Invalid)?;
+            let selected = HeldFolder::open(parent)?;
             held.remove_empty(&self.target)?;
+            selected.flush(parent)?;
         }
         Ok(())
     }

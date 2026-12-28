@@ -125,6 +125,12 @@ impl FolderWrites {
         Ok(())
     }
 
+    /// Flush all selected parents from a blocking worker before committing the operation.
+    pub(in crate::git) fn flush(&self) -> io::Result<()> {
+        self.entries()
+            .try_for_each(|(path, write)| write.flush(&path))
+    }
+
     /// Every parent that names new files or directories.
     pub(super) fn entries(&self) -> impl Iterator<Item = (PathBuf, DiskWrite)> {
         self.0.iter().map(|(path, (root, identity))| {

@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{
-    DirectoryIdentity, EntryIdentity, HeldFolder, create_new_file, file_facts_of, file_mode_of,
-    rename_without_replacing,
+    CopyAccess, DirectoryIdentity, EntryIdentity, FileFacts, HeldFolder, create_new_file,
+    file_facts_of, file_mode_of, rename_without_replacing,
 };
 use sidekicks_std::file::clone_or_copy::CopyRoot;
 
@@ -31,8 +31,7 @@ pub(super) struct StagedFolder {
 }
 
 impl StagedFolder {
-    pub(super) fn create(target: &Path, private: bool) -> io::Result<Self> {
-        let parent = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    pub(super) fn create(parent: &Path, private: bool) -> io::Result<Self> {
         let held = HeldFolder::open(parent)?;
         let name = format!(".incoming-{}", mint_uuid_v7());
         let path = parent.join(&name);
@@ -49,16 +48,24 @@ impl StagedFolder {
 
     // The name in the receipt can point to either side of the atomic rename.
     // Remove a canceled stage only when it is still our original empty directory.
-    pub(super) fn finish(&self, target: &Path, abort: bool) -> Result<bool, TransferError> {
+    pub(super) fn finish(
+        &self,
+        staging: &Path,
+        target: &Path,
+        abort: bool,
+    ) -> Result<bool, TransferError> {
         let parent = target.parent().ok_or(TransferError::Invalid)?;
-        if self.path.parent() != Some(parent) {
+        if self.path.parent() != Some(staging) {
             return Err(TransferError::Conflict);
         }
-        let root = CopyRoot::open(parent)?;
+        let root = CopyRoot::open(staging)?;
+        let source = root.folder(staging)?;
+        let destination = root.folder(parent)?;
         if let Some(held) = root.folder_if_present(&self.path)? {
             held.require_identity(&self.path, self.identity)?;
             if abort {
                 held.remove_empty(&self.path)?;
+                source.flush(staging)?;
                 return Ok(false);
             }
             if held.entry_names()?.next().transpose()?.is_some() {
@@ -66,8 +73,12 @@ impl StagedFolder {
             }
             root.folder(&self.path)?
                 .require_identity(&self.path, self.identity)?;
+            destination.require_named_entry(parent)?;
             rename_without_replacing(&self.path, target)?;
-            root.folder(parent)?.flush(parent)?;
+        }
+        destination.flush(parent)?;
+        if staging != parent {
+            source.flush(staging)?;
         }
         let Some(held) = root.folder_if_present(target)? else {
             if abort {
@@ -78,6 +89,53 @@ impl StagedFolder {
         held.require_identity(target, self.identity)?;
         Ok(true)
     }
+}
+
+/// Keep all partial writes outside both the working tree and Git's private
+/// record. A crash before the log is durable cannot introduce an unknown child
+/// in either. Only an exclusively opened, completed copy may enter the tree.
+pub(super) fn publish_file(
+    staging: &Path,
+    destination: &HeldFolder,
+    path: &Path,
+    mode: u32,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+    check: impl Fn() -> io::Result<()>,
+) -> Result<FileFacts, TransferError> {
+    let parent = path.parent().ok_or(TransferError::Invalid)?;
+    let stage_parent = HeldFolder::open(staging)?;
+    let stage = StagedFolder::create(staging, true)?;
+    let held = HeldFolder::open(&stage.path)?;
+    held.require_identity(&stage.path, stage.identity)?;
+    let name = Path::new("contents");
+    let created = held
+        .copy_file_while(
+            &stage.path.join(name),
+            CopyAccess::Exact {
+                mode,
+                replacing: None,
+            },
+            None,
+            |_, _| Err(io::ErrorKind::Unsupported.into()),
+            |output, _| fill(output),
+            &check,
+        )
+        .map_err(io::Error::other)?
+        .ok_or(TransferError::Conflict)?;
+    held.move_regular_file_while(&stage.path, name, &created, destination, path, check)?;
+    let saved = file_facts_of(&created)?;
+    destination.flush(parent)?;
+    held.flush(&stage.path)?;
+    held.remove_empty(&stage.path)?;
+    stage_parent.flush(staging)?;
+    Ok(saved)
+}
+
+pub(super) fn remove_file(root: &CopyRoot, path: &Path, facts: FileFacts) -> io::Result<()> {
+    let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let parent = root.folder(folder)?;
+    root.remove_copy(path, facts)?;
+    parent.flush(folder)
 }
 
 #[derive(Default)]
@@ -143,13 +201,14 @@ impl InstallationFiles {
             self.payload.check()?;
             self.root
                 .folder(directory.parent().ok_or(TransferError::Invalid)?)?;
-            let stage = StagedFolder::create(directory, false)?;
+            let staging = self.target.parent().ok_or(TransferError::Invalid)?;
+            let stage = StagedFolder::create(staging, false)?;
             self.journal.append(
                 local,
                 &Publication::Folder(directory.to_owned(), stage.clone()),
             )?;
             self.payload.check()?;
-            stage.finish(directory, false)?;
+            stage.finish(staging, directory, false)?;
             self.receipt
                 .directories
                 .insert(directory.to_owned(), stage.identity);
@@ -179,7 +238,11 @@ impl InstallationFiles {
                 Publication::Folder(path, stage) => {
                     let parent = path.parent().ok_or(TransferError::Invalid)?;
                     self.root.folder(parent)?;
-                    if stage.finish(&path, abort)? {
+                    if stage.finish(
+                        self.target.parent().ok_or(TransferError::Invalid)?,
+                        &path,
+                        abort,
+                    )? {
                         self.receipt.directories.insert(path, stage.identity);
                     }
                 }
@@ -199,6 +262,9 @@ impl InstallationFiles {
                         return Err(TransferError::Conflict);
                     }
                     // The normal restore and undo paths also compare the inventory digest.
+                    let target = self.target.join(files::relative(&path)?);
+                    let parent = target.parent().ok_or(TransferError::Invalid)?;
+                    self.root.folder(parent)?.flush(parent)?;
                     self.receipt.files.insert(path, current);
                 }
             }
@@ -206,7 +272,7 @@ impl InstallationFiles {
         drop(file);
         self.payload.check()?;
         self.receipt.write(&self.receipt_path, &self.payload)?;
-        CopyRoot::open(local)?.remove_copy(&local.join(LOG), facts)?;
+        remove_file(&CopyRoot::open(local)?, &local.join(LOG), facts)?;
         Ok(())
     }
 
@@ -222,7 +288,7 @@ impl InstallationFiles {
             if facts.identity != id {
                 return Err(TransferError::Conflict);
             }
-            CopyRoot::open(local)?.remove_copy(&local.join(LOG), facts)?;
+            remove_file(&CopyRoot::open(local)?, &local.join(LOG), facts)?;
         }
         Ok(())
     }
