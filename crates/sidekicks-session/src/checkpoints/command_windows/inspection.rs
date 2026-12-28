@@ -305,7 +305,9 @@ impl Inspection {
                         large.get(relative).copied() == Some(facts)
                             && evidence.mode(path.as_str()) == Some(*mode)
                     }
-                    AfterImage::Regular { .. } | AfterImage::Unverified => false,
+                    AfterImage::Regular { .. }
+                    | AfterImage::RestoredPatch
+                    | AfterImage::Unverified => false,
                 };
                 if !agrees || read_path(&checkout, path) != first.image {
                     reading.has_unverified_paths = true;

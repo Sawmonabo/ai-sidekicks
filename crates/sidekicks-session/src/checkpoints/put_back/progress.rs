@@ -64,11 +64,19 @@ pub(super) enum PathState {
     Pending(Box<Eligible>, Option<Box<Stage>>),
     Restored {
         lines: u64,
+        published: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         shadow: Option<Box<PublishedShadow>>,
     },
     Skipped(SessionRestoreSkipReason),
     Failed(String),
+}
+
+/// Distinguish an actual replacement from a verified match at the destination.
+pub(in crate::checkpoints) enum PathResult {
+    Unconfirmed,
+    Published(Option<Box<PublishedShadow>>),
+    AlreadyRestored,
 }
 
 /// The visible file after the final clone comparison. Its mode comes from the
@@ -119,6 +127,13 @@ impl PathState {
                 *stage = None;
             }
             Step::Restored(published) => {
+                let already_done =
+                    eligible.satisfied || (eligible.saved.is_none() && eligible.original.is_none());
+                let wrote = match (stage.as_ref(), already_done) {
+                    (None, true) => false,
+                    (Some(stage), false) if stage.may_have_published() => true,
+                    _ => return Err(io::ErrorKind::InvalidData.into()),
+                };
                 if let Some(proof) = published
                     && !stage.as_ref().is_some_and(|stage| stage.published(proof))
                 {
@@ -126,6 +141,7 @@ impl PathState {
                 }
                 *self = Self::Restored {
                     lines: eligible.lines,
+                    published: wrote,
                     shadow: published.map(|proof| {
                         Box::new(PublishedShadow {
                             facts: proof.facts,
@@ -261,29 +277,25 @@ impl PreparedFiles {
             .any(|state| matches!(state, PathState::Restored { .. }))
     }
 
-    /// These exact writes may have been replaced without a final receipt.
-    /// Neither an unadmitted stage nor a verified withdrawal could have published.
-    pub(in crate::checkpoints) fn uncertain_versions(
-        &self,
-    ) -> impl Iterator<Item = &StoredCheckpointVersion> {
-        self.plan.versions.iter().zip(&self.batch.paths).filter_map(
-            |(version, state)| match state {
-                PathState::Pending(_, Some(stage)) if stage.may_have_published() => Some(version),
-                _ => None,
-            },
-        )
-    }
-
-    /// Only verified publications can retire their own checkpoint writes.
-    pub(in crate::checkpoints) fn into_restored_versions(
+    /// A skipped file, an unadmitted stage and a verified withdrawal leave
+    /// the selected writes alone.
+    pub(in crate::checkpoints) fn into_path_results(
         self,
-    ) -> impl Iterator<Item = (StoredCheckpointVersion, Option<Box<PublishedShadow>>)> {
+    ) -> impl Iterator<Item = (StoredCheckpointVersion, PathResult)> {
         self.plan
             .versions
             .into_iter()
             .zip(self.batch.paths)
             .filter_map(|(version, state)| match state {
-                PathState::Restored { shadow, .. } => Some((version, shadow)),
+                PathState::Pending(_, Some(stage)) if stage.may_have_published() => {
+                    Some((version, PathResult::Unconfirmed))
+                }
+                PathState::Restored {
+                    published: true,
+                    shadow,
+                    ..
+                } => Some((version, PathResult::Published(shadow))),
+                PathState::Restored { .. } => Some((version, PathResult::AlreadyRestored)),
                 _ => None,
             })
     }
@@ -393,7 +405,7 @@ impl CheckpointFiles {
         let mut plan = files.plan.clone();
         if point.compares_live_files() {
             // Do not re-diff this checkout. It already includes completed replacements.
-            plan.check_recovery_writers(&self.reads, point).await?;
+            plan.recheck_recovery_writers(&self.reads, point).await?;
             plan.apply_consent(point, &files.compared, &files.included);
         } else {
             let mut fresh = self.read(point, None, files.copies.clone()).await?;

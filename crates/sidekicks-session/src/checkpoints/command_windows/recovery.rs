@@ -1,7 +1,8 @@
 //! Restore a saved turn when a provider has unlogged work or a new fork
 //! starts from a commit that lacks the selected turn's uncommitted files.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
@@ -25,14 +26,23 @@ use super::close::{ImageUse, kept_content};
 use super::inspection::Inspection;
 use super::versions::checkout_path;
 use super::{CaptureHold, CommandWindows};
-use crate::checkpoints::after_images::AfterImage;
+use crate::checkpoints::after_images::{AfterImage, RecordedImage};
 use crate::checkpoints::put_back::PutBackError;
 use crate::checkpoints::schema::{CheckpointVersionContent, CheckpointVersionLeg, NotKeptReason};
 use crate::checkpoints::store::files::{
     ACTIVE_WRITE, CopyHold, FilePlan, PENDING_PATHS, restore_source,
 };
-use crate::checkpoints::store::{Checkpoint, CheckpointVersion, StoredCheckpointVersion};
+use crate::checkpoints::store::{
+    Checkpoint, CheckpointVersion, CheckpointWrite, StoredCheckpointVersion, WriteHistory,
+};
 use crate::run::checkout::{RunCheckout, read_run_checkout};
+
+#[derive(Default)]
+struct RecoveryWriters {
+    others: BTreeMap<SessionId, Vec<FilesystemPath>>,
+    pending: Vec<FilesystemPath>,
+    history: HashMap<FilesystemPath, Box<WriteHistory>>,
+}
 
 impl CommandWindows {
     /// Read a saved turn. Only an apply request holds the copies lock
@@ -263,94 +273,135 @@ impl CommandWindows {
 }
 
 impl FilePlan {
-    /// Recovery takes its own checkout lock for the comparison. Read other
-    /// writers only after that capture, under the restore hold when applying.
+    /// Freeze the last writer after the live capture, under the restore hold when applying.
     pub(in crate::checkpoints) async fn check_recovery_writers(
         &mut self,
         reads: &DatabaseReadPool,
         point: &Checkpoint,
     ) -> Result<(), PutBackError> {
+        let mut history = self.recovery_history(reads, point).await?;
+        for stored in &mut self.versions {
+            stored.history = history.remove(&stored.version.path);
+        }
+        Ok(())
+    }
+
+    /// A retry cannot adopt a new writer, even when the initial comparison found none.
+    pub(in crate::checkpoints) async fn recheck_recovery_writers(
+        &mut self,
+        reads: &DatabaseReadPool,
+        point: &Checkpoint,
+    ) -> Result<(), PutBackError> {
+        let history = self.recovery_history(reads, point).await?;
+        for stored in &self.versions {
+            let path = &stored.version.path;
+            if stored.history.as_ref() != history.get(path) {
+                self.after_images
+                    .insert(path.clone(), AfterImage::Unverified);
+            }
+        }
+        Ok(())
+    }
+
+    async fn recovery_history(
+        &mut self,
+        reads: &DatabaseReadPool,
+        point: &Checkpoint,
+    ) -> Result<HashMap<FilesystemPath, Box<WriteHistory>>, PutBackError> {
         if self.versions.is_empty() {
-            return Ok(());
+            return Ok(HashMap::new());
         }
         let paths = self
             .versions
             .iter()
             .map(|stored| stored.version.path.clone())
             .collect::<Vec<_>>();
-        let session_id = self.session_id;
-        let end = point.stop_sequence();
-        let (writers, pending) = reads
+        let point = point.clone();
+        let writers = reads
             .read(ReadLength::Short, move |reader| {
-                changed_by_others(reader, session_id, end, &paths)
+                recovery_writers(reader, &point, &paths)
             })
             .await?;
-        self.also_changed_by = writers;
-        for path in pending {
+        self.also_changed_by = writers
+            .others
+            .into_iter()
+            .map(|(session_id, paths)| SessionRestoreAlsoChanged { session_id, paths })
+            .collect();
+        for path in writers.pending {
             self.after_images.insert(path, AfterImage::Unverified);
         }
-        Ok(())
+        Ok(writers.history)
     }
 }
 
-fn changed_by_others(
+// Keep the last active write per session in storage order. A later shared
+// write can mask this session's own result until that other row is retired.
+fn recovery_writers(
     reader: &Connection,
-    session_id: SessionId,
-    end: i64,
+    point: &Checkpoint,
     paths: &[FilesystemPath],
-) -> Result<(Vec<SessionRestoreAlsoChanged>, Vec<FilesystemPath>), PutBackError> {
+) -> Result<RecoveryWriters, PutBackError> {
     static WRITERS: LazyLock<String> = LazyLock::new(|| {
         let pending = PENDING_PATHS.as_str();
         let active = ACTIVE_WRITE.as_str();
         format!(
-            "WITH requested AS (SELECT value AS path FROM json_each(@paths))
-          SELECT DISTINCT other.session_id AS session_id, changes.path AS path
+            "WITH requested AS (SELECT value AS path FROM json_each(@paths)),
+          writers(session_id, path, written) AS (
+          SELECT other.session_id, changes.path, max(changes.rowid) AS written
           FROM session_checkpoints AS other
           JOIN checkpoint_versions AS changes ON changes.checkpoint_id = other.checkpoint_id
           JOIN sessions AS other_session ON other_session.id = other.session_id
-          WHERE other.session_id <> @sessionId AND changes.path IN (SELECT path FROM requested)
+          WHERE changes.path IN (SELECT path FROM requested)
             AND {active}
             AND other_session.place IS (SELECT place FROM sessions WHERE id = @sessionId)
             AND changes.recorded_at >= COALESCE(
               (SELECT occurred_at FROM session_events
                 WHERE session_id = @sessionId AND sequence = @end),
               (SELECT created_at FROM sessions WHERE id = @sessionId))
+          GROUP BY other.session_id, changes.path
           UNION ALL
-          SELECT NULL, path FROM ({pending}) WHERE path IN (SELECT path FROM requested)
-          ORDER BY session_id, path"
+          SELECT NULL, path, NULL FROM ({pending}) WHERE path IN (SELECT path FROM requested))
+          SELECT owner.session_id, owner.path, latest.checkpoint_id, latest.sequence,
+                 latest.recorded_at, latest.window_id, latest.tool_call_id, latest.executing_run_id,
+                 latest.after_image
+            FROM writers AS owner
+            LEFT JOIN checkpoint_versions AS latest ON latest.rowid = owner.written
+           ORDER BY owner.path, owner.written"
         )
     });
-    let mut changes: Vec<SessionRestoreAlsoChanged> = Vec::new();
-    let mut pending = Vec::new();
+    let mut writers = RecoveryWriters::default();
     let mut statement = reader.prepare_cached(&WRITERS)?;
-    for row in statement.query_map(
-        named_params! {
-            "@sessionId": session_id.text().as_str(),
-            "@paths": serde_json::to_string(paths)?,
-            "@end": end
-        },
-        |row| {
-            Ok((
-                optional_text_column(row, 0, |value| SessionId::new(&value))?,
-                text_column(row, 1, FilesystemPath::new)?,
-            ))
-        },
-    )? {
-        let (other, path) = row?;
-        let Some(other) = other else {
-            pending.push(path);
+    let mut rows = statement.query(named_params! {
+        "@sessionId": point.session_id.text().as_str(),
+        "@paths": serde_json::to_string(paths)?,
+        "@end": point.stop_sequence()
+    })?;
+    while let Some(row) = rows.next()? {
+        let path = text_column(row, 1, FilesystemPath::new)?;
+        let Some(owner) = optional_text_column(row, 0, |value| SessionId::new(&value))? else {
+            writers.pending.push(path);
             continue;
         };
-        if let Some(last) = changes.last_mut()
-            && last.session_id == other
+        let mut write =
+            CheckpointWrite::read(row, 2, owner)?.ok_or(rusqlite::Error::InvalidQuery)?;
+        if let Some(recorded) =
+            optional_text_column(row, 8, |text| serde_json::from_str::<RecordedImage>(&text))?
         {
-            last.paths.push(path);
-        } else {
-            changes.push(SessionRestoreAlsoChanged {
-                session_id: other,
-                paths: vec![path],
-            });
+            write.stored_result = Some(recorded.image.comparison(
+                &point.checkpoint_id,
+                &path,
+                &[&recorded.checkout],
+            ));
+        }
+        if owner != point.session_id {
+            writers.others.entry(owner).or_default().push(path.clone());
+        }
+        match writers.history.entry(path) {
+            Entry::Occupied(mut entry) => entry.get_mut().record(write, point),
+            Entry::Vacant(entry) => {
+                entry.insert(Box::new(WriteHistory::new(write)));
+            }
         }
     }
-    Ok((changes, pending))
+    Ok(writers)
 }

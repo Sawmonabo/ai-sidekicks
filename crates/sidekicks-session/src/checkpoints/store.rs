@@ -189,12 +189,15 @@ const OPEN_WINDOWS_SQL: &str = "SELECT commands.window_id, checkpoints.session_i
  ORDER BY commands.rowid";
 
 pub(crate) mod files;
+mod history;
 pub mod kept;
 mod predecessor;
 pub mod relocation;
 pub mod restores;
 pub mod shadows;
 pub mod uncovered;
+
+pub(in crate::checkpoints) use history::{CheckpointWrite, WriteHistory};
 
 /// The daemon-minted id of one command window, which its open and its close name.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -340,48 +343,9 @@ pub struct StoredCheckpointVersion {
     pub sequence: SafeInt<0>,
     /// The version.
     pub version: CheckpointVersion,
-    /// The write authorizing publication and any earlier writes the helper must retire.
+    /// The last active write and this session's displaced versions to settle with it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::checkpoints) history: Option<Box<WriteHistory>>,
-}
-
-/// Only helper Undo retires writes before the last after-image, which can be another session's.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
-pub(in crate::checkpoints) struct WriteHistory {
-    latest: CheckpointWrite,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    earlier_helper_writes: Vec<CheckpointWrite>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    predecessor: Option<Box<predecessor::Predecessor>>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
-struct CheckpointWrite {
-    session_id: SessionId,
-    checkpoint_id: SnapshotId,
-    sequence: SafeInt<0>,
-    recorded_at: WireInstant,
-    window_id: Option<CommandWindowId>,
-    tool_call_id: Option<ToolCallId>,
-    executing_run_id: Option<RunId>,
-}
-
-impl CheckpointWrite {
-    /// Read the authorizing row projected by WRITES, excluding unselected siblings.
-    fn read(row: &Row<'_>, session_id: SessionId) -> rusqlite::Result<Option<Self>> {
-        let Some(checkpoint_id) = optional_text_column(row, 9, snapshot_id)? else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
-            session_id,
-            checkpoint_id,
-            sequence: safe_int_column(row, 10)?,
-            recorded_at: text_column(row, 11, WireInstant::try_from)?,
-            window_id: optional_text_column(row, 12, |text| CommandWindowId::parse(&text))?,
-            tool_call_id: optional_text_column(row, 13, ToolCallId::new)?,
-            executing_run_id: optional_text_column(row, 14, |text| RunId::new(&text))?,
-        }))
-    }
 }
 
 /// A command window as it opens, before the command runs.

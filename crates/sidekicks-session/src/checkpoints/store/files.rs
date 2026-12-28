@@ -420,18 +420,11 @@ impl FilePlan {
         expected: Option<&AfterImage>,
         fork: bool,
     ) -> Option<u64> {
-        let can_skip_write = if fork {
-            expected == Some(current)
-        } else {
-            self.bring_back && version.leg == CheckpointVersionLeg::BringBack
-        };
-        if !can_skip_write
-            || !matches!(
-                expected,
-                Some(AfterImage::Regular { .. } | AfterImage::Gone)
-            )
-        {
-            return None;
+        match expected? {
+            image if fork && image == current => {}
+            AfterImage::Regular { .. } | AfterImage::Gone | AfterImage::RestoredPatch
+                if !fork && self.bring_back && version.leg == CheckpointVersionLeg::BringBack => {}
+            _ => return None,
         }
         match (&version.content, current) {
             (CheckpointVersionContent::Created, AfterImage::Gone) => Some(0),
@@ -605,23 +598,16 @@ pub(in crate::checkpoints) fn read_file_plan(
             let path = text_column(row, 1, FilesystemPath::new)?;
             let other = optional_text_column(row, 0, |text| SessionId::new(&text))?;
             if purpose.is_none()
-                && let Some(write) = CheckpointWrite::read(row, other.unwrap_or(session_id))?
+                && let Some(write) = CheckpointWrite::read(row, 9, other.unwrap_or(session_id))?
             {
                 let index = versions
                     .binary_search_by(|stored| stored.version.path.cmp(&path))
                     .map_err(|_| rusqlite::Error::InvalidQuery)?;
                 let stored = &mut versions[index];
                 if let Some(history) = &mut stored.history {
-                    let prior = std::mem::replace(&mut history.latest, write);
-                    if point.is_helper() && prior.session_id == session_id {
-                        history.earlier_helper_writes.push(prior);
-                    }
+                    history.record(write, point);
                 } else {
-                    stored.history = Some(Box::new(WriteHistory {
-                        latest: write,
-                        earlier_helper_writes: Vec::new(),
-                        predecessor: None,
-                    }));
+                    stored.history = Some(Box::new(WriteHistory::new(write)));
                 }
             }
             Ok((
@@ -676,6 +662,18 @@ pub(in crate::checkpoints) fn read_file_plan(
         } else {
             None
         };
+        // A later writer cannot turn the patch's checked no-op into a replacement.
+        if after_images.get(&path) == Some(&AfterImage::RestoredPatch) {
+            continue;
+        }
+        if image == Some(AfterImage::RestoredPatch) {
+            let marker = match (other, point.is_bring_back()) {
+                (None, true) => AfterImage::RestoredPatch,
+                _ => AfterImage::Unverified,
+            };
+            after_images.insert(path, marker);
+            continue;
+        }
         // A later tool might have picked up an editor's intervening change. Only undo
         // a chain of writes where each before-image matches the previous result.
         let continuous = match (after_images.get(&path), kind) {

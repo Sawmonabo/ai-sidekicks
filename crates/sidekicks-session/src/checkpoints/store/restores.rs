@@ -32,6 +32,7 @@ use super::Checkpoint;
 use super::predecessor::{Reinstated, reinstate};
 use crate::checkpoints::after_images::AfterImage;
 use crate::checkpoints::put_back::PreparedFiles;
+use crate::checkpoints::put_back::progress::PathResult;
 use crate::checkpoints::restore_cuts::{FilesPutBack, record_cut_statement};
 use crate::queue_store::QueueItemReader;
 
@@ -364,9 +365,9 @@ const SAVED_WRITES: &str = "SELECT versions.rowid FROM json_each(@writes) AS sav
      AND versions.after_image IS NOT NULL";
 
 impl PendingFiles {
-    /// A publication without a verified result cannot leave its original after-image
-    /// authoritative. Keep the version and its copies, including on supersession.
-    /// Only verified helper writes can retire here, with the same final receipt.
+    /// A replaced after-image can no longer authorize another Undo, including
+    /// when the write belonged to a different session or the grant was superseded.
+    /// Only a verified helper publication can retire the selected versions.
     pub fn settle_writes(self, identity: &RestoreIdentity) -> Vec<WriteStatement> {
         let point = &self.checkpoint;
         let calls = point.helper_calls_json();
@@ -382,58 +383,81 @@ impl PendingFiles {
                 expected_row_count: None,
             }
         };
-        let mut statements = Vec::new();
-        let uncertain = self
-            .plan
-            .uncertain_versions()
-            .filter_map(|stored| stored.history.as_ref().map(|history| &history.latest))
-            .collect::<Vec<_>>();
-        if !uncertain.is_empty() {
-            static INVALIDATE: LazyLock<String> = LazyLock::new(|| {
-                format!(
-                    "UPDATE checkpoint_versions
-                    SET after_image = json_replace(after_image, '$.image', json(@image))
-                  WHERE rowid IN ({SAVED_WRITES}
-                    AND (checkpoints.session_id <> @sessionId OR {}))",
-                    helper_versions!()
-                )
-            });
-            statements.push(statement(
-                INVALIDATE.as_str(),
-                vec![
-                    json_list_binding("@writes", &uncertain),
-                    text_binding(
-                        "@image",
-                        &serde_json::to_string(&AfterImage::Unverified)
-                            .expect("a file result is JSON"),
-                    ),
-                ],
-            ));
-        }
-        if calls.is_none() {
-            return statements;
-        }
+        let mut invalidated = Vec::new();
+        let mut restored_patch = Vec::new();
         let mut writes = Vec::new();
         let mut updates = Vec::new();
-        for (first, published) in self.plan.into_restored_versions() {
+        for (first, result) in self.plan.into_path_results() {
             let Some(history) = first.history else {
                 continue;
             };
-            if let (Some(previous), Some(published)) = (history.predecessor, published)
-                && previous.mode == published.mode
-            {
-                updates.push(Reinstated {
-                    previous,
-                    path: first.version.path,
-                    facts: published.facts,
-                });
-            }
-            writes.extend(history.earlier_helper_writes);
-            if history.latest.session_id == identity.session_id {
-                writes.push(history.latest);
+            let latest = if history.latest.session_id == identity.session_id {
+                Some(history.latest)
+            } else {
+                // The foreign write authorized this publication. Its removal
+                // must not expose the displaced owner's old result either.
+                if !matches!(result, PathResult::AlreadyRestored) {
+                    invalidated.push(history.latest);
+                }
+                None
+            };
+            let mut own = history.earlier_own_writes.into_iter().chain(latest);
+            match result {
+                PathResult::Published(shadow) if calls.is_some() => {
+                    if let (Some(previous), Some(published)) = (history.predecessor, shadow)
+                        && previous.mode == published.mode
+                    {
+                        updates.push(Reinstated {
+                            previous,
+                            path: first.version.path,
+                            facts: published.facts,
+                        });
+                    }
+                    writes.extend(own);
+                }
+                // Count this patch's verified original on another partial retry,
+                // even if the person had already put it back before this attempt.
+                PathResult::Published(_) | PathResult::AlreadyRestored if point.is_bring_back() => {
+                    restored_patch.extend(own);
+                }
+                PathResult::AlreadyRestored => {}
+                PathResult::Unconfirmed | PathResult::Published(_) => {
+                    invalidated.extend(own.next_back());
+                }
             }
         }
-        if writes.is_empty() && statements.is_empty() {
+        static INVALIDATE: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "UPDATE checkpoint_versions
+                    SET after_image = json_replace(after_image, '$.image', json(@image))
+                  WHERE rowid IN ({SAVED_WRITES}
+                    AND (versions.after_image -> '$.image') <> @restoredPatch
+                    AND (checkpoints.session_id <> @sessionId OR {}))",
+                helper_versions!()
+            )
+        });
+        let mut statements = Vec::new();
+        let patch =
+            serde_json::to_string(&AfterImage::RestoredPatch).expect("a patch marker is JSON");
+        for (selected, image) in [
+            (
+                invalidated,
+                serde_json::to_string(&AfterImage::Unverified).expect("a file result is JSON"),
+            ),
+            (restored_patch, patch.clone()),
+        ] {
+            if !selected.is_empty() {
+                statements.push(statement(
+                    INVALIDATE.as_str(),
+                    vec![
+                        json_list_binding("@writes", &selected),
+                        text_binding("@restoredPatch", &patch),
+                        text_binding("@image", &image),
+                    ],
+                ));
+            }
+        }
+        if calls.is_none() || (writes.is_empty() && statements.is_empty()) {
             return statements;
         }
         static VERSIONS: LazyLock<String> = LazyLock::new(|| {

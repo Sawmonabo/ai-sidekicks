@@ -74,6 +74,9 @@ pub(super) enum AfterImage {
         mode: u32,
         shadow: Option<ShadowId>,
     },
+    /// A partial patch undo can count its original again if it still matches.
+    /// This marker is never an expected image for a new replacement.
+    RestoredPatch,
     Unverified,
 }
 
