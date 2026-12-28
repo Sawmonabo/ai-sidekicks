@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
@@ -30,7 +31,7 @@ use super::project_key::resolve_claude_config_project_key;
 use super::session_tool_servers::{LaunchDeclarations, read_names};
 use super::{
     ClaudePersonConfigFiles, ConfigFile, DISABLED_MCP_SERVERS_MEMBER, MCP_SERVERS_MEMBER,
-    PROJECTS_MEMBER, SERVERS_FILE, read_checked_config,
+    PROJECTS_MEMBER, SERVERS_FILE, decode_config, read_checked_config, read_checked_file,
 };
 use crate::session::distribution::Request;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
@@ -177,7 +178,7 @@ pub(crate) struct ConfigAccess<'a> {
     pub(crate) person: &'a ClaudePersonConfigFiles,
 }
 
-/// The exact entry expected at dispatch of an add or its read-back.
+/// The exact entry expected when dispatching a scoped MCP command.
 pub(crate) struct CommandTarget<'a> {
     /// The disk and profile of the command.
     pub(super) access: &'a ConfigAccess<'a>,
@@ -185,7 +186,7 @@ pub(crate) struct CommandTarget<'a> {
     pub(super) binding: &'a McpServerBindingRef,
     /// The profile fingerprint held by the pending mutation.
     pub(super) selected: &'a str,
-    /// Absent for an add, the intended declaration for a read-back.
+    /// Absent for an add, the new entry for a read-back, or the original entry for removal.
     pub(super) expected: Option<&'a McpServerEntry>,
 }
 
@@ -193,11 +194,15 @@ impl CommandTarget<'_> {
     /// Confirm the same selection and entry before guest dispatch and again before
     /// sending the declaration. Refuse a changed, redirected or unreadable entry.
     pub(crate) async fn verify(&self) -> io::Result<()> {
-        if self
+        let confirmed = self
             .access
             .confirmed(self.binding, self.selected.to_owned(), self.expected)
-            .await
-        {
+            .await;
+        Self::require_current(confirmed)
+    }
+
+    fn require_current(confirmed: bool) -> io::Result<()> {
+        if confirmed {
             Ok(())
         } else {
             Err(io::Error::other(
@@ -206,13 +211,17 @@ impl CommandTarget<'_> {
         }
     }
 
-    /// Hold the selected directory across the spawner queue and verify both the executable
-    /// and file on that thread. Reject an unselected program, changed destination or a
-    /// request whose deadline passed in the queue.
+    /// Hold the selected directory across the queue. The spawner starts the bounded
+    /// entry read after dequeueing, then checks the executable, path and cancellation
+    /// immediately before spawn.
     pub(crate) async fn native_check(
         &self,
         executable: &ResolvedProviderExecutable,
-    ) -> io::Result<(DropGuard, impl FnOnce() -> io::Result<()> + Send + use<>)> {
+    ) -> io::Result<(
+        DropGuard,
+        BoxFuture<'static, io::Result<()>>,
+        impl FnOnce() -> io::Result<()> + Send + use<>,
+    )> {
         let launch = executable
             .selection
             .clone()
@@ -228,8 +237,22 @@ impl CommandTarget<'_> {
         if selection(target.file()).await? != self.selected {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        // Reuse the held selection. Selecting again would wait on our own publication lock.
+        let file = target.file().clone();
+        let name = self.binding.server_name().clone();
+        let expected = digest(self.expected.map(McpServerEntry::members));
+        let verify = Box::pin(async move {
+            let key = file.project_key().map(str::to_owned);
+            let current = read_checked_file(&file, move |bytes| {
+                let config = decode_config(bytes)?;
+                let entry = declared(Some(&config), key.as_deref(), name.as_str())?;
+                Ok(digest(entry))
+            })
+            .await?;
+            Self::require_current(current == expected)
+        });
         let cancel = CancellationToken::new();
-        Ok((cancel.clone().drop_guard(), move || {
+        Ok((cancel.clone().drop_guard(), verify, move || {
             launch.verify_native(&spawner, &crate::DESCRIPTOR, &program)?;
             target.file().verify_now()?;
             if cancel.is_cancelled() {

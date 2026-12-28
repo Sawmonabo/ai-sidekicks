@@ -270,7 +270,7 @@ impl CodexProcessLaunch {
             source,
             guest,
             self.into_guest(),
-            None,
+            wsl::GuestLaunchInput::NoSecret,
             selection,
             before_dispatch,
             cancelled,

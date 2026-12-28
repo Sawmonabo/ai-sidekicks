@@ -1,7 +1,6 @@
 //! A provider process attached to one stream of the distribution server. A stream end owns
 //! the whole child tree, even while startup is blocked or the host is canceled.
 
-use std::future::{pending, poll_fn, ready};
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -10,7 +9,6 @@ use std::time::Duration;
 
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
-use sidekicks_contracts::place::WslPlace;
 use sidekicks_platforms::wsl::{self, WslReceiver, WslSender, WslStream};
 use sidekicks_platforms::{
     ChildEnd, ChildExit, ChildTree, Spawner, check_private_run_folder,
@@ -24,22 +22,21 @@ use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::command::GuestExecutable;
+use super::command::{GuestExecutable, queued_grant};
 use super::home::HeldLaunchFolders;
-use super::read_folder::{GuestLaunchSource, RegisteredFolder};
-use super::{GuestHome, Request};
-use crate::account::credential_home::home_account;
+use super::read_folder::RegisteredFolder;
 use crate::account::read_folder::{PrivateSocket, ReadFolderSelection};
 use crate::child_ending::ChildEnds;
 use crate::command::channel::guest::ChildRegistration;
 use crate::driver::child_records::DaemonChildRecords;
 use crate::driver::command_sandbox::StepCommands;
 use crate::driver::command_sandbox::stdio::StdioSandbox;
-use crate::driver::mcp_server::resources::McpServerOpening;
 use crate::driver::{ProviderAccountFolders, ProviderDescriptor};
 use crate::start_lock::{ServiceStartLock, check_and_clear_socket};
 
-const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+mod dispatch;
+pub use dispatch::{GuestLaunchInput, launch_checked, launch_tool};
+
 const CHUNK: usize = 64 * 1024;
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
@@ -137,11 +134,6 @@ pub struct GuestVacancy(pub(super) WslStream, pub(super) GuestExecutable);
 /// never releases the reservation ahead of its child's cleanup.
 pub struct GuestStart(CancellationToken);
 
-enum LaunchTarget<'a> {
-    Provider(&'a GuestExecutable),
-    Tool(Option<&'a McpServerOpening>),
-}
-
 // Drop the tree before releasing the reservation, including on failed delivery from the
 // spawner. The guest can release early only after the host has confirmed startup.
 struct GuestProcess {
@@ -208,202 +200,6 @@ enum Output {
         number: Option<i32>,
         name: Option<String>,
     },
-}
-
-impl GuestVacancy {
-    /// Launches only through the stream that observed the vacancy.
-    pub async fn launch(
-        self,
-        command: GuestCommand,
-        progress: Option<&mut (dyn FnMut(GuestDispatch) + Send)>,
-        cancelled: impl Future<Output = ()>,
-    ) -> io::Result<(GuestChild, GuestStart)> {
-        let child = launch_on_stream(
-            self.0,
-            LaunchTarget::Provider(&self.1),
-            command,
-            None,
-            GuestLaunchCheck {
-                progress,
-                ..GuestLaunchCheck::default()
-            },
-            ready(Ok(())),
-            cancelled,
-        )
-        .await?;
-        let started = GuestStart(child.release_start_lock.clone());
-        Ok((child, started))
-    }
-}
-
-impl GuestStart {
-    /// Allows other clients to start once this service is ready.
-    pub fn confirm(self) {
-        self.0.cancel();
-    }
-}
-
-/// Starts a configured tool on the distribution's search path. A withdrawn grant
-/// cannot send the command or complete its launch after a wait for the guest.
-pub async fn launch_tool(
-    spawner: &Spawner,
-    place: &WslPlace,
-    command: GuestCommand,
-    opening: Option<&McpServerOpening>,
-) -> io::Result<GuestChild> {
-    let cancelled = async {
-        match opening {
-            Some(opening) => opening.cancelled_or_expired().await,
-            None => pending().await,
-        }
-    };
-    tokio::pin!(cancelled);
-    let stream = tokio::select! {
-        biased;
-        () = &mut cancelled => return Err(io::ErrorKind::Interrupted.into()),
-        stream = super::GuestTarget::Current(place).open(spawner, &Request::LaunchTool) => stream?,
-    };
-    launch_on_stream(
-        stream,
-        LaunchTarget::Tool(opening),
-        command,
-        None,
-        GuestLaunchCheck::default(),
-        ready(Ok(())),
-        cancelled,
-    )
-    .await
-}
-
-/// Verify the guest home, executable and account before dispatch. Pass tokens privately
-/// to an inherited pipe. Cancellation wins until the last frame, then wait for the receipt.
-pub async fn launch_checked<'a>(
-    source: impl Into<GuestLaunchSource<'a>>,
-    home: &GuestHome,
-    command: GuestCommand,
-    secret: Option<(&str, &SecretString)>,
-    check: GuestLaunchCheck<'_>,
-    before_dispatch: impl Future<Output = io::Result<()>>,
-    cancelled: impl Future<Output = ()>,
-) -> io::Result<GuestChild> {
-    let selected = home.selected_program()?;
-    let mounted = match check.account {
-        Some((provider, folders)) => Some((
-            provider.provider_id(),
-            home_account(&folders.configuration_folder)?,
-        )),
-        None => None,
-    };
-    if let Some(folder) = check.temporary
-        && home.host_path(folder.path()) != folder.host_path()
-    {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let request = Request::Launch {
-        roots: home.roots(),
-        mounted,
-        temporary: check.temporary.map(Into::into),
-    };
-    tokio::pin!(cancelled);
-    let stream = tokio::select! {
-        biased;
-        () = &mut cancelled => return Err(io::ErrorKind::Interrupted.into()),
-        result = source.into().open(home, &request) => result?,
-    };
-    tokio::pin!(before_dispatch);
-    launch_on_stream(
-        stream,
-        LaunchTarget::Provider(selected),
-        command,
-        secret,
-        check,
-        before_dispatch,
-        cancelled,
-    )
-    .await
-}
-
-async fn launch_on_stream(
-    mut stream: WslStream,
-    target: LaunchTarget<'_>,
-    command: GuestCommand,
-    secret: Option<(&str, &SecretString)>,
-    mut check: GuestLaunchCheck<'_>,
-    before_dispatch: impl Future<Output = io::Result<()>>,
-    cancelled: impl Future<Output = ()>,
-) -> io::Result<GuestChild> {
-    tokio::time::timeout(LAUNCH_TIMEOUT, async {
-        tokio::pin!(cancelled);
-        let (selected, opening) = match target {
-            LaunchTarget::Provider(selected) => (Some(selected), None),
-            LaunchTarget::Tool(opening) => (None, opening),
-        };
-        let frames = async {
-            let prepare = async {
-                // Confirm the original roots and selected program before sending
-                // the environment, settings or sign-in data.
-                if let Some(selected) = selected {
-                    if !selected.matches(&command) {
-                        return Err(io::ErrorKind::InvalidInput.into());
-                    }
-                    stream.reply(selected).await?;
-                    stream.read_reply::<()>().await?;
-                }
-                if let Some(temporary) = check.temporary {
-                    temporary.verify().await?;
-                }
-                if let Some((_, account)) = check.account {
-                    account.verify().await.map_err(io::Error::from)?;
-                }
-                before_dispatch.await?;
-                stream.reply(&command).await
-            };
-            tokio::select! {
-                biased;
-                () = &mut cancelled => return Err(io::ErrorKind::Interrupted.into()),
-                result = prepare => result?,
-            }
-            let secret = secret.map(|(variable, value)| (variable, value.expose_secret()));
-            if let Some(opening) = opening {
-                opening.check().map_err(io::Error::other)?;
-            }
-            tokio::select! {
-                biased;
-                () = &mut cancelled => Err(io::ErrorKind::Interrupted.into()),
-                result = stream.reply(&secret) => result,
-            }
-        };
-        if let Some(opening) = opening {
-            // A stream can stall halfway through either frame. Recheck ownership
-            // before the first byte and each time the transport becomes writable.
-            tokio::pin!(frames);
-            let mut checking = None;
-            poll_fn(|context| {
-                let check = checking.get_or_insert_with(|| Box::pin(opening.verify()));
-                std::task::ready!(check.as_mut().poll(context)).map_err(io::Error::other)?;
-                checking = None;
-                frames.as_mut().poll(context)
-            })
-            .await?;
-        } else {
-            frames.await?;
-        }
-        // The guest requires the entire final frame, including an explicit absent secret.
-        // Record its handoff before the next wait, even if the caller then times out.
-        if let Some(progress) = &mut check.progress {
-            progress(GuestDispatch::Sent);
-        }
-        match stream.read_reply().await? {
-            LaunchReply::Started(process_id, key) => Ok(attach_child(stream, process_id, key)),
-            LaunchReply::Refused(reason) => {
-                if let Some(progress) = check.progress {
-                    progress(GuestDispatch::Refused);
-                }
-                Err(io::Error::other(reason))
-            }
-        }
-    })
-    .await?
 }
 
 /// Attaches the host to the guest's child. Fails if the guest refused the launch or
@@ -569,6 +365,7 @@ pub(super) async fn serve(
     folders: Option<HeldLaunchFolders>,
     reservation: Option<(PathBuf, ServiceStartLock)>,
     socket: Option<Arc<PrivateSocket>>,
+    grant_at_dequeue: bool,
 ) -> io::Result<()> {
     let expected = if let Some(folders) = folders {
         let selected = stream.read_reply::<GuestExecutable>().await?;
@@ -585,10 +382,15 @@ pub(super) async fn serve(
     };
     let private = wsl::guest_folders(spawner)?.data.join("private");
     let launch = stream.read_reply::<GuestCommand>().await?;
-    let secret = stream
-        .read_reply::<Option<(String, String)>>()
-        .await?
-        .map(|(name, value)| (name, SecretString::from(value)));
+    let (pending, grant) = grant_at_dequeue.then(queued_grant).unzip();
+    let secret = if grant_at_dequeue {
+        None
+    } else {
+        stream
+            .read_reply::<Option<(String, String)>>()
+            .await?
+            .map(|(name, value)| (name, SecretString::from(value)))
+    };
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
     let spawning = async {
@@ -601,7 +403,7 @@ pub(super) async fn serve(
         }
         let hold = reservation.as_ref().map(|(_, held)| Arc::downgrade(held));
         spawner
-            .run(move || {
+            .run_checked(grant, move || {
                 if cancel.is_cancelled() {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
@@ -721,7 +523,21 @@ pub(super) async fn serve(
     // Only the job's own checks or a definite native refusal prove no child ran.
     let spawned = tokio::select! {
         biased;
-        ended = super::wait_for_end(&mut stream) => return ended,
+        ended = async {
+            if let Some(pending) = pending {
+                tokio::time::timeout(wsl::CALL_DEADLINE, async {
+                    let grant = tokio::select! {
+                        Ok(grant) = pending => grant,
+                        _ = stream.read_u8() => return Err(io::ErrorKind::Interrupted.into()),
+                    };
+                    stream.reply(&()).await?;
+                    // Only an explicit absent secret can release this launch.
+                    stream.read_reply::<()>().await?;
+                    grant.send(()).map_err(|()| io::Error::from(io::ErrorKind::Interrupted))
+                }).await??;
+            }
+            super::wait_for_end(&mut stream).await
+        } => return ended,
         spawned = spawning => spawned?,
     };
     drop(reservation);

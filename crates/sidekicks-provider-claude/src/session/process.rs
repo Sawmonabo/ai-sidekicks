@@ -386,7 +386,9 @@ impl ClaudeCodeProcess {
                 command,
                 value
                     .as_ref()
-                    .map(|token| (CLAUDE_OAUTH_TOKEN_DESCRIPTOR_VARIABLE, token)),
+                    .map_or(wsl::GuestLaunchInput::NoSecret, |token| {
+                        wsl::GuestLaunchInput::Secret(CLAUDE_OAUTH_TOKEN_DESCRIPTOR_VARIABLE, token)
+                    }),
                 check,
                 async {
                     if let Some(receipt) = &window {

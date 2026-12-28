@@ -4,6 +4,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_platforms::wsl::{self, WslStream};
@@ -487,6 +488,24 @@ pub async fn run_installer(
     outcome.ok_or_else(installation::UpdateGuard::withdrawn)
 }
 
+/// The guest spawner requests a single grant once the launch leaves its queue.
+pub(super) type PendingGrant = oneshot::Receiver<oneshot::Sender<()>>;
+
+/// Dropping either side before the grant withdraws the launch.
+pub(super) fn queued_grant() -> (PendingGrant, BoxFuture<'static, io::Result<()>>) {
+    let (ready, pending) = oneshot::channel();
+    let check = Box::pin(async move {
+        let (grant, granted) = oneshot::channel();
+        ready
+            .send(grant)
+            .map_err(|_unused_grant| io::ErrorKind::Interrupted)?;
+        granted
+            .await
+            .map_err(|closed| io::Error::new(io::ErrorKind::Interrupted, closed))
+    });
+    (pending, check)
+}
+
 pub(super) async fn execute(
     spawner: &Spawner,
     mut stream: WslStream,
@@ -500,7 +519,7 @@ pub(super) async fn execute(
     let data = &wsl::guest_folders(spawner)?.data;
     let environment = installation::installation_environment(&login, provider, data).await?;
     let stop = CancellationToken::new();
-    let (ready, pending) = oneshot::channel::<oneshot::Sender<()>>();
+    let (pending, grant) = request.update.as_ref().map(|_| queued_grant()).unzip();
     let captured = wsl::guest_environment(spawner)?.clone();
     let checked_login = Arc::clone(&login);
     let update = match request.update {
@@ -510,15 +529,7 @@ pub(super) async fn execute(
             data,
             guard: *guard,
             permit: Box::new(move || Arc::ptr_eq(&captured.snapshot(), &checked_login)),
-            grant: Some(Box::pin(async move {
-                let (grant, granted) = oneshot::channel();
-                ready
-                    .send(grant)
-                    .map_err(|_unused_grant| io::ErrorKind::Interrupted)?;
-                granted
-                    .await
-                    .map_err(|closed| io::Error::new(io::ErrorKind::Interrupted, closed))
-            })),
+            grant,
         }),
         None => None,
     };
@@ -533,7 +544,7 @@ pub(super) async fn execute(
         &stop,
     );
     tokio::pin!(install);
-    if is_update {
+    if let Some(pending) = pending {
         // A failed policy check can drop the ready sender before the spawner
         // delivers the result. Only the installer knows why the check ended.
         let grant = tokio::select! {

@@ -41,8 +41,8 @@ pub use home::{
 };
 pub use loopback::ProviderLoopback;
 pub use process::{
-    GuestChild, GuestCommand, GuestDispatch, GuestFile, GuestLaunchCheck, GuestStart, GuestVacancy,
-    launch_checked, launch_tool, receive_child, serve_sandboxed_stdio,
+    GuestChild, GuestCommand, GuestDispatch, GuestFile, GuestLaunchCheck, GuestLaunchInput,
+    GuestStart, GuestVacancy, launch_checked, launch_tool, receive_child, serve_sandboxed_stdio,
 };
 
 /// Prepares the service's private working folder in the distribution.
@@ -173,6 +173,9 @@ pub enum Request {
         mounted: Option<(ProviderId, ProviderAccountId)>,
         /// A private configuration or database in the distribution.
         temporary: Option<GuestLaunchFolder>,
+        /// Require the final empty frame after the guest spawner signals readiness.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        grant_at_dequeue: bool,
     },
     /// Spawn a standalone tool with no provider selection or secret.
     LaunchTool,
@@ -420,15 +423,24 @@ pub async fn serve(
             roots,
             mounted,
             temporary,
+            grant_at_dequeue,
         } => {
             let account = match mounted {
                 Some((provider, account)) => Some((descriptor(&provider)?, account)),
                 None => None,
             };
             let folders = roots.hold_for_launch(spawner, account, temporary).await?;
-            process::serve(spawner, stream, Some(folders), None, socket).await
+            process::serve(
+                spawner,
+                stream,
+                Some(folders),
+                None,
+                socket,
+                grant_at_dequeue,
+            )
+            .await
         }
-        Request::LaunchTool => process::serve(spawner, stream, None, None, None).await,
+        Request::LaunchTool => process::serve(spawner, stream, None, None, None, false).await,
         Request::HangUpChild { roots, key } => {
             roots.checked(spawner).await?;
             match guest_child_process(key) {

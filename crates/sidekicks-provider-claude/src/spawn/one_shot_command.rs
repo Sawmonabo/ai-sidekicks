@@ -38,6 +38,16 @@ pub(crate) const CLAUDE_MCP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// free to borrow the caller's own values for `'output`.
 pub(crate) type ClaudeOneShotOutputTaker<'output> = dyn FnMut(&[u8]) + Send + 'output;
 
+/// Which scoped MCP command runs against the checked profile.
+pub(crate) enum ClaudeMcpAction<'a> {
+    /// Send the private declaration on stdin after verification.
+    Add(&'a [u8]),
+    /// Read back the declaration without retaining any provider output.
+    Get,
+    /// Remove the observed entry and retain a complete refusal for redaction.
+    Remove,
+}
+
 /// Standard input and error capture for a command. Plugin answers discard diagnostics.
 /// An MCP addition can report only a complete refusal about the public server name.
 pub(crate) enum ClaudeCommandInput<'a> {
@@ -60,8 +70,8 @@ pub(crate) enum ClaudeCommandInput<'a> {
     Secrets(&'a [u8]),
     /// Guard an MCP command and its executable. Only an add receives a declaration.
     Mcp {
-        /// The private declaration for an addition, sent only after verification.
-        bytes: Option<&'a [u8]>,
+        /// The command determines what may be sent and what errors to retain.
+        action: ClaudeMcpAction<'a>,
         /// The selected profile and expected server entry to recheck before dispatch.
         target: CommandTarget<'a>,
     },
@@ -173,11 +183,16 @@ pub(crate) async fn run_claude_one_shot(
     let settings = compose_claude_subcommand_settings(executable, telemetry);
     let keeps_errors = matches!(
         input,
-        ClaudeCommandInput::KeepErrors | ClaudeCommandInput::Mcp { bytes: Some(_), .. }
+        ClaudeCommandInput::KeepErrors
+            | ClaudeCommandInput::Mcp {
+                action: ClaudeMcpAction::Add(_) | ClaudeMcpAction::Remove,
+                ..
+            }
     );
     let mut sign_out = None;
     let mut login = None;
     let mut mcp = None;
+    let mut removing = false;
     let bytes = match input {
         ClaudeCommandInput::Closed | ClaudeCommandInput::KeepErrors => None,
         ClaudeCommandInput::LoginStatus(selection) => {
@@ -193,9 +208,24 @@ pub(crate) async fn run_claude_one_shot(
             None
         }
         ClaudeCommandInput::Secrets(bytes) => Some(bytes),
-        ClaudeCommandInput::Mcp { bytes, target } => {
+        ClaudeCommandInput::Mcp { action, target } => {
             mcp = Some(target);
-            bytes
+            match action {
+                ClaudeMcpAction::Add(bytes) => Some(bytes),
+                ClaudeMcpAction::Get => None,
+                ClaudeMcpAction::Remove => {
+                    removing = true;
+                    None
+                }
+            }
+        }
+    };
+    // A wrapper failure or lost acknowledgement can follow a successful removal.
+    let launch_error = |error, removal_sent| {
+        if removal_sent {
+            ClaudeOneShotError::Wait(error)
+        } else {
+            ClaudeOneShotError::Start(error)
         }
     };
     let arguments = compose_claude_subcommand_arguments(&settings, arguments);
@@ -208,6 +238,11 @@ pub(crate) async fn run_claude_one_shot(
             Vec::new(),
         );
         let mut record;
+        let mut guest_input = wsl::GuestLaunchInput::NoSecret;
+        let mut removal_sent = false;
+        let mut removal_progress = |dispatch| {
+            removal_sent = matches!(dispatch, wsl::GuestDispatch::Sent);
+        };
         let check = if let Some((folders, progress, temporary)) = &mut sign_out {
             let temporary = temporary
                 .as_ref()
@@ -218,6 +253,12 @@ pub(crate) async fn run_claude_one_shot(
                 account: Some((&crate::DESCRIPTOR, *folders)),
                 temporary: Some(temporary),
                 progress: Some(&mut record),
+            }
+        } else if removing {
+            guest_input = wsl::GuestLaunchInput::GrantAtDequeue;
+            GuestLaunchCheck {
+                progress: Some(&mut removal_progress),
+                ..GuestLaunchCheck::default()
             }
         } else {
             login
@@ -231,7 +272,7 @@ pub(crate) async fn run_claude_one_shot(
             spawner,
             guest,
             command,
-            None,
+            guest_input,
             check,
             async move {
                 if let Some(verification) = verification {
@@ -242,7 +283,7 @@ pub(crate) async fn run_claude_one_shot(
             pending(),
         )
         .await
-        .map_err(ClaudeOneShotError::Start)?;
+        .map_err(|error| launch_error(error, removal_sent))?;
         let _ends = child.ends;
         return finish_command(
             Some(child.input),
@@ -287,19 +328,19 @@ pub(crate) async fn run_claude_one_shot(
     let (_guard, check) = login
         .map(|folders| folders.native_check(CancellationToken::new()))
         .unzip();
-    let (_mcp_guard, mcp_check) = match &mcp {
-        Some(target) => Some(
-            target
-                .native_check(executable)
-                .await
-                .map_err(ClaudeOneShotError::Start)?,
-        ),
-        None => None,
-    }
-    .unzip();
+    let (_mcp_guard, verify_entry, mcp_check) = if let Some(target) = &mcp {
+        let (guard, verify, check) = target
+            .native_check(executable)
+            .await
+            .map_err(ClaudeOneShotError::Start)?;
+        (Some(guard), Some(verify), Some(check))
+    } else {
+        (None, None, None)
+    };
     let (spawned, refused) = spawner
-        .run(move || {
+        .run_checked(verify_entry, move || {
             let mut refused = false;
+            let mut removal_sent = false;
             let child = wrap_child_command(command, daemon_pid).spawn_with(|native| {
                 if let Some(check) = check {
                     check()?;
@@ -311,11 +352,12 @@ pub(crate) async fn run_claude_one_shot(
                     folders.verify_entry()?;
                     sender.send(()).map_err(|()| io::ErrorKind::Interrupted)?;
                 }
-                // The wrapper can still fail after the program starts.
+                removal_sent = removing;
                 native.spawn().inspect_err(|error| {
                     refused = is_native_spawn_refusal(error);
                 })
             });
+            let child = child.map_err(|error| launch_error(error, removal_sent && !refused));
             (child, refused)
         })
         .await
@@ -324,7 +366,7 @@ pub(crate) async fn run_claude_one_shot(
     if refused && let Some((_, progress, _)) = &mut sign_out {
         progress.refused();
     }
-    let mut child = spawned.map_err(ClaudeOneShotError::Start)?;
+    let mut child = spawned?;
     finish_command(
         child.stdin().take(),
         child.stdout().take(),
@@ -351,7 +393,7 @@ async fn finish_command(
     mcp: Option<CommandTarget<'_>>,
     wait: impl Future<Output = io::Result<ChildExit>>,
 ) -> Result<ClaudeOneShotExit, ClaudeOneShotError> {
-    let is_add = mcp.is_some() && bytes.is_some();
+    let requires_complete_error = mcp.is_some();
     let send_input = async move {
         if let (Some(mut stdin), Some(bytes)) = (stdin, bytes) {
             if let Some(target) = mcp {
@@ -387,7 +429,8 @@ async fn finish_command(
             },
         )
         .await;
-        if is_add && received > ERROR_MESSAGE_MAX_LEN {
+        // A tail alone could start inside a quoted configuration value.
+        if requires_complete_error && received > ERROR_MESSAGE_MAX_LEN {
             return None;
         }
         Some(tail.into_text())

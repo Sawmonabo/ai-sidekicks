@@ -85,7 +85,7 @@ impl SignInProcess {
                 &sources.spawner,
                 guest,
                 command,
-                None,
+                wsl::GuestLaunchInput::NoSecret,
                 check,
                 ready(Ok(())),
                 cancellation.cancelled(),

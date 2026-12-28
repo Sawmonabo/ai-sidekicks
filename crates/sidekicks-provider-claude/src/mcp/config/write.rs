@@ -28,7 +28,8 @@ use super::{ClaudePersonConfigFiles, is_refused};
 use crate::lifecycle::ClaudeDriver;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::spawn::one_shot_command::{
-    CLAUDE_MCP_WRITE_TIMEOUT, ClaudeCommandInput, ClaudeOneShotError, run_claude_one_shot,
+    CLAUDE_MCP_WRITE_TIMEOUT, ClaudeCommandInput, ClaudeMcpAction, ClaudeOneShotError,
+    run_claude_one_shot,
 };
 
 /// Claude Code's command group for its MCP servers.
@@ -48,12 +49,6 @@ const SCOPE_FLAG: &str = "--scope";
 
 /// What the daemon's words for a write that no command could make begin with.
 const UNWRITTEN_CONTEXT: &str = "Claude Code's MCP config was not written";
-
-enum ClaudeMcpAction<'a> {
-    Add(&'a [u8], CommandTarget<'a>),
-    Get(CommandTarget<'a>),
-    Remove,
-}
 
 /// Where a write of one binding runs its commands.
 struct ClaudeMcpWritePlace<'binding> {
@@ -147,10 +142,9 @@ impl ClaudeDriver {
 
     /// Writes `write` to the person's own Claude Code config against `before`, every step under
     /// one deadline [`CLAUDE_MCP_WRITE_TIMEOUT`] away. A switch is refused, since Claude Code's is
-    /// the daemon's own; a build that does not resolve or a command that cannot start refuses the
-    /// write in the daemon's words, and a command that exits with a failure in its own. A command
-    /// ended by a signal, past the deadline or not waited for, and a read-back that does not
-    /// answer cleanly, leave the write `Unknown`.
+    /// the daemon's own. A failed add or removal returns a refusal only when the original entry
+    /// is confirmed on the same profile. A signal, deadline, failed wait or inconclusive
+    /// read-back leaves the write `Unknown`.
     pub(crate) async fn write_mcp_server(
         &self,
         write: &McpServerWrite,
@@ -247,43 +241,61 @@ impl ClaudeDriver {
         let unknown = McpServerWriteOutcome::Unknown {
             reload_failure: None,
         };
-        if let Some(entry) = desired {
-            let target = |expected| CommandTarget {
-                access: &access,
-                binding: &binding,
-                selected: &selected,
-                expected,
-            };
-            if matches!(before.entry, McpServerObservedEntry::Absent) {
+        let target = |expected| CommandTarget {
+            access: &access,
+            binding: &binding,
+            selected: &selected,
+            expected,
+        };
+        let (mutation, previous) = match (&before.entry, desired) {
+            (McpServerObservedEntry::Absent, Some(entry)) => {
                 let bytes = match serde_json::to_vec(entry.members()) {
                     Ok(bytes) => Zeroizing::new(bytes),
                     Err(error) => return refused_by_daemon(UNWRITTEN_CONTEXT, &error),
                 };
-                if let Err(outcome) = command
-                    .run(ClaudeMcpAction::Add(&bytes, target(None)))
-                    .await
-                {
-                    // Never settle a failure as a refusal if the entry could have landed.
-                    return match tokio::time::timeout_at(
-                        deadline,
-                        access.confirmed(&binding, selected, None),
-                    )
-                    .await
-                    {
-                        Ok(true) => outcome,
-                        Ok(false) | Err(_) => unknown,
-                    };
-                }
+                (
+                    command
+                        .run(ClaudeMcpAction::Add(&bytes), target(None))
+                        .await,
+                    None,
+                )
             }
-            if command
-                .run(ClaudeMcpAction::Get(target(Some(entry))))
+            (McpServerObservedEntry::Present(entry), None) => (
+                command
+                    .run(ClaudeMcpAction::Remove, target(Some(entry)))
+                    .await,
+                Some(entry),
+            ),
+            // Preparation already edited an existing declaration in place.
+            (McpServerObservedEntry::Present(_), Some(_)) => (Ok(()), None),
+            (McpServerObservedEntry::Switch(_), _) | (McpServerObservedEntry::Absent, None) => {
+                return McpServerWriteOutcome::Refused(McpServerWriteRefusal::EntryChanged);
+            }
+        };
+        if let Err(outcome) = mutation {
+            // A launch error can follow dispatch. Only the unchanged selection and
+            // original declaration can confirm a refusal of either scoped command.
+            if matches!(outcome, McpServerWriteOutcome::Refused(_))
+                && matches!(
+                    tokio::time::timeout_at(
+                        deadline,
+                        access.confirmed(&binding, selected, previous)
+                    )
+                    .await,
+                    Ok(true)
+                )
+            {
+                return outcome;
+            }
+            return unknown;
+        }
+        if let Some(entry) = desired
+            && command
+                .run(ClaudeMcpAction::Get, target(Some(entry)))
                 .await
                 .is_err()
-            {
-                return unknown;
-            }
-        } else if let Err(outcome) = command.run(ClaudeMcpAction::Remove).await {
-            return outcome;
+        {
+            return unknown;
         }
         match tokio::time::timeout_at(deadline, access.confirmed(&binding, selected, desired)).await
         {
@@ -379,23 +391,15 @@ impl ClaudeMcpCommand<'_> {
     /// outcome the write takes otherwise: refused in the daemon's words where it cannot start, in
     /// its own error output's where it exits with a failure, and `Unknown` where a signal ends it,
     /// its wait fails or the deadline passes, which kills it.
-    async fn run(&self, action: ClaudeMcpAction<'_>) -> Result<(), McpServerWriteOutcome> {
-        let (command, input) = match action {
-            ClaudeMcpAction::Add(bytes, target) => (
-                ADD_COMMAND,
-                ClaudeCommandInput::Mcp {
-                    bytes: Some(bytes),
-                    target,
-                },
-            ),
-            ClaudeMcpAction::Get(target) => (
-                GET_COMMAND,
-                ClaudeCommandInput::Mcp {
-                    bytes: None,
-                    target,
-                },
-            ),
-            ClaudeMcpAction::Remove => (REMOVE_COMMAND, ClaudeCommandInput::KeepErrors),
+    async fn run(
+        &self,
+        action: ClaudeMcpAction<'_>,
+        target: CommandTarget<'_>,
+    ) -> Result<(), McpServerWriteOutcome> {
+        let command = match action {
+            ClaudeMcpAction::Add(_) => ADD_COMMAND,
+            ClaudeMcpAction::Get => GET_COMMAND,
+            ClaudeMcpAction::Remove => REMOVE_COMMAND,
         };
         let mut arguments = vec![MCP_COMMAND, command];
         let name = self.place.server_name.as_str();
@@ -423,7 +427,7 @@ impl ClaudeMcpCommand<'_> {
                 None,
                 &self.place.working_folder,
                 None,
-                input,
+                ClaudeCommandInput::Mcp { action, target },
             ),
         )
         .await;

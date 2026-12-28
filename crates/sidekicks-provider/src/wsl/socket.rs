@@ -44,6 +44,7 @@ pub(super) async fn inspect(
             Some(folders),
             Some((socket.to_owned(), held)),
             None,
+            false,
         )
         .await;
     }
