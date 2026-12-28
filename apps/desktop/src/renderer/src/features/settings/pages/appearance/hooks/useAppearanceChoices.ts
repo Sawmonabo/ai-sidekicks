@@ -14,17 +14,19 @@ export interface AppearanceChoices {
   readonly record: AppearanceRecord;
   readonly schemeFailure: SchemeSaveFailure | null;
   readonly isStanding: boolean;
-  readonly refusedChange: Change | undefined;
+  readonly attempts: Attempts;
   readonly previewWidth: (width: number) => void;
   readonly cancelPreview: () => void;
-  readonly save: (change: Change) => Promise<void>;
+  readonly save: <Member extends keyof Choice>(
+    member: Member,
+    value: Choice[Member],
+  ) => Promise<void>;
 }
 
 /** A scheme failure already present when the page opens is drawn without being announced. */
 export function useAppearanceChoices(client: AppearanceClient): AppearanceChoices {
   const [reading, setReading] = useState(() => ({ painted: client.painted, isStanding: true }));
-  const [refusedChange, setRefusedChange] = useState<Change>();
-  const latest = useRef<Change | undefined>(undefined);
+  const [attempts, setAttempts] = useState<Attempts>({});
   const preview = useRef<(() => void) | undefined>(undefined);
   useLayoutEffect(() => {
     const unsubscribe = client.subscribe((painted) => {
@@ -46,9 +48,14 @@ export function useAppearanceChoices(client: AppearanceClient): AppearanceChoice
     preview.current = undefined;
   }
 
-  async function save(change: Change): Promise<void> {
-    latest.current = change;
-    setRefusedChange(undefined);
+  async function save<Member extends keyof Choice>(
+    member: Member,
+    value: Choice[Member],
+  ): Promise<void> {
+    // A later press supersedes only this control, even when two edits share a write.
+    const attempt = { value, refused: false };
+    setAttempts((current) => ({ ...current, [member]: attempt }));
+    const change: Partial<Choice> = { [member]: value };
     // After release the write owns the preview, even if this page closes before it settles.
     const finish =
       change.transcriptWidth === undefined
@@ -59,9 +66,9 @@ export function useAppearanceChoices(client: AppearanceClient): AppearanceChoice
       await client.choose(change);
     } catch (failure) {
       recordRejectedRequest("settings/appearance", "appearance-choice-refused", failure);
-      if (latest.current === change) {
-        setRefusedChange(change);
-      }
+      setAttempts((current) =>
+        current[member] === attempt ? { ...current, [member]: { value, refused: true } } : current,
+      );
     } finally {
       finish?.();
     }
@@ -71,7 +78,7 @@ export function useAppearanceChoices(client: AppearanceClient): AppearanceChoice
     record: reading.painted?.record ?? DEFAULT_APPEARANCE_RECORD,
     schemeFailure: reading.painted?.schemeSaveFailure ?? null,
     isStanding: reading.isStanding,
-    refusedChange,
+    attempts,
     previewWidth: (width) => {
       preview.current = client.previewTranscriptWidth(width);
     },
@@ -81,4 +88,11 @@ export function useAppearanceChoices(client: AppearanceClient): AppearanceChoice
 }
 
 // Main owns the scheme refusal, including one from the View menu.
-type Change = Partial<Omit<AppearanceChoice, "scheme">>;
+type Choice = Omit<AppearanceChoice, "scheme">;
+
+type Attempts = {
+  readonly [Member in keyof Choice]?: {
+    readonly value: Choice[Member];
+    readonly refused: boolean;
+  };
+};

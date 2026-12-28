@@ -66,7 +66,7 @@ export function AppearancePage({ appearance, bridge }: SettingsPageContext): Rea
           className="meridian-settings-appearance__tiles"
           aria-label={THEME_HEADING}
           value={record.theme}
-          onValueChange={(theme) => void save({ theme })}
+          onValueChange={(theme) => void save("theme", theme)}
         >
           {APPEARANCE_THEMES.map((theme) => (
             <label key={theme} {...settingsControlAnchor(APPEARANCE_CONTROLS[theme])}>
@@ -142,7 +142,7 @@ export function AppearancePage({ appearance, bridge }: SettingsPageContext): Rea
               aria-label={textSize.label}
               aria-describedby={describedBy}
               value={record.textSize}
-              onValueChange={(size) => void save({ textSize: size })}
+              onValueChange={(size) => void save("textSize", size)}
             >
               {TEXT_SIZES.map((size, index) => (
                 <Radio.Root key={size} value={size} className="meridian-settings-appearance__size">
@@ -200,8 +200,8 @@ function TranscriptWidth({ choices }: { readonly choices: AppearanceChoices }): 
             valueText={valueText}
             onPreview={previewWidth}
             onCancel={cancelPreview}
-            onCommit={(transcriptWidth) => void save({ transcriptWidth })}
-            onReset={() => void save({ transcriptWidth: defaultWidth })}
+            onCommit={(transcriptWidth) => void save("transcriptWidth", transcriptWidth)}
+            onReset={() => void save("transcriptWidth", defaultWidth)}
           />
           <span aria-hidden="true" className="meridian-settings-appearance__pixels">
             {valueText}
@@ -217,10 +217,10 @@ function SaveRefusal({
   member,
 }: {
   readonly choices: AppearanceChoices;
-  readonly member: keyof NonNullable<AppearanceChoices["refusedChange"]>;
+  readonly member: keyof AppearanceChoices["attempts"];
 }): React.JSX.Element | null {
-  const { refusedChange, save } = choices;
-  if (refusedChange?.[member] === undefined) {
+  const attempt = choices.attempts[member];
+  if (!attempt?.refused) {
     return null;
   }
   const name = member === "theme" ? THEME_HEADING : APPEARANCE_CONTROLS[member].label;
@@ -228,7 +228,8 @@ function SaveRefusal({
     <InlineRefusal
       code="appearance-not-saved"
       detail={`Couldn't save ${name.toLowerCase()}`}
-      onTryAgain={() => void save(refusedChange)}
+      attempt={attempt}
+      onTryAgain={() => void choices.save(member, attempt.value)}
     />
   );
 }
