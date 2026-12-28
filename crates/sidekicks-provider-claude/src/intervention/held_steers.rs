@@ -96,12 +96,12 @@ impl ClaudeHeldSteers {
         let Some(held) = self.by_session.get_mut(&session_id) else {
             return Vec::new();
         };
-        let (taken, remaining): (Vec<_>, VecDeque<_>) =
+        let (taken, remaining): (Vec<_>, Vec<_>) =
             held.rows.drain(..).partition(|row| row.run_id == run_id);
         if remaining.is_empty() {
             self.by_session.remove(&session_id);
         } else {
-            held.rows = remaining;
+            held.rows = remaining.into();
         }
         taken
     }

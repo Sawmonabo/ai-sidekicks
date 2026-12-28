@@ -5,14 +5,11 @@ use std::sync::{Arc, Weak};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::controls::events::{
-    ProviderWarningSource, SessionNotice, SessionNoticePostedPayload,
-};
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::lenient_json::LenientElement;
+use sidekicks_provider::lenient_object;
 use sidekicks_provider::port::agent_hook::{
     AgentHookPort, AgentHookRequest, AgentHookTools, matching_handlers,
 };
-use sidekicks_provider::run::delivery::InboundDelivery;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -21,12 +18,11 @@ use crate::delivery::stream::ClaudeSessionStream;
 use crate::run::routes::ClaudeRunRoute;
 use crate::run::start::ClaudeRunStart;
 use crate::session::errors::ClaudeSessionError;
-use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::slots::ClaudeInterruptSlot;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::{ClaudeControlRequest, ClaudeControlSubtype};
-use crate::session::transport::inbound::ClaudeControlAnswer;
+use crate::session::transport::inbound::{ClaudeControlAnswer, read_object};
 
 #[derive(Clone, Copy, PartialEq)]
 enum InterruptEvent {
@@ -38,13 +34,15 @@ enum InterruptEvent {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Listing {
-    event_catalog: Vec<Event>,
+    event_catalog: Vec<LenientElement<Event>>,
 }
 
 #[derive(Deserialize)]
 struct Event {
     name: String,
 }
+
+lenient_object!(Listing, Event);
 
 /// The process's own event catalog and the runner for interrupts it cannot report.
 pub(crate) struct ClaudeInterruptHooks {
@@ -265,19 +263,15 @@ fn read_event(answer: &Result<ClaudeControlAnswer, ClaudeSessionError>) -> Optio
         }
         Err(_) => None,
         Ok(answer) => {
-            let listing =
-                serde_json::from_str::<Listing>(answer.response.as_deref()?.get()).ok()?;
-            Some(
-                if listing
-                    .event_catalog
-                    .iter()
-                    .any(|event| event.name == "Interrupt")
-                {
-                    InterruptEvent::Native
-                } else {
-                    InterruptEvent::Absent
-                },
-            )
+            let listing = read_object::<Listing>(answer.response.as_deref()?.get())?;
+            // Only a complete catalog can establish that Claude Code lacks the event.
+            let mut support = InterruptEvent::Absent;
+            for LenientElement(event) in listing.event_catalog {
+                if event?.name == "Interrupt" {
+                    support = InterruptEvent::Native;
+                }
+            }
+            Some(support)
         }
     }
 }
@@ -286,7 +280,6 @@ fn read_event(answer: &Result<ClaudeControlAnswer, ClaudeSessionError>) -> Optio
 /// second interrupt handler where Claude Code might already have fired the first.
 pub(crate) async fn read_catalog(
     live: &LiveClaudeSession,
-    sources: &ClaudeSpawnSources,
 ) -> Result<ClaudeControlAnswer, ClaudeSessionError> {
     let listing = || {
         live.channel
@@ -300,27 +293,5 @@ pub(crate) async fn read_catalog(
         read_event(&answer).unwrap_or(InterruptEvent::Unread)
     };
     live.interrupt_hooks.catalog.send_replace(Some(event));
-    if event == InterruptEvent::Unread {
-        let session_id = live.session_id;
-        tracing::warn!(%session_id,"could not read Claude Code's hook event catalog after retry");
-        let warning = "Claude Code hook list unavailable · Interrupt hook support unknown";
-        let notice = SessionNoticePostedPayload::Notice(SessionNotice::ProviderWarning {
-            session_id,
-            source: ProviderWarningSource::Warning,
-            text: Some(FreeFormText::new(warning.to_owned()).expect("a fixed warning fits")),
-            details: None,
-        });
-        if let Some(dispatch) = sources.ports.inbound_dispatch.port()
-            && let Err(error) = dispatch
-                .dispatch(InboundDelivery::SessionNotice { session_id, notice })
-                .await
-        {
-            tracing::warn!(
-                %session_id,
-                error = &error as &(dyn std::error::Error + 'static),
-                "could not post the hook catalog warning"
-            );
-        }
-    }
     answer
 }

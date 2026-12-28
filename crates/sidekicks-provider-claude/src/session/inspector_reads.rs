@@ -25,7 +25,9 @@ use crate::session::memory::{ClaudeMemoryLaunch, read_claude_memory_dialog};
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::{ClaudeControlGuard, ClaudeProcessChannel};
-use crate::session::transport::control::{ClaudeControlRequest, ClaudeSettingsReply};
+use crate::session::transport::control::{
+    ClaudeControlRequest, ClaudeControlSubtype, ClaudeSettingsReply,
+};
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 
 const PROJECT_VARIABLES: [&str; 2] = [
@@ -101,12 +103,14 @@ impl ClaudeMemoryAnswer {
         {
             Ok(answer) => read_claude_memory_dialog(answer.response.as_deref()),
             Err(error) => {
-                record_unheard_claude_failure(
-                    DriverDiagnosticKind::ProcessReportFailed,
-                    session_id,
-                    "the memory dialog read",
-                    &error,
-                );
+                if error.unsupported_control() != Some(ClaudeControlSubtype::GetMemoryDialog) {
+                    record_unheard_claude_failure(
+                        DriverDiagnosticKind::ProcessReportFailed,
+                        session_id,
+                        "the memory dialog read",
+                        &error,
+                    );
+                }
                 read_claude_memory_dialog(None)
             }
         };
@@ -483,7 +487,7 @@ impl ClaudeInspectorReads {
     // Claude Code's hooks are kept for the session, so no inspector
     // opening sends one; the control request's own deadline bounds the send.
     async fn list_hooks(&self, live: &LiveClaudeSession, sources: &ClaudeSpawnSources) {
-        let outcome = match crate::hooks::interrupt::read_catalog(live, sources).await {
+        let outcome = match crate::hooks::interrupt::read_catalog(live).await {
             Ok(answer) => {
                 let legs = &live.spawn_bound_legs;
                 // An unreadable reply is not recorded, as the context read leaves one.
@@ -527,15 +531,8 @@ impl ClaudeInspectorReads {
                     },
                 }
             }
-            Err(error) => {
-                record_unheard_claude_failure(
-                    DriverDiagnosticKind::ProcessReportFailed,
-                    live.session_id,
-                    "the hooks listing",
-                    &error,
-                );
-                ClaudeKeptHookListing::Unread
-            }
+            // A failed startup probe stays quiet. The inspector still needs its unread state.
+            Err(_) => ClaudeKeptHookListing::Unread,
         };
         // A later process's entry keeps its own listing.
         if let Some(kept) = lock(&self.sessions)

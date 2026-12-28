@@ -226,7 +226,7 @@ impl ClaudeInputWriter {
     /// Writes one line in order. At the deadline, take back a queued line or withdraw a
     /// claimed control, inbound answer or guarded turn and await the writer's byte count.
     /// Other claimed writes remain `Indeterminate`.
-    pub(crate) async fn write_line(
+    pub(super) async fn write_line(
         &self,
         bytes: Vec<u8>,
         deadline: Duration,

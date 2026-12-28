@@ -71,7 +71,7 @@ pub(super) async fn move_claude_sessions(
             let target = session.target;
             let to = to.clone();
             let report = Arc::clone(&report);
-            let (held, wait) = oneshot::channel();
+            let (held, wait) = oneshot::channel::<()>();
             waits.push(wait);
             async move {
                 match ask_claude_move(legs, to, session).await {

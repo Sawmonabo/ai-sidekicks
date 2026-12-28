@@ -8,9 +8,11 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::session::inspector::{SessionAutoMemory, SessionAutoMemoryReading};
 use sidekicks_contracts::wire::text::ComposedText;
-use sidekicks_provider::lenient_json::read_lenient;
+use sidekicks_provider::lenient_json::{LenientList, read_lenient};
+use sidekicks_provider::lenient_object;
 
 use crate::session::inspector_reads::ClaudeKeptMemory;
+use crate::session::transport::inbound::read_object;
 
 /// What this launch may activate after its native policy and dialog checks.
 #[derive(Default)]
@@ -27,15 +29,18 @@ pub(crate) const CLAUDE_AUTO_MEMORY_SETTING: &str = "autoMemoryEnabled";
 // The part of a `get_memory_dialog` reply the switch reads; every other member is left unread.
 #[derive(Deserialize)]
 struct MemoryDialogReply {
-    auto_memory: AutoMemoryRow,
     #[serde(default, deserialize_with = "read_lenient")]
-    folders: Option<Vec<DialogFolder>>,
+    auto_memory: Option<AutoMemoryRow>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    folders: Option<LenientList<DialogFolder>>,
 }
 
 #[derive(Deserialize)]
 struct DialogFolder {
-    kind: String,
-    path: PathBuf,
+    #[serde(default, deserialize_with = "read_lenient")]
+    kind: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    path: Option<String>,
 }
 
 // The dialog's `Auto-memory` row, each member read only in the shape Claude Code sends it.
@@ -49,23 +54,24 @@ struct AutoMemoryRow {
     status: Option<String>,
 }
 
+lenient_object!(MemoryDialogReply, DialogFolder, AutoMemoryRow);
+
 /// Claude Code's answer behind the switch in a `get_memory_dialog` `reply`, its state text as
 /// Claude Code wrote it; `Unread` where the reply is absent or its `auto_memory` row lacks a
 /// boolean `enabled` or `toggleable`.
 pub(crate) fn read_claude_memory_dialog(
     reply: Option<&RawValue>,
 ) -> (SessionAutoMemoryReading, Option<PathBuf>) {
-    let reply = reply.and_then(|reply| serde_json::from_str::<MemoryDialogReply>(reply.get()).ok());
+    let reply = reply.and_then(|reply| read_object::<MemoryDialogReply>(reply.get()));
     let folder = reply.as_ref().and_then(|answer| {
-        let mut folders = answer
-            .folders
-            .as_ref()?
+        let LenientList(folders) = answer.folders.as_ref()?;
+        let mut folders = folders
             .iter()
-            .filter(|folder| folder.kind == "auto");
-        let path = &folders.next()?.path;
-        folders.next().is_none().then(|| path.clone())
+            .filter(|folder| folder.kind.as_deref() == Some("auto"));
+        let path = folders.next()?.path.as_deref()?;
+        folders.next().is_none().then(|| PathBuf::from(path))
     });
-    let reading = match reply.map(|reply| reply.auto_memory) {
+    let reading = match reply.and_then(|reply| reply.auto_memory) {
         Some(AutoMemoryRow {
             enabled: Some(enabled),
             toggleable: Some(can_change),
@@ -100,9 +106,11 @@ pub(crate) fn read_claude_auto_memory(
                 if is_live {
                     return kept.pending_switch == Some(*switch);
                 }
-                kept.applied_switch != Some(*switch) && !matches!(
-                    kept.auto_memory, SessionAutoMemoryReading::Read { enabled, .. } if enabled == *switch
-                )
+                kept.applied_switch != Some(*switch)
+                    && !matches!(
+                        kept.auto_memory,
+                        SessionAutoMemoryReading::Read { enabled, .. } if enabled == *switch
+                    )
             }),
         },
         None => SessionAutoMemory {

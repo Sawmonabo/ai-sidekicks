@@ -53,7 +53,7 @@ use self::saved_credentials::{complete_client, holds_sign_in_for, read_saved_sig
 use crate::DESCRIPTOR;
 use crate::account::credentials::{
     ClaudeCredentialReadError, ClaudeSignInReader, KEYCHAIN_ACCOUNT_VARIABLE,
-    claude_keychain_account, read_claude_credential_file,
+    read_claude_credential_file,
 };
 use crate::mcp::ClaudeMcpProcess;
 use crate::mcp::config::{

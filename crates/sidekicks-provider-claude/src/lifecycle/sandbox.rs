@@ -313,7 +313,7 @@ impl Sandboxes {
                 bun,
                 launcher,
                 records,
-                spawner,
+                spawner.clone(),
                 !is_server && !USES_BROKER,
             ))
             .await??;
@@ -521,23 +521,35 @@ async fn start_runtime(
         match exited {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                tracing::warn!(%error, "waiting for the workflow sandbox runtime failed");
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "waiting for the workflow sandbox runtime failed"
+                );
             }
             Err(_) => {
                 tracing::warn!("the workflow sandbox runtime did not stop after closing its input");
             }
         }
         if let Err(error) = tree.end_tree().await {
-            tracing::error!(%error, "ending the workflow sandbox runtime failed");
+            tracing::error!(
+                error = &error as &(dyn Error + 'static),
+                "ending the workflow sandbox runtime failed"
+            );
         } else {
             recorded.record.retire().await;
         }
         match tokio::task::spawn_blocking(move || files.root.close()).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                tracing::warn!(%error, "removing the workflow sandbox runtime failed");
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "removing the workflow sandbox runtime failed"
+                );
             }
-            Err(error) => tracing::warn!(%error, "removing the workflow sandbox runtime stopped"),
+            Err(error) => tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "removing the workflow sandbox runtime stopped"
+            ),
         }
     });
     Ok(runtime)
