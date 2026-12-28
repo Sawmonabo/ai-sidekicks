@@ -1,14 +1,13 @@
 //! Windows can share one local listener among several tabs viewing the same guest server.
 //! The final tab drops the listener and every connection, including long-lived `WebSockets`.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_platforms::Spawner;
-use sidekicks_platforms::wsl;
 use sidekicks_platforms::wsl::loopback::NetworkingMode;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -20,13 +19,14 @@ use super::discovery::Endpoint;
 /// Weak entries share a bound port without prolonging its lifetime.
 #[derive(Default)]
 pub(super) struct Forwards {
-    active: Mutex<HashMap<(WslPlace, Endpoint), Weak<Route>>>,
+    active: Mutex<Vec<(WslPlace, Weak<Route>)>>,
 }
 
 /// A live page's original server and the address Chromium reaches.
 pub(super) struct Route {
     pub(super) endpoint: Endpoint,
     pub(super) address: SocketAddr,
+    ended: Option<CancellationToken>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -39,9 +39,12 @@ impl Drop for Route {
 }
 
 impl Route {
-    /// A failed listener no longer has a usable address.
+    /// A failed listener or disconnected guest no longer has a usable address.
     pub(super) fn running(&self) -> bool {
-        self.task.as_ref().is_none_or(|task| !task.is_finished())
+        self.ended
+            .as_ref()
+            .is_none_or(|ended| !ended.is_cancelled())
+            && self.task.as_ref().is_none_or(|task| !task.is_finished())
     }
 }
 
@@ -49,45 +52,50 @@ impl Forwards {
     /// Reuses an active forward or reserves the address while excluding a competing open.
     pub(super) async fn route(
         &self,
-        place: Option<&WslPlace>,
+        guest: Option<(&WslPlace, CancellationToken)>,
         endpoint: Endpoint,
         mode: Option<NetworkingMode>,
         spawner: &Spawner,
         stop: &CancellationToken,
     ) -> io::Result<Arc<Route>> {
-        let Some(place) = place else {
+        let Some((place, ended)) = guest else {
             return Ok(Arc::new(Route {
                 address: endpoint.address,
                 endpoint,
+                ended: None,
                 task: None,
             }));
         };
         let mut active = self.active.lock().await;
-        active.retain(|_, route| route.strong_count() > 0);
-        let key = (place.clone(), endpoint);
-        let existing = active
-            .get(&key)
-            .and_then(Weak::upgrade)
-            .filter(|route| route.running());
-        if let Some(route) = &existing
-            && route.task.is_some()
-        {
-            return Ok(Arc::clone(route));
+        if ended.is_cancelled() {
+            return Err(io::ErrorKind::NotConnected.into());
         }
-        let ended = wsl::server_disconnect(spawner, place).ok_or(io::ErrorKind::NotConnected)?;
-        let occupied = active
-            .iter()
-            .filter_map(|(other, route)| {
-                let route = route.upgrade()?;
-                (other != &key && route.running()).then_some(route.address)
-            })
-            .collect();
+        // Old tabs may still use the original direct address after a later open
+        // needed a forward. Keep both reserved until their own last tabs close.
+        active.retain(|(_, route)| route.strong_count() > 0);
+        let mut occupied = HashSet::new();
+        let mut direct = None;
+        for (owner, weak) in active.iter() {
+            let Some(route) = weak.upgrade() else {
+                continue;
+            };
+            occupied.insert(route.address);
+            if owner == place && route.endpoint == endpoint && route.running() {
+                if route.task.is_some() {
+                    return Ok(route);
+                }
+                direct = Some(route);
+            }
+        }
         let mut route = Route {
             address: endpoint.loopback(),
             endpoint,
+            ended: Some(ended.clone()),
             task: None,
         };
-        let listener = endpoint.reserve_forward(&occupied, mode).await?;
+        let listener = endpoint
+            .reserve_forward(&occupied, mode, direct.is_some())
+            .await?;
         if ended.is_cancelled() {
             return Err(io::ErrorKind::NotConnected.into());
         }
@@ -101,7 +109,7 @@ impl Forwards {
                     biased;
                     () = stop.cancelled() => return,
                     () = ended.cancelled() => return,
-                    result = forward(listener, &spawner, &distribution, endpoint) => result,
+                    result = forward(listener, &spawner, &distribution, endpoint, &ended) => result,
                 };
                 if let Err(error) = result {
                     tracing::warn!(
@@ -110,12 +118,12 @@ impl Forwards {
                     );
                 }
             }));
-        } else if let Some(route) = existing {
+        } else if let Some(route) = direct {
             // Keep the same weak entry for all pages using WSL's verified route.
             return Ok(route);
         }
         let route = Arc::new(route);
-        active.insert(key, Arc::downgrade(&route));
+        active.push((place.clone(), Arc::downgrade(&route)));
         Ok(route)
     }
 }
@@ -125,6 +133,7 @@ async fn forward(
     spawner: &Spawner,
     place: &WslPlace,
     endpoint: Endpoint,
+    ended: &CancellationToken,
 ) -> io::Result<()> {
     let mut clients: JoinSet<io::Result<()>> = JoinSet::new();
     loop {
@@ -137,14 +146,23 @@ async fn forward(
             }
             accepted = listener.accept(), if clients.len() < 128 => {
                 let (mut socket, peer) = accepted?;
-                if !peer.ip().is_loopback() {continue;}
+                if !peer.ip().is_loopback() {
+                    continue;
+                }
                 let spawner = spawner.clone();
                 let place = place.clone();
+                let ended = ended.clone();
                 clients.spawn(async move {
                     socket.set_nodelay(true)?;
-                    let mut guest = endpoint.connect(&spawner, &place).await?;
-                    tokio::io::copy_bidirectional(&mut socket,&mut guest).await?;
-                    Ok::<_,io::Error>(())
+                    let mut guest = ended
+                        .run_until_cancelled(endpoint.connect(&spawner, &place))
+                        .await
+                        .ok_or(io::ErrorKind::NotConnected)??;
+                    if ended.is_cancelled() {
+                        return Err(io::ErrorKind::NotConnected.into());
+                    }
+                    tokio::io::copy_bidirectional(&mut socket, &mut guest).await?;
+                    Ok::<_, io::Error>(())
                 });
             }
         }

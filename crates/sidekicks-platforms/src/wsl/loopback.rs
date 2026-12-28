@@ -128,12 +128,13 @@ impl Endpoint {
         }
     }
 
-    /// Only an unclaimed loopback socket in a known mode can use WSL's route.
-    /// Fail if Windows cannot reserve a listener for an unconfirmed route.
+    /// Only a free address or this listener's existing direct route can use WSL's
+    /// route. A fallback must leave every live page's address alone.
     pub async fn reserve_forward(
         self,
         occupied: &HashSet<SocketAddr>,
         mode: Option<NetworkingMode>,
+        rechecking_direct: bool,
     ) -> io::Result<Option<tokio::net::TcpListener>> {
         #[cfg(windows)]
         {
@@ -141,12 +142,13 @@ impl Endpoint {
                 self.loopback(),
                 occupied,
                 mode.filter(|_| self.address.ip().is_loopback()),
+                rechecking_direct,
             )
             .await
         }
         #[cfg(not(windows))]
         {
-            let _ = (occupied, mode);
+            let _ = (occupied, mode, rechecking_direct);
             Err(io::ErrorKind::Unsupported.into())
         }
     }

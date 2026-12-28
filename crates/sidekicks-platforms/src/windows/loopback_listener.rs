@@ -96,12 +96,13 @@ pub(crate) async fn reserve_forward(
     address: SocketAddr,
     occupied: &HashSet<SocketAddr>,
     mode: Option<NetworkingMode>,
+    rechecking_direct: bool,
 ) -> io::Result<Option<TcpListener>> {
     if !address.ip().is_loopback() || address.port() == 0 {
         return Err(ErrorKind::InvalidInput.into());
     }
     if let Some(mode) = mode
-        && !occupied.contains(&address)
+        && (rechecking_direct || !occupied.contains(&address))
     {
         match direct_route(address, mode).await {
             Ok(true) => return Ok(None),

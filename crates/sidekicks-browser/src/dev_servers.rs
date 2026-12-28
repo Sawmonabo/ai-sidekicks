@@ -457,11 +457,21 @@ impl<L: PageLink + 'static> Browser<L> {
                     && ip == Some(route.address.ip())
                     && requested.is_none_or(|port| port == route.port())
             })
-            .map(|route| route.endpoint);
+            .cloned();
         let port = requested
-            .or_else(|| prior.and_then(|endpoint| Port::new(endpoint.address.port())))
+            .or_else(|| prior.as_ref().map(|route| route.port()))
             .unwrap_or(displayed);
         scope.requested.push(port);
+        // A reconnect may reuse the distribution name, pid and port. Follow the original
+        // channel from before the reading through reservation and navigation.
+        let guest = if let Some(place) = &place {
+            let Some(ended) = wsl::server_disconnect(&discovery.spawner, place) else {
+                return Destination::missing(url, requested, true);
+            };
+            Some((place, ended))
+        } else {
+            None
+        };
         let mut scan = discovery.scan(place.as_ref(), vec![scope], None).await?;
         let rows = scan.groups.pop().expect("one session");
         let matching = rows.iter().filter(|candidate| {
@@ -469,7 +479,9 @@ impl<L: PageLink + 'static> Browser<L> {
             local.port() == port.get()
                 && ip.is_none_or(|ip| ip.is_unspecified() || ip == local.ip())
                 && candidate.reachable()
-                && prior.is_none_or(|endpoint| endpoint == candidate.endpoint)
+                && prior
+                    .as_ref()
+                    .is_none_or(|route| route.running() && route.endpoint == candidate.endpoint)
                 && (!discovered || candidate.server.is_some())
         });
         let Some(candidate) = matching.min_by_key(|candidate| {
@@ -484,15 +496,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 !socket.ip().is_loopback(),
             )
         }) else {
-            if requested.is_some() {
-                return Err("The dev server is no longer listening.".into());
-            }
-            // A missing guest listener cannot fall back to a Windows process on the same port.
-            return Ok(Destination {
-                url,
-                route: None,
-                unreachable: place.is_some(),
-            });
+            return Destination::missing(url, requested, place.is_some());
         };
         if candidate.server.is_none() && place.is_none() && requested.is_none() {
             return Ok(Destination {
@@ -504,7 +508,7 @@ impl<L: PageLink + 'static> Browser<L> {
         let route = discovery
             .forwards
             .route(
-                place.as_ref(),
+                guest,
                 candidate.endpoint,
                 scan.networking,
                 &discovery.spawner,
@@ -540,14 +544,30 @@ pub(crate) struct Destination {
 }
 
 impl Destination {
+    // A missing guest listener cannot fall back to a Windows process on the same port.
+    fn missing(url: Url, requested: Option<Port>, guest: bool) -> Result<Self> {
+        if requested.is_some() {
+            return Err("The dev server is no longer listening.".into());
+        }
+        Ok(Self {
+            url,
+            route: None,
+            unreachable: guest,
+        })
+    }
+
+    fn available(&self) -> bool {
+        !self.unreachable && self.route.as_ref().is_none_or(|route| route.running())
+    }
+
     /// Only a reachable address that stayed on its port can reuse a Chromium entry.
     pub(crate) fn reaches(&self, url: &Url) -> bool {
-        !self.unreachable && &self.url == url
+        self.available() && &self.url == url
     }
 
     /// A guest address with no listener gets a retryable failed tab without a Windows dial.
     pub(crate) async fn navigate(&self, page: &Commands<'_>, wait: &str) -> Result<()> {
-        if self.unreachable {
+        if !self.available() {
             return Err("The dev server is no longer listening.".into());
         }
         page.navigate(self.url.as_str(), wait).await
@@ -582,9 +602,12 @@ pub(crate) fn moved_from(page: &PreviewPage) -> Option<Port> {
 fn local_address(url: &Url) -> Option<(Option<IpAddr>, Port)> {
     let ip = match url.host()? {
         Host::Domain(domain) if domain.trim_end_matches('.') == "localhost" => None,
-        Host::Ipv4(ip) if ip.is_loopback() || ip.is_unspecified() => Some(IpAddr::V4(ip)),
-        Host::Ipv6(ip) if ip.is_loopback() || ip.is_unspecified() => Some(IpAddr::V6(ip)),
-        Host::Domain(_) | Host::Ipv4(_) | Host::Ipv6(_) => return None,
+        Host::Ipv4(ip) => Some(IpAddr::V4(ip)),
+        Host::Ipv6(ip) => Some(IpAddr::V6(ip).to_canonical()),
+        Host::Domain(_) => return None,
     };
+    if ip.is_some_and(|ip| !ip.is_loopback() && !ip.is_unspecified()) {
+        return None;
+    }
     Some((ip, Port::new(url.port_or_known_default()?)?))
 }
