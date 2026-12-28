@@ -242,32 +242,27 @@ impl ProviderMove for ProviderTransfers {
             accounts.transfers.clear();
             let turn = &accounts.turn;
             let step_bound = turn.call_timeout();
-            transfer_all(
-                &accounts.sign_ins,
-                &mut accounts.transfers,
-                async |named: &ProviderSignIn| {
-                    let moves = Arc::clone(&accounts.moves);
-                    let spawner = accounts.spawner.clone();
-                    let selection = Selection::new(&accounts.root, named, &check);
-                    let sign_in = named.sign_in.clone();
-                    sign_in_turn(turn, &named.sign_in.service, move |hold| async move {
-                        let verify = selection.verifier(hold);
-                        match destination {
-                            SecretsMoveDestination::LoggedOutServiceFile => {
-                                moves
-                                    .move_into_file(&spawner, &sign_in, step_bound, verify)
-                                    .await
-                            }
-                            SecretsMoveDestination::OperatingSystem => {
-                                moves
-                                    .move_into_keychain(&spawner, &sign_in, step_bound, verify)
-                                    .await
-                            }
+            transfer_all(&accounts.sign_ins, &mut accounts.transfers, |named| {
+                let moves = Arc::clone(&accounts.moves);
+                let spawner = accounts.spawner.clone();
+                let selection = Selection::new(&accounts.root, named, &check);
+                let sign_in = named.sign_in.clone();
+                sign_in_turn(turn, &named.sign_in.service, move |hold| async move {
+                    let verify = selection.verifier(hold);
+                    match destination {
+                        SecretsMoveDestination::LoggedOutServiceFile => {
+                            moves
+                                .move_into_file(&spawner, &sign_in, step_bound, verify)
+                                .await
                         }
-                    })
-                    .await
-                },
-            )
+                        SecretsMoveDestination::OperatingSystem => {
+                            moves
+                                .move_into_keychain(&spawner, &sign_in, step_bound, verify)
+                                .await
+                        }
+                    }
+                })
+            })
             .await
         })
     }
@@ -339,7 +334,7 @@ impl ProviderMove for ProviderTransfers {
             put_back_all(
                 &accounts.sign_ins,
                 &mut accounts.transfers,
-                async |named: &ProviderSignIn, transfer| {
+                |named, transfer| {
                     let moves = Arc::clone(&accounts.moves);
                     let spawner = accounts.spawner.clone();
                     let selection = Selection::new(&accounts.root, named, &check);
@@ -348,7 +343,6 @@ impl ProviderMove for ProviderTransfers {
                             .put_back(&spawner, transfer, step_bound, selection.verifier(hold))
                             .await
                     })
-                    .await
                 },
             )
             .await
@@ -497,11 +491,14 @@ fn move_outcome(result: Result<(), MoveRefusal>) -> DaemonModeOutcome<()> {
 }
 
 // A missing source may have a preexisting destination. Record only completed transfers.
-async fn transfer_all<Transfer>(
-    sign_ins: &[ProviderSignIn],
+async fn transfer_all<'accounts, Transfer, Work>(
+    sign_ins: &'accounts [ProviderSignIn],
     transfers: &mut Vec<(usize, Transfer)>,
-    move_one: impl AsyncFn(&ProviderSignIn) -> Result<Option<Transfer>, SignInMoveError>,
-) -> Result<(), MoveRefusal> {
+    move_one: impl Fn(&'accounts ProviderSignIn) -> Work,
+) -> Result<(), MoveRefusal>
+where
+    Work: Future<Output = Result<Option<Transfer>, SignInMoveError>> + Send,
+{
     for (index, named) in sign_ins.iter().enumerate() {
         match move_one(named).await {
             Ok(Some(transfer)) => transfers.push((index, transfer)),
@@ -526,11 +523,14 @@ async fn transfer_all<Transfer>(
     Ok(())
 }
 
-async fn put_back_all<Transfer>(
-    sign_ins: &[ProviderSignIn],
+async fn put_back_all<'accounts, Transfer, Work>(
+    sign_ins: &'accounts [ProviderSignIn],
     transfers: &mut Vec<(usize, Transfer)>,
-    put_back: impl AsyncFn(&ProviderSignIn, Transfer) -> Result<(), SignInMoveError>,
-) -> Result<(), KeychainRefusal> {
+    put_back: impl Fn(&'accounts ProviderSignIn, Transfer) -> Work,
+) -> Result<(), KeychainRefusal>
+where
+    Work: Future<Output = Result<(), SignInMoveError>> + Send,
+{
     let mut failures = Vec::new();
     while let Some((index, transfer)) = transfers.pop() {
         let named = &sign_ins[index];
@@ -641,7 +641,7 @@ mod tests {
         };
 
         let mut transfers = Vec::new();
-        let moved = transfer_all(&sign_ins, &mut transfers, async |named: &ProviderSignIn| {
+        let moved = transfer_all(&sign_ins, &mut transfers, |named| async move {
             move_one(
                 SecretsMoveDestination::LoggedOutServiceFile,
                 named.sign_in.clone(),
@@ -656,13 +656,9 @@ mod tests {
                 "the login keychain is locked",
             ))
         });
-        let reversal = put_back_all(
-            &sign_ins,
-            &mut transfers,
-            async |_: &ProviderSignIn, sign_in| {
-                move_one(SecretsMoveDestination::OperatingSystem, sign_in).await
-            },
-        )
+        let reversal = put_back_all(&sign_ins, &mut transfers, |_, sign_in| {
+            move_one(SecretsMoveDestination::OperatingSystem, sign_in)
+        })
         .await;
 
         let places = places.into_inner().expect("the places are readable");

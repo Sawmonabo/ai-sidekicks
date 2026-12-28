@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::Path;
 
-use rusqlite::{Connection, params_from_iter, types::Value};
+use rusqlite::types::{ToSqlOutput, Value};
+use rusqlite::{Connection, params_from_iter};
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_provider::account::credential_home::marks::{is_minted_id, read_minted_homes};
 use sidekicks_provider::account::credential_home::{HomePresence, home_path};
@@ -257,7 +258,13 @@ fn restore_window_attempts(store: &Connection, reader: &Connection, id: &str) ->
     )?;
     let mut rows = query.query([id])?;
     while let Some(row) = rows.next()? {
-        write.execute((id, row.get_ref(0)?, row.get_ref(1)?, row.get_ref(2)?))?;
+        // A numeric window and a text label with the same digits are distinct keys.
+        write.execute((
+            id,
+            ToSqlOutput::Borrowed(row.get_ref(0)?),
+            ToSqlOutput::Borrowed(row.get_ref(1)?),
+            ToSqlOutput::Borrowed(row.get_ref(2)?),
+        ))?;
     }
     Ok(())
 }

@@ -211,17 +211,20 @@ impl OwnerFolderWork {
     /// Runs `work` on a blocking thread, metered as `run_blocking` meters it, as a call
     /// [`OwnerFolderWork::end`] waits for whether or not its caller still waits. Fails as the
     /// blocking task fails.
-    pub async fn run_blocking<Answer: Send + 'static>(
+    pub fn run_blocking<Answer: Send + 'static>(
         &self,
         work: impl FnOnce() -> Answer + Send + 'static,
-    ) -> Result<Answer, JoinError> {
-        let token = self.tracker.token();
-        run_blocking(move || {
-            let answer = work();
-            drop(token);
-            answer
-        })
-        .await
+    ) -> impl Future<Output = Result<Answer, JoinError>> + Send + '_ {
+        let tracker = &self.tracker;
+        async move {
+            let token = tracker.token();
+            run_blocking(move || {
+                let answer = work();
+                drop(token);
+                answer
+            })
+            .await
+        }
     }
 
     /// Runs `work`, which takes and removes git's index lock in a person's repository, as
