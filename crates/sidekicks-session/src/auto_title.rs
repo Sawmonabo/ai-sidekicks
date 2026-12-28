@@ -59,7 +59,7 @@ pub const SESSION_AUTO_TITLE_STATEMENT_CAPACITY: usize = 7;
 const REPLY_MESSAGE_SEPARATOR: &str = "\n\n";
 
 // A lead run's completion; a subagent's run reports to its parent, never to the person.
-const FIRST_COMPLETED_RUN_SQL: &str = "SELECT event.run_id, event.sequence
+const FIRST_COMPLETED_RUN_SQL: &str = "SELECT event.run_id, event.sequence, event.historical
   FROM session_events AS event JOIN runs AS run ON run.run_id = event.run_id
   WHERE event.session_id = @sessionId AND event.type = @completedType
     AND run.parent_run_id IS NULL
@@ -89,10 +89,10 @@ static RUN_REPLY_SQL: LazyLock<String> = LazyLock::new(|| {
 // was made, so a backlog is named in the order it was made.
 const UNNAMED_COMPLETED_SQL: &str = "SELECT session.id FROM sessions AS session
   WHERE session.name IS NULL AND session.first_message_preview IS NOT NULL
-    AND EXISTS (SELECT 1 FROM session_events AS event JOIN runs AS run
+    AND (SELECT event.historical FROM session_events AS event JOIN runs AS run
                   ON run.run_id = event.run_id
                  WHERE event.session_id = session.id AND event.type = @completedType
-                   AND run.parent_run_id IS NULL)
+                   AND run.parent_run_id IS NULL ORDER BY event.sequence LIMIT 1) = 0
   ORDER BY session.id";
 
 /// Why the naming inputs did not read.
@@ -239,6 +239,9 @@ impl SessionAutoTitle {
         let follower_runtime = runtime.clone();
         // Runs on the writer's pump, so it only spawns the pass or cancels it.
         let attachment = followers.follow_all(move |event| {
+            if event.envelope.is_historical() {
+                return Ok(());
+            }
             let session_id = event.envelope.session_id();
             let event_type = event.envelope.event_type();
             if event_type == SessionEventType::AgentRunCompleted {
@@ -668,11 +671,14 @@ fn read_naming_input(
                 Ok((
                     text_column(row, 0, |text| RunId::new(&text))?,
                     row.get::<_, i64>(1)?,
+                    row.get::<_, bool>(2)?,
                 ))
             },
         )
         .optional()?;
-    let Some((run_id, first_sequence)) = first_run else {
+    // Check the first exchange itself. A later local completion or a cleared name
+    // cannot turn a carried exchange into a fresh paid request.
+    let Some((run_id, first_sequence, false)) = first_run else {
         return Ok(None);
     };
     if completed_at.is_some_and(|sequence| i64::from(sequence) != first_sequence) {

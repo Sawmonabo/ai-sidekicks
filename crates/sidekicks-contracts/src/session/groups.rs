@@ -81,28 +81,30 @@ methods! {
             mutating: true,
             params: SessionGroupCreateRequest,
             result: SessionGroupCreateResponse,
-            refusals: [SessionNotFound, SessionGroupNameTaken, SessionGroupRefused],
+            refusals: [
+                SessionNotFound, SessionGroupNameTaken, SessionGroupRefused, SessionChangeRefused,
+            ],
         },
         /// Moves a session into a group, or out of every group.
         SessionGroupMove = mutation "session.group.move" {
             mutating: true,
             params: SessionGroupMoveRequest,
             result: EmptyPayload,
-            refusals: [SessionNotFound, SessionGroupRefused],
+            refusals: [SessionNotFound, SessionGroupRefused, SessionChangeRefused],
         },
         /// Renames a group.
         SessionGroupRename = mutation "session.group.rename" {
             mutating: true,
             params: SessionGroupRenameRequest,
             result: EmptyPayload,
-            refusals: [SessionGroupNameTaken, SessionGroupRefused],
+            refusals: [SessionGroupNameTaken, SessionGroupRefused, SessionChangeRefused],
         },
         /// Ungroups a group.
         SessionGroupUngroup = mutation "session.group.ungroup" {
             mutating: true,
             params: SessionGroupUngroupRequest,
             result: EmptyPayload,
-            refusals: [],
+            refusals: [SessionChangeRefused],
         },
     ];
 }

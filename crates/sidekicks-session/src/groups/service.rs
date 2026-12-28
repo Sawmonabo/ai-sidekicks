@@ -188,7 +188,8 @@ impl SessionGroupService {
 
     /// Renames a group, and the list then shows the new name on every session in it. Fails with
     /// [`SessionGroupError::Refused`]: `session.group.refused` when the group no longer exists, or
-    /// `session.group.nameTaken` when another group of its project holds the name ignoring case.
+    /// `session.group.nameTaken` when another group of its project holds the name ignoring case,
+    /// or `session.changeRefused` when any member is read-only on this computer.
     pub async fn rename(
         &self,
         request: &SessionGroupRenameRequest,
@@ -223,6 +224,7 @@ impl SessionGroupService {
     }
 
     /// Remove the group and return the number of sessions released, zero if it was gone.
+    /// A read-only member refuses the entire change with `session.changeRefused`.
     /// Fails with [`SessionGroupError::Write`] when the write is not kept.
     pub async fn ungroup(
         &self,

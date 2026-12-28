@@ -25,6 +25,7 @@ use sidekicks_contracts::provider::hook::ProviderHookCall;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{SessionRecoveryContinue, SessionRecoveryDelete};
 use sidekicks_contracts::session::transfer::SessionTransferStart;
+use sidekicks_contracts::terminal::TerminalWrite;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{
     Dispatch, DispatchError, HandlerContext, MethodRegistry, Reply, Request,
@@ -140,14 +141,31 @@ impl Dispatch for RecoveryWriteGate {
             Ok(None) => return self.next.dispatch(request, context),
             Ok(Some(id)) => id,
         };
+        // Take a place before the gateway can read a flush, another paste part or
+        // a receipt. A busy capture cannot admit even the first part of a write.
+        let Some(hold) = ownership::SESSION_WRITES.try_read(session) else {
+            return futures::future::ready(Err(DispatchError::Refused(
+                SessionAppendRefusal::ReadOnly.into(),
+            )))
+            .boxed();
+        };
+        // Terminal input is handed to the shell synchronously. Opening the shell already
+        // checked durable ownership under its reservation. Capture requires that slot empty.
+        let terminal = request.method == TerminalWrite::DESCRIPTOR.method;
+        let call = self.next.dispatch(request, context);
         let pool = Arc::clone(&self.pool);
-        let next = Arc::clone(&self.next);
         async move {
-            let _hold = ownership::admit(&pool, session)
-                .await
-                .map_err(DispatchError::Internal)?
-                .ok_or_else(|| DispatchError::Refused(SessionAppendRefusal::ReadOnly.into()))?;
-            next.dispatch(request, context).await
+            let _hold = hold;
+            if !terminal
+                && !ownership::writable_through(&pool, session)
+                    .await
+                    .map_err(DispatchError::Internal)?
+            {
+                return Err(DispatchError::Refused(
+                    SessionAppendRefusal::ReadOnly.into(),
+                ));
+            }
+            call.await
         }
         .boxed()
     }

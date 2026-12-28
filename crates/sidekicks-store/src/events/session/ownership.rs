@@ -61,12 +61,19 @@ where
     let Some(hold) = SESSION_WRITES.try_read(session) else {
         return Ok(None);
     };
-    let allowed = pool
-        .read(ReadLength::Short, move |db| {
-            writable(db, session).map_err(E::from)
-        })
-        .await?;
-    Ok(allowed.then_some(hold))
+    Ok(writable_through::<E>(pool, session).await?.then_some(hold))
+}
+
+/// Check durable ownership under a session hold taken synchronously at dispatch.
+/// Fails if the read pool or the ownership query fails.
+pub async fn writable_through<E>(pool: &DatabaseReadPool, session: SessionId) -> Result<bool, E>
+where
+    E: From<DatabaseReadError> + From<rusqlite::Error> + Send + 'static,
+{
+    pool.read(ReadLength::Short, move |db| {
+        writable(db, session).map_err(E::from)
+    })
+    .await
 }
 
 /// A forwarded session remains readable in an open window, but only its owner answers

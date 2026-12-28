@@ -492,8 +492,9 @@ pub(crate) fn register_method_tables(
 
 /// Builds, over the frozen `registry`, the chain a call passes: the handshake's gate, then the
 /// recovery's write gate, then the record of mutating calls, then the damage report, then the
-/// registry, so a refused call is never recorded, every failure a handler answers reaches
-/// `damage`, and `idle_memory` waits while any call runs.
+/// registry. In-flight accounting and ordered admission precede the asynchronous ownership
+/// read, so a flush waits even for pending checks. Every handler failure reaches `damage`,
+/// and `idle_memory` waits while any call runs.
 pub(crate) fn gate_chain(
     negotiator: &Arc<ProtocolNegotiator>,
     registry: &Arc<MethodRegistry>,
