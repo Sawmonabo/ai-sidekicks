@@ -233,7 +233,9 @@ impl RunQueue {
                         client_idempotency_key: key,
                     };
                     let written = match replaces_queue_item_id {
-                        Some(id) => self.sends.replace(&hold, id, message, device_id).await?,
+                        Some(id) => {
+                            Box::pin(self.sends.replace(&hold, id, message, device_id)).await?
+                        }
                         None => {
                             self.sends
                                 .send(

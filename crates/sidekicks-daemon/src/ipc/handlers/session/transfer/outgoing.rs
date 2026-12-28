@@ -284,7 +284,7 @@ impl SessionTransfers {
                 }
                 check_live(grant, &endpoint, cancel)?;
                 if op.phase == Phase::Preparing {
-                    self.capture(op, cancel).await?;
+                    Box::pin(self.capture(op, cancel)).await?;
                 }
                 check_live(grant, &endpoint, cancel)?;
                 require_writable(&client)?;

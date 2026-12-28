@@ -176,7 +176,7 @@ impl CloudMethods {
                 if current != revision {
                     return Err(apply_failed("This conversation was already brought back."));
                 }
-                return self.pull(account, session).await;
+                return Box::pin(self.pull(account, session)).await;
             }
         };
         if task.bring_back.is_some() {

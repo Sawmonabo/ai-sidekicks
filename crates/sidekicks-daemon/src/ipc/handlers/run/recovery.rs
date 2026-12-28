@@ -227,7 +227,7 @@ impl RunRecovery {
                 let consent = request
                     .undo
                     .ok_or_else(|| refusal(RecoveryDecisionError::Stale))?;
-                return self.undo_to_agreed(answer, device, consent).await;
+                return Box::pin(self.undo_to_agreed(answer, device, consent)).await;
             }
             RunRecoveryChoice::HandOver => {
                 let position = answer.request();

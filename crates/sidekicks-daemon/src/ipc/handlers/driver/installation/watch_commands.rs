@@ -83,9 +83,8 @@ impl Installations {
         let service = Arc::clone(self);
         let key = key.clone();
         tokio::spawn(async move {
-            let follow = service
-                .stop
-                .run_until_cancelled(service.follow(key, receiver, login));
+            let follow = std::pin::pin!(service.follow(key, receiver, login));
+            let follow = service.stop.run_until_cancelled(follow);
             if let Some(ended) = disconnected {
                 ended.run_until_cancelled(follow).await;
             } else {

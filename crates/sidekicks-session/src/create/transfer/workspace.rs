@@ -497,9 +497,14 @@ impl SessionForks {
         );
         if let (Some(project), Some(mount)) = (plan.project_id, plan.repo_mount_id) {
             if plan.files.is_some() {
-                self.creator
-                    .abort_transfer(session, project, mount, &payload, plan.transfer_id)
-                    .await?;
+                Box::pin(self.creator.abort_transfer(
+                    session,
+                    project,
+                    mount,
+                    &payload,
+                    plan.transfer_id,
+                ))
+                .await?;
             }
         } else {
             let mount = saved.ok_or_else(changed)?.chat_mount()?;
