@@ -238,7 +238,8 @@ impl Leveling<'_> {
             }
             Ok(None)
         };
-        Ok((branch, checked().map_err(|error| self.failed(path, error))?))
+        let directory = checked().map_err(|error| self.failed(path, error))?;
+        Ok((branch, directory))
     }
 
     pub(in crate::backup_mirror) fn copy_clone_files(

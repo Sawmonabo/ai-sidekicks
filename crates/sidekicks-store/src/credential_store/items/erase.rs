@@ -6,7 +6,6 @@ use std::error::Error;
 use std::sync::Arc;
 
 use sidekicks_contracts::daemon::secrets_place::{PlaceRecord, SecretsPlace};
-use sidekicks_contracts::keychain::KeychainRefusalCause;
 
 use crate::credential_store::KeychainRefusal;
 use crate::credential_store::file::FileRemoval;
