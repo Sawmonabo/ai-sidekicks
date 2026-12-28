@@ -237,6 +237,7 @@ impl KeychainRefusal {
 
     /// The same refusal keeping the keychain's `failure` underneath, which must hold no secret
     /// value.
+    #[must_use]
     pub fn with_failure(self, failure: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
         Self {
             failure: Some(failure.into()),
