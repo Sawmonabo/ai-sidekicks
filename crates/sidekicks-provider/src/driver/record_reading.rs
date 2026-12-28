@@ -31,9 +31,27 @@ pub struct ReadRecordParams {
     /// The provider's helper conversation, absent on the lead.
     pub subagent_id: Option<SubagentId>,
     /// Exact peer receipts already recorded on this conversation.
-    pub received: Arc<HashSet<String>>,
+    pub received: Arc<MessageReceipts>,
     /// The session's anchors, oldest first.
     pub anchors: Arc<[ConversationAnchor]>,
+}
+
+/// The daemon's delivered messages. Receipts without a run still need the
+/// driver's exact native conversation before they can explain an input.
+#[derive(Debug, Default)]
+pub struct MessageReceipts {
+    /// Already attributed to a surviving turn of the selected conversation.
+    pub attributed: HashSet<String>,
+    /// Daemon delivery ids qualified by the original provider, home, place and thread.
+    pub addressed: HashSet<(SessionId, QueueItemId)>,
+}
+
+impl MessageReceipts {
+    /// Whether this echo has a receipt on the conversation being read.
+    pub fn contains(&self, conversation: SessionId, client: &str) -> bool {
+        self.attributed.contains(client)
+            || QueueItemId::new(client).is_ok_and(|id| self.addressed.contains(&(conversation, id)))
+    }
 }
 
 /// A provider item within the run that opened it. A helper and its lead can share both a
@@ -98,6 +116,8 @@ pub enum RecordAnchor {
 pub struct SharedCall {
     /// The run that recorded the invocation, even after another run resumed.
     pub run_id: RunId,
+    /// The exact invocation occurrence in the session's log.
+    pub sequence: i64,
     /// The daemon already recorded a result or transferred it to the background.
     pub settled: bool,
 }
@@ -138,6 +158,16 @@ impl std::fmt::Debug for StepEffect {
     }
 }
 
+/// The daemon messages around a step when it began. A later agreed steer
+/// cannot move the checkpoint for a result still owed by an earlier call.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StepBoundary {
+    /// Last matched opening before this step's own turn or steer.
+    pub previous: Option<i64>,
+    /// The matched message that opened this step, if the daemon sent it.
+    pub opening: Option<i64>,
+}
+
 /// A step the provider's record holds past the agreed anchor.
 #[derive(Debug)]
 pub struct ProviderStep {
@@ -149,8 +179,8 @@ pub struct ProviderStep {
     pub prompt: Option<RecordedPrompt>,
     /// What the step did.
     pub effect: StepEffect,
-    /// Whether one of the daemon's queued messages opened the step's turn.
-    pub is_opened_by_daemon_message: bool,
+    /// Where an Undo of this step would cut the conversation.
+    pub boundary: StepBoundary,
     /// The provider's transcript rows in delivery order.
     pub rows: Vec<SessionEventDraft>,
 }
@@ -171,6 +201,7 @@ pub struct RecordReading {
 pub struct RecordComparison<'a> {
     anchors: &'a [ConversationAnchor],
     through: usize,
+    boundary: StepBoundary,
     diverged: bool,
 }
 
@@ -180,6 +211,7 @@ impl<'a> RecordComparison<'a> {
         Self {
             anchors,
             through: 0,
+            boundary: StepBoundary::default(),
             diverged: false,
         }
     }
@@ -209,9 +241,23 @@ impl<'a> RecordComparison<'a> {
             self.diverged = true;
             return None;
         }
-        let owner = self.anchors[self.through].run_id;
+        let matched = &self.anchors[self.through];
+        self.boundary.previous = self.boundary.opening.replace(matched.sequence);
         self.through += 1;
-        Some(owner)
+        Some(matched.run_id)
+    }
+
+    /// A provider-only turn follows the last agreed message. A step inside
+    /// a daemon turn is instead undone from that turn's opening message.
+    pub fn boundary(&self, opened: bool) -> StepBoundary {
+        if opened {
+            self.boundary
+        } else {
+            StepBoundary {
+                previous: self.boundary.opening,
+                opening: None,
+            }
+        }
     }
 
     /// A non-queued prompt remains external on later reads. Matching it
@@ -236,7 +282,7 @@ impl<'a> RecordComparison<'a> {
                         ending,
                     },
                 run_id,
-                ..
+                sequence,
             }) = self.anchors.get(self.through)
             && expected == id
             && label.as_deref() == server
@@ -244,6 +290,7 @@ impl<'a> RecordComparison<'a> {
             self.through += 1;
             return Some(SharedCall {
                 run_id: *run_id,
+                sequence: *sequence,
                 settled: ending.is_some(),
             });
         }

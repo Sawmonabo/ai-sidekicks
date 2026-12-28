@@ -19,7 +19,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::import::RecordedPrompt;
 use sidekicks_provider::driver::record_reading::{
     ProviderStep, ReadRecordParams, RecordComparison, RecordReading, ReorderItemId, SharedCall,
-    StepEffect, recorded_row,
+    StepBoundary, StepEffect, recorded_row,
 };
 use sidekicks_provider::driver::reorder_buffer::ReorderPairingRole;
 use sidekicks_provider::run::delivery::LateAppendableRow;
@@ -47,7 +47,7 @@ pub(super) struct RecordedRow {
     role: ReorderPairingRole,
     /// The same occurrence already exists in the session log.
     pub(super) shared: bool,
-    previous: Option<RunId>,
+    invocation: Option<SharedCall>,
     advisor_outcome: Option<AdvisorOutcome>,
     /// The row ready for import.
     pub(super) draft: SessionEventDraft,
@@ -96,7 +96,7 @@ impl ClaudeRecordRows {
         rows.into_iter()
             .map(|row| {
                 let mut delivery = ClaudeRowDelivery::of_message(&self.run.binding_id, row, None);
-                let mut previous = None;
+                let mut invocation = None;
                 let mut shared = false;
                 let call = delivery.tool_call_id.map(|id| id.provider_id);
                 if let Some(positions) = positions.as_deref_mut()
@@ -107,20 +107,21 @@ impl ClaudeRecordRows {
                             let server = open.mcp_server_label.as_ref().map(|label| label.as_str());
                             if let Some(owner) = positions.comparison.tool(id, server) {
                                 positions.calls.insert(id.to_owned(), owner);
+                                invocation = Some(owner);
                                 shared = true;
                             }
                         }
                         ClaudeRow::Late(LateAppendableRow::AgentToolCallCompleted(result)) => {
                             if let Some(owner) = positions.calls.remove(id) {
                                 result.run_id = owner.run_id;
-                                previous = Some(owner.run_id);
+                                invocation = Some(owner);
                                 shared = owner.settled;
                             }
                         }
                         ClaudeRow::Late(LateAppendableRow::AgentToolCallFailed(result)) => {
                             if let Some(owner) = positions.calls.remove(id) {
                                 result.run_id = owner.run_id;
-                                previous = Some(owner.run_id);
+                                invocation = Some(owner);
                                 shared = owner.settled;
                             }
                         }
@@ -156,7 +157,7 @@ impl ClaudeRecordRows {
                 Ok(RecordedRow {
                     call,
                     shared,
-                    previous,
+                    invocation,
                     role: delivery.pairing_role,
                     advisor_outcome,
                     draft,
@@ -272,15 +273,15 @@ pub(super) fn recorded_prompt(
 }
 
 struct Call {
-    opened: bool,
+    boundary: StepBoundary,
     effect: StepEffect,
     command: Option<String>,
 }
 
 impl Call {
-    fn read(frame: &ClaudeMessageFrame, id: &str, opened: bool) -> Self {
+    fn read(frame: &ClaudeMessageFrame, id: &str, boundary: StepBoundary) -> Self {
         let mut command = None;
-        let effect = if !opened {
+        let effect = if boundary.opening.is_none() {
             StepEffect::Changes
         } else {
             match frame.tool_uses().find(|(tool_id, _, _)| *tool_id == id) {
@@ -298,7 +299,7 @@ impl Call {
             }
         };
         Self {
-            opened,
+            boundary,
             effect,
             command,
         }
@@ -322,7 +323,7 @@ pub(crate) async fn read_claude_record_after(
     let mut positions = Positions::new(RecordComparison::new(&params.anchors));
     let mut opened = false;
     let mut on_current_run = opened;
-    let mut shared = HashMap::<String, Call>::new();
+    let mut shared = HashMap::<i64, Call>::new();
     let mut committed = 0;
     let mut failure = None;
     let mut calls = HashMap::<String, usize>::new();
@@ -373,7 +374,7 @@ pub(crate) async fn read_claude_record_after(
                         cut_before_turn: None,
                         item: ReorderItemId::new(params.run_id, prompt.digest.as_str()),
                         effect: StepEffect::Changes,
-                        is_opened_by_daemon_message: false,
+                        boundary: positions.comparison.boundary(false),
                         prompt: Some(prompt),
                         rows: Vec::new(),
                     });
@@ -402,6 +403,7 @@ pub(crate) async fn read_claude_record_after(
                     }
                 };
             let at = entry.timestamp().and_then(WireInstant::from_timestamp);
+            let boundary = positions.comparison.boundary(opened);
             for row in rows {
                 let id = row
                     .call
@@ -409,10 +411,11 @@ pub(crate) async fn read_claude_record_after(
                     .or_else(|| frame.provider_message_id())
                     .unwrap_or_default();
                 if row.shared {
-                    if row.role == ReorderPairingRole::Initiation {
-                        shared.insert(id.to_owned(), Call::read(&frame, id, opened));
-                    } else if row.role == ReorderPairingRole::Completion {
-                        shared.remove(id);
+                    if let Some(owner) = row.invocation
+                        && !owner.settled
+                        && row.role == ReorderPairingRole::Initiation
+                    {
+                        shared.insert(owner.sequence, Call::read(&frame, id, boundary));
                     }
                     if !positions.comparison.diverged() {
                         steps.truncate(committed);
@@ -425,12 +428,20 @@ pub(crate) async fn read_claude_record_after(
                 };
                 let mut call = match row.role {
                     ReorderPairingRole::Completion => {
-                        if let Some(index) = calls.remove(id) {
+                        if let Some(owner) = row.invocation {
+                            let Some(call) = shared.remove(&owner.sequence) else {
+                                failure = Some(internal(std::io::Error::from(
+                                    std::io::ErrorKind::InvalidData,
+                                )));
+                                return ControlFlow::Break(());
+                            };
+                            call
+                        } else if let Some(index) = calls.remove(id) {
                             let adjacent = index + 1 == steps.len();
                             let step = &mut steps[index];
                             if row.advisor_outcome.is_some()
                                 && on_current_run
-                                && step.is_opened_by_daemon_message
+                                && step.boundary.opening.is_some()
                             {
                                 step.effect = StepEffect::ReadOnly;
                             }
@@ -441,19 +452,17 @@ pub(crate) async fn read_claude_record_after(
                             // A prompt or another call arrived between these
                             // frames. Keep the result in its actual position.
                             Call {
-                                opened: step.is_opened_by_daemon_message,
+                                boundary: step.boundary,
                                 effect: step.effect.clone(),
                                 command: None,
                             }
-                        } else if let Some(call) = shared.remove(id) {
-                            call
                         } else {
                             continue;
                         }
                     }
                     ReorderPairingRole::Initiation => {
                         calls.insert(id.to_owned(), steps.len());
-                        Call::read(&frame, id, opened)
+                        Call::read(&frame, id, boundary)
                     }
                     ReorderPairingRole::Unpaired => {
                         if let Some(last) = steps.last_mut().filter(|step| {
@@ -467,7 +476,7 @@ pub(crate) async fn read_claude_record_after(
                             continue;
                         }
                         Call {
-                            opened,
+                            boundary,
                             effect: if id.is_empty() {
                                 StepEffect::Unreadable
                             } else if opened {
@@ -483,20 +492,25 @@ pub(crate) async fn read_claude_record_after(
                     commands.insert(steps.len(), command);
                 }
                 if row.advisor_outcome.is_some()
-                    && call.opened
-                    && row.previous == Some(params.run_id)
+                    && call.boundary.opening.is_some()
+                    && row
+                        .invocation
+                        .is_some_and(|owner| owner.run_id == params.run_id)
                 {
                     call.effect = StepEffect::ReadOnly;
                 }
                 steps.push(ProviderStep {
                     cut_before_turn: None,
-                    item: ReorderItemId::new(row.previous.unwrap_or(params.run_id), id),
+                    item: ReorderItemId::new(
+                        row.invocation.map_or(params.run_id, |owner| owner.run_id),
+                        id,
+                    ),
                     prompt: None,
                     effect: call.effect,
-                    is_opened_by_daemon_message: call.opened,
+                    boundary: call.boundary,
                     rows: vec![draft],
                 });
-                if row.previous.is_some() {
+                if row.invocation.is_some() {
                     // A later matching reply may discard provisional thinking,
                     // but it cannot erase a result missing from the log.
                     committed = steps.len();

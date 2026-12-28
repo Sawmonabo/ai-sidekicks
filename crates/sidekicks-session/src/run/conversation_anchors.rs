@@ -2,6 +2,8 @@
 //! provider message id and each step by the provider's id of it, oldest first, every turn an
 //! accepted rollback superseded left out.
 
+mod events;
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
@@ -15,7 +17,6 @@ use sidekicks_contracts::run::control::{RunRecoveryChoice, RunRecoveryQuestion};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::run::queued::ChildRunProvenance;
-use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::SessionMessageState;
 use sidekicks_contracts::session::tool::SessionToolUpdate;
@@ -25,7 +26,7 @@ use sidekicks_contracts::transcript::turn_attribution::{
 };
 use sidekicks_provider::driver::native_helpers::HelperRewind;
 use sidekicks_provider::driver::record_reading::{
-    ConversationAnchor, ProviderStep, RecordAnchor, StepEffect,
+    ConversationAnchor, MessageReceipts, ProviderStep, RecordAnchor, StepEffect,
 };
 use sidekicks_provider::driver::session_control::CopiedPrompts;
 use sidekicks_store::database::statement::{
@@ -35,10 +36,9 @@ use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::session::insert::{
     PROVIDER_MESSAGE_ID_PAYLOAD_KEY, TOOL_CALL_ID_PAYLOAD_KEY,
 };
-use sidekicks_store::events::session::read::{
-    SessionEventFilter, SessionEventReads, SessionLogReadError, readable_event_sql,
-};
+use sidekicks_store::events::session::read::{SessionLogReadError, readable_event_sql};
 
+use self::events::{Pass, visit};
 use crate::agent_tree::read::{AgentTreeReadError, SessionTree};
 use crate::checkpoints::store::kept::{fork_checkpoints, read_provider_message_id};
 use crate::run::agent::RunAgentReader;
@@ -317,8 +317,8 @@ impl ActivePrompts {
 /// the original local record and keep newly imported rows out of that agreement.
 #[derive(Default)]
 pub struct RecoveryPrefix {
-    /// Hosted deliveries already represented by a receipt on this exact leg.
-    pub received: HashSet<String>,
+    /// Hosted deliveries with either a matching turn or an exact receiver address.
+    pub received: MessageReceipts,
     added_steps: u64,
     terminal_tip: Option<String>,
     imported: Vec<(RunId, SessionEventType, String)>,
@@ -410,38 +410,6 @@ pub enum ConversationAnchorsReadError {
     },
 }
 
-// Keep only a page of envelopes. Neither pass loads transcript bodies. The caller holds
-// one snapshot across selection, both passes and attribution of superseded turns.
-fn visit(
-    reader: &Transaction<'_>,
-    session_id: &SessionId,
-    head: i64,
-    event_types: &[&str],
-    mut take: impl FnMut(&EventEnvelope) -> Result<(), ConversationAnchorsReadError>,
-) -> Result<(), ConversationAnchorsReadError> {
-    const PAGE_ROWS: i64 = 64;
-    let reads = SessionEventReads::new(reader, |_| None);
-    let mut last = START_OF_LOG_POSITION;
-    while last < head {
-        let page = reads.read_after(
-            session_id,
-            last,
-            PAGE_ROWS,
-            SessionEventFilter {
-                event_types: Some(event_types),
-                before_sequence: Some(head + 1),
-                is_sparse: event_types == RECOVERY_EVENT_TYPES,
-            },
-        )?;
-        let Some(end) = page.last() else { break };
-        last = i64::from(end.sequence);
-        for event in &page {
-            take(event)?;
-        }
-    }
-    Ok(())
-}
-
 // Resolve by the same occurrence as the transcript. A result can arrive
 // after another server reuses the call id or after a move to the background.
 fn opening_sequence(
@@ -485,7 +453,7 @@ pub fn read_conversation_anchors(
     let mut imports = HashMap::<RunId, HashSet<String>>::new();
     let mut decisions = HashMap::new();
     let mut terminal_imports = HashSet::new();
-    visit(reader, session_id, head, &RECOVERY_EVENT_TYPES, |event| {
+    visit(reader, session_id, head, Pass::Recovery, |event| {
         let sequence = i64::from(event.sequence);
         let operation = event.correlation_id.as_ref().map(|id| id.as_str());
         match event.event_type.as_str() {
@@ -576,7 +544,7 @@ pub fn read_conversation_anchors(
     let mut calls = HashMap::new();
     let mut openings = TurnOpenings::default();
     let mut seen_provider_message_ids = HashSet::new();
-    visit(reader, session_id, head, &ANCHOR_EVENT_TYPES, |event| {
+    visit(reader, session_id, head, Pass::Anchors, |event| {
         let sequence = i64::from(event.sequence);
         match event.event_type.as_str() {
             USER_MESSAGE_SENT_EVENT_TYPE => {
@@ -620,6 +588,36 @@ pub fn read_conversation_anchors(
             }
             _ => {}
         }
+        let receipt = if event.event_type.as_str() == SESSION_TOOL {
+            let SessionEvent::SessionToolUpdated(SessionToolUpdate::Message(message)) =
+                strict_event_of(event, sequence)?
+            else {
+                return Ok(());
+            };
+            if message.target_session_id != *session_id
+                || message.is_terminal_target
+                || !matches!(
+                    message.state,
+                    SessionMessageState::Delivered | SessionMessageState::Replied
+                )
+            {
+                return Ok(());
+            }
+            // A reminder or webhook may have no turn record. Keep its exact
+            // address for the driver to check against the native thread.
+            if message.run_id.is_none() {
+                if message.receiver_run_id.is_none()
+                    && let Some(address) = message.receiver_conversation
+                    && let Ok(id) = QueueItemId::new(&message.message_id)
+                {
+                    prefix.received.addressed.insert((address, id));
+                }
+                return Ok(());
+            }
+            Some(message)
+        } else {
+            None
+        };
         let Some(attributed) = attribution.attribute(&reads, event)? else {
             return Ok(());
         };
@@ -651,20 +649,13 @@ pub fn read_conversation_anchors(
         if outside_record {
             return Ok(());
         }
-        if event_type == SESSION_TOOL {
-            if let SessionEvent::SessionToolUpdated(SessionToolUpdate::Message(message)) =
-                strict_event_of(event, sequence)?
-                && message.target_session_id == *session_id
-                && message.run_id == Some(stamp.run_id)
+        if let Some(message) = receipt {
+            if message.run_id == Some(stamp.run_id)
                 && message
                     .receiver_run_id
                     .is_none_or(|owner| owner == stamp.run_id)
-                && matches!(
-                    message.state,
-                    SessionMessageState::Delivered | SessionMessageState::Replied
-                )
             {
-                prefix.received.insert(message.message_id);
+                prefix.received.attributed.insert(message.message_id);
             }
             return Ok(());
         }

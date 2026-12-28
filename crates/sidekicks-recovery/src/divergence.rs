@@ -7,6 +7,7 @@ mod terminal;
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::error::Error;
 use std::sync::Arc;
 
 use sidekicks_approval::service::ApprovalService;
@@ -25,6 +26,7 @@ use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::native_helpers::{HelperRewind, HelperRewindResult};
@@ -606,7 +608,7 @@ impl RecoveryDecisions {
                 Err(error) => {
                     tracing::warn!(
                         %run_id,
-                        error = &error as &(dyn std::error::Error + 'static),
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
                         "could not check helper revert support during recovery"
                     );
                     None
@@ -814,7 +816,7 @@ fn command_prefix(
         let StepEffect::ReadOnlyCommand(line) = &step.effect else {
             break;
         };
-        if !step.is_opened_by_daemon_message
+        if step.boundary.opening.is_none()
             || step.item.run_id != params.run_id
             || repeated.contains(step.item.provider_id.as_str())
         {

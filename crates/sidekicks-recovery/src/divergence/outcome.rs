@@ -11,7 +11,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::event_cursor::{START_OF_LOG_POSITION, encode_event_cursor};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::record_reading::{
-    ConversationAnchor, ProviderStep, ReadRecordParams, RecordAnchor, RecordReading, StepEffect,
+    ConversationAnchor, ProviderStep, ReadRecordParams, RecordReading, StepEffect,
 };
 use sidekicks_session::run::conversation_anchors::RecoveryPrefix;
 use sidekicks_session::run::state_change::RunWriteCompanions;
@@ -61,18 +61,12 @@ impl Outcome {
         let surplus = read_only.split_off(prefix);
         let missing_turns = SafeInt::<1>::new(reading.missing_turn_openings.len() as u64);
         let question = if let Some(first) = surplus.first() {
-            let mut openings = anchors[..through].iter().rev().filter_map(|anchor| {
-                matches!(anchor.anchor, RecordAnchor::TurnOpening(_)).then_some(anchor.sequence)
-            });
-            let cut_before_cursor = if first.is_opened_by_daemon_message {
-                openings
-                    .next()
-                    .map(|sequence| encode_event_cursor(sequence).expect("a stored sequence"))
-            } else {
-                None
-            };
+            let cut_before_cursor = first
+                .boundary
+                .opening
+                .map(|sequence| encode_event_cursor(sequence).expect("a stored sequence"));
             let anchor_cursor =
-                encode_event_cursor(openings.next().unwrap_or(START_OF_LOG_POSITION))
+                encode_event_cursor(first.boundary.previous.unwrap_or(START_OF_LOG_POSITION))
                     .expect("a stored sequence or the start of the log");
             Some(RunRecoveryQuestion::ProviderAhead {
                 anchor_cursor,

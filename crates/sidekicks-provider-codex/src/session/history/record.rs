@@ -11,6 +11,7 @@ use sidekicks_contracts::event::declared_variants::AgentOutputPayload;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_policy::read_only_command::is_read_only_command;
@@ -75,6 +76,7 @@ pub(super) struct RecordedItems {
 pub(crate) async fn read_codex_record_after(
     connection: &CodexAppServerConnection,
     thread_id: &str,
+    conversation: SessionId,
     params: ReadRecordParams,
     shell_lines: &ShellLineReadingBound,
     shells: &Arc<[PathBuf]>,
@@ -135,7 +137,7 @@ pub(crate) async fn read_codex_record_after(
                 // A helper's native assignment and a delivered peer message
                 // belong to their own lifecycles. A client id alone proves neither.
                 if (params.subagent_id.is_some() && client.is_none())
-                    || client.is_some_and(|id| params.received.contains(id))
+                    || client.is_some_and(|id| params.received.contains(conversation, id))
                 {
                     opened = false;
                     continue;
@@ -157,7 +159,7 @@ pub(crate) async fn read_codex_record_after(
                     cut_before_turn: cut_before_turn.take(),
                     item: key,
                     effect: StepEffect::Changes,
-                    is_opened_by_daemon_message: false,
+                    boundary: comparison.boundary(false),
                     prompt: Some(prompt),
                     rows: Vec::new(),
                 });
@@ -218,7 +220,7 @@ pub(crate) async fn read_codex_record_after(
                 item: key,
                 prompt: None,
                 effect,
-                is_opened_by_daemon_message: opened,
+                boundary: comparison.boundary(opened),
                 rows,
             });
         }
