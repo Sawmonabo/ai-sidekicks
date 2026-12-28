@@ -3,7 +3,7 @@
 //! Only abandoned names are eligible for the age-based sweep.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Seek as _};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -99,8 +99,11 @@ impl Spool {
         if length > size {
             return Err(changed_payload());
         }
-        if length < size {
+        if length < size || !hash.matches_file(file.try_clone()?, size, &canceled)? {
+            // Never repair an I/O failure, cancellation, or a displaced name.
+            folder.verify()?;
             parent.verify_log_file(folder.path(), &name, &file)?;
+            file.rewind()?;
             copy_checked(input, hash, size, &mut file, &canceled)?;
         }
         file.sync_all()?;

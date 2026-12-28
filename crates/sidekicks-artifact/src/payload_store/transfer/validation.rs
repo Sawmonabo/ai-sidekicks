@@ -161,6 +161,20 @@ fn metadata(
         {
             return Err(changed());
         }
+    } else if let Some((plan, source)) = selected.seeds.get(&manifest.id) {
+        // A crossing can change the delivered prompt. The immutable seed is
+        // the original Markdown identified by the sent message's provenance.
+        if row.plan != Some(*plan)
+            || !daemon
+            || manifest.run_id.is_some()
+            || kind != ArtifactType::Summary
+            || !selected.published.contains(&manifest.id)
+            || *source == manifest.session_id
+            || fields.len() != 2
+            || text("sourceSessionId") != Some(source.text().as_str())
+        {
+            return Err(changed());
+        }
     } else if row.plan.is_some() {
         return Err(changed());
     }

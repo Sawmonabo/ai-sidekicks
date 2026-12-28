@@ -19,6 +19,7 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::plan::PlanId;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::PlanMessageKind;
 use sidekicks_contracts::session::draft::SessionAttachmentSummary;
 use sidekicks_contracts::session::events::SessionCreatedParent;
 use sidekicks_contracts::session::id::SessionId;
@@ -190,6 +191,9 @@ pub struct AttachmentSelection {
     pub workflow: HashSet<ArtifactId>,
     /// File facts already displayed on sent messages.
     pub sent: HashMap<ArtifactId, SessionAttachmentSummary>,
+    /// Seed artifact, plan and its original planning session. A hand-off
+    /// supplies no local proposal or proposing run.
+    pub seeds: HashMap<ArtifactId, (PlanId, SessionId)>,
     /// Plan, proposing run and digest of the text recorded in the conversation.
     pub plans: HashMap<ArtifactId, (PlanId, RunId, [u8; 32])>,
 }
@@ -206,6 +210,12 @@ impl AttachmentSelection {
                 }
                 if let Some(plan) = &sent.plan_message {
                     self.required.extend(plan.seed_artifact_id);
+                    if plan.kind == PlanMessageKind::Seed
+                        && let (Some(seed), Some(source)) =
+                            (plan.seed_artifact_id, plan.source_session_id)
+                    {
+                        self.seeds.insert(seed, (plan.plan_id, source));
+                    }
                 }
             }
             SessionEvent::PlanProposed(row) => {

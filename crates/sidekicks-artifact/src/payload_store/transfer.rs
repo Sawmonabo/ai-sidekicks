@@ -422,10 +422,10 @@ impl TransferAttachments for PayloadStore {
                 root.verify()?;
                 let hold = OBJECTS
                     .try_acquire(self.object_path_of(&hash))
-                    .map_err(|_| TransferError::Refused("An attachment is in use. Try again."))?;
+                    .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
                 let canceled = || cancel.is_cancelled();
                 if let Some(stored) = self.open(&hash, Some(size)).none_if_missing()? {
-                    hash.verified(stored, size, canceled)?;
+                    self.confirm_object(&hash, stored, size, canceled)?;
                 } else {
                     let name = PathBuf::from(format!("prepared-{}", hash.hex()));
                     let spool = Spool::prepare_transfer(root, name, &hash, size, input, canceled)?;

@@ -426,6 +426,18 @@ impl ContentHash {
         Ok(())
     }
 
+    /// Distinguish a complete, stable file with incorrect bytes from a read
+    /// failure. Only the owner of a resumable private copy may repair the former.
+    pub(crate) fn matches_file(
+        &self,
+        file: File,
+        size: u64,
+        canceled: impl Fn() -> bool,
+    ) -> io::Result<bool> {
+        let (_, digest) = Self::scan(file, size, &mut io::sink(), canceled)?;
+        Ok(Self::of_sha256(&digest) == *self)
+    }
+
     fn scan(
         mut file: File,
         size: u64,
@@ -535,6 +547,31 @@ impl PayloadStore {
         Ok(())
     }
 
+    // A previous attempt can have renamed the file and then lost a directory
+    // flush. Do not make a reference durable until that publication is durable.
+    fn confirm_object(
+        &self,
+        hash: &ContentHash,
+        stored: File,
+        size: u64,
+        canceled: impl Fn() -> bool,
+    ) -> io::Result<()> {
+        let path = self.object_path_of(hash);
+        let folder = path.parent().ok_or_else(changed_payload)?;
+        let tree = self.objects.descendant(folder)?;
+        let original = sidekicks_platforms::file_facts_of(&stored)?;
+        hash.verified(stored, size, canceled)?;
+        tree.flush_ancestry()?;
+        if !tree
+            .held()?
+            .open_isolated_file(folder, Path::new(hash.hex()))?
+            .is_some_and(|(_, facts)| facts == original)
+        {
+            return Err(changed_payload());
+        }
+        Ok(())
+    }
+
     // Keep a handle for rollback only when this move claimed the destination.
     fn move_into_store(
         &self,
@@ -551,7 +588,7 @@ impl PayloadStore {
             if sidekicks_platforms::open_file_identity(&stored)? == facts.identity {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
-            hash.verified(stored, facts.size, || false)?;
+            self.confirm_object(hash, stored, facts.size, || false)?;
             parent.remove_regular_file_while(folder, name, &file, || {
                 self.objects.verify().map(|()| true)
             })?;
@@ -559,7 +596,6 @@ impl PayloadStore {
             return Ok(None);
         }
         let fan_out = object.parent().expect("a payload has a fan-out folder");
-        let algorithm = fan_out.parent().expect("a fan-out has an algorithm folder");
         // Distinct hashes can create the same fan-out concurrently.
         let selected = match self.data.ensure_private_folder(fan_out) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -594,9 +630,7 @@ impl PayloadStore {
         {
             return Err(changed_payload());
         }
-        destination.flush(fan_out)?;
-        HeldFolder::open_stored(self.data.path(), algorithm)?.flush(algorithm)?;
-        self.objects.held()?.flush(self.objects.path())?;
+        selected.flush_ancestry()?;
         Ok(Some(file))
     }
 }
