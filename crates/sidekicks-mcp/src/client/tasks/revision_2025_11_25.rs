@@ -518,7 +518,10 @@ async fn read_result(
             }
             match refusal {
                 McpRequestError::Refused { error, .. } => Ok(McpToolCallEnd::Failed { error }),
-                error => Err(error),
+                McpRequestError::Service(_)
+                | McpRequestError::ReplyNotKept { .. }
+                | McpRequestError::ListingChanged
+                | McpRequestError::Malformed { .. } => Err(refusal),
             }
         }
     }

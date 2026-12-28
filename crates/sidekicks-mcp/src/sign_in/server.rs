@@ -84,9 +84,13 @@ pub(crate) struct SignInTargetRead {
 /// The action the inventory may offer, independently of an existing sign-in.
 #[derive(Default)]
 pub(crate) struct InventorySignIn {
+    /// Identifies the displayed declaration or exact shared grant for a later action.
     pub(crate) observed: Option<Sha256Hex>,
+    /// This endpoint has a sign-in route allowed by policy and available accounts.
     pub(crate) permitted: bool,
+    /// The provider can revoke the native sign-in or the shared grant is still held.
     pub(crate) can_sign_out: bool,
+    /// The stored token requires proof of possession.
     pub(crate) requires_proof: bool,
 }
 

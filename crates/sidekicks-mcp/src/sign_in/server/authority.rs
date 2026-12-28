@@ -12,6 +12,7 @@ use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::sign_in::{
@@ -65,8 +66,13 @@ pub(super) fn metadata_address(
     else {
         return Ok(None);
     };
-    let url = reqwest::Url::parse(text)
-        .map_err(|_| McpServerSignInUnsupportedReason::MetadataAddressUnreadable)?;
+    let url = reqwest::Url::parse(text).map_err(|error| {
+        tracing::debug!(
+            error = &error as &(dyn std::error::Error + 'static),
+            "the MCP authorization metadata address could not be parsed"
+        );
+        McpServerSignInUnsupportedReason::MetadataAddressUnreadable
+    })?;
     if url.scheme() != "https" {
         return Err(McpServerSignInUnsupportedReason::MetadataAddressNotHttps);
     }
@@ -75,6 +81,7 @@ pub(super) fn metadata_address(
 
 /// A sign-out follows the exact held grant, including when a later policy change
 /// prevents resolving its address. A sign-in follows the best available declaration.
+#[derive(Clone, Copy)]
 pub(in crate::sign_in) enum ObservedTarget<'a> {
     /// A provider decision or the displayed declaration before address expansion.
     Declaration,
@@ -310,7 +317,7 @@ pub(in crate::sign_in) struct SignInReview {
 /// A change to the entry or its permissions invalidated a pending sign-in.
 #[derive(Debug, thiserror::Error)]
 #[error("the MCP sign-in no longer has its original server or account")]
-pub(in crate::sign_in) struct SignInChanged;
+pub(in crate::sign_in) struct SignInChanged(#[source] RedactedError);
 
 impl SignInReview {
     pub(in crate::sign_in) async fn check(&self) -> Result<(), SignInChanged> {
@@ -318,6 +325,6 @@ impl SignInReview {
             .review(&self.source, &self.address, None)
             .await
             .map(|_| ())
-            .map_err(|_| SignInChanged)
+            .map_err(|error| SignInChanged(RedactedError::new(&error)))
     }
 }

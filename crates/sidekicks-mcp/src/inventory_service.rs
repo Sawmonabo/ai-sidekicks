@@ -5,6 +5,7 @@
 //! page's read also asks each driver for its provider's own verdict on each plugin that declares a
 //! server, which that read alone draws over the tracker's reading and never records.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -123,6 +124,7 @@ pub enum McpInventoryError {
 /// The inventory `mcp.server.list` and `mcp.server.read` answer from. It keeps nothing between
 /// reads.
 pub struct McpInventoryService {
+    /// Shared inputs for inventory reads, workflow selection and live reconnects.
     pub(crate) sources: McpInventorySources,
     /// Orders each workflow receipt claim against edits to its binding.
     pub(crate) binding_locks: Arc<KeyedLock<McpBindingKey>>,
@@ -742,7 +744,7 @@ impl McpInventoryService {
                 .await
                 .map_err(McpInventoryError::SignIns)?
         } else {
-            Default::default()
+            HashMap::new()
         };
         let read_at = WireInstant::now();
         let project_switches = driver.project_mcp_servers().is_some();

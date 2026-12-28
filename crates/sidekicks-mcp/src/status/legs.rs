@@ -453,7 +453,7 @@ impl McpLegs {
                     .as_ref()
                     .and_then(|probe| probe.failure_text.as_ref());
         let previous_tools = self.current_tools(key);
-        self.bindings.get_mut(key)?.probe = selected.clone();
+        self.bindings.get_mut(key)?.probe.clone_from(&selected);
         self.refold(key);
         (previous_status != status || failure_changed || previous_tools != self.current_tools(key))
             .then(|| StatusChange {
@@ -662,8 +662,8 @@ fn leg_server(
     LegServer {
         binding_key,
         status,
-        is_switched_off,
         failed_reason,
+        is_switched_off,
         failure_text,
         observed_at,
         tools,

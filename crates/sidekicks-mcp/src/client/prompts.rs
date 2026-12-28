@@ -99,7 +99,13 @@ impl McpClient {
                     let timeout = super::requests::ORDINARY_REQUEST_TIMEOUT;
                     tokio::time::timeout(timeout, requests.peer.get_prompt(params))
                         .await
-                        .map_err(|_| ServiceError::Timeout { timeout })?
+                        .map_err(|elapsed| {
+                            tracing::debug!(
+                                error = &elapsed as &(dyn std::error::Error + 'static),
+                                "the tool server prompt request timed out"
+                            );
+                            ServiceError::Timeout { timeout }
+                        })?
                 },
             )
             .await?;
@@ -107,12 +113,18 @@ impl McpClient {
         for message in result.messages {
             blocks.push(match message.content {
                 ContentBlock::Text(content) => content.text,
-                ContentBlock::Resource(resource) => match resource.resource {
-                    ResourceContents::TextResourceContents { text, .. } => text,
-                    _ => return Err("The prompt includes a binary resource".into()),
-                },
+                ContentBlock::Resource(resource) => {
+                    let ResourceContents::TextResourceContents { text, .. } = resource.resource
+                    else {
+                        return Err("The prompt includes a binary resource".into());
+                    };
+                    text
+                }
                 ContentBlock::ResourceLink(resource) => resource.uri,
-                _ => return Err("The prompt contains non-text content".into()),
+                ContentBlock::Image(_) | ContentBlock::Audio(_) => {
+                    return Err("The prompt contains non-text content".into());
+                }
+                _ => return Err("The prompt contains unsupported content".into()),
             });
         }
         ComposedText::new(blocks.join("\n\n"))

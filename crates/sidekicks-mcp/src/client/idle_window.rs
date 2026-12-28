@@ -15,11 +15,16 @@ use tokio::time::Instant;
 
 use crate::client::dispatch::agent::ActiveStatus;
 
+struct ProgressRoute {
+    progressed: Arc<Notify>,
+    status: Option<ActiveStatus>,
+}
+
 /// What moves or holds one connection's tool calls' idle window: progress on each call in
 /// flight, by its token, and how many of the server's questions are open. It holds one entry per
 /// tool call in flight on the connection.
 pub(super) struct ToolCallActivity {
-    progress: Mutex<HashMap<ProgressToken, (Arc<Notify>, Option<ActiveStatus>)>>,
+    progress: Mutex<HashMap<ProgressToken, ProgressRoute>>,
     pub(super) questions: OpenQuestions,
 }
 
@@ -51,7 +56,10 @@ impl ToolCallActivity {
         let progressed = Arc::new(Notify::new());
         lock(&self.progress).insert(
             token.clone(),
-            (Arc::clone(&progressed), ActiveStatus::current()),
+            ProgressRoute {
+                progressed: Arc::clone(&progressed),
+                status: ActiveStatus::current(),
+            },
         );
         ProgressWatch {
             activity: self,
@@ -65,7 +73,7 @@ impl ToolCallActivity {
         // Drop removes the route under this same lock. Finish publishing before
         // the request can leave its watch and clear the call's last line.
         let routes = lock(&self.progress);
-        if let Some((progressed, status)) = routes.get(&params.progress_token) {
+        if let Some(ProgressRoute { progressed, status }) = routes.get(&params.progress_token) {
             progressed.notify_one();
             if let Some(status) = status {
                 status.progress(params);

@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::mcp::server::inventory::McpServerLegStatus;
 use sidekicks_contracts::mcp::server::requests::{
     McpServerReconnectRequest, McpServerReconnectResponse,
@@ -13,6 +14,8 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::redaction::sanitize_sign_in_failure_reason;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::mcp_server::read::{
@@ -59,13 +62,11 @@ impl McpInventoryService {
             .sources
             .providers
             .lookup(binding.provider())
-            .map_err(|_| {
-                HandlerError::Refused(
-                    McpRefusal::ServerNotFound {
-                        binding: Box::new(binding.clone()),
-                    }
-                    .into(),
-                )
+            .map_err(|source| {
+                DomainError::from(McpRefusal::ServerNotFound {
+                    binding: Box::new(binding.clone()),
+                })
+                .with_source(source)
             })?;
         let key = McpBindingKey::of(&binding);
         let targets: Vec<_> = self
@@ -83,7 +84,7 @@ impl McpInventoryService {
             if let Some(session) = session_id {
                 self.session_roots(*session).await?;
             }
-            return Err(not_running(&binding));
+            return Err(not_running(&binding).into());
         }
         let selected = matches!(&binding, McpServerBindingRef::Plugin { .. })
             && driver.session_mcp_servers().is_some();
@@ -92,7 +93,7 @@ impl McpInventoryService {
             .map(|leg| {
                 client
                     .registered_front(leg.session_id, &leg.binding_id, &binding)
-                    .map_err(|_| not_running(&binding))
+                    .map_err(|source| not_running(&binding).with_source(source))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut context = self.read_context().await?;
@@ -109,7 +110,7 @@ impl McpInventoryService {
                     .as_ref()
                     .is_some_and(|root| root.place != working.place)
                 {
-                    return Err(not_running(&binding));
+                    return Err(not_running(&binding).into());
                 }
                 context.include(working);
             }
@@ -134,7 +135,7 @@ impl McpInventoryService {
                     .as_ref()
                     .is_some_and(|server| !server.is_registered(&leg.binding_id))
             {
-                return Err(not_running(&binding));
+                return Err(not_running(&binding).into());
             }
         }
         let read = result?;
@@ -143,7 +144,7 @@ impl McpInventoryService {
             .attribution
             .is_current_read(binding.provider(), read.stamp)
         {
-            return Err(not_running(&binding));
+            return Err(not_running(&binding).into());
         }
         // Check all current selections before changing the first connection. An unavailable
         // catalog must not permanently retire a server whose grant may still be valid.
@@ -156,13 +157,14 @@ impl McpInventoryService {
                 Some(server) => !server
                     .matches_revision()
                     .await
-                    .map_err(|_| {
-                        HandlerError::Refused(
-                            McpRefusal::ServerConfigUnreadable {
-                                binding: Box::new(binding.clone()),
-                            }
-                            .into(),
-                        )
+                    .map_err(|reason| {
+                        DomainError::from(McpRefusal::ServerConfigUnreadable {
+                            binding: Box::new(binding.clone()),
+                        })
+                        .with_source(sanitize_sign_in_failure_reason(
+                            &reason,
+                            ERROR_MESSAGE_MAX_LEN,
+                        ))
                     })?
                     .ok_or_else(|| not_running(&binding))?,
                 None => false,
@@ -172,7 +174,7 @@ impl McpInventoryService {
                     .as_ref()
                     .is_some_and(|server| !server.is_registered(&leg.binding_id))
             {
-                return Err(not_running(&binding));
+                return Err(not_running(&binding).into());
             }
             prepared.push((selection, replace));
         }
@@ -193,7 +195,7 @@ impl McpInventoryService {
                     .is_none_or(|server| server.is_registered(&target.binding_id));
             let failed = if !held {
                 if legs.is_empty() {
-                    return Err(not_running(&binding));
+                    return Err(not_running(&binding).into());
                 }
                 true
             } else if let Some(server) = front.as_ref().filter(|_| !replace) {
@@ -296,7 +298,7 @@ impl McpInventoryService {
                 })
                 .ok_or_else(|| not_running(binding))?;
             if live.project != roots.project {
-                return Err(not_running(binding));
+                return Err(not_running(binding).into());
             }
             roots.working = Some(live.folder.clone());
             return Ok(LegScope {
@@ -318,7 +320,7 @@ impl McpInventoryService {
             .map_err(|error| HandlerError::Internal(Box::new(error)))?
             .ok_or_else(|| not_running(binding))?;
         if runtime.provider_name != *binding.provider() {
-            return Err(not_running(binding));
+            return Err(not_running(binding).into());
         }
         let disabled = runtime
             .spawn_config
@@ -414,11 +416,9 @@ impl McpInventoryService {
     }
 }
 
-fn not_running(binding: &McpServerBindingRef) -> HandlerError {
-    HandlerError::Refused(
-        McpRefusal::ServerNotRunning {
-            binding: Box::new(binding.clone()),
-        }
-        .into(),
-    )
+fn not_running(binding: &McpServerBindingRef) -> DomainError {
+    McpRefusal::ServerNotRunning {
+        binding: Box::new(binding.clone()),
+    }
+    .into()
 }

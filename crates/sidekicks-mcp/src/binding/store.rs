@@ -557,7 +557,7 @@ impl McpStoredBindings {
             .or_default();
         if let Some(change) = landing.tool_change {
             change.apply(&mut stored.tool_overrides);
-            stored.native_tool_baseline = change.baseline.clone();
+            stored.native_tool_baseline.clone_from(&change.baseline);
         }
         if let Some(has_secret_args) = landing.has_secret_args {
             stored.has_secret_args = has_secret_args;

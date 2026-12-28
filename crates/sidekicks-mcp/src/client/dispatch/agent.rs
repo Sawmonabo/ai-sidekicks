@@ -162,7 +162,7 @@ impl AgentCallReceipt {
             .store
             .request_stop(self.0.claimed.receipt_id, false)
             .await
-            .map_err(write_failed)
+            .map_err(|error| write_failed(&error))
     }
 
     /// Stable idempotency key for the call and its queued result.
@@ -232,7 +232,7 @@ impl AgentCallReceipt {
                 }),
             )
             .map(Some)
-            .map_err(write_failed)
+            .map_err(|error| write_failed(&error))
     }
 
     /// Recheck a task accepted while the handoff committed. Return restart eligibility,
@@ -258,7 +258,7 @@ impl AgentCallReceipt {
                 .store
                 .complete(self.0.claimed.receipt_id, outcome, None)
                 .await
-                .map_err(write_failed)?;
+                .map_err(|error| write_failed(&error))?;
         }
         Ok(())
     }
@@ -313,7 +313,7 @@ impl AgentCallReceipt {
                 .store
                 .complete_at_session_close(self.0.claimed.receipt_id, outcome)
                 .await
-                .map_err(write_failed)?;
+                .map_err(|error| write_failed(&error))?;
         }
         Ok(())
     }
@@ -326,7 +326,7 @@ impl AgentCallReceipt {
                 .store
                 .delivered(self.0.claimed.receipt_id, outcome)
                 .await
-                .map_err(write_failed)?;
+                .map_err(|error| write_failed(&error))?;
         }
         Ok(())
     }
@@ -354,29 +354,39 @@ impl AgentCallReceipt {
         });
         let dispatched = match dispatched {
             Ok(dispatched) => dispatched,
-            Err(McpToolDispatchError::ClientStopping) => {
-                *lock(&self.0.outcome) = ReceiptOutcome::Stopping;
-                return Err(canceled());
-            }
             Err(error) => {
-                // Dispatch errors precede the send. A lost reply comes back as a dispatched
-                // call with an unknown outcome instead.
-                *lock(&self.0.outcome) = ReceiptOutcome::Pending(CommandOutcome::Failed);
-                return Err(match error {
-                    McpToolDispatchError::Canceled => canceled(),
-                    error => ErrorData::internal_error(error.to_string(), None),
-                });
+                // Shutdown leaves the claim for recovery. Other dispatch errors precede the send.
+                let failed = ReceiptOutcome::Pending(CommandOutcome::Failed);
+                let (outcome, reply) = match error {
+                    McpToolDispatchError::ClientStopping => (ReceiptOutcome::Stopping, canceled()),
+                    McpToolDispatchError::Canceled => (failed, canceled()),
+                    McpToolDispatchError::SessionClosed
+                    | McpToolDispatchError::NotConnected
+                    | McpToolDispatchError::ToolsRead(_)
+                    | McpToolDispatchError::Receipt(_) => {
+                        (failed, ErrorData::internal_error(error.to_string(), None))
+                    }
+                };
+                *lock(&self.0.outcome) = outcome;
+                return Err(reply);
             }
         };
         if let Some(write) = dispatched.settled_write {
             *lock(&self.0.outcome) = ReceiptOutcome::Settled(dispatched.outcome);
-            write.map_err(write_failed)?;
+            write.map_err(|error| write_failed(&error))?;
         } else {
             *lock(&self.0.outcome) = ReceiptOutcome::Pending(dispatched.outcome);
         }
         match dispatched.end {
             Ok(McpToolCallEnd::Answered { result }) => {
-                serde_json::from_value(Value::Object(result)).map_err(|_| invalid_result())
+                serde_json::from_value(Value::Object(result)).map_err(|error| {
+                    // A decoding message can quote the server's private result.
+                    tracing::warn!(
+                        category = ?error.classify(),
+                        "the server returned an invalid tool result"
+                    );
+                    invalid_result()
+                })
             }
             Ok(McpToolCallEnd::InvalidResult) => Err(invalid_result()),
             // A dropped request sends a one-way cancellation. Only a confirmed task
@@ -415,9 +425,9 @@ fn invalid_result() -> ErrorData {
     ErrorData::internal_error("The server returned an invalid tool result", None)
 }
 
-fn write_failed(error: sidekicks_store::database::writer::WriteError) -> ErrorData {
+fn write_failed(error: &sidekicks_store::database::writer::WriteError) -> ErrorData {
     tracing::error!(
-        error = &RedactedError::new(&error) as &(dyn Error + 'static),
+        error = &RedactedError::new(error) as &(dyn Error + 'static),
         "the tool call receipt could not be written"
     );
     ErrorData::internal_error("The tool call receipt could not be written", None)
@@ -551,7 +561,7 @@ impl ActiveStatus {
                     if let Some(deadline) = deadline {
                         tokio::time::sleep_until(deadline).await;
                     } else {
-                        std::future::pending().await
+                        std::future::pending::<()>().await;
                     }
                 } => {}
                 result = messages.changed(), if !showing_warning => if result.is_err() { return; },
@@ -630,7 +640,7 @@ impl AgentDispatch {
         let call = McpToolCall {
             hook: None,
             workflow_timeout: None,
-            claimed: Some((claimed, caller)),
+            claimed: Some((claimed, Arc::new(caller))),
             dispatch: McpTaskDispatchIdentity {
                 command_id,
                 tool_name: tool,
@@ -776,7 +786,7 @@ impl AgentDispatch {
                 Err(_) => None,
             };
             if let Some(failure) = failure {
-                server.report_call_failure(connection, failure).await;
+                server.report_call_failure(connection, &failure).await;
             }
         }
         status.report(None);

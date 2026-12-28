@@ -3,6 +3,7 @@
 
 use std::error::Error;
 use std::ops::ControlFlow::{self, Break, Continue};
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -470,12 +471,11 @@ impl WorkflowTools {
             .resolve_credential_policy(CURATED_CREDENTIAL_POLICY_REF)
             .await?;
         let native;
-        let (base, rules) = match guest {
-            Some(guest) => (guest.environment.as_slice(), PathRules::Posix),
-            None => {
-                native = services.environment.snapshot();
-                (native.as_ref(), PathRules::NATIVE)
-            }
+        let (base, rules) = if let Some(guest) = guest {
+            (guest.environment.as_slice(), PathRules::Posix)
+        } else {
+            native = services.environment.snapshot();
+            (native.as_ref(), PathRules::NATIVE)
         };
         let environment = build_conversation_command_environment(&ProviderEnvironmentRequest {
             session: SessionEnvironment {
@@ -554,7 +554,7 @@ impl WorkflowTools {
         standing: &McpStandingConnection,
         call: &StepToolCall,
         caller: Option<&AttachedCall>,
-        work: impl Future<Output = Result<T, PortError>>,
+        work: Pin<&mut impl Future<Output = Result<T, PortError>>>,
     ) -> Result<ControlFlow<StepToolCallEnd, T>, PortError> {
         tokio::select! {
             biased;
@@ -577,23 +577,24 @@ impl StepToolCaller for WorkflowTools {
             let standing = self.caller.client.standing_for(key.clone());
             let _tracked = standing.track();
             let inventory = &self.services.inventory;
+            let select_tool = async {
+                let mut approval = inventory.workflow_tool_approval(target, &call.tool).await?;
+                let (connection, timeout) = self
+                    .open(key, &standing, target, &mut approval, true)
+                    .await?;
+                let (metadata, revision) = connection.tool(call.tool.as_str()).await?;
+                inventory
+                    .check_workflow_selection(target, &mut approval)
+                    .await?;
+                let tool = DispatchTool {
+                    connection,
+                    is_task_tool: metadata.is_task_tool,
+                    approval_revision: Some(revision),
+                };
+                Ok((approval, metadata.annotations, tool, timeout))
+            };
             let selection = self
-                .before_dispatch(&standing, call, target.caller, async {
-                    let mut approval = inventory.workflow_tool_approval(target, &call.tool).await?;
-                    let (connection, timeout) = self
-                        .open(key, &standing, target, &mut approval, true)
-                        .await?;
-                    let (metadata, revision) = connection.tool(call.tool.as_str()).await?;
-                    inventory
-                        .check_workflow_selection(target, &mut approval)
-                        .await?;
-                    let tool = DispatchTool {
-                        connection,
-                        is_task_tool: metadata.is_task_tool,
-                        approval_revision: Some(revision),
-                    };
-                    Ok((approval, metadata.annotations, tool, timeout))
-                })
+                .before_dispatch(&standing, call, target.caller, pin!(select_tool))
                 .await?;
             let (mut approval, annotations, tool, timeout) = match selection {
                 Break(end) => return Ok(StepToolPreparation::Ended(end)),
@@ -614,10 +615,10 @@ impl StepToolCaller for WorkflowTools {
                 let check = inventory.hold_workflow_tool(target, &mut approval, || {
                     self.check_transport(target, grant, timeout)
                 });
-                let (hold, timeout) = match self
-                    .before_dispatch(&standing, call, target.caller, check)
-                    .await?
-                {
+                let verification = self
+                    .before_dispatch(&standing, call, target.caller, pin!(check))
+                    .await?;
+                let (hold, timeout) = match verification {
                     Break(end) => return Ok(Some(end)),
                     // An unrelated edit can advance the revision while approval waits.
                     Continue(Some(checked))
@@ -696,17 +697,17 @@ impl StepToolCaller for WorkflowTools {
                     let mut approval = inventory.workflow_tool_approval(target, &call.tool).await?;
                     self.open(key, &feed, target, &mut approval, false).await
                 };
-                match self
-                    .before_dispatch(&feed, call, target.caller, open)
-                    .await?
-                {
+                let opened = self
+                    .before_dispatch(&feed, call, target.caller, pin!(open))
+                    .await?;
+                match opened {
                     // We already have the prior receipt. Canceling this read
                     // cannot prove that the original call was canceled.
                     Break(StepToolCallEnd::Canceled) => return Ok(Some(StepToolCallEnd::Unknown)),
                     Break(end) => return Ok(Some(end)),
                     // Never send the saved id to a different endpoint or task protocol.
                     Continue(_) if feed.live(&task.endpoint, task.mcp_task_generation).is_ok() => {
-                        standing = feed
+                        standing = feed;
                     }
                     Continue(_) => {}
                 }

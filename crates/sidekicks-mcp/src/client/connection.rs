@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -388,7 +389,9 @@ impl McpServerConnection {
             },
             closing.clone(),
         );
-        let service = match start.wait_for(lifecycle).await {
+        // Keep the handshake here and drop it before cleaning up a failed start.
+        let result = start.wait_for(pin!(lifecycle)).await;
+        let service = match result {
             Ok(Ok(service)) => service,
             Ok(Err(error)) => {
                 let error = McpConnectionError::Initialize(Box::new(error));
@@ -717,7 +720,10 @@ impl ClientHandler for McpClientHandler {
         std::future::ready(())
     }
 
-    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+    fn on_tool_list_changed(
+        &self,
+        _context: NotificationContext<RoleClient>,
+    ) -> impl Future<Output = ()> + MaybeSendFuture + '_ {
         self.tool_revision.fetch_add(1, Ordering::Release);
         if self
             .scope
@@ -728,10 +734,15 @@ impl ClientHandler for McpClientHandler {
         {
             changed();
         }
+        std::future::ready(())
     }
 
-    async fn on_prompt_list_changed(&self, _context: NotificationContext<RoleClient>) {
+    fn on_prompt_list_changed(
+        &self,
+        _context: NotificationContext<RoleClient>,
+    ) -> impl Future<Output = ()> + MaybeSendFuture + '_ {
         self.scope.prompt_watchers.notify(self.scope.session_id);
+        std::future::ready(())
     }
 
     fn on_task_status(

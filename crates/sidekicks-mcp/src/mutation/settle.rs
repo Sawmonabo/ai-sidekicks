@@ -398,7 +398,7 @@ impl McpPendingPass {
                 .await
             {
                 Ok(McpSavedCheck::Pending(intent)) => {
-                    let settlement = settler.settle(intent, Arc::clone(&key)).await;
+                    let settlement = settler.settle(*intent, Arc::clone(&key)).await;
                     if settlement == McpIntentSettlement::Unsettled {
                         self.is_owed.store(true, Ordering::Release);
                     }

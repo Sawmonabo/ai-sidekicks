@@ -1,5 +1,7 @@
 //! Submission of one declaration, preserving any write-only members the edit keeps.
 
+use std::error::Error;
+
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::config::{McpRequestText, McpServerConfigInput};
 use sidekicks_contracts::mcp::server::requests::{
@@ -10,7 +12,6 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::mcp_server::write::{
     McpSecretMembers, McpServerEntry, McpServerObservedEntry, McpServerWrite, McpWriteFailureWords,
 };
-use std::error::Error;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -120,10 +121,10 @@ impl McpMutationService {
                 return Err(missing_secret().into());
             };
             entry = retain_secrets(
-                entry,
+                &entry,
                 previous,
                 config,
-                driver.mcp_secret_members(),
+                &driver.mcp_secret_members(),
                 keep_env,
                 keep_headers,
                 keep_url,
@@ -154,7 +155,11 @@ impl McpMutationService {
                     args: Some(Some(_)),
                     ..
                 } => Some(has_secret_args.unwrap_or(false)),
-                _ => Some(false),
+                McpServerConfigInput::Stdio {
+                    args: Some(None), ..
+                }
+                | McpServerConfigInput::Http { .. }
+                | McpServerConfigInput::Sse { .. } => Some(false),
             },
         };
         let write = McpServerWrite::Upsert {
@@ -198,10 +203,10 @@ fn missing_secret() -> McpRefusal {
 }
 
 fn retain_secrets(
-    entry: McpServerEntry,
+    entry: &McpServerEntry,
     previous: &McpServerEntry,
     config: &McpServerConfigInput,
-    keys: McpSecretMembers,
+    keys: &McpSecretMembers,
     env: Option<&[McpRequestText]>,
     headers: Option<&[McpRequestText]>,
     keep_url: bool,

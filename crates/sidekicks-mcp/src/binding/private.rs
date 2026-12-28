@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock};
 
 use futures::future::BoxFuture;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use ring::error::Unspecified;
 use rusqlite::types::Value as SqliteValue;
 use rusqlite::{OptionalExtension as _, params};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -24,6 +25,7 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::statement::{DATABASE_NOW_SQL, StatementBindings, WriteStatement};
+use sidekicks_store::database::stored_column::StoredJsonFault;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use tokio::sync::OnceCell;
 
@@ -61,8 +63,17 @@ enum PrivateError {
     Write(#[from] WriteError),
     #[error("the private server declaration or its key could not be authenticated")]
     Unreadable,
+    #[error("invalid private server declaration")]
+    InvalidDeclaration(#[from] StoredJsonFault),
     #[error("the system did not provide randomness for the private server declaration")]
     Random(#[from] getrandom::Error),
+}
+
+// The authenticated encryption API reports a single failure without details.
+impl From<Unspecified> for PrivateError {
+    fn from(_: Unspecified) -> Self {
+        Self::Unreadable
+    }
 }
 
 /// Reads and edits private project declarations under one key for this installation.
@@ -89,24 +100,35 @@ impl PrivateServerStore {
     }
 
     async fn key(&self) -> Result<&LessSafeKey, PrivateError> {
-        self.key.get_or_try_init(||async{
-            let seed=match self.keychain.read(ACCOUNT).await? {
-                Some(item)=>item_seed(&item).ok_or(PrivateError::Unreadable)?,
-                None=>{
-                    let has_entries=self.reads.read(ReadLength::Short,|connection|{
-                        Ok::<_,PrivateError>(connection.query_row(
-                          "SELECT EXISTS(SELECT 1 FROM mcp_server_bindings WHERE private_entry IS NOT NULL)",
-                          [],|row|row.get::<_,bool>(0))?)
-                    }).await?;
-                    if has_entries {return Err(PrivateError::Unreadable)}
-                    let seed=random_seed()?;
-                    self.keychain.write_verified(ACCOUNT,&encode_seed(&seed)).await?;
+        self.key
+            .get_or_try_init(|| async {
+                let seed = if let Some(item) = self.keychain.read(ACCOUNT).await? {
+                    item_seed(&item).ok_or(PrivateError::Unreadable)?
+                } else {
+                    let has_entries = self
+                        .reads
+                        .read(ReadLength::Short, |connection| {
+                            Ok::<_, PrivateError>(connection.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM mcp_server_bindings
+                                WHERE private_entry IS NOT NULL)",
+                                [],
+                                |row| row.get::<_, bool>(0),
+                            )?)
+                        })
+                        .await?;
+                    if has_entries {
+                        return Err(PrivateError::Unreadable);
+                    }
+                    let seed = random_seed()?;
+                    self.keychain
+                        .write_verified(ACCOUNT, &encode_seed(&seed))
+                        .await?;
                     seed
-                }
-            };
-            let key=UnboundKey::new(&CHACHA20_POLY1305,seed.as_slice()).map_err(|_|PrivateError::Unreadable)?;
-            Ok(LessSafeKey::new(key))
-        }).await
+                };
+                let key = UnboundKey::new(&CHACHA20_POLY1305, seed.as_slice())?;
+                Ok(LessSafeKey::new(key))
+            })
+            .await
     }
 
     async fn read_entry(
@@ -144,14 +166,13 @@ impl PrivateServerStore {
             .split_at_mut_checked(NONCE_LEN)
             .ok_or(PrivateError::Unreadable)?;
         let version = base16ct::upper::encode_string(nonce);
-        let nonce =
-            Nonce::try_assume_unique_for_key(nonce).map_err(|_| PrivateError::Unreadable)?;
-        let contents = self
-            .key()
-            .await?
-            .open_in_place(nonce, Aad::from(identity.as_str().as_bytes()), body)
-            .map_err(|_| PrivateError::Unreadable)?;
-        let members = serde_json::from_slice(contents).map_err(|_| PrivateError::Unreadable);
+        let nonce = Nonce::try_assume_unique_for_key(nonce)?;
+        let contents = self.key().await?.open_in_place(
+            nonce,
+            Aad::from(identity.as_str().as_bytes()),
+            body,
+        )?;
+        let members = serde_json::from_slice(contents).map_err(StoredJsonFault::from);
         contents.fill(0);
         Ok(Some((McpServerEntry::from_members(members?), version)))
     }
@@ -182,15 +203,12 @@ impl PrivateServerStore {
         let sealed = if let Some(members) = entry {
             let mut nonce = [0; NONCE_LEN];
             getrandom::fill(&mut nonce)?;
-            let mut body = serde_json::to_vec(&members).map_err(|_| PrivateError::Unreadable)?;
-            self.key()
-                .await?
-                .seal_in_place_append_tag(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(key.server_binding_id().as_str().as_bytes()),
-                    &mut body,
-                )
-                .map_err(|_| PrivateError::Unreadable)?;
+            let mut body = serde_json::to_vec(&members).map_err(StoredJsonFault::from)?;
+            self.key().await?.seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(key.server_binding_id().as_str().as_bytes()),
+                &mut body,
+            )?;
             Some([nonce.as_slice(), &body].concat())
         } else {
             None

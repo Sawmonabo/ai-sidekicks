@@ -461,24 +461,21 @@ impl OwedSignOuts {
         observed: Option<&Sha256Hex>,
     ) -> Result<Option<ServerAddressDigest>, HandlerError> {
         let binding = &declaration.binding;
-        let digest = match address {
-            Some(address) => self
-                .sign_ins
+        let digest = if let Some(address) = address {
+            self.sign_ins
                 .custody
                 .digest(address)
                 .await
-                .map_err(McpRefusal::from)?,
-            None => {
-                let Some(last) = self
-                    .read_last_declared(binding)
-                    .await
-                    .map_err(McpRefusal::from)?
-                else {
-                    check_target(declaration, observed, ObservedTarget::Declaration)?;
-                    return Ok(None);
-                };
-                last
-            }
+                .map_err(McpRefusal::from)?
+        } else if let Some(last) = self
+            .read_last_declared(binding)
+            .await
+            .map_err(McpRefusal::from)?
+        {
+            last
+        } else {
+            check_target(declaration, observed, ObservedTarget::Declaration)?;
+            return Ok(None);
         };
         check_target(declaration, observed, ObservedTarget::SharedGrant(&digest))?;
         if address.is_some() {

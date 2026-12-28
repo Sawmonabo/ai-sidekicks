@@ -171,7 +171,13 @@ impl McpMutationService {
             .await
             .map_err(|error| match error {
                 McpInventoryError::Refused(reason) => reason,
-                error => McpRefusal::BindingStoreUnavailable {
+                error @ (McpInventoryError::Projects(_)
+                | McpInventoryError::ProjectRoot(_)
+                | McpInventoryError::Accounts(_)
+                | McpInventoryError::AccountId { .. }
+                | McpInventoryError::SignIns(_)
+                | McpInventoryError::IncompleteProvider(_)
+                | McpInventoryError::Driver { .. }) => McpRefusal::BindingStoreUnavailable {
                     cause: None,
                     source: Some(Box::new(error)),
                 },

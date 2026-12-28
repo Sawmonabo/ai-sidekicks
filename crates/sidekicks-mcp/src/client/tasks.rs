@@ -16,6 +16,7 @@
 //!   servers mint the same id never share a watch.
 
 use std::error::Error;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use rmcp::model::{CallToolResult, ErrorCode};
@@ -108,7 +109,7 @@ pub(crate) struct McpToolCall {
     /// The original caller must still own each send. A stored task handle has its own lifetime.
     pub(crate) claimed: Option<(
         crate::client::dispatch::agent::ClaimedAgentCall,
-        CallbackToolStanding,
+        Arc<CallbackToolStanding>,
     )>,
     /// The dispatch.
     pub(crate) dispatch: McpTaskDispatchIdentity,

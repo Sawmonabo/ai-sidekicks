@@ -157,7 +157,7 @@ pub(crate) enum McpSavedCheck {
     /// The key was spent on another request.
     Conflict,
     /// The key's mutation began and did not finish: it is settled before it answers.
-    Pending(McpIntentReceipt),
+    Pending(Box<McpIntentReceipt>),
 }
 
 /// Why the receipt store did not write a receipt or answer a read.
@@ -346,7 +346,7 @@ impl McpMutationReceipts {
                     McpMutationReceiptStatus::Pending => {
                         let intent = read_intent(row)?;
                         if intent.request_digest == request_digest {
-                            Ok(McpSavedCheck::Pending(intent))
+                            Ok(McpSavedCheck::Pending(Box::new(intent)))
                         } else {
                             Ok(McpSavedCheck::Conflict)
                         }

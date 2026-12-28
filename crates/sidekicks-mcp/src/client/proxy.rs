@@ -19,6 +19,7 @@ use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::agent_tools::AgentToolCaller;
 use sidekicks_provider::driver::mcp_server::resources::{McpServerOpening, McpServerReach};
@@ -536,7 +537,7 @@ impl ConfiguredServer {
                 return Err(closed());
             }
             if same_grant.map_err(|error| {
-                self.report_failure(classify_failure(&error));
+                self.report_failure(&classify_failure(&error));
                 ErrorData::internal_error(error.to_string(), None)
             })? {
                 if live.service.is_closed() || live.process_ended() {
@@ -548,7 +549,13 @@ impl ConfiguredServer {
         if let Some(hook) = hook {
             // Reuse checks its actor after tool selection. A fresh connection
             // needs permission before starting the server as well.
-            hook.verify().await.map_err(|_| closed())?;
+            hook.verify().await.map_err(|error| {
+                tracing::debug!(
+                    error = &RedactedError::new(&error) as &(dyn std::error::Error + 'static),
+                    "the hook lost admission before the tool server opened"
+                );
+                closed()
+            })?;
             if !still_registered() {
                 return Err(closed());
             }
@@ -664,7 +671,7 @@ impl ConfiguredServer {
     pub(super) async fn report_call_failure(
         &self,
         connection: &Arc<McpServerConnection>,
-        failure: PollFailure,
+        failure: &PollFailure,
     ) {
         let _opening = self.opening.lock().await;
         if self
@@ -676,7 +683,7 @@ impl ConfiguredServer {
         }
     }
 
-    fn report_failure(&self, failure: PollFailure) {
+    fn report_failure(&self, failure: &PollFailure) {
         let status = match failure {
             PollFailure::SignInRefused => McpServerStatus::NeedsAuth,
             PollFailure::ConnectionClosed => McpServerStatus::Failed,
@@ -689,7 +696,7 @@ impl ConfiguredServer {
     }
 
     fn request_error(&self, error: ServiceError) -> ErrorData {
-        self.report_failure(error.poll_failure());
+        self.report_failure(&error.poll_failure());
         if let ServiceError::McpError(error) = error {
             return error;
         }
@@ -707,13 +714,11 @@ impl ConfiguredServer {
                     tool.title.as_deref(),
                     annotations.and_then(|hints| hints.title.as_deref()),
                     tool.description.as_deref(),
-                    annotations
-                        .map(|hints| McpToolAnnotations {
-                            read_only_hint: hints.read_only_hint,
-                            destructive_hint: hints.destructive_hint,
-                            open_world_hint: hints.open_world_hint,
-                        })
-                        .unwrap_or_default(),
+                    annotations.map_or_default(|hints| McpToolAnnotations {
+                        read_only_hint: hints.read_only_hint,
+                        destructive_hint: hints.destructive_hint,
+                        open_world_hint: hints.open_world_hint,
+                    }),
                 )
             })
             .collect()
