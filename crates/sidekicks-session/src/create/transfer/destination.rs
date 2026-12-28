@@ -503,6 +503,19 @@ impl SessionForks {
             ));
             appends.append(&mut incoming.appends);
         }
+        let _transcript = if let Some(copy) = incoming.files.transcript {
+            Some(
+                copy.publish(
+                    self,
+                    session,
+                    Some(plan.transfer_id),
+                    &mut incoming.files.statements,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         prelude.append(&mut incoming.files.statements);
         let guarded_head = prelude.len();
         prelude.push(incoming.head_guard);

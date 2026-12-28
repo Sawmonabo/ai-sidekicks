@@ -32,12 +32,14 @@ static SEED: LazyLock<String> = LazyLock::new(|| {
         "SELECT m.id, m.content_hash, m.size_bytes, h.plan_id, h.planning_session_id,
                 h.client_idempotency_key, h.lead, h.seed_queued, h.title
          FROM session_hand_offs AS h
-         JOIN sessions AS s ON s.id = h.session_id AND s.state = '{active}'
+         JOIN sessions AS s ON s.id = h.session_id
+           AND (s.state = '{active}' OR (?2 AND s.state = '{archived}'))
          LEFT JOIN artifact_manifests AS m
            ON m.session_id = h.session_id AND m.plan_id = h.plan_id AND m.run_id IS NULL
            AND json_extract(m.metadata, '$.sourceSessionId') = h.planning_session_id
          WHERE h.session_id = ?1 AND (h.end_requested = 0 OR NOT ({unadmitted}))",
         active = <&'static str>::from(SessionState::Active),
+        archived = <&'static str>::from(SessionState::Archived),
         unadmitted = seed_not_admitted_sql("h"),
     )
 });
@@ -65,13 +67,23 @@ pub(crate) struct SeedManifest {
 
 impl SeedManifest {
     /// Reads the authorized copy and whether the first send has committed.
-    pub(crate) fn read(
+    pub(super) fn read(
         reader: &Connection,
         session: SessionId,
     ) -> rusqlite::Result<Option<(Self, bool)>> {
+        Self::read_for_history(reader, session, false)
+    }
+
+    /// Archived recipients can supply historical proof to a local fork.
+    /// Sending and provider resupply require the active session.
+    pub(crate) fn read_for_history(
+        reader: &Connection,
+        session: SessionId,
+        allow_archived: bool,
+    ) -> rusqlite::Result<Option<(Self, bool)>> {
         reader
             .prepare_cached(&SEED)?
-            .query_one([session.text().as_str()], |row| {
+            .query_one((session.text().as_str(), allow_archived), |row| {
                 let lead: HandOffLead = text_column(row, 6, |text| serde_json::from_str(&text))?;
                 Ok((
                     Self {

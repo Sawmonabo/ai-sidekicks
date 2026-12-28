@@ -390,6 +390,15 @@ CREATE TABLE session_admitted_seeds (
   transcript_digest    TEXT NOT NULL
 ) STRICT;
 
+-- Reserve a private transcript before its first write. The session publication
+-- removes the reservation in the same transaction. A local fork has no transfer.
+CREATE TABLE session_pending_transcripts (
+  session_id           TEXT PRIMARY KEY,
+  transfer_id          TEXT UNIQUE,
+  ticket               TEXT NOT NULL UNIQUE,
+  proof                TEXT NOT NULL CHECK(json_valid(proof))
+) STRICT;
+
 -- A chat's conversion: the session.convert key it runs under, the project mount it attached and
 -- the working tree it copies into, written as soon as the mount is, so a retry resumes there. One
 -- per chat. Keep both folder identities and the current batch of unpublished copies.

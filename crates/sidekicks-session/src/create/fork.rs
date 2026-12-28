@@ -238,13 +238,14 @@ impl SessionForks {
             .is_none()
             .then(|| ChatBeingCreated::enter(&self.creation.chats_being_created, session_id));
         let (destination, files) = self.prepare_folder(&source, session_id).await?;
+        let has_transcript = history.transcript.is_some();
         let result = match self
             .make_copy(&mut source, &destination, history, resume, &request, files)
             .await
         {
             Ok(result) => result,
             Err(error) => {
-                let cleanup = match destination.tree {
+                let mut cleanup: Vec<Box<dyn Error + Send + Sync>> = match destination.tree {
                     None => self
                         .creation
                         .managed_workspaces
@@ -256,6 +257,18 @@ impl SessionForks {
                         .collect(),
                     Some((tree, _)) => self.creator.discard_fork(tree).await,
                 };
+                if has_transcript
+                    && let Err(failure) = super::transfer::transcript::retire(
+                        self.files.windows.storage(),
+                        &self.creation.reads,
+                        &self.creation.writer,
+                        session_id,
+                        None,
+                    )
+                    .await
+                {
+                    cleanup.push(Box::new(failure));
+                }
                 return Err(with_cleanup(error, cleanup));
             }
         };
@@ -600,23 +613,22 @@ impl SessionForks {
             ));
         }
         let transcript = history.transcript;
-        let append = |appends| async move {
-            let transcript = if let Some(file) = transcript {
+        let append = |mut appends: Vec<(SessionEventDraft, SessionEventLinkage)>| async move {
+            let _transcript = if let Some(copy) = transcript {
                 Some(
-                    tokio::task::spawn_blocking(move || {
-                        file.verify()?;
-                        Ok::<_, PutBackError>(file)
-                    })
+                    copy.publish(
+                        self,
+                        session_id,
+                        None,
+                        &mut appends[0].1.transactional_prelude,
+                    )
                     .await
-                    .map_err(PutBackError::from)??,
+                    .map_err(history::attachment_error)?,
                 )
             } else {
                 None
             };
             self.creation.appender.append_together(appends).await?;
-            if let Some(transcript) = transcript {
-                transcript.keep();
-            }
             Ok::<_, ForkError>(())
         };
         let Some((tree, original)) = &destination.tree else {

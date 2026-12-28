@@ -60,10 +60,12 @@ mod helpers;
 mod history;
 mod seed;
 mod state;
+pub(crate) mod transcript;
 mod workspace;
 
 pub use files::{read as read_transfer_file, write_transfer_file};
 pub use seed::{AdmittedSeed, read_admitted_seed};
+pub use transcript::TranscriptCopy;
 
 /// A refused operation leaves ownership with the source until cutover. A failure after
 /// cutover must retry the same operation on the destination.
@@ -156,14 +158,16 @@ pub struct TransferFiles {
     pub statements: Vec<WriteStatement>,
     /// The payload service's per-object exclusions.
     pub holds: Box<dyn Send>,
+    /// Verified bytes to publish only after recording cleanup ownership.
+    pub transcript: Option<TranscriptCopy>,
 }
 
 /// A local copy owns the new transcript only after its birth commits.
 pub struct InheritedFiles {
     /// Insert the immutable references with the copied history.
     pub statements: Vec<WriteStatement>,
-    /// A private publication that rolls back with a refused birth.
-    pub transcript: Option<sidekicks_platforms::HeldTemporary>,
+    /// A private copy deferred until the birth is ready to commit.
+    pub transcript: Option<TranscriptCopy>,
 }
 
 /// The content store selects this session's history, drafts and current chat versions.

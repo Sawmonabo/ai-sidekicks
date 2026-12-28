@@ -8,11 +8,13 @@ use std::sync::{Arc, LazyLock};
 
 use rusqlite::OptionalExtension as _;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::transfer::SessionTransferId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
+use sidekicks_store::database::stored_column::{optional_text_column, text_column};
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::CAPTURES_SEGMENT;
 use sidekicks_workspace::git::turn_snapshot::folder_work::{CaptureHold, OwnerFolderWork};
@@ -22,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 use super::{CheckpointSweep, CheckpointSweepCounts, CheckpointSweepError};
 use crate::checkpoints::put_back::PutBackError;
 use crate::checkpoints::store::shadows::UNOWNED;
+use crate::create::transfer::transcript;
 
 static RECORD: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -202,6 +205,56 @@ impl CheckpointSweep {
                 .await;
             if let Err(error) = result.map_err(PutBackError::from).flatten() {
                 tracing::warn!(%session, %error, "the fork's private copies still await removal");
+            }
+        }
+        // The same pass covers chat forks without capture folders and canceled
+        // transfers whose operation staging has already disappeared.
+        let mut after = String::new();
+        while !stop.is_cancelled() {
+            let next = self
+                .deps
+                .reads
+                .read(ReadLength::Short, move |reader| {
+                    reader
+                        .query_row(
+                            &format!(
+                                "SELECT session_id,transfer_id FROM session_pending_transcripts p
+                        WHERE session_id>? AND {} ORDER BY session_id LIMIT 1",
+                                transcript::ABANDONED
+                            ),
+                            [after],
+                            |row| {
+                                Ok((
+                                    text_column(row, 0, |text| SessionId::new(&text))?,
+                                    optional_text_column(row, 1, |text| {
+                                        SessionTransferId::new(&text)
+                                    })?,
+                                ))
+                            },
+                        )
+                        .optional()
+                        .map_err(CheckpointSweepError::from)
+                })
+                .await?;
+            let Some((session, transfer)) = next else {
+                break;
+            };
+            after = session.to_string();
+            counts.entries_examined = counts.entries_examined.saturating_add(1);
+            match transcript::retire(
+                &self.deps.data_folder,
+                &self.deps.reads,
+                &self.deps.writer,
+                session,
+                transfer,
+            )
+            .await
+            {
+                Ok(true) => counts.entries_removed = counts.entries_removed.saturating_add(1),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%session, %error, "the private transcript still awaits removal")
+                }
             }
         }
         Ok(())

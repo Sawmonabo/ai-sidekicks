@@ -450,6 +450,16 @@ impl SessionForks {
         if !plan.matches_destination(session) {
             return Err(changed());
         }
+        // Workspace rollback is independent. A changed transcript keeps its
+        // own proof for recovery without delaying unrelated file cleanup.
+        let transcript = super::transcript::retire(
+            self.files.windows.storage(),
+            &self.creation.reads,
+            &self.creation.writer,
+            session,
+            Some(plan.transfer_id),
+        )
+        .await;
         let saved = self.restore_checkpoint(root, plan).await?;
         if !files::marked(root, PREPARING).await? {
             if (saved.is_some() && (plan.project_id.is_none() || plan.files.is_some()))
@@ -457,7 +467,7 @@ impl SessionForks {
             {
                 return Err(changed());
             }
-            return Ok(());
+            return transcript.map(|_| ());
         }
         if saved.is_some() {
             // A saved preparation requires no source payload for rollback.
@@ -499,6 +509,6 @@ impl SessionForks {
                 .transfer(session, mount, plan.chat_place.as_ref(), &payload, true)
                 .await?;
         }
-        Ok(())
+        transcript.map(|_| ())
     }
 }

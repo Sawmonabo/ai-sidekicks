@@ -15,6 +15,7 @@ use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::queue::{PlanMessage, PlanMessageKind, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_platforms::FileFacts;
 use sidekicks_provider::hand_over::PLANNING_TRANSCRIPT_FILE_NAME;
 use sidekicks_std::file::checked_file_digest_while;
 use sidekicks_store::data_folder::removal::RemovalRoot;
@@ -147,7 +148,8 @@ impl AdmittedSeed {
     /// Blocks on disk and rejects missing, redirected, shared or changed files.
     pub fn transcript(&self, root: &RemovalRoot, session: SessionId) -> io::Result<PathBuf> {
         self.existing_transcript(root, session, || Ok(()))?
-            .ok_or(io::ErrorKind::NotFound.into())
+            .ok_or(io::ErrorKind::NotFound)?;
+        Ok(session_storage_folder(root.path(), &session).join(PLANNING_TRANSCRIPT_FILE_NAME))
     }
 
     /// Only absence permits publication. Never replace a changed receiving copy.
@@ -156,7 +158,7 @@ impl AdmittedSeed {
         root: &RemovalRoot,
         session: SessionId,
         check: impl FnMut() -> io::Result<()>,
-    ) -> io::Result<Option<PathBuf>> {
+    ) -> io::Result<Option<FileFacts>> {
         let folder = root.select(&session_storage_folder(root.path(), &session))?;
         if !folder.is_present() {
             return Ok(None);
@@ -183,7 +185,7 @@ impl AdmittedSeed {
             return Err(io::ErrorKind::InvalidData.into());
         }
         folder.verify()?;
-        Ok(Some(folder.path().join(name)))
+        Ok(Some(facts))
     }
 }
 

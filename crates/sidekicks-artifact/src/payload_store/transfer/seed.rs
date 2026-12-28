@@ -10,14 +10,12 @@ use sidekicks_contracts::artifacts::manifest::{ArtifactType, Extensible};
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_platforms::HeldTemporary;
 use sidekicks_provider::hand_over::PLANNING_TRANSCRIPT_FILE_NAME;
 use sidekicks_session::checkpoints::copies::COPIES_LOCK;
 use sidekicks_session::create::transfer::{
-    AdmittedSeed, AttachmentSelection, TransferError, TransferIds, read_admitted_seed,
-    write_transfer_file,
+    AdmittedSeed, AttachmentSelection, TranscriptCopy, TransferError, TransferIds,
+    read_admitted_seed, write_transfer_file,
 };
 use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
@@ -124,11 +122,17 @@ enum Admission {
 }
 
 impl Admission {
-    fn read(reader: &Connection, session: SessionId) -> Result<Option<Self>, TransferError> {
+    fn read(
+        reader: &Connection,
+        session: SessionId,
+        allow_archived: bool,
+    ) -> Result<Option<Self>, TransferError> {
         if let Some(seed) = read_admitted_seed(reader, session)? {
             return Ok(Some(Self::Retained(seed)));
         }
-        let Some((manifest, queued)) = SeedManifest::read(reader, session)? else {
+        let Some((manifest, queued)) =
+            SeedManifest::read_for_history(reader, session, allow_archived)?
+        else {
             // Historical attempts can also survive withdrawal.
             return Ok(None);
         };
@@ -188,7 +192,7 @@ impl PayloadStore {
         if files.seeds.is_empty() {
             return Ok(None);
         }
-        let Some(admission) = Admission::read(reader, session)? else {
+        let Some(admission) = Admission::read(reader, session, prefix)? else {
             return Ok(None);
         };
         if prefix && !files.contains_seed_item(admission.item()) {
@@ -279,38 +283,37 @@ impl Selected {
         data: &RemovalRoot,
         ids: &mut TransferIds,
         statements: &mut Vec<WriteStatement>,
-    ) -> Result<HeldTemporary, TransferError> {
+    ) -> Result<TranscriptCopy, TransferError> {
         statements.push(self.receipt.statement(ids));
-        let folder =
-            data.ensure_private_folder(&session_storage_folder(data.path(), &ids.destination))?;
-        let published = publish(&self.receipt, &folder, self.file, &CancellationToken::new())?;
-        self.folder.verify()?;
-        Ok(published)
+        let hash = transcript_hash(&self.receipt)?;
+        let size = self.receipt.size.get();
+        let source = ids.source;
+        let original = sidekicks_platforms::file_facts_of(&self.file)?;
+        // Checkpoint inheritance takes the parent lock again. Do not keep a
+        // reader queued ahead of a purge while waiting for that second hold.
+        drop((self._hold, self.file));
+        Ok(TranscriptCopy::new(
+            data,
+            self.receipt,
+            CancellationToken::new(),
+            move |mut output| {
+                let _hold = hold(source).map_err(io::Error::other)?;
+                let held = self.folder.held()?;
+                let (file, facts) = held
+                    .open_isolated_file(
+                        self.folder.path(),
+                        Path::new(PLANNING_TRANSCRIPT_FILE_NAME),
+                    )?
+                    .ok_or(io::ErrorKind::NotFound)?;
+                if facts != original {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                held.verify_private_file(self.folder.path(), &file)?;
+                copy_checked(file, &hash, size, &mut output, || false)?;
+                self.folder.verify()
+            },
+        ))
     }
-}
-
-fn publish(
-    receipt: &AdmittedSeed,
-    folder: &StoredTree,
-    input: File,
-    cancel: &CancellationToken,
-) -> Result<HeldTemporary, TransferError> {
-    let mut stage = HeldTemporary::create_private(folder.held()?, folder.path(), || {
-        mint_uuid_v7().to_string().into()
-    })
-    .map_err(io::Error::other)?;
-    copy_checked(
-        input,
-        &transcript_hash(receipt)?,
-        receipt.size.get(),
-        &mut stage.file(),
-        || cancel.is_cancelled(),
-    )?;
-    stage.file().sync_all()?;
-    check_cancel(cancel)?;
-    stage.publish_new_while(Path::new(PLANNING_TRANSCRIPT_FILE_NAME), || folder.verify())?;
-    folder.flush_ancestry()?;
-    Ok(stage)
 }
 
 impl PayloadStore {
@@ -324,8 +327,8 @@ impl PayloadStore {
         activate: bool,
         statements: &mut Vec<WriteStatement>,
         cancel: &CancellationToken,
-    ) -> Result<Option<Hold>, TransferError> {
-        let prior = Admission::read(reader, ids.destination)?;
+    ) -> Result<Option<TranscriptCopy>, TransferError> {
+        let prior = Admission::read(reader, ids.destination, false)?;
         let Some(seed) = seed else {
             if prior.is_some() {
                 return Err(changed());
@@ -353,15 +356,24 @@ impl PayloadStore {
         if !retained {
             statements.push(seed.statement(ids));
         }
-        let hold = hold(ids.destination)?;
-        let existing = seed.existing_transcript(&self.data, ids.destination, || {
-            check_cancel(cancel).map_err(io::Error::other)
-        })?;
-        if existing.is_none() && activate {
-            let path = session_storage_folder(self.data.path(), &ids.destination);
-            let folder = self.data.ensure_private_folder(&path)?;
-            publish(seed, &folder, input, cancel)?.keep();
+        if !activate {
+            let _hold = hold(ids.destination)?;
+            seed.existing_transcript(&self.data, ids.destination, || {
+                check_cancel(cancel).map_err(io::Error::other)
+            })?;
+            return Ok(None);
         }
-        Ok(Some(hold))
+        let size = seed.size.get();
+        let stop = cancel.clone();
+        let source = root.clone();
+        Ok(Some(TranscriptCopy::new(
+            &self.data,
+            seed.clone(),
+            cancel.clone(),
+            move |mut output| {
+                copy_checked(input, &hash, size, &mut output, || stop.is_cancelled())?;
+                source.verify()
+            },
+        )))
     }
 }

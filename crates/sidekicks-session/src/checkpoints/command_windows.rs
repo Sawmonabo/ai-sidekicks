@@ -253,7 +253,7 @@ impl CommandWindows {
     }
 
     /// The original storage selection shared by command captures and their restoration.
-    pub(super) fn storage(&self) -> &RemovalRoot {
+    pub(crate) fn storage(&self) -> &RemovalRoot {
         &self.recorder.data_folder
     }
 

@@ -605,7 +605,8 @@ impl TransferAttachments for PayloadStore {
         root.verify()?;
         Ok(TransferFiles {
             statements,
-            holds: Box::new((holds, transcript)),
+            holds: Box::new(holds),
+            transcript,
         })
     }
 }

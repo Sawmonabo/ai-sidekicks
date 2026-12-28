@@ -76,7 +76,7 @@ pub(super) struct History {
     pub(super) points: Vec<ForkPoint>,
     pub(super) appends: Vec<(SessionEventDraft, SessionEventLinkage)>,
     pub(super) statements: Vec<WriteStatement>,
-    pub(super) transcript: Option<sidekicks_platforms::HeldTemporary>,
+    pub(super) transcript: Option<crate::create::transfer::TranscriptCopy>,
 }
 
 impl SessionForks {
@@ -245,7 +245,7 @@ fn read_history(
     })
 }
 
-fn attachment_error(error: TransferError) -> ForkError {
+pub(super) fn attachment_error(error: TransferError) -> ForkError {
     match error {
         TransferError::Database(error) => error.into(),
         TransferError::Record(error) => error.into(),
