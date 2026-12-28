@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::{Connection, OptionalExtension as _};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::database::stored_column::safe_int_column;
 use sidekicks_store::database::writer::CommitRead;
 use tokio::sync::watch;
 
@@ -92,7 +94,7 @@ impl ChangeCounts {
     // moved. Every version is read before any count is raised, so a failed read raises nothing and
     // the next commit reads again.
     fn raise_moved(&self, connection: &Connection) -> rusqlite::Result<()> {
-        let machine_version = scope_version(connection, MACHINE_SCOPE_KEY)?;
+        let machine_version = scope_version(connection, MACHINE_SCOPE_KEY)?.get();
         if *self.machine.borrow() == machine_version {
             return Ok(());
         }
@@ -106,7 +108,7 @@ impl ChangeCounts {
             .map(|session_id| {
                 Ok((
                     session_id,
-                    scope_version(connection, &session_id.to_string())?,
+                    scope_version(connection, &session_id.to_string())?.get(),
                 ))
             })
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -138,12 +140,13 @@ fn raise_to(count: &watch::Sender<u64>, version: u64) {
 }
 
 /// Read a scope's committed starting cursor, including before the first commit.
-pub(super) fn scope_version(connection: &Connection, scope_key: &str) -> rusqlite::Result<u64> {
-    let version: Option<i64> = connection
+pub(super) fn scope_version(
+    connection: &Connection,
+    scope_key: &str,
+) -> rusqlite::Result<SafeInt<0>> {
+    let version = connection
         .prepare_cached(SCOPE_VERSION_SQL)?
-        .query_row([scope_key], |row| row.get(0))
+        .query_row([scope_key], |row| safe_int_column(row, 0))
         .optional()?;
-    Ok(version.map_or(0, |version| {
-        u64::try_from(version).expect("the table keeps every version at 1 or more")
-    }))
+    Ok(version.unwrap_or(SafeInt::ZERO))
 }

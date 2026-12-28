@@ -8,6 +8,7 @@ import {
 import {
   notificationRecord,
   ownedBy,
+  withNotifications,
   type NotificationRecord,
 } from "#renderer/store/persistence/web-notifications.js";
 import type { WebAccount } from "../account.js";
@@ -27,27 +28,43 @@ export async function linkedNotifications(account: WebAccount): Promise<Notifica
   const machines = eligibleMachines(account);
   if (ownedBy(current, account)) {
     check(current);
-    if (current.counts.size === machines.length && machines.every((id) => current.counts.has(id)))
+    if (
+      current.machines.size === machines.length &&
+      machines.every((id) => current.machines.has(id))
+    )
       return current;
   }
   const recipient = ownedBy(current, account) ? current.recipient : await newRecipient();
   const { appIconCount, notifyOutsideApp, kinds } = MACHINE_SETTINGS_DEFAULTS.notifications;
   const next = await whileLinked(deviceId, signal, () =>
-    notificationRecord((record) => {
-      const active: NotificationRecord = ownedBy(record, account)
-        ? record
-        : {
-            issuer,
-            deviceId,
-            recipient,
-            settings: { appIconCount, notifyOutsideApp, kinds },
-            counts: new Map(),
-          };
-      active.counts = new Map(
-        eligibleMachines(account).map((id) => [id, active.counts.get(id) ?? 0] as const),
-      );
-      return active;
-    }),
+    withNotifications(() =>
+      notificationRecord((record) => {
+        const active: NotificationRecord = ownedBy(record, account)
+          ? record
+          : {
+              issuer,
+              deviceId,
+              recipient,
+              settings: { appIconCount, notifyOutsideApp, kinds },
+              machines: new Map(),
+            };
+        active.machines = new Map(
+          eligibleMachines(account).map(
+            (id) =>
+              [
+                id,
+                active.machines.get(id) ?? {
+                  count: 0,
+                  countVersion: 0,
+                  liveVersion: 0,
+                  decisions: new Map<string, number>(),
+                },
+              ] as const,
+          ),
+        );
+        return active;
+      }),
+    ),
   );
   if (!ownedBy(next, account)) throw new Error("Notification storage unavailable");
   check(next);
@@ -60,7 +77,7 @@ function check(record: NotificationRecord): void {
     typeof settings?.appIconCount !== "boolean" ||
     typeof settings.notifyOutsideApp !== "boolean" ||
     !validateNotificationKindSwitches(settings.kinds) ||
-    !(record.counts instanceof Map) ||
+    !(record.machines instanceof Map) ||
     !(record.recipient?.wrappingKey instanceof CryptoKey)
   )
     throw new Error("Unreadable browser notifications");

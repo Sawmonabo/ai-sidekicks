@@ -14,7 +14,7 @@ The attention service keeps four tables of its own, none referring to another, b
 - **Each delivery channel** — the web address and the email digest — keeps one outcome row in `attention_delivery_outcomes(channel TEXT PRIMARY KEY, attempted_at TEXT, result TEXT, cause TEXT, stage TEXT CHECK(stage IN ('address', 'message')), http_status INTEGER CHECK(http_status BETWEEN 100 AND 599), smtp_code INTEGER CHECK(smtp_code BETWEEN 200 AND 599), undelivered INTEGER NOT NULL DEFAULT 0 CHECK(undelivered >= 0), CHECK((attempted_at IS NULL) = (result IS NULL)), CHECK((result IS 'storeUnavailable') = (cause IS NOT NULL)), CHECK((stage IS NOT NULL) = (channel = 'emailDigest' AND result IS 'refused')), CHECK(http_status IS NULL OR channel <> 'emailDigest'), CHECK(smtp_code IS NULL OR (channel = 'emailDigest' AND result IS NOT NULL AND result IN ('refused', 'signInRefused', 'notEncrypted')))) STRICT`: when the last attempt ran, its result (`delivered`, `refused`, `unreachable`, `timedOut`, `signInRefused`, `notEncrypted` or `storeUnavailable`), on a `storeUnavailable` attempt its cause (`locked`, `unavailable`, `secretMissing` or `secretDamaged`), on the email digest's `refused` attempt its stage (`address`, refused before the message, or `message`, refused after it), the web address’s HTTP status or the rejected SMTP exchange’s three-digit reply code when available, and how many messages were given up on since the last delivery, a give-up before any attempt counted on a row with no attempt yet. The row is overwritten on each attempt and removed with the channel's secret; a test send writes none; `attention.delivery.list` returns it.
 - **`attention_web_address_sends(entry_id TEXT PRIMARY KEY REFERENCES attention_deliveries(entry_id) ON DELETE CASCADE, body BLOB NOT NULL, next_attempt_at TEXT NOT NULL) STRICT`** holds each web-address message still to send: its body, written once when the sender picks up a `pending` delivery and sent unchanged at every attempt under the delivery's entry id as its `webhook-id`, and when its next attempt is due. A row exists only while its delivery is `pending`; at most 100 wait, a newer one giving up on the oldest. The tries are counted on the delivery's `web_address_attempt_count`; a failed try is retried 5 seconds, 5 minutes and 30 minutes later, and the fourth failure gives up. A restart re-arms the daemon's wall-clock timer at the earliest `next_attempt_at`, a past one due at once.
 - **The session row's `muted_at`** ([Session Tables §Session Directory](local-sqlite-session-tables.md#session-directory-plan-001)) keeps a muted session's `Finished` and `Failed` moments out of both channels.
-- **Each push to another device** keeps a `push_deliveries` receipt tied to `device_notification_settings` ([Remote Control Tables §The Account's Devices](local-sqlite-remote-control-tables.md#the-accounts-devices)).
+- **Each push to another device** keeps a `push_deliveries` receipt tied to `device_notification_settings` ([Remote Control Tables §The Account's Devices](local-sqlite-remote-control-tables.md#the-accounts-devices)). Only iPhone waits are `withdrawable`. A browser wait records its machine and original decision. When a full list of active tags would overflow the next visible push, the machine rotates through resolved receipts for that recipient, preferring the lowest `web_reports`. This counts accepted handoffs carrying that receipt, which may still arrive late or never reach the browser.
 
 ```sql
 -- Owner: Plan-016 (T2.1)
@@ -147,8 +147,13 @@ CREATE TABLE push_deliveries (
   moment_id     TEXT NOT NULL,
   collapse_id   TEXT NOT NULL,
   withdrawable INTEGER NOT NULL CHECK(withdrawable IN (0, 1)),
+  web_machine   TEXT,
+  web_decision  INTEGER CHECK(web_decision > 0),
+  web_reports   INTEGER NOT NULL DEFAULT 0 CHECK(web_reports >= 0),
   state         TEXT NOT NULL CHECK(state IN ('sent', 'replaced')),
   sent_at       TEXT NOT NULL,
+  CHECK((web_machine IS NULL) = (web_decision IS NULL)),
+  CHECK(web_decision IS NULL OR NOT withdrawable),
   PRIMARY KEY (relay_origin, user_id, device_id, entry_id),
   FOREIGN KEY (relay_origin, user_id, device_id)
     REFERENCES device_notification_settings(relay_origin, user_id, device_id) ON DELETE CASCADE
@@ -156,4 +161,7 @@ CREATE TABLE push_deliveries (
 CREATE INDEX idx_push_deliveries_sent_at ON push_deliveries(sent_at);
 CREATE UNIQUE INDEX idx_push_deliveries_current
   ON push_deliveries(relay_origin, user_id, device_id, collapse_id) WHERE state = 'sent';
+CREATE INDEX idx_push_web_waits
+  ON push_deliveries(relay_origin, user_id, device_id, web_machine, web_reports, sent_at)
+  WHERE web_decision IS NOT NULL;
 ```

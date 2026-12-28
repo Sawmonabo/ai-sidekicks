@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::{AttentionId, AttentionItem};
 use crate::machine::settings::NotificationKind;
 use crate::push::PushCollapseId;
+use crate::wire::integer::SafeInt;
 
 /// The whole projection, as every emission of `attention.subscribe` carries it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -19,6 +20,15 @@ pub struct AttentionProjection {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[garde(dive)]
     pub device_banners: Vec<Vec<DeviceBanner>>,
+    /// Machine attention version of a linked device's whole projection, even if empty.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<0>")]
+    #[garde(skip)]
+    pub device_version: Option<SafeInt<0>>,
     /// Whether a desktop on this machine is handling banners, for the login task.
     #[serde(
         default,
@@ -44,6 +54,8 @@ pub struct AttentionProjection {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct DeviceBanner {
+    /// Machine attention version at the first decision, shared with push delivery.
+    pub decision: SafeInt<1>,
     /// The entry carrying the words and destination.
     pub entry_id: AttentionId,
     /// The same platform tag as a push from this machine.

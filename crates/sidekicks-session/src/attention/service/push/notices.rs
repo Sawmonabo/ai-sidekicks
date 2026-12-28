@@ -10,7 +10,7 @@ use sidekicks_store::database::stored_column::safe_int_column;
 
 use super::{
     AttentionService, AttentionServiceError, Connection, DeviceNotificationSettingsUpdateRequest,
-    DevicePush, ReadLength, UndecidedEntry,
+    DevicePush, ReadLength, UndecidedEntry, receipts,
 };
 use crate::attention::read::read_attention_entry;
 
@@ -23,7 +23,7 @@ impl AttentionService {
         settings: &DeviceNotificationSettingsUpdateRequest,
         entry: &UndecidedEntry,
         kind: NotificationKind,
-        version: u64,
+        version: SafeInt<1>,
     ) -> Result<Option<DevicePush>, AttentionServiceError> {
         let id = entry.id.clone();
         let owner = owner.clone();
@@ -51,7 +51,7 @@ impl AttentionService {
                             owner.account.expected_user_id.text().as_str(),
                             device.as_str(),
                             id.as_str(),
-                            version,
+                            version.get(),
                             !matches!(kind, NotificationKind::Finished | NotificationKind::Failed),
                         ),
                         |row| row.get::<_, bool>(0),
@@ -83,6 +83,11 @@ impl AttentionService {
                         AttentionItem::ProviderBuild(_) => return Ok(None),
                     };
                 let waiting_count = waiting_count(&snapshot, &settings)?;
+                let web = settings
+                    .web_push_keys
+                    .as_ref()
+                    .map(|_| receipts::web_update(&snapshot, &owner, &device, version))
+                    .transpose()?;
                 snapshot.commit()?;
                 if presence.read().devices.iter().any(|connected| {
                     connected.device_id == device
@@ -104,6 +109,7 @@ impl AttentionService {
                         display_name,
                         state_word,
                         kind,
+                        web,
                         waiting_count,
                         at,
                     },

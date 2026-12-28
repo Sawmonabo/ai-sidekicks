@@ -112,8 +112,13 @@ CREATE TABLE push_deliveries (
   moment_id     TEXT NOT NULL,
   collapse_id   TEXT NOT NULL,
   withdrawable INTEGER NOT NULL CHECK(withdrawable IN (0, 1)),
+  web_machine   TEXT,
+  web_decision  INTEGER CHECK(web_decision > 0),
+  web_reports   INTEGER NOT NULL DEFAULT 0 CHECK(web_reports >= 0),
   state         TEXT NOT NULL CHECK(state IN ('sent', 'replaced')),
   sent_at       TEXT NOT NULL,
+  CHECK((web_machine IS NULL) = (web_decision IS NULL)),
+  CHECK(web_decision IS NULL OR NOT withdrawable),
   PRIMARY KEY (relay_origin, user_id, device_id, entry_id),
   FOREIGN KEY (relay_origin, user_id, device_id)
     REFERENCES device_notification_settings(relay_origin, user_id, device_id) ON DELETE CASCADE
@@ -121,6 +126,9 @@ CREATE TABLE push_deliveries (
 CREATE INDEX idx_push_deliveries_sent_at ON push_deliveries(sent_at);
 CREATE UNIQUE INDEX idx_push_deliveries_current
   ON push_deliveries(relay_origin, user_id, device_id, collapse_id) WHERE state = 'sent';
+CREATE INDEX idx_push_web_waits
+  ON push_deliveries(relay_origin, user_id, device_id, web_machine, web_reports, sent_at)
+  WHERE web_decision IS NOT NULL;
 
 -- How far the person has seen each subject, as the session's newest event sequence when they
 -- looked: a session's own row has run_id '', a workflow run's names the run.

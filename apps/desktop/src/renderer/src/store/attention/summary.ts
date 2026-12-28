@@ -17,6 +17,7 @@ export type AttentionFrame =
   | {
       readonly items: AttentionProjection["items"];
       readonly deviceBanners?: AttentionProjection["deviceBanners"];
+      readonly deviceVersion?: AttentionProjection["deviceVersion"];
       readonly isCurrent: () => boolean;
     }
   | { readonly refusal: Refusal; readonly retryStanding: RetryStanding };
@@ -35,6 +36,7 @@ export type AttentionReading =
   | {
       readonly phase: "read";
       readonly summary: AttentionSummary;
+      readonly deviceVersion?: AttentionProjection["deviceVersion"];
       readonly isCurrent: () => boolean;
     };
 
@@ -123,6 +125,7 @@ export const attentionProjections: SharedFeeds<AttentionFrame, AttentionReading>
       ? {
           phase: "read",
           summary: new AttentionSummary(frame.items, frame.deviceBanners),
+          deviceVersion: frame.deviceVersion,
           isCurrent: frame.isCurrent,
         }
       : { phase: "failed", ...frame, lastUnseenCompletions: unseenCompletionsOf(state) },

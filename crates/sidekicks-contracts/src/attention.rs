@@ -17,6 +17,7 @@ use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
+use crate::wire::list::BoundedVec;
 use crate::wire::text::{FreeFormText, NonEmptyText};
 use crate::wire::{Never, literal};
 use crate::workflow::definition::document::WorkflowNodeId;
@@ -49,6 +50,10 @@ ts_constants! {
     pub const PUSH_INFO: &str = "sidekicks.push.v1";
     /// The X-Wing encapsulated key preceding the authenticated ciphertext.
     pub const PUSH_ENCAPSULATED_KEY_BYTES: usize = 1120;
+    /// A complete list of these 32-byte tags fits in the visible Web Push.
+    pub const WEB_PUSH_ACTIVE_WAIT_LIMIT: usize = 32;
+    /// Keep exact receipt pairs within the same envelope when more waits stand.
+    pub const WEB_PUSH_RESOLVED_WAIT_LIMIT: usize = 16;
     /// The longest id an attention entry carries: its own, its moment's, its run's and its source
     /// event's. The daemon mints each of them.
     pub const ATTENTION_ID_MAX_LEN: usize = 256;
@@ -74,6 +79,49 @@ ts_constants! {
 
 /// An id an attention entry carries, minted by the daemon.
 pub type AttentionId = FreeFormText<ATTENTION_ID_MAX_LEN>;
+
+/// One delivered wait that no longer stands. Later decisions can reuse its tag.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResolvedWebWait {
+    /// The tag shared with live delivery.
+    pub collapse_id: PushCollapseId,
+    /// The original decision for this wait on the sending machine.
+    pub decision: SafeInt<1>,
+}
+
+/// Either all standing waits or individual withdrawals. Only a complete list proves absence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum WebPushWaits {
+    /// All tags still waiting on this machine, including those posted while connected.
+    Active {
+        /// Complete set at the machine version in the update.
+        collapse_ids: BoundedVec<PushCollapseId, 0, WEB_PUSH_ACTIVE_WAIT_LIMIT>,
+    },
+    /// When the complete set would overflow, name only confirmed resolved receipts.
+    Resolved {
+        /// Exact waits sent to this device.
+        receipts: BoundedVec<ResolvedWebWait, 0, WEB_PUSH_RESOLVED_WAIT_LIMIT>,
+    },
+}
+
+/// The sending machine's ordering and withdrawal evidence for one web recipient.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WebPushUpdate {
+    /// First decision for this visible notice.
+    pub decision: SafeInt<1>,
+    /// Machine attention version at the read of the badge and resolved receipts.
+    pub version: SafeInt<0>,
+    /// Withdrawal evidence, independent of the optional badge count.
+    pub waits: WebPushWaits,
+}
 
 /// The authenticated JSON inside one sealed push. A device groups its notifications
 /// by machine and replaces the one with the same collapse id.
@@ -118,6 +166,14 @@ pub enum PushNotice {
         state_word: NonEmptyText,
         /// The recipient's notification kind.
         kind: NotificationKind,
+        /// Web Push always displays a notice alongside any withdrawals.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "WebPushUpdate")]
+        web: Option<WebPushUpdate>,
         /// Unresolved actionable items on this machine, if enabled.
         #[serde(
             default,
@@ -666,6 +722,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AttentionWebAddressState>(),
         Definition::read::<AttentionProviderBuild>(),
         Definition::read::<AttentionItem>(),
+        Definition::read::<ResolvedWebWait>(),
+        Definition::read::<WebPushWaits>(),
+        Definition::read::<WebPushUpdate>(),
         Definition::read::<PushNotice>().checked(),
         Definition::read::<BannerDelivery>(),
         Definition::read::<DeviceBanner>(),

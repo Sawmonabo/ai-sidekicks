@@ -1,11 +1,15 @@
 // Module service worker. No fetch interception, response caching, sign-in
 // credentials or channel keys. The worker runs even with every window closed.
-import { notificationRecord } from "#renderer/store/persistence/web-notifications.js";
+import {
+  notificationRecord,
+  ownedBy,
+  withNotifications,
+} from "#renderer/store/persistence/web-notifications.js";
 import {
   closeResolved,
   destination,
   notificationFragment,
-  setCount,
+  recordDelivery,
   show,
 } from "./notifications/display.js";
 import { openNotice } from "./notifications/sealed.js";
@@ -64,19 +68,28 @@ async function receive(event: WorkerEvents["push"]): Promise<void> {
     const linked = await notificationRecord();
     if (!linked || !event.data) throw new Error("Missing push recipient");
     const notice = await openNotice(linked.recipient, event.data.arrayBuffer());
-    // A different tab can revoke the link while the payload is opening.
-    const record = await notificationRecord();
-    if (!record || record.deviceId !== linked.deviceId || !record.counts.has(notice.machineId))
-      throw new Error("Unlinked machine");
-    await show(registration, record.deviceId, notice);
-    // A browser push must always display. Failure of optional cleanup or the
-    // badge API must not cause a second notification.
-    await Promise.allSettled([
-      closeResolved(registration, record, notice.waitingCount === 0 ? notice.machineId : undefined),
-      ...(notice.waitingCount === undefined
-        ? []
-        : [setCount(record, notice.machineId, notice.waitingCount)]),
-    ]);
+    const { machineId, web } = notice;
+    if (!web || web.decision > web.version) throw new Error("Invalid web update");
+    await withNotifications(async () => {
+      // A different tab can revoke the link while the payload is opening.
+      const record = await notificationRecord();
+      if (
+        !ownedBy(record, linked) ||
+        record.recipient.publicKey !== linked.recipient.publicKey ||
+        !record.machines.has(machineId)
+      )
+        throw new Error("Unlinked machine");
+      await show(registration, record, notice, web.decision);
+      // A browser push must always display. Failure of optional cleanup or the
+      // badge API must not cause a second notification.
+      await Promise.allSettled([
+        closeResolved(registration, record, machineId, web),
+        recordDelivery(record, machineId, web.version, notice.waitingCount, {
+          tag: notice.collapseId,
+          web,
+        }),
+      ]);
+    });
   } catch {
     await registration.showNotification("A session changed.", { body: "Open the app to see it." });
   }

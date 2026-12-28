@@ -10,9 +10,12 @@ use sidekicks_contracts::attention::PushNotice;
 use sidekicks_contracts::device::DeviceNotificationSettingsUpdateRequest;
 use sidekicks_contracts::machine::settings::{NotificationKind, RemoteControlOwner};
 use sidekicks_contracts::trust_statement::{DeviceId, TrustStatementHash};
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::text_binding;
-use sidekicks_store::database::stored_column::{StoredJsonFault, closed_word, text_column};
+use sidekicks_store::database::stored_column::{
+    StoredJsonFault, closed_word, safe_int_column, text_column,
+};
 
 use super::{AttentionService, AttentionServiceError, UndecidedEntry, priority};
 use crate::attention::changes::{MACHINE_SCOPE_KEY, scope_version};
@@ -24,8 +27,8 @@ use crate::attention::retention::ENTRY_SEQUENCE;
 pub(in crate::attention) mod notices;
 mod receipts;
 
-/// Scope cursor, batch, recipients, current decision, count and resolved wait.
-pub(super) const STATEMENT_CAPACITY: usize = 6;
+/// Cursor, batch, recipients, current decision, count, active tags and each platform's receipts.
+pub(super) const STATEMENT_CAPACITY: usize = 8;
 
 /// One device's own keys and the approved notification to seal for it. Never logged.
 pub struct DevicePush {
@@ -65,7 +68,7 @@ static BATCH: LazyLock<String> = LazyLock::new(|| {
 });
 
 struct Batch {
-    version: u64,
+    version: SafeInt<1>,
     entries: Vec<UndecidedEntry>,
 }
 
@@ -76,7 +79,7 @@ impl Batch {
         let Some(first) = rows.next()? else {
             return Ok(None);
         };
-        let version = first.get(8)?;
+        let version = safe_int_column(first, 8)?;
         let mut entries = vec![UndecidedEntry::of_row(first)?];
         while let Some(row) = rows.next()? {
             entries.push(UndecidedEntry::of_row(row)?);
@@ -99,7 +102,7 @@ impl Batch {
                 false,
             ) {
                 windows.add(
-                    self.version,
+                    self.version.get(),
                     entry.subject,
                     kind,
                     priority(entry.severity, entry.sequence, &entry.id),
@@ -213,7 +216,7 @@ impl AttentionService {
                 })
                 .await
             {
-                Ok(version) => after = version,
+                Ok(version) => after = version.get(),
                 Err(_) => {
                     tracing::warn!("Couldn't read the starting attention count for push");
                     if changes.changed().await.is_err() {
@@ -255,7 +258,7 @@ impl AttentionService {
             else {
                 break;
             };
-            after = batch.version;
+            after = batch.version.get();
             // Keep only one subscription's keys while dispatching a batch. A new
             // handoff necessarily starts after this version.
             let mut previous = String::new();
@@ -295,7 +298,7 @@ impl AttentionService {
                 previous = device.as_str().to_owned();
                 for (entry, kind) in batch.selected(&settings) {
                     let Some(push) = self
-                        .visible_notice(owner, &device, &settings, entry, kind, after)
+                        .visible_notice(owner, &device, &settings, entry, kind, batch.version)
                         .await?
                     else {
                         continue;

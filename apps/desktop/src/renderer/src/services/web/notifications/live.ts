@@ -8,10 +8,11 @@ import { followProjection } from "#renderer/services/daemon/attention.js";
 import type { AttentionReading } from "#renderer/store/attention/summary.js";
 import type { WebAccount } from "../account.js";
 import { isAppVisible } from "../bridge/presence.js";
-import { closeResolved, setCount, show } from "./display.js";
+import { closeResolved, recordDelivery, show } from "./display.js";
 import {
   notificationRecord,
   ownedBy,
+  withNotifications,
   type NotificationSwitches,
 } from "#renderer/store/persistence/web-notifications.js";
 
@@ -83,7 +84,7 @@ class LiveBanners {
       const previous = this.#previous;
       this.#previous = current;
       try {
-        await this.#update(current, previous);
+        await withNotifications(() => this.#update(current, previous));
       } catch {
         if (this.#active) this.#host.failed();
       }
@@ -95,10 +96,13 @@ class LiveBanners {
     const { account, machineId } = this.#host;
     const stillLive = (): boolean => this.#active && current.isCurrent() && !account.signal.aborted;
     const record = await notificationRecord();
-    if (!stillLive() || !ownedBy(record, account) || !record.counts.has(machineId)) return;
-    const { summary } = current;
-    if (record.counts.get(machineId) !== summary.waiting.length)
-      await setCount(account, machineId, summary.waiting.length).catch(() => this.#host.failed());
+    if (!stillLive() || !ownedBy(record, account)) return;
+    const { summary, deviceVersion } = current;
+    const machine = record.machines.get(machineId);
+    if (!machine || deviceVersion === undefined || deviceVersion < machine.liveVersion) return;
+    await recordDelivery(record, machineId, deviceVersion, summary.waiting.length).catch(() =>
+      this.#host.failed(),
+    );
     const registration = this.#host.registration();
     if (!registration || !stillLive() || Notification.permission !== "granted") return;
     const moments = liveMoments(summary);
@@ -114,21 +118,30 @@ class LiveBanners {
       })) {
         if (isAppVisible() && banner.kind !== "notifyStep") continue;
         const target = attentionTarget(item);
-        await show(registration, account.deviceId, {
-          type: "show",
-          machineId,
-          ...(machineName !== undefined && { machineName }),
-          sessionId: item.sessionId,
-          ...(target.kind === "workflowRun" && { workflowRunId: target.workflowRunId }),
-          momentId: item.momentId,
-          collapseId: banner.collapseId,
-          displayName: item.displayName,
-          stateWord: item.stateWord,
-          kind: banner.kind,
-          at: item.createdAt,
-        });
+        await show(
+          registration,
+          record,
+          {
+            type: "show",
+            machineId,
+            ...(machineName !== undefined && { machineName }),
+            sessionId: item.sessionId,
+            ...(target.kind === "workflowRun" && { workflowRunId: target.workflowRunId }),
+            momentId: item.momentId,
+            collapseId: banner.collapseId,
+            displayName: item.displayName,
+            stateWord: item.stateWord,
+            kind: banner.kind,
+            at: item.createdAt,
+          },
+          banner.decision,
+        );
       }
     }
-    if (stillLive()) await closeResolved(registration, record, machineId, moments);
+    if (stillLive())
+      await closeResolved(registration, record, machineId, {
+        version: deviceVersion,
+        moments,
+      });
   }
 }

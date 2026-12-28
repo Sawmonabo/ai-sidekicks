@@ -40,10 +40,11 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::database::stored_column::{
-    closed_word, optional_text_column, safe_int_column, text_column,
+    closed_word, optional_safe_int_column, optional_text_column, safe_int_column, text_column,
 };
 
 use crate::attention::aggregate::{AttentionContributor, derive_session_aggregate};
+use crate::attention::changes::{MACHINE_SCOPE_KEY, scope_version};
 use crate::attention::gate::allowed_kind;
 use crate::attention::moment::{AttentionMoment, AttentionSubject};
 use crate::attention::provider_build::provider_build_items;
@@ -188,9 +189,12 @@ pub fn read_attention_projection(
         request.session_id.as_ref(),
         request.run_id.as_ref(),
     )?;
-    let device_banners = match machine {
-        Some(machine) => device_banners(&entries, machine)?,
-        None => Vec::new(),
+    let (device_banners, device_version) = match machine {
+        Some(machine) => (
+            device_banners(&entries, machine)?,
+            Some(scope_version(&snapshot, MACHINE_SCOPE_KEY)?),
+        ),
+        None => (Vec::new(), None),
     };
     let mut items = Vec::new();
     if let Some((session_id, name)) = &session_name
@@ -216,6 +220,7 @@ pub fn read_attention_projection(
     Ok(AttentionProjection {
         items,
         device_banners,
+        device_version,
         has_banner_poster: None,
         banner_delivery: None,
     })
@@ -296,7 +301,7 @@ struct StoredEntry {
     web_address_attempt_count: Option<SafeInt<0>>,
     is_seen: bool,
     session_name: SessionName,
-    push_version: Option<u64>,
+    push_version: Option<SafeInt<1>>,
     sequence: i64,
     is_muted: bool,
 }
@@ -329,7 +334,7 @@ impl StoredEntry {
             },
             is_seen: row.get(15)?,
             session_name: SessionName::of_row(row, 16)?,
-            push_version: row.get(18)?,
+            push_version: optional_safe_int_column(row, 18)?,
             sequence: row.get(19)?,
             is_muted: row.get(20)?,
         })
@@ -390,11 +395,12 @@ fn device_banners(
             AttentionSubject::WorkflowRun,
         );
         windows.add(
-            version,
+            version.get(),
             subject,
             kind,
             priority(entry.severity, Some(entry.sequence), entry.id.as_str()),
             DeviceBanner {
+                decision: version,
                 entry_id: entry.id.clone(),
                 collapse_id: collapse_id(machine.as_str(), &entry.moment_id),
                 kind,

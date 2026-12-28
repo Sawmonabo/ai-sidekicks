@@ -27,7 +27,11 @@ interface AttentionProjection {
   // candidate when the decision is new. A fresh subscription is a baseline.
   // The machine applies mute and quiet rules, each Notify step stands alone.
   // collapseId is the same tag as the corresponding sealed push.
+  // deviceVersion is the machine attention version of this entire read,
+  // even when there are no banners. Each decision retains its own version.
+  deviceVersion?: number;
   deviceBanners?: {
+    decision: number;
     entryId: string;
     collapseId: string;
     kind: "waitingOnYou" | "finished" | "failed" | "notifyStep";
@@ -276,6 +280,7 @@ A linked device hands its switches and public push key to each machine with `dev
 The encrypted body contains one UTF-8 JSON `PushNotice` from `attention.rs`.
 
 - `show` carries `type`, `machineId`, `sessionId`, `momentId`, `collapseId`, `displayName`, `stateWord`, `kind` and `at`. A workflow adds `workflowRunId`. With multiple machines the notice includes `machineName`. The kind is `waitingOnYou`, `finished`, `failed` or `notifyStep`. Only the Notify step supplies its own message. If the provider envelope would overflow, the machine shortens display text with an ellipsis. The session retains the full text.
+- A browser's `show` includes `web.decision` for the visible notification and `web.version` for the machine snapshot that supplies its badge and withdrawals. `web.waits` with type `active` lists all active `collapseIds` up to 32 distinct tags. The browser closes a wait missing from this list only on this machine and through this version. With more tags, type `resolved` lists up to 16 `receipts`, each the exact `collapseId` and `decision` of a resolved wait previously pushed to this device. An omitted tag in this form has no meaning. The browser preserves later decisions and replacements. Web Push always includes a visible alert.
 - `withdraw` carries `type`, `machineId`, `momentId` and `collapseId`. Only an iPhone that received an alert for the resolved wait can receive this background update. The machine consumes its receipt before attempting the withdrawal. A replacement leaves nothing to withdraw. A web client closes resolved notices on a visible push or when the app opens.
 - Both forms include `waitingCount` only when the device requests the badge. The device replaces that machine's contribution before summing the counts. Use `collapseId` as the notification tag. It remains stable through changes of state and name.
 

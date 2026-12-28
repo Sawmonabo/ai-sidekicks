@@ -35,8 +35,8 @@ const feeds = new BridgeFeeds<AttentionFeed, MachineSource>((bridge) =>
     ATTENTION_STREAM,
     attentionProjections,
     (payload, isCurrent) => {
-      const { items, deviceBanners } = payload as AttentionProjection;
-      return { items, deviceBanners, isCurrent };
+      const { items, deviceBanners, deviceVersion } = payload as AttentionProjection;
+      return { items, deviceBanners, deviceVersion, isCurrent };
     },
     (refusal, retryStanding) => ({ refusal, retryStanding }),
   ),

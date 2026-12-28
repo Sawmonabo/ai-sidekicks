@@ -1,3 +1,4 @@
+import { WEB_PUSH_ACTIVE_WAIT_LIMIT, type WebPushUpdate } from "@ai-sidekicks/contracts/attention";
 import { validateMachineId, type MachineId } from "@ai-sidekicks/contracts/machine/id";
 import { validateSessionId, type SessionId } from "@ai-sidekicks/contracts/session/id";
 import { validateDeviceId, type DeviceId } from "@ai-sidekicks/contracts/trust-statement";
@@ -6,7 +7,7 @@ import { isWireRecord } from "#renderer/lib/wire/record.js";
 import {
   notificationRecord,
   ownedBy,
-  type NotificationOwner,
+  type MachineNotifications,
   type NotificationRecord,
 } from "#renderer/store/persistence/web-notifications.js";
 import { decoded, urlText, utf8 } from "../encoding.js";
@@ -68,8 +69,9 @@ export function takeNotification(): Destination | undefined {
  * the shared replacement tag and the identifiers required to open or close it. */
 export async function show(
   registration: ServiceWorkerRegistration,
-  deviceId: DeviceId,
+  record: NotificationRecord,
   notice: VisibleNotice,
+  decision: number,
 ): Promise<void> {
   const {
     sessionId,
@@ -84,24 +86,60 @@ export async function show(
   } = notice;
   const target: Destination = {
     type: "openNotification",
-    deviceId,
+    deviceId: record.deviceId,
     sessionId,
     machineId,
     ...(workflowRunId !== undefined && { workflowRunId }),
   };
+  const machine = record.machines.get(machineId);
+  if (!machine) throw new Error("Unlinked machine");
+  const current = (await registration.getNotifications?.({ tag: collapseId }))?.find(
+    (notification) => {
+      const owner = destination(notification.data);
+      return (
+        notification.tag === collapseId &&
+        owner?.deviceId === record.deviceId &&
+        owner.machineId === machineId
+      );
+    },
+  );
+  const data: unknown = current?.data;
+  const shown = isWireRecord(data) ? data["decision"] : undefined;
+  const stale =
+    (typeof shown === "number" && shown >= decision) ||
+    (machine.decisions.get(collapseId) ?? 0) >= decision ||
+    (notice.web && kind !== "notifyStep" && machine.liveVersion >= decision) ||
+    (kind === "waitingOnYou" &&
+      machine.active &&
+      machine.active.version >= decision &&
+      !machine.active.tags.includes(collapseId));
+  if (stale) {
+    if (!notice.web) return;
+    // A push must display even when its alert is obsolete. Refresh the newer
+    // notice in place, or open the same session without claiming it still waits.
+    if (current && typeof shown === "number" && shown >= decision) {
+      await registration.showNotification(current.title, { tag: collapseId, data });
+    } else {
+      await registration.showNotification("A session changed.", {
+        ...(typeof registration.getNotifications === "function" && !current && { tag: collapseId }),
+        data: { ...target, momentId, decision },
+      });
+    }
+    return;
+  }
   await registration.showNotification(
     [displayName, stateWord, machineName].filter(Boolean).join(" · "),
-    { tag: collapseId, data: { ...target, momentId, kind } },
+    { tag: collapseId, data: { ...target, momentId, kind, decision } },
   );
 }
 
-/** A visible push can establish that no waits remain on one machine. A live
- * projection can also identify the individual moments and their replacements. */
+/** Only a full read proves absence. Partial push evidence retires the
+ * identified wait alone, never a later use of its tag. */
 export async function closeResolved(
   registration: ServiceWorkerRegistration,
   record: NotificationRecord,
   machine?: MachineId,
-  moments?: ReadonlyMap<string, boolean>,
+  update?: Reconciliation,
 ): Promise<void> {
   if (typeof registration.getNotifications !== "function") return;
   const notifications = await registration.getNotifications();
@@ -109,39 +147,89 @@ export async function closeResolved(
     const data: unknown = notification.data;
     const target = destination(data);
     if (!target || !isWireRecord(data)) continue;
-    if (target.deviceId !== record.deviceId || !record.counts.has(target.machineId)) {
+    // Only a page reconciling the whole link can remove another device's or
+    // machine's old notifications. A delivery concerns its own target alone.
+    if (update && (target.deviceId !== record.deviceId || machine !== target.machineId)) continue;
+    if (target.deviceId !== record.deviceId || !record.machines.has(target.machineId)) {
       notification.close();
       continue;
     }
-    if (machine !== target.machineId || data["kind"] === "notifyStep") continue;
+    if (!update || data["kind"] === "notifyStep") continue;
+    const decision = data["decision"];
+    if (typeof decision !== "number" || decision > update.version) continue;
     const waiting = data["kind"] === "waitingOnYou";
     const moment = data["momentId"];
-    if (
-      moments === undefined
-        ? waiting
-        : typeof moment === "string" && moments.get(moment) !== waiting
-    )
-      notification.close();
+    if ("moments" in update) {
+      if (typeof moment === "string" && update.moments.get(moment) !== waiting)
+        notification.close();
+    } else if (waiting) {
+      const { waits } = update;
+      const resolved =
+        waits.type === "active"
+          ? !waits.collapseIds.some((tag) => tag === notification.tag)
+          : waits.receipts.some(
+              (wait) => wait.collapseId === notification.tag && wait.decision === decision,
+            );
+      if (resolved) notification.close();
+    }
   }
 }
 
-export async function setCount(
-  owner: NotificationOwner,
-  machine: MachineId,
-  count: number,
+/** Persist only order and badge metadata for the still-linked recipient. */
+export async function recordDelivery(
+  owner: NotificationRecord,
+  machineId: MachineId,
+  version: number,
+  count: number | undefined,
+  push?: { tag: string; web: WebPushUpdate },
 ): Promise<void> {
   const record = await notificationRecord((record) => {
-    if (ownedBy(record, owner) && record.counts.has(machine)) record.counts.set(machine, count);
+    if (!ownedBy(record, owner) || record.recipient.publicKey !== owner.recipient.publicKey)
+      return record;
+    const machine = record.machines.get(machineId);
+    if (!machine) return record;
+    if (version >= machine.countVersion) {
+      if (count !== undefined) machine.count = count;
+      machine.countVersion = version;
+    }
+    if (push) {
+      const { decision, waits } = push.web;
+      remember(machine, push.tag, decision);
+      if (waits.type === "active") {
+        if (!machine.active || version > machine.active.version)
+          machine.active = { version, tags: waits.collapseIds };
+      } else {
+        for (const wait of waits.receipts) remember(machine, wait.collapseId, wait.decision);
+      }
+    } else {
+      machine.liveVersion = Math.max(version, machine.liveVersion);
+    }
     return record;
   });
-  if (ownedBy(record, owner)) await badge(record);
+  if (ownedBy(record, owner) && count !== undefined) await badge(record);
 }
 
 export async function badge(record?: NotificationRecord): Promise<void> {
   if (typeof navigator.setAppBadge !== "function" || typeof navigator.clearAppBadge !== "function")
     return;
   let count = 0;
-  if (record?.settings.appIconCount) for (const waiting of record.counts.values()) count += waiting;
+  if (record?.settings.appIconCount)
+    for (const machine of record.machines.values()) count += machine.count;
   if (count > 0) await navigator.setAppBadge(count);
   else await navigator.clearAppBadge();
+}
+
+type Reconciliation = { version: number; moments: ReadonlyMap<string, boolean> } | WebPushUpdate;
+
+// Remember recent decisions even if their OS banners were dismissed. Standing
+// notifications carry their own decision beyond this bounded window.
+function remember(machine: MachineNotifications, tag: string, decision: number): void {
+  const recent = machine.decisions;
+  if ((recent.get(tag) ?? 0) >= decision) return;
+  recent.delete(tag);
+  recent.set(tag, decision);
+  if (recent.size > WEB_PUSH_ACTIVE_WAIT_LIMIT) {
+    const first = recent.keys().next();
+    if (!first.done) recent.delete(first.value);
+  }
 }

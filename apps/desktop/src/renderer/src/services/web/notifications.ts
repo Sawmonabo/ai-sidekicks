@@ -14,6 +14,7 @@ import { isWireRecord } from "#renderer/lib/wire/record.js";
 import {
   notificationRecord,
   ownedBy,
+  withNotifications,
   type NotificationSwitches,
 } from "#renderer/store/persistence/web-notifications.js";
 import type { AttentionReading } from "#renderer/store/attention/summary.js";
@@ -233,10 +234,16 @@ export class WebNotifications {
     const { appIconCount, notifyOutsideApp, kinds } = settings;
     // A denied or unavailable push service must not block the bell's listener,
     // live delivery, badge updates or turning a machine's last copy off.
-    const [worker, icon] = await Promise.allSettled([this.#subscription.register(), badge(record)]);
+    const [worker, icon] = await Promise.allSettled([
+      this.#subscription.register(),
+      withNotifications(async () => {
+        const current = await notificationRecord();
+        if (ownedBy(current, account)) await badge(current);
+      }),
+    ]);
     signal.throwIfAborted();
     for (const [machine, observer] of this.#machines)
-      if (record.counts.has(machine.machineId)) observer.ready();
+      if (record.machines.has(machine.machineId)) observer.ready();
     const registration = this.#subscription.registration;
     let failed = worker.status === "rejected" || icon.status === "rejected";
     let keys: WebPushKeys | undefined;
@@ -266,7 +273,11 @@ export class WebNotifications {
       }),
     );
     signal.throwIfAborted();
-    if (registration && permission() === "granted") await closeResolved(registration, record);
+    if (registration && permission() === "granted")
+      await withNotifications(async () => {
+        const current = await notificationRecord();
+        if (ownedBy(current, account)) await closeResolved(registration, current);
+      });
     if (failed || results.some((result) => result.status === "rejected")) {
       this.#failed();
       return;
