@@ -95,8 +95,8 @@ impl DaemonInstance {
         let mut start = ScheduledStart::default();
         if let Some(version) = desktop_version {
             match ReleaseVersion::new(version) {
-                Ok(release) => start = ScheduledStart::for_desktop(release),
-                Err(error) => instance = Err(error.to_string()),
+                Some(release) => start = ScheduledStart::for_desktop(release),
+                None => instance = Err("The desktop release version is invalid.".to_owned()),
             }
         }
         Self {
@@ -487,10 +487,10 @@ impl DaemonInstance {
         instance: &Result<Instance, String>,
         presents_token: bool,
     ) -> Result<DaemonEndpoint, Value> {
-        instance
+        let instance = instance
             .as_ref()
-            .map_err(|reason| io::Error::other(reason.clone()))
-            .and_then(DaemonEndpoint::for_instance)
+            .map_err(|reason| wire_value(&JsonRpcError::internal(reason.clone())))?;
+        DaemonEndpoint::for_instance(instance)
             .map(|endpoint| endpoint.presenting_token(presents_token))
             .map_err(|error| {
                 wire_value(&JsonRpcError::internal(format!(
