@@ -55,7 +55,7 @@ impl ProviderPlugins for ClaudeDriver {
         vec![
             home.join(CLAUDE_USER_SETTINGS_FILE),
             home.join("plugins/known_marketplaces.json"),
-            home.join("plugins/installed_plugins.json"),
+            home.join(accounts::INSTALLED),
         ]
     }
 
@@ -63,7 +63,7 @@ impl ProviderPlugins for ClaudeDriver {
         &self,
         guest: Option<Arc<GuestHome>>,
     ) -> BoxFuture<'_, Result<Option<u64>, DriverError>> {
-        async move { accounts::revision(&self.plugin_home(guest.as_deref())).await }.boxed()
+        async move { accounts::revision(&self.sources, guest.as_deref(), None).await }.boxed()
     }
 
     fn catalog(&self, _force_refetch: bool) -> BoxFuture<'_, Result<PluginListing, DriverError>> {

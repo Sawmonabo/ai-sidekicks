@@ -11,15 +11,20 @@ use sidekicks_contracts::plugin::{PluginOptionValues, PluginToken};
 use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::plugin::inventory::metadata;
-use sidekicks_provider::driver::plugin::token;
+use sidekicks_provider::driver::plugin::{plugin_failure, token};
+use sidekicks_provider::installation::UpdateSource;
 use sidekicks_provider::wsl::GuestHome;
+use sidekicks_std::file::bounded_read::read_within_ceiling;
 
-use super::command::{Commands, argument};
+use super::command::{Commands, argument, guest_plugin_folder};
 use crate::lifecycle::{ClaudeDriver, internal};
+use crate::session::distribution::Request;
+use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::rules::CLAUDE_USER_SETTINGS_FILE;
 use crate::session::settings_file::{read_claude_settings_file, read_claude_settings_json};
 
-const INSTALLED: &str = "plugins/installed_plugins.json";
+/// Claude Code's install record relative to the configuration folder.
+pub(super) const INSTALLED: &str = "plugins/installed_plugins.json";
 
 /// Carries the terminal revision in the copy of a git marketplace declaration. A plugin with
 /// its own remote source has a different commit, which cannot pin its marketplace.
@@ -55,7 +60,12 @@ pub(crate) fn pin(settings: &Path, bytes: Vec<u8>) -> io::Result<Vec<u8>> {
         let Some(folder) = registered[name.as_str()]["installLocation"].as_str() else {
             continue;
         };
-        let manifest = metadata(Path::new(folder), ".claude-plugin/marketplace.json");
+        let folder = Path::new(folder);
+        // Keep the declared ref when finding a pin would wake another distribution.
+        if UpdateSource::require_native_path(folder).is_err() {
+            continue;
+        }
+        let manifest = metadata(folder, ".claude-plugin/marketplace.json");
         let revision = manifest["plugins"]
             .as_array()
             .into_iter()
@@ -90,8 +100,34 @@ async fn records(folder: &Path) -> Result<Value, DriverError> {
     Ok(value)
 }
 
+/// Watches and confirmations must read the same terminal on its own disk.
+pub(super) async fn revision(
+    sources: &ClaudeSpawnSources,
+    guest: Option<&GuestHome>,
+    expected_native: Option<&Path>,
+) -> Result<Option<u64>, DriverError> {
+    if let Some(guest) = guest {
+        return Request::PluginRevision(guest_plugin_folder(guest))
+            .send(&sources.spawner, guest)
+            .await;
+    }
+    let home = sources.plugin_folder();
+    if expected_native.is_some_and(|selected| selected != home.as_path()) {
+        return Err(plugin_failure(
+            "The Claude Code folder changed. Refresh the catalog.",
+        ));
+    }
+    local_revision(&home).await
+}
+
 /// Ignore settings unrelated to plugins and timestamps added by a background marketplace read.
-pub(super) async fn revision(home: &Path) -> Result<Option<u64>, DriverError> {
+/// A path outside the native installation or a failed read leaves the prior revision intact.
+pub(crate) async fn local_revision(home: &Path) -> Result<Option<u64>, DriverError> {
+    for file in [INSTALLED, CLAUDE_USER_SETTINGS_FILE] {
+        read_within_ceiling(&home.join(file), UpdateSource::require_native_path)
+            .await
+            .map_err(internal)?;
+    }
     let installed = records(home).await?;
     let settings = read_claude_settings_file(&home.join(CLAUDE_USER_SETTINGS_FILE))
         .await

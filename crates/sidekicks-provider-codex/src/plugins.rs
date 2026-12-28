@@ -13,19 +13,17 @@ use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::plugin::{
     PluginAppListRequest, PluginAppListResponse, PluginCarriedItems, PluginInstallRequest,
     PluginOptionValues, PluginOptionsResponse, PluginReadResponse, PluginRef, PluginSection,
-    PluginSource, PluginSummary, PluginToken,
+    PluginSummary, PluginToken,
 };
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::account::credential_home::home_path;
 use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::plugin::inventory::{
-    child, empty_items, hook, item, metadata, read_files,
-};
+use sidekicks_provider::driver::plugin::inventory::{hook, item};
 use sidekicks_provider::driver::plugin::{
     InstalledPlugins, PluginInventory, PluginListing, PluginTarget, ProviderPlugins,
-    plugin_failure, plugin_revision, plugin_source, require_revision, token,
+    plugin_failure, plugin_revision, require_revision, token,
 };
 use sidekicks_provider::driver::session_pack::MARKETPLACE_PREFIX;
 use sidekicks_provider::wsl::GuestHome;
@@ -43,12 +41,13 @@ use crate::transport::connection::{CodexAppServerConnection, CodexRequests};
 pub(crate) mod accounts;
 pub(crate) mod apps;
 mod catalog;
+pub(crate) mod files;
 mod terminal;
 use terminal::Terminal;
 pub(crate) mod installation;
 
 pub(crate) use catalog::PluginCatalog;
-use installation::{Installation, Package};
+use installation::Installation;
 
 /// The marketplace metadata Codex writes after a successful upgrade.
 const MARKETPLACES: &str = ".tmp/marketplaces";
@@ -249,46 +248,6 @@ impl Selection {
             has_options: false,
             load_error: None,
         })
-    }
-
-    fn source(&self, home: &Path) -> Result<PluginSource, DriverError> {
-        if self.plugin.source["type"] == "git" {
-            return plugin_source(
-                &self.marketplace.name,
-                self.plugin.source["url"].as_str(),
-                self.plugin.source["sha"].as_str(),
-            );
-        }
-        let record = child(&home.join(MARKETPLACES), &self.marketplace.name)
-            .map_or_default(|folder| metadata(&folder, INSTALL_RECORD));
-        plugin_source(
-            &self.marketplace.name,
-            record["source"].as_str(),
-            record["revision"].as_str(),
-        )
-    }
-
-    fn installation(&self) -> Option<Installation> {
-        if self.marketplace.path.is_none() != self.plugin.remote_plugin_id.is_some()
-            || self.plugin.id != format!("{}@{}", self.plugin.name, self.marketplace.name)
-        {
-            return None;
-        }
-        Installation::new(
-            &self.marketplace.name,
-            &self.plugin.name,
-            self.plugin.local_version.as_deref(),
-            self.plugin.remote_plugin_id.as_deref(),
-        )
-    }
-
-    fn installed_package(&self, home: &Path) -> Result<Option<Package>, DriverError> {
-        let Some(package) = self.installation() else {
-            return Ok(None);
-        };
-        package
-            .resolve(home)
-            .map_err(|error| DriverError::Internal(Box::new(error)))
     }
 }
 
@@ -580,60 +539,18 @@ impl ProviderPlugins for CodexDriver {
             let browsing = matches!(inventory, PluginInventory::Browser(_));
             let guest = inventory.guest();
             let read_roots = !browsing || guest.is_none();
-            let home = self.plugin_home(guest.map(AsRef::as_ref));
             let mut terminal =
                 Terminal::open(self, guest.cloned(), PersonalFolderRead::Config, browsing).await?;
             let listing = terminal.installed().await?;
             terminal.verify().await?;
             if browsing {
                 self.plugin_catalog
-                    .hold(terminal.held)
+                    .hold(Arc::clone(&terminal.held))
                     .installed(&listing, &terminal.target);
             }
-            let target = terminal.target;
-            tokio::task::spawn_blocking(move || {
-                let mut result = InstalledPlugins {
-                    target,
-                    plugins: Vec::new(),
-                    roots: Vec::new(),
-                };
-                for entry in listing.selections().filter(|entry| entry.plugin.installed) {
-                    let mut summary = entry.summary(&result.target)?;
-                    if entry.plugin.enabled {
-                        match entry.installed_package(&home) {
-                            Ok(Some(package)) => {
-                                if read_roots {
-                                    result.roots.push(read_files(
-                                        &summary,
-                                        &package.folder,
-                                        &package.manifest,
-                                        &mut empty_items(),
-                                    ));
-                                }
-                            }
-                            Ok(None) => {
-                                summary.load_error = NonEmptyText::new(
-                                    "Codex couldn't find this plugin's files.".to_owned(),
-                                );
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    plugin = %entry.plugin.id,
-                                    error = &error as &(dyn std::error::Error + 'static),
-                                    "Could not read an installed plugin"
-                                );
-                                summary.load_error = NonEmptyText::new(
-                                    "Couldn't read this plugin's files.".to_owned(),
-                                );
-                            }
-                        }
-                    }
-                    result.plugins.push(summary);
-                }
-                Ok(result)
-            })
-            .await
-            .map_err(|error| DriverError::Internal(Box::new(error)))?
+            listing
+                .installed(terminal.held.service(), terminal.target, read_roots)
+                .await
         }
         .boxed()
     }
@@ -642,32 +559,19 @@ impl ProviderPlugins for CodexDriver {
         async move {
             let (held, address, detail, target) =
                 self.plugin_detail(&plugin.id, &plugin.revision).await?;
-            let home = held.service().home().codex_home.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut items = detail.items();
-                let selection = Selection {
-                    marketplace: address.marketplace,
-                    plugin: detail.summary,
-                };
-                if let Some(package) = selection.installed_package(&home)? {
-                    let mut files = empty_items();
-                    read_files(
-                        &selection.summary(&target)?,
-                        &package.folder,
-                        &package.manifest,
-                        &mut files,
-                    );
-                    items.agents = files.agents;
-                }
-                Ok(PluginReadResponse {
-                    items,
-                    source: selection.source(&home)?,
-                    options: Vec::new(),
-                    has_apps: !detail.apps.is_empty(),
-                })
+            let mut items = detail.items();
+            let selection = Selection {
+                marketplace: address.marketplace,
+                plugin: detail.summary,
+            };
+            let (source, agents) = selection.read_details(held.service(), &target).await?;
+            items.agents = agents;
+            Ok(PluginReadResponse {
+                items,
+                source,
+                options: Vec::new(),
+                has_apps: !detail.apps.is_empty(),
             })
-            .await
-            .map_err(|error| DriverError::Internal(Box::new(error)))?
         }
         .boxed()
     }

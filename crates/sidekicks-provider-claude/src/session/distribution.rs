@@ -36,6 +36,7 @@ use crate::live_sessions::names_socket;
 use crate::mcp::config::publication::ConfigRequest;
 use crate::mcp::config::trust::ProjectChange;
 use crate::mcp::config::{ConfigProfile, check_person_paths};
+use crate::plugins::{accounts, inventory};
 use crate::spawn::environment::{
     claude_config_folder, claude_profile_places, compose_claude_scratch_folder,
 };
@@ -99,6 +100,15 @@ pub(crate) enum Request {
         /// The scratch root used by the command's environment.
         root: PathBuf,
     },
+    /// Fingerprint the terminal's plugin settings without relaying any stored answers.
+    PluginRevision(PathBuf),
+    /// Read manifests and components reported by the selected terminal.
+    PluginFiles {
+        /// The configuration folder from the login that ran the list.
+        config: PathBuf,
+        /// Component locations and names, with server values omitted.
+        entries: Vec<inventory::FileSelection>,
+    },
     /// Resolve the project and worktree that supply settings.
     Repository(PathBuf),
     /// Compare a send target with the daemon's inbox, following local folder links.
@@ -160,6 +170,8 @@ impl Request {
                 | Self::Mcp(_)
                 | Self::HandOver { .. }
                 | Self::PluginScratch { .. }
+                | Self::PluginRevision(_)
+                | Self::PluginFiles { .. }
                 | Self::HasManagedMcpFile
                 | Self::ControlFolder
                 | Self::PrepareControlRead
@@ -190,13 +202,31 @@ impl Request {
         let folders = guest_folders(spawner)?;
         let data = &folders.data;
         let scratch = provider_scratch_folder(data);
+        if let Self::PluginScratch { config, .. }
+        | Self::PluginRevision(config)
+        | Self::PluginFiles { config, .. } = &self
+        {
+            let login = guest_environment(spawner)?.snapshot();
+            let current = claude_profile_places(&login, PathRules::Posix, &folders.login);
+            if current.config_folder.as_os_str() != config.as_os_str() {
+                return Err(io::Error::other(
+                    "The distribution's Claude folders changed.",
+                ));
+            }
+        }
         match self {
+            Self::PluginRevision(config) => {
+                let revision = accounts::local_revision(&config).await.map_err(described)?;
+                Ok(serde_json::to_value(revision)?)
+            }
+            Self::PluginFiles { config, entries } => {
+                let files = inventory::read_local(config, entries)
+                    .await
+                    .map_err(described)?;
+                Ok(serde_json::to_value(files)?)
+            }
             Self::PluginScratch { config, root } => {
-                let login = guest_environment(spawner)?.snapshot();
-                let current = claude_profile_places(&login, PathRules::Posix, &folders.login);
-                if root.as_os_str() != scratch.as_os_str()
-                    || current.config_folder.as_os_str() != config.as_os_str()
-                {
+                if root.as_os_str() != scratch.as_os_str() {
                     return Err(io::Error::other(
                         "The distribution's Claude folders changed.",
                     ));

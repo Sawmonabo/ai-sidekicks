@@ -47,10 +47,11 @@ use crate::lifecycle::{CodexDriver, internal};
 use crate::mcp::config::distribution::{ProjectReply, ProjectRequest};
 use crate::plugins::accounts;
 use crate::plugins::accounts::files::FileHomes;
+use crate::plugins::files::{PluginFiles, PluginReading};
 use crate::privacy::LaunchSettings;
 use crate::service::home::{CodexHomeKind, CodexServiceKind, PersonalHome};
 use crate::service::registry::personal_folder::read::{
-    FolderReading, ReadFolderAction, check_guest_personal_folder,
+    CODEX_ABSENT_FOLDER_READ_FOLDER, FolderReading, ReadFolderAction, check_guest_personal_folder,
 };
 use crate::service::registry::{CodexHomeResolver, personal_folder, switching_home};
 use crate::service::supervisor::{CodexService, CodexServiceDependencies};
@@ -89,6 +90,11 @@ enum Request {
     AgentRoles(RoleHome, PathBuf, PathBuf),
     PersonalSkills(PathBuf),
     PluginRevision(PathBuf),
+    PluginFiles {
+        selected: PathBuf,
+        stand_in: bool,
+        files: PluginFiles,
+    },
     Folder(ReadFolderAction),
     Mcp(ProjectRequest),
     List(Files),
@@ -334,6 +340,27 @@ impl ProjectRequest {
     }
 }
 
+impl PluginFiles {
+    /// Use the terminal service's own disk, even when borrowing a service that can boot WSL.
+    /// Fail on a changed selection or disconnected distribution.
+    pub(crate) async fn read(self, service: &CodexService) -> Result<PluginReading, DriverError> {
+        let services = service.dependencies();
+        let home = &service.home().codex_home;
+        let Some(guest) = &services.guest else {
+            return self.on_disk(home).await.map_err(internal);
+        };
+        let personal = service.launch_personal_home();
+        let request = Request::PluginFiles {
+            selected: selected_folder(guest, &personal)?,
+            stand_in: *home != personal,
+            files: self,
+        };
+        running_guest(services, guest, request)
+            .await
+            .map_err(DriverError::from)
+    }
+}
+
 impl ReadFolderAction {
     /// Inspect or maintain the service's temporary home through the selected distribution.
     /// Cleanup never wakes it. A later preparation removes anything left after a disconnect.
@@ -361,6 +388,11 @@ impl ReadFolderAction {
                 detail: "The distribution's Codex folder cannot be addressed.".to_owned(),
                 cause: None,
             });
+        }
+        // Selection always follows a folder lookup. A borrowed service may have
+        // permission to boot this distribution, but a recheck never does.
+        if matches!(self, Self::Selection(_)) {
+            return running_guest(services, guest, Request::Folder(self)).await;
         }
         let retire = matches!(self, Self::Retire);
         let request = Request::Folder(self);
@@ -723,6 +755,32 @@ pub fn serve_rule_files(
                 .await?;
                 verify()?;
                 Ok(Ok(serde_json::to_value(roles)?))
+            }
+            Request::PluginFiles {
+                selected,
+                stand_in,
+                files,
+            } => {
+                let folders = guest_folders(&services.spawner)?;
+                let current = guest_personal_home(&services.spawner)?;
+                let present = ReadFolderAction::Present(selected.clone())
+                    .on_disk(&folders.data, Some((current.personal, current.is_default)))
+                    .await?;
+                if present.is_none() != stand_in {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let home = if stand_in {
+                    folders.data.join(CODEX_ABSENT_FOLDER_READ_FOLDER)
+                } else {
+                    selected.clone()
+                };
+                let reply = files.on_disk(&home).await?;
+                folders.verify()?;
+                check_guest_personal_folder(
+                    &selected,
+                    &guest_personal_home(&services.spawner)?.personal,
+                )?;
+                Ok(Ok(serde_json::to_value(reply)?))
             }
             Request::PluginRevision(selected) => {
                 let personal = guest_personal_home(&services.spawner)?.personal;

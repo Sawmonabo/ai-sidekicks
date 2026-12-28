@@ -3,14 +3,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sidekicks_contracts::plugin::{
-    PluginMarketplace, PluginOption, PluginOptionsResponse, PluginReadResponse, PluginSource,
-    PluginSummary, PluginToken,
+    PLUGIN_CATALOG_PAGE_LIMIT_MAX, PluginCarriedItems, PluginMarketplace, PluginOption,
+    PluginOptionsResponse, PluginReadResponse, PluginSource, PluginSummary, PluginToken,
 };
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::driver::contract::error::{DriverError, read_provider_words};
@@ -22,9 +24,10 @@ use sidekicks_provider::driver::plugin::{
     PluginRoot, PluginTarget, plugin_failure, plugin_revision, plugin_source, require_revision,
     token,
 };
+use sidekicks_provider::installation::UpdateSource;
 use sidekicks_provider::wsl::GuestHome;
-use std::sync::Arc;
 
+use super::accounts::INSTALLED;
 use super::command::{Commands, argument};
 use crate::DESCRIPTOR;
 use crate::lifecycle::internal;
@@ -107,6 +110,31 @@ struct Options {
     configured: BTreeSet<String>,
 }
 
+/// The CLI's projected row and the paths to resolve on the same disk as that CLI.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct FileSelection {
+    summary: PluginSummary,
+    location: Option<Location>,
+    needs_servers: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Location {
+    folder: PathBuf,
+    marketplace_child: Option<String>,
+}
+
+/// Evidence for the host's final revision, with no raw manifests or stored option values.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct FileReading {
+    manifest: [u8; 32],
+    description: Option<String>,
+    commit: Option<String>,
+    options: Vec<PluginOption>,
+    items: PluginCarriedItems,
+    root: Option<PluginRoot>,
+}
+
 /// The summary of a plugin and its contents from the same installation.
 pub(super) struct Row {
     pub(super) summary: PluginSummary,
@@ -180,11 +208,9 @@ fn read_source(
     entry: &Entry,
     marketplace: Option<&Marketplace>,
     name: &str,
-    registry: &Value,
+    installed_commit: Option<&str>,
 ) -> Result<PluginSource, DriverError> {
-    let commit = entry.source["sha"]
-        .as_str()
-        .or_else(|| registry["plugins"][&entry.id][0]["gitCommitSha"].as_str());
+    let commit = entry.source["sha"].as_str().or(installed_commit);
     let repository = entry.source["repo"]
         .as_str()
         .or_else(|| entry.source["url"].as_str())
@@ -230,30 +256,31 @@ fn read_hooks(folder: &Path, manifest: &Value) -> Vec<sidekicks_contracts::plugi
     items
 }
 
-fn read_entry(
+fn select_files(
     terminal: &PluginToken,
-    entry: Entry,
+    entry: &Entry,
     markets: &[Marketplace],
-    registry: &Value,
-) -> Result<Row, DriverError> {
+) -> Result<FileSelection, DriverError> {
     let (name, market) = entry
         .id
         .rsplit_once('@')
         .ok_or_else(|| plugin_failure("Claude Code returned an incomplete plugin id."))?;
     let marketplace = markets.iter().find(|candidate| candidate.name == market);
     let installed = entry.install_path.is_some();
-    let folder = entry
+    let location = entry
         .read_from_folder
         .clone()
         .or_else(|| entry.install_path.clone())
+        .map(|folder| Location {
+            folder,
+            marketplace_child: None,
+        })
         .or_else(|| {
-            let folder = marketplace?.install_location.as_deref()?;
-            child(folder, entry.source.as_str()?)
+            Some(Location {
+                folder: marketplace?.install_location.clone()?,
+                marketplace_child: Some(entry.source.as_str()?.to_owned()),
+            })
         });
-    let manifest = folder
-        .as_ref()
-        .map_or_default(|folder| metadata(folder, ".claude-plugin/plugin.json"));
-    let options = option_schema(&manifest["userConfig"], &BTreeSet::new())?;
     let load_error = read_plugin_verdict(&entry.errors).and_then(|verdict| match verdict {
         McpPluginVerdict::NotLoaded { reason } => {
             read_provider_words(&reason).and_then(|words| NonEmptyText::new(words.into_string()))
@@ -268,8 +295,6 @@ fn read_entry(
         terminal,
         &entry.id,
         &entry.scope,
-        &folder,
-        &manifest,
         if installed {
             None
         } else {
@@ -284,35 +309,121 @@ fn read_entry(
         marketplace: token(market)?,
         display_name: NonEmptyText::new(name.to_owned())
             .ok_or_else(|| plugin_failure("Claude Code returned an empty plugin name."))?,
-        description: entry
-            .description
-            .clone()
-            .or_else(|| manifest["description"].as_str().map(str::to_owned))
-            .unwrap_or_default(),
+        description: entry.description.clone().unwrap_or_default(),
         installed,
         account_scoped: false,
         load_error,
-        has_options: entry.has_user_config || !options.is_empty(),
+        has_options: entry.has_user_config,
     };
-    let source = read_source(&entry, marketplace, market, registry)?;
-    let mut items = empty_items();
-    let mut servers = entry.mcp_servers;
-    let root = folder
-        .map(|folder| {
-            if servers.is_empty() {
+    Ok(FileSelection {
+        summary,
+        location,
+        needs_servers: entry.mcp_servers.is_empty(),
+    })
+}
+
+impl FileSelection {
+    fn loads(&self, entry: &Entry) -> bool {
+        self.summary.installed && entry.enabled && self.summary.load_error.is_none()
+    }
+
+    fn read(self, registry: &Value) -> Result<FileReading, DriverError> {
+        let folder = match self.location {
+            Some(location) => {
+                UpdateSource::require_native_path(&location.folder).map_err(internal)?;
+                match location.marketplace_child {
+                    Some(relative) => child(&location.folder, &relative),
+                    None => Some(location.folder),
+                }
+            }
+            None => None,
+        };
+        let manifest = folder
+            .as_ref()
+            .map_or_default(|folder| metadata(folder, ".claude-plugin/plugin.json"));
+        let options = option_schema(&manifest["userConfig"], &BTreeSet::new())?;
+        let mut hash = blake3::Hasher::new();
+        serde_json::to_writer(&mut hash, &(&folder, &manifest)).map_err(internal)?;
+        let mut items = empty_items();
+        let root = folder.map(|folder| {
+            if self.needs_servers {
+                let mut servers = BTreeSet::new();
                 read_servers(&folder, &manifest, &mut servers);
+                items.mcp_servers = servers.iter().filter_map(|name| item(name, None)).collect();
             }
             items.hooks = read_hooks(&folder, &manifest);
-            read_files(&summary, &folder, &manifest, &mut items)
+            read_files(&self.summary, &folder, &manifest, &mut items)
+        });
+        Ok(FileReading {
+            manifest: *hash.finalize().as_bytes(),
+            description: manifest["description"].as_str().map(str::to_owned),
+            commit: registry["plugins"][self.summary.id.as_str()][0]["gitCommitSha"]
+                .as_str()
+                .map(str::to_owned),
+            options,
+            items,
+            root,
         })
-        .filter(|_| installed && entry.enabled && summary.load_error.is_none());
-    items.mcp_servers = servers.iter().filter_map(|name| item(name, None)).collect();
+    }
+}
+
+/// Read a batch on the disk that owns its paths. An inaccessible root fails the entire read.
+pub(crate) async fn read_local(
+    config: PathBuf,
+    entries: Vec<FileSelection>,
+) -> Result<Vec<FileReading>, DriverError> {
+    tokio::task::spawn_blocking(move || {
+        UpdateSource::require_native_path(&config).map_err(internal)?;
+        let registry = metadata(&config, INSTALLED);
+        entries
+            .into_iter()
+            .map(|entry| entry.read(&registry))
+            .collect()
+    })
+    .await
+    .map_err(internal)?
+}
+
+fn read_entry(
+    entry: &Entry,
+    choice: &FileSelection,
+    markets: &[Marketplace],
+    mut files: FileReading,
+    guest: Option<&GuestHome>,
+) -> Result<Row, DriverError> {
+    let mut summary = choice.summary.clone();
+    let market = summary.marketplace.as_str();
+    let marketplace = markets.iter().find(|candidate| candidate.name == market);
+    let source = read_source(entry, marketplace, market, files.commit.as_deref())?;
+    // Only the daemon can issue a confirmation bound to both the CLI and the files it loaded.
+    summary.revision = plugin_revision((&summary.revision, files.manifest))?;
+    if entry.description.is_none() {
+        summary.description = files.description.unwrap_or_default();
+    }
+    summary.has_options |= !files.options.is_empty();
+    if !entry.mcp_servers.is_empty() {
+        files.items.mcp_servers = entry
+            .mcp_servers
+            .iter()
+            .filter_map(|name| item(name, None))
+            .collect();
+    }
+    let mut root = files.root.filter(|_| choice.loads(entry));
+    if let (Some(root), Some(guest)) = (&mut root, guest) {
+        // Only the path labels used by the library watch leave the distribution in host spelling.
+        for path in std::iter::once(&mut root.folder)
+            .chain(&mut root.skills)
+            .chain(&mut root.agents)
+        {
+            *path = guest.host_path(path);
+        }
+    }
     Ok(Row {
         summary,
         details: PluginReadResponse {
-            items,
+            items: files.items,
             source,
-            options,
+            options: files.options,
             has_apps: false,
         },
         root,
@@ -329,16 +440,9 @@ pub(super) async fn read(
         let catalog: Catalog = commands
             .read(&["plugin", "list", "--json", "--available"])
             .await?;
-        let mut markets: Vec<Marketplace> = commands
+        let markets: Vec<Marketplace> = commands
             .read(&["plugin", "marketplace", "list", "--json"])
             .await?;
-        if let Some(guest) = &guest {
-            for market in &mut markets {
-                if let Some(folder) = market.install_location.as_mut() {
-                    *folder = guest.host_path(folder);
-                }
-            }
-        }
         (
             catalog
                 .installed
@@ -353,58 +457,63 @@ pub(super) async fn read(
             Vec::new(),
         )
     };
-    let folder = commands.folder.clone();
     let target = commands.target().await?;
-    tokio::task::spawn_blocking(move || {
-        let registry = metadata(&folder, "plugins/installed_plugins.json");
-        let mut seen = BTreeMap::<String, usize>::new();
-        let mut rows = Vec::<Row>::new();
-        for mut entry in entries {
-            if entry.id.ends_with("@skills-dir") || entry.id.ends_with("@inline") {
-                continue;
-            }
-            if let Some(guest) = &guest {
-                for path in [&mut entry.install_path, &mut entry.read_from_folder]
-                    .into_iter()
-                    .flatten()
-                {
-                    *path = guest.host_path(path);
-                }
-            }
-            let index = seen.entry(entry.id.clone()).or_insert(rows.len());
-            if let Some(previous) = rows.get_mut(*index) {
-                // The same installed id can be listed in several scopes. Keep the loading
-                // installation when one exists, and keep a failure over an available copy.
-                if previous.root.is_none() && entry.install_path.is_some() {
-                    let candidate = read_entry(&target.terminal, entry, &markets, &registry)?;
-                    if candidate.root.is_some() || previous.summary.load_error.is_none() {
-                        *previous = candidate;
-                    }
-                }
-            } else {
-                rows.push(read_entry(&target.terminal, entry, &markets, &registry)?);
-            }
+    let mut selected = Vec::<(Entry, FileSelection)>::new();
+    let mut seen = BTreeMap::<String, usize>::new();
+    for entry in entries {
+        if entry.id.ends_with("@skills-dir") || entry.id.ends_with("@inline") {
+            continue;
         }
-        let marketplaces = markets
-            .into_iter()
-            .map(|market| {
-                Ok(PluginMarketplace {
-                    revision: plugin_revision((&target.terminal, &market))?,
-                    name: token(&market.name)?,
-                    removable: market.source != "claudeai"
-                        && !matches!(
-                            market.name.as_str(),
-                            "claude-plugins-official" | "anthropic-plugin-directory"
-                        ),
-                })
+        let index = seen.entry(entry.id.clone()).or_insert(selected.len());
+        // Prefer the loading installation across scopes and retain a failed install
+        // over the available copy. Claude's list determines this before any disk read.
+        if let Some((previous, choice)) = selected.get_mut(*index) {
+            if !choice.loads(previous) && entry.install_path.is_some() {
+                let candidate = select_files(&target.terminal, &entry, &markets)?;
+                if candidate.loads(&entry) || choice.summary.load_error.is_none() {
+                    *choice = candidate;
+                    *previous = entry;
+                }
+            }
+        } else {
+            let choice = select_files(&target.terminal, &entry, &markets)?;
+            selected.push((entry, choice));
+        }
+    }
+    let mut rows = Vec::with_capacity(selected.len());
+    for batch in selected.chunks(PLUGIN_CATALOG_PAGE_LIMIT_MAX) {
+        let requests = batch.iter().map(|(_, choice)| choice.clone()).collect();
+        let files = commands.read_files(requests).await?;
+        if files.len() != batch.len() {
+            return Err(internal(io::Error::from(io::ErrorKind::InvalidData)));
+        }
+        for ((entry, choice), files) in batch.iter().zip(files) {
+            rows.push(read_entry(
+                entry,
+                choice,
+                &markets,
+                files,
+                guest.as_deref(),
+            )?);
+        }
+    }
+    let marketplaces = markets
+        .into_iter()
+        .map(|market| {
+            Ok(PluginMarketplace {
+                revision: plugin_revision((&target.terminal, &market))?,
+                name: token(&market.name)?,
+                removable: market.source != "claudeai"
+                    && !matches!(
+                        market.name.as_str(),
+                        "claude-plugins-official" | "anthropic-plugin-directory"
+                    ),
             })
-            .collect::<Result<_, DriverError>>()?;
-        Ok(Inventory {
-            target,
-            rows,
-            marketplaces,
         })
+        .collect::<Result<_, DriverError>>()?;
+    Ok(Inventory {
+        target,
+        rows,
+        marketplaces,
     })
-    .await
-    .map_err(internal)?
 }

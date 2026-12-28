@@ -21,6 +21,7 @@ use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_provider::wsl::{GuestHome, GuestTarget, account_guest};
 use zeroize::Zeroizing;
 
+use super::inventory::{self, FileReading, FileSelection};
 use crate::account::credentials::SECURE_STORAGE_FOLDER_VARIABLE;
 use crate::lifecycle::{ClaudeDriver, internal};
 use crate::session::distribution::Request;
@@ -116,21 +117,32 @@ impl<'sources> Commands<'sources> {
     /// Bind a personal command to the resolved login, build and plugin settings.
     pub(super) async fn target(&self) -> Result<PluginTarget, DriverError> {
         let guest = self.executable.guest.as_deref();
-        if guest.is_none() && self.folder != self.sources.plugin_folder() {
-            return Err(plugin_failure(
-                "The Claude Code folder changed. Refresh the catalog.",
-            ));
-        }
         let terminal = plugin_revision((
             &self.folder,
             guest.map(|home| (&home.place, &home.user_home, &home.data)),
             &self.executable.resolved_executable_path,
-            super::accounts::revision(&self.folder).await?,
+            super::accounts::revision(self.sources, guest, Some(&self.folder)).await?,
         ))?;
         Ok(PluginTarget {
             terminal,
             account: None,
         })
+    }
+
+    /// Inspect only the files on the same disk as the command that listed them.
+    pub(super) async fn read_files(
+        &self,
+        entries: Vec<FileSelection>,
+    ) -> Result<Vec<FileReading>, DriverError> {
+        if let Some(guest) = self.executable.guest.as_deref() {
+            return Request::PluginFiles {
+                config: guest_plugin_folder(guest),
+                entries,
+            }
+            .send(&self.sources.spawner, guest)
+            .await;
+        }
+        inventory::read_local(self.folder.clone(), entries).await
     }
 
     /// A browser command must stay on the installation selected for this read.

@@ -9,10 +9,9 @@ use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_platforms::wsl::request_if_running;
 use sidekicks_provider::driver::plugin::{PluginInventory, ProviderPlugins};
 use sidekicks_provider::installation::command_override;
-use sidekicks_provider::wsl::{GuestHome, Request};
+use sidekicks_provider::wsl::{GuestHome, GuestTarget, prepare_home};
 
 use super::PluginRoot;
 use crate::skill::SkillLibrary;
@@ -25,6 +24,7 @@ pub(crate) struct Installations {
     roots: Vec<PluginRoot>,
 }
 
+/// Provider homes for the current distribution watch.
 pub(crate) type Sources = Vec<(ProviderId, Arc<GuestHome>)>;
 
 impl SkillLibrary {
@@ -40,22 +40,19 @@ impl SkillLibrary {
             .map_err(HandlerError::Internal)?;
         let mut sources = Vec::new();
         let mut paths = Vec::new();
-        for (id, driver) in self.providers().drivers() {
+        let providers = self.providers();
+        for (id, driver) in providers.drivers() {
             let Some(plugins) = driver.plugins() else {
                 continue;
             };
-            let request = Request::Prepare {
-                place: place.clone(),
-                provider: id.clone(),
-                account: None,
-            };
-            let home: Option<GuestHome> = request_if_running(&self.spawner, place, &request)
-                .await
-                .map_err(internal)?;
-            let Some(mut home) = home else {
-                return Err(internal("The distribution stopped."));
-            };
-            home.require_running();
+            let mut home = prepare_home(
+                &self.spawner,
+                GuestTarget::Running(place),
+                providers.descriptor(id)?,
+                None,
+            )
+            .await
+            .map_err(internal)?;
             home.command = command_override(
                 &settings.provider_command_paths,
                 id,

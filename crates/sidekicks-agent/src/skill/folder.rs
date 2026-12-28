@@ -12,6 +12,7 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
 use sidekicks_contracts::skill::{
     SkillCallForms, SkillFile, SkillFileReadRequest, SkillFileReadResponse, SkillListEntry,
     SkillPathRefusedReason,
@@ -126,7 +127,10 @@ pub(super) fn inventory(record: &Record) -> Result<Inventory, HandlerError> {
         let relative = file.path().strip_prefix(&record.folder).map_err(internal)?;
         let Some(relative) = relative.to_str() else {
             copy_error = Some("Can’t copy a filename in this skill");
-            tracing::warn!(path = %file.path().display(), "Skipping a non-Unicode filename in a skill");
+            tracing::warn!(
+                path = %file.path().display(),
+                "Skipping a non-Unicode filename in a skill"
+            );
             continue;
         };
         let path = FilesystemPath::new(relative.replace(std::path::MAIN_SEPARATOR, "/"))
@@ -230,7 +234,7 @@ pub(super) fn body_start(text: &str) -> usize {
 pub(super) fn read_row(
     record: &Record,
     providers: &[&ProviderDescriptor],
-    plugin: Option<FreeFormText>,
+    plugin: Option<FreeFormText<PROVIDER_TOOL_NAME_MAX_LEN>>,
 ) -> Result<SkillListEntry, HandlerError> {
     let mut entry = row(record, providers)?;
     if let Some(name) = plugin {
