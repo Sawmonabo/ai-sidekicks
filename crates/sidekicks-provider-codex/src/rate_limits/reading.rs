@@ -1,13 +1,16 @@
 //! Validate quota replies before replacing a live snapshot or filing the account's set.
 //! All supplementary requests share the observer's hold for the same managed login.
 
+use std::sync::OnceLock;
+
 use serde_json::Value;
 use sidekicks_contracts::wire::integer::SafeSignedInt;
 use sidekicks_provider::account::observer::UsageReadOutcome;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_std::mutex_lock::lock;
 
-use super::{CodexRateLimitFiling, rate_limit_params};
+use super::{CodexRateLimitFiling, next_quota_order, rate_limit_params, uses_openai_quota};
+use crate::account::limits::rolling_period;
 use crate::app_server_protocol::ACCOUNT_RATE_LIMITS_READ_METHOD;
 use crate::auth_status::CODEX_ACCOUNT_READ_TIMEOUT;
 use crate::service::supervisor::CodexService;
@@ -97,31 +100,58 @@ pub(crate) fn valid_reply(reply: &Value) -> bool {
     }
 }
 
-/// A model-specific rolling limit does not block all models. The provider's
-/// ordinary permission cannot override a workspace stop or a spending cap.
-pub(crate) fn ordinary_snapshot(snapshot: &Value, key: Option<&str>) -> bool {
-    let id = key.or_else(|| snapshot.get("limitId").and_then(Value::as_str));
-    snapshot
+/// A model-specific rolling limit can leave other models eligible only when
+/// this read will record the spent meter under its actual model alias.
+pub(crate) fn ordinary_snapshot(
+    snapshot: &Value,
+    key: Option<&str>,
+    filing: Option<&CodexRateLimitObservation>,
+) -> bool {
+    if snapshot
         .get("spendControlReached")
-        .is_none_or(|value| value.is_null() || value.as_bool() == Some(false))
-        && snapshot.get("rateLimitReachedType").is_none_or(|reached| {
-            reached.is_null()
-                || (reached.as_str() == Some("rate_limit_reached")
-                    && id.is_some_and(|id| id != CODEX_DEFAULT_LIMIT_ID))
+        .is_some_and(|value| !value.is_null() && value.as_bool() != Some(false))
+    {
+        return false;
+    }
+    let Some(reached) = snapshot
+        .get("rateLimitReachedType")
+        .filter(|value| !value.is_null())
+    else {
+        return true;
+    };
+    let Some(filing) = filing else {
+        return false;
+    };
+    let id = key
+        .or_else(|| snapshot.get("limitId").and_then(Value::as_str))
+        .unwrap_or(CODEX_DEFAULT_LIMIT_ID);
+    reached.as_str() == Some("rate_limit_reached")
+        && filing.model_alias(id).is_some()
+        && filing.windows().any(|(meter, _, window)| {
+            meter == id
+                && window
+                    .get("windowDurationMins")
+                    .and_then(Value::as_u64)
+                    .and_then(rolling_period)
+                    .is_some()
+                && window
+                    .get("usedPercent")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|used| used >= 100.0)
         })
 }
 
 /// Only Codex checks both user and workspace before setting this field. A
 /// positive balance or unused window cannot substitute for explicit permission.
-pub(crate) fn ordinary_allowed(reply: &Value) -> bool {
+pub(crate) fn ordinary_allowed(reply: &Value, filing: Option<&CodexRateLimitObservation>) -> bool {
     reply.get("ordinaryUsageAllowed").and_then(Value::as_bool) == Some(true)
         && reply
             .get("accountId")
             .and_then(Value::as_str)
             .is_some_and(|id| !id.trim().is_empty())
-        && reply
-            .get("rateLimits")
-            .is_some_and(|snapshot| valid_snapshot(snapshot) && ordinary_snapshot(snapshot, None))
+        && reply.get("rateLimits").is_some_and(|snapshot| {
+            snapshot.is_object() && ordinary_snapshot(snapshot, None, filing)
+        })
         && reply
             .get("rateLimitsByLimitId")
             .and_then(Value::as_object)
@@ -129,7 +159,7 @@ pub(crate) fn ordinary_allowed(reply: &Value) -> bool {
                 !buckets.is_empty()
                     && buckets
                         .iter()
-                        .all(|(id, snapshot)| ordinary_snapshot(snapshot, Some(id)))
+                        .all(|(id, snapshot)| ordinary_snapshot(snapshot, Some(id), filing))
             })
 }
 
@@ -201,7 +231,14 @@ impl CodexRateLimitFiling {
                     .then_some(())
                     .ok_or_else(unavailable)
             };
+            let login = service.usage_credential().filter(|login| {
+                uses_openai_quota(service, thread_id) && login.owns_reading(service, &account)
+            });
+            let sent = OnceLock::new();
             let reply = CodexRequests::checked(connection, &verify)
+                .on_queued(&|| {
+                    sent.get_or_init(next_quota_order);
+                })?
                 .request_within(
                     ACCOUNT_RATE_LIMITS_READ_METHOD,
                     &rate_limit_params(Some(thread_id.to_owned())),
@@ -209,6 +246,16 @@ impl CodexRateLimitFiling {
                 )
                 .await?;
             let limits = decode_reply(reply.get())?;
+            // This read does not file windows. It may only withdraw an older grant
+            // for the original first-party login, never authorize a new one.
+            if let (Some(login), Some(order)) = (login, sent.get())
+                && !ordinary_allowed(&limits, None)
+                && verify().is_ok()
+                && uses_openai_quota(service, thread_id)
+                && login.owns_reading(service, &account)
+            {
+                login.stop_ordinary_usage(*order);
+            }
             Ok(observe_codex_rate_limit_read(&limits))
         })
         .await

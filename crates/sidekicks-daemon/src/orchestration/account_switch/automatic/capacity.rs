@@ -190,7 +190,7 @@ impl Capacity {
     }
 
     // A distinct subscription can have its own complete set of meters. Otherwise
-    // require the named meter, or both periods when a partial push gives no scope.
+    // verify the refused meter and every period it may cover.
     pub(super) fn restores(
         &self,
         limit: &ProviderUsageLimitSignal,
@@ -209,6 +209,11 @@ impl Capacity {
         if distinct && self.whole.is_some() {
             return true;
         }
+        // With separate meter IDs, an unnamed refusal may be model-specific.
+        // Both general periods together still say nothing about that meter.
+        if !self.shared_periods && limit.limit_id.is_none() {
+            return self.whole.is_some_and(after_reset);
+        }
         let matches = |id: &str| {
             limit
                 .limit_id
@@ -218,7 +223,7 @@ impl Capacity {
         if !self.meters.iter().any(|(_, id)| matches(id)) {
             return false;
         }
-        limit.limit_id.is_some() && !self.shared_periods
+        !self.shared_periods
             || self.whole.is_some_and(after_reset)
             || [QuotaPeriod::Short, QuotaPeriod::Weekly]
                 .iter()

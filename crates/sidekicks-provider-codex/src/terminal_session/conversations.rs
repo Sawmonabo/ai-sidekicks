@@ -10,7 +10,6 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde::Deserialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::session::controls::methods::{
     TerminalProviderSession, TerminalProviderSessionState,
@@ -22,8 +21,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use super::TERMINAL_RECONNECT_WINDOW;
 use crate::app_server_protocol::{THREAD_CLOSED_METHOD, THREAD_STATUS_CHANGED_METHOD};
-use crate::thread::view::CodexThreadStatus;
-use crate::transport::connection::read_codex_object;
+use crate::thread::view::{CodexThreadStatus, read_thread_status_change};
 
 // How many status changes a listening wait may fall behind by before it reads them as one.
 const STATUS_CHANGES_HELD: usize = 16;
@@ -45,12 +43,6 @@ struct SeenConversations {
     listed: Option<Vec<TerminalProviderSession>>,
     // The conversations a seat of the daemon's holds.
     held: HashSet<String>,
-}
-
-// The member of `thread/status/changed` the memory reads.
-#[derive(Deserialize)]
-struct StatusChange {
-    status: CodexThreadStatus,
 }
 
 /// One wait's listening on its service's conversation status changes.
@@ -133,9 +125,9 @@ impl CodexTerminalConversations {
         let status = if method == THREAD_CLOSED_METHOD {
             CodexThreadStatus::NotLoaded
         } else if method == THREAD_STATUS_CHANGED_METHOD
-            && let Some(change) = read_codex_object::<StatusChange>(params.get())
+            && let Some(status) = read_thread_status_change(params)
         {
-            change.status
+            status
         } else {
             return;
         };

@@ -12,8 +12,8 @@ use sidekicks_contracts::provider::account::record::{CredentialGeneration, Provi
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::usage_limit::ProviderUsageLimitSignal;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::queue::summary::LeadTurnRetry;
+use sidekicks_contracts::run::queue::{MessageContent, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::inspector::QuotaContinuation;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -46,7 +46,7 @@ use tokio_util::sync::CancellationToken;
 use super::RunQueue;
 use super::receipts::SendKey;
 use crate::error::QueueError;
-use crate::send::{QueueSendItem, QueueSendMessage, SendDestination, SendTarget, continue_words};
+use crate::send::{QueueSendItem, QueueSendMessage, SendDestination, SendTarget};
 
 /// The account service owns both consent and capacity for this specific interruption.
 pub trait QuotaPolicy: Send + Sync {
@@ -294,9 +294,7 @@ impl RunQueue {
                     notice: QuotaContinuation {
                         run_id: turn.run_id,
                         queue_item_id: item,
-                        resets_at: failure
-                            .policy
-                            .signal()
+                        resets_at: signal
                             .reset_boundary
                             .as_ref()
                             .map(|reset| reset.resets_at.clone()),
@@ -361,7 +359,7 @@ impl RunQueue {
                     wait.lead = current.lead;
                     wait.destination = Some(destination.clone());
                 }
-                let mut body = QueueMessageBody::words(continue_words());
+                let mut body = QueueMessageBody::words(quota_words(signal, &destination.0));
                 body.quota = Some(turn.run_id);
                 let message = QueueSendMessage {
                     item_id: item,
@@ -536,4 +534,17 @@ impl RunQueue {
             credential_guard(account, *generation, true),
         ]
     }
+}
+
+// On the original account, ready() requires fresh provider capacity after any named reset.
+fn quota_words(signal: &ProviderUsageLimitSignal, payer: &ProviderAccountId) -> MessageContent {
+    let reason = if payer != &signal.provider_account_id {
+        "Usage is available on the new account."
+    } else if signal.reset_boundary.is_some() {
+        "The usage limit has reset."
+    } else {
+        "Usage is available again."
+    };
+    MessageContent::new(format!("{reason} Please pick up where you left off."))
+        .expect("a quota continuation fits a message")
 }

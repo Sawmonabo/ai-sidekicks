@@ -23,12 +23,14 @@ use tokio_util::sync::CancellationToken;
 use crate::account::limits::applies_to_model;
 use crate::app_server_protocol::{
     ACCOUNT_RATE_LIMITS_UPDATED_METHOD, ERROR_METHOD, HOOK_COMPLETED_METHOD, HOOK_STARTED_METHOD,
-    THREAD_TOKEN_USAGE_UPDATED_METHOD, TURN_COMPLETED_METHOD,
+    THREAD_STATUS_CHANGED_METHOD, THREAD_TOKEN_USAGE_UPDATED_METHOD, TURN_COMPLETED_METHOD,
 };
 use crate::delivery::failure_cause::CODEX_USAGE_LIMIT_EXCEEDED_ERROR;
 use crate::delivery::memory::read_codex_error_kind;
 use crate::rate_limits::next_quota_order;
-use crate::rate_limits::reading::{ordinary_allowed, valid_reply, valid_snapshot};
+use crate::rate_limits::reading::{
+    ordinary_allowed, ordinary_snapshot, valid_reply, valid_snapshot,
+};
 use crate::service::command::catalog::CatalogCredential;
 use crate::service::home::CodexServiceKind;
 use crate::service::supervisor::CodexService;
@@ -36,6 +38,7 @@ use crate::service::supervisor::running_turns::CodexRequestAttempt;
 use crate::service::supervisor::start::{
     LOADED_THREADS_PAGE_BOUND, LOADED_THREADS_PAGE_LIMIT, read_codex_loaded_threads,
 };
+use crate::thread::view::{CodexThreadStatus, read_thread_status_change};
 use crate::token_usage::read_codex_token_usage;
 use crate::transport::connection::CodexAnswerHook;
 use crate::usage_limit_signal::{
@@ -171,6 +174,7 @@ struct FailedAttempt {
     login: Arc<CatalogCredential>,
     model: Option<ProviderToken>,
     limit: Option<CodexReportedLimit>,
+    saw_system_error: bool,
 }
 
 /// One account's readings across reconnects, until the next account or credential takes over.
@@ -277,9 +281,9 @@ impl CodexRateLimitReadings {
             return false;
         }
         let valid = update.get("rateLimits").is_some_and(valid_snapshot);
-        if (!valid
-            || is_codex_hard_stop(update)
-            || !crate::rate_limits::reading::ordinary_snapshot(&update["rateLimits"], None))
+        // Sparse markers can arrive with no numeric windows. Withdraw the prior
+        // grant until a complete response can establish which scopes remain usable.
+        if (!valid || !ordinary_snapshot(&update["rateLimits"], None, None))
             && let Some(login) = &self.credential
         {
             login.stop_ordinary_usage(arrival);
@@ -371,14 +375,14 @@ impl CodexRateLimitReadings {
         let (Some(reply), Some(sent)) = (reply, order.ticket()) else {
             return;
         };
-        let valid = valid_reply(reply);
-        let allowed = valid && ordinary_allowed(reply);
+        let observation = valid_reply(reply).then(|| observe_codex_rate_limit_read(reply));
+        let allowed = observation.is_some() && ordinary_allowed(reply, observation.as_ref());
         if !allowed && let Some(login) = &self.credential {
             login.stop_ordinary_usage(sent);
         }
-        if !valid {
+        let Some(mut observation) = observation else {
             return;
-        }
+        };
         self.ordinary_allowed = lock(&order.0).filter(|_| allowed).map(|(_, at)| at);
         self.reads_out.retain(|other| {
             other
@@ -386,7 +390,6 @@ impl CodexRateLimitReadings {
                 .upgrade()
                 .is_some_and(|order| order.ticket().is_none_or(|other_sent| other_sent > sent))
         });
-        let mut observation = observe_codex_rate_limit_read(reply);
         observation.lay_pushes_over(&read.pushed);
         // Pending pushes older than the answer's request have been superseded.
         self.pushed.retain(|_, received| *received > sent);
@@ -427,6 +430,7 @@ impl CodexRateLimitReadings {
             login,
             model,
             limit: None,
+            saw_system_error: false,
         });
     }
 
@@ -441,7 +445,7 @@ impl CodexRateLimitReadings {
         thread: Option<&str>,
         params: &RawValue,
     ) -> Option<Arc<CodexUsageAtReceipt>> {
-        let failed = self.failed.take()?;
+        let mut failed = self.failed.take()?;
         if failed.dial != dial {
             return None;
         }
@@ -460,6 +464,17 @@ impl CodexRateLimitReadings {
             if expected {
                 self.failed = Some(failed);
             }
+            return None;
+        }
+        // On an active thread Codex publishes the change to systemError
+        // immediately before its final error. This status alone proves no limit.
+        if same_thread
+            && !failed.saw_system_error
+            && method == THREAD_STATUS_CHANGED_METHOD
+            && read_thread_status_change(params) == Some(CodexThreadStatus::SystemError)
+        {
+            failed.saw_system_error = true;
+            self.failed = Some(failed);
             return None;
         }
         if !same_thread
@@ -726,8 +741,15 @@ impl CodexService {
                 let reply =
                     answer.and_then(|reply| serde_json::from_str::<Value>(reply.get()).ok());
                 let reply = reply.as_ref().filter(|value| {
-                    crate::rate_limits::matches_workspace(value, workspace.as_deref())
-                        && crate::rate_limits::matches_workspace(value, carried.as_deref())
+                    let matches =
+                        crate::rate_limits::matches_workspace(value, workspace.as_deref())
+                            && crate::rate_limits::matches_workspace(value, carried.as_deref());
+                    if !matches {
+                        // Invalidate the receipt before waking the caller. A mismatched
+                        // reply cannot count as success or clear this login's backoff.
+                        *lock(&order.0) = None;
+                    }
+                    matches
                 });
                 lock(&routing).rate_limits.answer_read(&order, reply);
             }),

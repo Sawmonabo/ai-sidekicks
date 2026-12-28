@@ -57,6 +57,15 @@ pub(crate) enum CodexThreadStatus {
     Active,
 }
 
+/// Read the typed status on a `thread/status/changed` notification.
+pub(crate) fn read_thread_status_change(params: &RawValue) -> Option<CodexThreadStatus> {
+    #[derive(Deserialize)]
+    struct StatusChange {
+        status: CodexThreadStatus,
+    }
+    Some(read_codex_object::<StatusChange>(params.get())?.status)
+}
+
 // Each reader names only the member it reads, so a member of another type fails only its reader.
 #[derive(Deserialize)]
 struct ThreadReply {

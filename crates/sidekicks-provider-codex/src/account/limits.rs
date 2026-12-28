@@ -251,7 +251,12 @@ pub(super) fn quota_period(
     )? {
         return None;
     }
-    match window.window_mins?.get() {
+    rolling_period(window.window_mins?.get())
+}
+
+/// Only periods supported by the account window reader can establish a rolling limit.
+pub(crate) fn rolling_period(minutes: u64) -> Option<QuotaPeriod> {
+    match minutes {
         300 => Some(QuotaPeriod::Short),
         10_080 => Some(QuotaPeriod::Weekly),
         _ => None,

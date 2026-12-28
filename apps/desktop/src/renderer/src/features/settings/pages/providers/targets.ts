@@ -214,7 +214,7 @@ export function accountSwitchControls(
     autoContinue: {
       id: `continue-automatically-${provider}`,
       label: "Continue chats automatically",
-      hint: "Sends “Continue” once after a usage limit clears or an account switch restores capacity",
+      hint: "When capacity returns after a usage limit, one message explains what changed and asks the chat to resume",
       heading,
     },
   } satisfies Record<string, SettingsControl>;

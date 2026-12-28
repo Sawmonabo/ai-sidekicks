@@ -641,7 +641,7 @@ impl CodexRateLimitFiling {
             .request_ordered(ACCOUNT_RATE_LIMITS_READ_METHOD, &params, hook)
             .await?;
         let ticket = order.ticket().ok_or_else(|| CodexError::Transport {
-            detail: "The Codex usage reply has no matching dispatch.".to_owned(),
+            detail: "The Codex usage reply does not match the requested account.".to_owned(),
             cause: None,
         })?;
         Ok((ticket, reading::decode_reply(reply.get())?))
@@ -659,12 +659,6 @@ impl CodexRateLimitFiling {
             params.exclude_reset_credit_details = None;
         }
         let (ticket, reply) = Self::send(service, requests, workspace, params).await?;
-        if !matches_workspace(&reply, workspace) {
-            return Err(CodexError::Transport {
-                detail: "The Codex usage reading belongs to another workspace.".to_owned(),
-                cause: None,
-            });
-        }
         let observation = observe_codex_rate_limit_windows(&reply);
         let read = CodexRateLimitRead {
             windows: compose_codex_quota_windows(&observation)
