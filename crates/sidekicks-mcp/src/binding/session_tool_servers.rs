@@ -9,11 +9,12 @@ use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::TextError;
 use sidekicks_provider::driver::mcp_server::read::McpConfiguredServer;
 use sidekicks_provider::driver::mcp_server::status::McpToolSettings;
 use sidekicks_provider::driver::session_control::SessionToolServer;
-use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_workspace::project::records::AttachedProjectRoot;
 
@@ -50,6 +51,7 @@ pub struct McpSessionToolServers {
     inventory: PortRegistration<Arc<McpInventoryService>>,
     // Each provider's hold over the one read that refills the table after its failed fill.
     refills: KeyedLock<ProviderId>,
+    switches: KeyedLock<SessionId>,
 }
 
 fn saved_off(servers: &[SessionToolServer]) -> HashSet<McpBindingKey> {
@@ -68,7 +70,14 @@ impl McpSessionToolServers {
             store,
             inventory: PortRegistration::new("MCP inventory"),
             refills: KeyedLock::new(),
+            switches: KeyedLock::new(),
         }
+    }
+
+    /// Serializes changes to a session's own switches, including rollback, with live
+    /// application of an app switch. Take this before the provider's project write lock.
+    pub async fn hold_switch(&self, session_id: SessionId) -> KeyHold<'_, SessionId> {
+        self.switches.acquire(session_id).await
     }
 
     /// Registers the inventory over the same table, which an opening reads a provider through
@@ -200,7 +209,7 @@ impl McpSessionToolServers {
     /// Reads the current attached root so a stored leg uses the same project as an opening.
     pub async fn project_root(
         &self,
-        session: sidekicks_contracts::session::id::SessionId,
+        session: SessionId,
     ) -> Result<Option<AttachedProjectRoot>, McpSessionToolServersError> {
         self.inventory
             .require_port()?

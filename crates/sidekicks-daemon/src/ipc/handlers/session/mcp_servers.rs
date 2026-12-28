@@ -55,7 +55,6 @@ use sidekicks_provider::driver::mcp_server::status::McpServerReading;
 use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_session::run::stored_leg::{read_lead_leg, read_session_reported_tool_servers};
 use sidekicks_session::tool_server_switch_offs::{keep_session_switch, read_session_switch_offs};
-use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::database::writer::DatabaseWriter;
@@ -84,13 +83,10 @@ pub(crate) struct McpServerMethods {
     pub(crate) writer: Arc<DatabaseWriter>,
 }
 
-/// What the session's switches answered and who follows them, by session: one switch at a time
-/// per session, so no switch writes over another's set; whether the driver's last answer left the
-/// switch waiting for the session's next turn or start; and the signal each open feed of the
-/// session recomposes on. A session's state goes once nothing waits and no feed follows it, or
-/// once the session closes.
+/// Tracks whether the driver's last answer left the switch waiting for the session's next
+/// turn or start and signals each open feed. State goes once nothing waits and no feed
+/// follows it, or once the session closes.
 struct SessionMcpSwitches {
-    turns: KeyedLock<SessionId>,
     /// Never held across an await.
     sessions: Mutex<HashMap<SessionId, SessionMcpSwitchState>>,
     /// Drops a closed session's state, which ends its open feeds; detached when the switches go.
@@ -239,7 +235,7 @@ async fn switch_session_server(
         enabled,
     } = request;
     let (provider, driver) = methods.sources.resolve_driver(session_id).await?;
-    let _turn = switches.turns.acquire(session_id).await;
+    let _turn = methods.tool_servers.hold_switch(session_id).await;
     if let Some(project_servers) = driver.project_mcp_servers() {
         let off_for_runs = read_off_for_runs(methods, &provider).await?;
         let folder = read_tool_server_folder(methods, session_id)
@@ -441,7 +437,6 @@ impl SessionMcpSwitches {
         Arc::new_cyclic(|this: &Weak<Self>| {
             let this = this.clone();
             Self {
-                turns: KeyedLock::default(),
                 sessions: Mutex::default(),
                 // Runs on the log writer's pump, so it only drops the entry.
                 _closes: followers.follow_all(move |event| {

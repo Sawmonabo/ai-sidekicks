@@ -56,6 +56,19 @@ pub(crate) use tool_calls::{ClaudeCallbackAtRead, ClaudeMcpCallName, ClaudeMcpGr
 // Each invalidation has its own identity even before effective settings are available.
 type ClaudeMcpDeclarations = Arc<Option<ClaudeMcpRestrictions>>;
 
+/// What an app switch can change in this process, before applying session preferences.
+#[derive(PartialEq, Eq)]
+pub(crate) enum McpRunSwitch {
+    /// No definitive answer from the process yet.
+    Pending,
+    /// Absent, a different declaration, retired, or already in the desired state.
+    Unaffected,
+    /// The app excluded this declaration at launch or a previous switch awaits relaunch.
+    Relaunch,
+    /// A live change needs this same declaration before and after the native request.
+    Toggle(McpBindingLifetime),
+}
+
 /// What one process's leg holds: the last reading of each server it reported, by name, the
 /// person's own servers of the last read in its order, `None` before the first, and whether the
 /// leg has ended. Its lock is never held across an await.
@@ -70,7 +83,10 @@ pub(crate) struct ClaudeMcpServerReadings {
     // A failed switch read withholds every reported binding until the next successful read.
     blocked_for_runs: BTreeSet<McpServerName>,
     // A status refresh alone cannot undo a switch that requires a new process.
-    blocked_until_relaunch: BTreeSet<McpServerName>,
+    // A chat blocks the name. An app switch blocks only the original declaration.
+    blocked_until_relaunch: HashMap<McpServerName, Option<McpBindingLifetime>>,
+    // Only a complete native status can establish that the process did not load a server.
+    confirmed_status: bool,
     // None until a changed configuration has been read again.
     resources: Option<HashMap<McpServerName, Arc<ClaudeResourceRegistration>>>,
     // A config change retires reads of the old declarations even if a later
@@ -358,6 +374,79 @@ impl LiveClaudeSession {
         Some((readings.bindings.get(name)?.clone(), enabled))
     }
 
+    /// Resolve by the process's actual declaration. A projected app block alone cannot
+    /// prove that the provider has switched off its connection.
+    pub(crate) fn run_switch(
+        &self,
+        name: &McpServerName,
+        binding: &McpServerBindingRef,
+        enabled: bool,
+    ) -> McpRunSwitch {
+        let readings = lock(&self.mcp_server_readings);
+        if readings.is_ended {
+            return McpRunSwitch::Unaffected;
+        }
+        if !readings.confirmed_status {
+            return McpRunSwitch::Pending;
+        }
+        let Some(source) = readings.bindings.get(name) else {
+            return if readings.last_readings.contains_key(name) {
+                McpRunSwitch::Pending
+            } else if enabled && self.launch_held.withheld(binding) {
+                McpRunSwitch::Relaunch
+            } else {
+                McpRunSwitch::Unaffected
+            };
+        };
+        if source != binding {
+            return McpRunSwitch::Unaffected;
+        }
+        let Some(lifetime) = readings.lifetimes.get(name) else {
+            return McpRunSwitch::Pending;
+        };
+        if !lifetime.is_current() {
+            return McpRunSwitch::Unaffected;
+        }
+        let on = match readings.last_readings.get(name) {
+            None | Some(McpServerReading::Observed(McpServerStatus::Unknown)) => {
+                return McpRunSwitch::Pending;
+            }
+            Some(McpServerReading::SwitchedOff) => false,
+            Some(McpServerReading::Observed(_)) => true,
+        };
+        if readings.blocked_until_relaunch.contains_key(name) {
+            return if enabled {
+                McpRunSwitch::Relaunch
+            } else {
+                McpRunSwitch::Unaffected
+            };
+        }
+        if on == enabled {
+            return if enabled && !readings.available(name) {
+                McpRunSwitch::Pending
+            } else {
+                McpRunSwitch::Unaffected
+            };
+        }
+        McpRunSwitch::Toggle(lifetime.clone())
+    }
+
+    /// Confirm the provider answer still belongs to the leg that took the switch.
+    pub(crate) fn confirmed_run_switch(
+        &self,
+        name: &McpServerName,
+        binding: &McpServerBindingRef,
+        lifetime: &McpBindingLifetime,
+        enabled: bool,
+    ) -> bool {
+        let readings = lock(&self.mcp_server_readings);
+        readings.confirmed_status
+            && !readings.is_ended
+            && lifetime.is_current()
+            && readings.same_binding(name, Some(binding), Some(lifetime))
+            && readings.switched_on(name) == Some(enabled)
+    }
+
     /// A config read cannot turn a remote connection into permission to launch a program.
     /// Retain the process, payer, level and declaration that actually reported this server.
     pub(crate) fn resource_grant(
@@ -435,11 +524,20 @@ impl LiveClaudeSession {
     }
 
     /// Blocks calls immediately when a committed switch cannot reach the live process.
-    pub(crate) async fn block_mcp_server(&self, name: McpServerName) {
+    pub(crate) async fn block_mcp_server(
+        &self,
+        name: McpServerName,
+        lifetime: Option<McpBindingLifetime>,
+    ) {
         {
             let mut readings = lock(&self.mcp_server_readings);
+            if let Some(original) = &lifetime
+                && (!original.is_current() || readings.lifetimes.get(&name) != Some(original))
+            {
+                return;
+            }
             readings.blocked_for_runs.insert(name.clone());
-            readings.blocked_until_relaunch.insert(name);
+            readings.blocked_until_relaunch.insert(name, lifetime);
         }
         self.read_mcp_status().await;
     }
@@ -519,6 +617,7 @@ impl LiveClaudeSession {
         if readings.is_ended || declarations.is_some_and(|current| !readings.is_current(current)) {
             return;
         }
+        readings.confirmed_status = declarations.is_some();
         readings.last_readings.clear();
         let mut reported = Vec::new();
         for native in &read.emissions {
@@ -567,7 +666,7 @@ impl LiveClaudeSession {
         for server in &mut reported {
             if readings
                 .blocked_until_relaunch
-                .contains(&server.server_name)
+                .contains_key(&server.server_name)
             {
                 server.status = None;
                 server.reason = None;
@@ -601,6 +700,7 @@ impl LiveClaudeSession {
         let mut readings = lock(&self.mcp_server_readings);
         readings.overrides = None;
         readings.resources = None;
+        readings.confirmed_status = false;
         readings.declarations = Arc::default();
         Arc::clone(&readings.declarations)
     }

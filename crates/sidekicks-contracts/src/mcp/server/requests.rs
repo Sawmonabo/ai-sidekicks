@@ -84,9 +84,9 @@ binding_addressed! {
 impl KeyedRequest for McpServerDeleteRequest {}
 
 binding_addressed! {
-    /// Turns one binding on or off. A connector or an organization's server is switched for one
-    /// project, `projectRoot`, by the daemon's own switch, never in the provider's config; every
-    /// other binding is switched where it applies and takes no `projectRoot`.
+    /// Turns one binding on or off. A connector or an organization's server names
+    /// `projectRoot`. The provider keeps that project's switch where supported, otherwise
+    /// the daemon does. Other bindings apply in their own scope and take no `projectRoot`.
     pub enum McpServerEnabledUpdateRequest in every scope {
         /// The press's key; a retry reuses it.
         client_idempotency_key: ClientUuid,

@@ -34,6 +34,7 @@ use sidekicks_provider::driver::ports::SessionRelaunchListener;
 use sidekicks_provider::driver::session_control::{DriverResumeResult, SessionToolServer};
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStore;
+use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_workspace::project::records::AttachedProjectRoot;
 use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
@@ -271,6 +272,10 @@ impl McpServerStatusSink for ReportedToolServerKeeper {
     // A project session's are its provider's own; a chat's, by the session's shape, its own kept
     // record. A read that fails is logged, and the process then starts with what its home holds,
     // so no server comes back on by itself.
+    fn hold_session_switch(&self) -> BoxFuture<'_, Option<KeyHold<'_, SessionId>>> {
+        async { Some(self.tool_servers.hold_switch(self.session_id).await) }.boxed()
+    }
+
     fn read_switch_offs(&self) -> BoxFuture<'static, SessionSwitchOffs> {
         let (pool, session_id) = (Arc::clone(&self.pool), self.session_id);
         async move {

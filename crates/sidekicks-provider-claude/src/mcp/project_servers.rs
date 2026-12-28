@@ -27,7 +27,7 @@ use sidekicks_provider::driver::mcp_server::write::{
     McpConfigSelection, McpServerObserved, McpServerObservedEntry,
 };
 use sidekicks_provider::wsl::{GuestHome, prepare_home};
-use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 
 use self::config_switch::{ClaudeConfigSwitch, write_claude_config_switch};
 use crate::DESCRIPTOR;
@@ -37,7 +37,9 @@ use crate::mcp::config::publication::{ConfigAccess, ProjectSwitches};
 use crate::mcp::precedence::claude_reported_server_name;
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
+use crate::session::mcp_server_readings::McpRunSwitch;
 use crate::session::state::LiveClaudeSession;
+use crate::session::transport::channel::ClaudeControlGuard;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::spawn::launch::ClaudeProcessLauncher;
 
@@ -52,6 +54,14 @@ pub(crate) struct ClaudeProjectServers {
     agents: Arc<AgentRuns<ClaudeSessionParts>>,
     // One write of a project's switch in the person's config at a time, by the project's key.
     config_writes: KeyedLock<String>,
+}
+
+// The session turn protects chat switches. Hold the project key as well across a
+// project preference read and the live action it allows, including the readback.
+enum SessionPreference<'a> {
+    Allowed(Option<KeyHold<'a, String>>),
+    HeldOff,
+    Unread,
 }
 
 struct ProjectConfig {
@@ -170,7 +180,7 @@ impl ClaudeProjectServers {
         let _write = self.config_writes.acquire(switches.key.clone()).await;
         let live = self.live_session(session_id);
         if let Some(live) = &live {
-            switch_live_process(live, &server_name, enabled).await?;
+            switch_live_process(live, &server_name, enabled, None).await?;
         }
         let written = write_claude_config_switch(
             &self.sources,
@@ -187,7 +197,7 @@ impl ClaudeProjectServers {
         .await;
         if written.is_err()
             && let Some(live) = &live
-            && let Err(error) = switch_live_process(live, &server_name, !enabled).await
+            && let Err(error) = switch_live_process(live, &server_name, !enabled, None).await
         {
             record_unheard_claude_failure(
                 DriverDiagnosticKind::ProcessReportFailed,
@@ -211,12 +221,12 @@ impl ClaudeProjectServers {
             Some(live) if live.launch_held.uses_launch_switches() => {
                 // A live toggle writes its home. A chat may never change the person's file.
                 if !enabled {
-                    live.block_mcp_server(server_name).await;
+                    live.block_mcp_server(server_name, None).await;
                 }
                 live.launch_held.require_relaunch_before_next_turn();
                 Ok(())
             }
-            Some(live) => switch_live_process(&live, &server_name, enabled).await,
+            Some(live) => switch_live_process(&live, &server_name, enabled, None).await,
             None => Ok(()),
         }
     }
@@ -247,30 +257,21 @@ impl ClaudeProjectServers {
     // Report only sessions using this exact binding. A launch exclusion can hide its row.
     async fn switch_session_for_runs(
         &self,
-        live: &LiveClaudeSession,
+        live: &Arc<LiveClaudeSession>,
         binding: &McpServerBindingRef,
         name: &McpServerName,
         enabled: bool,
     ) -> Option<McpLiveApplicationResult> {
         let sink = live.spawn_bound_legs.on_mcp_server_status.as_ref()?;
+        let _session_turn = sink.hold_session_switch().await;
         let binding_id = sink.binding_id()?;
-        let current = live.mcp_binding(name);
-        let launch_only = live.launch_held.uses_launch_switches();
-        match &current {
-            Some((source, on)) if source != binding || *on == enabled => return None,
-            Some(_) => {}
-            None if live.launch_held.withheld(binding) => {
-                if !enabled {
-                    return None;
-                }
-            }
-            None => {
-                // Before a report, keep the launch safeguard without claiming a match.
-                if launch_only {
-                    defer_run_switch(live, binding, name, enabled).await;
-                }
-                return None;
-            }
+        let mut target = live.run_switch(name, binding, enabled);
+        if target == McpRunSwitch::Pending {
+            live.read_mcp_status().await;
+            target = live.run_switch(name, binding, enabled);
+        }
+        if target == McpRunSwitch::Unaffected {
+            return None;
         }
         let result = |failure: Option<RefusalCode>| McpLiveApplicationResult {
             session_id: live.session_id,
@@ -283,27 +284,48 @@ impl ClaudeProjectServers {
             error_code: failure.map(|code| code.as_str().to_owned()),
             detail: None,
         };
-        if enabled {
-            match self.is_held_off_by_session(live, name).await {
-                Some(true) => return None,
-                Some(false) => {}
-                None => {
-                    live.launch_held.require_relaunch_before_next_turn();
-                    return Some(result(Some(RefusalCode::McpServerConfigUnreadable)));
-                }
-            }
-            if sink.binding_id().as_ref() != Some(&binding_id) || live.mcp_binding(name) != current
-            {
-                return None;
-            }
+        let preference = if enabled {
+            self.session_preference(live, name).await
+        } else {
+            SessionPreference::Allowed(None)
+        };
+        // The preference can wait behind a project write or a chat rollback. A new
+        // declaration under the same name cannot inherit this session's switch.
+        let current = live.run_switch(name, binding, enabled);
+        if sink.binding_id().as_ref() != Some(&binding_id) || current == McpRunSwitch::Unaffected {
+            return None;
         }
-        if !launch_only && current.is_some() {
-            match switch_live_process(live, name, enabled).await {
+        let _project_turn = match preference {
+            SessionPreference::Allowed(turn) => turn,
+            SessionPreference::HeldOff => return None,
+            SessionPreference::Unread => {
+                live.launch_held.require_relaunch_before_next_turn();
+                return Some(result(Some(RefusalCode::McpServerConfigUnreadable)));
+            }
+        };
+        if target == current
+            && let McpRunSwitch::Toggle(lifetime) = &target
+            && !live.launch_held.uses_launch_switches()
+        {
+            // Check again at the pipe if the control waits behind another write.
+            let guard: ClaudeControlGuard = {
+                let session = Arc::downgrade(live);
+                let original = McpRunSwitch::Toggle(lifetime.clone());
+                let binding = binding.clone();
+                let name = name.clone();
+                let owner = binding_id.clone();
+                let sink = Arc::clone(sink);
+                Arc::new(move || {
+                    sink.binding_id().as_ref() == Some(&owner)
+                        && session.upgrade().is_some_and(|live| {
+                            live.run_switch(&name, &binding, enabled) == original
+                        })
+                })
+            };
+            match switch_live_process(live, name, enabled, Some(guard)).await {
                 Ok(())
                     if sink.binding_id().as_ref() == Some(&binding_id)
-                        && live
-                            .mcp_binding(name)
-                            .is_some_and(|(source, on)| &source == binding && on == enabled) =>
+                        && live.confirmed_run_switch(name, binding, lifetime, enabled) =>
                 {
                     return Some(result(None));
                 }
@@ -316,46 +338,72 @@ impl ClaudeProjectServers {
                 ),
             }
         }
-        defer_run_switch(live, binding, name, enabled).await;
+        // Even an isolated home may have missed its first status. Prevent another
+        // turn there without granting a name-wide switch to an unresolved binding.
+        if sink.binding_id().as_ref() != Some(&binding_id)
+            || live.run_switch(name, binding, enabled) == McpRunSwitch::Unaffected
+        {
+            return None;
+        }
+        live.launch_held.require_relaunch_before_next_turn();
+        if !enabled && let McpRunSwitch::Toggle(lifetime) = target {
+            live.block_mcp_server(name.clone(), Some(lifetime)).await;
+        }
         Some(result(Some(RefusalCode::ProviderUnavailable)))
     }
 
-    // Whether `live`'s own list holds `server_name` off: its project's in the person's config, a
-    // chat's in its record. A list that cannot be read is recorded and holds it off, so nothing
-    // comes back on by itself.
-    async fn is_held_off_by_session(
+    async fn session_preference(
         &self,
         live: &LiveClaudeSession,
         server_name: &McpServerName,
-    ) -> Option<bool> {
-        let sink = live.spawn_bound_legs.on_mcp_server_status.as_ref()?;
+    ) -> SessionPreference<'_> {
+        let Some(sink) = live.spawn_bound_legs.on_mcp_server_status.as_ref() else {
+            return SessionPreference::Unread;
+        };
         match sink.read_switch_offs().await {
-            SessionSwitchOffs::Chat(switch_offs) => Some(switch_offs.contains(server_name)),
-            SessionSwitchOffs::Unread => None,
+            SessionSwitchOffs::Chat(names) if names.contains(server_name) => {
+                SessionPreference::HeldOff
+            }
+            SessionSwitchOffs::Chat(_) => SessionPreference::Allowed(None),
+            SessionSwitchOffs::Unread => SessionPreference::Unread,
             SessionSwitchOffs::Project => {
-                let working_folder = sidekicks_platforms::wsl::host_path(
+                let folder = sidekicks_platforms::wsl::host_path(
                     live.spawn_bound_legs
                         .guest
                         .as_ref()
                         .map(|guest| &guest.place),
                     &live.spawn_bound_legs.working_directory,
                 );
-                let read = self
-                    .project_config(&working_folder)
-                    .await
-                    .map(|config| config.switches.disabled);
-                match read {
-                    Ok(names) => Some(names.iter().any(|name| name == server_name.as_str())),
-                    Err(error) => {
-                        record_unheard_claude_failure(
-                            DriverDiagnosticKind::ToolServerConfigUnread,
-                            live.session_id,
-                            "the project's switch-offs for the tool server's switch for runs",
-                            &error,
-                        );
-                        None
+                let read = async {
+                    // The provider resolves worktrees to one project key. Re-read
+                    // under that key as a switch may have landed while we waited.
+                    let key = self.project_config(&folder).await?.switches.key;
+                    let turn = self.config_writes.acquire(key).await;
+                    let switches = self.project_config(&folder).await?.switches;
+                    if &switches.key != turn.key() {
+                        return Err(refuse_switch(None, None));
                     }
-                }
+                    Ok(
+                        if switches
+                            .disabled
+                            .iter()
+                            .any(|name| name == server_name.as_str())
+                        {
+                            SessionPreference::HeldOff
+                        } else {
+                            SessionPreference::Allowed(Some(turn))
+                        },
+                    )
+                };
+                read.await.unwrap_or_else(|error| {
+                    record_unheard_claude_failure(
+                        DriverDiagnosticKind::ToolServerConfigUnread,
+                        live.session_id,
+                        "the project's switch-offs for the tool server's switch for runs",
+                        &error,
+                    );
+                    SessionPreference::Unread
+                })
             }
         }
     }
@@ -507,24 +555,6 @@ impl ProjectMcpServers for ClaudeProjectServers {
     }
 }
 
-// Block calls until the replacement process starts. Never block a different declaration
-// that took this name during the provider read.
-async fn defer_run_switch(
-    live: &LiveClaudeSession,
-    binding: &McpServerBindingRef,
-    name: &McpServerName,
-    enabled: bool,
-) {
-    live.launch_held.require_relaunch_before_next_turn();
-    if !enabled
-        && live
-            .mcp_binding(name)
-            .is_none_or(|(source, _)| &source == binding)
-    {
-        live.block_mcp_server(name.clone()).await;
-    }
-}
-
 // Sends `mcp_toggle` to `live` and reads its servers again, so its list shows the switch. Fails
 // with `provider.unavailable` where the read does not show the server switched, its cause Claude
 // Code's words where it refused the request.
@@ -532,13 +562,18 @@ async fn switch_live_process(
     live: &LiveClaudeSession,
     server_name: &McpServerName,
     enabled: bool,
+    current: Option<ClaudeControlGuard>,
 ) -> Result<(), DriverError> {
     let answer = live
         .channel
-        .send_control_request(ClaudeControlRequest::McpToggle {
-            server_name: server_name.as_str().to_owned(),
-            enabled,
-        })
+        .send_control_request_if(
+            ClaudeControlRequest::McpToggle {
+                server_name: server_name.as_str().to_owned(),
+                enabled,
+            },
+            current,
+            None,
+        )
         .await;
     let read = live.read_mcp_status().await;
     let mut rows = read

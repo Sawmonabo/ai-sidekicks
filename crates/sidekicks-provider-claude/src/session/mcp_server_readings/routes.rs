@@ -179,8 +179,16 @@ impl LiveClaudeSession {
                     }
                 }
             }
+            // Until report_mcp_servers publishes this answer, the previous statuses
+            // cannot describe the declarations below.
+            readings.confirmed_status = false;
             readings.lifetimes.clone_from(&lifetimes);
-            blocked.extend(readings.blocked_until_relaunch.iter().cloned());
+            readings.blocked_until_relaunch.retain(|name, original| {
+                original
+                    .as_ref()
+                    .is_none_or(|lifetime| lifetimes.get(name) == Some(lifetime))
+            });
+            blocked.extend(readings.blocked_until_relaunch.keys().cloned());
             readings.blocked_for_runs.clone_from(&blocked);
             readings.update_resources(rows, &bindings, None);
             readings.bindings.clone_from(&bindings);

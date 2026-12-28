@@ -19,6 +19,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::{FreeFormText, is_ecmascript_whitespace};
 use sidekicks_ipc::redaction::sanitize_failure_reason;
+use sidekicks_std::keyed_lock::KeyHold;
 
 use crate::driver::mcp_server::project_servers::ReportedToolServer;
 
@@ -194,6 +195,12 @@ pub trait McpServerStatusSink: Send + Sync {
     /// while no process runs; a driver whose switch of a tool server is the project's calls it as
     /// the list changes. A sink that keeps nothing drops it.
     fn keep_reported_servers(&self, _servers: Vec<ReportedToolServer>) {}
+
+    /// Hold the session's own switch through the preference read and live application.
+    /// A sink without a session record has no concurrent writer.
+    fn hold_session_switch(&self) -> BoxFuture<'_, Option<KeyHold<'_, SessionId>>> {
+        ready(None).boxed()
+    }
 
     /// Which servers the leg's process starts switched off; a sink that keeps nothing answers the
     /// provider's own list for the project.

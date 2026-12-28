@@ -1,8 +1,6 @@
-//! The switch of a binding: in the provider's own config where the provider keeps it, settled as
-//! every write to that config is; for a project, where the provider keeps a project's switch of
-//! the person's own servers, through the provider's own switch, read back; else in the daemon's
-//! store, committed with its receipt and no provider call, its config-changed notice sent once the
-//! commit lands.
+//! Provider switches settle against the provider's config, including its project switches.
+//! The daemon commits its own switches with their receipts before notifying readers or
+//! applying a switch for runs to live sessions. The same receipt records confirmed results.
 
 use std::error::Error;
 
@@ -56,11 +54,9 @@ enum McpDaemonSwitch {
 }
 
 impl McpMutationService {
-    /// Switches `request`'s binding on or off: in the provider's config where it keeps the switch;
-    /// for a project, the root the request names or the one the binding is declared at, through
-    /// the provider's own switch where it keeps a project's switch of the person's servers; else
-    /// in the daemon's own store with no provider call, where such a provider's switch for runs
-    /// also reaches its live sessions. Refuses as [`Self::delete`] does, with the
+    /// Uses the provider's switch for the binding or its project where available.
+    /// A daemon switch for runs reaches live sessions after the durable commit.
+    /// Refuses as [`Self::delete`] does, with the
     /// provider's refusal where its project switch did not land, and with
     /// [`McpRefusal::ProjectNotFound`] where a per-project switch names a root no attached project
     /// is at.
