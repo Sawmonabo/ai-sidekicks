@@ -96,18 +96,18 @@ static BOUND_SESSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// A forwarded session retains its history here, but will never publish another
-// version on this mount. A temporary freeze can end, so distinguish it from
-// having no current local chat at all.
+// Only settled moves leave a folder kept purely for history. Until settlement
+// the watch must preserve the edit in case the source regains ownership.
 static VERSION_HOLDER: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "hold.state = 'current' AND holder.state <> '{}' AND {}",
+        "hold.state = 'current' AND holder.state <> '{}'",
         <&'static str>::from(SessionState::PurgeRequested),
-        ownership::local_owner_sql("hold.session_id"),
     )
 });
-static VERSION_HOLDERS: LazyLock<String> =
-    LazyLock::new(|| ordered_holders("@mount", &VERSION_HOLDER));
+static VERSION_HOLDERS: LazyLock<String> = LazyLock::new(|| {
+    let local = ownership::local_or_pending_move_sql("hold.session_id");
+    ordered_holders("@mount", &format!("{} AND {local}", *VERSION_HOLDER))
+});
 
 /// What the mount read adds to a mount's own row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,7 +132,7 @@ pub enum RepoFolderUsageError {
     /// SQLite refused the read, or a stored column does not read as its type.
     #[error("the folder rows could not be read")]
     Database(#[from] rusqlite::Error),
-    /// Every local holder is temporarily frozen. Keep the previous watch watermark.
+    /// No current local holder can publish. Keep the previous watch watermark.
     #[error("the chat folder is waiting for a writable session")]
     VersionBusy,
     /// A folder could not be keyed for another reason than a part that names nothing.
@@ -316,12 +316,12 @@ impl RepoFolderUsage {
             .await
     }
 
-    /// Admit a watch-only write on the first writable current local holder.
-    /// Return none for a folder kept only as history. Fail on a read error
-    /// or when a transfer has temporarily closed admission on every candidate.
+    /// Admit a watch-only write on the first writable holder accepted by `can_publish`.
+    /// Return none for retained history and fail on a read error or if all holders are blocked.
     pub async fn admit_version(
         &self,
         mount: RepoMountId,
+        can_publish: impl Fn(&SessionId) -> bool + Send + 'static,
     ) -> Result<Option<(SessionId, KeyReadHold<'static, SessionId>)>, RepoFolderUsageError> {
         self.reads
             .read(ReadLength::Short, move |connection| {
@@ -332,7 +332,7 @@ impl RepoFolderUsage {
                 while let Some(row) = rows.next()? {
                     let id = text_column(row, 0, |text| SessionId::new(&text))?;
                     waiting = true;
-                    if !ownership::writable(connection, id)? {
+                    if !ownership::writable(connection, id)? || !can_publish(&id) {
                         continue;
                     }
                     let Some(hold) = ownership::SESSION_WRITES.try_read(id) else {
@@ -362,8 +362,9 @@ pub fn version_holder_guard(mount: RepoMountId, session: SessionId) -> WriteStat
         format!(
             "SELECT 1 FROM managed_folder_holds hold
              JOIN sessions holder ON holder.id = hold.session_id
-             WHERE hold.repo_mount_id = @mount AND hold.session_id = @session AND {}",
-            *VERSION_HOLDER
+             WHERE hold.repo_mount_id = @mount AND hold.session_id = @session AND {} AND {}",
+            *VERSION_HOLDER,
+            ownership::writable_sql("hold.session_id"),
         )
     });
     WriteStatement {

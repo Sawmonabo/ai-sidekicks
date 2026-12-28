@@ -185,6 +185,17 @@ impl SessionEventAppender {
             .check_session_write(session_id, SessionWrite::Call(M::DESCRIPTOR.method))
     }
 
+    /// Check whether recovery refuses this event before preparing its payload.
+    /// The append checks again in case the session's recovery status changed.
+    pub fn check_append(
+        &self,
+        session_id: &SessionId,
+        event_type: SessionEventType,
+    ) -> Result<(), SessionAppendRefusal> {
+        self.event_log
+            .check_session_write(session_id, SessionWrite::Append(event_type.as_str()))
+    }
+
     /// Admit a start that may reach its driver before the corresponding event is stored.
     /// A restart that closed admission refuses it.
     pub fn begin_start(&self) -> Option<crate::events::log_service::admission::StartingWork> {

@@ -85,6 +85,20 @@ pub fn local_owner_sql(session: &str) -> String {
     )
 }
 
+/// Discover local sessions and outgoing moves that can still be handed back.
+/// Pending moves stay frozen, so check [`writable`] before acting.
+pub fn local_or_pending_move_sql(session: &str) -> String {
+    format!(
+        "({} OR EXISTS (
+           SELECT 1 FROM session_owners o JOIN session_transfers t ON t.id = o.transfer_id
+           WHERE o.session_id = {session} AND t.session_id = {session}
+             AND t.revision = o.revision AND t.machine_id = o.machine_id
+             AND t.incoming = 0 AND t.mode = 'move' AND t.phase = 'opening'
+         ))",
+        local_owner_sql(session),
+    )
+}
+
 /// A retained prefix can be extended only if this computer previously moved it away.
 /// Fails if the recorded owner cannot be read.
 pub fn forwarded(connection: &Connection, session: SessionId) -> rusqlite::Result<bool> {

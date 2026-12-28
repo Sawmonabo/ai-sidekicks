@@ -17,7 +17,9 @@ use sidekicks_provider::driver::contract::account::{MoveTarget, SessionToMove};
 use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{StoredJsonFault, text_column};
-use sidekicks_store::events::session::ownership::{SESSION_WRITES, local_owner_sql, writable};
+use sidekicks_store::events::session::ownership::{
+    SESSION_WRITES, local_or_pending_move_sql, writable,
+};
 use sidekicks_store::events::session::read::{
     DamagedFromSequenceReader, readable_event_sql, session_read_bound,
 };
@@ -40,15 +42,10 @@ static LOCAL_SESSIONS: LazyLock<String> = LazyLock::new(|| {
                    AND mode = 'move' AND phase = 'complete')
          FROM sessions WHERE state IN ('{}', '{}')
            AND (?1 IS NULL OR sessions.id = ?1)
-           AND ({} OR EXISTS (
-             SELECT 1 FROM session_owners o JOIN session_transfers t ON t.id = o.transfer_id
-             WHERE o.session_id = sessions.id AND t.session_id = sessions.id
-               AND t.revision = o.revision AND t.machine_id = o.machine_id
-               AND t.incoming = 0 AND t.mode = 'move' AND t.phase = 'opening'
-           )) ORDER BY sessions.id",
+           AND {} ORDER BY sessions.id",
         <&'static str>::from(SessionState::Active),
         <&'static str>::from(SessionState::Archived),
-        local_owner_sql("sessions.id"),
+        local_or_pending_move_sql("sessions.id"),
     )
 });
 

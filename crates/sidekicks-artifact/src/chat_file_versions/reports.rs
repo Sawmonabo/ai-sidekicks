@@ -1,8 +1,10 @@
 //! A walk can advance only its own filesystem's watermark, after all of its disk writes.
 
 use std::error::Error;
+use std::sync::Arc;
 use std::time::SystemTime;
 
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_std::retry::read::read_with_one_retry;
@@ -151,8 +153,15 @@ impl ChatFileVersions {
     ) -> Result<(), ChatFileVersionError> {
         read_with_one_retry(
             || async {
-                let Some((holder, _admission)) =
-                    self.folder_usage.admit_version(key.0.repo_mount_id).await?
+                let appender = Arc::clone(&self.appender);
+                let Some((holder, _admission)) = self
+                    .folder_usage
+                    .admit_version(key.0.repo_mount_id, move |session| {
+                        appender
+                            .check_append(session, SessionEventType::ArtifactPublished)
+                            .is_ok()
+                    })
+                    .await?
                 else {
                     // A retained folder can still be read after its last chat
                     // moved away. No local session owns a new disk write.
@@ -163,11 +172,13 @@ impl ChatFileVersions {
                 Ok(())
             },
             |failure| match failure {
-                // A purge or handover can retire the selected session while
-                // another holder still owns the path.
+                // Purge, handover or recovery can close admission after selection.
                 ChatFileVersionError::Artifact(ArtifactError::Refused(refusal)) => matches!(
                     refusal.code,
-                    RefusalCode::SessionNotFound | RefusalCode::SessionChangeRefused
+                    RefusalCode::SessionNotFound
+                        | RefusalCode::SessionChangeRefused
+                        | RefusalCode::SessionRebuilding
+                        | RefusalCode::SessionHistoryDamaged
                 ),
                 ChatFileVersionError::Artifact(ArtifactError::WithCleanup(_)) => false,
                 _ => true,
