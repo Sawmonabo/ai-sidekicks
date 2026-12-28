@@ -171,32 +171,20 @@ async fn record(service: &SessionTransfers, page: &Page) -> Result<(), HandlerEr
             bytes += files::extent(block)?.map_or(0, |range| range.len as u64);
         }
     }
-    // Damage can restore a missing range. Reclaim its reservation before acknowledging
-    // the new gaps, and publish both counters together with the durable positions.
-    let _reservation = if bytes < page.verified_bytes {
-        Some(
-            service
-                .admission
-                .reserve_transfer(page.verified_bytes - bytes)
-                .await
-                .map_err(internal)?,
-        )
-    } else {
-        None
-    };
+    // The operation stays held through this commit even if the sender disconnects.
     let delta = i64::try_from(bytes).map_err(internal)?
         - i64::try_from(page.verified_bytes).map_err(internal)?;
-    service
-        .writer
-        .write(vec![
-            page.receipt(bytes)?,
-            statement(
-                "UPDATE session_transfers SET verified=verified+?
+    let receipt = service.writer.write(vec![
+        page.receipt(bytes)?,
+        statement(
+            "UPDATE session_transfers SET verified=verified+?
              WHERE id=? AND incoming=1 AND phase IN ('sending','checking')",
-                vec![delta.into(), page.key.transfer_id.to_string().into()],
-            ),
-        ])
+            vec![delta.into(), page.key.transfer_id.to_string().into()],
+        ),
+    ]);
+    service
+        .admission
+        .record_transfer_progress(delta, receipt)
         .await
-        .map_err(internal)?;
-    Ok(())
+        .map_err(internal)
 }

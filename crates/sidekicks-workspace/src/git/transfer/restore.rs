@@ -12,11 +12,13 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_platforms::{
-    ConditionalWrite, DirectoryIdentity, FileFacts, HeldFolder, file_facts_of, file_mode_of,
+    ConditionalWrite, DirectoryIdentity, FileFacts, HeldFolder, entry_identity, file_facts_of,
+    file_mode_of,
 };
 use sidekicks_std::file::atomic_write::write_and_flush_while;
 use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot};
 use sidekicks_std::file::hashing_copy::copy_with_sha256;
+use sidekicks_std::missing_entry::MissingEntry as _;
 
 use super::{
     Content, INDEX, Installation, Inventory, TransferError, WorkingFile, WorkspacePayload,
@@ -63,6 +65,37 @@ struct InstallationFiles {
     root: Arc<CopyRoot>,
 }
 
+// Losing the local receipt does not prove that the final rename never landed.
+// Preserve the mount and remaining evidence if any entry occupies its name.
+fn settle_unpublished_chat(payload: &WorkspacePayload, target: &Path) -> Result<(), TransferError> {
+    let parent = target.parent().ok_or(TransferError::Invalid)?;
+    let held = HeldFolder::open_stored(parent, parent)?;
+    let require_absent = || {
+        if entry_identity(target).none_if_missing()?.is_some() {
+            return Err(TransferError::Conflict);
+        }
+        held.require_named_entry(parent)?;
+        Ok(())
+    };
+    require_absent()?;
+    stage::settle(payload, parent)?;
+    held.flush(parent)?;
+    require_absent()
+}
+
+fn checked_paths(inventory: &Inventory) -> Result<BTreeSet<FilesystemPath>, TransferError> {
+    let mut seen = BTreeSet::new();
+    for entry in &inventory.files {
+        files::relative(&entry.path)?;
+        if !seen.insert(entry.path.clone())
+            || (inventory.head.is_none() && matches!(entry.content, Content::Deleted))
+        {
+            return Err(TransferError::Invalid);
+        }
+    }
+    Ok(seen)
+}
+
 pub(super) async fn apply(
     git: &GitRunner,
     payload: &WorkspacePayload,
@@ -76,7 +109,7 @@ pub(super) async fn apply(
         // Registration precedes inventory validation. A rejected payload cannot
         // authorize cleanup, or prevent release of an unpublished reservation.
         let owner = payload.clone();
-        let parent = target.parent().ok_or(TransferError::Invalid)?.to_owned();
+        let target = target.to_owned();
         let unpublished = tokio::task::spawn_blocking(move || {
             owner.check()?;
             let local = owner.path().parent().ok_or(TransferError::Invalid)?;
@@ -84,7 +117,7 @@ pub(super) async fn apply(
                 return Ok::<_, TransferError>(false);
             }
             // With no receipt, only the private stage has authority to undo work.
-            stage::settle(&owner, &parent)?;
+            settle_unpublished_chat(&owner, &target)?;
             Ok(true)
         })
         .await??;
@@ -101,8 +134,8 @@ pub(super) async fn apply(
     {
         return Err(TransferError::Invalid);
     }
-    let inventory = if abort {
-        inventory
+    let (inventory, chat_paths) = if abort {
+        (inventory, None)
     } else {
         let owner = payload.clone();
         let path = match &action {
@@ -111,7 +144,10 @@ pub(super) async fn apply(
         };
         tokio::task::spawn_blocking(move || {
             journal::preflight(&path, &inventory, &owner, chat)?;
-            Ok::<_, TransferError>(inventory)
+            // A malformed chat cannot provide a valid listing for undo. Reject
+            // it before even the unpublished repository is created.
+            let paths = chat.then(|| checked_paths(&inventory)).transpose()?;
+            Ok::<_, TransferError>((inventory, paths))
         })
         .await??
     };
@@ -153,7 +189,11 @@ pub(super) async fn apply(
         )?;
         // A stop before the receipt or a torn final journal entry leaves
         // the private reservation responsible for its unpublished folder.
-        stage::settle(&payload, target.parent().ok_or(TransferError::Invalid)?)?;
+        if chat && abort && setup.is_none() {
+            settle_unpublished_chat(&payload, &target)?;
+        } else {
+            stage::settle(&payload, target.parent().ok_or(TransferError::Invalid)?)?;
+        }
         Ok::<_, TransferError>(setup)
     })
     .await??;
@@ -169,15 +209,14 @@ pub(super) async fn apply(
     let mut index = objects::parse_index(&listing)?;
     let mut by_object: BTreeMap<GitObjectId, Vec<WorkingFile>> = BTreeMap::new();
     let mut literal = Vec::new();
-    let mut seen = BTreeSet::new();
+    let seen = match chat_paths {
+        Some(paths) => paths,
+        None => checked_paths(&inventory)?,
+    };
     for entry in inventory.files {
-        files::relative(&entry.path)?;
-        if !seen.insert(entry.path.clone()) {
-            return Err(TransferError::Invalid);
-        }
         if let Some(Some((object, _))) = index.remove(&entry.path) {
             by_object.entry(object).or_default().push(entry);
-        } else if matches!(entry.content, Content::Deleted) {
+        } else if checkout && matches!(entry.content, Content::Deleted) {
             return Err(TransferError::Invalid);
         } else {
             literal.push(entry);

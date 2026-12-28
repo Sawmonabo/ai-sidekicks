@@ -14,6 +14,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::pause_point::PausePoint;
 use sidekicks_store::data_folder::removal::{CaptureSpace, StoredTree};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
+use sidekicks_store::database::writer::WriteError;
 use sidekicks_store::database::writer::repack::VolumeFreeBytesReader;
 use tokio::io::AsyncWriteExt as _;
 use tokio_util::task::TaskTracker;
@@ -103,6 +104,34 @@ impl UploadAdmission {
         let hold = self.ledger.acquire(()).await;
         self.check_room(bytes, None, false).await?.transfers += bytes;
         Ok(hold)
+    }
+
+    /// Settle the signed change to verified staging bytes with its durable receipt.
+    /// Damage must reacquire room before acknowledging a gap. A failed write
+    /// returns only that provisional charge, preserving all durable promises.
+    pub async fn record_transfer_progress<T>(
+        &self,
+        delta: i64,
+        receipt: impl Future<Output = Result<T, WriteError>>,
+    ) -> Result<(), ArtifactError> {
+        let bytes = delta.unsigned_abs();
+        let _hold = if delta < 0 {
+            Some(self.reserve_transfer(bytes).await?)
+        } else if delta > 0 {
+            Some(self.ledger.acquire(()).await)
+        } else {
+            None
+        };
+        let result = receipt.await;
+        if (delta > 0 && result.is_ok()) || (delta < 0 && result.is_err()) {
+            // The last admission may have observed both the flushed bytes and
+            // their promise. A fresh volume read can reclaim only actual room.
+            let mut space = lock(&self.reservations);
+            let released = bytes.min(space.transfers);
+            space.transfers -= released;
+            space.overlap = space.overlap.saturating_add(released);
+        }
+        result.map(drop).map_err(ArtifactError::from)
     }
 
     /// Charge actual source bytes against unpromised room, without keeping the
