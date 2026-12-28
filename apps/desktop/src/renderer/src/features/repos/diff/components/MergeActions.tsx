@@ -58,16 +58,6 @@ export function MergeActions({
   const method = confirmation?.method;
   return (
     <>
-      {merge.blockers.length > 0 && (
-        <section>
-          <h3 className="meridian-review__heading">Merge requirements</h3>
-          {merge.blockers.map((reason) => (
-            <div key={reason}>
-              <HostingLink url={identity.url} label={reason} />
-            </div>
-          ))}
-        </section>
-      )}
       {merge.autoMerge && (
         <div>Auto-merge enabled{merge.autoMethod && " · " + METHODS[merge.autoMethod]}</div>
       )}

@@ -5,7 +5,7 @@ use semver::Version;
 use serde::Deserialize;
 use serde_json::json;
 use sidekicks_contracts::git::hosting::{
-    ChangeRequestDetail, MergeAction, MergeMethod, MergeOptions,
+    ChangeRequestDetail, MergeAction, MergeBlocker, MergeMethod, MergeOptions,
 };
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::wire::text::NonEmptyText;
@@ -107,11 +107,9 @@ pub(super) async fn options(
         .source_project
         .as_ref()
         .and_then(|project| host.head_repository(&project.full_path));
-    if request.state == "locked" {
+    if request.state == "locked" || (request.state == "opened" && policy.merge_ongoing) {
         let mut pending = MergeOptions::default();
-        pending
-            .blockers
-            .extend(NonEmptyText::new("Merge in progress".into()));
+        pending.blockers.push(MergeBlocker::Merging);
         return Ok((source, pending));
     }
     if request.state != "opened" {
@@ -128,9 +126,7 @@ pub(super) async fn options(
             auto_merge: policy.auto_merge_enabled,
             ..MergeOptions::default()
         };
-        options
-            .blockers
-            .extend(NonEmptyText::new("Waiting for the latest diff".into()));
+        options.blockers.push(MergeBlocker::PreparingDiff);
         return Ok((source, options));
     }
     Ok((source, policy.options(&project, request, viewer)))
@@ -162,21 +158,19 @@ impl Policy {
             return options;
         }
         let status = request.status.detailed_merge_status.as_deref();
-        let blocked = if self.merge_ongoing {
-            Some("Merge in progress")
-        } else if request.status.has_conflicts == Some(true) || status == Some("conflict") {
-            Some("Resolve conflicts")
+        let blocked = if request.status.has_conflicts == Some(true) || status == Some("conflict") {
+            Some(MergeBlocker::Conflicts)
         } else if request.status.draft {
-            Some("Mark the merge request ready")
+            Some(MergeBlocker::Draft)
         } else if !self.user_permissions.can_merge {
-            Some("Merge permission required")
+            Some(MergeBlocker::Access)
         } else if method.is_none() {
-            Some("Check the project’s merge method on GitLab")
+            Some(MergeBlocker::MergeMethod)
         } else {
             None
         };
         if let Some(reason) = blocked {
-            options.blockers.extend(NonEmptyText::new(reason.into()));
+            options.blockers.push(reason);
             return options;
         }
         let mut methods = Vec::new();
@@ -197,20 +191,22 @@ impl Policy {
             options.methods = methods;
         } else {
             let reason = match status {
-                Some("not_approved") => "Approval required",
-                Some("requested_changes") => "Address requested changes",
-                Some("ci_still_running") => "Pipeline still running",
-                Some("ci_must_pass" | "security_policy_pipeline_check") => "Pipeline must pass",
-                Some("discussions_not_resolved") => "Resolve open discussions",
-                Some("status_checks_must_pass") => "Status checks must pass",
-                Some("need_rebase") => "Rebase the branch",
-                Some("merge_request_blocked") => "Waiting for another merge request",
-                Some("checking" | "unchecked" | "preparing" | "approvals_syncing") => {
-                    "Checking merge requirements"
+                Some("not_approved") => MergeBlocker::Approval,
+                Some("requested_changes") => MergeBlocker::RequestedChanges,
+                Some("ci_still_running") => MergeBlocker::PipelineRunning,
+                Some("ci_must_pass" | "security_policy_pipeline_check") => {
+                    MergeBlocker::PipelineRequired
                 }
-                _ => "Check merge requirements on GitLab",
+                Some("discussions_not_resolved") => MergeBlocker::Discussions,
+                Some("status_checks_must_pass") => MergeBlocker::Checks,
+                Some("need_rebase") => MergeBlocker::Rebase,
+                Some("merge_request_blocked") => MergeBlocker::Dependency,
+                Some("checking" | "unchecked" | "preparing" | "approvals_syncing") => {
+                    MergeBlocker::Evaluating
+                }
+                _ => MergeBlocker::Requirements,
             };
-            options.blockers.extend(NonEmptyText::new(reason.into()));
+            options.blockers.push(reason);
         }
         options
     }

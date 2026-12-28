@@ -3,7 +3,7 @@
 
 use sidekicks_contracts::git::hosting::{
     ChangeRequestDetail, ChangeRequestIdentity, ChangeRequestState, GitHostKind, MergeAction,
-    MergeOptions, ReviewContext,
+    MergeBlocker, MergeOptions, ReviewContext,
 };
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 
@@ -120,7 +120,11 @@ impl Confirmation<'_> {
                         && current.merge.auto_merge
                         && current.merge.auto_method == Some(method))
             }
-            MergeAction::CancelAutoMerge { .. } => open && !current.merge.auto_merge,
+            MergeAction::CancelAutoMerge { .. } => {
+                // GitLab suppresses auto-merge details while a merge is in progress.
+                open && !current.merge.auto_merge
+                    && !current.merge.blockers.contains(&MergeBlocker::Merging)
+            }
         }
     }
 }

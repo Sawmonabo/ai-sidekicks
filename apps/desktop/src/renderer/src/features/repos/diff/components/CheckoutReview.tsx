@@ -47,6 +47,7 @@ import { CommitPicker } from "./CommitPicker.js";
 import { ComparisonChanges } from "./ComparisonChanges.js";
 import { HeldNote } from "./HeldNote.js";
 import { HostingLink } from "./HostingLink.js";
+import { LinkedSessions } from "./LinkedSessions.js";
 import { HostedRequest } from "./HostedRequest.js";
 import { RequestPicker } from "./RequestPicker.js";
 import { RequestPreferences } from "./RequestPreferences.js";
@@ -172,8 +173,8 @@ export function CheckoutReview({
     relationships,
     repoMountId,
   );
-  const { host, hosted, selected, count, link } = choices;
-  const request = hosted?.request;
+  const { host, hosted: readingRequest, selected, count, link } = choices;
+  const request = readingRequest?.request;
   const kind = selected?.hostKind ?? choices.branchKind;
   const words = requestWords(kind);
   const sameRequest = showingRequest && comparison.requestUrl === selected?.url;
@@ -181,9 +182,13 @@ export function CheckoutReview({
   // The Notes tab can post without opening this request's patch. Pin its form independently.
   const { value: target, publish: pin } = useSubjectScopedState(
     session,
-    request?.url,
+    showingRequest || showNotes ? selected?.url : undefined,
     () => request && reviewTarget(request, patch),
   );
+  // Keep the reviewed account and head pinned across an interruption in host reads.
+  useEffect(() => {
+    if (!target && request) pin(reviewTarget(request, patch));
+  }, [target, request, patch, pin]);
   const requested = checkout.target;
   const anchor = requested?.comparison;
   const lookup = useCatalogPath(diff, anchor ? requested?.path : undefined);
@@ -240,6 +245,18 @@ export function CheckoutReview({
     sameRequest && patch && !moved && !checkout.stale && !comparison.commitId && !comparison.range,
   );
   const ready = sameRequest ? checkout.isCurrent : showNotes;
+  const current = !!host.readAt && !host.failed && !moved;
+  const hosted =
+    readingRequest && !current
+      ? { ...readingRequest, writable: false, canEdit: false }
+      : readingRequest;
+  const requestKey =
+    request && JSON.stringify([request.url, request.headCommitId, request.reviewContext]);
+  const canStartDraft =
+    current &&
+    !reviewingOlderCommit &&
+    !checkout.stale &&
+    (checkout.isCurrent || state.kind === "failed");
   const reason =
     moved || (!showNotes && showingRequest && checkout.stale)
       ? `${words.name} moved on — reload`
@@ -548,7 +565,8 @@ export function CheckoutReview({
           showingRequest &&
           hosted && (
             <HostedRequest
-              key={hosted.request.url}
+              key={requestKey}
+              current={current}
               review={hosted}
               diff={canPlaceThreads ? diff : undefined}
               retryLost={checkout.retryLost}
@@ -556,12 +574,28 @@ export function CheckoutReview({
             />
           )
         )}
+        {!showNotes && showingRequest && selected && (
+          <LinkedSessions
+            key={selected.url}
+            review={{
+              ...review,
+              identity: selected,
+              request: canStartDraft ? request : undefined,
+              revision: links,
+            }}
+            reload={
+              request && !host.failed && (moved || reviewingOlderCommit || checkout.stale)
+                ? reload
+                : undefined
+            }
+          />
+        )}
         {!showNotes && showingRequest && !selected && (
           <HostingLink label="Open request in browser" url={comparison.requestUrl} />
         )}
         {!showNotes && showingRequest && hosted && (
           <MergeActions
-            key={hosted.identity.url}
+            key={requestKey}
             review={hosted}
             readAt={host.readAt}
             reload={reload}

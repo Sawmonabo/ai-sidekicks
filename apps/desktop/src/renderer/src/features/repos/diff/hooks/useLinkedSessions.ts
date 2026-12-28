@@ -12,17 +12,31 @@ import { canUseProjectFolder, projectLists } from "#renderer/store/projects/list
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import { canEditSession, canOpenSession } from "#renderer/store/session/directory/state.js";
-import type { HostedReview } from "../review.js";
+import type { HostedReview, ReviewSession } from "../review.js";
+
+/** Linked sessions are local. Only suggestions and new drafts need a verified head. */
+export interface LinkedReview extends ReviewSession {
+  readonly identity: HostedReview["identity"];
+  readonly request: HostedReview["request"] | undefined;
+  readonly revision: object | undefined;
+}
 
 /** Only an expanded disclosure asks for the reverse projection and local checkout facts. */
-export function useLinkedSessions({ bridge, session, sessionId, identity, request }: HostedReview) {
+export function useLinkedSessions({
+  bridge,
+  session,
+  sessionId,
+  identity,
+  request,
+  revision,
+}: LinkedReview) {
   const clock = useClock();
   const { directory, recheckDirectory } = useAttention();
   const feed = projectListFeedFor(bridge);
   const projects = useProjectList(feed);
   const links = useDaemonRead(
     (signal) => callDaemon(bridge, "git.changeRequest.sessions", { request: identity }, { signal }),
-    request,
+    revision,
     { subject: session, key: identity.url },
   );
   const available = useMemo(
@@ -35,11 +49,13 @@ export function useLinkedSessions({ bridge, session, sessionId, identity, reques
         : [],
     [projects],
   );
-  const { headRepository, headCommitId, headBranch } = request;
+  const headRepository = request?.headRepository;
+  const headCommitId = request?.headCommitId;
+  const headBranch = request?.headBranch;
   const key = structuralKey([
     identity.url,
     headRepository ?? "",
-    headCommitId,
+    headCommitId ?? "",
     ...available.map((project) => project.repoMountId ?? ""),
   ]);
   const { read, state } = useWindowTriggeredRead<GitChangeRequestProjectsResponse>(
@@ -47,7 +63,7 @@ export function useLinkedSessions({ bridge, session, sessionId, identity, reques
     session,
     key,
     () =>
-      !available.length
+      !request || !available.length
         ? undefined
         : new PushDrivenRead({
             clock,
@@ -82,6 +98,7 @@ export function useLinkedSessions({ bridge, session, sessionId, identity, reques
       const onBranch =
         !!mount &&
         row.shape === "project" &&
+        !!headBranch &&
         row.branch === headBranch &&
         !!byMount.get(mount)?.isSource;
       return {
@@ -98,7 +115,7 @@ export function useLinkedSessions({ bridge, session, sessionId, identity, reques
     });
     const targets = available.flatMap((project) => {
       const match = project.repoMountId && byMount.get(project.repoMountId);
-      return match && match.isTarget
+      return headCommitId && match && match.isTarget
         ? [{ project, atHead: match.checkoutHead === headCommitId }]
         : [];
     });

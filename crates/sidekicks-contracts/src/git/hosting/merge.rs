@@ -3,8 +3,6 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::wire::text::NonEmptyText;
-
 /// How the host integrates the change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +41,50 @@ pub enum MergeAction {
     },
 }
 
+/// A host requirement with its own explanation or matching detail in Review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum MergeBlocker {
+    /// The current viewer needs permission to merge.
+    Access,
+    /// The author must mark the request ready.
+    Draft,
+    /// The target uses the host's merge queue.
+    Queue,
+    /// The branches conflict.
+    Conflicts,
+    /// A reviewer requested changes.
+    RequestedChanges,
+    /// Required approvals are missing.
+    Approval,
+    /// The source branch is behind the target.
+    Behind,
+    /// The protected branch has outstanding requirements.
+    BranchRules,
+    /// The host is evaluating its requirements.
+    Evaluating,
+    /// A merge is already in progress.
+    Merging,
+    /// The host is preparing a new comparison.
+    PreparingDiff,
+    /// The project's merge method could not be established.
+    MergeMethod,
+    /// The pipeline has not finished.
+    PipelineRunning,
+    /// The pipeline must pass.
+    PipelineRequired,
+    /// Open discussions must be resolved.
+    Discussions,
+    /// The host requires passing status checks.
+    Checks,
+    /// The source branch must be rebased.
+    Rebase,
+    /// Another request must merge first.
+    Dependency,
+    /// The host did not specify which requirements remain.
+    Requirements,
+}
+
 /// Available methods and pending host state. An empty list grants no action.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -64,5 +106,5 @@ pub struct MergeOptions {
     /// Whether this account can withdraw the pending auto-merge.
     pub can_cancel: bool,
     /// Outstanding host requirements.
-    pub blockers: Vec<NonEmptyText>,
+    pub blockers: Vec<MergeBlocker>,
 }

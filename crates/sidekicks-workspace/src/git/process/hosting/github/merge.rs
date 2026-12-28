@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use serde_json::json;
 use sidekicks_contracts::git::hosting::{
-    ChangeRequestDetail, MergeAction, MergeMethod, MergeOptions, ReviewContext,
+    ChangeRequestDetail, MergeAction, MergeBlocker, MergeMethod, MergeOptions, ReviewContext,
 };
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::wire::text::NonEmptyText;
@@ -12,7 +12,8 @@ use super::super::merge::Confirmation;
 use super::{GitHosting, HostingError, Id, PullRequest, SUMMARY, graph, project};
 
 pub(super) const FIELDS: &str = "
-    mergeStateStatus canBeRebased isMergeQueueEnabled viewerCanEnableAutoMerge viewerCanDisableAutoMerge
+    mergeStateStatus canBeRebased isMergeQueueEnabled
+    viewerCanEnableAutoMerge viewerCanDisableAutoMerge
     autoMergeRequest { mergeMethod }
     repository { viewerPermission mergeCommitAllowed rebaseMergeAllowed squashMergeAllowed }
     baseRef { branchProtectionRule { requiresLinearHistory } }
@@ -81,22 +82,17 @@ impl Permissions {
             repo.viewer_permission.as_deref(),
             Some("ADMIN" | "MAINTAIN" | "WRITE")
         );
-        let mut block = |message: &str| {
-            options
-                .blockers
-                .push(NonEmptyText::new(message.to_owned()).expect("a blocker"));
-        };
         if !can_write {
-            block("Write access required");
+            options.blockers.push(MergeBlocker::Access);
         }
         if request.is_draft {
-            block("Mark the pull request ready for review");
+            options.blockers.push(MergeBlocker::Draft);
         }
         if self.is_merge_queue_enabled {
-            block("Use the merge queue on GitHub");
+            options.blockers.push(MergeBlocker::Queue);
         }
         if request.mergeable == "CONFLICTING" || self.merge_state_status == "DIRTY" {
-            block("Resolve conflicts");
+            options.blockers.push(MergeBlocker::Conflicts);
         }
         if request.is_draft
             || self.is_merge_queue_enabled
@@ -107,15 +103,15 @@ impl Permissions {
             return options;
         }
         match request.review_decision.as_deref() {
-            Some("CHANGES_REQUESTED") => block("Address requested changes"),
-            Some("REVIEW_REQUIRED") => block("Approval required"),
+            Some("CHANGES_REQUESTED") => options.blockers.push(MergeBlocker::RequestedChanges),
+            Some("REVIEW_REQUIRED") => options.blockers.push(MergeBlocker::Approval),
             _ => {}
         }
         match self.merge_state_status.as_str() {
-            "BEHIND" => block("Update the branch"),
-            "BLOCKED" => block("Check branch requirements on GitHub"),
+            "BEHIND" => options.blockers.push(MergeBlocker::Behind),
+            "BLOCKED" => options.blockers.push(MergeBlocker::BranchRules),
             "CLEAN" | "HAS_HOOKS" | "UNSTABLE" if request.mergeable == "MERGEABLE" => {}
-            _ => block("Checking merge requirements"),
+            _ => options.blockers.push(MergeBlocker::Evaluating),
         }
         let linear = self
             .base_ref

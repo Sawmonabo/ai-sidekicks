@@ -9,24 +9,29 @@ import { projectDestinationOf } from "#renderer/services/daemon/folder.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
 import { actionFailure } from "../../acts/failure.js";
-import { useLinkedSessions } from "../hooks/useLinkedSessions.js";
+import { useLinkedSessions, type LinkedReview } from "../hooks/useLinkedSessions.js";
 import { useReviewAct } from "../hooks/useReviewAct.js";
 import type { HostedReview } from "../review.js";
 import "./LinkedSessions.css";
 
 /** A branch match is a suggestion. Only stored relationships belong to the linked list. */
-export function LinkedSessions({ review }: { readonly review: HostedReview }): React.JSX.Element {
+export function LinkedSessions({ review, reload }: LinkedSessionsProps): React.JSX.Element {
   const [open, setOpen] = useState(false);
   return (
     <details onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>Linked sessions</summary>
-      {open && <SessionChoices key={review.identity.url} review={review} />}
+      {open && <SessionChoices review={review} reload={reload} />}
     </details>
   );
 }
 
-function SessionChoices({ review }: { readonly review: HostedReview }): React.JSX.Element {
-  const { bridge, session, sessionId, identity } = review;
+interface LinkedSessionsProps {
+  readonly review: LinkedReview;
+  readonly reload: (() => void) | undefined;
+}
+
+function SessionChoices({ review, reload }: LinkedSessionsProps): React.JSX.Element {
+  const { bridge, session, sessionId, identity, request } = review;
   const { openSession } = useSessionDestinations();
   const { pending, reading, run, clear } = useReviewAct(session, identity.url);
   const [selected, select] = useState("");
@@ -74,12 +79,12 @@ function SessionChoices({ review }: { readonly review: HostedReview }): React.JS
           {list.branch.length > 0 && (
             <section>
               <h3 className="meridian-review__heading">
-                On branch · <bdi>{review.request.headBranch}</bdi>
+                On branch · <bdi>{request?.headBranch}</bdi>
               </h3>
               {list.branch.map(entry)}
             </section>
           )}
-          {(list.choices.length > 0 || pending) && (
+          {review.canEdit && request && (list.choices.length > 0 || pending) && (
             <div className="meridian-review__line">
               <select
                 className="meridian-form__input"
@@ -137,7 +142,11 @@ function SessionChoices({ review }: { readonly review: HostedReview }): React.JS
           )}
         </>
       )}
-      {list.projectFailure ? (
+      {!review.canEdit ? null : reload ? (
+        <button type="button" className="meridian-clickable-word" onClick={reload}>
+          Reload to open a draft at the latest commit
+        </button>
+      ) : !request ? null : list.projectFailure ? (
         <InlineRefusal
           isQuiet
           code="request-projects"
@@ -147,7 +156,12 @@ function SessionChoices({ review }: { readonly review: HostedReview }): React.JS
       ) : list.waitingForProjects ? (
         !list.waiting && <LoadingNotice clock={list.clock} title="Loading projects…" />
       ) : list.targets.length ? (
-        <DraftChoice key={review.request.headCommitId} review={review} targets={list.targets} />
+        <DraftChoice
+          key={JSON.stringify([request.headCommitId, request.reviewContext])}
+          identity={identity}
+          request={request}
+          targets={list.targets}
+        />
       ) : (
         <span>
           No attached checkout · <bdi>{requestRepository(identity)}</bdi>
@@ -158,16 +172,15 @@ function SessionChoices({ review }: { readonly review: HostedReview }): React.JS
 }
 
 function DraftChoice({
-  review,
+  identity,
+  request,
   targets,
 }: {
-  readonly review: HostedReview;
+  readonly identity: HostedReview["identity"];
+  readonly request: HostedReview["request"];
   readonly targets: ReturnType<typeof useLinkedSessions>["targets"];
 }): React.JSX.Element {
-  const {
-    identity,
-    request: { headCommitId, reviewContext },
-  } = review;
+  const { headCommitId, reviewContext } = request;
   const { openDraft } = useSessionDestinations();
   const [mount, choose] = useState("");
   const [boundMount, setBoundMount] = useState<string>();

@@ -1,7 +1,7 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { formatDateTime } from "#renderer/lib/wire/figures.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
-import { LinkedSessions } from "./LinkedSessions.js";
+import { MergeRequirements } from "./MergeRequirements.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
@@ -25,11 +25,13 @@ import { ReviewThreadCard } from "./ReviewThreadCard.js";
 /** Host updates change these rows independently of the patch the reader has open. */
 export function HostedRequest({
   review,
+  current,
   diff,
   retryLost,
   jump,
 }: {
   readonly review: HostedReview;
+  readonly current: boolean;
   readonly diff: DiffModel | undefined;
   readonly retryLost: (() => void) | undefined;
   readonly jump: (line: ReviewLine) => void;
@@ -38,6 +40,9 @@ export function HostedRequest({
   const { reviews, requestedReviewers, state, mergeable, reviewDecision, threads, checks } =
     request;
   const [opened, setOpened] = useState<string>();
+  const reviewers = useRef<HTMLDivElement>(null);
+  const checksPanel = useRef<HTMLDetailsElement>(null);
+  const discussion = useRef<HTMLDetailsElement>(null);
   const locale = useClockLocale();
   const words = requestWords(review.identity.hostKind);
   const summary = request.description?.trim().split(/\r?\n/u, 1)[0];
@@ -88,37 +93,45 @@ export function HostedRequest({
           <div className="meridian-review__words">{request.description}</div>
         </details>
       )}
-      {verdicts.size === 0 ? (
-        <div>{NO_REVIEWER_VERDICT_COPY}</div>
-      ) : (
-        <section>
-          <h3 className="meridian-review__heading">Reviews</h3>
-          {Array.from(verdicts, ([reviewer, verdict]) => (
-            <div className="meridian-review__line" key={reviewer}>
-              <bdi>{reviewer}</bdi>
-              <Status
-                label={verdict === "changesRequested" ? "changes requested" : verdict}
-                status={REVIEWER_VERDICT_PRESENTATION[verdict]}
-              />
-            </div>
-          ))}
-        </section>
-      )}
-      {pending.size > 0 && (
-        <section>
-          <h3 className="meridian-review__heading">Review requested</h3>
-          {Array.from(pending, (name) => (
-            <div key={name}>
-              <bdi>{name}</bdi>
-            </div>
-          ))}
-        </section>
-      )}
+      <MergeRequirements
+        review={review}
+        reviewers={reviewers}
+        checks={checksPanel}
+        discussion={discussion}
+      />
+      <div ref={reviewers} tabIndex={-1}>
+        {verdicts.size === 0 ? (
+          <div>{NO_REVIEWER_VERDICT_COPY}</div>
+        ) : (
+          <section>
+            <h3 className="meridian-review__heading">Reviews</h3>
+            {Array.from(verdicts, ([reviewer, verdict]) => (
+              <div className="meridian-review__line" key={reviewer}>
+                <bdi>{reviewer}</bdi>
+                <Status
+                  label={verdict === "changesRequested" ? "changes requested" : verdict}
+                  status={REVIEWER_VERDICT_PRESENTATION[verdict]}
+                />
+              </div>
+            ))}
+          </section>
+        )}
+        {pending.size > 0 && (
+          <section>
+            <h3 className="meridian-review__heading">Review requested</h3>
+            {Array.from(pending, (name) => (
+              <div key={name}>
+                <bdi>{name}</bdi>
+              </div>
+            ))}
+          </section>
+        )}
+      </div>
       {checks.length > 0 && (
-        <details open={checks.some((check) => check.status === "failure")}>
+        <details ref={checksPanel} open={checks.some((check) => check.status === "failure")}>
           <summary>Checks · {checks.length}</summary>
           {checks.map((check) => {
-            const expanded = check.checkId === opened;
+            const expanded = current && check.checkId === opened;
             return (
               <div key={check.checkId}>
                 <div className="meridian-review__line">
@@ -126,7 +139,7 @@ export function HostedRequest({
                     status={CHECK_STATUS_PRESENTATION[check.status]}
                     label={CHECK_STATUS_PRESENTATION[check.status].meaning}
                   />
-                  {check.status === "failure" ? (
+                  {current && check.status === "failure" ? (
                     <button
                       type="button"
                       className="meridian-clickable-word"
@@ -152,7 +165,7 @@ export function HostedRequest({
       {anchors.failure && (
         <InlineRefusal {...anchors.failure} onTryAgain={retryLost ?? anchors.retry} />
       )}
-      <details open={unresolved > 0}>
+      <details ref={discussion} open={unresolved > 0}>
         <summary>
           Discussion · {request.comments.length + threads.length} · {unresolved} unresolved
         </summary>
@@ -181,7 +194,6 @@ export function HostedRequest({
           );
         })}
       </details>
-      <LinkedSessions review={review} />
     </>
   );
 }

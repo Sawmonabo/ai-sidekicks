@@ -93,6 +93,7 @@ export function ReviewThreadCard({
           </button>
         )}
         <SendToAgent
+          key={JSON.stringify([key, request.headCommitId, comments.at(-1)?.commentId])}
           review={review}
           label="Send to the Sidekick"
           content={() =>

@@ -22,7 +22,7 @@ export function SendToAgent({
     <>
       <HoverLabel
         textRole="description"
-        text={isLive ? "Send from the chat box while the sidekick is working" : undefined}
+        text={isLive ? "Send from the chat box while the Sidekick is working" : undefined}
       >
         <button
           type="button"

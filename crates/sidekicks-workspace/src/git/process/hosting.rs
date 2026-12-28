@@ -548,7 +548,7 @@ impl<'repo> GitHosting<'repo> {
         }
     }
 
-    /// Read only the live commit and permanent identities needed to start a reviewed session.
+    /// Read the live commit and permanent identities without reading the discussions.
     pub(crate) async fn reviewed_head(
         &self,
         number: ChangeRequestNumber,
@@ -711,10 +711,22 @@ impl<'repo> GitHosting<'repo> {
         &self,
         request: &GitCheckLogReadRequest,
     ) -> Result<GitCheckLogReadResponse, HostingError> {
-        match self.kind {
+        // A CLI account can change between the check lookup and the separate job log read.
+        // Never return this output to a different viewer or a replacement request.
+        let verify = || async {
+            let (head, context) = self.reviewed_head(request.change_request_number).await?;
+            if context != request.review_context || head != request.head_commit_id {
+                return Err(HostingError::Refused);
+            }
+            Ok(())
+        };
+        verify().await?;
+        let log = match self.kind {
             GitHostKind::Github => github::check_log(self, request).await,
             GitHostKind::Gitlab => gitlab::check_log(self, request).await,
-        }
+        }?;
+        verify().await?;
+        Ok(log)
     }
 
     /// Resolves the exact base and head the host reports. Missing objects are fetched without

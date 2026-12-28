@@ -26,7 +26,7 @@ mod merge;
 mod thread;
 
 pub use identity::ChangeRequestIdentity;
-pub use merge::{MergeAction, MergeMethod, MergeOptions};
+pub use merge::{MergeAction, MergeBlocker, MergeMethod, MergeOptions};
 pub use thread::{
     GitReviewThreadReplyRequest, GitReviewThreadReplyResponse, GitReviewThreadResolveRequest,
     GitReviewThreadResolveResponse, ResolvedThreadState,
@@ -751,6 +751,10 @@ pub struct GitCheckLogReadRequest {
     pub change_request_number: ChangeRequestNumber,
     /// The address of the request the person selected.
     pub request_url: HostingAddress,
+    /// The head whose failing checks were shown.
+    pub head_commit_id: GitObjectId,
+    /// The account and permanent request identity that supplied the check.
+    pub review_context: ReviewContext,
     /// The check.
     pub check_id: HostHandle,
 }
@@ -788,6 +792,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<GitHostKind>(),
         Definition::read::<ChangeRequestIdentity>(),
         Definition::read::<MergeMethod>(),
+        Definition::read::<MergeBlocker>(),
         Definition::read::<MergeOptions>(),
         Definition::read::<MergeAction>(),
         Definition::read::<ChangeRequestState>(),

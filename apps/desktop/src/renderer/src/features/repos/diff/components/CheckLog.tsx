@@ -31,7 +31,13 @@ export function CheckLog({
   type Reply = DaemonReply<GitCheckLogReadResponse>;
   const { value } = useSubjectRead<Reply, Reply | undefined>(
     bridge,
-    JSON.stringify([sessionId, request.url, request.headCommitId, check.checkId]),
+    JSON.stringify([
+      sessionId,
+      request.url,
+      request.headCommitId,
+      request.reviewContext,
+      check.checkId,
+    ]),
     (_key, signal) =>
       callDaemon(
         bridge,
@@ -40,6 +46,8 @@ export function CheckLog({
           sessionId,
           changeRequestNumber: request.number,
           requestUrl: request.url,
+          headCommitId: request.headCommitId,
+          reviewContext: request.reviewContext,
           checkId: check.checkId,
         },
         { signal },
@@ -66,7 +74,7 @@ export function CheckLog({
       <div className="meridian-review__line">
         <SendToAgent
           review={review}
-          label="Send failure to the sidekick"
+          label="Send failure to the Sidekick"
           content={() => `Check failed · ${check.name}\n${log.text}`}
         />
         <HostingLink label="Open in browser" url={log.runUrl ?? check.runUrl} />
