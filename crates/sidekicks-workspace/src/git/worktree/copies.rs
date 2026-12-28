@@ -55,23 +55,41 @@ static NAMES: LazyLock<Arc<PathHolds>> = LazyLock::new(Arc::default);
 /// Operations addressed to the distribution holding the original tree.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Task {
+    /// Check whether the path resolves on this filesystem.
     Exists(PathBuf),
+    /// Read local changes, ignored entries and submodule data before removal.
     FileRisks(PathBuf, RiskRead),
+    /// Fingerprint a failed setup when the checkout can account for all its data.
     SetupDigest(PathBuf),
+    /// Bind cleanup to the current checkout and Git record.
     SelectCleanup(Box<WorktreeSource>, PathBuf),
+    /// Run the selected cleanup step, requesting approval for merged worktrees.
     Clean(Box<CleanupSource>, PathBuf, CleanupStep, bool),
+    /// Count bytes in the kept folder, counting each hard-linked file once.
     Measure(PathBuf),
+    /// Delete the kept copy under the specified ownership checks.
     Delete(PathBuf, Option<PathBuf>, RemovedWorktreeId, KeptDeletion),
+    /// Check that Git can use a restored worktree.
     Verify(PathBuf),
+    /// Create a detached checkout for reviewing staged changes.
     OpenStaged(PathBuf),
+    /// Remove the detached review checkout and its Git records.
     CloseStaged(PathBuf, PathBuf),
+    /// List interrupted copies, excluding those still in progress.
     Leftovers,
+    /// Remove a staging folder only if its kept copy still claims it.
     RemoveLeftover(PathBuf),
+    /// Read a linked checkout for comparison or registration.
     Registration(PathBuf, RegistrationRead),
+    /// Verify both Git links and the lock reason after an interrupted add.
     LockedPair(PathBuf, PathBuf, PathBuf, String),
+    /// Repair links while rebuilding an interrupted move.
     RebuildLink(Box<Transfer>),
+    /// Transfer the links with desktop approval, resuming a prior write if supplied.
     Relink(Box<Transfer>, Option<Box<IssuedLink>>),
+    /// Verify the registered checkout and capture its current removal source.
     Identify(PathBuf, RegisteredWorktree),
+    /// Move the worktree aside after recording the discard and its saved state.
     Keep(
         PathBuf,
         PathBuf,
@@ -79,7 +97,9 @@ pub(crate) enum Task {
         WorktreeCopy,
         Box<WorktreeSource>,
     ),
+    /// Return a moved checkout and renew its registration if needed.
     UndoKeep(Box<MovedAsideWorktree>),
+    /// Locate both trees and return any unverified original after interruption.
     RecoverDiscard(
         PathBuf,
         PathBuf,
@@ -87,13 +107,21 @@ pub(crate) enum Task {
         Option<PathBuf>,
         Option<RegisteredWorktree>,
     ),
+    /// Place a kept checkout on its mount and record the restored tree.
     Restore(Box<(RemovedWorktreeRow, KeptCopyMount)>),
+    /// Roll back a marked placement while preserving its kept copy.
     UndoRestore(PutBackMark, WorktreeCopy),
+    /// Retire the old Git record and refs still owned by a completed discard.
     RemoveStale {
+        /// The discard that claimed the copy.
         id: RemovedWorktreeId,
+        /// The folder containing the saved checkout and its ownership claim.
         kept: PathBuf,
+        /// The original linked worktree record in the common Git directory.
         record: PathBuf,
+        /// The checkout path before the discard.
         original: PathBuf,
+        /// Whether to release unmarked reservations left by an interrupted restore.
         clear_names: bool,
     },
 }
@@ -186,7 +214,10 @@ pub(crate) async fn recover(
         return exchange(store, place, task, Row::Returning(returns)).await;
     }
     check_discard(root, tree, kept, id)?;
-    recover_discard(tree, kept, id, record, registered, &returns).await
+    Box::pin(recover_discard(
+        tree, kept, id, record, registered, &returns,
+    ))
+    .await
 }
 
 /// Performs one worktree operation that requires no database callbacks.
@@ -395,7 +426,8 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                         removed_worktree_id: &id,
                         copy: &copy,
                     };
-                    let moved = move_worktree_aside(tools(&git, &copies), aside, &desktop).await;
+                    let moved =
+                        Box::pin(move_worktree_aside(tools(&git, &copies), aside, &desktop)).await;
                     match moved {
                         Ok(moved) => Ok(Kept::Moved(Box::new(moved))),
                         Err(MoveAsideError::Incomplete(error)) => {
@@ -428,8 +460,7 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             let git = git.clone();
             records::serve(stream, async move |desktop, copies| {
                 records::hold_discard(moved.removed_worktree_id, async move {
-                    moved
-                        .undo(tools(&git, &copies), &desktop)
+                    Box::pin(moved.undo(tools(&git, &copies), &desktop))
                         .await
                         .map_err(io::Error::other)
                 })
@@ -444,14 +475,14 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             }
             records::serve(stream, async move |desktop, _| {
                 records::hold_discard(id, async move {
-                    recover_discard(
+                    Box::pin(recover_discard(
                         &tree,
                         &kept,
                         id,
                         record.as_deref(),
                         registered.as_ref(),
                         &desktop,
-                    )
+                    ))
                     .await
                 })
                 .await
@@ -475,7 +506,7 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                         kept: tools(&git, &copies),
                         claims: &claims,
                     };
-                    let placed = place_kept_tree(tools, &kept, &mount, &desktop)
+                    let placed = Box::pin(place_kept_tree(tools, &kept, &mount, &desktop))
                         .await
                         .map_err(io::Error::other)?;
                     match desktop
@@ -488,8 +519,7 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                     {
                         Ok(recorded) => Ok(recorded),
                         Err(failure) => {
-                            let undo = placed
-                                .undo(tools, &desktop)
+                            let undo = Box::pin(placed.undo(tools, &desktop))
                                 .await
                                 .err()
                                 .into_iter()

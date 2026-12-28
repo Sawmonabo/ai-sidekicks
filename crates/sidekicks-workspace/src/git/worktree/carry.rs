@@ -201,6 +201,7 @@ impl CarriedStash {
 }
 
 /// The guarded change to the receipt on an adopted worktree.
+#[derive(Clone, Copy)]
 pub(crate) enum ReceiptAction<'a> {
     /// Allow at most one recovery attempt, retaining the commit if interrupted again.
     Claim(Option<&'a str>),
@@ -306,7 +307,7 @@ async fn hold_for_carry(
 ) -> io::Result<KeyHold<'static, PathBuf>> {
     tokio::time::timeout(GIT_COMMAND_TIMEOUT, hold_records_in(git, place, common))
         .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?
 }
 
 /// Stashes `from_folder`'s uncommitted work, untracked files included, and applies it on

@@ -64,8 +64,8 @@ pub(crate) struct IssuedLink {
 
 impl IssuedLink {
     /// Converts the stored row without including its contents in a fault.
-    pub(crate) fn parse(text: String) -> Result<Self, StoredJsonFault> {
-        serde_json::from_str(&text).map_err(StoredJsonFault::from)
+    pub(crate) fn parse(text: impl AsRef<str>) -> Result<Self, StoredJsonFault> {
+        serde_json::from_str(text.as_ref()).map_err(StoredJsonFault::from)
     }
 
     /// The canonical form for conditional writes.
@@ -316,7 +316,7 @@ impl Staged {
         let (reply, response) = oneshot::channel();
         self.0
             .blocking_send((issued, reply))
-            .map_err(|_| changed())?;
+            .map_err(|mpsc::error::SendError(_)| changed())?;
         response.blocking_recv().map_err(io::Error::other)
     }
 }
@@ -331,7 +331,7 @@ pub(super) async fn publish(
     let writing = tokio::task::spawn_blocking(move || work(Staged(send)));
     while let Some((stage, reply)) = receive.recv().await {
         permit.record(stage).await?;
-        reply.send(()).map_err(|_| changed())?;
+        reply.send(()).map_err(|()| changed())?;
     }
     joined(writing.await)
 }

@@ -242,11 +242,12 @@ impl ForkRestore {
             .with_environment("GIT_ATTR_SOURCE", self.target.head.as_str());
         let paths = tracked.keys().filter_map(|path| path.to_str());
         let filters = attributes_call(self.folder(), &self.target.head, formatted, paths);
-        let (index, reply, defaults) = tokio::join!(
+        let (index, reply, defaults) = futures::future::join3(
             git.run(None, listing),
             git.run(None, filters),
-            LineEndings::read(git, None, self.folder())
-        );
+            LineEndings::read(git, None, self.folder()),
+        )
+        .await;
         let index = index.map_err(io::Error::other)?;
         let reply = reply.map_err(io::Error::other)?;
         let defaults = defaults?;

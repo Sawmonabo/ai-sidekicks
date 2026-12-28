@@ -182,9 +182,12 @@ pub(crate) async fn remove_stale_record_and_refs(
     let status = if copy.retired || !exists(&kept.join(KEPT_TREE_ENTRY)).await? {
         RecordRetirement::Settled
     } else {
-        retire_record(tools, git, place, target, &copy, common, name).await?
+        Box::pin(retire_record(
+            tools, git, place, target, &copy, common, name,
+        ))
+        .await?
     };
-    if clear_names && !remove_unmarked_names(tools, target, records_hold).await? {
+    if clear_names && !Box::pin(remove_unmarked_names(tools, target, records_hold)).await? {
         return Ok(RecordRetirement::Deferred);
     }
     Ok(status)

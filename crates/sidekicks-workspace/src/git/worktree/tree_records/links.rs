@@ -110,8 +110,8 @@ impl Pair {
         let (backlink, back) = read_link(record, RECORD_GITDIR_FILE_NAME)?;
         Ok(Self {
             pointer,
-            named,
             backlink,
+            named,
             back,
         })
     }

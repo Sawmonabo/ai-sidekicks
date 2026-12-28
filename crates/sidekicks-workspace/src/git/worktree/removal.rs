@@ -333,7 +333,7 @@ impl WorktreeRemoval {
             .retirements
             .run_held(
                 request.worktree_id,
-                async move { shared.retire(&held_request).await },
+                async move { Box::pin(shared.retire(&held_request)).await },
                 log_landed_late(
                     "removing the worktree",
                     HeldWorkSubject::Worktree(request.worktree_id),
@@ -361,7 +361,7 @@ impl RetiredWorktreeKeeper for WorktreeRemoval {
                     row.id,
                     async move {
                         let _process_holds = process_holds;
-                        shared.keep_retired_aside(&held_row).await
+                        Box::pin(shared.keep_retired_aside(&held_row)).await
                     },
                     log_landed_late(
                         "keeping the retired worktree aside",
@@ -632,11 +632,11 @@ impl RemovalShared {
         let moved = if let Some(distribution) = distribution_place(mount.place.as_ref()) {
             copies::keep(store, distribution, aside, &row_writes).await
         } else {
-            move_worktree_aside(
+            Box::pin(move_worktree_aside(
                 self.kept_copy_tools(mount.place.as_ref()),
                 aside,
                 &row_writes,
-            )
+            ))
             .await
         };
         match moved {
@@ -756,7 +756,7 @@ impl RemovalShared {
                 )
                 .await?
             } else {
-                moved.undo(self.kept_copy_tools(place), &returns).await?
+                Box::pin(moved.undo(self.kept_copy_tools(place), &returns)).await?
             };
             if matches!(placement, UndoPlacement::Returned) {
                 self.deps

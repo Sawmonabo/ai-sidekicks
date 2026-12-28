@@ -288,7 +288,9 @@ impl WorktreeStatusReader {
             if reserved.contains(&folder) {
                 continue;
             }
-            let registration = if !candidates.is_empty() {
+            let registration = if candidates.is_empty() {
+                None
+            } else {
                 read_registration(git, place, &tree.path, RegistrationRead::Check)
                     .await
                     .map_err(|error| match error {
@@ -297,8 +299,6 @@ impl WorktreeStatusReader {
                             WorktreeStatusReadError::Folder(error)
                         }
                     })?
-            } else {
-                None
             };
             let record = candidates.into_iter().find(|candidate| {
                 is_standing(candidate.record.state)

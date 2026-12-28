@@ -77,7 +77,9 @@ struct RestoringClaim {
 /// What live trees and put-backs under way hold, read from the database each time it is asked, so
 /// a kept copy never removes another tree's record or branch, one claimed since included.
 pub(crate) enum KeptCopyClaims {
+    /// Read native checkout and restore claims from the local database.
     Database(Arc<DatabaseReadPool>),
+    /// Ask the Windows owner for the claims in this distribution.
     Windows(Desktop),
 }
 

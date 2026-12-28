@@ -64,8 +64,7 @@ pub(super) async fn run_folder<W: Watcher + Send + 'static>(
         outcomes: Outcomes::default(),
         is_raise_pending: false,
         merged: MergedCheck::default(),
-        is_merged_check_due: false,
-        is_receipt_check_due: false,
+        pending_checks: None,
         ignored_read: None,
         is_ignored_read_due: false,
         held: None,
@@ -109,6 +108,12 @@ pub(super) async fn run_folder<W: Watcher + Send + 'static>(
 // A read of what git ignores, under way.
 type IgnoredRead = BoxFuture<'static, Result<HashSet<Vec<u8>>, GitError>>;
 
+// Every Git change can affect merge status. Only some can settle a commit or push.
+enum GitChecks {
+    Merge,
+    MergeAndReceipts,
+}
+
 // One folder's watches and what its task keeps.
 struct WatchedFolder<W> {
     shared: Arc<WatcherShared>,
@@ -128,8 +133,7 @@ struct WatchedFolder<W> {
     is_raise_pending: bool,
     // What the merged checks keep, and whether the git folder changed since the last one.
     merged: MergedCheck,
-    is_merged_check_due: bool,
-    is_receipt_check_due: bool,
+    pending_checks: Option<GitChecks>,
     // Reads of what git ignores run one at a time; one more is due when a change asked meanwhile.
     ignored_read: Option<IgnoredRead>,
     is_ignored_read_due: bool,
@@ -330,12 +334,12 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                     let clean = self.check_uncommitted_work().await;
                     self.send_change();
                     // A tree clean again may have merged back while it was dirty.
-                    let is_merged_check_due = std::mem::take(&mut self.is_merged_check_due);
-                    if std::mem::take(&mut self.is_receipt_check_due) {
+                    let checks = self.pending_checks.take();
+                    if matches!(checks, Some(GitChecks::MergeAndReceipts)) {
                         self.settle().await;
                     }
                     if let Some(clean) = clean
-                        && (is_merged_check_due || clean.is_cleaned)
+                        && (checks.is_some() || clean.is_cleaned)
                     {
                         self.check_merged_back(&clean.tree).await;
                     }
@@ -427,12 +431,14 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
     // index, config or ref change is a change.
     async fn take_git_folder_notice(&mut self, notice: Option<FileWatchNotice>) {
         if !matches!(notice, Some(FileWatchNotice::Changed(_))) {
-            self.is_merged_check_due = true;
-            self.is_receipt_check_due = true;
+            self.pending_checks = Some(GitChecks::MergeAndReceipts);
             self.is_raise_pending = true;
         }
         match notice {
             Some(FileWatchNotice::Changed(paths)) => {
+                if paths.is_empty() {
+                    return;
+                }
                 let own_git_folder = self
                     .git_watch
                     .as_ref()
@@ -445,17 +451,20 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                 if is_branch_check_due {
                     self.check_branch().await;
                 }
-                self.is_raise_pending |= !paths.is_empty();
-                self.is_merged_check_due |= !paths.is_empty();
+                self.is_raise_pending = true;
                 // Staging and private checkpoints cannot settle a commit or push.
-                self.is_receipt_check_due |= paths.iter().any(|path| {
+                if paths.iter().any(|path| {
                     !self.git_folders.iter().any(|root| {
                         path.strip_prefix(root).is_ok_and(|item| {
                             item == std::path::Path::new(INDEX_FILE_NAME)
                                 || item.starts_with(SNAPSHOT_REFS_PREFIX)
                         })
                     })
-                });
+                }) {
+                    self.pending_checks = Some(GitChecks::MergeAndReceipts);
+                } else if self.pending_checks.is_none() {
+                    self.pending_checks = Some(GitChecks::Merge);
+                }
             }
             Some(FileWatchNotice::Incomplete) => tracing::warn!(
                 "the machine's watch limit refused a working folder's git folder watch; it is \

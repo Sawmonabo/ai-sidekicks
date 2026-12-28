@@ -21,14 +21,22 @@ use crate::wsl::{Request, Work, require_absolute};
 /// One step from a project setup, including the folders selected by the worktree creator.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Task {
+    /// Copy a project setup file into the new checkout.
     Copy {
+        /// Source repository root in the distribution.
         checkout: PathBuf,
+        /// New worktree receiving the file.
         tree: PathBuf,
+        /// Project-relative name used at both ends.
         path: FilesystemPath,
     },
+    /// Run one setup step with the distribution's shell and environment.
     Command {
+        /// Working directory for this command.
         tree: PathBuf,
+        /// Project command passed to the shell.
         line: String,
+        /// Optional limit on the command's running time.
         time_limit: Option<Duration>,
     },
 }

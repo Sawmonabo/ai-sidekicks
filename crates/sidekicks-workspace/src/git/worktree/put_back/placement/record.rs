@@ -38,7 +38,7 @@ impl Placement {
         self,
         kept: &Path,
         record: &Path,
-        names: NameClaims,
+        names: &NameClaims,
     ) -> io::Result<Payload> {
         let mut payload =
             Payload::read(record, self.record, Contents::BeforeRemoval(self.temporary))?;

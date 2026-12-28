@@ -86,7 +86,7 @@ impl HeldStore {
     async fn recover(
         tools: PutBackTools<'_>,
         common: &Path,
-        expected: BranchStore,
+        expected: &BranchStore,
     ) -> Result<Self, PutBackUndoError> {
         let repository = Repository::open(common, Some(expected))
             .await
@@ -97,9 +97,10 @@ impl HeldStore {
         if settings.reftable != expected.reftable {
             return Err(at(common)(changed()));
         }
+        let expected_external = expected.external;
         joined(
             tokio::task::spawn_blocking(move || {
-                let external = match (settings.payload, expected.external) {
+                let external = match (settings.payload, expected_external) {
                     (None, None) => None,
                     (Some(payload), Some(identity)) if !identity.is_ambiguous() => {
                         let folder = &payload.folder;
@@ -162,12 +163,12 @@ pub(crate) async fn undo_put_back(
         .filter(|_| placement.made_branch || unrecorded_branch);
     let store = if branch.is_some() || placement.refs.is_some() {
         Some(Arc::new(
-            HeldStore::recover(tools, common, placement.branch_store).await?,
+            HeldStore::recover(tools, common, &placement.branch_store).await?,
         ))
     } else {
         None
     };
-    let copy = undo_placement(mark, copy, placement, store.clone()).await?;
+    let copy = undo_placement(mark, &copy, &placement, store.clone()).await?;
     if let Some(branch) = branch {
         delete_own_branch(
             tools,
@@ -190,8 +191,8 @@ pub(crate) async fn undo_put_back(
 // repository and external store held until every removal has settled.
 async fn undo_placement(
     mark: &PutBackMark,
-    copy: CopyIdentity,
-    placement: Placement,
+    copy: &CopyIdentity,
+    placement: &Placement,
     store: Option<Arc<HeldStore>>,
 ) -> Result<CopyIdentity, PutBackUndoError> {
     let record = &mark.record_folder;
@@ -220,6 +221,7 @@ async fn undo_placement(
         None
     };
     let saved = mark.clone();
+    let (copy, placement) = (*copy, *placement);
     joined(
         tokio::task::spawn_blocking(move || {
             let require_store = || store.as_ref().map_or(Ok(()), |owner| owner.require());
@@ -229,7 +231,7 @@ async fn undo_placement(
             let kept = &saved.kept_folder;
             let tree = kept.join(KEPT_TREE_ENTRY);
             let copy = copy.resolve_stage(kept, target)?;
-            let names = copy.names.ok_or_else(changed)?;
+            let names = copy.names.as_ref().ok_or_else(changed)?;
             let has_kept = entry_identity(&tree).none_if_missing()?.is_some();
             if has_kept {
                 copy.require_captured_tree(kept)?;
@@ -278,7 +280,7 @@ async fn undo_placement(
             let mut copy = copy;
             if live || pending {
                 if copied {
-                    undo_copied_tree(&saved, copy, placement, &retiring, pending, authorize)?;
+                    undo_copied_tree(&saved, &copy, &placement, &retiring, pending, authorize)?;
                 } else {
                     if has_kept {
                         return Err(changed());
@@ -332,8 +334,8 @@ async fn undo_placement(
 // unpublished-stage sweep. Only verified children may be removed.
 fn undo_copied_tree(
     mark: &PutBackMark,
-    copy: CopyIdentity,
-    placement: Placement,
+    copy: &CopyIdentity,
+    placement: &Placement,
     retiring: &Path,
     pending: bool,
     authorize: impl FnOnce() -> io::Result<()>,

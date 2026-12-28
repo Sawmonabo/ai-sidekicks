@@ -28,14 +28,23 @@ use crate::wsl::{Request, Work, require_absolute};
 /// Worktree actions on a distribution's own Git records.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Task {
+    /// Locate the worktrees folder under the distribution's home.
     Root,
+    /// Ensure the project's parent folder exists directly under that root.
     EnsureParent(PathBuf),
+    /// Check whether a Git record already names the proposed checkout.
     Names(PathBuf, PathBuf),
+    /// Verify the add's registration and release its matching Git lock.
     Claim(PathBuf, PathBuf, String, Option<Box<TreeRegistration>>),
+    /// Roll back the registered checkout after checking its current state.
     Remove(PathBuf, PathBuf, Box<TreeRegistration>, undo::Rollback),
+    /// Check that the common directory still belongs to the registered repository.
     CheckRepository(PathBuf, Box<TreeRegistration>),
+    /// Move a staged rebuild to its unoccupied sibling path.
     Position(PathBuf, PathBuf, Box<TreeRegistration>),
+    /// Resolve an interrupted add while preserving any later edits.
     Settle(Box<InterruptedAdd>),
+    /// Release a stash after adoption of the carried work.
     ReleaseCarry(Box<CarriedStash>),
 }
 

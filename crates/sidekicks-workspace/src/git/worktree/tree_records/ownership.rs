@@ -13,7 +13,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::place::Place;
 use sidekicks_platforms::{
-    DirectoryIdentity, EntryIdentity, FileFacts, RegularFileOpen, file_facts_of, open_regular_file,
+    DirectoryIdentity, EntryIdentity, FileFacts, HeldFolderPlace, RegularFileOpen, file_facts_of,
+    open_regular_file,
 };
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::file::real_location::resolve_real_path;
@@ -121,8 +122,8 @@ impl TreeRegistration {
     }
 
     /// Parses one stored registration. Fails without exposing the raw row.
-    pub(crate) fn parse(text: String) -> Result<Self, StoredJsonFault> {
-        serde_json::from_str(&text).map_err(StoredJsonFault::from)
+    pub(crate) fn parse(text: impl AsRef<str>) -> Result<Self, StoredJsonFault> {
+        serde_json::from_str(text.as_ref()).map_err(StoredJsonFault::from)
     }
 
     /// Whether the disk needs a live directory handle for a lost pointer.
@@ -139,10 +140,10 @@ impl TreeRegistration {
     ) -> io::Result<()> {
         if self.needs_handle() {
             match held.ok_or_else(changed)?.read_place() {
-                sidekicks_platforms::HeldFolderPlace::Standing(path)
+                HeldFolderPlace::Standing(path)
                     if path == sidekicks_platforms::real_path(tree)? => {}
-                sidekicks_platforms::HeldFolderPlace::Unreadable(error) => return Err(error),
-                _ => return Err(changed()),
+                HeldFolderPlace::Unreadable(error) => return Err(error),
+                HeldFolderPlace::Standing(_) | HeldFolderPlace::Removed => return Err(changed()),
             }
         }
         if self.checkout != DirectoryIdentity::read(tree)?
@@ -422,10 +423,10 @@ impl RegisteredWorktree {
                 return Err(changed());
             }
             match held.ok_or_else(changed)?.location().await {
-                sidekicks_platforms::HeldFolderPlace::Standing(path)
+                HeldFolderPlace::Standing(path)
                     if crate::trust_envelope::same_location(place, &path, new) => {}
-                sidekicks_platforms::HeldFolderPlace::Unreadable(error) => return Err(error),
-                _ => return Err(changed()),
+                HeldFolderPlace::Unreadable(error) => return Err(error),
+                HeldFolderPlace::Standing(_) | HeldFolderPlace::Removed => return Err(changed()),
             }
         }
         Ok(current)

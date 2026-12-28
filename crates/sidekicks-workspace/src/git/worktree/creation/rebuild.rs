@@ -83,14 +83,20 @@ pub(crate) struct PendingRebuild {
 pub(crate) enum RebuildClaim {
     /// A reserved name and random Git lock, before any checkout can be used.
     Adding {
+        /// Repository ownership evidence retained from the original checkout.
         previous: TreeRegistration,
+        /// Random lock reason used to identify this add after a stop.
         reason: String,
+        /// Commit expected at the detached checkout.
         head: String,
     },
     /// An identified checkout. Its private lock can already have been released.
     Registered {
+        /// Verified identity of the newly added checkout and its Git record.
         registration: TreeRegistration,
+        /// The add's lock reason, also used to name the temporary unborn branch.
         reason: String,
+        /// Original detached commit used to verify a rollback.
         head: String,
     },
 }
@@ -229,8 +235,8 @@ impl PendingRebuild {
     }
 
     /// Parses the pending proof. Fails without including the raw row.
-    pub(crate) fn parse(text: String) -> Result<Self, StoredJsonFault> {
-        serde_json::from_str(&text).map_err(StoredJsonFault::from)
+    pub(crate) fn parse(text: impl AsRef<str>) -> Result<Self, StoredJsonFault> {
+        serde_json::from_str(text.as_ref()).map_err(StoredJsonFault::from)
     }
 }
 

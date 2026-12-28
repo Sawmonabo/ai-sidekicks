@@ -62,7 +62,7 @@ impl MovedAsideWorktree {
 /// Returns a protected original after a failed removal. A final rmdir can leave
 /// a residual folder without its pointer. Fails on changed ownership or a blocked slot.
 pub(super) async fn return_original(
-    identity: CopyIdentity,
+    identity: &CopyIdentity,
     original: &Path,
     tree: &Path,
     kept: &Path,
@@ -71,6 +71,7 @@ pub(super) async fn return_original(
     returns: &impl ReturnRegistration,
 ) -> io::Result<()> {
     let (registered, held) = owner;
+    let identity = *identity;
     let path = original.to_path_buf();
     let kept = kept.to_path_buf();
     let live = record.to_path_buf();

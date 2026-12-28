@@ -42,17 +42,28 @@ use crate::wsl::{EntryKind, entry_kind};
 pub(crate) enum Rollback {
     /// Only the original branch and commit of this add may be removed.
     Add {
+        /// Branch that must still be checked out at the original commit.
         branch: String,
+        /// Starting commit and whether the add created the branch or skipped checkout.
         base: CreationBase,
+        /// Recovery after a stop cannot recreate a missing checkout pointer.
         interrupted: bool,
+        /// Local proof of directory identity on filesystems without birth times.
         #[serde(skip)]
         held: Option<Arc<HeldFolder>>,
     },
     /// Remove a stale record only while its checkout is absent.
-    Missing { branch: String, base: String },
+    Missing {
+        /// Branch the stale record must still name.
+        branch: String,
+        /// Commit expected in the record and used to check its index.
+        base: String,
+    },
     /// An uncommitted rebuild with its expected HEAD.
     Rebuild {
+        /// Temporary unborn branch, or none while HEAD is detached.
         branch: Option<String>,
+        /// Commit used to verify the index and any detached HEAD.
         base: String,
     },
 }

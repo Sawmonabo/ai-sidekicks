@@ -339,15 +339,16 @@ impl Original {
         }
         Ok(())
     }
+}
 
+impl KeptSavedState {
     /// Verifies a complete cross-volume copy off the runtime, with Git free to use its lock.
     /// Restores a changed or unreadable original and keeps both. If a new claim prevents that,
     /// keeps the pending row and the protected original for repair.
     pub(super) async fn finish_copy(
-        self,
+        &self,
         tools: KeptCopyTools<'_>,
         aside: WorktreeAside<'_>,
-        saved: &KeptSavedState,
         returns: &impl ReturnRegistration,
     ) -> Result<(), KeepFailure> {
         let original = pending_original(aside.tree_folder, *aside.removed_worktree_id);
@@ -365,15 +366,15 @@ impl Original {
         } else {
             None
         };
-        let Err(error) = self.remove_verified(tools, aside, saved, &original).await else {
+        let Err(error) = self.remove_verified(tools, aside, &original).await else {
             return Ok(());
         };
         let restore = return_original(
-            saved.identity,
+            &self.identity,
             &original,
             aside.tree_folder,
             aside.kept_folder,
-            &saved.state.record_folder,
+            &self.state.record_folder,
             (registered, held),
             returns,
         )
@@ -382,8 +383,7 @@ impl Original {
             let failure = CleanupFailures::new(error, vec![restore], "verifying a worktree copy");
             return Err(KeepFailure::Unresolved(failure.into_io_error()));
         }
-        saved
-            .identity
+        self.identity
             .finish_retirement(aside.kept_folder)
             .await
             .map_err(KeepFailure::Unresolved)?;
@@ -391,19 +391,19 @@ impl Original {
     }
 
     async fn remove_verified(
-        self,
+        &self,
         tools: KeptCopyTools<'_>,
         aside: WorktreeAside<'_>,
-        saved: &KeptSavedState,
         original: &Path,
     ) -> io::Result<()> {
         let path = original.to_path_buf();
         let kept = aside.kept_folder.to_path_buf();
-        let record = saved.state.record_folder.clone();
-        let identity = saved.identity;
+        let record = self.state.record_folder.clone();
+        let identity = self.identity;
+        let checkout = self.original;
         let (entries, lock) = joined(
             tokio::task::spawn_blocking(move || {
-                self.require(&path, &record)?;
+                checkout.require(&path, &record)?;
                 identity.require(&kept, &path, &record)?;
                 let entries = verify_tree(&path, &kept.join(KEPT_TREE_ENTRY))?;
                 let lock = IndexLock::take(&record.join(INDEX_FILE_NAME))?;
@@ -412,15 +412,13 @@ impl Original {
             .await,
         )?;
         let (owner, refs) = tokio::join!(
-            require_owner(original, aside.tree_folder, &saved.state.record_folder),
+            require_owner(original, aside.tree_folder, &self.state.record_folder),
             read_head_refs(tools.git, tools.place, original),
         );
-        let matches = refs
-            .map(|head| head == saved.head)
-            .map_err(io::Error::other);
+        let matches = refs.map(|head| head == self.head).map_err(io::Error::other);
         let path = original.to_path_buf();
         let kept = aside.kept_folder.to_path_buf();
-        let record = saved.state.record_folder.clone();
+        let record = self.state.record_folder.clone();
         joined(
             tokio::task::spawn_blocking(move || {
                 let checked = (|| {
@@ -429,7 +427,7 @@ impl Original {
                         return Err(changed());
                     }
                     require_record(&record, &kept.join(KEPT_RECORD_ENTRY))?;
-                    self.require(&path, &record)?;
+                    checkout.require(&path, &record)?;
                     identity.require(&kept, &path, &record)?;
                     lock.require_owned()
                 })();
@@ -541,7 +539,7 @@ pub(crate) async fn recover_discard(
             let registered = registered.ok_or_else(changed)?;
             registered.require_record(record).await?;
             return_original(
-                identity,
+                &identity,
                 &original,
                 tree,
                 kept,

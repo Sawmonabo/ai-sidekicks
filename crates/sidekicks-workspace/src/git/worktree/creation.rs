@@ -329,7 +329,9 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         // An existing branch is its own base. This also tells recovery to keep its ref.
         let base = match &input.name {
             WorktreeNameRequest::ExistingBranch(branch) => Some(branch),
-            _ => input.base_ref.as_ref(),
+            WorktreeNameRequest::BranchName(_) | WorktreeNameRequest::Tail(_) => {
+                input.base_ref.as_ref()
+            }
         };
         let base_ref = self.resolve_base_ref(&mount, base).await?;
         if let Some(carry_from) = &input.carry_uncommitted_from {
@@ -560,16 +562,15 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         row: &mut CreatingRow<'_>,
         transfer: Option<WorktreeNamePlan>,
     ) -> Result<MadeTree, WorktreeCreationError> {
-        let (plan, kind) = match transfer {
-            Some(plan) => (plan, free_name::AddKind::Transfer),
-            None => {
-                let kind = if matches!(input.name, WorktreeNameRequest::ExistingBranch(_)) {
-                    free_name::AddKind::Existing
-                } else {
-                    free_name::AddKind::New
-                };
-                (self.name_plan(input, mount).await?, kind)
-            }
+        let (plan, kind) = if let Some(plan) = transfer {
+            (plan, free_name::AddKind::Transfer)
+        } else {
+            let kind = if matches!(input.name, WorktreeNameRequest::ExistingBranch(_)) {
+                free_name::AddKind::Existing
+            } else {
+                free_name::AddKind::New
+            };
+            (self.name_plan(input, mount).await?, kind)
         };
         self.name_walk(mount)
             .make_tree_at_first_free_name(&plan, input.on_collision, base_ref, row, kind)

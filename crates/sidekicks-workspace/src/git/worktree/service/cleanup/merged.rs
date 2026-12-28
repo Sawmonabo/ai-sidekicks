@@ -285,9 +285,15 @@ impl WorktreeService {
         if !record.linked || !record.link.merged || !record.cleanup_pending() {
             return Ok(());
         }
-        let reason = match self
-            .try_retire_merged(session, record, detail, checkout_lock, removal, owners)
-            .await
+        let reason = match Box::pin(self.try_retire_merged(
+            session,
+            record,
+            detail,
+            checkout_lock,
+            removal,
+            owners,
+        ))
+        .await
         {
             Ok(reason) => reason,
             Err(error) => {

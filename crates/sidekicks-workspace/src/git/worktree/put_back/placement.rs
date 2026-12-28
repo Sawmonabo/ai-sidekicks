@@ -228,13 +228,15 @@ impl PlacementWriter {
 
     /// Keep each authorized stub or rebase file and separate refs directory
     /// in the same claim until all of Git's record is selected.
-    pub(super) fn record(&self, entry: Claim) -> io::Result<()> {
+    pub(super) fn record(&self, entry: &Claim) -> io::Result<()> {
         self.update(|state| match entry {
             Claim::Refs(identity) if state.refs.is_none() => {
-                state.refs = Some(identity);
+                state.refs = Some(*identity);
                 Ok(())
             }
-            other => state.writes.remember(other),
+            Claim::Refs(_) | Claim::Directory(_) | Claim::Copy(..) | Claim::Write { .. } => {
+                state.writes.remember(entry)
+            }
         })
     }
 

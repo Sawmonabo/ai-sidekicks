@@ -153,7 +153,7 @@ impl RemovedWorktreeStore {
             .await
             .map_err(RemovedWorktreeStoreError::failed)?
         } else {
-            let placed = place_kept_tree(tools, &kept, &mount, &marks).await?;
+            let placed = Box::pin(place_kept_tree(tools, &kept, &mount, &marks)).await?;
             match self
                 .record_put_back(
                     &kept,
@@ -166,8 +166,11 @@ impl RemovedWorktreeStore {
             {
                 Ok(recorded) => recorded,
                 Err(failure) => {
-                    let undo_failures =
-                        placed.undo(tools, &marks).await.err().into_iter().collect();
+                    let undo_failures = Box::pin(placed.undo(tools, &marks))
+                        .await
+                        .err()
+                        .into_iter()
+                        .collect();
                     return Err(RemovedWorktreeStoreError::failed(CleanupFailures::new(
                         failure,
                         undo_failures,

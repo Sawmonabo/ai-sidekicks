@@ -33,22 +33,27 @@ static DISCARDS: LazyLock<Arc<KeyedLock<RemovedWorktreeId>>> = LazyLock::new(Arc
 
 /// Finishes an admitted discard, undo or repair even when its response stream closes.
 /// Holds the guest open until completion. Fails with the work's error or an interrupted task.
-pub(super) async fn hold_discard<T: Send + 'static>(
+pub(super) fn hold_discard<T: Send + 'static>(
     id: RemovedWorktreeId,
     work: impl Future<Output = io::Result<T>> + Send + 'static,
-) -> io::Result<T> {
-    let active = wsl::hold_guest_request();
-    DISCARDS
-        .run_held(
-            id,
-            async move {
-                let _active = active;
-                work.await
-            },
-            log_landed_late("settling a worktree discard", HeldWorkSubject::KeptCopy(id)),
-        )
-        .await
-        .map_err(io::Error::other)?
+) -> impl Future<Output = io::Result<T>> + Send {
+    // Box the work before capture to keep the stream's future small.
+    // The spawned task owns the work while the stream awaits its result.
+    let work = Box::pin(work);
+    async move {
+        let active = wsl::hold_guest_request();
+        DISCARDS
+            .run_held(
+                id,
+                async move {
+                    let _active = active;
+                    work.await
+                },
+                log_landed_late("settling a worktree discard", HeldWorkSubject::KeptCopy(id)),
+            )
+            .await
+            .map_err(io::Error::other)?
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -83,9 +88,13 @@ type Response = Result<Answer, String>;
 
 /// The only row this stream is allowed to change.
 pub(crate) enum Row<'a> {
+    /// Read current claims without changing a row.
     ReadOnly,
+    /// Renew the registration of a checkout returned during rollback.
     Returning(ReturningTree<'a>),
+    /// Record or undo a pending discard and renew its registration if needed.
     Keeping(&'a PendingKeptCopy<'a>),
+    /// Check names, manage the recovery mark and record the checkout on this mount.
     Restoring(&'a KeptCopyPutBackMarks<'a>, &'a KeptCopyMount),
 }
 
@@ -180,7 +189,10 @@ pub(super) async fn serve<
         tokio::select! {
             Some((query,reply)) = requests.recv() => {
                 stream.reply(&Frame::Query(query)).await?;
-                reply.send(stream.read_reply().await?).map_err(|_|unexpected())?;
+                reply.send(stream.read_reply().await?).map_err(|undelivered| match undelivered {
+                    Ok(_) => unexpected(),
+                    Err(failure) => io::Error::new(io::ErrorKind::InvalidData, failure),
+                })?;
             }
             Some(mut reading) = progress.next() => {
                 stream.reply(&Frame::Progress(reading.copies.pop())).await?;
@@ -207,7 +219,7 @@ impl Desktop {
         self.0
             .send((query, send))
             .await
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+            .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))?;
         receive.await.map_err(io::Error::other)
     }
 
@@ -215,10 +227,10 @@ impl Desktop {
         self.call(query).await?.map_err(io::Error::other)
     }
 
-    async fn write_row(&self, query: Query) -> Result<(), RowWriteError> {
+    async fn write_row<E: From<io::Error>>(&self, query: Query) -> Result<(), E> {
         match self.ask(query).await? {
             Answer::Written => Ok(()),
-            _ => Err(unexpected().into()),
+            Answer::Claims(_) | Answer::Taken(_) | Answer::Recorded(_) => Err(unexpected().into()),
         }
     }
 
@@ -226,7 +238,7 @@ impl Desktop {
     pub(crate) async fn claims(&self) -> io::Result<Claims> {
         match self.ask(Query::Claims).await? {
             Answer::Claims(claims) => Ok(claims),
-            _ => Err(unexpected()),
+            Answer::Written | Answer::Taken(_) | Answer::Recorded(_) => Err(unexpected()),
         }
     }
 
@@ -242,7 +254,7 @@ impl Desktop {
             .await?
         {
             Ok(Answer::Recorded(recorded)) => Ok(Ok(recorded)),
-            Ok(_) => Err(unexpected()),
+            Ok(Answer::Claims(_) | Answer::Written | Answer::Taken(_)) => Err(unexpected()),
             Err(failure) => Ok(Err(failure)),
         }
     }
@@ -250,10 +262,7 @@ impl Desktop {
 
 impl ReturnRegistration for Desktop {
     async fn renew(&self, next: &TreeRegistration) -> io::Result<()> {
-        match self.ask(Query::Renew(Box::new(next.clone()))).await? {
-            Answer::Written => Ok(()),
-            _ => Err(unexpected()),
-        }
+        self.write_row(Query::Renew(Box::new(next.clone()))).await
     }
 }
 
@@ -275,7 +284,7 @@ impl PutBackMarks for Desktop {
     async fn is_folder_taken(&self, folder: &Path) -> Result<bool, RowWriteError> {
         match self.ask(Query::Taken(folder.into())).await? {
             Answer::Taken(claimed) => Ok(claimed || tokio::fs::try_exists(folder).await?),
-            _ => Err(unexpected().into()),
+            Answer::Claims(_) | Answer::Written | Answer::Recorded(_) => Err(unexpected().into()),
         }
     }
 

@@ -170,6 +170,7 @@ struct SizeOutOfRange {
 
 /// Lists, puts back and deletes the worktrees a discard kept.
 pub struct RemovedWorktreeStore {
+    /// Shared services and reservations for managing kept worktrees.
     pub(crate) deps: RemovedWorktreeStoreDeps,
     claims: KeptCopyClaims,
     // The size reads and the deletions of kept copies put back, which run after their call
@@ -523,12 +524,12 @@ impl RemovedWorktreeStore {
             .await
             .map_err(RemovedWorktreeStoreError::failed)?;
         } else {
-            undo_put_back(
+            Box::pin(undo_put_back(
                 self.put_back_tools(kept.place.as_ref()),
                 mark,
                 &put_back_copy(kept),
                 false,
-            )
+            ))
             .await
             .map_err(RemovedWorktreeStoreError::failed)?;
         }

@@ -150,10 +150,15 @@ pub(crate) enum RetiredSetup {
     Digest(String),
     /// Consent after merge covers only this exact clean checkout on its original branch.
     Merged {
+        /// The checkout digest to verify again before removing files.
         digest: String,
+        /// The change request selected for cleanup.
         request: ChangeRequestIdentity,
+        /// The host's id for that request, even if its URL is reused.
         identity: HostHandle,
+        /// The host account that confirmed the merge.
         viewer: HostHandle,
+        /// The request's head commit that the checkout must still match.
         head: GitObjectId,
     },
     /// The original contents could not be covered by a checkout digest at retirement.

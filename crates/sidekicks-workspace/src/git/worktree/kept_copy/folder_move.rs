@@ -53,7 +53,7 @@ pub(super) struct HeldLeftover {
     /// The temporary name, beside the final one.
     pub(super) path: PathBuf,
     selected: Option<(DirectoryIdentity, HeldFolder)>,
-    _hold: PathHold,
+    hold: PathHold,
     /// Stays live until the owner verifies the published tree.
     pub(super) report: Option<WorktreeCopyReport>,
 }
@@ -66,7 +66,7 @@ impl HeldLeftover {
             return Ok(());
         };
         tokio::task::spawn_blocking(move || {
-            let _hold = self._hold;
+            let _hold = self.hold;
             held.require_identity(&self.path, identity)?;
             held.remove_copy_stage(&self.path)
         })
@@ -382,7 +382,7 @@ pub(super) async fn prepare_copy<Proof: Send + 'static>(
 ) -> Result<(HeldLeftover, Proof), FolderMoveError> {
     let path = to.with_file_name(stage_name(id));
     let mut staged = HeldLeftover {
-        _hold: tools.names_in_use.hold(&path),
+        hold: tools.names_in_use.hold(&path),
         path,
         selected: None,
         report: None,

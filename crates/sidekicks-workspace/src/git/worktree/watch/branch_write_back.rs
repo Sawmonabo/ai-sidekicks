@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::repo::mount::{VcsType, WorkspaceState};
+use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::worktree::events::SessionBranchChangedPayload;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
@@ -154,7 +155,7 @@ pub(super) async fn standing_guards(
             text_binding("@workspace", session.workspace_id.text().as_str()),
             text_binding("@session", session.session_id.text().as_str()),
             text_binding("@mount", target.repo_mount_id.text().as_str()),
-            nullable_text_binding("@tree", id.as_ref().map(|id| id.as_str())),
+            nullable_text_binding("@tree", id.as_ref().map(UuidText::as_str)),
             text_binding("@checkout", &target.folder.to_string_lossy()),
         ]),
         expected_row_count: Some(1),

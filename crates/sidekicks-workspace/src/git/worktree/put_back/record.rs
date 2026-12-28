@@ -17,7 +17,7 @@ use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot};
 use sidekicks_std::file::tree_copy::{TreeCopyPolicy, copy_tree};
 use tokio::task::JoinError;
 
-use super::placement::PlacementWriter;
+use super::placement::{Placement, PlacementWriter};
 use super::unmarked_names::Reservation;
 use super::{PutBackBranch, PutBackFailure, PutBackStepError, PutBackTools, TakenName, at};
 use crate::git::process::{GitCall, GitError, GitRunner, strip_line_end};
@@ -125,19 +125,19 @@ pub(super) struct Repository {
 impl Repository {
     /// Hold the repository's actual root and config before choosing stores.
     /// Reject a redirected common folder or config.
-    pub(super) async fn open(common: &Path, expected: Option<BranchStore>) -> io::Result<Self> {
+    pub(super) async fn open(common: &Path, expected: Option<&BranchStore>) -> io::Result<Self> {
+        let expected = expected.map(|store| (store.common, store.anchor));
         let common = common.to_owned();
         joined(
             tokio::task::spawn_blocking(move || {
                 let root = Arc::new(CopyRoot::open(&common)?);
-                if let Some(store) = expected {
-                    root.folder(&common)?
-                        .require_identity(&common, store.common)?;
+                if let Some((identity, _)) = expected {
+                    root.folder(&common)?.require_identity(&common, identity)?;
                 }
                 let config = Self::config(&root, &common)?.map(|(_, facts)| facts);
-                if let Some(store) = expected
-                    && store.common.is_ambiguous()
-                    && (store.anchor.is_none() || store.anchor != config)
+                if let Some((identity, anchor)) = expected
+                    && identity.is_ambiguous()
+                    && (anchor.is_none() || anchor != config)
                 {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
@@ -333,7 +333,7 @@ impl WrittenRecord<'_> {
         if current
             .names
             .and_then(|names| names.placement)
-            .is_some_and(|state| state.has_index())
+            .is_some_and(Placement::has_index)
         {
             let mut args = Vec::from(INDEX_COPY_GUARDS.map(OsString::from));
             args.extend([
@@ -705,7 +705,7 @@ pub(super) async fn write_record(
                 record_folder,
                 Arc::clone(&record.parents),
                 stubs.expect("a separate store uses record stubs"),
-                move |entry| claim.record(entry),
+                move |entry| claim.record(&entry),
             )
             .await
             .map_err(PutBackStepError::SavedState)?,
@@ -771,7 +771,7 @@ async fn copy_kept_record(
             let facts = copy.into_readable_facts(&to).map_err(at(&lock))?;
             writer.index(&record_folder, facts).map_err(at(&lock))?;
         }
-        let claim = |entry| writer.record(entry);
+        let claim = |entry| writer.record(&entry);
         let copies = Copies::new(&record_folder, &claim);
         for entry in fs::read_dir(&kept_record).map_err(at(&kept_record))? {
             let name = entry.map_err(at(&kept_record))?.file_name();
@@ -800,7 +800,7 @@ async fn copy_kept_record(
         let stubs = separate
             .then(|| {
                 Stubs::select(&kept_record, &record_folder, &to, &copies, |entry| {
-                    writer.record(entry)
+                    writer.record(&entry)
                 })
             })
             .transpose()
@@ -884,7 +884,7 @@ async fn point_record_at_branch(
             joined(
                 tokio::task::spawn_blocking(move || {
                     file.publish(format!("{branch_ref}\n").as_bytes(), |entry| {
-                        writer.record(entry)
+                        writer.record(&entry)
                     })
                 })
                 .await,

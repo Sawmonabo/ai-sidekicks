@@ -387,7 +387,7 @@ impl LineEndings {
                 name if name.starts_with(b"includeif.gitdir")
                     || name.starts_with(b"includeif.onbranch:") =>
                 {
-                    settings.conditional = true
+                    settings.conditional = true;
                 }
                 name if name.starts_with(b"includeif.") => {}
                 _ => return Err(io::ErrorKind::InvalidData.into()),
@@ -398,9 +398,8 @@ impl LineEndings {
 
     pub(super) fn action(&self, eol: &[u8]) -> Option<Conversion> {
         Some(match eol {
-            b"-text" | b"text eol=lf" | b"text=auto eol=lf" => Conversion::None,
             b"" if self.auto_crlf == Some(true) => Conversion::Automatic,
-            b"" => Conversion::None,
+            b"" | b"-text" | b"text eol=lf" | b"text=auto eol=lf" => Conversion::None,
             b"text" | b"text=auto" if !self.auto_crlf.unwrap_or(self.native_crlf) => {
                 Conversion::None
             }

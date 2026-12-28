@@ -81,7 +81,7 @@ pub(super) enum AddKind {
 
 // What one `worktree add` did.
 enum AddOutcome {
-    Made(MadeTree),
+    Made(Box<MadeTree>),
     // Git refused the branch as taken, with its line.
     Taken(String),
     // Git refused the folder as taken by something it did not make.
@@ -156,7 +156,7 @@ impl NameWalk<'_> {
                 .add_worktree(name, base_ref, &common_folder, kind)
                 .await?
             {
-                AddOutcome::Made(tree) => return Ok(tree),
+                AddOutcome::Made(tree) => return Ok(*tree),
                 AddOutcome::Taken(git_line) => {
                     // The blocker can have appeared since we listed the branches.
                     if matches!(collision, NameCollision::Refuse)
@@ -442,12 +442,12 @@ impl NameWalk<'_> {
             }
         };
         drop(records_hold);
-        Ok(AddOutcome::Made(MadeTree {
+        Ok(AddOutcome::Made(Box::new(MadeTree {
             claim,
             name,
             base,
             hook_output,
-        }))
+        })))
     }
 
     async fn base_commit(&self, base: &GitRefName) -> Result<GitObjectId, WorktreeCreationError> {

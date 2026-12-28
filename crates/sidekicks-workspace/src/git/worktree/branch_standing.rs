@@ -83,10 +83,10 @@ pub(crate) async fn read_branch_standing(
             LinkedTreeRecordError::Git(failure) => BranchStandingError::Git(failure),
             LinkedTreeRecordError::Resolve(failure) => BranchStandingError::Folder(failure),
         })?;
-    if let (Some(actual), Some(owner)) = (&registration, tree.registration) {
-        if actual == owner {
-            return Ok(BranchStanding::InTree(holder));
-        }
+    if let (Some(actual), Some(owner)) = (&registration, tree.registration)
+        && actual == owner
+    {
+        return Ok(BranchStanding::InTree(holder));
     }
     // No record read from the folder: the repository's own checkout, or a folder git cannot enter
     // since it is gone, whose record holding the branch is stale.

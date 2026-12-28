@@ -39,7 +39,7 @@ impl IgnoredFiles {
             "-z",
             match self {
                 Self::TrackedOnly => "--untracked-files=no",
-                _ => "--untracked-files=all",
+                Self::LeftOut | Self::Listed => "--untracked-files=all",
             },
             match self {
                 Self::TrackedOnly | Self::LeftOut => "--ignored=no",

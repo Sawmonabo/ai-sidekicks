@@ -179,8 +179,8 @@ pub(in crate::git::worktree) struct Writes {
 
 impl Writes {
     /// Add one proof to a fresh claim, refusing any second publication.
-    pub(in crate::git::worktree) fn remember(&mut self, claim: Claim) -> io::Result<()> {
-        match claim {
+    pub(in crate::git::worktree) fn remember(&mut self, claim: &Claim) -> io::Result<()> {
+        match *claim {
             Claim::Directory(id) if self.directory.is_none() => self.directory = Some(id),
             Claim::Copy(index, id) if self.copies[index].is_none() => self.copies[index] = Some(id),
             Claim::Write {
@@ -188,9 +188,11 @@ impl Writes {
                 prior,
                 digest,
             } if self.files[index].is_none() && self.copies[index] == prior => {
-                self.files[index] = Some(digest)
+                self.files[index] = Some(digest);
             }
-            _ => return Err(changed()),
+            Claim::Refs(_) | Claim::Directory(_) | Claim::Copy(..) | Claim::Write { .. } => {
+                return Err(changed());
+            }
         }
         Ok(())
     }

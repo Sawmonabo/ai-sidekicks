@@ -390,8 +390,8 @@ pub(crate) async fn move_worktree_aside(
             KeepFailure::Interrupted(_) | KeepFailure::Unresolved(_)
         )
     {
-        if let Some((identity, common)) = claimed {
-            if let Err(error) = delete_kept_copy(
+        if let Some((identity, common)) = claimed
+            && let Err(error) = delete_kept_copy(
                 tools.git,
                 tools.place,
                 aside.kept_folder,
@@ -400,9 +400,8 @@ pub(crate) async fn move_worktree_aside(
                 KeptDeletion::Pending(Some(identity.folder)),
             )
             .await
-            {
-                cleanup_failures.push(KeptCopyCleanupError::Delete(error));
-            }
+        {
+            cleanup_failures.push(KeptCopyCleanupError::Delete(error));
         }
         if cleanup_failures.is_empty()
             && let Err(error) = row_writes.forget_pending().await
@@ -456,10 +455,7 @@ async fn move_with_kept_index(
             }
             MoveStep::VerifyOriginal(published, _report) => {
                 saved.identity = *published;
-                return saved
-                    .original
-                    .finish_copy(tools, aside, saved, returns)
-                    .await;
+                return saved.finish_copy(tools, aside, returns).await;
             }
         }
     }
@@ -721,7 +717,7 @@ async fn keep_saved_state(
         } else {
             head.commit.clone()
         };
-        copy_record(original, tree_folder, &record_folder, &kept_record).await?;
+        copy_record(&original, tree_folder, &record_folder, &kept_record).await?;
         Ok::<_, KeepStepError>(before)
     };
     let ref_store_kept = async {
@@ -831,12 +827,13 @@ async fn keep_saved_state(
 // Copies each entry of git's record of the tree into `kept_record`, but those it leaves out, cloned
 // where the volume can.
 async fn copy_record(
-    original: Original,
+    original: &Original,
     tree: &Path,
     record_folder: &Path,
     kept_record: &Path,
 ) -> Result<(), KeepStepError> {
     let tree = tree.to_path_buf();
+    let original = *original;
     let (record_folder, kept_record) = (record_folder.to_path_buf(), kept_record.to_path_buf());
     tokio::task::spawn_blocking(move || {
         original

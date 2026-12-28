@@ -136,7 +136,9 @@ impl CarriedStash {
                 }
                 Edit::RestoredPair(_) => true,
                 Edit::Unpublished(_) if step == 0 => false,
-                _ => return Err(GitError::Read(changed())),
+                Edit::Delete | Edit::Restore(_) | Edit::Middle(_) | Edit::Unpublished(_) => {
+                    return Err(GitError::Read(changed()));
+                }
             };
             match self.apply_edit(git, common, &receipt, &stack, cancel).await {
                 Ok(()) => {}
@@ -273,7 +275,9 @@ impl CarriedStash {
                 Edit::Restore(next) => {
                     lock.bytes.strip_suffix(b"\n") == Some(next.as_str().as_bytes())
                 }
-                _ => lock.bytes.is_empty(),
+                Edit::Delete | Edit::Middle(_) | Edit::RestoredPair(_) | Edit::Unpublished(_) => {
+                    lock.bytes.is_empty()
+                }
             };
             if !expected {
                 return Err(changed());
@@ -409,7 +413,7 @@ impl CarriedStash {
         if let Some(release) = restoration {
             if carry.start == 0
                 || carry.end != release.start
-                || &log[release.start + width + 1..release.start + 2 * width + 1] != predecessor
+                || &log[release.start + width + 1..=release.start + 2 * width] != predecessor
             {
                 return Err(ambiguous());
             }

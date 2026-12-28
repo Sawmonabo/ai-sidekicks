@@ -89,8 +89,11 @@ impl Approval<'_> {
                     () = answer.closed() => break,
                     result = check => result,
                 };
-                let _ = answer.send(result.is_ok());
+                let delivered = answer.send(result.is_ok()).is_ok();
                 result?;
+                if !delivered {
+                    break;
+                }
             }
             drop(checks);
             (&mut write)
