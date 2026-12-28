@@ -11,7 +11,7 @@ use sidekicks_provider::driver::message_handing::{
 };
 use sidekicks_provider::driver::run_control::{SteerPayload, SteerRank};
 use sidekicks_session::queue_store::plan_message::PlanPrompt;
-use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord};
+use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord, QueueMessageBody};
 
 use crate::delivery::state::DeliveryState;
 
@@ -63,7 +63,7 @@ impl LeadHand {
         let payload = SteerPayload {
             origin: item.body.as_message().map_or(
                 sidekicks_provider::outbound_text::OutboundTextOrigin::HumanText,
-                |message| message.provider_origin(),
+                QueueMessageBody::provider_origin,
             ),
             item: opening,
             expected_turn_id: None,

@@ -76,7 +76,7 @@ impl ProviderSessions {
                         details: None,
                     },
                 )
-                .await
+                .await;
             }
             Some(ProviderSessionError::Driver(driver)) => {
                 self.post_open_action(
@@ -133,11 +133,9 @@ impl ProviderSessionError {
         if let Self::ContinueNotReleased { failed, .. } = self {
             return failed.resume_refusal();
         }
-        match self {
-            Self::ResumeRefused { .. } => Some(self),
-            Self::Driver(driver) if driver.recovery_action().is_some() => Some(self),
-            _ => None,
-        }
+        (matches!(self, Self::ResumeRefused { .. })
+            || matches!(self, Self::Driver(driver) if driver.recovery_action().is_some()))
+        .then_some(self)
     }
 
     // The provider's failure to continue within this error, its answers given back or not: no

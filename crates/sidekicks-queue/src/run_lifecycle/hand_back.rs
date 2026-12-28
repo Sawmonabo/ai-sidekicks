@@ -143,7 +143,7 @@ impl QueueRunLifecycle {
     }
 }
 
-// The queue's error for a failed read of a refused turn's messages, a read's own failure as itself.
+/// Preserve a queue read failure and wrap other failures with the refused turn's context.
 pub(crate) fn refused_turn_error(error: ConversationCutError) -> QueueError {
     match error {
         ConversationCutError::Queue(error) => error,

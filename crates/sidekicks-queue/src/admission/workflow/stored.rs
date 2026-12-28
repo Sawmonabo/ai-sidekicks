@@ -1,6 +1,6 @@
 //! Recovery and results use the exact run a workflow execution queued, including after a retry.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use rusqlite::{OptionalExtension as _, named_params};
 use serde_json::Value;
@@ -18,6 +18,7 @@ use sidekicks_session::agent_tree::read::head::{
 };
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
 use sidekicks_session::run::read::RunStateReader;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
 use sidekicks_workflow::engine::ports::attached::AgentStepScope;
@@ -27,7 +28,7 @@ use sidekicks_workflow::engine::ports::{
 use sidekicks_workflow::runs::cost::execution_cost;
 use sidekicks_workflow::runs::record::queued_steps_sql;
 
-use super::{QueueAdmission, WorkflowTurn};
+use super::{QueueAdmission, WorkflowSignals, WorkflowTurn};
 
 const READ_WORKFLOW: &str = "SELECT workflow.session_id, version.definition_id
     FROM workflow_runs AS workflow
@@ -163,13 +164,13 @@ pub(super) async fn read_turn(
             run_id,
             agent,
             parent,
-            calls: Default::default(),
+            calls: KeyedLock::default(),
             scope,
             opening,
             message,
             node_key,
-            signals: Default::default(),
-            prepared: Default::default(),
+            signals: WorkflowSignals::default(),
+            prepared: Mutex::default(),
         },
         state,
     )))

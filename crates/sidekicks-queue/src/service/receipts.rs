@@ -70,7 +70,7 @@ impl SendRequest<'_> {
                 *key = key.receipt_key();
                 serde_json::json!(SendRequest::Start(&request, device))
             }
-            _ => serde_json::json!(self),
+            Self::Plan(..) | Self::Review(_) | Self::Compaction => serde_json::json!(self),
         };
         digest_canonical_json(&value).expect("a typed send request has bounded nesting")
     }

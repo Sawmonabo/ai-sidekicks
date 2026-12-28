@@ -341,7 +341,7 @@ impl UndoService {
                 )
             }
             UndoSource::Interrupted(grant) => (grant.identity(), None),
-            _ => return Err(UndoError::Superseded),
+            UndoSource::Control(_) => return Err(UndoError::Superseded),
         };
         if request.scope != SessionRestoreScope::ConversationAndFiles
             || request.resend.is_some()
@@ -445,13 +445,15 @@ async fn resume_helper_files(
     identity: &RestoreIdentity,
     cut: &RecordedCut,
 ) -> Result<(i64, FilesPutBack), UndoError> {
-    let unfinished = |error| UndoError::Unfinished(Box::new(error));
     let resumed = files
         .resume(identity, Some(cut))
         .await
-        .map_err(|error| match error {
-            UndoError::Record(error) => unfinished(error),
-            other => other,
+        .map_err(|error| {
+            if let UndoError::Record(cause) = error {
+                UndoError::Unfinished(Box::new(cause))
+            } else {
+                error
+            }
         })?
         .ok_or(UndoError::PendingCut)?;
     Ok((

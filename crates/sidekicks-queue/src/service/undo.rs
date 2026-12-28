@@ -29,6 +29,7 @@ use sidekicks_provider::driver::rewind::{
 use sidekicks_provider::left_conversations::{
     LeftConversation, compose_fork_left_conversation_insert,
 };
+use sidekicks_provider::runtime_binding::store::metadata::LiveRoutePatch;
 use sidekicks_provider::runtime_binding::store::{
     RuntimeBinding, RuntimeBindingRelaunch, RuntimeBindingStoreError, compose_relaunch_statements,
 };
@@ -578,7 +579,7 @@ impl RunQueue {
         {
             let result = fenced
                 .as_ref()
-                .map(|_| ())
+                .copied()
                 .map_err(|error| SessionRestoreFailure {
                     code: RefusalCode::SessionRestoreFailed,
                     reason: NonEmptyText::new(error.to_string())
@@ -754,7 +755,9 @@ impl RunQueue {
                         .map_err(|error| match error {
                             ConversationAnchorsReadError::Database(error) => QueueError::from(error).into(),
                             ConversationAnchorsReadError::Log(error) => QueueError::from(error).into(),
-                            fault => {
+                            fault @ (ConversationAnchorsReadError::TurnAttribution(_)
+                            | ConversationAnchorsReadError::StoredEvent { .. }
+                            | ConversationAnchorsReadError::NotOfItsType { .. }) => {
                                 tracing::warn!(%session_id, %fault, "could not read the active prompts before restart");
                                 ConversationCutError::Damaged
                             }
@@ -763,12 +766,12 @@ impl RunQueue {
                     ActivePrompts::default()
                 };
                 Ok(CutReach {
-                    prompts,
                     cut_messages,
                     cut,
                     later_cuts,
                     binding,
                     binding_point,
+                    prompts,
                 })
             })
             .await
@@ -841,7 +844,7 @@ fn compose_fork_statements(
     )?];
     statements.extend(compose_relaunch_statements(&RuntimeBindingRelaunch {
         returning_payer: None,
-        live_route: Default::default(),
+        live_route: LiveRoutePatch::default(),
         predecessor_id: source.id.clone(),
         binding_id: fork.binding_id.clone(),
         resume_handle: resume_handle.to_owned(),

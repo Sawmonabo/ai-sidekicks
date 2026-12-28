@@ -303,16 +303,14 @@ impl RunQueue {
                     companions.statements.extend(writes.statements);
                     companions.preceding_events.extend(writes.preceding_events);
                 }
-                let is_ended = self
-                    .engine
-                    .end_run_for_interrupt(
-                        run_id,
-                        accepted_run_version,
-                        limit,
-                        cut_turn,
-                        companions,
-                    )
-                    .await?;
+                let is_ended = Box::pin(self.engine.end_run_for_interrupt(
+                    run_id,
+                    accepted_run_version,
+                    limit,
+                    cut_turn,
+                    companions,
+                ))
+                .await?;
                 if is_ended && !writes.changed.is_empty() {
                     if pending == InterruptPendingChoice::ReturnToDraft {
                         // No provider takes these messages from the run that ended.

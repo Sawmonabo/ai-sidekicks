@@ -284,7 +284,10 @@ impl ProviderSessions {
                 .await?
                 .filter(|target| match requested {
                     PermissionLevel::Sandboxed => target.generation.is_some(),
-                    _ => target.authenticated(),
+                    PermissionLevel::Readonly
+                    | PermissionLevel::Ask
+                    | PermissionLevel::Reviewed
+                    | PermissionLevel::Yolo => target.authenticated(),
                 })
         else {
             return Ok((fallback, None));

@@ -144,7 +144,7 @@ impl RunQueue {
             .agent;
             let (parent, reached_by) = if let Some(parent) = scope.caller {
                 let caller = admission.workflow_caller(session_id, parent)?;
-                agent.ancestry = caller.agent.ancestry.clone();
+                agent.ancestry.clone_from(&caller.agent.ancestry);
                 agent.ancestry.push(AgentTreeMember::Agent {
                     agent_id: caller.agent.agent_id,
                 });

@@ -236,8 +236,8 @@ impl RunQueue {
             _ => None,
         };
         let (queue_hold, settled) = self.session_lock.hold_settled(session_id).await;
-        let answered = match fallback {
-            Some(admitted) => match key.read(&self.pool, session_id).await {
+        let answered = if let Some(admitted) = fallback {
+            match key.read(&self.pool, session_id).await {
                 Err(error) => Err(error),
                 Ok(Some(saved)) => Ok(held_of(&saved)),
                 Ok(None) => match settled.and(admitted) {
@@ -247,17 +247,16 @@ impl RunQueue {
                     }
                     Err(error) => Err(error),
                 },
-            },
-            None => {
-                if let Err(error) = settled {
-                    tracing::error!(
-                        %session_id,
-                        error = &error as &(dyn Error + 'static),
-                        "the queue could not settle while a compaction completed"
-                    );
-                }
-                answered.map(SessionContextCompactResponse::from)
             }
+        } else {
+            if let Err(error) = settled {
+                tracing::error!(
+                    %session_id,
+                    error = &error as &(dyn Error + 'static),
+                    "the queue could not settle while a compaction completed"
+                );
+            }
+            answered.map(SessionContextCompactResponse::from)
         };
         if let Err(error) = lead.release(self, queue_hold).await {
             tracing::error!(

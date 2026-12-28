@@ -203,7 +203,12 @@ impl RunQueue {
                     reason: AgentChildRunControlRefusedReason::ProviderRefused,
                 })));
             };
-            helper = Some(helper_followup(driver.as_ref(), &node, &content, &parent));
+            helper = Some(Box::new(helper_followup(
+                driver.as_ref(),
+                &node,
+                &content,
+                &parent,
+            )));
             match parent {
                 HelperParent::Agent {
                     agent_id,
@@ -361,293 +366,300 @@ impl RunQueue {
         Ok(created)
     }
 
-    async fn dispatch(
+    // New runs retain their resolved dispatch through the first queue write.
+    // Keep that state out of callers that normally steer an existing turn.
+    fn dispatch(
         &self,
         request: AgentRunStart,
         mut followup: Option<ChildFollowup>,
-    ) -> Result<(AgentRunCreateResponse, QueueItemRecord), QueueError> {
-        let (
-            session_id,
-            target,
-            definition,
-            requested_parent,
-            config,
-            content,
-            key,
-            device_id,
-            bridge,
-        ) = match request {
-            AgentRunStart::Device { request, device_id } => {
-                let key = followup
-                    .as_mut()
-                    .and_then(|prior| prior.steer.take())
-                    .unwrap_or_else(|| {
-                        let id = match &request {
-                            AgentRunCreateRequest::Agent(start) => &start.client_idempotency_key,
-                            AgentRunCreateRequest::Definition(start) => {
-                                &start.client_idempotency_key
-                            }
-                        };
-                        SendKey::new(id.clone(), SendRequest::Start(&request, &device_id))
-                    });
-                match request {
-                    AgentRunCreateRequest::Agent(request) => (
-                        request.session_id,
-                        Some(request.target_agent_id),
+    ) -> impl Future<Output = Result<(AgentRunCreateResponse, QueueItemRecord), QueueError>> {
+        Box::pin(async move {
+            let (
+                session_id,
+                target,
+                definition,
+                requested_parent,
+                config,
+                content,
+                key,
+                device_id,
+                bridge,
+            ) = match request {
+                AgentRunStart::Device { request, device_id } => {
+                    let key = followup
+                        .as_mut()
+                        .and_then(|prior| prior.steer.take())
+                        .unwrap_or_else(|| {
+                            let id = match &request {
+                                AgentRunCreateRequest::Agent(start) => {
+                                    &start.client_idempotency_key
+                                }
+                                AgentRunCreateRequest::Definition(start) => {
+                                    &start.client_idempotency_key
+                                }
+                            };
+                            SendKey::new(id.clone(), SendRequest::Start(&request, &device_id))
+                        });
+                    match request {
+                        AgentRunCreateRequest::Agent(request) => (
+                            request.session_id,
+                            Some(request.target_agent_id),
+                            None,
+                            request.parent_run_id,
+                            request.config,
+                            request.content,
+                            key,
+                            Some(device_id),
+                            None,
+                        ),
+                        AgentRunCreateRequest::Definition(request) => (
+                            request.session_id,
+                            None,
+                            Some((request.target_definition_id, request.binding)),
+                            request.parent_run_id,
+                            request.config,
+                            request.content,
+                            key,
+                            Some(device_id),
+                            None,
+                        ),
+                    }
+                }
+                AgentRunStart::Bridge {
+                    session_id,
+                    caller,
+                    recipient,
+                    message,
+                    task,
+                    scope,
+                    cancel,
+                } => {
+                    let (target, destination) = match recipient {
+                        BridgeRecipient::Open(id) => (Some(id), None),
+                        BridgeRecipient::New(destination) => (None, Some(destination)),
+                    };
+                    (
+                        session_id,
+                        target,
                         None,
-                        request.parent_run_id,
-                        request.config,
-                        request.content,
-                        key,
-                        Some(device_id),
+                        Some(caller),
                         None,
-                    ),
-                    AgentRunCreateRequest::Definition(request) => (
-                        request.session_id,
+                        message.content,
+                        SendKey {
+                            id: message.key,
+                            digest: message.request_digest,
+                        },
                         None,
-                        Some((request.target_definition_id, request.binding)),
-                        request.parent_run_id,
-                        request.config,
-                        request.content,
-                        key,
-                        Some(device_id),
-                        None,
-                    ),
+                        Some(BridgeAdmission {
+                            task,
+                            destination,
+                            scope,
+                            cancel,
+                        }),
+                    )
+                }
+            };
+            if let Some(saved) = self
+                .saved_dispatch(session_id, &key, device_id.as_ref())
+                .await?
+            {
+                return Ok(saved);
+            }
+            self.refuse_unchangeable(session_id).await?;
+            let preparation = self.resolve_dispatch(
+                session_id,
+                requested_parent,
+                target,
+                definition,
+                bridge.as_ref(),
+                followup.as_ref(),
+            );
+            // Stop polling preparation on caller loss, but always settle an admitted queue write.
+            let prepared = match &bridge {
+                Some(grant) => grant
+                    .cancel
+                    .prepare(std::pin::pin!(preparation))
+                    .await
+                    .ok_or(QueueError::Canceled)?,
+                None => preparation.await,
+            };
+            let (mut task, cancel, destination, scope) = match bridge {
+                Some(grant) => (
+                    Some(grant.task),
+                    Some(grant.cancel),
+                    grant.destination,
+                    grant.scope,
+                ),
+                None => (None, None, None, None),
+            };
+            let hold = self.session_lock.hold_checked(session_id).await?;
+            if let Some(saved) = self
+                .saved_dispatch(session_id, &key, device_id.as_ref())
+                .await?
+            {
+                return Ok(saved);
+            }
+            QueueError::check_admission(cancel.as_ref())?;
+            let discussion = followup
+                .as_mut()
+                .and_then(|request| request.discussion.take());
+            if let Some(expected) = discussion.as_deref() {
+                self.check_discussion(expected).await?;
+                if let Ok((_, dispatch)) = &prepared
+                    && (!matches!(expected.participant, Participant::Direct)
+                        || expected.agent.agent_id != dispatch.agent.agent_id
+                        || expected.agent.binding != dispatch.agent.binding)
+                {
+                    return Err(QueueError::Canceled);
                 }
             }
-            AgentRunStart::Bridge {
-                session_id,
-                caller,
-                recipient,
-                message,
-                task,
-                scope,
-                cancel,
-            } => {
-                let (target, destination) = match recipient {
-                    BridgeRecipient::Open(id) => (Some(id), None),
-                    BridgeRecipient::New(destination) => (None, Some(destination)),
-                };
-                (
-                    session_id,
-                    target,
-                    None,
-                    Some(caller),
-                    None,
-                    message.content,
-                    SendKey {
-                        id: message.key,
-                        digest: message.request_digest,
-                    },
-                    None,
-                    Some(BridgeAdmission {
-                        task,
-                        destination,
-                        scope,
-                        cancel,
-                    }),
-                )
-            }
-        };
-        if let Some(saved) = self
-            .saved_dispatch(session_id, &key, device_id.as_ref())
-            .await?
-        {
-            return Ok(saved);
-        }
-        self.refuse_unchangeable(session_id).await?;
-        let preparation = self.resolve_dispatch(
-            session_id,
-            requested_parent,
-            target,
-            definition,
-            bridge.as_ref(),
-            followup.as_ref(),
-        );
-        // Stop polling preparation on caller loss, but always settle an admitted queue write.
-        let prepared = match &bridge {
-            Some(grant) => grant
-                .cancel
-                .prepare(preparation)
-                .await
-                .ok_or(QueueError::Canceled)?,
-            None => preparation.await,
-        };
-        let (mut task, cancel, destination, scope) = match bridge {
-            Some(grant) => (
-                Some(grant.task),
-                Some(grant.cancel),
-                grant.destination,
-                grant.scope,
-            ),
-            None => (None, None, None, None),
-        };
-        let hold = self.session_lock.hold_checked(session_id).await?;
-        if let Some(saved) = self
-            .saved_dispatch(session_id, &key, device_id.as_ref())
-            .await?
-        {
-            return Ok(saved);
-        }
-        QueueError::check_admission(cancel.as_ref())?;
-        let discussion = followup
-            .as_mut()
-            .and_then(|request| request.discussion.take());
-        if let Some(expected) = discussion.as_deref() {
-            self.check_discussion(expected).await?;
-            if let Ok((_, dispatch)) = &prepared
-                && (!matches!(expected.participant, Participant::Direct)
-                    || expected.agent.agent_id != dispatch.agent.agent_id
-                    || expected.agent.binding != dispatch.agent.binding)
+            let release = followup
+                .as_ref()
+                .and_then(|request| request.release.as_ref());
+            if let Some(end) = release
+                && !self.limit_target_is_current(&hold, end).await?
             {
-                return Err(QueueError::Canceled);
+                return Err(RunRefusal::NotFound { run_id: end.run_id }.into());
             }
-        }
-        let release = followup
-            .as_ref()
-            .and_then(|request| request.release.as_ref());
-        if let Some(end) = release
-            && !self.limit_target_is_current(&hold, end).await?
-        {
-            return Err(RunRefusal::NotFound { run_id: end.run_id }.into());
-        }
-        let prepared = match prepared {
-            Ok((parent, dispatch)) => self
-                .admission
-                .check_child_start(&hold, parent, target)
-                .await
-                .map(|()| (parent, dispatch)),
-            Err(error) => Err(error),
-        };
-        let (parent, dispatch) = match prepared {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                let reason = if let QueueError::Refused(refusal) = &error {
-                    if refusal.code == RefusalCode::SessionNotFound {
+            let prepared = match prepared {
+                Ok((parent, dispatch)) => self
+                    .admission
+                    .check_child_start(&hold, parent, target)
+                    .await
+                    .map(|()| (parent, dispatch)),
+                Err(error) => Err(error),
+            };
+            let (parent, dispatch) = match prepared {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    let reason = if let QueueError::Refused(refusal) = &error {
+                        if refusal.code == RefusalCode::SessionNotFound {
+                            return Err(error);
+                        }
+                        refusal.code
+                    } else if let QueueError::Driver(DriverError::Refused(refusal)) = &error {
+                        refusal.code
+                    } else if release.is_none()
+                        && matches!(
+                            &error,
+                            QueueError::Driver(_) | QueueError::ProviderSession(_)
+                        )
+                    {
+                        RefusalCode::ProviderUnavailable
+                    } else {
                         return Err(error);
-                    }
-                    refusal.code
-                } else if let QueueError::Driver(DriverError::Refused(refusal)) = &error {
-                    refusal.code
-                } else if release.is_none()
-                    && matches!(
-                        &error,
-                        QueueError::Driver(_) | QueueError::ProviderSession(_)
-                    )
-                {
-                    RefusalCode::ProviderUnavailable
-                } else {
+                    };
+                    self.recorder
+                        .record_rejection(
+                            AgentRunRejectedPayload {
+                                session_id,
+                                target_agent_id: target,
+                                parent_run_id: requested_parent,
+                                reason: OrchestrationRefusalReason::new(reason.as_str().to_owned())
+                                    .expect("a refusal code fits the wire"),
+                                detail: bound_provider_words(&error.to_string()),
+                            },
+                            release,
+                            cancel,
+                        )
+                        .await?;
                     return Err(error);
-                };
-                self.recorder
-                    .record_rejection(
-                        AgentRunRejectedPayload {
-                            session_id,
-                            target_agent_id: target,
-                            parent_run_id: requested_parent,
-                            reason: OrchestrationRefusalReason::new(reason.as_str().to_owned())
-                                .expect("a refusal code fits the wire"),
-                            detail: bound_provider_words(&error.to_string()),
-                        },
-                        release,
+                }
+            };
+            let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+            let cancel = match (scope, cancel) {
+                (Some(scope), Some(cancel)) => {
+                    let (cancel, grant) = scope.guard(
+                        &self.providers,
+                        &dispatch.agent,
+                        target.map(|_| session_id),
+                        Some(&dispatch.prepared.create_params),
                         cancel,
-                    )
-                    .await?;
-                return Err(error);
+                    )?;
+                    task.as_mut().ok_or(QueueError::Canceled)?.grant = Some(Box::new(grant));
+                    Some(cancel)
+                }
+                (_, cancel) => cancel,
+            };
+            let parent_run_id = Some(parent);
+            let reached_by = Some(ChildRunProvenance::BridgeRun);
+            let effective_run_config = match config {
+                Some(config) => Some(config),
+                None => self.admission.lead_run_config(session_id).await?,
+            };
+            let admitted_provider_account_id = dispatch.account.clone();
+            let queued = if let Some(agent_id) = target {
+                session_agent_queued(
+                    session_id,
+                    run_id,
+                    agent_id,
+                    parent_run_id,
+                    admitted_provider_account_id,
+                    effective_run_config,
+                )
+            } else {
+                AgentRunQueuedPayload::ResolvedAgent(Box::new(RunQueuedResolvedAgentPayload {
+                    session_id,
+                    run_id,
+                    run_version: SafeInt::ZERO,
+                    new_state: AgentRunQueuedNewState::Value,
+                    agent_id: None,
+                    resolved_agent: dispatch.agent.clone(),
+                    provider_child: None,
+                    workflow: None,
+                    parent_run_id,
+                    reached_by,
+                    effective_run_config,
+                    admitted_model_family: None,
+                    admitted_provider_account_id,
+                }))
+            };
+            let (helper, replaces, release) = followup.map_or((None, None, None), |followup| {
+                (followup.helper, followup.replaces, followup.release)
+            });
+            let handle = helper.as_ref().map_or_else(
+                || agent_queue_handle(dispatch.agent.agent_id),
+                |helper| helper.child_handle.clone(),
+            );
+            let mut item =
+                child_message(session_id, run_id, handle, content, key, device_id, helper);
+            let attempted = item.id;
+            if let QueueItemBody::Message(message) = &mut item.body {
+                message.bridge_task = task.map(Box::new);
+                message.agent_message = discussion.map(|target| Box::new(target.route));
             }
-        };
-        let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-        let cancel = match (scope, cancel) {
-            (Some(scope), Some(cancel)) => {
-                let (cancel, grant) = scope.guard(
-                    &self.providers,
-                    &dispatch.agent,
-                    target.map(|_| session_id),
-                    Some(&dispatch.prepared.create_params),
+            if let Some(destination) = destination {
+                check_destination(&self.pool, session_id, parent, &dispatch, destination).await?;
+            }
+            let saved = self
+                .sends
+                .send_child(
+                    &hold,
+                    item,
+                    replaces,
+                    SendRoute::NewRun {
+                        queued,
+                        retry_turn: None,
+                    },
+                    release,
                     cancel,
-                )?;
-                task.as_mut().ok_or(QueueError::Canceled)?.grant = Some(Box::new(grant));
-                Some(cancel)
+                )
+                .await?;
+            if saved.id != attempted {
+                // A competing insert already owns execution and its original run.
+                return self.dispatch_receipt(saved).await;
             }
-            (_, cancel) => cancel,
-        };
-        let parent_run_id = Some(parent);
-        let reached_by = Some(ChildRunProvenance::BridgeRun);
-        let effective_run_config = match config {
-            Some(config) => Some(config),
-            None => self.admission.lead_run_config(session_id).await?,
-        };
-        let admitted_provider_account_id = dispatch.account.clone();
-        let queued = if let Some(agent_id) = target {
-            session_agent_queued(
-                session_id,
-                run_id,
-                agent_id,
-                parent_run_id,
-                admitted_provider_account_id,
-                effective_run_config,
-            )
-        } else {
-            AgentRunQueuedPayload::ResolvedAgent(Box::new(RunQueuedResolvedAgentPayload {
-                session_id,
-                run_id,
-                run_version: SafeInt::ZERO,
-                new_state: AgentRunQueuedNewState::Value,
-                agent_id: None,
-                resolved_agent: dispatch.agent.clone(),
-                provider_child: None,
-                workflow: None,
-                parent_run_id,
-                reached_by,
-                effective_run_config,
-                admitted_model_family: None,
-                admitted_provider_account_id,
-            }))
-        };
-        let (helper, replaces, release) = followup.map_or((None, None, None), |followup| {
-            (followup.helper, followup.replaces, followup.release)
-        });
-        let handle = helper.as_ref().map_or_else(
-            || agent_queue_handle(dispatch.agent.agent_id),
-            |helper| helper.child_handle.clone(),
-        );
-        let mut item = child_message(session_id, run_id, handle, content, key, device_id, helper);
-        let attempted = item.id;
-        if let QueueItemBody::Message(message) = &mut item.body {
-            message.bridge_task = task.map(Box::new);
-            message.agent_message = discussion.map(|target| Box::new(target.route));
-        }
-        if let Some(destination) = destination {
-            check_destination(&self.pool, session_id, parent, &dispatch, destination).await?;
-        }
-        let saved = self
-            .sends
-            .send_child(
-                &hold,
-                item,
-                replaces,
-                SendRoute::NewRun {
-                    queued,
-                    retry_turn: None,
+            self.admission
+                .start_child(session_id, run_id, parent, Some(dispatch));
+            Ok((
+                AgentRunCreateResponse {
+                    run_id,
+                    state: RunState::Queued,
+                    parent_run_id,
                 },
-                release,
-                cancel,
-            )
-            .await?;
-        if saved.id != attempted {
-            // A competing insert already owns execution and its original run.
-            return self.dispatch_receipt(saved).await;
-        }
-        self.admission
-            .start_child(session_id, run_id, parent, Some(dispatch));
-        Ok((
-            AgentRunCreateResponse {
-                run_id,
-                state: RunState::Queued,
-                parent_run_id,
-            },
-            saved,
-        ))
+                saved,
+            ))
+        })
     }
 
     async fn saved_dispatch(

@@ -24,7 +24,9 @@ use tracing::Instrument as _;
 
 use crate::delivery::bridge::requires_recipient;
 use crate::delivery::run_end::failed_delivery_outcome;
-use crate::delivery::state::{DeliveryState, HandReply, HandRoute, LeadHoldId, PendingReceipt};
+use crate::delivery::state::{
+    DeliveryState, HandReply, HandRoute, LeadHoldId, PendingChecks, PendingReceipt,
+};
 use crate::delivery::withdraw::{LateWithdraw, WithdrawJob};
 use crate::delivery::{DeliveryError, LeadHand, QueueDelivery, accepts_steer, steer_of};
 use crate::read;
@@ -580,7 +582,7 @@ impl QueueDelivery {
                 .lock_state()
                 .late
                 .get(&key)
-                .and_then(|pending| pending.front());
+                .and_then(PendingChecks::front);
             let Some((run_id, provider_id)) = next else {
                 return Ok(());
             };
@@ -748,7 +750,11 @@ impl QueueDelivery {
                     Some(_) | None => return Err(error.into()),
                 }
             }
-            _ => item,
+            RecordedQueueItemState::Queued
+            | RecordedQueueItemState::Admitted
+            | RecordedQueueItemState::Superseded
+            | RecordedQueueItemState::Canceled
+            | RecordedQueueItemState::HandedBack { .. } => item,
         };
         match (&left.state, &left.body) {
             (RecordedQueueItemState::Superseded, _) => {

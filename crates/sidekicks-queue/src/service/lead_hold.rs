@@ -51,6 +51,15 @@ impl LeadFreeRunner for QueueLeadFreeRunner {
     }
 }
 
+fn scratch_busy(cause: impl Error + Send + Sync + 'static) -> SessionCreateError {
+    let error = scratch_refused(ScratchSessionFailure::ScratchBusy);
+    if let SessionCreateError::Refused(refusal) = error {
+        refusal.with_source(cause).into()
+    } else {
+        error
+    }
+}
+
 impl ScratchUpdates for RunQueue {
     fn apply_scratch(
         &self,
@@ -58,22 +67,21 @@ impl ScratchUpdates for RunQueue {
     ) -> BoxFuture<'_, Result<SafeInt<0>, SessionCreateError>> {
         async move {
             let session_id = change.session_id;
-            let unavailable = || scratch_refused(ScratchSessionFailure::ScratchBusy);
             let _queue = self
                 .delivery
                 .hold_session_with_lead_free(&self.session_lock, session_id, None)
                 .await
-                .map_err(|_| unavailable())?;
+                .map_err(scratch_busy)?;
             // Neither a provider switch nor a transition can wait under the queue lock.
             let _provider = self
                 .provider_sessions
                 .try_hold_start_provider(session_id, change.provider.clone())
-                .map_err(|_| unavailable())?;
+                .map_err(scratch_busy)?;
             let transition = self
                 .provider_sessions
                 .try_hold_existing(session_id)
                 .await
-                .map_err(|_| unavailable())?;
+                .map_err(scratch_busy)?;
             if (self.read_damaged_from_sequence)(&session_id).is_some() {
                 return Err(scratch_refused(ScratchSessionFailure::HistoryDamaged));
             }
@@ -82,7 +90,7 @@ impl ScratchUpdates for RunQueue {
                 .release_scratch(&transition, &change)
                 .await?
             {
-                return Err(unavailable());
+                return Err(scratch_refused(ScratchSessionFailure::ScratchBusy));
             }
             change.commit().await
         }

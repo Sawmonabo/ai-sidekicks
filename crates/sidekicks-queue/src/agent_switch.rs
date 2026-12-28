@@ -182,7 +182,9 @@ impl HandOverDelivery {
 
 /// A receipt proves the provider took the input even if the driver abandoned the run.
 pub(crate) enum OpeningAnswer {
+    /// The provider started the run and may have reported its execution posture.
     Started(Option<ExecutionPosture>),
+    /// Input was delivered before the driver reported a start failure.
     ReceiptOnly(DriverError),
 }
 

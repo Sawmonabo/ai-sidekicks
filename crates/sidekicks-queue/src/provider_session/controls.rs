@@ -1,6 +1,6 @@
 //! Level and mode changes share the session transition lock. A running or
 //! restarting process moves first. Cold sessions use the stored changes on
-//! open. Clients follow both choices through their LevelMoved notice.
+//! open. Clients follow both choices through their `LevelMoved` notice.
 
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;

@@ -388,7 +388,7 @@ impl DeliveryState {
             .or_default()
             .entry(intervention_id)
             .or_insert(InterruptHold {
-                released: Default::default(),
+                released: tokio::sync::watch::Sender::default(),
                 session_id,
                 choice,
                 is_selected: false,

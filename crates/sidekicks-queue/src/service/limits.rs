@@ -355,15 +355,13 @@ impl RunQueue {
         }
         // Settlement can run on a read or recovery. Never wait for capture with the
         // queue held. Pass this admission to each send that leaves the queue lock.
-        let admission = match admission {
-            Some(hold) => Arc::clone(hold),
-            None => {
-                let Some(hold) = ownership::admit::<QueueError>(&self.pool, session_id).await?
-                else {
-                    return Ok(());
-                };
-                Arc::new(hold)
-            }
+        let admission = if let Some(hold) = admission {
+            Arc::clone(hold)
+        } else {
+            let Some(hold) = ownership::admit::<QueueError>(&self.pool, session_id).await? else {
+                return Ok(());
+            };
+            Arc::new(hold)
         };
         if self.admission.reached_limit(session_id).await?.is_some() {
             return Ok(());

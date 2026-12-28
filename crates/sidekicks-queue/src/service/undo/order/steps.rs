@@ -493,13 +493,14 @@ impl UndoSteps for UndoService {
         async move {
             // A pause or the cut preview may have waited for a different writer.
             if let Err(failure) = self.queue.admission.require_writer(session_id).await {
-                let refusal = match failure {
-                    QueueError::Refused(refusal) => refusal,
-                    other => DomainError::new(
+                let refusal = if let QueueError::Refused(refusal) = failure {
+                    refusal
+                } else {
+                    DomainError::new(
                         "The conversation couldn’t be checked before undo.",
                         RefusalCode::SessionChangeRefused,
                     )
-                    .with_source(other),
+                    .with_source(failure)
                 };
                 return Err(UndoStopError::Refused(refusal));
             }

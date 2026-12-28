@@ -781,12 +781,6 @@ async fn held_after_stops<Steps: UndoSteps>(
                     resend: None,
                 });
             }
-            Err(
-                error @ (ConversationCutError::MessageMissing(_)
-                | ConversationCutError::FileGone(_)),
-            ) => {
-                return Err(UndoError::ProviderRead(Box::new(error)));
-            }
             Ok(ConversationCut::Degraded { fallback_action }) => Err(SessionRestoreFailure {
                 code: RefusalCode::SessionRestoreFailed,
                 reason: fallback_action
@@ -815,11 +809,12 @@ async fn held_after_stops<Steps: UndoSteps>(
                 Ok(saved.draft)
             }
             Err(
-                error @ (ConversationCutError::Unrecorded(_)
+                error @ (ConversationCutError::MessageMissing(_)
+                | ConversationCutError::FileGone(_)
+                | ConversationCutError::Unrecorded(_)
                 | ConversationCutError::ForkUnrecorded(_)),
             ) => {
-                // No committed cut. Only the ordinary provider read can decide
-                // whether the next attempt must adopt the existing rewind.
+                // No committed cut. Read the provider again before another attempt.
                 return Err(UndoError::ProviderRead(Box::new(error)));
             }
             Err(ConversationCutError::Superseded) => {

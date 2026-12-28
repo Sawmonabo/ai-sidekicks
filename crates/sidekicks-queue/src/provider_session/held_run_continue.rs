@@ -128,8 +128,11 @@ pub(crate) struct ContinuedWords<'a> {
 /// Only this revision of a provisionally resumed run can return to its wait.
 #[derive(Clone)]
 pub(crate) struct ContinuedWait {
+    /// The lead or helper whose wait was lifted.
     pub(crate) run_id: RunId,
+    /// The state to restore if the provider did not take the answers.
     pub(crate) waiting: RunStateEntry,
+    /// The resumed revision that can still return to this wait.
     pub(crate) version: i64,
 }
 
@@ -370,7 +373,7 @@ impl ProviderSessions {
             };
             match self.claim_mark(session_id, mark).await {
                 Ok(mut claimed) if !claimed.marks.is_empty() => {
-                    claims.marks.append(&mut claimed.marks)
+                    claims.marks.append(&mut claimed.marks);
                 }
                 Ok(_) => {
                     // A sibling or a repeated call won a claim. Never mark a

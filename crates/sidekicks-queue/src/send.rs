@@ -291,7 +291,7 @@ impl QueueSends {
             self.route_write_pause.pass().await;
             if canceled
                 .as_ref()
-                .is_some_and(|cancel| cancel.is_cancelled())
+                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
             {
                 return Err(QueueError::Stopped);
             }
@@ -716,9 +716,10 @@ impl QueueSends {
         let resend = send.is_resend;
         let write = self.deps.recorder.record_send(send);
         let result = if let Some(id) = retry {
+            // Pass only a reference to the pending write through both delivery gates.
             self.deps
                 .delivery
-                .change_undelivered(session_id, id, write)
+                .change_undelivered(session_id, id, std::pin::pin!(write))
                 .await
                 .ok_or_else(|| {
                     SendFailure::Error(Box::new(

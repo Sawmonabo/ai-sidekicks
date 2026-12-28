@@ -227,10 +227,12 @@ impl RunQueue {
 }
 
 fn approval_error(error: QueueError) -> DriverError {
-    match error {
-        QueueError::Refused(refusal) => refusal.into(),
-        QueueError::Driver(error) => error,
-        other => DriverError::Internal(Box::new(other)),
+    if let QueueError::Refused(refusal) = error {
+        refusal.into()
+    } else if let QueueError::Driver(driver) = error {
+        driver
+    } else {
+        DriverError::Internal(Box::new(error))
     }
 }
 
@@ -516,15 +518,14 @@ impl QueueAdmission {
             press: Mutex::new(Some(press)),
             receipt: Mutex::default(),
         });
-        let result = self
-            .start_dispatch(
-                session_id,
-                run_id,
-                parent,
-                None,
-                Some(Arc::clone(&approval)),
-            )
-            .await;
+        let result = Box::pin(self.start_dispatch(
+            session_id,
+            run_id,
+            parent,
+            None,
+            Some(Arc::clone(&approval)),
+        ))
+        .await;
         let receipt = lock(&approval.receipt).take();
         // A failed engine start still owes the queue its ordinary settlement. The
         // provider's own receipt survives a later failure to commit or close the run.

@@ -197,7 +197,7 @@ impl QueueAdmission {
             switches: PortRegistration::new("agent switches"),
             spend: PortRegistration::new("session spend"),
             state: Mutex::new(AdmissionState::default()),
-            native_starts: Default::default(),
+            native_starts: Arc::default(),
             tasks: TaskTracker::new(),
             run_changes: SessionRunChanges::default(),
             spend_changes: SessionRunChanges::default(),

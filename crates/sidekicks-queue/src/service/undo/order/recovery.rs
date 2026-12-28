@@ -278,7 +278,19 @@ impl UndoService {
                     let pending = match &error {
                         PutBackError::Unconfirmed(_) => true,
                         PutBackError::InterruptedReply(_) => !deferred || plan.has_pending_stage(),
-                        _ => storage_interrupted(&error),
+                        PutBackError::MissingAnchor
+                        | PutBackError::MissingPatch
+                        | PutBackError::Pool(_)
+                        | PutBackError::Read(_)
+                        | PutBackError::Folders(_)
+                        | PutBackError::Folder(_)
+                        | PutBackError::Captures(_)
+                        | PutBackError::Close(_)
+                        | PutBackError::Snapshot(_)
+                        | PutBackError::Comparison(_)
+                        | PutBackError::NoCheckout
+                        | PutBackError::Interrupted(_)
+                        | PutBackError::Checkout(_) => storage_interrupted(&error),
                     };
                     if pending {
                         return Err(sidekicks_ipc::domain_error::DomainError::new(
@@ -365,37 +377,38 @@ impl UndoService {
         let mut confirmed = true;
         // A completed path list cannot prove the checkout passed final verification.
         // A saved aggregate is authoritative unless a retry can still improve it.
-        let result =
-            if let Some(result) = prior.filter(|_| changed || !pending.plan.requires_retry()) {
-                result
-            } else if changed {
-                match pending.plan.outcome(None) {
-                    FilesPutBack::Restored(outcome) => FilesPutBack::Partial {
-                        outcome,
-                        failure: SessionRestoreFailure {
-                            code: RefusalCode::SessionRestoreFailed,
-                            reason: NonEmptyText::new(
-                                "The restored files could not be verified".to_owned(),
-                            )
-                            .expect("a fixed cause"),
-                        },
+        let result = if let Some(result) =
+            prior.filter(|_| changed || !pending.plan.requires_retry())
+        {
+            result
+        } else if changed {
+            match pending.plan.outcome(None) {
+                FilesPutBack::Restored(outcome) => FilesPutBack::Partial {
+                    outcome,
+                    failure: SessionRestoreFailure {
+                        code: RefusalCode::SessionRestoreFailed,
+                        reason: NonEmptyText::new(
+                            "The restored files could not be verified".to_owned(),
+                        )
+                        .expect("a fixed cause"),
                     },
-                    incomplete => incomplete,
-                }
-            } else {
-                let result = self
-                    .apply_files(files, identity, point, &mut pending.plan, deferred)
-                    .await?;
-                if let Err(error) = self.record_files(identity.clone(), result.clone()).await {
-                    tracing::warn!(
-                        %session,
-                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
-                        "saving the file result with the final receipt"
-                    );
-                    confirmed = false;
-                }
-                result
-            };
+                },
+                incomplete @ (FilesPutBack::Partial { .. } | FilesPutBack::Failed(_)) => incomplete,
+            }
+        } else {
+            let result = self
+                .apply_files(files, identity, point, &mut pending.plan, deferred)
+                .await?;
+            if let Err(error) = self.record_files(identity.clone(), result.clone()).await {
+                tracing::warn!(
+                    %session,
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                    "saving the file result with the final receipt"
+                );
+                confirmed = false;
+            }
+            result
+        };
         let may_resend = if let Some(edit) = cut.and_then(|saved| saved.resend.as_ref()) {
             let id = key.clone();
             let staged = self

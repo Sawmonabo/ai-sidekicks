@@ -100,14 +100,14 @@ pub(crate) fn helper_followup(
     node: &AgentTreeNode,
     content: &MessageContent,
     parent: &HelperParent,
-) -> Box<HelperFollowup> {
-    Box::new(HelperFollowup {
+) -> HelperFollowup {
+    HelperFollowup {
         provider: node.provider_name.clone(),
         child_handle: node.child_handle.clone(),
         child_run_id: node.own_run_id,
         through_lead: matches!(parent, HelperParent::Lead(_)),
         instruction: driver.helper_followup(&node.subagent_id, content).into(),
-    })
+    }
 }
 
 /// The resolved provider and directory of a person's run, re-read on recovery.
@@ -133,9 +133,13 @@ pub(super) struct BridgeBinding {
 pub(crate) enum AgentOpening<'a> {
     /// A new or resumed turn. An approval names the only allowed conversation.
     Turn {
+        /// The start or continuation that owns any recovery action.
         origin: RecoveryOrigin,
+        /// An approval must return to this exact conversation.
         expected_handle: Option<&'a str>,
+        /// Keeps the selected provider account stable during opening.
         account: &'a StartAccountHold<'a>,
+        /// Supplies the workspace and execution posture for this turn.
         parent: ParentRun,
     },
     /// Reattach this ended run's exact conversation under the queue's existing

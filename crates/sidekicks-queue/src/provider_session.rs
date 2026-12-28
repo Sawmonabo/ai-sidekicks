@@ -486,7 +486,7 @@ impl ProviderSessions {
             .deps
             .transition_lock
             .try_acquire(session_id)
-            .map_err(|_| DriverError::SessionTurnInFlight { session_id })?;
+            .map_err(|_wait| DriverError::SessionTurnInFlight { session_id })?;
         self.refuse_ended(session_id).await?;
         Ok(hold)
     }

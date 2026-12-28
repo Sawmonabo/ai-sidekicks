@@ -327,7 +327,7 @@ impl QueueDelivery {
             .map_err(|error: DeliveryError| DriverError::Internal(Box::new(error)))
     }
 
-    fn push_reply(&self, session_id: SessionId, item_id: QueueItemId, reply: HandReply) {
+    fn push_reply(&self, session_id: SessionId, item_id: QueueItemId, reply: &HandReply) {
         let mut state = self.lock_state();
         if state.receipts_closed {
             return;
@@ -340,7 +340,7 @@ impl QueueDelivery {
                     && hand.dispatched
                     && hand.session_id == session_id
                     && !hand.is_confirmed()
-                    && !matches!(reply, HandReply::Taken(id) if id != hand.run_id)
+                    && !matches!(reply, HandReply::Taken(id) if *id != hand.run_id)
             })
             .map(|(id, hand)| (hand.hand_number, *id))
             .collect();
@@ -478,7 +478,7 @@ impl MessageTakenListener for QueueDelivery {
         let Ok(item_id) = QueueItemId::new(message_id) else {
             return;
         };
-        self.push_reply(session_id, item_id, HandReply::Taken(run_id));
+        self.push_reply(session_id, item_id, &HandReply::Taken(run_id));
     }
 
     fn helper_hand(
@@ -610,7 +610,7 @@ impl MessageRefusedListener for QueueDelivery {
             return;
         };
         let reply = HandReply::Refused(QueueItemOutcome::NotDelivered { reason });
-        self.push_reply(session_id, item_id, reply);
+        self.push_reply(session_id, item_id, &reply);
     }
 }
 
@@ -625,6 +625,6 @@ impl MessageGivenBackListener for QueueDelivery {
         let Ok(item_id) = QueueItemId::new(message_id) else {
             return;
         };
-        self.push_reply(session_id, item_id, HandReply::GivenBack);
+        self.push_reply(session_id, item_id, &HandReply::GivenBack);
     }
 }

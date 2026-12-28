@@ -472,7 +472,7 @@ impl QueueRunLifecycle {
         let Some((owner, driver)) = admission.helper_parent(&node).await? else {
             return Ok(false);
         };
-        let mut followups = waiting.to_vec();
+        let mut followups = waiting.clone();
         for item in &mut followups {
             let QueueItemBody::Message(message) = &mut item.body else {
                 return Ok(false);
@@ -480,7 +480,12 @@ impl QueueRunLifecycle {
             let Some(words) = read_message_words(&message.content) else {
                 return Ok(false);
             };
-            message.followup = Some(helper_followup(driver.as_ref(), &node, &words, &owner));
+            message.followup = Some(Box::new(helper_followup(
+                driver.as_ref(),
+                &node,
+                &words,
+                &owner,
+            )));
         }
         match owner {
             HelperParent::Lead(_) => {}
@@ -521,7 +526,7 @@ impl QueueRunLifecycle {
                 }
                 return Ok(true);
             }
-        };
+        }
         if let Some(current) = current.filter(|lead| !lead.state.is_final()) {
             let target = if current.state == RunState::Interrupted {
                 RetargetRun::Interrupted(current.run_id)

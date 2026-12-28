@@ -165,7 +165,15 @@ impl RunQueue {
                         }
                         cause
                     }
-                    _ => return Ok(None),
+                    RunState::Queued
+                    | RunState::Starting
+                    | RunState::WaitingForApproval
+                    | RunState::WaitingForInput
+                    | RunState::Pausing
+                    | RunState::Paused
+                    | RunState::Completed
+                    | RunState::Interrupted
+                    | RunState::Stopped => return Ok(None),
                 };
                 let Some(binding) = read_run_provider(&snapshot, &run_id)? else {
                     return Ok(None);

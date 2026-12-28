@@ -200,6 +200,8 @@ pub(super) struct InterruptHold {
     pub(super) needs_settlement: bool,
 }
 
+type LateChecks = PendingChecks<(RunId, Option<QueueItemId>)>;
+
 /// Everything the delivery keeps, guarded by one `std::sync::Mutex` never held across an await.
 #[derive(Default)]
 pub(super) struct DeliveryState {
@@ -207,7 +209,7 @@ pub(super) struct DeliveryState {
     handed: HashMap<QueueItemId, HandedMessage>,
     /// A callback with no live hand cannot claim a queue item on another session.
     /// Its session's own chain must verify both identities before admitting it.
-    pub(super) late: HashMap<(SessionId, QueueItemId), PendingChecks<(RunId, Option<QueueItemId>)>>,
+    pub(super) late: HashMap<(SessionId, QueueItemId), LateChecks>,
     // Moves on with every hand forgotten, so a reader of the waiting messages that read them
     // before taking this state's lock learns that one it read as waiting may have settled since.
     forgotten_hands: u64,
@@ -372,7 +374,7 @@ impl DeliveryState {
         };
         let transfer = match reply {
             HandReply::Taken(id) if id != hand.run_id => Some(id),
-            _ => None,
+            HandReply::Taken(_) | HandReply::Refused(_) | HandReply::GivenBack => None,
         };
         match &mut hand.receipt {
             Some(PendingReceipt::HelperHook) if transfer.is_some() => {}

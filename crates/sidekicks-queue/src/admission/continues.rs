@@ -226,7 +226,7 @@ impl QueueAdmission {
             if std::iter::successors(Some(&continue_error as &(dyn Error + 'static)), |&error| {
                 error.source()
             })
-            .any(|error| error.is::<AfterDelivery>())
+            .any(<dyn Error>::is::<AfterDelivery>)
             {
                 let admission = async {
                     if let Some(current) =

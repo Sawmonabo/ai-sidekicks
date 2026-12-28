@@ -20,6 +20,7 @@ use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::idle_sleep::SessionSleepState;
 use sidekicks_provider::driver::run_control::ReattachHelpersParams;
+use sidekicks_provider::driver::session_control::held_run_continue::ContinueAdmission;
 use sidekicks_provider::driver::session_control::{
     ContinueReceipt, DriverResumeResult, ResumeSessionParams, ResumedRunAnswer,
 };
@@ -507,7 +508,7 @@ impl ProviderSessions {
                 self.deps.binding_cursors.forget_binding(&minted_id);
                 let unknown = admission.as_ref().map_or_else(
                     || continued_lead_id.is_some() && matches!(&error, DriverError::Unanswered(_)),
-                    |progress| progress.is_queued(),
+                    ContinueAdmission::is_queued,
                 );
                 let failed = self
                     .answer_failed_start(session_id, &leg.provider_name, error.into())
@@ -540,11 +541,7 @@ impl ProviderSessions {
             })
             .or_else(|| {
                 continued_lead_id
-                    .filter(|_| {
-                        admission
-                            .as_ref()
-                            .is_some_and(|progress| progress.is_queued())
-                    })
+                    .filter(|_| admission.as_ref().is_some_and(ContinueAdmission::is_queued))
                     .map(ContinueReceipt::Unconfirmed)
             });
         let is_continue_carried = matches!(receipt, Some(ContinueReceipt::Delivered(_)));

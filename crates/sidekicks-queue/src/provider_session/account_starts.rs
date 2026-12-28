@@ -81,6 +81,7 @@ pub(crate) struct StartAccountHold<'lock> {
 }
 
 impl StartAccountHold<'_> {
+    /// Whether the requested pair still matches the provider and account held for opening.
     pub(crate) fn covers(&self, provider: &ProviderId, account: &ProviderAccountId) -> bool {
         &self.provider == provider && &self.account == account
     }

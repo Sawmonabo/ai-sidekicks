@@ -215,99 +215,100 @@ impl Candidate {
                     }
                     continue;
                 }
-                match event {
-                    SessionEvent::AgentQueueItemAdmitted(entry)
-                        if !admitted
-                            && entry.queue_item_id == self.item
-                            && entry.run_id == stop.run =>
-                    {
-                        admitted = true
-                    }
-                    SessionEvent::AgentTurnStarted(turn)
-                        if !started
-                            && turn.turn_number == point.turn_number
-                            && turn
-                                .position
-                                .is_none_or(|position| position == point.turn.position) =>
-                    {
-                        started = true
-                    }
-                    SessionEvent::AgentInterventionRequested(request)
-                        if started
-                            && !requested
-                            && request.intervention_id == stop.id
-                            && request.target_run_id == stop.run
-                            && request.intervention_type == InterventionType::Interrupt
-                            && matches!(&request.actor, InterventionActor::Device(device) if device.device_id() == &stop.device) =>
-                    {
-                        requested = true
-                    }
-                    SessionEvent::AgentInterventionAccepted(confirmation)
-                        if requested
-                            && !accepted
-                            && confirmation.intervention_id == stop.id
-                            && confirmation.target_run_id == stop.run =>
-                    {
-                        accepted = true
-                    }
-                    SessionEvent::AgentInterventionApplied(result)
-                        if accepted
-                            && !applied
-                            && result.intervention_id == stop.id
-                            && result.target_run_id == stop.run =>
-                    {
-                        applied = true
-                    }
-                    SessionEvent::AgentTurnInterrupted(end)
-                        if accepted
-                            && !turn_ended
-                            && end.turn_number == point.turn_number
-                            && end.cause.is_none() =>
-                    {
-                        turn_ended = true
-                    }
-                    SessionEvent::AgentRunInterrupted(end)
-                        if accepted
-                            && !run_ended
-                            && end.previous_state == RunState::Running
-                            && end.trigger.is_none()
-                            && end.intended_close.is_none()
-                            && end.usage_limit.is_none() =>
-                    {
-                        run_ended = true
-                    }
-                    // A reasoning row remains open through its final fragment until the
-                    // turn ends. A different block would leave an earlier row behind.
-                    SessionEvent::AgentThinkingUpdated(AgentOutputPayload::Run(piece))
-                        if started && !turn_ended =>
-                    {
-                        let Some(block) = piece.provider_block else {
-                            return Ok(false);
-                        };
-                        let key = (piece.provider_message_id, block);
-                        if thinking.get_or_insert_with(|| key.clone()) != &key {
-                            return Ok(false);
-                        }
-                    }
-                    SessionEvent::UsageApiRequestRetried(retry)
-                        if started
-                            && !turn_ended
-                            && retry.run_id == Some(stop.run)
-                            && thinking.is_none() => {}
-                    // Run bookkeeping and usage readings do not produce conversation work.
-                    SessionEvent::AgentRunQueued(_) | SessionEvent::AgentRunStarting(_)
-                        if !started => {}
-                    SessionEvent::AgentRunRunning(_) if !requested => {}
+                // Only these bookkeeping rows can accompany an otherwise empty turn.
+                if matches!(
+                    &event,
                     SessionEvent::AgentRunProviderInitialized(_)
-                    | SessionEvent::AgentRunEffortReported(_)
-                    | SessionEvent::SessionProviderStatusReported(_)
-                    | SessionEvent::UsageContextWindowUpdated(_)
-                    | SessionEvent::UsageRateLimitUpdated(_)
-                    | SessionEvent::UsageTokenCountRecorded(_)
-                    | SessionEvent::UsageCostUpdated(_)
-                    | SessionEvent::SessionActivated(_)
-                    | SessionEvent::SessionRenamed(_) => {}
-                    _ => return Ok(false),
+                        | SessionEvent::AgentRunEffortReported(_)
+                        | SessionEvent::SessionProviderStatusReported(_)
+                        | SessionEvent::UsageContextWindowUpdated(_)
+                        | SessionEvent::UsageRateLimitUpdated(_)
+                        | SessionEvent::UsageTokenCountRecorded(_)
+                        | SessionEvent::UsageCostUpdated(_)
+                        | SessionEvent::SessionActivated(_)
+                        | SessionEvent::SessionRenamed(_)
+                ) || (!started
+                    && matches!(
+                        &event,
+                        SessionEvent::AgentRunQueued(_) | SessionEvent::AgentRunStarting(_)
+                    ))
+                    || (!requested && matches!(&event, SessionEvent::AgentRunRunning(_)))
+                    || matches!(&event, SessionEvent::UsageApiRequestRetried(retry)
+                        if started && !turn_ended && retry.run_id == Some(stop.run)
+                            && thinking.is_none())
+                {
+                    continue;
+                }
+                if let SessionEvent::AgentQueueItemAdmitted(entry) = &event
+                    && !admitted
+                    && entry.queue_item_id == self.item
+                    && entry.run_id == stop.run
+                {
+                    admitted = true;
+                } else if let SessionEvent::AgentTurnStarted(turn) = &event
+                    && !started
+                    && turn.turn_number == point.turn_number
+                    && turn
+                        .position
+                        .is_none_or(|position| position == point.turn.position)
+                {
+                    started = true;
+                } else if let SessionEvent::AgentInterventionRequested(request) = &event
+                    && started
+                    && !requested
+                    && request.intervention_id == stop.id
+                    && request.target_run_id == stop.run
+                    && request.intervention_type == InterventionType::Interrupt
+                    && let InterventionActor::Device(device) = &request.actor
+                    && device.device_id() == &stop.device
+                {
+                    requested = true;
+                } else if let SessionEvent::AgentInterventionAccepted(confirmation) = &event
+                    && requested
+                    && !accepted
+                    && confirmation.intervention_id == stop.id
+                    && confirmation.target_run_id == stop.run
+                {
+                    accepted = true;
+                } else if let SessionEvent::AgentInterventionApplied(result) = &event
+                    && accepted
+                    && !applied
+                    && result.intervention_id == stop.id
+                    && result.target_run_id == stop.run
+                {
+                    applied = true;
+                } else if let SessionEvent::AgentTurnInterrupted(end) = &event
+                    && accepted
+                    && !turn_ended
+                    && end.turn_number == point.turn_number
+                    && end.cause.is_none()
+                {
+                    turn_ended = true;
+                } else if let SessionEvent::AgentRunInterrupted(end) = &event
+                    && accepted
+                    && !run_ended
+                    && end.previous_state == RunState::Running
+                    && end.trigger.is_none()
+                    && end.intended_close.is_none()
+                    && end.usage_limit.is_none()
+                {
+                    run_ended = true;
+                } else if let SessionEvent::AgentThinkingUpdated(AgentOutputPayload::Run(piece)) =
+                    event
+                {
+                    // A different block would leave an earlier reasoning row behind.
+                    if !started || turn_ended {
+                        return Ok(false);
+                    }
+                    let Some(block) = piece.provider_block else {
+                        return Ok(false);
+                    };
+                    let key = (piece.provider_message_id, block);
+                    if thinking.get_or_insert_with(|| key.clone()) != &key {
+                        return Ok(false);
+                    }
+                } else {
+                    return Ok(false);
                 }
             }
         }

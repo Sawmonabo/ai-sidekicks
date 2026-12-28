@@ -13,7 +13,7 @@
 //! read, the session's lead that reads `running` with no turn open is the one moved back.
 
 use std::error::Error;
-use std::sync::Weak;
+use std::sync::{OnceLock, Weak};
 
 use sidekicks_contracts::daemon::recovery::DaemonRecoveryHaltedRun;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
@@ -95,8 +95,8 @@ impl RunQueue {
             let delivery = &queue.delivery;
             let continued_words = ContinuedWords {
                 trigger: Some((run_id, waiting.clone())),
-                waits: Default::default(),
-                hand: Default::default(),
+                waits: OnceLock::new(),
+                hand: OnceLock::new(),
                 kept: Box::new(move || Box::pin(delivery.kept_words(session_id))),
                 messages: delivery,
             };
@@ -142,11 +142,11 @@ impl RunQueue {
                 }
             };
             match outcome {
-                ContinueOutcome::Waiting => return,
                 ContinueOutcome::Submitted(ContinueReceipt::Delivered(_)) => {}
                 // The exact late receipt owns this hand. Restoring a paused
                 // run now would offer the same kept words a second time.
-                ContinueOutcome::Submitted(ContinueReceipt::Unconfirmed(_)) => return,
+                ContinueOutcome::Waiting
+                | ContinueOutcome::Submitted(ContinueReceipt::Unconfirmed(_)) => return,
                 ContinueOutcome::Returned => {
                     if let Some(waits) = continued_words.waits.into_inner() {
                         queue.restore_handed_waits(session_id, waits).await;

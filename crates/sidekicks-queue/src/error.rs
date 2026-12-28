@@ -152,11 +152,10 @@ impl From<RunRefusal> for QueueError {
 impl From<DriverError> for QueueError {
     /// A selection may disappear between queue admission and the provider's first write.
     fn from(error: DriverError) -> Self {
-        match error {
-            DriverError::SkillNotListed(pick) => {
-                Self::Refused(crate::refusals::skill_not_listed(&pick))
-            }
-            other => Self::Driver(other),
+        if let DriverError::SkillNotListed(pick) = error {
+            Self::Refused(crate::refusals::skill_not_listed(&pick))
+        } else {
+            Self::Driver(error)
         }
     }
 }
