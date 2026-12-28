@@ -297,6 +297,7 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
         &shell_lines,
         ClaudeOneTurnRequest {
             staged: None,
+            admission: None,
             hook: None,
             spawn: ClaudeSessionSpawn {
                 legs: &legs,

@@ -21,7 +21,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::agent_run::AgentSettings;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::generation::{
-    GenerationLimits, GenerationReply, GenerationRequest, GenerationTarget,
+    GenerationLimits, GenerationReply, GenerationRequest, GenerationTarget, PassAdmission,
 };
 use sidekicks_provider::driver::contract::hook_command::{HookModelRequest, hook_decision_schema};
 use sidekicks_provider::driver::ports::DriverPorts;
@@ -39,7 +39,6 @@ use tokio_util::sync::CancellationToken;
 use crate::ClaudeDriver;
 use crate::pricing::ClaudeOneTurnCharge;
 use crate::session::context_reading::read_claude_draft_context;
-use crate::session::controls::ClaudeSessionControls;
 use crate::session::conversation_file::conversation_file_of;
 use crate::session::conversation_file::title::read_claude_title;
 use crate::session::establishment::context::resolve_claude_spawn_context;
@@ -72,6 +71,7 @@ const CLAUDE_NAMING_DEADLINE: Duration = CLAUDE_REQUEST_DEADLINE;
 
 enum StructuredPass<'a> {
     Generate {
+        admission: PassAdmission,
         cancel: &'a CancellationToken,
         deadline: Instant,
     },
@@ -164,6 +164,7 @@ impl ClaudeDriver {
                 charge,
                 request.prompt,
                 StructuredPass::Generate {
+                    admission: request.admission,
                     cancel: &request.cancel,
                     deadline,
                 },
@@ -260,8 +261,12 @@ impl ClaudeDriver {
         pass: StructuredPass<'_>,
     ) -> Result<crate::spawn::launch::one_turn::ClaudeOneTurnReply, DriverError> {
         let parts = self.parts()?;
-        let (offers_tools, cancel, deadline, hook) = match pass {
-            StructuredPass::Generate { cancel, deadline } => (false, cancel, deadline, None),
+        let (offers_tools, cancel, deadline, hook, admission) = match pass {
+            StructuredPass::Generate {
+                cancel,
+                deadline,
+                admission,
+            } => (false, cancel, deadline, None, Some(admission)),
             StructuredPass::Hook {
                 dispatch,
                 offers_tools,
@@ -270,6 +275,7 @@ impl ClaudeDriver {
                 &dispatch.cancel,
                 dispatch.deadline,
                 Some(dispatch.clone()),
+                None,
             ),
         };
         let tools = if offers_tools {
@@ -296,7 +302,7 @@ impl ClaudeDriver {
         let starts = Arc::clone(&self.starts);
         run_naming_pass_until(cancel, deadline, |stop| {
             let turn = async move {
-                run_hidden_turn(&*starts, &legs, text, &stop, offers_tools, hook).await
+                run_hidden_turn(&*starts, &legs, text, &stop, offers_tools, hook, admission).await
             };
             parts.session_controls.run_recorded_turn(turn, charge)
         })
@@ -305,93 +311,140 @@ impl ClaudeDriver {
     }
 }
 
-/// Names the session from its first exchange: Claude Code's title verb on `live` where it answers
-/// with a title, else a one-turn pass on `live`'s legs and their original payer. At rest the
-/// pass uses the session's folder and stored `account`. Its spend is recorded and
-/// priced on `params.binding_id` as the session's own on a task of `controls`, so a cancel never
-/// drops it. `None` when both gave no title, `params.cancel` fired, or the pass ran past
-/// [`CLAUDE_NAMING_DEADLINE`], where its one-turn process is stopped as a cancel stops it. Fails
-/// as the one-turn pass fails.
-pub(crate) async fn name_claude_session(
-    live: Option<&LiveClaudeSession>,
-    starts: &Arc<dyn ClaudeProcessStarts>,
-    sources: &ClaudeSpawnSources,
-    controls: &ClaudeSessionControls,
-    account: ProviderAccountId,
-    params: NameSessionParams,
-) -> Result<Option<String>, DriverError> {
-    let cancel = params.cancel.clone();
-    let deadline = Instant::now() + CLAUDE_NAMING_DEADLINE;
-    run_naming_pass_until(&cancel, deadline, |stop| async move {
-        draw_claude_title(live, starts, sources, controls, account, params, &stop).await
-    })
-    .await
-}
-
-// The title verb on `live`, else the one-turn pass, both ended by `stop`; the one turn's spend is
-// recorded however it ended, before its reply is read, on a task of `controls`.
-async fn draw_claude_title(
-    live: Option<&LiveClaudeSession>,
-    starts: &Arc<dyn ClaudeProcessStarts>,
-    sources: &ClaudeSpawnSources,
-    controls: &ClaudeSessionControls,
-    account: ProviderAccountId,
-    params: NameSessionParams,
-    stop: &CancellationToken,
-) -> Result<Option<String>, DriverError> {
-    let description = compose_naming_description(&params.first_message, &params.first_reply);
-    if let Some(live) = live {
-        let asked = live
-            .channel
-            .send_control_request(ClaudeControlRequest::GenerateSessionTitle {
-                description: description.clone(),
-                persist: false,
-            });
-        // A build without the verb, a failure or no title takes the one-turn pass.
-        let title = tokio::select! {
-            () = stop.cancelled() => return Ok(None),
-            answer = asked => answer.ok().and_then(|answer| {
-                answer
-                    .response
+impl ClaudeDriver {
+    /// Ask the live process first. An isolated fallback takes its own payer at dispatch.
+    /// Fails if the session cannot be read or the one-turn pass fails.
+    pub(crate) async fn name_session(
+        &self,
+        params: NameSessionParams,
+    ) -> Result<Option<String>, DriverError> {
+        let cancel = params.cancel.clone();
+        let deadline = Instant::now() + CLAUDE_NAMING_DEADLINE;
+        run_naming_pass_until(&cancel, deadline, |stop| async move {
+            let description =
+                compose_naming_description(&params.first_message, &params.first_reply);
+            let session = params.session_id;
+            let Some(source) = stop.run_until_cancelled(self.title_source(session)).await else {
+                return Ok(None);
+            };
+            if let Some((Some(live), _)) = source? {
+                let asked =
+                    live.channel
+                        .send_control_request(ClaudeControlRequest::GenerateSessionTitle {
+                            description: description.clone(),
+                            persist: false,
+                        });
+                let Some(answer) = stop.run_until_cancelled(asked).await else {
+                    return Ok(None);
+                };
+                let title = answer
+                    .ok()
+                    .and_then(|answer| answer.response)
                     .and_then(|reply| {
                         serde_json::from_str::<ClaudeSessionTitleReply>(reply.get()).ok()
                     })
-                    .and_then(|reply| reply.title)
-            }),
-        };
-        if let Some(title) = title.as_deref().and_then(clean_title) {
-            return Ok(Some(title));
-        }
+                    .and_then(|reply| reply.title);
+                if let Some(title) = title.as_deref().and_then(clean_title) {
+                    return Ok(Some(title));
+                }
+            }
+            self.draw_title(&params, &description, &stop).await
+        })
+        .await
     }
-    let text = OutboundText {
-        text: compose_naming_prompt(&description),
-        origin: OutboundTextOrigin::DriverCommand,
-    };
-    let legs = if let Some(live) = live {
-        let auto_memory = sources
-            .resolve_live_spawn_context(live)
-            .await
-            .map_err(|error| DriverError::Internal(Box::new(error)))?
-            .auto_memory;
-        ClaudeSpawnBoundLegs {
-            effort: None,
-            ..super::controls::one_turn_legs(live, None, None, auto_memory)
+
+    async fn title_source(
+        &self,
+        session: SessionId,
+    ) -> Result<Option<(Option<Arc<LiveClaudeSession>>, ProviderAccountId)>, DriverError> {
+        let slots = self.parts()?.slots();
+        while let Some(live) = slots.live_after_transitions(session).await {
+            live.wait_for_relaunch().await;
+            if slots
+                .live_session(session)
+                .is_some_and(|current| Arc::ptr_eq(&current, &live))
+            {
+                let payer = live.admitted_provider_account_id();
+                return Ok(Some((Some(live), payer)));
+            }
         }
-    } else {
-        compose_resting_legs(sources, params.session_id, account, None, None, None, None).await?
-    };
-    let charge = ClaudeOneTurnCharge {
-        session_id: params.session_id,
-        binding_id: params.binding_id,
-        owner: MeteredUsageOwner::Session,
-        provider_account_id: legs.payer.id.clone(),
-    };
-    let (starts, stop) = (Arc::clone(starts), stop.clone());
-    let turn = async move { run_hidden_turn(&*starts, &legs, text, &stop, false, None).await };
-    match controls.run_recorded_turn(turn, charge).await {
-        Ok(reply) => Ok(clean_title(&reply.text)),
-        Err(ClaudeLaunchError::TurnStopped) => Ok(None),
-        Err(error) => Err(error.into()),
+        Ok(self
+            .read_session_leg(session)
+            .await?
+            .map(|leg| (None, leg.spawn_config.provider_account_id)))
+    }
+
+    async fn draw_title(
+        &self,
+        params: &NameSessionParams,
+        description: &str,
+        stop: &CancellationToken,
+    ) -> Result<Option<String>, DriverError> {
+        let session = params.session_id;
+        let controls = &self.parts()?.session_controls;
+        loop {
+            let Some(source) = stop.run_until_cancelled(self.title_source(session)).await else {
+                return Ok(None);
+            };
+            let Some((live, account)) = source? else {
+                return Ok(None);
+            };
+            let check = async {
+                let Some(source) = stop.run_until_cancelled(self.title_source(session)).await
+                else {
+                    return Ok(false);
+                };
+                Ok::<_, DriverError>(source?.is_some_and(|(_, payer)| payer == account))
+            };
+            let prepare = |admission| async {
+                let legs = if let Some(live) = &live {
+                    let auto_memory = self
+                        .sources
+                        .resolve_live_spawn_context(live)
+                        .await
+                        .map_err(|error| DriverError::Internal(Box::new(error)))?
+                        .auto_memory;
+                    ClaudeSpawnBoundLegs {
+                        effort: None,
+                        ..super::controls::one_turn_legs(live, None, None, auto_memory)
+                    }
+                } else {
+                    compose_resting_legs(
+                        &self.sources,
+                        session,
+                        account.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await?
+                };
+                let charge = ClaudeOneTurnCharge {
+                    session_id: session,
+                    binding_id: params.binding_id.clone(),
+                    owner: MeteredUsageOwner::Session,
+                    provider_account_id: legs.payer.id.clone(),
+                };
+                let text = OutboundText {
+                    text: compose_naming_prompt(description),
+                    origin: OutboundTextOrigin::DriverCommand,
+                };
+                let (starts, stop) = (Arc::clone(&self.starts), stop.clone());
+                let turn = async move {
+                    run_hidden_turn(&*starts, &legs, text, &stop, false, None, Some(admission))
+                        .await
+                };
+                match controls.run_recorded_turn(turn, charge).await {
+                    Ok(reply) => Ok(clean_title(&reply.text)),
+                    Err(ClaudeLaunchError::TurnStopped) => Ok(None),
+                    Err(error) => Err(DriverError::from(error)),
+                }
+            };
+            if let Some(result) = PassAdmission::run(check, prepare).await? {
+                return result;
+            }
+        }
     }
 }
 
@@ -630,6 +683,7 @@ async fn run_hidden_turn(
     stop: &CancellationToken,
     offers_tools: bool,
     hook: Option<HookDispatch>,
+    admission: Option<PassAdmission>,
 ) -> ClaudeOneTurnOutcome {
     // A pass stopped while its legs were composed starts no process, so spends nothing.
     if stop.is_cancelled()
@@ -645,6 +699,7 @@ async fn run_hidden_turn(
     starts
         .run_one_turn(ClaudeOneTurnRequest {
             staged: None,
+            admission,
             hook,
             spawn: ClaudeSessionSpawn {
                 legs,

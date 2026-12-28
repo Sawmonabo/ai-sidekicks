@@ -1,75 +1,87 @@
-//! Pin one account and the exact listed model variant for the whole request. Prices only
+//! Keep the exact listed model variant for the whole request. Prices only
 //! decide the automatic choice. They never determine how large a prompt the provider takes.
 
 use std::sync::Arc;
 
+use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::CommitTextModel;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::find_provider_model_row;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_provider::account::resolver::select_current_account;
-use sidekicks_provider::driver::CurrentProviderAccount;
+use sidekicks_provider::account::registry::RegisteredAccount;
+use sidekicks_provider::account::resolver::{
+    current_registered_account, registered_provider_account,
+};
+use sidekicks_provider::account::sign_in::InFlightGuard;
 use sidekicks_provider::driver::contract::ProviderDriver;
-use sidekicks_provider::driver::contract::generation::{GenerationLimits, GenerationTarget};
+use sidekicks_provider::driver::contract::generation::{
+    GenerationLimits, GenerationReply, GenerationRequest, GenerationTarget, PassAdmission,
+};
 use sidekicks_provider::driver::contract::params_and_results::ListModelsParams;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_session::run::agent::read_session_lead;
+use sidekicks_session::run::stored_leg::read_lead_binding_on;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
 use sidekicks_workspace::working_folder::{
     SessionWorkingFolder, WorkingFolderReadError, read_working_folder,
 };
+use tokio_util::sync::CancellationToken;
 
+use super::super::diff::ProjectOwner;
+use super::{Generate, failed, generation_error};
 use crate::ipc::handlers::driver::DriverMethodReadError;
 
-use super::super::diff::{ProjectOwner, Review};
-use super::{Generate, failed, generation_error};
+/// The provider, exact model and window chosen once, with the last verified catalog.
+pub(super) struct Model<'a> {
+    selection: Selection<'a>,
+    owner: ProjectOwner,
+    catalog: Catalog,
+}
 
-/// The single provider and model serving every pass.
-pub(super) struct Model {
-    pub(super) review: Arc<Review>,
-    pub(super) owner: ProjectOwner,
-    pub(super) target: GenerationTarget,
-    pub(super) limits: GenerationLimits,
-    pub(super) driver: Arc<dyn ProviderDriver>,
+struct Selection<'a> {
+    generate: &'a Generate,
+    session: SessionId,
+    provider: ProviderId,
+    driver: Arc<dyn ProviderDriver>,
+    pin: Option<ProviderAccountId>,
+}
+
+struct Catalog {
+    payer: RegisteredAccount,
+    target: GenerationTarget,
+    limits: GenerationLimits,
 }
 
 impl Generate {
-    /// Resolve the folder, lead and account under one snapshot before reading any changes.
+    /// Resolve the folder and lead together before reading any changes.
     pub(super) async fn snapshot(
         &self,
         session_id: SessionId,
-        choice: Option<&CommitTextModel>,
-    ) -> Result<
-        (
-            SessionWorkingFolder,
-            AgentProviderBinding,
-            ProviderAccountId,
-        ),
-        HandlerError,
-    > {
+    ) -> Result<(SessionWorkingFolder, AgentProviderBinding), HandlerError> {
         let bound = session_read_bound(
             self.sources.read_damaged_from_sequence.as_ref(),
             &session_id,
             None,
         );
-        let picked = choice.map(|choice| choice.provider.clone());
-        let (folder, binding, account) =
-            self.sources
-                .pool
-                .read(
-                    ReadLength::Short,
-                    move |reader| -> Result<_, DriverMethodReadError> {
-                        let snapshot = reader.unchecked_transaction()?;
-                        let binding = read_session_lead(&snapshot, &session_id, bound)?
-                            .ok_or_else(|| session_not_found(&session_id))?
-                            .binding;
-                        let folder = read_working_folder(&snapshot, &session_id).map_err(
+        Ok(self
+            .sources
+            .pool
+            .read(
+                ReadLength::Short,
+                move |reader| -> Result<_, DriverMethodReadError> {
+                    let snapshot = reader.unchecked_transaction()?;
+                    let binding = read_session_lead(&snapshot, &session_id, bound)?
+                        .ok_or_else(|| session_not_found(&session_id))?
+                        .binding;
+                    let folder =
+                        read_working_folder(&snapshot, &session_id).map_err(
                             |error| match error {
                                 WorkingFolderReadError::Refused(refusal) => {
                                     DriverMethodReadError::Refused(refusal)
@@ -79,40 +91,116 @@ impl Generate {
                                 }
                             },
                         )?;
-                        let provider = picked.as_ref().unwrap_or(&binding.provider_name);
-                        let account = match &binding.provider_account_id {
-                            Some(account) if provider == &binding.provider_name => {
-                                CurrentProviderAccount::Current(account.clone())
-                            }
-                            _ => select_current_account(&snapshot, provider)?,
-                        };
-                        snapshot.commit()?;
-                        Ok((folder, binding, account))
-                    },
-                )
-                .await?;
-        Ok((
-            folder,
-            binding,
-            account.into_required().map_err(generation_error)?,
-        ))
+                    Ok((folder, binding))
+                },
+            )
+            .await?)
     }
 
-    /// List on the pinned account, including a chosen provider other than the lead's.
+    /// Ignore a stale catalog, including a failure on a replaced login.
     pub(super) async fn model(
         &self,
-        session_id: SessionId,
+        session: SessionId,
         lead: &AgentProviderBinding,
         choice: Option<&CommitTextModel>,
-        account: ProviderAccountId,
         owner: ProjectOwner,
-    ) -> Result<Model, HandlerError> {
+    ) -> Result<Model<'_>, HandlerError> {
         let provider = choice.map_or(&lead.provider_name, |choice| &choice.provider);
         let driver =
             self.sources.providers.lookup(provider).map_err(|error| {
                 DomainError::new(error.message, RefusalCode::ProviderNotInstalled)
             })?;
-        let models = driver
+        let selection = Selection {
+            generate: self,
+            session,
+            provider: provider.clone(),
+            driver,
+            pin: lead
+                .provider_account_id
+                .clone()
+                .filter(|_| provider == &lead.provider_name),
+        };
+        let (id, large) = choice.map_or((&lead.model_id, lead.larger_window.is_some()), |choice| {
+            (&choice.model_id, choice.larger_window)
+        });
+        loop {
+            let (payer, _credentials) = selection.hold().await?;
+            let listed = selection
+                .catalog(&payer, id.as_str(), large, choice.is_none())
+                .await;
+            if payer.same_payer_as(&selection.payer().await?) {
+                return Ok(Model {
+                    selection,
+                    owner,
+                    catalog: listed?,
+                });
+            }
+        }
+    }
+}
+
+impl Selection<'_> {
+    // A failed or pending switch leaves an existing conversation on its actual payer.
+    // Another provider and a session before its first use follow the selected default.
+    async fn payer(&self) -> Result<RegisteredAccount, HandlerError> {
+        let session = self.session;
+        let provider = self.provider.clone();
+        let pin = self.pin.clone();
+        let sources = &self.generate.sources;
+        let _read = self
+            .generate
+            .accounts
+            .provider_locks()
+            .read(provider.clone())
+            .await;
+        let bound = session_read_bound(&*sources.read_damaged_from_sequence, &session, None);
+        sources
+            .pool
+            .read(
+                ReadLength::Short,
+                move |reader| -> Result<_, DriverMethodReadError> {
+                    let snapshot = reader.unchecked_transaction()?;
+                    let lead = read_lead_binding_on(&snapshot, &session, bound, None, true)?
+                        .ok_or_else(|| session_not_found(&session))?;
+                    let account = pin.as_ref().or_else(|| {
+                        lead.payer()
+                            .filter(|_| lead.lead.binding.provider_name == provider)
+                    });
+                    Ok(match account {
+                        Some(id) => registered_provider_account(&snapshot, &provider, id),
+                        None => current_registered_account(&snapshot, &provider),
+                    })
+                },
+            )
+            .await?
+            .map_err(generation_error)
+    }
+
+    async fn hold(&self) -> Result<(RegisteredAccount, Arc<InFlightGuard>), HandlerError> {
+        loop {
+            let payer = self.payer().await?;
+            let held = self
+                .generate
+                .accounts
+                .hold_account_free(payer.account_id.clone())
+                .await;
+            if payer.same_payer_as(&self.payer().await?) {
+                return Ok((payer, held?.ok_or(HandlerError::Canceled)?));
+            }
+        }
+    }
+
+    async fn catalog(
+        &self,
+        payer: &RegisteredAccount,
+        id: &str,
+        large: bool,
+        automatic: bool,
+    ) -> Result<Catalog, HandlerError> {
+        let account = payer.account_id.clone();
+        let session_id = self.session;
+        let models = self
+            .driver
             .list_models(ListModelsParams {
                 independent_agent: None,
                 // The session chooses the installation even for another provider's account.
@@ -121,9 +209,7 @@ impl Generate {
             })
             .await
             .map_err(generation_error)?;
-        let priced = if choice.is_none()
-            && let Some(prices) = self.sources.price_list.port()
-        {
+        let priced = if automatic && let Some(prices) = self.generate.sources.price_list.port() {
             let ids: Vec<_> = models
                 .iter()
                 .map(|model| model.native_id().as_str())
@@ -135,15 +221,11 @@ impl Generate {
         } else {
             None
         };
-        let (id, large) = choice.map_or((&lead.model_id, lead.larger_window.is_some()), |choice| {
-            (&choice.model_id, choice.larger_window)
-        });
         let model = priced
-            .or_else(|| find_provider_model_row(&models, id.as_str(), large))
+            .or_else(|| find_provider_model_row(&models, id, large))
             .ok_or_else(|| {
                 failed(&format!(
-                    "The selected model {} is unavailable on this account.",
-                    id.as_str()
+                    "The selected model {id} is unavailable on this account."
                 ))
             })?;
         let target = GenerationTarget {
@@ -153,16 +235,103 @@ impl Generate {
             // Generation starts its own process, possibly before the lead has ever run.
             binding_id: mint_runtime_binding_id(),
         };
-        let limits = driver
+        let limits = self
+            .driver
             .generation_limits(target.clone())
             .await
             .map_err(generation_error)?;
-        Ok(Model {
-            review: Arc::clone(&self.review),
-            owner,
+        Ok(Catalog {
+            payer: payer.clone(),
             target,
             limits,
-            driver,
         })
+    }
+}
+
+impl Model<'_> {
+    /// Limits used to size every batch in this comparison.
+    pub(super) fn limits(&self) -> &GenerationLimits {
+        &self.catalog.limits
+    }
+
+    /// Dispatch only after the selected login and checkout still own the prepared pass.
+    pub(super) async fn generate(
+        &mut self,
+        prompt: &str,
+        schema: &Map<String, Value>,
+        cancel: &CancellationToken,
+    ) -> Result<GenerationReply, HandlerError> {
+        loop {
+            let _credentials = cancel
+                .run_until_cancelled(self.prepare())
+                .await
+                .ok_or(HandlerError::Canceled)??;
+            let check = async {
+                cancel
+                    .run_until_cancelled(self.admit())
+                    .await
+                    .ok_or(HandlerError::Canceled)?
+            };
+            let reply = PassAdmission::run(check, |admission| {
+                self.selection.driver.generate_text(GenerationRequest {
+                    target: self.catalog.target.clone(),
+                    admission,
+                    prompt: prompt.to_owned(),
+                    output_schema: schema.clone(),
+                    cancel: cancel.clone(),
+                })
+            })
+            .await?;
+            if let Some(reply) = reply {
+                return reply.map_err(generation_error);
+            }
+        }
+    }
+
+    /// Keep completed notes. Only unsubmitted work may be prepared on a new login.
+    async fn prepare(&mut self) -> Result<Arc<InFlightGuard>, HandlerError> {
+        loop {
+            let (payer, held) = self.selection.hold().await?;
+            if !payer.same_payer_as(&self.catalog.payer) {
+                let model = &self.catalog.target.model;
+                let listed = self
+                    .selection
+                    .catalog(
+                        &payer,
+                        model.native_id().as_str(),
+                        model.larger_window,
+                        false,
+                    )
+                    .await;
+                if !payer.same_payer_as(&self.selection.payer().await?) {
+                    continue;
+                }
+                let next = listed?;
+                if next.target.model.native_id() != model.native_id()
+                    || next.limits.window != self.catalog.limits.window
+                {
+                    return Err(failed(
+                        "The selected model or window is unavailable on this account.",
+                    )
+                    .into());
+                }
+                self.catalog = next;
+            }
+            return Ok(held);
+        }
+    }
+
+    /// Recheck the original checkout and account after provider setup.
+    async fn admit(&self) -> Result<bool, HandlerError> {
+        self.selection
+            .generate
+            .review
+            .require_checkout(self.selection.session, &self.owner)
+            .await
+            .map_err(super::comparison::comparison_error)?;
+        Ok(self
+            .catalog
+            .payer
+            .same_payer_as(&self.selection.payer().await?))
     }
 }

@@ -15,7 +15,9 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_platforms::{DirectoryIdentity, RegularFileChange, ReplacementMode, file_facts_of};
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::generation::{GenerationReply, GenerationRequest};
+use sidekicks_provider::driver::contract::generation::{
+    GenerationReply, GenerationRequest, PassAdmission,
+};
 use sidekicks_std::file::run_on_blocking_thread;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -69,9 +71,16 @@ struct PassExecLaunch {
     export: Option<CodexExecExport>,
 }
 
+struct IsolatedTurn {
+    prompt: String,
+    purpose: Pass,
+    model: Option<String>,
+    admission: PassAdmission,
+}
+
 #[derive(Clone, Copy)]
 enum Purpose<'request> {
-    Title(Option<&'request str>),
+    Title(Option<&'request str>, &'request PassAdmission),
     Generate(&'request GenerationRequest),
 }
 
@@ -108,9 +117,12 @@ impl CodexDriver {
                     };
                     match in_memory_pass(
                         service,
-                        request.prompt,
-                        purpose,
-                        Some(request.target.model.native_id().as_str().to_owned()),
+                        IsolatedTurn {
+                            purpose,
+                            prompt: request.prompt,
+                            model: Some(request.target.model.native_id().as_str().to_owned()),
+                            admission: request.admission,
+                        },
                         filing,
                         request.cancel,
                         deadline,
@@ -167,9 +179,7 @@ fn needs_in_memory_login(service: &CodexService) -> bool {
 
 async fn in_memory_pass(
     service: Arc<CodexService>,
-    prompt: String,
-    purpose: Pass,
-    session_model: Option<String>,
+    turn: IsolatedTurn,
     filing: SessionUsageFiling,
     cancel: CancellationToken,
     deadline: Instant,
@@ -186,14 +196,15 @@ async fn in_memory_pass(
     .await
     .map_err(CodexError::Driver)?;
     let request = PassRequest {
+        admission: Some(turn.admission),
         hook: None,
-        purpose,
+        purpose: turn.purpose,
         session_id: filing.session_id,
         service,
         thread_id: None,
         folder: PassFolder::Private(scratch),
-        session_model,
-        prompt,
+        session_model: turn.model,
+        prompt: turn.prompt,
     };
     run_on_service(request, filing, cancel, deadline).await
 }
@@ -228,7 +239,7 @@ fn generation_failure(
     Err(CodexError::Driver(refusal.into()))
 }
 
-/// One isolated title pass on the original account. Use a detached thread when the
+/// One isolated title pass on the selected account. Use a detached thread when the
 /// service holds the login in memory. Otherwise run a bounded command with its tools
 /// disabled. File any spend even when the pass returns no name.
 pub(super) async fn name_in_one_shot(
@@ -238,13 +249,17 @@ pub(super) async fn name_in_one_shot(
     deadline: Instant,
     cancel: &CancellationToken,
     filing: SessionUsageFiling,
+    admission: PassAdmission,
 ) -> Result<Option<String>, CodexError> {
     if needs_in_memory_login(service) {
         return in_memory_pass(
             Arc::clone(service),
-            prompt.to_owned(),
-            Pass::Title,
-            session_model.map(str::to_owned),
+            IsolatedTurn {
+                prompt: prompt.to_owned(),
+                purpose: Pass::Title,
+                model: session_model.map(str::to_owned),
+                admission,
+            },
             filing,
             cancel.clone(),
             deadline,
@@ -254,7 +269,7 @@ pub(super) async fn name_in_one_shot(
     let answer = answer_in_one_shot(
         service,
         prompt,
-        Purpose::Title(session_model),
+        Purpose::Title(session_model, &admission),
         deadline,
         cancel,
         filing,
@@ -375,6 +390,10 @@ async fn run_exec(
         () = tokio::time::sleep_until(deadline) => return Ok(None),
         launch = compose_exec(service, purpose, deadline, provider_account_id, cancel) => launch?,
     };
+    let admission = match purpose {
+        Purpose::Title(_, admission) => admission,
+        Purpose::Generate(request) => &request.admission,
+    };
     if Instant::now() >= deadline || cancel.is_cancelled() {
         return Ok(None);
     }
@@ -388,6 +407,7 @@ async fn run_exec(
         deadline,
         &mut folder,
         prompt.as_bytes().to_vec(),
+        admission,
     )
     .await;
     Ok(Some(PassExec {
@@ -429,7 +449,7 @@ async fn compose_exec(
     let schema_file = folder.path().join(SCHEMA_FILE_NAME);
     let answer_file = folder.path().join(ANSWER_FILE_NAME);
     let schema = match purpose {
-        Purpose::Title(_) => title_schema(),
+        Purpose::Title(..) => title_schema(),
         Purpose::Generate(request) => Value::Object(request.output_schema.clone()),
     };
     write_schema(&folder, schema.to_string())
@@ -452,7 +472,7 @@ async fn compose_exec(
     .await?;
     let mut overrides = lockdown::compose_lockdown_overrides(&server_names);
     let model = match purpose {
-        Purpose::Title(session_model) => {
+        Purpose::Title(session_model, _) => {
             let title = if let Ok(connection) = service.connection() {
                 let payer = QuietPayer::hold(
                     service,

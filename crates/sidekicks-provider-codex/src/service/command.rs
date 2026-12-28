@@ -17,6 +17,7 @@ use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::command_sandbox::SandboxReadiness;
 use sidekicks_provider::driver::contract::account::{ProviderSignOutProgress, WindowTurnReceipt};
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::generation::PassAdmission;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::output_tail::{NO_OUTPUT, OutputTail, read_output_chunks};
@@ -157,7 +158,7 @@ pub(crate) async fn run_codex_command(
 enum NativeInput<'a> {
     Command(Option<Vec<u8>>),
     Window(&'a mut ScratchFolder, &'a WindowTurnReceipt),
-    Pass(&'a mut ScratchFolder, Vec<u8>),
+    Pass(&'a mut ScratchFolder, Vec<u8>, &'a PassAdmission),
 }
 
 /// A paid command's owner keeps its output through deadline and cancellation.
@@ -210,13 +211,14 @@ pub(crate) async fn run_codex_pass(
     until: Instant,
     folder: &mut ScratchFolder,
     prompt: Vec<u8>,
+    admission: &PassAdmission,
 ) -> (Result<(), CodexCommandError>, Option<ExecTurnEnd>) {
     let mut output = CommandOutput::default();
     let result = run_native_command(
         spawner,
         launch,
         until,
-        NativeInput::Pass(folder, prompt),
+        NativeInput::Pass(folder, prompt, admission),
         &mut output,
     )
     .await;
@@ -239,10 +241,12 @@ async fn run_native_command(
     }
     let deadline = until.saturating_duration_since(Instant::now());
     let cancel = launch.cancel.clone();
-    let (input, paid) = match input {
-        NativeInput::Command(input) => (input, None),
-        NativeInput::Window(folder, receipt) => (None, Some((folder, Some(receipt.clone())))),
-        NativeInput::Pass(folder, prompt) => (Some(prompt), Some((folder, None))),
+    let (input, paid, admission) = match input {
+        NativeInput::Command(input) => (input, None, None),
+        NativeInput::Window(folder, receipt) => (None, Some((folder, Some(receipt.clone()))), None),
+        NativeInput::Pass(folder, prompt, admission) => {
+            (Some(prompt), Some((folder, None)), Some(admission))
+        }
     };
     let stdin = if input.is_some() {
         Stdio::piped()
@@ -293,6 +297,12 @@ async fn run_native_command(
             elapsed: Box::new(io::Error::from(io::ErrorKind::TimedOut)),
         }),
         ran = async {
+            // A login may have changed while the command waited for its native spawn.
+            if let Some(admission) = admission
+                && !admission.admit().await
+            {
+                return Err(CodexCommandError::Wait(io::ErrorKind::Interrupted.into()));
+            }
             if folder.is_some() {
                 let stderr = child.read_output_into(
                     input, CODEX_COMMAND_MAX_OUTPUT_BYTES, &mut pipe, &mut output.stdout,

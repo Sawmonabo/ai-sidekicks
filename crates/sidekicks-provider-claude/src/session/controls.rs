@@ -636,6 +636,7 @@ impl ClaudeSessionControls {
             starts
                 .run_one_turn(ClaudeOneTurnRequest {
                     staged,
+                    admission: None,
                     hook: None,
                     spawn: ClaudeSessionSpawn {
                         legs: &legs,

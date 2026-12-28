@@ -1,6 +1,6 @@
 //! A Codex session's name: drawn from its first exchange in one short pass of Codex's own, on a
 //! throwaway, read-only conversation with no tool, MCP server or hook, on the session's service
-//! where its conversation is live, else in a separate pass on the original payer. Codex receives it through
+//! where its conversation is live, else on the session's current payer. Codex receives it through
 //! `thread/name/set`, so its own session list shows it. A conversation the person's own terminal
 //! already named keeps that name. What a pass spends is recorded and priced as the session's own,
 //! counted toward no run, on the binding of its first completed run.
@@ -14,6 +14,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::generation::PassAdmission;
 use sidekicks_provider::driver::contract::hook_command::{HookModelRequest, hook_decision_schema};
 use sidekicks_provider::driver::session_control::{
     NameSessionParams, NamingFirstMessage, run_naming_pass_until,
@@ -108,6 +109,8 @@ pub(crate) enum Pass {
 /// One short-lived turn on the session's provider service.
 struct PassRequest {
     purpose: Pass,
+    /// Isolated passes recheck their payer after preparing the account's service.
+    admission: Option<PassAdmission>,
     /// The original hook grant, rechecked before sending the private prompt.
     hook: Option<HookDispatch>,
     /// The session, whose tier the title conversation's start declares.
@@ -187,6 +190,7 @@ impl CodexDriver {
             pricing: CodexRecorderPricing::new(Arc::clone(&parts.pricing)),
         };
         let pass = PassRequest {
+            admission: None,
             hook: Some(dispatch.clone()),
             purpose: if request.is_agent {
                 Pass::Agent
@@ -240,6 +244,7 @@ impl CodexDriver {
             self.sessions.views.conversation(session_id)
         {
             let request = PassRequest {
+                admission: None,
                 hook: None,
                 purpose: Pass::Title,
                 session_id,
@@ -297,6 +302,7 @@ impl CodexDriver {
                         .await
                         .map_err(CodexError::Driver)?;
                         let request = PassRequest {
+                            admission: None,
                             hook: None,
                             purpose: Pass::Title,
                             session_id,
@@ -320,29 +326,89 @@ impl CodexDriver {
             }
             (service, None, account)
         };
-        // The shared service may have switched. Its fallback always belongs to the original payer.
-        let service = if service.home().kind == CodexHomeKind::Switching {
-            let selected =
-                self.registry
-                    .session_service(session_id, &account, CodexConversationHome::Account);
-            tokio::select! {
-                ()=cancel.cancelled()=>return Ok(None),
-                ()=tokio::time::sleep_until(deadline)=>return Ok(None),
-                service=selected=>service?,
+        // The fallback is a new paid call. A login can change while its scratch folder,
+        // server list or detached connection is being prepared.
+        loop {
+            let selected = tokio::select! {
+                () = cancel.cancelled() => return Ok(None),
+                () = tokio::time::sleep_until(deadline) => return Ok(None),
+                payer = self.title_payer(session_id, &service, &account) => payer?,
+            };
+            let check = async {
+                tokio::select! {
+                    () = cancel.cancelled() => Ok(false),
+                    () = tokio::time::sleep_until(deadline) => Ok(false),
+                    payer = self.title_payer(session_id, &service, &account) => {
+                        Ok::<_, DriverError>(payer? == selected)
+                    }
+                }
+            };
+            let prepare = |admission| async {
+                let target = if service.home().kind == CodexHomeKind::Switching {
+                    tokio::select! {
+                        () = cancel.cancelled() => return Ok(None),
+                        () = tokio::time::sleep_until(deadline) => return Ok(None),
+                        target = self.registry.session_service(
+                            session_id, &selected, CodexConversationHome::Account,
+                        ) => target?,
+                    }
+                } else {
+                    Arc::clone(&service)
+                };
+                let filing = filing(&selected);
+                let prompt = prompt.clone();
+                let model = session_model.clone();
+                let cancel = cancel.clone();
+                let one_shot = self.tasks.spawn(async move {
+                    one_shot::name_in_one_shot(
+                        &target,
+                        &prompt,
+                        model.as_deref(),
+                        deadline,
+                        &cancel,
+                        filing,
+                        admission,
+                    )
+                    .await
+                });
+                Ok::<_, DriverError>(one_shot.await.map_err(internal)??)
+            };
+            if let Some(named) = PassAdmission::run(check, prepare).await? {
+                return named;
             }
-        } else {
-            service
-        };
-        let one_shot_filing = filing(&account);
-        let one_shot = self.tasks.spawn(async move {
-            let model = session_model.as_deref();
-            one_shot::name_in_one_shot(&service, &prompt, model, deadline, &cancel, one_shot_filing)
-                .await
-        });
-        match one_shot.await {
-            Ok(named) => Ok(named?),
-            Err(error) => Err(DriverError::Internal(Box::new(error))),
+            if cancel.is_cancelled() || Instant::now() >= deadline {
+                return Ok(None);
+            }
         }
+    }
+
+    async fn title_payer(
+        &self,
+        session: SessionId,
+        service: &CodexService,
+        pinned: &ProviderAccountId,
+    ) -> Result<ProviderAccountId, DriverError> {
+        if service.home().kind != CodexHomeKind::Switching {
+            return Ok(pinned.clone());
+        }
+        // A replacement can own the live session by the time the first pass ends.
+        let live = self.sessions.views.conversation(session);
+        let current = live.as_ref().map_or(service, |view| view.service.as_ref());
+        current
+            .dependencies()
+            .switching
+            .wait_for_held_switch_to_land()
+            .await;
+        if live.is_some()
+            && let Some(payer) = current.provider_account_id()
+        {
+            return Ok(payer);
+        }
+        // A resting conversation's binding can move even when its service stays down.
+        self.read_session_leg(session)
+            .await?
+            .map(|leg| leg.spawn_config.provider_account_id)
+            .ok_or_else(crate::account::switch::changed_service)
     }
 
     /// Tells Codex the name the session goes by: on its live conversation, else on its stored
@@ -475,7 +541,7 @@ async fn terminal_name(
 // through `filing`; `None` once `cancel` fired or `deadline` passed.
 async fn run_on_service(
     request: PassRequest,
-    filing: SessionUsageFiling,
+    mut filing: SessionUsageFiling,
     cancel: CancellationToken,
     deadline: Instant,
 ) -> Result<Option<String>, CodexError> {
@@ -485,7 +551,20 @@ async fn run_on_service(
         () = cancel.cancelled() => return Ok(None),
         () = tokio::time::sleep_until(deadline) => return Ok(None),
         ready = async {
-            let payer = QuietPayer::prepare(&request.service, &filing.provider_account_id, &request.folder).await?;
+            let service = &request.service;
+            // A switching home may have accepted a new login since the session view was read.
+            let _lease = if service.home().kind == CodexHomeKind::Switching {
+                let lease = service.dependencies().switching.lease_copy_turn(service).await?;
+                filing.provider_account_id = service.provider_account_id()
+                    .ok_or_else(crate::account::switch::changed_service)
+                    .map_err(CodexError::Driver)?;
+                Some(lease)
+            } else {
+                None
+            };
+            let payer = QuietPayer::prepare(
+                service, &filing.provider_account_id, &request.folder,
+            ).await?;
             let connection = request.service.open_detached_connection(events).await?;
             Ok::<_, CodexError>((payer, connection))
         } => ready?,
@@ -551,6 +630,22 @@ async fn run_pass_until_stopped(
         TitleThread::Named(name) => return Ok(Some(name)),
         TitleThread::Started { meter, effort } => (meter, effort),
     };
+    if let Some(admission) = &request.admission
+        && (!admission.admit().await || stop.is_cancelled())
+    {
+        return Ok(None);
+    }
+    // Yield setup to a new login. The isolated fallback waits outside this turn lease.
+    if request.service.home().kind == CodexHomeKind::Switching
+        && request
+            .service
+            .dependencies()
+            .switching
+            .held_login()
+            .is_some()
+    {
+        return Ok(None);
+    }
     let title_thread_id = meter.thread_id.clone();
     let (service, folder) = (&*request.service, request.folder.path());
     // Each exported response on the pass's thread is filed where its stream files.

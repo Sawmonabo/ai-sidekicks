@@ -113,7 +113,7 @@ impl Generate {
         let _cancel_on_drop = stop.clone().drop_guard();
         let prepare = async {
             let choice = self.settings.read().await?.settings.commit_text_model;
-            let (folder, lead, account) = self.snapshot(session_id, choice.as_ref()).await?;
+            let (folder, lead) = self.snapshot(session_id).await?;
             let (changes, owner) = self.comparison(session_id, folder, base.as_ref()).await?;
             // Both answers are capped only by the message size. Before any paid
             // pass, make sure the shortest valid answer fits with every unread path.
@@ -127,17 +127,12 @@ impl Generate {
             if !fits_response(&shortest, changes.unread.growth) {
                 return Err(failed(UNREAD_TOO_LARGE).into());
             }
-            let held = self
-                .accounts
-                .hold_account_free(account.clone())
-                .await?
-                .ok_or(HandlerError::Canceled)?;
             let model = self
-                .model(session_id, &lead, choice.as_ref(), account, owner)
+                .model(session_id, &lead, choice.as_ref(), owner)
                 .await?;
-            Ok::<_, HandlerError>((changes, held, model))
+            Ok::<_, HandlerError>((changes, model))
         };
-        let (changes, _held, model) = tokio::select! {
+        let (changes, mut model) = tokio::select! {
             () = cancel.cancelled() => return Err(HandlerError::Canceled),
             prepared = prepare => prepared?,
         };

@@ -19,8 +19,7 @@ use sidekicks_provider::driver::rewind::{
 use sidekicks_provider::driver::run_control::{FindTakenMessagesParams, TakenMessages};
 use sidekicks_provider::driver::session_control::{
     CloseSessionParams, DriverResumeResult, MoveSessionToForkParams, MoveSessionToForkResult,
-    NameSessionParams, ProviderBuildTarget, PurgeSessionParams, ResumeSessionParams,
-    SessionCloseCause,
+    ProviderBuildTarget, PurgeSessionParams, ResumeSessionParams, SessionCloseCause,
 };
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_std::mutex_lock::lock;
@@ -41,8 +40,7 @@ use crate::session::errors::{
 use crate::session::establishment::ClaudeResumeAnswer;
 use crate::session::establishment::resume::ClaudeResumedConversation;
 use crate::session::naming::{
-    has_claude_title, name_claude_session, stored_claude_conversation,
-    tell_live_claude_session_name,
+    has_claude_title, stored_claude_conversation, tell_live_claude_session_name,
 };
 use crate::session::restart::ClaudeSessionStanding;
 use crate::session::restart::ended_process::{ClaudeEndedConversation, ended_conversation_of};
@@ -585,36 +583,6 @@ impl ClaudeDriver {
             .is_none_or(|parts| parts.slots().live_session(session_id).is_none())
     }
 
-    /// Names the session from its first exchange; see the naming pass. The pass runs on the live
-    /// process's account, else, at rest, on the one the session's stored leg ran on; a session that
-    /// never ran answers `None`; its one-turn process's spend is recorded and priced as the
-    /// session's own. Fails as the session pieces cannot be composed, as the stored leg cannot be
-    /// read, and as the pass fails; the daemon registers the pieces' ports before any driver call.
-    pub(crate) async fn name_session(
-        &self,
-        params: NameSessionParams,
-    ) -> Result<Option<String>, DriverError> {
-        let parts = self.parts()?;
-        let live = parts.slots().live_session(params.session_id);
-        let account = if let Some(live) = &live {
-            live.admitted_provider_account_id()
-        } else {
-            let Some(leg) = self.read_session_leg(params.session_id).await? else {
-                return Ok(None);
-            };
-            leg.spawn_config.provider_account_id
-        };
-        name_claude_session(
-            live.as_deref(),
-            &self.starts,
-            &self.sources,
-            &parts.session_controls,
-            account,
-            params,
-        )
-        .await
-    }
-
     /// Tells Claude Code the session's name, on its live process or in its conversation at rest:
     /// the one its last process here wrote, else the one its stored leg names, which outlives a
     /// restart of the daemon. A restart held or relaunching is waited out first, so the name goes
@@ -786,7 +754,7 @@ impl ClaudeDriver {
     }
 
     /// The lead's stored Claude Code conversation, if it has run here.
-    pub(super) async fn read_session_leg(
+    pub(crate) async fn read_session_leg(
         &self,
         session_id: SessionId,
     ) -> Result<Option<RuntimeBinding>, DriverError> {

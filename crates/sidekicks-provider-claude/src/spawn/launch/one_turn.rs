@@ -9,11 +9,13 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use sidekicks_contracts::event::declared_variants::ProviderBlock;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::question::QuestionClose;
 use sidekicks_contracts::run::failure_cause::RunFailureCause;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
+use sidekicks_provider::driver::contract::generation::PassAdmission;
 use sidekicks_provider::mcp::elicitation_form::compose_elicitation_result;
 use sidekicks_provider::outbound_text::OutboundText;
 use sidekicks_provider::port::agent_hook::HookDispatch;
@@ -84,6 +86,8 @@ pub(crate) struct ClaudeOneTurnRequest<'a> {
     pub(crate) pre_approvals: ClaudePreApprovals<'a>,
     /// Whether the person sees the turn, which decides whether their hooks run in it.
     pub(crate) visibility: ClaudeRunVisibility,
+    /// Isolated generation and fallback titles must still have the selected payer at send.
+    pub(crate) admission: Option<PassAdmission>,
     /// Admission for a saved hook's isolated decision pass.
     pub(crate) hook: Option<HookDispatch>,
     /// The one message.
@@ -104,7 +108,7 @@ pub(super) struct OneTurnReading {
     // The block of the last assistant message the reply is.
     provider_block: Option<ProviderBlock>,
     // The provider's own sign-in or allowance refusal when the turn ends in error.
-    account_error: Option<sidekicks_contracts::jsonrpc::refusal::RefusalCode>,
+    account_error: Option<RefusalCode>,
     // The last refusal.
     refusal: Option<RunFailureCause>,
     // The text of the last compaction summary.
@@ -266,6 +270,11 @@ pub(crate) async fn run_claude_one_turn(
             ),
             None => None,
         };
+        if let Some(admission) = request.admission
+            && !admission.admit().await
+        {
+            return Err(ClaudeLaunchError::TurnStopped);
+        }
         send_turn(
             &process,
             &request.text,
@@ -509,7 +518,7 @@ fn read_lead_frame(frame: &ClaudeStreamFrame, reading: &mut OneTurnReading) {
                     .and_then(Value::as_str)
                     == Some("rejected")
             {
-                reading.account_error = Some(sidekicks_contracts::jsonrpc::refusal::RefusalCode::ProviderAccountAllowanceExhausted);
+                reading.account_error = Some(RefusalCode::ProviderAccountAllowanceExhausted);
             }
         }
         "assistant" => {
@@ -517,7 +526,7 @@ fn read_lead_frame(frame: &ClaudeStreamFrame, reading: &mut OneTurnReading) {
                 return;
             };
             if message.error() == Some(crate::delivery::stream::CLAUDE_LOGIN_REFUSAL) {
-                reading.account_error = Some(sidekicks_contracts::jsonrpc::refusal::RefusalCode::ProviderAccountNotAuthenticated);
+                reading.account_error = Some(RefusalCode::ProviderAccountNotAuthenticated);
             }
             if let Some(id) = message.provider_message_id() {
                 reading.provider_message_id = Some(id.to_owned());

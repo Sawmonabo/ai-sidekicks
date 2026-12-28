@@ -9,6 +9,7 @@ use sidekicks_platforms::{
     StandInAnswer, StandInProgram, read_recorded_arguments, write_stand_in_program,
 };
 use sidekicks_provider::driver::child_records::UnrecordedChildren;
+use sidekicks_provider::driver::contract::generation::PassAdmission;
 use sidekicks_provider::driver::ports::DriverPorts;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -67,15 +68,24 @@ async fn a_one_shot_pass_disables_every_listed_server_or_runs_no_exec(
         })
     });
 
-    let named = name_in_one_shot(
-        &service,
-        "Name this.",
-        Some("gpt-5"),
-        Instant::now() + CODEX_NAMING_DEADLINE,
-        &CancellationToken::new(),
-        filing_over(&DriverPorts::new()),
+    let cancel = CancellationToken::new();
+    let named = PassAdmission::run(
+        async { Ok::<_, std::convert::Infallible>(true) },
+        |admission| {
+            name_in_one_shot(
+                &service,
+                "Name this.",
+                Some("gpt-5"),
+                Instant::now() + CODEX_NAMING_DEADLINE,
+                &cancel,
+                filing_over(&DriverPorts::new()),
+                admission,
+            )
+        },
     )
-    .await;
+    .await
+    .expect("the payer check succeeds")
+    .expect("the pass stays on the same account");
 
     if let Some(catalog) = catalog {
         assert_eq!(
