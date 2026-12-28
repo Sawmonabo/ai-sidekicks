@@ -240,6 +240,9 @@ impl FilePlan {
             name: Path::new(relative.file_name().ok_or(io::ErrorKind::InvalidData)?),
         };
         work.require_original()?;
+        if !self.matches_links(data, &version.path) {
+            return Ok(Err(Skip::ChangedSinceCapture));
+        }
         Ok(Ok(work))
     }
 }

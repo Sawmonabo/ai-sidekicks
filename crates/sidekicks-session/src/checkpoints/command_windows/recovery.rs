@@ -127,6 +127,7 @@ impl CommandWindows {
             omitted_mode: None,
             anchor_paths: HashSet::new(),
             after_images: HashMap::new(),
+            links: HashMap::new(),
             shadows: HashMap::new(),
             volumes: Vec::new(),
             is_git: checkout

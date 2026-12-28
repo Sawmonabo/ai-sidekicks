@@ -84,7 +84,7 @@ impl CheckpointFiles {
                 opening,
                 self.turn_capture.snapshots(),
                 TurnComparison::Fork(head.clone()),
-                copies,
+                copies.clone(),
             )
             .await
             .map_err(|error| {
@@ -110,7 +110,7 @@ impl CheckpointFiles {
             })
             .await?;
         earlier.include_turn(capture)?;
-        Ok(earlier)
+        self.check_links(earlier, copies).await
     }
 }
 

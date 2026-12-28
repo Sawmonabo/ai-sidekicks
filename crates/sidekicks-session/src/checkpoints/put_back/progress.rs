@@ -152,7 +152,11 @@ impl Reporter {
 }
 
 impl Batch {
-    pub(super) fn outcome(&self, plan: &FilePlan, mut failures: Vec<String>) -> FilesPutBack {
+    pub(in crate::checkpoints) fn outcome(
+        &self,
+        plan: &FilePlan,
+        mut failures: Vec<String>,
+    ) -> FilesPutBack {
         let mut counts = Counts::default();
         if self.incomplete {
             failures.push("Some files at this message could not be verified".to_owned());

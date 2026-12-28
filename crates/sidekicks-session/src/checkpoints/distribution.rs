@@ -27,6 +27,7 @@ use super::command_windows::large::{ShadowUpdate, UpdatedShadows, register_volum
 use super::copies::{CopyStore, FileCopyOutcome};
 use super::fork::originals::{CloneOriginal, Reservations};
 use super::put_back::PutBackError;
+use super::put_back::continuity::LinkCheck;
 use super::put_back::progress::{Batch, Change, Reporter};
 use super::restore_cuts::FilesPutBack;
 use super::shadows::{CaptureRoot, ShadowPlaces};
@@ -47,6 +48,7 @@ impl Operation for Request {
 #[derive(Serialize, Deserialize)]
 enum Work {
     Keep(SessionId),
+    CompareLinks,
     Prepare,
     Apply,
     RestoreFork,
@@ -258,6 +260,20 @@ pub(super) async fn after_images(
     stream.read_reply().await
 }
 
+/// Check intermediate clones for an explicit restore preview or fork request.
+pub(super) async fn compare_links(
+    git: &GitRunner,
+    place: &WslPlace,
+    check: &LinkCheck,
+) -> io::Result<Vec<bool>> {
+    let mut stream = wsl::open(git.spawner(), place, &Request(Work::CompareLinks)).await?;
+    tokio::time::timeout(wsl::CALL_DEADLINE, async {
+        stream.reply(check).await?;
+        stream.read_reply().await
+    })
+    .await?
+}
+
 /// Read the entire proposal on the recorded disk before admitting a cut.
 pub(super) async fn prepare(
     git: &GitRunner,
@@ -420,6 +436,11 @@ pub async fn serve(
             })
             .await??;
             stream.reply(&copied).await
+        }
+        Work::CompareLinks => {
+            let check: LinkCheck = stream.read_reply().await?;
+            let checked = tokio::task::spawn_blocking(move || check.read(&data)).await??;
+            stream.reply(&checked).await
         }
         Work::Prepare => {
             let plan: FilePlan = stream.read_reply().await?;

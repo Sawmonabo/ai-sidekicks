@@ -40,10 +40,11 @@ use super::restore_cuts::FilesPutBack;
 use super::schema::{CheckpointVersionContent, NotKeptReason};
 use super::shadows::{CaptureRoot, SelectedClone, ShadowFiles};
 use super::store::files::{CopyHold, FilePlan, FileRead, read_file_plan};
-use super::store::shadows::ShadowId;
+use super::store::shadows::{Shadow, ShadowId};
 use super::store::{Checkpoint, CheckpointBoundary, CheckpointVersion};
 use crate::run::turn_capture::{LastRunSettled, LastRunUnreadError, TurnCapture};
 
+pub(super) mod continuity;
 mod fork;
 mod preparation;
 pub(super) mod progress;
@@ -61,7 +62,7 @@ struct Selection<'a> {
 pub use super::store::files::HeldFilePlan;
 
 /// The prepared reads for restore metadata, copies, coverage and a saved retry.
-pub const RESTORE_STATEMENT_CAPACITY: usize = 22;
+pub const RESTORE_STATEMENT_CAPACITY: usize = 24;
 
 /// Counts complete lines and the final unterminated line across chunks of one image.
 #[derive(Default)]
@@ -172,6 +173,7 @@ impl CheckpointFiles {
         if point.compares_live_files() {
             plan.check_recovery_writers(&self.reads, point).await?;
         }
+        let plan = self.check_links(plan, None).await?;
         self.describe(point, plan, response);
         Ok(())
     }
@@ -533,11 +535,7 @@ impl FilePlan {
         FileAction::Skip(SessionRestoreSkipReason::DirectoryMoved)
     }
 
-    fn open_clone<'a>(
-        &'a self,
-        data: &'a CaptureRoot,
-        id: ShadowId,
-    ) -> io::Result<SelectedClone<'a>> {
+    fn shadow(&self, id: ShadowId) -> io::Result<&Shadow> {
         let shadow = self
             .shadows
             .get(&id)
@@ -547,12 +545,20 @@ impl FilePlan {
         if shadow.shadow_id != id {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        Ok(shadow)
+    }
+
+    fn open_clone<'a>(
+        &'a self,
+        data: &'a CaptureRoot,
+        id: ShadowId,
+    ) -> io::Result<SelectedClone<'a>> {
         ShadowFiles {
             data,
             session: self.session_id,
             volumes: &self.volumes,
         }
-        .open(shadow)
+        .open(self.shadow(id)?)
     }
 }
 

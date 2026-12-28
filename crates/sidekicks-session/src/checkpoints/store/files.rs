@@ -36,6 +36,7 @@ use super::{
 use crate::checkpoints::after_images::{AfterImage, RecordedImage};
 use crate::checkpoints::command_windows::CommandWindows;
 use crate::checkpoints::put_back::PutBackError;
+use crate::checkpoints::put_back::continuity::ShadowLink;
 use crate::checkpoints::schema::{
     CheckpointVersionContent, CheckpointVersionKind, CheckpointVersionLeg, UncapturedTurnCause,
 };
@@ -115,8 +116,10 @@ const HEAD_MOVES: &str = concat!(
     selected_commands!()
 );
 
-/// Protect both locations of an unsettled move and any patch that may have
-/// been published. No consent authorizes Undo until they settle.
+/// Protect unsettled moves, patches and other sessions' file publications.
+/// A stage can already have replaced the file. A verified replacement still
+/// owns it until the receipt retires the old versions. Match the frozen place
+/// and pair each version with its progress by the original plan index.
 pub(in crate::checkpoints) static PENDING_PATHS: LazyLock<String> = LazyLock::new(|| {
     format!(
         "WITH moving AS (
@@ -126,8 +129,22 @@ pub(in crate::checkpoints) static PENDING_PATHS: LazyLock<String> = LazyLock::ne
               JOIN sessions AS owner ON owner.id = c.session_id
              WHERE v.move_origin IS NOT NULL
                AND owner.place IS (SELECT place FROM sessions WHERE id = @sessionId)
+        ), restoring AS (
+            SELECT rowid AS grant_id, files_plan
+              FROM session_restores
+             WHERE session_id <> @sessionId AND accepted IS NOT NULL
+               AND outcome IS NULL AND files_plan IS NOT NULL
+               AND (files_plan ->> '$.plan.place') IS
+                   (SELECT place ->> '$' FROM sessions WHERE id = @sessionId)
         )
         SELECT path FROM moving UNION SELECT original FROM moving
+        UNION SELECT saved.value ->> '$.version.path'
+          FROM restoring, json_each(files_plan, '$.plan.versions') AS saved
+         WHERE (grant_id, saved.key) IN (
+            SELECT grant_id, state.key
+              FROM restoring, json_each(files_plan, '$.batch.paths') AS state
+             WHERE json_type(state.value, '$.Pending[1]') = 'object'
+                OR json_type(state.value, '$.Restored') = 'object')
         UNION SELECT pending_versions.path
         FROM ({PENDING_BRING_BACKS}) AS claim
         JOIN sessions AS owner ON owner.id = claim.session_id
@@ -281,6 +298,8 @@ pub(in crate::checkpoints) struct FilePlan {
     pub(in crate::checkpoints) after_images: HashMap<FilesystemPath, AfterImage>,
     /// Large files, including those superseded at a later capture.
     pub(in crate::checkpoints) shadows: HashMap<ShadowId, Result<Shadow, String>>,
+    /// Ordered pairs of independent clones that must agree on disk before restore.
+    pub(in crate::checkpoints) links: HashMap<FilesystemPath, Vec<ShadowLink<ShadowId>>>,
     /// The folders this session owns on other volumes.
     pub(in crate::checkpoints) volumes: Vec<VolumeFolder>,
     /// Whether this checkout has a real Git index.
@@ -327,6 +346,7 @@ impl FilePlan {
                         })
                 });
             if later.get(path).copied() != Some(stored)
+                || fresh.links.get(path) != self.links.get(path)
                 || fresh.after_images.get(path) != self.after_images.get(path)
                 || !same_origins
             {
@@ -573,6 +593,8 @@ pub(in crate::checkpoints) fn read_file_plan(
         Vec::new()
     };
     let mut after_images = HashMap::new();
+    let mut links = HashMap::<_, Vec<_>>::new();
+    let mut shadows = HashMap::new();
     let mut sources = Vec::new();
     let mut origins = HashMap::<FilesystemPath, Vec<usize>>::new();
     let mut resolved = HashMap::new();
@@ -664,18 +686,30 @@ pub(in crate::checkpoints) fn read_file_plan(
                 Some(AfterImage::Large {
                     facts,
                     shadow: Some(expected),
-                    ..
+                    mode,
                 }),
                 CheckpointVersionKind::Shadow,
-            ) => {
-                let shadow = read_shadow(
-                    &snapshot,
-                    other.unwrap_or(session_id),
-                    shadow.expect("a shadow version names a shadow"),
-                )?;
-                // Reusing the very same clone links both observations. Raw
-                // timestamp equality alone cannot establish continuity.
-                shadow.shadow_id == *expected && shadow.facts.as_ref() == Some(facts)
+            ) if other.is_none() && facts.link_count == 1 => {
+                let next = shadow.expect("a shadow version names a shadow");
+                let before = read_shadow(&snapshot, session_id, next)?;
+                if before.facts.as_ref() != Some(facts) {
+                    false
+                } else if next == *expected {
+                    true
+                } else {
+                    // The preceding result can have a new identity after a helper
+                    // restore. Its own clone still supplies the expected bytes.
+                    shadows.insert(next, Ok(before));
+                    shadows.entry(*expected).or_insert_with(|| {
+                        read_shadow(&snapshot, session_id, *expected).map_err(|e| e.to_string())
+                    });
+                    links.entry(path.clone()).or_default().push(ShadowLink {
+                        result: *expected,
+                        next,
+                        mode: *mode,
+                    });
+                    true
+                }
             }
             _ => false,
         };
@@ -702,8 +736,6 @@ pub(in crate::checkpoints) fn read_file_plan(
     let mut ignored = BTreeSet::new();
     let mut uncovered = Vec::new();
     let mut unfinished = Vec::new();
-    let mut shadows = HashMap::new();
-    let mut volumes = Vec::new();
     let mut incomplete_anchor = false;
     if purpose.is_some() {
         for entry in snapshot
@@ -780,10 +812,12 @@ pub(in crate::checkpoints) fn read_file_plan(
                 });
             }
         }
-        if !shadows.is_empty() {
-            volumes = volume_folders(&snapshot, session_id)?;
-        }
     }
+    let volumes = if shadows.is_empty() {
+        Vec::new()
+    } else {
+        volume_folders(&snapshot, session_id)?
+    };
     drop(snapshot);
     // The snapshot may predate a close that released its reservation
     // while we were reading. Only show genuinely abandoned windows.
@@ -809,6 +843,7 @@ pub(in crate::checkpoints) fn read_file_plan(
         omitted_mode: None,
         anchor_paths: HashSet::new(),
         after_images,
+        links,
         shadows,
         volumes,
         is_git,

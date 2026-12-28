@@ -137,18 +137,29 @@ async fn a_large_file_a_command_changes_keeps_its_shadow_and_takes_a_fresh_one()
     let point = read_kept_checkpoint(&reader, fixture.session_id, &fixture.checkpoint_id)
         .expect("the checkpoint reads")
         .expect("a checkpoint");
-    let plan = read_file_plan(&reader, &point.checkpoint, None).expect("the undo's files read");
+    let mut plan = read_file_plan(&reader, &point.checkpoint, None).expect("the undo's files read");
     std::fs::hard_link(&linked, fixture.checkout.join("second-link")).expect("a new hard link");
     let checkout = real_path(&fixture.checkout).expect("a real checkout");
-    let restored = plan
-        .restore_here(
-            fixture.packing.git(),
-            CaptureRoot::Native(fixture.windows.storage().clone()),
-            None,
-            &sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork::default(),
-        )
+    let git = fixture.packing.git().clone();
+    let work = fixture.packing.folder_work();
+    let data = CaptureRoot::Native(fixture.windows.storage().clone());
+    let mut batch = plan
+        .clone()
+        .preflight(&git, data.clone(), work)
+        .await
+        .expect("the changed files can be inspected");
+    plan.verify_pending(&git, &batch, work)
         .await
         .expect("the checkout is still registered");
+    let restored = work
+        .run_blocking(move || {
+            let failures = plan
+                .publish(&git, &data, None, &mut batch, None)
+                .expect("the files can be restored");
+            batch.outcome(&plan, failures)
+        })
+        .await
+        .expect("the restore worker finishes");
     let FilesPutBack::Restored(outcome) = &restored else {
         panic!("the file restore failed {restored:?}");
     };
