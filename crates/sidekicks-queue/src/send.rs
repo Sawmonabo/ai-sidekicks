@@ -27,7 +27,6 @@ use sidekicks_provider::driver::session_control::PermissionCheck;
 use sidekicks_session::changes::refuse_unchangeable_session;
 use sidekicks_session::queue_store::limits::LimitRelease;
 use sidekicks_session::queue_store::plan_message::PlanPrompt;
-use sidekicks_session::queue_store::summary::read_attachment_summaries;
 use sidekicks_session::queue_store::{
     NewQueueItem, QueueItemBody, QueueItemReader, QueueItemRecord, QueueMessageBody,
     RecordedQueueItemState,
@@ -169,6 +168,12 @@ pub(crate) enum SendTarget {
     First(FirstSendDestination),
     /// Retry the failed lead without steering a newer turn.
     Turn(LeadTurnRetry),
+    /// Continue a failed chat on the verified account while the opt-in still holds.
+    Quota(
+        LeadTurnRetry,
+        AppendCancellation,
+        Vec<sidekicks_store::database::statement::WriteStatement>,
+    ),
     /// Retry a not-delivered message.
     Retry(Box<QueueItemRecord>),
     /// Continue an interruption whose trigger and version have already been checked.
@@ -220,7 +225,11 @@ impl QueueSends {
             Some(SendTarget::Retry(item)) => retries = Some(*item),
             Some(SendTarget::Limit(release)) => limit = Some(release),
             Some(SendTarget::First(destination)) => first_send = Some(destination),
-            Some(SendTarget::Turn(turn)) => retry_turn = Some(turn),
+            Some(SendTarget::Turn(turn)) => retry_turn = Some((turn, Vec::new())),
+            Some(SendTarget::Quota(turn, cancel, guards)) => {
+                retry_turn = Some((turn, guards));
+                cancel_before_queue = Some(cancel);
+            }
             None => {}
         }
         let attachments = self.read_attachments(session_id, &item).await?;
@@ -262,7 +271,13 @@ impl QueueSends {
                         provider_account_id,
                         run_config.clone(),
                     );
-                    (run_id, SendRoute::NewRun { queued, retry_turn })
+                    (
+                        run_id,
+                        SendRoute::NewRun {
+                            queued,
+                            retry_turn: retry_turn.clone(),
+                        },
+                    )
                 }
             };
             let continues = matches!(route, SendRoute::InterruptedRun);
@@ -806,24 +821,6 @@ impl QueueSends {
                 lead_runs(reader, session_id)
             })
             .await
-    }
-
-    async fn read_attachments(
-        &self,
-        session_id: SessionId,
-        item: &QueueSendItem,
-    ) -> Result<Vec<MessageAttachmentSummary>, QueueRecordError> {
-        let QueueSendItem::Message { message, .. } = item else {
-            return Ok(Vec::new());
-        };
-        let summaries = read_attachment_summaries(
-            self.deps.attachments.as_ref(),
-            &session_id,
-            &message.body.attachment_ids(),
-        )
-        .await
-        .map_err(|error| QueueRecordError::Attachments(Box::new(error)))?;
-        Ok(summaries.into_iter().map(|(_, file)| file).collect())
     }
 
     async fn replacement_target(

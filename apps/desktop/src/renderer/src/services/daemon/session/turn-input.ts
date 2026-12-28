@@ -1,4 +1,9 @@
-import type { LeadTurnRetry, QueueItemSummary } from "@ai-sidekicks/contracts/run/queue";
+import type {
+  AgentQueueItemCancelRequest,
+  AgentQueueItemCancelResponse,
+  LeadTurnRetry,
+  QueueItemSummary,
+} from "@ai-sidekicks/contracts/run/queue";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
 
@@ -6,7 +11,17 @@ import type { SentDraftExtras } from "#renderer/store/session/composer-requests.
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { heldIdAsWireId } from "../wire/identifiers.js";
-import { callDaemon, unwrapDaemonReply } from "../reply.js";
+import { callDaemon, unwrapDaemonReply, type DaemonReply } from "../reply.js";
+
+/** Cancel one pending input. Only an explicit edit returns user text to the draft. */
+export function cancelQueueItem(
+  bridge: PlatformBridge,
+  request: Omit<AgentQueueItemCancelRequest, "returnToDraft"> & {
+    readonly returnToDraft?: boolean;
+  },
+): Promise<DaemonReply<AgentQueueItemCancelResponse>> {
+  return callDaemon(bridge, "agent.queueItem.cancel", { returnToDraft: false, ...request });
+}
 
 /** Only nonempty messages contribute lines when the daemon restores a turn. */
 export function turnWords(messages: readonly { readonly content: string }[]): string {

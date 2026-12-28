@@ -35,7 +35,7 @@ impl LeadHand {
     /// A steer can carry ordinary messages and, after a turn, a review of the working tree or branch.
     /// A question answer or workspace choice needs its own opening for after-turn delivery.
     pub(crate) fn of(item: QueueItemRecord, rank: SteerRank) -> Option<Self> {
-        if needs_speed_opening(&item) {
+        if needs_speed_opening(&item) || item.body.is_quota_continuation() {
             return None;
         }
         let opening = match &item.body {

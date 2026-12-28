@@ -19,6 +19,7 @@ use sidekicks_ipc::registry::{
 };
 use sidekicks_ipc::stream::feed::{Feed, SendGate};
 use sidekicks_ipc::stream::latest_value::LatestValueFeed;
+use sidekicks_queue::service::RunQueue;
 use sidekicks_session::addresses::SessionInboxAddresses;
 use sidekicks_session::readings::context::{ContextReadings, UsageFileFollow};
 use sidekicks_session::tags::{SessionTagFollow, SessionTagService};
@@ -32,6 +33,7 @@ pub(crate) fn register_context_subscribe(
     addresses: Arc<SessionInboxAddresses>,
     tags: Arc<SessionTagService>,
     receipts: KeyedWaits<SessionId, ()>,
+    queue: Arc<RunQueue>,
 ) -> Result<(), RegistrationError> {
     registry.register_subscription::<SessionContextSubscribe, _>(
         move |request: SessionAddressedRequest,
@@ -41,6 +43,7 @@ pub(crate) fn register_context_subscribe(
             let addresses = Arc::clone(&addresses);
             let tags = Arc::clone(&tags);
             let receipts = receipts.clone();
+            let queue = Arc::clone(&queue);
             async move {
                 let session_id = request.session_id;
                 let context = LatestValueFeed::open(|outlet| async {
@@ -49,6 +52,10 @@ pub(crate) fn register_context_subscribe(
                 .await?;
                 let feed = SessionContextFeed {
                     session_id,
+                    quota: stream::once(async {})
+                        .chain(queue.quota_changes(session_id))
+                        .boxed(),
+                    queue,
                     context,
                     changes: addresses.changes(session_id),
                     addresses,
@@ -77,6 +84,8 @@ struct SessionContextFeed<Detach: FnOnce() + Send> {
     previous: Option<SessionAddresses>,
     is_opening: bool,
     tags: SessionTagFollow,
+    queue: Arc<RunQueue>,
+    quota: BoxStream<'static, ()>,
     costs: BoxStream<'static, ()>,
     usage_files: UsageFileFollow,
     needs_tags: bool,
@@ -112,6 +121,11 @@ impl<Detach: FnOnce() + Send> Feed for SessionContextFeed<Detach> {
                         },
                         () = self.tags.changed() => {
                             return Ok(Some(SessionContextUpdate::Tags(self.tags.read().await?)));
+                        },
+                        Some(()) = self.quota.next() => {
+                            return Ok(Some(SessionContextUpdate::QuotaContinuation(
+                                self.queue.pending_quota(self.session_id),
+                            )));
                         },
                         Some(()) = self.costs.next() => {
                             return Ok(Some(SessionContextUpdate::CostChanged(True::default())));

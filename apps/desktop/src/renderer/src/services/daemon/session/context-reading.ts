@@ -4,6 +4,7 @@
 import type { Tag } from "@ai-sidekicks/contracts/tag";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type {
+  QuotaContinuation,
   SessionContextReading,
   SessionContextUpdate,
 } from "@ai-sidekicks/contracts/session/inspector";
@@ -28,6 +29,7 @@ export type SessionContextFrame =
   | { readonly kind: "lost"; readonly retryStanding: RetryStanding };
 
 interface SessionContextState {
+  readonly quotaContinuation?: QuotaContinuation | null | undefined;
   readonly costChange?: symbol;
   readonly unreadableUsageFile?: string | null;
   readonly tags?: readonly Tag[];
@@ -61,6 +63,7 @@ export function sessionContextFeed(
             return {
               ...state,
               frame: { kind: "empty" },
+              quotaContinuation: undefined,
               addresses: [],
               unreadableUsageFile: null,
             };
@@ -69,10 +72,13 @@ export function sessionContextFeed(
             return {
               ...state,
               frame: { kind: "lost", retryStanding: update.refused },
+              quotaContinuation: undefined,
               addresses: [],
               unreadableUsageFile: null,
             };
           if ("costChanged" in update) return { ...state, costChange: Symbol() };
+          if ("quotaContinuation" in update)
+            return { ...state, quotaContinuation: update.quotaContinuation };
           if ("unreadableUsageFile" in update)
             return { ...state, unreadableUsageFile: update.unreadableUsageFile };
           if ("tags" in update) return { ...state, tags: update.tags };

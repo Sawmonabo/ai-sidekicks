@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::artifacts::attachment_reference::AttachmentReferenceList;
-use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::question::{PickedLabels, QuestionId};
@@ -22,8 +21,8 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::InterventionId;
 use sidekicks_contracts::run::queue::hand_back::QueueItemHandBackReason;
 use sidekicks_contracts::run::queue::{
-    MessageContent, MessageText, PlanMessage, PlanMessageKind, QueueItemId,
-    QueueItemNotDeliveredReason, QueueItemState, QueuedAgentPick, QueuedSkillPick, SessionMention,
+    MessageText, PlanMessage, PlanMessageKind, QueueItemId, QueueItemNotDeliveredReason,
+    QueueItemState, QueuedAgentPick, QueuedSkillPick, SessionMention,
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
@@ -55,9 +54,11 @@ pub mod hand_back;
 mod insert;
 mod lead_run;
 pub mod limits;
+mod message;
 mod not_delivered;
 pub mod order;
 pub mod plan_message;
+pub mod quota;
 pub mod send_now;
 pub mod staged_set;
 pub mod summary;
@@ -101,7 +102,8 @@ static DELIVERY_TARGET_SQL: LazyLock<String> =
 pub static QUEUE_TARGET_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "{} AND (queue_items.device_id IS NOT NULL OR
-         (@child_handle IS NULL AND json_type(queue_items.payload, '$.agentMessage') IS NULL))",
+         (@child_handle IS NULL AND json_type(queue_items.payload, '$.agentMessage') IS NULL
+           AND json_type(queue_items.payload, '$.quota') IS NULL))",
         *DELIVERY_TARGET_SQL
     )
 });
@@ -289,6 +291,12 @@ pub enum QueueItemBody {
 }
 
 impl QueueItemBody {
+    /// A one-shot continuation from the app must open its own turn and can never steer.
+    pub fn is_quota_continuation(&self) -> bool {
+        self.as_message()
+            .is_some_and(|message| message.quota.is_some())
+    }
+
     /// A fresh session's seed stays in place until its run takes it or the hand-off ends.
     pub fn is_hand_off_seed(&self) -> bool {
         self.hand_off_seed().is_some()
@@ -357,6 +365,9 @@ pub struct QueueMessageBody {
     /// Agent discussion has no device or user event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_message: Option<Box<AgentMessageRoute>>,
+    /// Only the app can authorize a one-shot continuation on a recovered payer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<RunId>,
     /// The message's files in staging order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachments: Option<AttachmentReferenceList>,
@@ -376,34 +387,6 @@ pub struct QueueMessageBody {
     /// The repository the run it starts binds to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<WorkspaceId>,
-}
-
-impl QueueMessageBody {
-    /// A text-only opening or steer with no session changes.
-    pub fn words(content: MessageContent) -> Self {
-        Self {
-            content: content.into(),
-            mentions: Vec::new(),
-            file_mentions: Vec::new(),
-            agent_picks: Vec::new(),
-            followup: None,
-            bridge_task: None,
-            agent_message: None,
-            attachments: None,
-            skill_picks: None,
-            answers_question_id: None,
-            picked_labels: None,
-            output_speed_for_turn: None,
-            workspace_id: None,
-        }
-    }
-
-    /// The ids of the message's files in staging order, none when it carries none.
-    pub fn attachment_ids(&self) -> Vec<ArtifactId> {
-        self.attachments
-            .as_ref()
-            .map_or_default(|attachments| attachments.0.clone())
-    }
 }
 
 /// Where a queued message stands, as its row holds it: only a message never delivered carries,

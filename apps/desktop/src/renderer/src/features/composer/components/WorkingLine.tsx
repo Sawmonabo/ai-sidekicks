@@ -193,6 +193,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
     readOnly === undefined &&
     !isChild &&
     props.switchingTo === undefined &&
+    !props.quotaContinuation &&
     !props.questionCount &&
     warnings.length === 0
   ) {
@@ -253,7 +254,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
         {pendingCommand ? <span>a command still running</span> : null}
         {state === "interrupted" && props.liveChildren ? (
           <span>{runningChildrenWords(props.liveChildren)}</span>
-        ) : state === "interrupted" && !pendingCommand ? (
+        ) : state === "interrupted" && !pendingCommand && !props.quotaContinuation ? (
           <span>waiting</span>
         ) : null}
         {state === "completed" ? <span>Done</span> : null}
@@ -274,6 +275,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
           </Popover.Root>
         )}
         {props.questionCount}
+        {props.quotaContinuation}
         {warnings.length === 0 ? null : (
           <Popover.Root open={open === "warnings"} onOpenChange={changeList("warnings")}>
             <Popover.Trigger className="meridian-clickable-word meridian-composer-warning-count">
@@ -326,6 +328,7 @@ interface WorkingLineProps {
   readonly activity: string | undefined;
   readonly switchingTo?: string | undefined;
   readonly questionCount?: React.ReactNode;
+  readonly quotaContinuation?: React.ReactNode;
   readonly warnings?: readonly ProviderWarning[];
   readonly isThinking?: boolean;
   readonly liveChildren?: number;

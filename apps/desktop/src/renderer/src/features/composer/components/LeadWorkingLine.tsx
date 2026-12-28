@@ -1,6 +1,14 @@
+import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
+import { useDeadlineWake } from "#renderer/hooks/useDeadlineWake.js";
 import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useContext, useMemo, useSyncExternalStore } from "react";
+import type { QuotaContinuation } from "@ai-sidekicks/contracts/session/inspector";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { parseInstant } from "#renderer/lib/instant.js";
+import { formatDateTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { useRunControlFeedback } from "../run/controls/hooks/useRunControlFeedback.js";
@@ -13,6 +21,11 @@ import { knownRefusalCause, refusedActWords } from "#renderer/lib/code-words.js"
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
+import { sessionContextFeed } from "#renderer/services/daemon/session/context-reading.js";
+import { cancelQueueItem } from "#renderer/services/daemon/session/turn-input.js";
+import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
+import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
+import { useSharedFeedState } from "#renderer/store/hooks/useSharedFeedState.js";
 import { StreamedText } from "#renderer/store/session/apply/streamed-rows.js";
 import { listedSessionName } from "#renderer/store/session/directory/display-title.js";
 import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
@@ -38,6 +51,8 @@ import { useMainProcessState } from "#renderer/store/window/hooks/useMainProcess
 import { serviceBootStageOf } from "#renderer/store/window/main-process-state.js";
 import { WorkingLine } from "./WorkingLine.js";
 
+const CONTINUATION_WAIT = "Usage limit reached · Waiting to continue";
+
 /** Show what the lead is doing and share the palette’s dispatcher with the inline controls. */
 export function LeadWorkingLine(
   props: ComposerProps & {
@@ -61,6 +76,16 @@ export function LeadWorkingLine(
     sessionContext.subscribe,
     sessionContext.readNewest,
   )?.isCompacting;
+  const sessionId = readSessionId(sessionStore.sessionId);
+  const pending = useSharedFeedState(
+    sessionId === undefined ? undefined : sessionContextFeed(bridge, sessionStore, sessionId),
+    undefined,
+    (state) => state?.quotaContinuation,
+  );
+  useAnnounceWhenChanged(pending ? CONTINUATION_WAIT : pending, "polite", {
+    attempt: pending?.queueItemId,
+    isReadSettlement: true,
+  });
   const canInterruptEverything = shown?.state === "interrupted" && liveChildren > 0;
   const { failure, beginFeedback } = useRunControlFeedback(
     sessionStore,
@@ -167,6 +192,7 @@ export function LeadWorkingLine(
     stage === "answered" &&
     (remote === undefined || remote.state === "connected") &&
     question === undefined &&
+    !pending &&
     warnings.length === 0 &&
     providerSwitch === undefined &&
     activity === undefined &&
@@ -183,6 +209,11 @@ export function LeadWorkingLine(
         connectionStage={stage}
         remote={remote}
         questionCount={question === undefined ? undefined : <QuestionCount />}
+        quotaContinuation={
+          pending && (
+            <PendingContinuation key={pending.queueItemId} bridge={bridge} continuation={pending} />
+          )
+        }
         warnings={warnings}
         key={shown?.runId ?? sessionStore.sessionId}
         bridge={bridge}
@@ -266,6 +297,53 @@ export function DetachedInterrupt({
 }: Pick<ComposerProps, "bridge" | "sessionStore">): React.JSX.Element {
   const everything = useInterruptEverything(bridge, sessionStore);
   return <InterruptNotice bridge={bridge} sessionStore={sessionStore} everything={everything} />;
+}
+
+/** The service owns the wait and clears it on cancellation, intervention or delivery. */
+function PendingContinuation({
+  bridge,
+  continuation,
+}: Pick<ComposerProps, "bridge"> & {
+  readonly continuation: QuotaContinuation;
+}): React.JSX.Element {
+  const cancel = useRowEdit();
+  const locale = useClockLocale();
+  const { resetsAt } = continuation;
+  const reset = resetsAt && parseInstant(resetsAt);
+  const deadline = reset && reset.kind === "instant" ? reset.epochMilliseconds : undefined;
+  const now = useDeadlineWake(useClock(), deadline === undefined ? [] : [deadline]);
+  return (
+    <>
+      <span>{CONTINUATION_WAIT}</span>
+      {resetsAt && deadline !== undefined && deadline > now && (
+        <span>
+          Reset expected{" "}
+          <WireFigure
+            value={formatDateTime(resetsAt, locale)}
+            hoverLabel={formatZonedDateTime(resetsAt, locale)}
+          />
+        </span>
+      )}
+      <button
+        type="button"
+        className="meridian-clickable-word"
+        disabled={cancel.pending}
+        onClick={() =>
+          cancel.submit(() => cancelQueueItem(bridge, { queueItemId: continuation.queueItemId }))
+        }
+      >
+        {cancel.pending ? "Canceling…" : "Cancel"}
+      </button>
+      {cancel.refusal && (
+        <AnnouncedLine
+          element="span"
+          className="meridian-composer-control-failure"
+          politeness="assertive"
+          words={refusedActWords("cancel automatic continuation", cancel.refusal)}
+        />
+      )}
+    </>
+  );
 }
 
 function InterruptNotice({

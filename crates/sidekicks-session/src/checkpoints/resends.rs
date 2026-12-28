@@ -405,6 +405,7 @@ pub fn returned_draft(
             followup: None,
             bridge_task: None,
             agent_message: None,
+            quota: None,
             content: resend.content.clone(),
             attachments: resend.attachments.clone(),
             skill_picks: resend.skills.clone(),

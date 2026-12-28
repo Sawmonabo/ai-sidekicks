@@ -14,12 +14,11 @@
 use std::error::Error;
 use std::sync::{Arc, Weak};
 
-use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{
     AgentQueueItemCreateRequest, AgentQueueItemCreateResponse, PlanMessage, QueueItemId,
-    QueueItemState, SessionMention,
+    SessionMention,
 };
 use sidekicks_contracts::session::controls::methods::SessionCodeReviewStartRequest;
 use sidekicks_contracts::session::id::SessionId;
@@ -95,13 +94,14 @@ mod interrupt;
 mod lead_hold;
 mod limits;
 mod list;
+pub mod quota;
 pub(crate) mod receipts;
 mod reorder;
 pub mod undo;
 pub mod withdrawal;
 
 /// The statements the run queue's reads prepare that no other reading service's set holds: a queue
-/// item by id, by id within one public queue, by a send's idempotency key and by the plan it
+/// item by id, the two failed-turn guards, by id in a queue, by a send key and by the plan it
 /// carries out, a session's live and current lead runs and waiting targets, its latest helper run,
 /// a run's public messages and its bridge task, the sessions with a message waiting for a run
 /// that ended or has not started, a session's interrupts whose release
@@ -116,7 +116,7 @@ pub mod withdrawal;
 /// turn, whether a newer lead run took a run's turn) are in the idle sleep's, the run engine's,
 /// the run pause's, the binding store's, the snapshot list's, the session service's, the provider
 /// sessions' and the restart settle's sets.
-pub const RUN_QUEUE_STATEMENT_CAPACITY: usize = 23;
+pub const RUN_QUEUE_STATEMENT_CAPACITY: usize = 25;
 
 /// What the run queue reads, writes and calls.
 pub struct RunQueueDeps {
@@ -477,6 +477,7 @@ impl RunQueue {
         if let Some(saved) = key.read(&self.pool, session_id).await? {
             return Ok(created_response_of(saved));
         }
+        self.admission.quota.forget(session_id, None);
         self.check_mentions(&request.mentions).await?;
         sidekicks_session::questions::check_queued_answer::<QueueError>(&self.pool, &request)
             .await?;
@@ -525,6 +526,7 @@ impl RunQueue {
                     followup: None,
                     bridge_task: None,
                     agent_message: None,
+                    quota: None,
                     content,
                     mentions: request.mentions,
                     file_mentions: request.file_mentions,
@@ -763,6 +765,11 @@ impl RunQueue {
                 }
             }
         }
+        for &session in &waiting {
+            if let Err(error) = self.withdraw_quota_openings(session).await {
+                failures.push((session, error));
+            }
+        }
         let reconciles: Vec<_> = waiting
             .into_iter()
             .filter(|session_id| !failures.iter().any(|(failed, _)| failed == session_id))
@@ -785,6 +792,7 @@ impl RunQueue {
     /// drain, a drain may start a run, a run's end a release and either a hand.
     pub async fn stop(&self) {
         self.continues.close();
+        self.admission.quota.close();
         self.lifecycle.close();
         self.admission.close();
         self.releases.close();
@@ -806,23 +814,6 @@ impl RunQueue {
                 return;
             }
         }
-    }
-
-    async fn read_queue(
-        &self,
-        session_id: SessionId,
-        child_handle: Option<ChildHandle>,
-        state: Option<QueueItemState>,
-    ) -> Result<Vec<QueueItemRecord>, QueueError> {
-        self.pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>(QueueItemReader::new(reader).list(
-                    &session_id,
-                    child_handle.as_ref(),
-                    state,
-                )?)
-            })
-            .await
     }
 }
 

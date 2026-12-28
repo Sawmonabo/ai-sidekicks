@@ -20,7 +20,7 @@ use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, PlanMessage, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::callback_tool::BridgeGrant;
@@ -39,7 +39,7 @@ use sidekicks_provider::hand_over::brief::frame::ComposedBrief;
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_session::console_state::read_session_max_steps_per_turn;
 use sidekicks_session::queue_store::plan_message::PlanPrompt;
-use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord, QueueMessageBody};
+use sidekicks_session::queue_store::{QueueItemOutcome, QueueItemRecord};
 use sidekicks_session::run::agent::{LeadOpening, RunAgentReader, SessionLead};
 use sidekicks_session::run::read::read_turn_taken_through;
 use sidekicks_session::run::start_request::RunTurnStart;
@@ -60,6 +60,7 @@ use crate::provider_session::hand_over::RecoveryHandOver;
 use crate::read;
 
 mod hand_over;
+mod input;
 
 /// The message each run being started or continued opens with, until the start writes its
 /// outcome, and beside them the item an undo's release reserved as a run's opening, which the run's
@@ -82,6 +83,7 @@ struct OpeningsTable {
 /// Compactions finish before a turn opens.
 #[derive(Clone)]
 pub(super) struct DriverOpening {
+    quota: bool,
     grant: Option<Box<BridgeGrant>>,
     id: QueueItemId,
     origin: OutboundTextOrigin,
@@ -215,6 +217,23 @@ impl Drop for PendingReservation<'_> {
 }
 
 impl QueueAdmission {
+    /// Record an accepted opening that did not settle alongside the running event.
+    pub(super) async fn record_admitted(
+        &self,
+        item: &QueueItemRecord,
+        run_id: RunId,
+    ) -> Result<(), QueueError> {
+        self.deps
+            .recorder
+            .record_outcome(
+                item,
+                QueueItemOutcome::Admitted { run_id },
+                &WireInstant::now(),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Guards the reservation of `run_id` for its start or continue, taken first thing, so an exit
     /// before the read of its opening, an error among them, leaves no reservation behind.
     pub(super) fn pending_reservation(&self, run_id: RunId) -> PendingReservation<'_> {
@@ -498,6 +517,7 @@ impl QueueAdmission {
     ) -> Result<OpeningAnswer, QueueError> {
         let DriverOpening {
             id: opening_id,
+            quota,
             grant,
             origin: opening_origin,
             item,
@@ -505,6 +525,9 @@ impl QueueAdmission {
             ..
         } = opening;
         let turn_in_flight = || QueueError::from(DriverError::SessionTurnInFlight { session_id });
+        if quota && !matches!(binding, Some((_, None))) {
+            return Err(QueueError::Canceled);
+        }
         if binding.is_none() {
             let current = read::item::<QueueError>(&self.deps.pool, opening_id).await?;
             if current.and_then(|current| current.target_run_id) != Some(run_id) {
@@ -586,6 +609,17 @@ impl QueueAdmission {
                 .into());
             }
         }
+        if quota {
+            self.quota
+                .claim(
+                    &self.deps.pool,
+                    session_id,
+                    opening_id,
+                    &binding_id,
+                    &committed,
+                )
+                .await?;
+        }
         let params = StartRunParams {
             run_id,
             opening: RunOpening {
@@ -623,86 +657,11 @@ impl QueueAdmission {
             OpeningInput {
                 params,
                 grant,
-                is_seed: checked_seed.is_some(),
+                retry_if_absent: checked_seed.is_none() && !quota,
             },
             recovery,
         )
         .await
-    }
-}
-
-impl DriverOpening {
-    /// Give the prompt its own delivery identity, never the first waiting item's.
-    pub(super) fn for_initial_prompt(content: MessageText) -> Self {
-        Self {
-            item: OpeningItem::InitialPrompt(content),
-            ..Self::for_brief()
-        }
-    }
-
-    /// A brief sent alone has the daemon's own message id and no words from the person.
-    pub(super) fn for_brief() -> Self {
-        Self {
-            grant: None,
-            id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id"),
-            origin: OutboundTextOrigin::HumanText,
-            item: OpeningItem::Ready(RunOpeningItem::Message {
-                content: MessageText::new(String::new()).expect("an empty message has no NUL"),
-                attachments: Vec::new(),
-                skills: Vec::new(),
-            }),
-            output_speed_for_turn: None,
-            workspace_id: None,
-        }
-    }
-
-    /// `opening` as the driver is handed it; `None` for a compaction, which runs before any turn
-    /// opens.
-    pub(super) fn of(opening: &QueueItemRecord) -> Option<Self> {
-        let item = match &opening.body {
-            QueueItemBody::Message(message) => return Some(Self::of_message(opening.id, message)),
-            QueueItemBody::Review { target } => {
-                OpeningItem::Ready(RunOpeningItem::Review { target: *target })
-            }
-            QueueItemBody::Compaction {} => return None,
-            QueueItemBody::PlanMessage {
-                text: PlanPrompt::Build(words),
-                ..
-            } if !opening.body.is_hand_off_seed() => OpeningItem::Ready(RunOpeningItem::Message {
-                attachments: Vec::new(),
-                skills: Vec::new(),
-                content: words.clone().into(),
-            }),
-            QueueItemBody::PlanMessage {
-                plan_message, text, ..
-            } => OpeningItem::Seed(plan_message.clone(), text.clone()),
-        };
-        Some(Self {
-            id: opening.id,
-            grant: None,
-            origin: OutboundTextOrigin::HumanText,
-            item,
-            output_speed_for_turn: None,
-            workspace_id: None,
-        })
-    }
-
-    /// The person's message `message`, the item `id`, as the driver is handed it: its words with
-    /// its files and skill picks, and the turn's own output speed and repository, which ride a
-    /// message only.
-    pub(super) fn of_message(id: QueueItemId, message: &QueueMessageBody) -> Self {
-        Self {
-            id,
-            origin: message.provider_origin(),
-            grant: message.bridge_grant().cloned().map(Box::new),
-            item: OpeningItem::Ready(RunOpeningItem::Message {
-                attachments: message.attachment_ids(),
-                skills: message.skill_picks.clone().unwrap_or_default(),
-                content: message.provider_words(),
-            }),
-            output_speed_for_turn: message.output_speed_for_turn.clone(),
-            workspace_id: message.workspace_id,
-        }
     }
 }
 

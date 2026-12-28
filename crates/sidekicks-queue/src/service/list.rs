@@ -3,12 +3,13 @@
 
 use std::sync::Arc;
 
+use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::failure_cause::RunFailureCause;
-use sidekicks_contracts::run::queue::AgentQueueItemCreateRequest;
 use sidekicks_contracts::run::queue::summary::{
     AgentQueueItemListRequest, AgentQueueItemListResponse, LeadTurnRetry,
 };
+use sidekicks_contracts::run::queue::{AgentQueueItemCreateRequest, QueueItemState};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::not_found::session::session_not_found;
@@ -35,6 +36,24 @@ struct TurnInput {
 }
 
 impl RunQueue {
+    /// Read the editable queue in delivery order.
+    pub(super) async fn read_queue(
+        &self,
+        session_id: SessionId,
+        child_handle: Option<ChildHandle>,
+        state: Option<QueueItemState>,
+    ) -> Result<Vec<QueueItemRecord>, QueueError> {
+        self.pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, QueueError>(QueueItemReader::new(reader).list(
+                    &session_id,
+                    child_handle.as_ref(),
+                    state,
+                )?)
+            })
+            .await
+    }
+
     /// Read each message's files together. A missing session answers `session.notFound`. An
     /// expired turn or incompatible queue filters select no messages.
     pub async fn list(

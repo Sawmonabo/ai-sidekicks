@@ -77,6 +77,7 @@ pub(crate) mod error;
 pub(crate) mod mcp;
 mod plan_hand_off;
 mod preview;
+mod quota;
 mod recovery;
 mod runs;
 mod services;
@@ -97,6 +98,7 @@ pub(crate) async fn register_method_inputs(
     let (browser, ports) = preview::register(builder, page_host, &start).await?;
     let launch_workflows = prepare_workflows(&start, browser.clone());
     let cloud = cloud::CloudStart::new(&start)?;
+    let follow_quota = quota::listener(&start);
     let attention::Notifications {
         presence,
         attention,
@@ -149,8 +151,7 @@ pub(crate) async fn register_method_inputs(
     } = start;
     let data_folder = storage.path();
     let resource_copy_spawner = spawner.clone();
-    let reads = Arc::clone(&database.pool);
-    let writer = Arc::clone(&database.writer);
+    let (reads, writer) = (Arc::clone(&database.pool), Arc::clone(&database.writer));
     let review = register_git_diff(
         builder,
         git.clone(),
@@ -380,7 +381,7 @@ pub(crate) async fn register_method_inputs(
         .restore_starts()
         .await
         .map_err(MethodInputsError::WorkflowEngine)?;
-    let accounts = build_provider_account_plane(ProviderAccountPlaneStart {
+    let mut accounts = build_provider_account_plane(ProviderAccountPlaneStart {
         is_isolated,
         project_changes: repo.mounts.attach_notice().subscribe(),
         reads: Arc::clone(&reads),
@@ -406,6 +407,7 @@ pub(crate) async fn register_method_inputs(
             .expect("the clock reads after year 0000"),
     })
     .await;
+    follow_quota(&mut accounts, &session.queue);
     let limits = budget::register(builder, database, &configuration, &session)?;
     let switches = agent_switches::register_switches(
         database,
@@ -658,10 +660,7 @@ pub(crate) async fn register_method_inputs(
         undo: Arc::clone(&session.undo),
         files: Arc::clone(&files),
     };
-    let groups = Arc::new(SessionGroupService::new(
-        Arc::clone(&database.writer),
-        list_feed,
-    ));
+    let groups = Arc::new(SessionGroupService::new(database.writer.clone(), list_feed));
     let forks = Arc::new(SessionForks {
         attachments: artifacts.payloads.clone(),
         related_ranking: Arc::clone(&session.related_ranking),

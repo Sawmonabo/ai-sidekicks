@@ -8,15 +8,14 @@ use sidekicks_contracts::agent::definition::binding::{AgentProviderBinding, Prov
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{MessageText, QueueItemId, QueueItemState, QueuedAgentPick};
+use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState, QueuedAgentPick};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::callback_tool::BridgeGrant;
 use sidekicks_provider::driver::native_helpers::PackAgent;
-use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::stored_column::text_column;
 
-use super::{QUEUE_ORDER, QueueItemReader, QueueMessageBody};
+use super::{QUEUE_ORDER, QueueItemReader};
 use crate::run::read::read_run_provider;
 
 // Only the first input to this root run can select a destination. Its child's
@@ -105,41 +104,6 @@ impl AgentMessageRoute {
         self.sender_run_id == other.sender_run_id
             && self.sender == other.sender
             && self.recipient == other.recipient
-    }
-}
-
-impl QueueMessageBody {
-    /// A new run stores the grant with its task. A steer carries it on the route.
-    pub fn bridge_grant(&self) -> Option<&BridgeGrant> {
-        self.bridge_task
-            .as_ref()
-            .and_then(|task| task.grant.as_deref())
-            .or_else(|| self.agent_message.as_ref()?.grant.as_deref())
-    }
-
-    /// An agent's words arrive in a daemon-composed envelope, never a person's input.
-    pub fn provider_origin(&self) -> OutboundTextOrigin {
-        if self.agent_message.is_some() {
-            OutboundTextOrigin::SystemNarration
-        } else {
-            OutboundTextOrigin::HumanText
-        }
-    }
-
-    /// The words the provider takes, including a follow-up's routing instruction.
-    pub fn provider_words(&self) -> MessageText {
-        if let Some(route) = &self.agent_message {
-            return MessageText::new(format!(
-                "Message from an agent (agent_message recipient for replies: {}).\n\n{}",
-                route.sender.as_str(),
-                self.content.as_str(),
-            ))
-            .expect("a daemon handle and message are NUL-free");
-        }
-        self.followup
-            .as_ref()
-            .map_or(&self.content, |followup| &followup.instruction)
-            .clone()
     }
 }
 

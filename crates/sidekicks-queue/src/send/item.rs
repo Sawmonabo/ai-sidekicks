@@ -1,5 +1,6 @@
 //! Admission inputs and the durable row for one item of the lead's queue.
 
+use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSummary;
 use sidekicks_contracts::orchestration::OrchestrationRunConfig;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
@@ -9,12 +10,14 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_session::create::hand_off::read_hand_off_by_session;
 use sidekicks_session::queue_store::plan_message::require_seed_destination;
+use sidekicks_session::queue_store::summary::read_attachment_summaries;
 use sidekicks_session::queue_store::{NewQueueItem, QueueItemBody, QueueMessageBody};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::{QueueSendItem, QueueSendMessage, QueueSends};
 use crate::admission::start::WorkTarget;
 use crate::error::QueueError;
+use crate::recorder::QueueRecordError;
 
 /// The destination selected before queue admission.
 pub(crate) enum SendDestination {
@@ -54,6 +57,25 @@ pub(super) fn message_extras(body: &QueueMessageBody) -> Vec<&'static str> {
 }
 
 impl QueueSends {
+    /// Resolve attachments once for the message being queued.
+    pub(super) async fn read_attachments(
+        &self,
+        session_id: SessionId,
+        item: &QueueSendItem,
+    ) -> Result<Vec<MessageAttachmentSummary>, QueueRecordError> {
+        let QueueSendItem::Message { message, .. } = item else {
+            return Ok(Vec::new());
+        };
+        let summaries = read_attachment_summaries(
+            self.deps.attachments.as_ref(),
+            &session_id,
+            &message.body.attachment_ids(),
+        )
+        .await
+        .map_err(|error| QueueRecordError::Attachments(Box::new(error)))?;
+        Ok(summaries.into_iter().map(|(_, file)| file).collect())
+    }
+
     /// Recheck the prepared route at the write, keeping the limits selected before the wait.
     pub(super) async fn admitted_with<'item>(
         &self,

@@ -14,6 +14,7 @@ import type { RunQueueStreamFrame } from "@ai-sidekicks/contracts/run/queue";
 
 import { RUN_QUEUE_EVENT_STREAM } from "#shared/daemon/streams.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
+import { cancelQueueItem } from "#renderer/services/daemon/session/turn-input.js";
 import { subscribeDaemon } from "#renderer/services/daemon/streams.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -144,9 +145,7 @@ export function queueCallsThroughDaemon(
       return () => release();
     },
     cancel: async (request) => {
-      unwrapDaemonReply(
-        await callDaemon(bridge, "agent.queueItem.cancel", { ...request, ...queue }),
-      );
+      unwrapDaemonReply(await cancelQueueItem(bridge, { ...request, ...queue }));
     },
     retry: async (request) =>
       childHandle === undefined

@@ -194,15 +194,15 @@ pub(crate) struct OpeningInput {
     pub(crate) params: StartRunParams,
     /// A scoped send must still reach the recipient approved at enqueue.
     pub(crate) grant: Option<Box<BridgeGrant>>,
-    /// A seed requires a fresh destination check before another attempt.
-    pub(crate) is_seed: bool,
+    /// A seed needs a fresh destination check. Automatic continuation is one-shot.
+    pub(crate) retry_if_absent: bool,
 }
 
 // Each gateway owns one run start, including the files and skills on the original message.
 struct OpeningGateway {
     delivery: QueueDelivery,
     grant: Option<Box<BridgeGrant>>,
-    is_seed: bool,
+    retry_if_absent: bool,
     driver: Arc<dyn ProviderDriver>,
     sessions: Arc<ProviderSessions>,
     // Keep the exact attempt until the provider confirms whether it landed.
@@ -338,7 +338,7 @@ impl BriefTargetGateway for OpeningGateway {
                 Ok(()) => BriefSendOutcome::Sent,
                 Err(error @ DriverError::Unanswered(_)) => BriefSendOutcome::Uncertain {
                     cause: Arc::new(error),
-                    retry_if_absent: !self.is_seed,
+                    retry_if_absent: self.retry_if_absent,
                 },
                 Err(error) => {
                     if let Some(request) = &self.recovery
@@ -391,14 +391,14 @@ pub(crate) async fn send_opening(
     let OpeningInput {
         params,
         grant,
-        is_seed,
+        retry_if_absent,
     } = input;
     let Some(brief) = brief else {
         let message = matches!(params.opening.item, RunOpeningItem::Message { .. });
         let gateway = OpeningGateway {
             delivery,
             grant,
-            is_seed,
+            retry_if_absent,
             driver,
             sessions,
             params: Mutex::new(params),
@@ -411,7 +411,7 @@ pub(crate) async fn send_opening(
                 Err(error @ DriverError::Unanswered(_)) if message => {
                     match gateway.received().await {
                         Ok(true) => return Ok(OpeningAnswer::ReceiptOnly(error)),
-                        Ok(false) if !is_seed && attempt == 0 => continue,
+                        Ok(false) if retry_if_absent && attempt == 0 => continue,
                         Ok(false) => {}
                         Err(lookup) => tracing::warn!(
                             error = &lookup as &(dyn Error + 'static),
@@ -437,7 +437,7 @@ pub(crate) async fn send_opening(
     let gateway = Arc::new(OpeningGateway {
         delivery,
         grant,
-        is_seed,
+        retry_if_absent,
         driver,
         sessions,
         params: Mutex::new(params),

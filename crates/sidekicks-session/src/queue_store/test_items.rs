@@ -19,6 +19,7 @@ pub fn words(text: &str) -> QueueMessageBody {
         followup: None,
         bridge_task: None,
         agent_message: None,
+        quota: None,
         content: MessageText::new(text.to_owned()).expect("a test message"),
         attachments: None,
         skill_picks: None,

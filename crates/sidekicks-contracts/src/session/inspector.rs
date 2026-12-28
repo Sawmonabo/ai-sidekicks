@@ -9,11 +9,14 @@ use crate::jsonrpc::page::{PAGE_MAX_BYTES, fits_one_page};
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
 use crate::provider::id::ProviderId;
+use crate::run::id::RunId;
+use crate::run::queue::QueueItemId;
 use crate::session::controls::methods::SessionAddressedRequest;
 use crate::session::id::SessionId;
 use crate::session::methods::SessionAddresses;
 use crate::tag::TagList;
 use crate::typescript::{Definition, TypeScriptModule};
+use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::number::{Percent, PositiveNumber};
 use crate::wire::text::{BoundedText, ComposedText, NulFreeText};
@@ -256,10 +259,38 @@ pub struct SessionContextReading {
 /// A usage file's name without its folder. Only the owning session receives it.
 pub type UsageFileName = BoundedText<1, { crate::free_form_string::FILE_PATH_MAX_LEN }>;
 
+/// A pending automatic Continue. Its id can cancel only this wait.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QuotaContinuation {
+    /// The interrupted chat run.
+    #[garde(skip)]
+    pub run_id: RunId,
+    /// Cancel through the ordinary lead queue.
+    #[garde(skip)]
+    pub queue_item_id: QueueItemId,
+    /// The exhausted window's reported reset, if known.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WireInstant")]
+    #[garde(dive)]
+    pub resets_at: Option<WireInstant>,
+}
+
 /// One complete replacement on the context stream. Each fact changes independently.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum SessionContextUpdate {
+    /// Replaces the pending wait on open, cancellation or delivery.
+    QuotaContinuation(
+        #[garde(dive)]
+        #[serde(deserialize_with = "crate::wire::nullable")]
+        #[schemars(with = "crate::wire::NullableSchema<QuotaContinuation>")]
+        Option<QuotaContinuation>,
+    ),
     /// Read the cost receipt on open and after committed voice charges or durations.
     CostChanged(#[garde(skip)] True),
     /// The provider's latest context reading.
@@ -769,6 +800,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionContextBreakdown>(),
         Definition::read::<SessionContextUsage>(),
         Definition::read::<SessionContextReading>(),
+        Definition::read::<QuotaContinuation>(),
         Definition::read::<SessionContextUpdate>(),
         Definition::read::<SessionMemoryEntryKind>(),
         Definition::read::<SessionMemoryEntry>(),

@@ -80,7 +80,7 @@ pub(crate) enum SendRoute {
     /// A run the send starts, queued in the same write.
     NewRun {
         /// The failure that still owns this retry as the new run is committed.
-        retry_turn: Option<LeadTurnRetry>,
+        retry_turn: Option<(LeadTurnRetry, Vec<WriteStatement>)>,
         /// The run's creation record.
         queued: AgentRunQueuedPayload,
     },
@@ -280,13 +280,14 @@ impl QueueRecorder {
         let edit_replaces = match route {
             SendRoute::NewRun { queued, retry_turn } => {
                 is_child = queued.parent_run_id().is_some();
-                if let Some(turn) = retry_turn {
+                if let Some((turn, guards)) = retry_turn {
                     statements.push(
                         sidekicks_session::queue_store::current_failed_lead_statement(
                             &item.session_id,
                             turn,
                         ),
                     );
+                    statements.extend(guards);
                 } else if !is_child {
                     statements.push(no_live_lead_run_statement(&item.session_id));
                 }

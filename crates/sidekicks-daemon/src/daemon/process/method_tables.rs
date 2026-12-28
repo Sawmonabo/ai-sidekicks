@@ -426,6 +426,7 @@ pub(crate) fn register_method_tables(
         services.inbox_addresses,
         Arc::clone(&services.tags),
         services.receipts,
+        Arc::clone(&services.runs.queue.queue),
     )?;
     register_session_restart(
         builder,

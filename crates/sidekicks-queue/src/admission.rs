@@ -173,6 +173,8 @@ impl AdmissionState {
 /// Starts the runs sends queue and holds each one's place at the memory gate until it ends. A
 /// start's failure is written to the run and its messages, and to the service log.
 pub struct QueueAdmission {
+    /// Live authorizations for app-authored quota continuations.
+    pub(crate) quota: crate::service::quota::QuotaWaits,
     deps: QueueAdmissionDeps,
     switches: PortRegistration<Arc<dyn AgentSwitchBoundary>>,
     spend: PortRegistration<Arc<dyn spend_hold::SpendHold>>,
@@ -194,6 +196,7 @@ impl QueueAdmission {
     pub(crate) fn new(deps: QueueAdmissionDeps) -> Self {
         Self {
             deps,
+            quota: Default::default(),
             switches: PortRegistration::new("agent switches"),
             spend: PortRegistration::new("session spend"),
             state: Mutex::new(AdmissionState::default()),
@@ -576,6 +579,23 @@ impl QueueAdmission {
                         pending = self.pending_reservation(run_id);
                     }
                     Some(opening) => {
+                        if opening.body.is_quota_continuation()
+                            && (binding.hand_over.is_some()
+                                || !self.quota.pending(session_id, opening.id))
+                        {
+                            self.deps.openings.remove(run_id);
+                            self.deps
+                                .recorder
+                                .record_outcome(
+                                    &opening,
+                                    QueueItemOutcome::Canceled,
+                                    &WireInstant::now(),
+                                )
+                                .await?;
+                            has_ended_item = true;
+                            pending = self.pending_reservation(run_id);
+                            continue;
+                        }
                         if binding.hand_over.is_none()
                             && !self
                                 .accepts_opening(run_id, &opening, driver.as_ref(), start_failed)
@@ -794,22 +814,6 @@ impl QueueAdmission {
         for item in self.read_waiting(run_id).await? {
             self.record_not_delivered(&item, reason.clone()).await?;
         }
-        Ok(())
-    }
-
-    async fn record_admitted(
-        &self,
-        item: &QueueItemRecord,
-        run_id: RunId,
-    ) -> Result<(), QueueError> {
-        self.deps
-            .recorder
-            .record_outcome(
-                item,
-                QueueItemOutcome::Admitted { run_id },
-                &WireInstant::now(),
-            )
-            .await?;
         Ok(())
     }
 

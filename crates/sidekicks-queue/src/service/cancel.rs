@@ -37,6 +37,16 @@ impl RunQueue {
         request: AgentQueueItemCancelRequest,
     ) -> Result<AgentQueueItemCancelResponse, QueueError> {
         let item_id = request.queue_item_id;
+        let canceled = AgentQueueItemCancelResponse {
+            queue_item_id: item_id,
+            state: AgentQueueItemCanceledState::Value,
+        };
+        if request.child_handle.is_none()
+            && !request.return_to_draft
+            && self.admission.quota.cancel(item_id)
+        {
+            return Ok(canceled);
+        }
         let found = self
             .pool
             .read(ReadLength::Short, move |reader| {
@@ -60,10 +70,6 @@ impl RunQueue {
             )
             .into());
         }
-        let canceled = AgentQueueItemCancelResponse {
-            queue_item_id: item_id,
-            state: AgentQueueItemCanceledState::Value,
-        };
         match item.state {
             RecordedQueueItemState::Queued if request.return_to_draft => {
                 return Err(queue_item_not_found(item_id).into());
