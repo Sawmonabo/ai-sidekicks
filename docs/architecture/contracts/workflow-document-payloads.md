@@ -325,10 +325,9 @@ interface WorkflowStep {
   // are changeable for that one use and the record is what a step panel reads to say what actually
   // ran.
   resolvedConfiguration?: AgentResolvedConfiguration;
-  // Present only on an agent step whose account cannot run its run's level: the level it ran at
-  // in its place, carried on its `workflow.step.started` — `ask` for a `reviewed` run whose step's
-  // model reports `supportsAutoMode` false on that account, its row reading
-  // `Reviewed isn't available on this Claude Code account`.
+  // When an agent step starts at a different level from the workflow, `workflow.step.started`
+  // records the level it used. A step that ran at `ask` in a `reviewed` workflow reads
+  // `This step used Ask.` The workflow keeps its saved choice.
   permissionLevel?: PermissionLevel;
 }
 

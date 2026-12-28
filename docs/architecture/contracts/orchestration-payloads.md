@@ -476,10 +476,11 @@ type AgentBindingSwitchAccountState =
   | "notRegistered";
 
 // The binding members a switch moves, as a partial record: an omitted key is a member this switch
-// does not move. It holds no account: the account moves on the provider surface
-// (`provider.account.current.update`, provider-account-payloads.md §Plan-023), between the
-// session's turns, and writes no pending switch: a move asked while a turn runs waits in the
-// driver. One shape serves three surfaces — the wire acknowledgment
+// does not move. Only a failed account move names the attempted account here. The
+// provider surface (`provider.account.current.update`, provider-account-payloads.md §Plan-023)
+// moves unpinned sessions between Claude Code turns or between Codex model requests once
+// outstanding answers on that service finish. This writes no pending switch.
+// For agent selections one shape serves three surfaces — the wire acknowledgment
 // above, the durable `agents.pending_switch` slot, and `agent.subscribe`'s `pendingSwitch` member —
 // so a client, a projector, and a restarted daemon all read the same record of the same intent.
 // An omitted key is a member not moving. The one reset is `largerWindow: null`, the move back to
@@ -491,6 +492,7 @@ type AgentBindingSwitchAccountState =
 // a member likely to be pending across a restart, and a member a caller can request but the durable
 // slot cannot hold would be acknowledged and then silently dropped.
 interface AgentBindingSwitchTarget {
+  providerAccountId?: ProviderAccountId; // attempted account on a failed account move
   providerName?: string;
   modelId?: string;
   // A number moves to that larger window in tokens, `null` back to the model's default window; a
@@ -507,12 +509,12 @@ type AgentProviderAxis = "providerName" | "modelId" | "largerWindow" | "outputSp
 
 // The settlement of a switch, carried by the `agent.providerBinding.changed` payload below.
 interface AgentBindingSwitchOutcome {
-  switchId: string; // correlates with the pending acknowledgment above
+  switchId: string; // identifies the selection or this session's individual account move
   // WHICH MECHANISM CARRIED THE CONVERSATION. Two different acts, not degrees of one.
   // "inPlace" = the SAME provider carried the conversation on with nothing lost — a per-turn
   // override or a run-bound setting the running process takes without a restart, or an account
-  // moved between turns, which on Claude Code starts the process again and resumes the
-  // conversation by its id: nothing was reconstituted.
+  // moved between Claude Code turns or Codex model requests. Claude Code restarts
+  // the process and resumes the conversation by id.
   // "brief" = a DIFFERENT provider was started from a hand-over brief: the old provider's own
   // summary taken on a throwaway copy of the session, then the current diffs and branch read from
   // disk, then every earlier step as a one-line note, then the last exchanges verbatim, then a
@@ -557,28 +559,30 @@ type DeclaredLossKind =
 // over.
 interface AgentProviderBindingChangedPayload extends AgentBindingSwitchOutcome {
   sessionId: SessionId;
+  source: "selection" | "currentAccount" | "modelReroute";
   // A copied lead switch keeps its original history and brief. The fork uses its own
   // starting binding until its lead makes a new switch.
   inheritedFromParent?: true;
   agentId: AgentId;
-  actor: string; // the admitting device recorded on the pending switch
+  actor: string; // device that requested the switch or this machine for an automatic move
   from: AgentProviderBinding; // the binding the agent left, its account included
   to: AgentProviderBinding; // the binding it is on now; `providerAccountId` null where it follows the provider's current account
   // The account the run actually landed on, separate from `to.providerAccountId`, so an agent that
   // follows the current account is never silently pinned to the account it happened to land on.
   landedProviderAccountId: ProviderAccountId;
+  previousLandedProviderAccountId?: ProviderAccountId; // prior payer when known on an account move
   // A new Try it can refresh the idle lead in place. The same commit records the
   // request key. A later replay reads these settings without rereading the definition.
   scratchLead?: { name: string; resolvedConfiguration: AgentResolvedConfiguration };
 }
 
-// agent.providerBinding.changeFailed — a switch accepted as pending could not be applied, and the
-// agent stays on the binding it had: the previous provider and account stay active, no success row is
-// drawn, and the transcript gains one system message naming the attempted switch and the reason, with
-// `Sign in again` only where `accountState` is `reauthRequired`. Emitted on BOTH arms whenever an
-// accepted switch fails at application: the pending slot is cleared by a terminal and never by a
-// reply, so the immediate arm additionally settles its held-open request as the `failed` disposition.
+// agent.providerBinding.changeFailed — show one system message naming the attempted switch and
+// reason with `Sign in again` only where `accountState` is `reauthRequired`. Failure to apply
+// a pending selection leaves the original binding active and clears that pending slot. An
+// immediate selection also settles its held-open request with the `failed` disposition.
 // Exactly one of the binding events terminates every pending switch that is not superseded.
+// A current-account move has no pending slot. A refusal on the first request after a landing
+// appends a failure with the same session, agent and switchId. Show only the failure notice.
 interface AgentProviderBindingChangeFailedPayload {
   sessionId: SessionId;
   agentId: AgentId;

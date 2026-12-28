@@ -466,8 +466,9 @@ interface CreateSessionParams {
   // OPAQUE TO THE DRIVER — never parsed, and never used by the driver to read credential material
   // itself: the driver hands it back to the daemon, the Claude Code driver to receive the account's
   // spawn environment with its credential store pinned in (and the ambient names a bound leg must
-  // not read denied), the Codex driver to receive the account's Codex home, whose app-server
-  // service runs the session. That pinning is an obligation on the spawn path — Plan-023's
+  // not read denied), the Codex driver to use the conversation's service in its execution
+  // environment. A pinned session uses the account home. A session following the default
+  // uses the switching home and the confirmed login there. This is Plan-023's
   // fail-closed binding, consumed per CP-003-7 — not a property this member carries. RESOLVED BY
   // THE DAEMON AND NEVER SUPPLIED BY A CLIENT: the daemon resolves exactly one account and stamps
   // it here — the account pinned by the run's saved agent definition or workflow step where one
@@ -475,9 +476,8 @@ interface CreateSessionParams {
   // surface when the run starts (provider-account-payloads.md §Plan-023 — Provider Accounts And
   // Credential Homes). No wire request carries an account per session or per run, so there is no
   // override to authorize and no client-supplied value to reconcile against the resolution.
-  // Spawn-bound because a run's paying account is bound for the run's LIFETIME —
-  // `ResumeSessionParams` re-realizes it below from the durable record rather than re-resolving
-  // whichever account is current at the resume.
+  // Each model request retains its payer. A switch can move a running conversation, and
+  // `ResumeSessionParams` uses the payer recorded on its binding after any such move.
   // A provider with no account to resolve refuses the run before spawn
   // (`provider.account.notRegistered`).
   providerAccountId: string;
@@ -540,17 +540,12 @@ interface ResumeSessionParams {
   // the Claude leg re-binds per session at spawn (--json-schema); the Codex leg realizes per turn
   // via StartRunParams.outputSchema
   outputSchema?: Record<string, unknown>;
-  // A reconstructed data leg (T3.45) — the one whose silent shedding is a BILLING fault rather than
-  // a capability one: a resume that re-resolved "whichever account is current now" would move a
-  // live run's spend onto an account it was never admitted against, mid-run, with the receipt's
-  // per-paying-account key still claiming the original. Moving the current account moves a live
-  // SESSION between its turns, each turn's cost staying on the account the turn ran on —
-  // never by re-resolving this stamp at a resume. The session's own total keeps counting across
-  // that move: the requests before it stay under the account they ran on, the requests after it
-  // under the new one, and the receipt carries both as account rows summing to one total. Read back
-  // from the durable `runtime_bindings.spawn_config` record written at the original spawn — never
-  // re-resolved, and never re-supplied: no wire request carries an account, and recovery holds none
-  // to take one from. Same opacity rule as on `CreateSessionParams` above.
+  // Read the payer from the conversation's durable `runtime_bindings.spawn_config` (T3.45).
+  // Resume never chooses a fresh default. Claude Code switches between turns. Codex switches
+  // between model requests once outstanding answers on the service finish. During tool work
+  // the request after the tool returns can use the new account within the same turn.
+  // Each request bills the account that started it even if usage arrives later. The receipt
+  // groups both accounts under one session total. Same opacity as `CreateSessionParams`.
   providerAccountId: string;
   // A reconstructed data leg: a resume that dropped the session's own step bound would relaunch the
   // Claude leg without its `--max-turns` backstop while the session record still holds the number

@@ -198,7 +198,8 @@ pub struct ProviderAccountCurrentUpdateRequest {
     pub account_id: ProviderAccountId,
 }
 
-/// One running session the switch is moving between its turns.
+/// A session following the new default between Claude Code turns or between Codex model
+/// requests once outstanding answers on its service finish.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderAccountMovingSession {
