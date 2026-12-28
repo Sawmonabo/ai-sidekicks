@@ -343,12 +343,12 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         }
         if !is_rebuilt && (current.is_none() || current != tree.registration) {
             // A checkout restored by hand stays personal, with no old tree id.
-            Box::pin(self.run_bracket(
+            self.run_bracket(
                 &workspace,
                 &mount,
                 BracketGate::Ungated,
                 RootMaterialization::MovedBoundRoot(fs_root, None),
-            ))
+            )
             .await?;
             return Ok(());
         }
@@ -363,12 +363,12 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             head_branch: tree.branch.clone(),
             base_branch,
         };
-        Box::pin(self.run_bracket(
+        self.run_bracket(
             &workspace,
             &mount,
             BracketGate::Ungated,
             RootMaterialization::RebuiltWorktree(rebuilt),
-        ))
+        )
         .await?;
         if let Err(error) = self
             .folder_watch

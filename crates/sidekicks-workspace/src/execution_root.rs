@@ -410,12 +410,12 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
     ) -> Result<PreparedExecutionRoot, ExecutionRootError> {
         let admitted = self.admit_move_held(hold, folder).await?;
         // The sweep records its own return to the checkout, with the removed tree's id.
-        Box::pin(self.run_bracket(
+        self.run_bracket(
             &admitted.workspace,
             &admitted.mount,
             BracketGate::Ungated,
             admitted.materialization,
-        ))
+        )
         .await
     }
 
@@ -464,12 +464,12 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         admitted: AdmittedMove<'_>,
         cancel_before_queue: Option<AppendCancellation>,
     ) -> Result<PreparedExecutionRoot, ExecutionRootError> {
-        Box::pin(self.run_bracket(
+        self.run_bracket(
             &admitted.workspace,
             &admitted.mount,
             BracketGate::Move(cancel_before_queue),
             admitted.materialization,
-        ))
+        )
         .await
     }
 
@@ -582,12 +582,12 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             .workspaces
             .require_attached_mount(workspace.repo_mount_id)
             .await?;
-        Box::pin(self.run_bracket(
+        self.run_bracket(
             &workspace,
             &mount,
             BracketGate::Gated(root.cancel),
             materialization,
-        ))
+        )
         .await
     }
 

@@ -314,8 +314,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
                 carried_stash: None,
             }),
             RootMaterialization::RebuiltWorktree(rebuilt) => {
-                self.materialize_rebuilt_tree(workspace, mount, rebuilt)
-                    .await
+                Box::pin(self.materialize_rebuilt_tree(workspace, mount, rebuilt)).await
             }
         }
     }
