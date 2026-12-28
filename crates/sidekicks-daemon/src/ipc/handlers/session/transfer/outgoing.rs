@@ -327,9 +327,11 @@ impl SessionTransfers {
             let Some(busy) = source.waiting else {
                 let Some(_admission) = admission else {
                     drop(hold);
+                    // A waiting writer would refuse a continuation that still needs
+                    // shared admission to finish work already accepted by the queue.
                     tokio::select! {
                         () = cancel.cancelled() => return Err(HandlerError::Canceled),
-                        free = SESSION_WRITES.write(session) => drop(free),
+                        () = SESSION_WRITES.wait_for_idle(&session) => {}
                     }
                     continue;
                 };

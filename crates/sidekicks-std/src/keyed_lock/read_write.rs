@@ -87,6 +87,15 @@ impl<Key: Eq + Hash + Clone> KeyedReadWriteLock<Key> {
         })
     }
 
+    /// Wait for the key's last holder or queued caller to leave without joining the queue.
+    /// Hold no lock on this key while waiting. A new caller can arrive before this returns,
+    /// so recheck the key before acting.
+    pub async fn wait_for_idle(&self, key: &Key) {
+        if let Some(idle) = self.locks.idle_notification(key) {
+            idle.await;
+        }
+    }
+
     /// How many handles on `key`'s lock its holders and its waiters keep, beside the map's own; 0
     /// when no one holds or waits on it.
     #[cfg(any(test, feature = "test-support"))]

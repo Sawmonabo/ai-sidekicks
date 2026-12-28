@@ -6,15 +6,25 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use tokio::sync::Notify;
+use tokio::sync::futures::OwnedNotified;
+
 use crate::mutex_lock::lock;
+
+#[derive(Default)]
+struct KeyEntry<Lock> {
+    lock: Arc<Lock>,
+    // Allocated only for a caller observing this key without taking a handle.
+    idle: Option<Arc<Notify>>,
+}
 
 /// Each key's lock, `Lock` made at a key's first caller and removed once no caller keeps it.
 pub struct KeyHandles<Key, Lock> {
     // Each key's lock, held by its holders and every waiter.
-    locks: Mutex<HashMap<Key, Arc<Lock>>>,
+    locks: Mutex<HashMap<Key, KeyEntry<Lock>>>,
     // Told each time a caller joins a key's line, so a test awaits a waiter instead of polling.
     #[cfg(any(test, feature = "test-support"))]
-    line_joined: tokio::sync::Notify,
+    line_joined: Notify,
 }
 
 impl<Key: Eq + Hash + Clone, Lock: Default> Default for KeyHandles<Key, Lock> {
@@ -29,13 +39,13 @@ impl<Key: Eq + Hash + Clone, Lock: Default> KeyHandles<Key, Lock> {
         Self {
             locks: Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "test-support"))]
-            line_joined: tokio::sync::Notify::new(),
+            line_joined: Notify::new(),
         }
     }
 
     /// Takes a handle on `key`'s lock, made when no one holds or waits on it.
     pub fn join(&self, key: Key) -> KeyHandle<'_, Key, Lock> {
-        let handle = Arc::clone(self.lock_map().entry(key.clone()).or_default());
+        let handle = Arc::clone(&self.lock_map().entry(key.clone()).or_default().lock);
         #[cfg(any(test, feature = "test-support"))]
         self.line_joined.notify_waiters();
         KeyHandle {
@@ -45,13 +55,21 @@ impl<Key: Eq + Hash + Clone, Lock: Default> KeyHandles<Key, Lock> {
         }
     }
 
+    /// Listen for removal of this entry, or return `None` if the key is already idle.
+    pub(super) fn idle_notification(&self, key: &Key) -> Option<OwnedNotified> {
+        let mut locks = self.lock_map();
+        let entry = locks.get_mut(key)?;
+        // Creating the future under the map lock captures even a wake before its first poll.
+        Some(Arc::clone(entry.idle.get_or_insert_default()).notified_owned())
+    }
+
     /// How many handles on `key`'s lock its holders and its waiters keep, beside the map's own; 0
     /// when no one holds or waits on it.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn handle_count(&self, key: &Key) -> usize {
         self.lock_map()
             .get(key)
-            .map_or(0, |handle| Arc::strong_count(handle) - 1)
+            .map_or(0, |entry| Arc::strong_count(&entry.lock) - 1)
     }
 
     /// Waits until `key`'s lock holds more handles than `handles`, as once another caller joins its
@@ -76,7 +94,7 @@ impl<Key: Eq + Hash + Clone, Lock: Default> KeyHandles<Key, Lock> {
         self.lock_map().len()
     }
 
-    fn lock_map(&self) -> MutexGuard<'_, HashMap<Key, Arc<Lock>>> {
+    fn lock_map(&self) -> MutexGuard<'_, HashMap<Key, KeyEntry<Lock>>> {
         // The map holds no invariant a panicking holder could break.
         lock(&self.locks)
     }
@@ -122,9 +140,13 @@ impl<Key: Eq + Hash + Clone, Lock> Drop for KeyHandle<'_, Key, Lock> {
         // A waiter or a new holder keeps its own handle, taken under the map's lock.
         if locks
             .get(&self.key)
-            .is_some_and(|handle| Arc::strong_count(handle) == 1)
+            .is_some_and(|entry| Arc::strong_count(&entry.lock) == 1)
         {
-            locks.remove(&self.key);
+            let idle = locks.remove(&self.key).and_then(|entry| entry.idle);
+            drop(locks);
+            if let Some(idle) = idle {
+                idle.notify_waiters();
+            }
         }
     }
 }
