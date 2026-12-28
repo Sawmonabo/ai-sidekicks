@@ -7,6 +7,7 @@ mod manager;
 #[path = "registration.rs"]
 mod registration;
 
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::fd::AsFd as _;
@@ -28,6 +29,7 @@ use crate::bookings::{PowerEvents, WAKE_LEAD, WakeBookings};
 
 const EXCHANGE: Duration = Duration::from_secs(4);
 
+/// Run one request or registration change. Refuse an untrusted executable or caller.
 pub(super) fn run() -> io::Result<()> {
     if !Uid::current().is_root() || !Uid::effective().is_root() {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -312,14 +314,14 @@ fn serve(runtime: &Runtime) -> io::Result<()> {
             let asked = at
                 .checked_add(WAKE_LEAD.as_secs().cast_signed())
                 .ok_or(io::ErrorKind::InvalidData)?;
-            answer.push_str(&format!(" {asked}"));
+            write!(answer, " {asked}").expect("writing an integer to a string cannot fail");
         }
         return writeln!(stream, "{answer}");
     }
     let events = Alarms {
         runtime,
         manager,
-        alarms,
+        booked: alarms,
     };
     let reply = WakeBookings::new(events).answer(&request, SystemTime::now());
     // A failed manager call may have crossed the admission boundary before
@@ -335,17 +337,19 @@ fn serve(runtime: &Runtime) -> io::Result<()> {
 struct Alarms<'a> {
     runtime: &'a Runtime,
     manager: Manager,
-    alarms: Vec<i64>,
+    booked: Vec<i64>,
 }
 
 impl Alarms<'_> {
     fn change(&self, wake_at: i64, start: bool) -> Result<(), i32> {
-        self.runtime
-            .block_on(async {
-                tokio::time::timeout(EXCHANGE, self.manager.change(wake_at, start)).await
-            })
-            .map_err(|_| libc::ETIMEDOUT)?
-            .map_err(|_| libc::EIO)
+        // The shared booking protocol carries only a native failure code.
+        match self.runtime.block_on(async {
+            tokio::time::timeout(EXCHANGE, self.manager.change(wake_at, start)).await
+        }) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(libc::EIO),
+            Err(_) => Err(libc::ETIMEDOUT),
+        }
     }
 }
 
@@ -359,6 +363,6 @@ impl PowerEvents for Alarms<'_> {
     }
 
     fn booked_wakes(&self) -> Vec<i64> {
-        self.alarms.clone()
+        self.booked.clone()
     }
 }

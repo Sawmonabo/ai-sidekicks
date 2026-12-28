@@ -7,14 +7,13 @@ use std::time::{Duration, SystemTime};
 use super::seconds_since_1970;
 use crate::{WakeRefusal, WakeReply, WakeRequest};
 
-// How long before the asked time the machine wakes.
+/// How long before the requested time the machine wakes.
 pub(crate) const WAKE_LEAD: Duration = Duration::from_mins(1);
 
 // The furthest ahead an asked time may be.
 const MOST_AHEAD: Duration = Duration::from_hours(8 * 24);
 
-// The most wakes the helper keeps booked at once: the service asks for one per account's window,
-// and the bound keeps a looping caller from filling the system's power-event queue.
+/// The maximum number of bookings keeps a looping caller from filling the system's wake queue.
 pub(crate) const MOST_WAKES: usize = 64;
 
 /// The system's power-event queue, which books and cancels a wake at a date in whole seconds
