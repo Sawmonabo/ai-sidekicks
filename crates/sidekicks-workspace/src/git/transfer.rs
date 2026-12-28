@@ -130,6 +130,8 @@ pub(crate) enum Installation {
     Checkout(Box<RegisteredWorktree>),
     /// Create a fresh folder in a plain project.
     Folder,
+    /// Create a managed repository at the selected mount root.
+    Chat,
 }
 
 /// Verify the recorded checkout, common Git folder and execution subfolder on their
@@ -279,14 +281,14 @@ pub async fn fingerprint(
     }
 }
 
-/// The one local subdirectory that receives a folder transfer and its version history.
-pub fn folder_name(transfer_id: SessionTransferId) -> String {
-    format!("session-{transfer_id}")
+/// Every verified chat entry is a regular document. Its private Git
+/// directory is initialized locally and is never part of the inventory.
+pub(crate) async fn chat_document_count(payload: &WorkspacePayload) -> Result<u64, TransferError> {
+    Ok(files::inventory(payload).await?.files.len() as u64)
 }
 
-/// Install or release a single operation's child of the selected project or chat.
-/// Never overlay files belonging to a previous arrival. A retry must match its receipt.
-pub async fn folder_files(
+/// Install or release a single operation's child of the selected plain project.
+pub(crate) async fn folder_files(
     git: &GitRunner,
     place: Option<&Place>,
     payload: &WorkspacePayload,
@@ -294,7 +296,7 @@ pub async fn folder_files(
     transfer_id: SessionTransferId,
     abort: bool,
 ) -> Result<PathBuf, TransferError> {
-    let target = crate::wsl::join(place, parent, &folder_name(transfer_id));
+    let target = crate::wsl::join(place, parent, &format!("session-{transfer_id}"));
     install(git, place, payload, &target, Installation::Folder, abort).await?;
     Ok(target)
 }

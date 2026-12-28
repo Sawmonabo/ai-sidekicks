@@ -18,11 +18,12 @@ use super::{ChatFileVersions, WorkspacePath};
 use crate::refusals::ArtifactError;
 
 const FOLDER_MOUNT_SQL: &str = "SELECT id,managed_session_id,canonical_root,place
-    FROM repo_mounts WHERE managed_session_id = @folderName";
+    FROM repo_mounts WHERE managed_session_id = @folderName
+      AND EXISTS (SELECT 1 FROM current_managed_folders WHERE repo_mount_id = repo_mounts.id)";
 
 const HELD_FOLDER_MOUNTS_SQL: &str =
     "SELECT mount.id,mount.managed_session_id,mount.canonical_root,mount.place
-    FROM repo_mounts AS mount JOIN managed_folder_holds AS hold ON hold.repo_mount_id = mount.id
+    FROM repo_mounts AS mount JOIN current_managed_folders AS hold ON hold.repo_mount_id = mount.id
     WHERE hold.session_id = @sessionId";
 
 /// The managed mount behind a chat folder, including the id used to open it in its distribution.

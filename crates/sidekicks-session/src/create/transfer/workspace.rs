@@ -1,6 +1,7 @@
 //! Project histories land in a new tree when files were selected. A chat keeps its files
 //! in a managed mount. Neither path accepts a target directory from the sender.
 
+use std::io;
 use std::path::PathBuf;
 
 use sidekicks_contracts::place::Place;
@@ -14,6 +15,7 @@ use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::session_place::read_session_place;
 use sidekicks_workspace::git::transfer::{self, PreparedWorkspace, WorkspacePayload};
+use sidekicks_workspace::repo::mount::service::new_repo_mount_id;
 use sidekicks_workspace::working_folder::SessionWorkingFolder;
 use tokio_util::sync::CancellationToken;
 
@@ -123,22 +125,21 @@ impl SessionForks {
     ) -> Result<(RepoMountId, PreparedWorkspace), TransferError> {
         super::check_cancel(cancel)?;
         root.verify()?;
-        let existing = self
-            .creation
-            .read_session_mount(session, plan.project_id)
-            .await?;
-        let prepare = async || {
+        let prepare = || {
             let selected = root.descendant(&root.path().join("workspace"))?;
             selected.held()?;
-            files::mark(root, PREPARING, session).await?;
             Ok::<_, TransferError>(WorkspacePayload::new(selected, cancel))
         };
         if let (Some(project), Some(mount)) = (plan.project_id, plan.repo_mount_id) {
-            let selected = existing
+            let selected = self
+                .creation
+                .read_session_mount(session, Some(project))
+                .await?
                 .filter(|selected| selected.id == mount)
                 .ok_or_else(changed)?;
             let workspace = if plan.files.is_some() {
-                let payload = prepare().await?;
+                let payload = prepare()?;
+                files::mark(root, PREPARING, session).await?;
                 self.creator
                     .prepare_transfer(session, project, mount, &payload, plan.transfer_id)
                     .await?
@@ -157,38 +158,48 @@ impl SessionForks {
             };
             return Ok((mount, workspace));
         }
-        let payload = prepare().await?;
-        let (mount, folder, place) = if let Some(chat) = existing {
-            (chat.id, chat.root, chat.place)
-        } else {
-            let chat = self
-                .creation
-                .managed_workspaces
-                .create(session, plan.chat_place.as_ref())
-                .await
-                .map_err(SessionCreateError::from)?;
-            (chat.repo_mount_id, chat.path, chat.place)
-        };
-        if place != plan.chat_place {
-            return Err(changed());
-        }
-        let folder = transfer::folder_files(
-            &self.git,
-            place.as_ref(),
-            &payload,
-            &folder,
-            plan.transfer_id,
-            false,
-        )
-        .await?;
+        let payload = prepare()?;
+        let chat = self
+            .transferred_chat(root, plan, session, &payload, false)
+            .await?;
         Ok((
-            mount,
+            chat.repo_mount_id,
             PreparedWorkspace {
-                folder,
-                place,
+                folder: chat.path,
+                place: chat.place,
                 tree: None,
             },
         ))
+    }
+
+    async fn transferred_chat(
+        &self,
+        root: &StoredTree,
+        plan: &SessionTransferPlan,
+        session: SessionId,
+        payload: &WorkspacePayload,
+        abort: bool,
+    ) -> Result<sidekicks_workspace::managed::service::ManagedWorkspace, TransferError> {
+        let root = root.clone();
+        let mount = tokio::task::spawn_blocking(move || {
+            match files::read::<RepoMountId>(&root, PREPARING) {
+                Err(TransferError::File(error))
+                    if error.kind() == io::ErrorKind::NotFound && !abort =>
+                {
+                    let mount = new_repo_mount_id();
+                    files::write(&root, PREPARING, &mount)?;
+                    Ok(mount)
+                }
+                result => result,
+            }
+        })
+        .await
+        .map_err(io::Error::other)??;
+        Ok(self
+            .creation
+            .managed_workspaces
+            .transfer(session, mount, plan.chat_place.as_ref(), payload, abort)
+            .await?)
     }
 
     /// Roll back only the working files installed by the still-uncommitted operation.
@@ -214,16 +225,9 @@ impl SessionForks {
                     .abort_transfer(session, project, mount, &payload, plan.transfer_id)
                     .await?;
             }
-        } else if let Some(chat) = self.creation.read_session_mount(session, None).await? {
-            transfer::folder_files(
-                &self.git,
-                chat.place.as_ref(),
-                &payload,
-                &chat.root,
-                plan.transfer_id,
-                true,
-            )
-            .await?;
+        } else {
+            self.transferred_chat(root, plan, session, &payload, true)
+                .await?;
         }
         Ok(())
     }

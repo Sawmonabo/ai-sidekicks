@@ -31,6 +31,7 @@ use crate::git::worktree::reads::read_tree_git_folder;
 use crate::git::worktree::tree_records::INDEX_FILE_NAME;
 use crate::git::worktree::tree_records::ownership::{RegisteredWorktree, link_facts};
 
+mod chat;
 mod journal;
 use journal::{Journal, StagedFolder};
 
@@ -46,6 +47,7 @@ struct Receipt {
     directories: BTreeMap<PathBuf, DirectoryIdentity>,
     index: Option<FileFacts>,
     creating: Option<StagedFolder>,
+    chat: Option<chat::Repository>,
     installing_index: Option<(EntryIdentity, Sha256Hex)>,
     removing_index: bool,
 }
@@ -84,15 +86,21 @@ pub(super) async fn apply(
     }
     let registered = match (&action, &inventory.head) {
         (Installation::Checkout(registered), Some(head)) => Some((registered.as_ref(), head)),
-        (Installation::Folder, None) => None,
+        (Installation::Folder | Installation::Chat, None) => None,
         _ => return Err(TransferError::Invalid),
     };
     let checkout = registered.is_some();
     let own_folder = !checkout;
+    let chat = matches!(&action, Installation::Chat);
+    let initialized = if chat && !abort {
+        chat::Repository::prepare(git, payload, target).await?
+    } else {
+        None
+    };
     let payload = payload.to_owned();
     let target = target.to_owned();
     let setup = tokio::task::spawn_blocking(move || {
-        InstallationFiles::open(payload, target, own_folder, abort)
+        InstallationFiles::open(payload, target, own_folder, abort, chat, initialized)
     })
     .await??;
     let Some(mut installation) = setup else {
@@ -187,11 +195,15 @@ pub(super) async fn apply(
                 let execution = files.target.join(files::relative(&relative)?);
                 files.ensure_directory(&execution)?;
             }
-            files.verify(checkout)?;
+            files.verify(checkout || chat)?;
             Ok(())
         })
     })
     .await??;
+    if chat {
+        let source = super::CheckoutSource::bind_git(git, None, &installation.target).await?;
+        source.verify_bound(git, None).await?;
+    }
     if let Some((owner, head)) = registered {
         installation
             .index(git, owner, head, &listing, false)
@@ -280,6 +292,8 @@ impl InstallationFiles {
         target: PathBuf,
         own_folder: bool,
         abort: bool,
+        managed: bool,
+        initialized: Option<(StagedFolder, chat::Repository)>,
     ) -> Result<Option<Self>, TransferError> {
         payload.check()?;
         let local = payload.path().parent().ok_or(TransferError::Invalid)?;
@@ -294,7 +308,11 @@ impl InstallationFiles {
             }
             let receipt: Receipt =
                 serde_json::from_reader(io::BufReader::new(file.take(facts.size)))?;
-            if receipt.target != target || receipt.inventory != digest {
+            if receipt.target != target
+                || receipt.inventory != digest
+                || receipt.chat.is_some() != managed
+                || initialized.is_some()
+            {
                 return Err(TransferError::Conflict);
             }
             receipt
@@ -302,9 +320,12 @@ impl InstallationFiles {
             if abort {
                 return Ok(None);
             }
-            let creating = own_folder
-                .then(|| StagedFolder::create(staging, true))
-                .transpose()?;
+            let (creating, chat) = match initialized {
+                Some((stage, chat)) => (Some(stage), Some(chat)),
+                None if managed => return Err(TransferError::Conflict),
+                None if own_folder => (Some(StagedFolder::create(staging, true)?), None),
+                None => (None, None),
+            };
             let root = match &creating {
                 Some(stage) => stage.identity,
                 None => DirectoryIdentity::read(&target)?,
@@ -313,6 +334,7 @@ impl InstallationFiles {
                 target: target.clone(),
                 root,
                 creating,
+                chat,
                 installing_index: None,
                 removing_index: false,
                 inventory: digest,
@@ -325,7 +347,7 @@ impl InstallationFiles {
         };
         if let Some(stage) = receipt.creating.take() {
             payload.check()?;
-            if !stage.finish(staging, &target, abort)? {
+            if !stage.finish(staging, &target, abort, receipt.chat.as_ref())? {
                 return Ok(None);
             }
             receipt.write(&receipt_path, &payload)?;
@@ -345,6 +367,9 @@ impl InstallationFiles {
             journal: Journal::default(),
             root,
         };
+        if !abort && let Some(chat) = &installation.receipt.chat {
+            chat.verify(&installation.target)?;
+        }
         installation.recover(abort)?;
         Ok(Some(installation))
     }
@@ -645,6 +670,9 @@ impl InstallationFiles {
                 held.remove_empty(path)?;
                 selected.flush(parent)?;
             }
+        }
+        if let Some(chat) = &self.receipt.chat {
+            chat.undo(&self.target)?;
         }
         let held = self.root.folder(&self.target)?;
         held.require_identity(&self.target, self.receipt.root)?;

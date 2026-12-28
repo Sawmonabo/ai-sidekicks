@@ -1,0 +1,150 @@
+//! Initialize a fresh private chat repository before publishing the mount root.
+//! Only the receiver's local receipt can authorize removal of its Git metadata.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::release_manifest::Sha256Hex;
+use sidekicks_platforms::{DirectoryIdentity, FileFacts, HeldFolder, entry_identity};
+use sidekicks_std::file::clone_or_copy::CopyRoot;
+
+use super::{
+    GIT_OUTPUT_MAX_BYTES, GitRunner, RECEIPT, StagedFolder, TransferError, WorkspacePayload, files,
+    journal,
+};
+use crate::git::GIT_ENTRY_NAME;
+use crate::managed::service::init_repository;
+
+#[derive(Serialize, Deserialize, Default, PartialEq, Eq)]
+pub(super) struct Repository {
+    folders: BTreeMap<PathBuf, DirectoryIdentity>,
+    files: BTreeMap<PathBuf, (FileFacts, Sha256Hex)>,
+}
+
+impl Repository {
+    /// A stop before the receipt leaves no entry at the selected chat root.
+    /// A later attempt can initialize a fresh stage without adopting any leftovers.
+    pub(super) async fn prepare(
+        git: &GitRunner,
+        payload: &WorkspacePayload,
+        target: &Path,
+    ) -> Result<Option<(StagedFolder, Self)>, TransferError> {
+        let parent = target.parent().ok_or(TransferError::Invalid)?.to_owned();
+        let owner = payload.clone();
+        let stage = tokio::task::spawn_blocking(move || {
+            owner.check()?;
+            let local = owner.path().parent().ok_or(TransferError::Invalid)?;
+            if files::open(local, Path::new(RECEIPT))?.is_some() {
+                return Ok::<_, TransferError>(None);
+            }
+            let stage = StagedFolder::create(&parent, true)?;
+            Ok(Some(stage))
+        })
+        .await??;
+        let Some(stage) = stage else { return Ok(None) };
+        payload.check()?;
+        init_repository(git, None, &stage.path).await?;
+        let owner = payload.clone();
+        tokio::task::spawn_blocking(move || {
+            owner.check()?;
+            let selected = HeldFolder::open(&stage.path)?;
+            selected.require_identity(&stage.path, stage.identity)?;
+            let repository = Self::read(&stage.path, true)?;
+            selected.flush(&stage.path)?;
+            Ok(Some((stage, repository)))
+        })
+        .await?
+    }
+
+    fn read(root: &Path, flush: bool) -> Result<Self, TransferError> {
+        let selection = CopyRoot::open(root)?;
+        let mut result = Self::default();
+        let mut pending = vec![PathBuf::from(GIT_ENTRY_NAME)];
+        let mut remaining = GIT_OUTPUT_MAX_BYTES as u64;
+        while let Some(relative) = pending.pop() {
+            let folder = root.join(&relative);
+            let held = selection.folder(&folder)?;
+            let identity = DirectoryIdentity::read(&folder)?;
+            held.require_identity(&folder, identity)?;
+            // An empty, template-free repository has only a handful of entries.
+            for entry in selection.folder(&folder)?.entry_names()? {
+                if result.files.len() + result.folders.len() + pending.len() >= 128 {
+                    return Err(TransferError::Conflict);
+                }
+                let key = relative.join(entry?);
+                if entry_identity(&root.join(&key))?.is_folder {
+                    pending.push(key);
+                    continue;
+                }
+                let (file, facts) = files::open(root, &key)?.ok_or(TransferError::Conflict)?;
+                remaining = remaining
+                    .checked_sub(facts.size)
+                    .ok_or(TransferError::Conflict)?;
+                if flush {
+                    let name = Path::new(key.file_name().ok_or(TransferError::Invalid)?);
+                    held.flush_regular_file(&folder, name, facts.identity)?;
+                }
+                result
+                    .files
+                    .insert(key, (facts, files::digest(file, facts)?));
+            }
+            held.require_identity(&folder, identity)?;
+            result.folders.insert(relative, identity);
+        }
+        if flush {
+            for (path, identity) in result.folders.iter().rev() {
+                let path = root.join(path);
+                let held = selection.folder(&path)?;
+                held.require_identity(&path, *identity)?;
+                held.flush(&path)?;
+            }
+        }
+        Ok(result)
+    }
+
+    pub(super) fn verify(&self, root: &Path) -> Result<(), TransferError> {
+        if Self::read(root, false)? != *self {
+            return Err(TransferError::Conflict);
+        }
+        Ok(())
+    }
+
+    /// Absent entries may have been removed by an interrupted rollback. Never
+    /// recursively delete a repository or unlink a modified or unrelated file.
+    pub(super) fn undo(&self, root: &Path) -> Result<(), TransferError> {
+        let selection = CopyRoot::open(root)?;
+        if selection
+            .folder_if_present(&root.join(GIT_ENTRY_NAME))?
+            .is_none()
+        {
+            return Ok(());
+        }
+        let remaining = Self::read(root, false)?;
+        if remaining
+            .files
+            .iter()
+            .any(|(key, entry)| self.files.get(key) != Some(entry))
+            || remaining
+                .folders
+                .iter()
+                .any(|(key, identity)| self.folders.get(key) != Some(identity))
+        {
+            return Err(TransferError::Conflict);
+        }
+        for (key, (saved, _)) in &remaining.files {
+            journal::remove_file(&selection, &root.join(key), *saved)?;
+        }
+        for (key, identity) in remaining.folders.iter().rev() {
+            let path = root.join(key);
+            if let Some(held) = selection.folder_if_present(&path)? {
+                let parent = path.parent().ok_or(TransferError::Invalid)?;
+                let selected = selection.folder(parent)?;
+                held.require_identity(&path, *identity)?;
+                held.remove_empty(&path)?;
+                selected.flush(parent)?;
+            }
+        }
+        Ok(())
+    }
+}

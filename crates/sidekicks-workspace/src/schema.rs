@@ -146,9 +146,8 @@ CREATE TABLE repo_mounts (
   -- is a chat's git-initialized workspace the daemon owns.
   origin          TEXT NOT NULL DEFAULT '{attached_origin}'
                   CHECK(origin IN ({mount_origins})),
-  -- The chat a managed mount's folder is made for, whose id names the folder; it never changes and
-  -- is not the folder's one owner: the chats working in it hold it (managed_folder_holds).
-  -- Event-sourced, so no foreign key.
+  -- The stable folder name, normally the founding chat id. Incoming chats use the
+  -- receiver's new mount id, so a return never reuses another holder's repository.
   managed_session_id TEXT,
   -- The project an attached mount serves; NULL on a chat's managed mount, and
   -- on a detached mount once its project is forgotten.
@@ -196,10 +195,16 @@ CREATE INDEX idx_repo_mounts_project ON repo_mounts(project_id);
 CREATE TABLE managed_folder_holds (
   repo_mount_id TEXT NOT NULL REFERENCES repo_mounts(id),
   session_id    TEXT NOT NULL,
+  state         TEXT NOT NULL DEFAULT 'current' CHECK (state IN ('reserved', 'current', 'retained')),
   PRIMARY KEY (repo_mount_id, session_id)
 ) STRICT;
 
+-- Activation switches the one working folder. Retained folders still belong to
+-- their holders until purge. Only the transfer can release an unpublished reservation.
 CREATE INDEX idx_managed_folder_holds_session ON managed_folder_holds(session_id);
+CREATE UNIQUE INDEX idx_managed_folder_current ON managed_folder_holds(session_id) WHERE state = 'current';
+CREATE VIEW current_managed_folders AS
+  SELECT repo_mount_id, session_id FROM managed_folder_holds WHERE state = 'current';
 
 -- A host's tool and date are the same record Settings returns. Review looks it up by
 -- the normalized remote host, and never by a user-provided executable name.

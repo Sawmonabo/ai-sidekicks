@@ -47,6 +47,7 @@ use crate::service::root_mismatch;
 
 pub(crate) mod detach;
 pub mod held_folders;
+mod managed;
 
 /// The statements the service's reads keep prepared on each read connection.
 pub const REPO_MOUNT_SERVICE_STATEMENT_CAPACITY: usize = 6;
@@ -74,33 +75,13 @@ static INSERT_ATTACHED_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// A chat's managed mount; the daemon chose its folder, so it carries no identity anchor.
-static INSERT_MANAGED_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "INSERT INTO repo_mounts (
-    id, machine_id, local_path, canonical_root, place, vcs_type, origin, managed_session_id,
-    lineage_id, state, attached_at, updated_at
-  ) VALUES (
-    @id, @machine_id, @canonical_root, @canonical_root, @place, '{}', '{}', @managed_session_id,
-    @id, '{}', @now, @now
-  )",
-        <&'static str>::from(VcsType::Git),
-        <&'static str>::from(MountOrigin::Managed),
-        <&'static str>::from(RepoMountState::Attached),
-    )
-});
-
-// The founding chat's hold on its managed mount, written in the mount's own insert.
-const INSERT_FOUNDING_HOLD_SQL: &str =
-    "INSERT INTO managed_folder_holds (repo_mount_id, session_id) VALUES (@id, @session_id)";
-
 // A chat's hold on the managed folder a planning chat holds, written only while the planning chat
 // holds that folder and is not marked for purge; zero rows refuses the write.
 static INSERT_HANDED_OFF_HOLD_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO managed_folder_holds (repo_mount_id, session_id)
   SELECT hold.repo_mount_id, @session_id
-    FROM managed_folder_holds AS hold
+    FROM current_managed_folders AS hold
     JOIN sessions AS planning ON planning.id = hold.session_id
    WHERE hold.repo_mount_id = @repo_mount_id AND hold.session_id = @planning_session_id
      AND planning.state <> '{}'",
@@ -110,7 +91,7 @@ static INSERT_HANDED_OFF_HOLD_SQL: LazyLock<String> = LazyLock::new(|| {
 
 // Every chat holding the managed folder made for a chat.
 const SELECT_FOLDER_HOLDERS_SQL: &str = "SELECT hold.session_id
-     FROM managed_folder_holds AS hold
+     FROM current_managed_folders AS hold
      JOIN repo_mounts AS mount ON mount.id = hold.repo_mount_id
     WHERE mount.managed_session_id = @session_id
     ORDER BY hold.session_id";
@@ -168,7 +149,7 @@ static SELECT_ACTIVE_MOUNT_OF_REPOSITORY_SQL: LazyLock<String> = LazyLock::new(|
 
 // The root of the managed folder a chat holds: the one made for it, or the one a plan handed it.
 const SELECT_MANAGED_ROOT_SQL: &str = "SELECT mount.canonical_root
-     FROM managed_folder_holds AS hold
+     FROM current_managed_folders AS hold
      JOIN repo_mounts AS mount ON mount.id = hold.repo_mount_id
     WHERE hold.session_id = @session_id";
 
@@ -569,46 +550,6 @@ impl RepoMountService {
             .await
     }
 
-    /// Registers a chat's workspace folder `canonical_root` in `place` as its managed mount, with
-    /// the chat's hold on it in the same write, before the folder exists: the daemon chose the
-    /// root, so nothing is resolved. Refuses
-    /// `repoMount.alreadyAttached` when the root, which the session id names, is already
-    /// attached; fails with the write's failure otherwise.
-    pub(crate) async fn attach_managed(
-        &self,
-        session_id: SessionId,
-        canonical_root: &Path,
-        place: Option<&Place>,
-    ) -> Result<RepoMountId, RepoMountServiceError> {
-        let repo_mount_id = new_repo_mount_id();
-        let mount = WriteStatement {
-            sql: Cow::Borrowed(INSERT_MANAGED_MOUNT_SQL.as_str()),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@id", repo_mount_id.text().as_str()),
-                text_binding("@machine_id", self.machine_id.as_str()),
-                text_binding("@canonical_root", &stored_path(canonical_root)),
-                (Cow::Borrowed("@place"), place_value(place)),
-                text_binding("@managed_session_id", session_id.text().as_str()),
-                text_binding("@now", WireInstant::now().as_str()),
-            ]),
-            expected_row_count: None,
-        };
-        let founding_hold = WriteStatement {
-            sql: Cow::Borrowed(INSERT_FOUNDING_HOLD_SQL),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@id", repo_mount_id.text().as_str()),
-                text_binding("@session_id", session_id.text().as_str()),
-            ]),
-            expected_row_count: Some(1),
-        };
-        if let Err(error) = self.writer.write(vec![mount, founding_hold]).await {
-            return Err(self
-                .refusal_of_insert(error, canonical_root, None, place, 0)
-                .await);
-        }
-        Ok(repo_mount_id)
-    }
-
     /// Deletes the managed mount row `repo_mount_id` and every row on it, its holds included, in
     /// one write. A mount already gone matches nothing, so a repeat is safe. Fails with the write's
     /// failure.
@@ -825,7 +766,7 @@ pub(crate) fn wire_root(root: &Path) -> Result<FilesystemPath, RepoRefusal> {
 }
 
 /// A freshly minted repository mount id.
-pub(crate) fn new_repo_mount_id() -> RepoMountId {
+pub fn new_repo_mount_id() -> RepoMountId {
     RepoMountId::try_from(mint_uuid_v7()).expect("a minted UUID is a repo mount id")
 }
 

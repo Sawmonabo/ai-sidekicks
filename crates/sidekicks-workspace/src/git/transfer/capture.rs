@@ -56,7 +56,7 @@ pub(super) async fn preview(
         &CancellationToken::new(),
     )
     .await?;
-    if json_utf8_byte_length(&scan.preview)? > MAX_MESSAGE_BYTES {
+    if !scan.can_capture || json_utf8_byte_length(&scan.preview)? > MAX_MESSAGE_BYTES {
         return Err(TransferError::Unsupported);
     }
     Ok(scan.preview)
@@ -197,7 +197,7 @@ async fn scan(
             }
             // The offer records the eligible new names separately. Unselected files
             // cannot invalidate the mandatory Git state or reveal their contents.
-            if entry.ignored || (entry.untracked && !entry.staged && !entry.unstaged) {
+            if !entry.staged && !entry.unstaged {
                 continue;
             }
             for flag in [
@@ -211,7 +211,9 @@ async fn scan(
             }
             hash.update(entry.path.as_str());
             hash.update([0]);
-            if !entry.untracked {
+            // A staged deletion can share its spelling with a replacement.
+            // Fingerprint the deletion without opening the ignored or optional file.
+            if !entry.ignored && !entry.untracked {
                 let relative = files::relative(&entry.path)?;
                 if let Some((file, facts)) = files::open(&root, relative)? {
                     hash.update(facts.identity.to_string());

@@ -1,5 +1,5 @@
 //! A chat's managed workspace: the git-initialized folder `<home>/.ai-sidekicks/workspaces/<session
-//! id>` the daemon makes at the chat's create and registers as the chat's managed mount, held by
+//! or arrival mount id>` the daemon registers as the chat's managed mount, held by
 //! that chat and every chat a plan hands off to in it, kept while they are archived, and deleted
 //! whole when its last holder is purged or when its create stopped before the chat was born. It
 //! holds the one watch over every chat's workspace, which walks at its start for every write since
@@ -38,6 +38,7 @@ use tokio_util::task::AbortOnDropHandle;
 use super::{Task, watch_distributions};
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::{GitCall, GitError, GitRunner, in_folder};
+use crate::git::transfer::{self, Installation, TransferError, WorkspacePayload};
 use crate::git::worktree::watch::WorkingFolderWatcher;
 use crate::managed::write_watcher::{ManagedWorkspaceReport, ManagedWorkspaceWriteWatcher};
 use crate::repo::mount::service::{RepoMountService, RepoMountServiceError};
@@ -234,29 +235,12 @@ impl ManagedWorkspaceService {
         place: Option<&Place>,
     ) -> Result<ManagedWorkspace, ManagedWorkspaceError> {
         let place = place.or(self.place.as_ref());
-        let workspace_path = if let Some(distribution) = distribution_place(place) {
-            wsl::request::<PathBuf>(
-                self.spawner(),
-                distribution,
-                &Task::Prepare(session_id).request(),
-            )
-            .await
-            .map_err(ManagedWorkspaceError::WorkspacesFolder)?
-        } else {
-            let had_folder = tokio::fs::try_exists(&self.workspaces_folder)
-                .await
-                .map_err(ManagedWorkspaceError::WorkspacesFolder)?;
-            let path = prepare(&self.workspaces_folder, session_id)
-                .await
-                .map_err(ManagedWorkspaceError::WorkspacesFolder)?;
-            self.keep_write_watch(had_folder);
-            path
-        };
+        let workspace_path = self.workspace_path(session_id, place).await?;
         // The row first: its unique index refuses a second create before the first's folder is
         // touched.
         let repo_mount_id = self
             .repo_mounts
-            .attach_managed(session_id, &workspace_path, place)
+            .attach_managed(session_id, &workspace_path, place, None)
             .await?;
         let made = if let Some(distribution) = distribution_place(place) {
             wsl::request::<()>(
@@ -288,6 +272,98 @@ impl ManagedWorkspaceService {
             path: workspace_path,
             place: place.cloned(),
         })
+    }
+
+    async fn workspace_path(
+        &self,
+        session_id: SessionId,
+        place: Option<&Place>,
+    ) -> Result<PathBuf, ManagedWorkspaceError> {
+        let workspace_path = if let Some(distribution) = distribution_place(place) {
+            wsl::request::<PathBuf>(
+                self.spawner(),
+                distribution,
+                &Task::Prepare(session_id).request(),
+            )
+            .await
+            .map_err(ManagedWorkspaceError::WorkspacesFolder)?
+        } else {
+            let had_folder = tokio::fs::try_exists(&self.workspaces_folder)
+                .await
+                .map_err(ManagedWorkspaceError::WorkspacesFolder)?;
+            let path = prepare(&self.workspaces_folder, session_id)
+                .await
+                .map_err(ManagedWorkspaceError::WorkspacesFolder)?;
+            self.keep_write_watch(had_folder);
+            path
+        };
+        Ok(workspace_path)
+    }
+
+    /// Prepare or undo only the receiver's privately recorded mount. A reserved
+    /// folder has no live session or purge rights until the binding transaction.
+    pub async fn transfer(
+        &self,
+        session: SessionId,
+        mount: RepoMountId,
+        place: Option<&Place>,
+        payload: &WorkspacePayload,
+        abort: bool,
+    ) -> Result<ManagedWorkspace, TransferError> {
+        if place.is_none() && self.place.is_some() {
+            return Err(TransferError::Changed);
+        }
+        // Folder names use the same UUID representation as the managed watch.
+        let name = SessionId::new(mount.text().as_str()).map_err(|_| TransferError::Invalid)?;
+        let path = self
+            .workspace_path(name, place)
+            .await
+            .map_err(io::Error::other)?;
+        let workspace = ManagedWorkspace {
+            repo_mount_id: mount,
+            path,
+            place: place.cloned(),
+        };
+        if !self
+            .repo_mounts
+            .reserved_chat(session, mount, &workspace.path, place)
+            .await
+            .map_err(|error| match error {
+                RepoMountServiceError::Refused(_) => TransferError::Conflict,
+                other => TransferError::File(io::Error::other(other)),
+            })?
+        {
+            if abort {
+                return Ok(workspace);
+            }
+            self.repo_mounts
+                .attach_managed(session, &workspace.path, place, Some(mount))
+                .await
+                .map_err(io::Error::other)?;
+        }
+        transfer::install(
+            &self.git,
+            place,
+            payload,
+            &workspace.path,
+            Installation::Chat,
+            abort,
+        )
+        .await?;
+        if abort {
+            self.repo_mounts
+                .release_reserved_chat(session, mount)
+                .await
+                .map_err(io::Error::other)?;
+        } else {
+            // A guest or native watch can have observed only part of the copy.
+            let count = transfer::chat_document_count(payload).await?;
+            self.repo_mounts
+                .record_document_count(name, place, count)
+                .await
+                .map_err(io::Error::other)?;
+        }
+        Ok(workspace)
     }
 
     /// Deletes the workspace folder made for the chat whole, then its mount row and every row on
@@ -384,15 +460,23 @@ pub(super) async fn make_repository(
     tokio::fs::create_dir_all(workspace_path)
         .await
         .map_err(ManagedWorkspaceError::Folder)?;
+    init_repository(git, place, workspace_path)
+        .await
+        .map_err(ManagedWorkspaceError::Init)
+}
+
+/// Initialize an already selected empty directory without hooks or templates.
+pub(crate) async fn init_repository(
+    git: &GitRunner,
+    place: Option<&Place>,
+    workspace_path: &Path,
+) -> Result<(), GitError> {
     let call = GitCall::write(in_folder(
         workspace_path,
         &["init", "--quiet", "--template="],
     ))
     .with_timeout(Some(GIT_INIT_TIMEOUT));
-    git.run(place, call)
-        .await
-        .map_err(ManagedWorkspaceError::Init)?;
-    Ok(())
+    git.run(place, call).await.map(drop)
 }
 
 impl WriteWatch {

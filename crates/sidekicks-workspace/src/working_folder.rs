@@ -69,7 +69,7 @@ static WORKING_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
       ON mount.id = workspace.repo_mount_id AND mount.state = '{attached}'
    WHERE sessions.id = ?1
      AND (?2 IS NULL OR (mount.managed_session_id IS NOT NULL AND mount.place IS sessions.place
-       AND EXISTS (SELECT 1 FROM managed_folder_holds AS holder
+       AND EXISTS (SELECT 1 FROM current_managed_folders AS holder
                    WHERE holder.session_id = sessions.id AND holder.repo_mount_id = mount.id)))"
     )
 });
@@ -103,7 +103,7 @@ pub struct WorkingFolderRepository {
     pub project_id: Option<sidekicks_contracts::project::ProjectId>,
     /// The repository's own checkout, resolved at attach.
     pub repository_root: PathBuf,
-    /// The owner of a managed folder. Other chats can share this same mount.
+    /// The stable managed folder key used by the workspace watch. Chats can share a mount.
     pub managed_session_id: Option<SessionId>,
     /// The mount's lineage, which the folder's capture folder is named for.
     pub lineage_id: RepoMountId,
@@ -118,7 +118,7 @@ pub struct WorkingFolderRepository {
 }
 
 impl WorkingFolderRepository {
-    /// The mount table requires an owning chat exactly for managed mounts.
+    /// Only managed mounts have a managed folder key.
     pub fn is_project(&self) -> bool {
         self.managed_session_id.is_none()
     }

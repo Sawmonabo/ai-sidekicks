@@ -55,7 +55,8 @@ static MOUNT_ORIGIN_COLUMNS: LazyLock<String> = LazyLock::new(|| {
 static ATTACHED_MOUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {}
- WHERE mount.state = '{}'
+ WHERE mount.state = '{}' AND NOT EXISTS (SELECT 1 FROM managed_folder_holds
+             WHERE repo_mount_id = mount.id AND state = 'reserved')
  ORDER BY mount.attached_at ASC, mount.id ASC",
         *MOUNT_ORIGIN_COLUMNS,
         <&'static str>::from(RepoMountState::Attached)
@@ -311,9 +312,10 @@ pub fn earliest_live_holder_sql(mount_id: &str, excluded_session_id: Option<&str
           LEFT JOIN workspaces AS workspace
             ON workspace.repo_mount_id = hold.repo_mount_id
            AND workspace.session_id = hold.session_id AND workspace.state <> '{archived}'
-         WHERE hold.repo_mount_id = {mount_id}{excluded}
+         WHERE hold.repo_mount_id = {mount_id}{excluded} AND hold.state <> 'reserved'
          GROUP BY hold.session_id
          ORDER BY MAX(coalesce(holder.state = '{purge_requested}', 1)) ASC,
+                  MAX(hold.state = 'current') DESC,
                   MIN(workspace.created_at) IS NULL ASC, MIN(workspace.created_at) ASC,
                   hold.session_id ASC
          LIMIT 1)",
@@ -362,7 +364,7 @@ fn read_reachable_mount(
             mount_origin_row,
         )
         .optional()?
-        .filter(|mount| mount.project_id.is_some() || mount.origin == MountOrigin::Managed)
+        .filter(|mount| mount.project_id.is_some() || mount.earliest_holder.is_some())
         .ok_or(RepoRefusal::MountNotFound { repo_mount_id })?)
 }
 

@@ -47,7 +47,7 @@ static FILE_ENTRIES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {MANIFEST_COLUMNS}, manifests.workspace_path, manifests.version_number,
        manifests.session_id
-  FROM managed_folder_holds AS hold
+  FROM current_managed_folders AS hold
   JOIN artifact_manifests AS manifests
     ON manifests.repo_mount_id = hold.repo_mount_id AND manifests.workspace_path IS NOT NULL
   WHERE hold.session_id = @sessionId
@@ -72,8 +72,7 @@ pub fn saved_chat_file(
            FROM artifact_manifests AS manifests
            JOIN artifact_payload_refs AS refs ON refs.manifest_id = manifests.id
           WHERE manifests.repo_mount_id = (
-                    SELECT min(repo_mount_id) FROM managed_folder_holds
-                     WHERE session_id = ?1 HAVING count(*) = 1)
+                    SELECT repo_mount_id FROM current_managed_folders WHERE session_id = ?1)
             AND manifests.workspace_path = ?2
           ORDER BY manifests.version_number DESC LIMIT 1",
         )?

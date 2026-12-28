@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+use rusqlite::named_params;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
@@ -15,6 +16,7 @@ use sidekicks_contracts::session::transfer::SessionTransferId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
 };
@@ -93,7 +95,34 @@ pub(crate) async fn verify_reviewed_checkout(
     Ok(())
 }
 
+// Whether the session holds the managed mount.
+const SELECT_MANAGED_FOLDER_HOLD_SQL: &str = "SELECT EXISTS (SELECT 1 FROM managed_folder_holds
+  WHERE repo_mount_id = @repo_mount_id AND session_id = @session_id AND state = @state)";
+
 impl WorkspaceService {
+    // Whether the session holds the managed mount.
+    pub(super) async fn holds_managed_mount(
+        &self,
+        session_id: SessionId,
+        repo_mount_id: RepoMountId,
+        state: &'static str,
+    ) -> Result<bool, WorkspaceServiceError> {
+        self.reads
+            .read(ReadLength::Short, move |connection| {
+                Ok(connection
+                    .prepare_cached(SELECT_MANAGED_FOLDER_HOLD_SQL)?
+                    .query_row(
+                        named_params! {
+                            "@session_id": session_id.text().as_str(),
+                            "@state": state,
+                            "@repo_mount_id": repo_mount_id.text().as_str(),
+                        },
+                        |row| row.get(0),
+                    )?)
+            })
+            .await
+    }
+
     /// Recheck the target repository, permanent request, viewer and head both at creation
     /// and before first use, even when the commit is already in the local checkout.
     async fn request_host<'a>(
@@ -257,7 +286,10 @@ impl WorkspaceService {
     ) -> Result<ImportBinding, WorkspaceServiceError> {
         let mount = self.require_attached_mount(repo_mount_id).await?;
         if mount.managed_session_id.is_some()
-            && !self.holds_managed_mount(session_id, repo_mount_id).await?
+            && (directory != mount.canonical_root
+                || !self
+                    .holds_managed_mount(session_id, repo_mount_id, "reserved")
+                    .await?)
         {
             return Err(RepoRefusal::MountManaged { repo_mount_id }.into());
         }
@@ -279,6 +311,25 @@ impl WorkspaceService {
                 expected_row_count: None,
             },
         );
+        if mount.managed_session_id.is_some() {
+            binding.append.1.transactional_prelude.splice(1..1, [
+                WriteStatement {
+                    sql: Cow::Borrowed("UPDATE managed_folder_holds SET state = 'retained'
+                         WHERE session_id = @session_id AND state = 'current'"),
+                    bindings: StatementBindings::Named(vec![text_binding("@session_id", session_id.text().as_str())]),
+                    expected_row_count: None,
+                },
+                WriteStatement {
+                    sql: Cow::Borrowed("UPDATE managed_folder_holds SET state = 'current'
+                         WHERE session_id = @session_id AND repo_mount_id = @mount AND state = 'reserved'"),
+                    bindings: StatementBindings::Named(vec![
+                        text_binding("@session_id", session_id.text().as_str()),
+                        text_binding("@mount", repo_mount_id.text().as_str()),
+                    ]),
+                    expected_row_count: Some(1),
+                },
+            ]);
+        }
         Ok(binding)
     }
 

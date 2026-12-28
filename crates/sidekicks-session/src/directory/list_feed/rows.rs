@@ -71,7 +71,7 @@ impl ListRowSql {
                 s.pinned_at, s.muted_at, s.last_activity_at, g.id, g.name,
                 {} AS project_id,
                 {} AS activity,
-                (SELECT mount.document_count FROM managed_folder_holds AS hold
+                (SELECT mount.document_count FROM current_managed_folders AS hold
                    JOIN repo_mounts AS mount ON mount.id = hold.repo_mount_id
                   WHERE hold.session_id = s.id) AS document_count,
                 s.work_started_at, s.workflow_definition_id, s.place,

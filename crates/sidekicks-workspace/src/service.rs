@@ -129,7 +129,7 @@ static BIND_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| {
    WHERE id = @repo_mount_id AND state = '{attached}'
      AND canonical_root = @mount_root AND local_path = @local_path AND place IS @place
      AND json_extract(metadata, '{COMMON_DIR_METADATA_PATH}') IS @common
-     AND (managed_session_id IS NULL OR EXISTS (SELECT 1 FROM managed_folder_holds
+     AND (managed_session_id IS NULL OR EXISTS (SELECT 1 FROM current_managed_folders
          WHERE repo_mount_id = @repo_mount_id AND session_id = @session_id))
      AND {admitted} AND {verified}
      AND EXISTS (SELECT 1 FROM sessions WHERE id = @session_id)
@@ -156,10 +156,6 @@ static SELECT_ATTACHED_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
         <&'static str>::from(RepoMountState::Attached)
     )
 });
-
-// Whether the session holds the managed mount.
-const SELECT_MANAGED_FOLDER_HOLD_SQL: &str = "SELECT EXISTS (SELECT 1 FROM managed_folder_holds
-  WHERE repo_mount_id = @repo_mount_id AND session_id = @session_id)";
 
 /// The canonical root of every attached mount: the trust envelope's attached roots, and the roots
 /// the retired-tree cleanup leaves in place.
@@ -436,10 +432,12 @@ impl WorkspaceService {
             return Err(session_not_found(&session_id).into());
         }
         let mount = self.require_attached_mount(repo_mount_id).await?;
-        // A managed mount admits only the chats holding it; a hold goes only with its chat's
-        // purge, so the read decides.
+        // An ordinary bind can only use the current hold. The insert rechecks it
+        // in case the chat changed its workspace after this read.
         if mount.managed_session_id.is_some()
-            && !self.holds_managed_mount(session_id, repo_mount_id).await?
+            && !self
+                .holds_managed_mount(session_id, repo_mount_id, "current")
+                .await?
         {
             return Err(RepoRefusal::MountManaged { repo_mount_id }.into());
         }
@@ -656,27 +654,6 @@ impl WorkspaceService {
                 .await?
                 .is_some(),
         )
-    }
-
-    // Whether the session holds the managed mount.
-    async fn holds_managed_mount(
-        &self,
-        session_id: SessionId,
-        repo_mount_id: RepoMountId,
-    ) -> Result<bool, WorkspaceServiceError> {
-        self.reads
-            .read(ReadLength::Short, move |connection| {
-                Ok(connection
-                    .prepare_cached(SELECT_MANAGED_FOLDER_HOLD_SQL)?
-                    .query_row(
-                        named_params! {
-                            "@session_id": session_id.text().as_str(),
-                            "@repo_mount_id": repo_mount_id.text().as_str(),
-                        },
-                        |row| row.get(0),
-                    )?)
-            })
-            .await
     }
 
     // The session's live workspace on the mount as stored, `None` when it has none.

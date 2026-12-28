@@ -12,13 +12,13 @@ use sidekicks_contracts::artifacts::manifest::Extensible;
 use sidekicks_contracts::artifacts::operations::ArtifactPictureSize;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::plan::PlanId;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_session::create::transfer::{
-    AttachmentSelection, ChatDestination, ChatEntry, TransferAttachment as Attachment,
-    TransferAttachments, TransferError, TransferFiles, TransferIds, read_transfer_file,
-    write_transfer_file,
+    AttachmentSelection, ChatEntry, TransferAttachment as Attachment, TransferAttachments,
+    TransferError, TransferFiles, TransferIds, read_transfer_file, write_transfer_file,
 };
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::data_folder::removal::StoredTree;
@@ -391,7 +391,7 @@ impl TransferAttachments for PayloadStore {
         ids: &mut TransferIds,
         files: &AttachmentSelection,
         activate: bool,
-        chat: Option<ChatDestination>,
+        chat: Option<RepoMountId>,
         cancel: &CancellationToken,
     ) -> Result<TransferFiles, TransferError> {
         check_cancel(cancel)?;
@@ -441,22 +441,11 @@ impl TransferAttachments for PayloadStore {
             let workspace = match (&row.workspace_path, &chat) {
                 (None, _) => None,
                 (Some(_), None) => return Err(changed()),
-                (Some(entry), Some(chat)) => {
-                    let name = match (entry, &chat.prefix) {
-                        (ChatEntry::Root, prefix) => prefix.clone(),
-                        (ChatEntry::Relative(path), None) => Some(path.as_str().to_owned()),
-                        (ChatEntry::Relative(path), Some(prefix)) => {
-                            Some(format!("{prefix}/{}", path.as_str()))
-                        }
-                    };
-                    name.map(|name| {
-                        Ok::<_, TransferError>(ChatFolderPath {
-                            repo_mount_id: chat.mount,
-                            path: managed_name(name).ok_or_else(changed)?,
-                        })
-                    })
-                    .transpose()?
-                }
+                (Some(ChatEntry::Root), Some(_)) => None,
+                (Some(ChatEntry::Relative(path)), Some(mount)) => Some(ChatFolderPath {
+                    repo_mount_id: *mount,
+                    path: managed_name(path.as_str().to_owned()).ok_or_else(changed)?,
+                }),
             };
             if ids.destination == ids.source
                 && existing(reader, &row, workspace.as_ref(), &mut statements)?

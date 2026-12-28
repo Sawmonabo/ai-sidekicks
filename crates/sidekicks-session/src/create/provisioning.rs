@@ -91,7 +91,7 @@ static SELECT_SESSION_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
    FROM repo_mounts
   WHERE state = '{attached}'
     AND CASE WHEN @projectId IS NULL
-             THEN id IN (SELECT repo_mount_id FROM managed_folder_holds
+             THEN id IN (SELECT repo_mount_id FROM current_managed_folders
                           WHERE session_id = @sessionId)
              ELSE origin = '{attached_origin}' AND project_id = @projectId END",
         attached = <&'static str>::from(RepoMountState::Attached),
@@ -152,6 +152,9 @@ static SELECT_UNBORN_CHATS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT mount.managed_session_id, mount.place FROM repo_mounts AS mount
   WHERE mount.origin = '{managed}' AND {}
+    AND EXISTS (SELECT 1 FROM current_managed_folders AS founding
+                 WHERE founding.repo_mount_id = mount.id
+                   AND founding.session_id = mount.managed_session_id)
     AND NOT EXISTS (SELECT 1 FROM managed_folder_holds AS hold
                      WHERE hold.repo_mount_id = mount.id
                        AND hold.session_id <> mount.managed_session_id)

@@ -26,7 +26,7 @@ enum Publication {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct StagedFolder {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     pub(super) identity: DirectoryIdentity,
 }
 
@@ -53,6 +53,7 @@ impl StagedFolder {
         staging: &Path,
         target: &Path,
         abort: bool,
+        chat: Option<&super::chat::Repository>,
     ) -> Result<bool, TransferError> {
         let parent = target.parent().ok_or(TransferError::Invalid)?;
         if self.path.parent() != Some(staging) {
@@ -64,12 +65,20 @@ impl StagedFolder {
         if let Some(held) = root.folder_if_present(&self.path)? {
             held.require_identity(&self.path, self.identity)?;
             if abort {
+                if let Some(chat) = chat {
+                    chat.undo(&self.path)?;
+                }
                 held.remove_empty(&self.path)?;
                 source.flush(staging)?;
                 return Ok(false);
             }
-            if held.entry_names()?.next().transpose()?.is_some() {
-                return Err(TransferError::Conflict);
+            if let Some(chat) = chat {
+                chat.verify(&self.path)?;
+            }
+            for name in held.entry_names()? {
+                if chat.is_none() || name? != crate::git::GIT_ENTRY_NAME {
+                    return Err(TransferError::Conflict);
+                }
             }
             root.folder(&self.path)?
                 .require_identity(&self.path, self.identity)?;
@@ -208,7 +217,7 @@ impl InstallationFiles {
                 &Publication::Folder(directory.to_owned(), stage.clone()),
             )?;
             self.payload.check()?;
-            stage.finish(staging, directory, false)?;
+            stage.finish(staging, directory, false, None)?;
             self.receipt
                 .directories
                 .insert(directory.to_owned(), stage.identity);
@@ -242,6 +251,7 @@ impl InstallationFiles {
                         self.target.parent().ok_or(TransferError::Invalid)?,
                         &path,
                         abort,
+                        None,
                     )? {
                         self.receipt.directories.insert(path, stage.identity);
                     }

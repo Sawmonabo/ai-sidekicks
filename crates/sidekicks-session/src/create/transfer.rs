@@ -102,14 +102,6 @@ pub enum TransferError {
     Append(#[from] SessionEventAppendError),
 }
 
-/// The receiver's own managed folder. The mount root needs no extra path.
-pub struct ChatDestination {
-    /// The receiving managed mount.
-    pub mount: RepoMountId,
-    /// The working directory under the mount when the transfer targets a child.
-    pub prefix: Option<String>,
-}
-
 /// A version of the selected chat directory or one of its descendants.
 #[derive(Serialize, Deserialize)]
 pub enum ChatEntry {
@@ -172,7 +164,7 @@ pub trait TransferAttachments: Send + Sync + 'static {
         ids: &mut TransferIds,
         files: &AttachmentSelection,
         activate: bool,
-        chat: Option<ChatDestination>,
+        chat: Option<RepoMountId>,
         cancel: &CancellationToken,
     ) -> Result<TransferFiles, TransferError>;
     /// Reuse the artifact owner's plan fold for historical proposals and decisions.

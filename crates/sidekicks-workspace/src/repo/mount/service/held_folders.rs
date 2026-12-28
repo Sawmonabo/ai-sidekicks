@@ -39,7 +39,7 @@ const SELECT_HELD_MANAGED_FOLDERS_SQL: &str = "SELECT hold.repo_mount_id,
                      AND other.session_id <> hold.session_id), mount.place
      FROM managed_folder_holds AS hold
      JOIN repo_mounts AS mount ON mount.id = hold.repo_mount_id
-    WHERE hold.session_id = @session_id
+    WHERE hold.session_id = @session_id AND hold.state <> 'reserved'
     ORDER BY hold.repo_mount_id";
 
 /// A managed folder a chat holds, as its purge reads it before removing any file.
@@ -47,7 +47,7 @@ const SELECT_HELD_MANAGED_FOLDERS_SQL: &str = "SELECT hold.repo_mount_id,
 pub struct HeldManagedFolder {
     /// The folder's managed mount.
     pub repo_mount_id: RepoMountId,
-    /// The chat the folder is made for, whose id names the folder; it may be gone.
+    /// The stable directory key, even when the original chat no longer exists.
     pub founding_session_id: SessionId,
     /// Whether another chat holds the folder too, so this chat's purge keeps it.
     pub is_held_by_another: bool,
