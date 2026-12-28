@@ -1,12 +1,5 @@
 //! One answer, serialized against another resume or answer and guarded in the write itself.
 
-use sidekicks_contracts::session::restore::SnapshotId;
-use sidekicks_contracts::transcript::turn_attribution::RUN_START_POSITION;
-use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_provider::driver::native_helpers::{HelperRewind, HelperRewindResult};
-use sidekicks_provider::driver::record_reading::RecordAnchor;
-use sidekicks_queue::service::undo::order::helper::{HelperRestore, agreement_proof, record_proof};
-use sidekicks_session::checkpoints::store::{Checkpoint, CheckpointBoundary};
 use std::sync::Arc;
 
 use rusqlite::OptionalExtension as _;
@@ -19,14 +12,20 @@ use sidekicks_contracts::run::control::{
 };
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
-use sidekicks_contracts::session::restore::SessionRestoreRequest;
+use sidekicks_contracts::session::restore::{SessionRestoreRequest, SnapshotId};
+use sidekicks_contracts::transcript::turn_attribution::RUN_START_POSITION;
 use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::native_helpers::{HelperRewind, HelperRewindResult};
+use sidekicks_provider::driver::record_reading::RecordAnchor;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
+use sidekicks_queue::service::undo::order::helper::{HelperRestore, agreement_proof, record_proof};
 use sidekicks_session::checkpoints::store::restores::{
     AcceptedRestore, HelperCut, RestoreIdentity,
 };
+use sidekicks_session::checkpoints::store::{Checkpoint, CheckpointBoundary};
 use sidekicks_session::queue_store::current_interrupted_lead_run_statement;
 use sidekicks_session::run::conversation_anchors::ConversationRuns;
 use sidekicks_session::run::engine::undo::{RollbackCheckError, RollbackCompanions};

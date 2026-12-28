@@ -525,6 +525,7 @@ impl RunQueue {
                     &staged.undo_key,
                     receipt.clone(),
                     interrupted_receipt_statement(&reserved, &receipt.result),
+                    Vec::new(),
                     Some(&staged),
                 )
                 .await;
@@ -543,10 +544,12 @@ impl RunQueue {
         key: &ClientUuid,
         receipt: SessionRestoreCompletedPayload,
         record: WriteStatement,
+        helper_retirements: Vec<WriteStatement>,
         staged: Option<&StagedResend>,
     ) -> Result<(), QueueError> {
         let session_id = receipt.session_id;
         let mut statements = vec![record];
+        statements.extend(helper_retirements);
         if let Some(staged) = staged {
             statements.extend(return_staged_resend_statements(staged, &WireInstant::now()));
         }

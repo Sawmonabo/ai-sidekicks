@@ -514,7 +514,7 @@ async fn a_retried_undo_ends_applied(#[case] first_attempt: FirstAttempt) {
                 };
                 fixture
                     .queue
-                    .complete_restore(&undo_key, receipt, record, Some(&kept))
+                    .complete_restore(&undo_key, receipt, record, Vec::new(), Some(&kept))
                     .await
                     .expect("the edit was returned");
             }

@@ -2,6 +2,7 @@
 //! retains the identity so only this request can resume or read the saved draft.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
@@ -20,13 +21,14 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_provider::driver::native_helpers::HelperRewind;
 use sidekicks_store::database::statement::{
-    DATABASE_NOW_SQL, StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+    DATABASE_NOW_SQL, StatementBindings, WriteStatement, json_list_binding, nullable_text_binding,
+    text_binding,
 };
 use sidekicks_store::database::stored_column::{
     StoredJsonFault, optional_text_column, text_column,
 };
 
-use super::Checkpoint;
+use super::{Checkpoint, CheckpointBoundary, HelperWrite};
 use crate::checkpoints::put_back::PreparedFiles;
 use crate::checkpoints::restore_cuts::{FilesPutBack, record_cut_statement};
 use crate::queue_store::QueueItemReader;
@@ -322,6 +324,101 @@ pub struct PendingFiles {
     pub result: Option<FilesPutBack>,
     /// A newer turn or another restore can own these paths now.
     pub superseded: bool,
+}
+
+impl PendingFiles {
+    /// Retire only this confirmed helper cut's verified writes with the final receipt.
+    /// The shared prompt stays. Even a covered window stays if any of its paths remain.
+    pub fn retire_helper_writes(self, identity: &RestoreIdentity) -> Vec<WriteStatement> {
+        let point = &self.checkpoint;
+        let CheckpointBoundary::Helper { calls } = &point.boundary else {
+            return Vec::new();
+        };
+        let mut writes = Vec::new();
+        for first in self.plan.into_restored_versions() {
+            let Some(history) = first.helper else {
+                continue;
+            };
+            writes.push(HelperWrite {
+                checkpoint_id: first.checkpoint_id,
+                sequence: first.sequence,
+                recorded_at: history.recorded_at,
+                window_id: first.version.window_id,
+                tool_call_id: first.version.tool_call_id,
+            });
+            writes.extend(history.others);
+        }
+        if writes.is_empty() {
+            return Vec::new();
+        }
+        // The last sequence in a checkpoint can be reused. Check the original
+        // recording, call or window and owner even if a later turn has started.
+        const VERSIONS: &str = concat!(
+            "DELETE FROM checkpoint_versions WHERE rowid IN (
+                SELECT versions.rowid FROM json_each(@writes) AS saved
+                JOIN checkpoint_versions AS versions
+                  ON versions.checkpoint_id = saved.value ->> '$.checkpoint_id'
+                 AND versions.sequence = saved.value ->> '$.sequence'
+                 AND versions.recorded_at = saved.value ->> '$.recorded_at'
+                 AND versions.window_id IS saved.value ->> '$.window_id'
+                 AND versions.tool_call_id IS saved.value ->> '$.tool_call_id'
+                JOIN session_checkpoints AS checkpoints
+                  ON checkpoints.checkpoint_id = versions.checkpoint_id
+               WHERE checkpoints.session_id = @sessionId AND versions.after_image IS NOT NULL
+                 AND ",
+            helper_versions!(),
+            ")"
+        );
+        const WINDOWS: &str = concat!(
+            "DELETE FROM checkpoint_commands AS commands
+              WHERE commands.window_id IN (SELECT value FROM json_each(@windows))
+                AND commands.covered IS 1 AND ",
+            selected_commands!(),
+            " AND EXISTS (SELECT 1 FROM session_checkpoints
+                            WHERE checkpoint_id = commands.checkpoint_id
+                              AND session_id = @sessionId)
+              AND NOT EXISTS (SELECT 1 FROM checkpoint_versions
+                               WHERE checkpoint_id = commands.checkpoint_id
+                                 AND window_id = commands.window_id)"
+        );
+        let statement = |sql, selection| WriteStatement {
+            sql: Cow::Borrowed(sql),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@sessionId", identity.session_id.text().as_str()),
+                text_binding("@runId", point.run_id.text().as_str()),
+                json_list_binding("@helperCalls", calls),
+                selection,
+            ]),
+            expected_row_count: None,
+        };
+        let confirmed = WriteStatement {
+            sql: Cow::Borrowed(
+                "SELECT 1 FROM session_restore_cuts WHERE session_id = @sessionId
+                    AND client_idempotency_key = @key AND checkpoint = @point",
+            ),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@sessionId", identity.session_id.text().as_str()),
+                text_binding("@key", identity.key.as_str()),
+                text_binding(
+                    "@point",
+                    &serde_json::to_string(point).expect("a point is JSON"),
+                ),
+            ]),
+            expected_row_count: Some(1),
+        };
+        let mut statements = vec![
+            confirmed,
+            statement(VERSIONS, json_list_binding("@writes", &writes)),
+        ];
+        let windows = writes
+            .iter()
+            .filter_map(|write| write.window_id)
+            .collect::<HashSet<_>>();
+        if !windows.is_empty() {
+            statements.push(statement(WINDOWS, json_list_binding("@windows", &windows)));
+        }
+        statements
+    }
 }
 
 const PENDING: &str = "session_id = @sessionId AND client_idempotency_key = @key

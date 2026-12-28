@@ -332,6 +332,26 @@ pub struct StoredCheckpointVersion {
     pub sequence: SafeInt<0>,
     /// The version.
     pub version: CheckpointVersion,
+    /// A helper can own several writes behind this one before-image.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::checkpoints) helper: Option<HelperHistory>,
+}
+
+/// Only helper Undo needs to retire part of a checkpoint. Keep the first
+/// version's existing key and pin every other selected write on this path.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(in crate::checkpoints) struct HelperHistory {
+    recorded_at: WireInstant,
+    others: Vec<HelperWrite>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+struct HelperWrite {
+    checkpoint_id: SnapshotId,
+    sequence: SafeInt<0>,
+    recorded_at: WireInstant,
+    window_id: Option<CommandWindowId>,
+    tool_call_id: Option<ToolCallId>,
 }
 
 /// A command window as it opens, before the command runs.
@@ -838,6 +858,7 @@ pub(super) fn stored_version_of(row: &Row<'_>) -> rusqlite::Result<StoredCheckpo
     Ok(StoredCheckpointVersion {
         checkpoint_id: text_column(row, 0, snapshot_id)?,
         sequence: safe_int_column(row, 1)?,
+        helper: None,
         version: CheckpointVersion {
             path: text_column(row, 2, FilesystemPath::new)?,
             leg: text_column(row, 3, closed_word)?,

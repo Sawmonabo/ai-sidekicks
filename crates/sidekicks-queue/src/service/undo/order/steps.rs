@@ -296,7 +296,9 @@ impl UndoSteps for UndoService {
                             return Err(QueueError::from(unreadable()));
                         }
                     };
-                    let pending = proof.pending_files(reader)?.is_some();
+                    let pending = proof
+                        .pending_files(reader)?
+                        .map(|files| files.retire_helper_writes(&proof));
 
                     let returned = is_resend_returned(reader, session_id, &key)?;
                     let staged = read_staged_resend(reader, session_id, &key)?;
@@ -307,7 +309,7 @@ impl UndoSteps for UndoService {
                             .and_then(|cut| cut.cursor_result);
                         match cursor {
                             Some(Err(failure)) => Some(failure),
-                            None if pending => Some(SessionRestoreFailure {
+                            None if pending.is_some() => Some(SessionRestoreFailure {
                                 code: RefusalCode::SessionRestoreFailed,
                                 reason: NonEmptyText::new(
                                     "The conversation position couldn't be confirmed".to_owned(),
@@ -344,13 +346,19 @@ impl UndoSteps for UndoService {
             let unresolved = matches!(outcome, SessionRestoreOutcome::RestoreFinished {
                 failures: Some(failures), ..
             } if failures.files.is_some());
-            let record = if pending && unresolved {
+            let record = if pending.is_some() && unresolved {
                 identity.unresolved(outcome)
             } else {
                 identity.record(Some(outcome))
             };
             self.queue
-                .complete_restore(&identity.key, receipt, record, staged.as_ref())
+                .complete_restore(
+                    &identity.key,
+                    receipt,
+                    record,
+                    pending.unwrap_or_default(),
+                    staged.as_ref(),
+                )
                 .await
         }
         .boxed()

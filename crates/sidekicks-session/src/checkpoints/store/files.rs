@@ -29,8 +29,8 @@ use sidekicks_workspace::working_folder::{SessionWorkingFolder, read_working_fol
 use super::shadows::{Shadow, ShadowId, VolumeFolder, read_shadow, volume_folders};
 use super::uncovered::{UncoveredWork, uncovered_work};
 use super::{
-    Checkpoint, CheckpointBoundary, CheckpointVersion, ReachedBindings, StoredCheckpointVersion,
-    failed_edits,
+    Checkpoint, CheckpointBoundary, CheckpointVersion, HelperHistory, HelperWrite, ReachedBindings,
+    StoredCheckpointVersion, failed_edits,
 };
 use crate::checkpoints::after_images::{AfterImage, RecordedImage};
 use crate::checkpoints::command_windows::CommandWindows;
@@ -176,20 +176,25 @@ static WRITES: LazyLock<String> = LazyLock::new(|| {
                versions.rowid AS written,
                COALESCE(capture.started_at, versions.recorded_at) AS started,
                versions.kind, versions.copy_hash, versions.permissions, versions.shadow_id,
-               versions.leg
+               versions.leg,
+               CASE WHEN @helperCalls IS NOT NULL THEN json_object(
+                  'checkpoint_id', versions.checkpoint_id, 'sequence', versions.sequence,
+                  'recorded_at', versions.recorded_at, 'window_id', versions.window_id,
+                  'tool_call_id', versions.tool_call_id) END AS helper
         FROM session_checkpoints AS checkpoints
         JOIN checkpoint_versions AS versions ON versions.checkpoint_id = checkpoints.checkpoint_id
         LEFT JOIN checkpoint_commands AS capture ON capture.window_id = versions.window_id
         LEFT JOIN pending ON pending.path = versions.path
         WHERE {available})
     SELECT NULL AS session_id, path, after_image, written, kind, copy_hash, permissions,
-           shadow_id, leg
+           shadow_id, leg, helper
     FROM own
     UNION ALL
     SELECT CASE WHEN other.session_id <> @sessionId THEN other.session_id END,
            changes.path, CASE WHEN other.session_id <> @sessionId THEN changes.after_image END,
            changes.rowid AS written,
-           changes.kind, changes.copy_hash, changes.permissions, changes.shadow_id, changes.leg
+           changes.kind, changes.copy_hash, changes.permissions, changes.shadow_id,
+           changes.leg, NULL
      FROM (SELECT DISTINCT path FROM own) AS paths
      JOIN checkpoint_versions AS changes ON changes.path = paths.path
      JOIN session_checkpoints AS other ON other.checkpoint_id = changes.checkpoint_id
@@ -528,7 +533,7 @@ pub(in crate::checkpoints) fn read_file_plan(
             "The project’s undo points are still moving.",
         )));
     }
-    let versions = bindings.versions(&snapshot)?;
+    let mut versions = bindings.versions(&snapshot)?;
     if point.is_bring_back()
         && (versions.is_empty()
             || versions.iter().any(|stored| {
@@ -574,9 +579,29 @@ pub(in crate::checkpoints) fn read_file_plan(
     for row in snapshot
         .prepare_cached(&WRITES)?
         .query_map(bindings.params().as_slice(), |row| {
+            let path = text_column(row, 1, FilesystemPath::new)?;
+            // Only the first arm of WRITES names a selected version. Other
+            // writers can affect eligibility but never belong to this cut.
+            if let Some(write) =
+                optional_text_column(row, 9, |text| serde_json::from_str::<HelperWrite>(&text))?
+            {
+                let index = versions
+                    .binary_search_by(|stored| stored.version.path.cmp(&path))
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                let first = &mut versions[index];
+                let history = first.helper.get_or_insert_with(|| HelperHistory {
+                    recorded_at: write.recorded_at.clone(),
+                    others: Vec::new(),
+                });
+                if write.checkpoint_id == first.checkpoint_id && write.sequence == first.sequence {
+                    history.recorded_at = write.recorded_at;
+                } else {
+                    history.others.push(write);
+                }
+            }
             Ok((
                 optional_text_column(row, 0, |text| SessionId::new(&text))?,
-                text_column(row, 1, FilesystemPath::new)?,
+                path,
                 optional_text_column(row, 2, |text| serde_json::from_str::<RecordedImage>(&text))?,
                 text_column(row, 4, closed_word::<CheckpointVersionKind>)?,
                 row.get::<_, Option<String>>(5)?,

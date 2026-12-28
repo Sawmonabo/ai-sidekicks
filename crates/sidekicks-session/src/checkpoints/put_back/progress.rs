@@ -26,6 +26,7 @@ use super::{
     FilesPutBack, PutBackError, failure,
 };
 use crate::checkpoints::distribution;
+use crate::checkpoints::store::StoredCheckpointVersion;
 
 /// The immutable scope approved before the conversation cut and its per-path receipts.
 #[derive(Clone, Serialize, Deserialize)]
@@ -226,6 +227,19 @@ impl PreparedFiles {
             .paths
             .iter()
             .any(|state| matches!(state, PathState::Restored(_)))
+    }
+
+    /// Only verified publications can retire their own checkpoint writes.
+    pub(in crate::checkpoints) fn into_restored_versions(
+        self,
+    ) -> impl Iterator<Item = StoredCheckpointVersion> {
+        self.plan
+            .versions
+            .into_iter()
+            .zip(self.batch.paths)
+            .filter_map(|(version, state)| {
+                matches!(state, PathState::Restored(_)).then_some(version)
+            })
     }
 
     /// An accepted file is still unresolved. Final skips and verified successes never retry.
