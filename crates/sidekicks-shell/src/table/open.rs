@@ -74,6 +74,25 @@ enum Launch {
 }
 
 impl ShellTable {
+    /// An accepted open is already a writer, including before the PTY has a process id.
+    pub fn occupies_session(&self, session_id: &SessionId) -> bool {
+        self.shared
+            .lock_sessions()
+            .get(session_id)
+            .is_some_and(|session| {
+                !session.opening.is_empty()
+                    || session
+                        .shells
+                        .values()
+                        .any(|shell| matches!(shell.status(), TerminalShellStatus::Running {}))
+            })
+    }
+
+    /// Subscribe before reading occupancy, so a final shell exit cannot be missed.
+    pub fn activity(&self) -> watch::Receiver<()> {
+        self.shared.activity.subscribe()
+    }
+
     /// A conversation transfer is only available on the device hosting this session.
     /// Refuses another device, even if it can open a regular shell.
     pub fn require_host(
@@ -249,7 +268,9 @@ impl TableShared {
             Err(HandlerError::Refused(refusal))
                 if matches!(
                     refusal.code,
-                    RefusalCode::SessionNotFound | RefusalCode::TerminalChatUnsupported
+                    RefusalCode::SessionNotFound
+                        | RefusalCode::TerminalChatUnsupported
+                        | RefusalCode::SessionChangeRefused
                 ) =>
             {
                 return Err(HandlerError::Refused(refusal));

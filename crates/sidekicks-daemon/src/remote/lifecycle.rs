@@ -4,7 +4,7 @@
 
 use std::error::Error;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -34,6 +34,7 @@ use super::relay;
 use super::shared_ports::SharedPorts;
 use crate::daemon::machine_settings::file::{MachineSettingsFile, MachineSettingsFileError};
 use crate::hosted_account::{DeviceFollower, HostedSignIn, RemoteGrant};
+use crate::ipc::handlers::session::transfer::SessionTransfers;
 use crate::ipc::local_gateway::GatewayServices;
 use crate::orchestration::session_messages::SessionMessageService;
 
@@ -68,6 +69,7 @@ pub(crate) struct RemoteControl {
     shared_ports: Arc<SharedPorts>,
     attention: Arc<AttentionService>,
     messages: Arc<SessionMessageService>,
+    transfers: OnceLock<Weak<SessionTransfers>>,
     clients: clients::Requests,
     changes: Mutex<()>,
     // Held only by the cancellable connection scope. A turn-off waits for it to drain.
@@ -105,6 +107,11 @@ impl RemoteStart {
 }
 
 impl RemoteControl {
+    /// Share the enabled machine lifetime without retaining the method registry.
+    pub(crate) fn bind_transfers(&self, transfers: &Arc<SessionTransfers>) {
+        assert!(self.transfers.set(Arc::downgrade(transfers)).is_ok());
+    }
+
     /// Bind the existing account and settings writer without starting remote work.
     /// Fails if either method is already registered.
     pub(crate) fn new(
@@ -120,6 +127,7 @@ impl RemoteControl {
             shared_ports: start.shared_ports,
             attention: start.attention,
             messages: Arc::clone(messages),
+            transfers: OnceLock::new(),
             clients: clients::Requests::default(),
             changes: Mutex::new(()),
             connected: Mutex::new(()),
@@ -568,8 +576,17 @@ impl RemoteControl {
             .account
             .follow_devices(grant, watch.receiver(), connections, follower);
         tokio::pin!(devices);
-        let messages = follower.follow_messages(grant, &self.messages);
+        let transfers = self.transfers.get().and_then(Weak::upgrade);
+        let messages = follower.follow_messages(grant, &self.messages, transfers.as_deref());
         tokio::pin!(messages);
+        let delivery = async {
+            if let Some(service) = &transfers {
+                service.follow(grant).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(delivery);
         let mut changes = self.changed.subscribe();
         let mut registered = true;
         let mut displaced = self
@@ -608,6 +625,7 @@ impl RemoteControl {
                         biased;
                         () = &mut end => return Ok(SessionChange::Stop),
                         () = &mut messages => return Ok(SessionChange::Stop),
+                        () = &mut delivery => return Ok(SessionChange::Stop),
                         result = &mut devices => {
                             result?;
                             return Err(HandlerError::Internal("the device feed ended".into()));

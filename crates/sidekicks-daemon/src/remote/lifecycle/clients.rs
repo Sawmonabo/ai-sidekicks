@@ -106,6 +106,9 @@ impl RemoteControl {
         *lock(&self.clients.0) = Some(sender);
         // The device list may already have arrived during registration.
         let ready = || {
+            if let Some(transfers) = self.transfers.get().and_then(Weak::upgrade) {
+                transfers.wake();
+            }
             if let Some(peers) = self.messages.peers.get() {
                 peers.outbox.send_replace(());
             }

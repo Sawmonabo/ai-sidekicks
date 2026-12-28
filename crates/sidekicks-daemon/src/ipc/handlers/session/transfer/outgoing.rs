@@ -1,0 +1,616 @@
+//! The source keeps the capture until it has a durable activation receipt. Connection
+//! loss resumes from the receiver's own inventory, including after a service restart.
+
+use std::sync::Arc;
+
+use futures::StreamExt as _;
+use futures::stream::FuturesUnordered;
+use sidekicks_client::daemon_connection::LINK_REOPEN_WINDOW;
+use sidekicks_client::error::ClientError;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::session::ownership::ConversationWriter;
+use sidekicks_contracts::session::transfer::{
+    SessionTransferActivate, SessionTransferDiscard, SessionTransferId,
+    SessionTransferMode as Mode, SessionTransferPhase as Phase, SessionTransferPrepare,
+    SessionTransferPrepareRequest, SessionTransferReceipt, SessionTransferRequest,
+    SessionTransferStatus, SessionTransferVerify,
+};
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_ipc::redaction::RedactedError;
+use sidekicks_ipc::registry::{HandlerContext, HandlerError};
+use sidekicks_provider::driver::session_messages::WriterRead;
+use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::events::session::ownership::SESSION_WRITES;
+use tokio_util::sync::CancellationToken;
+
+use super::preview::Busy;
+use super::store::{Operation, phase, statement};
+use super::{
+    Endpoint, RemoteGrant, SessionTransfers, blocks, changed, denied, internal, refuse,
+    remote_error, transfer_error,
+};
+use crate::remote::relay::client::RemoteClient;
+
+struct Running<'scope> {
+    service: &'scope SessionTransfers,
+    id: SessionTransferId,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if let Some(token) = lock(&self.service.running).remove(&self.id) {
+            token.cancel();
+        }
+    }
+}
+
+impl SessionTransfers {
+    async fn owned(
+        &self,
+        request: SessionTransferRequest,
+        context: &HandlerContext,
+    ) -> Result<Operation, HandlerError> {
+        let op = self
+            .operation(request.transfer_id)
+            .await?
+            .ok_or_else(changed)?;
+        if op.incoming || context.origin.device_id() != Some(&op.plan.device_id) {
+            return Err(denied());
+        }
+        Ok(op)
+    }
+
+    pub(super) async fn cancel(
+        self: Arc<Self>,
+        request: SessionTransferRequest,
+        context: HandlerContext,
+    ) -> Result<SessionTransferStatus, HandlerError> {
+        let id = request.transfer_id;
+        let acceptance = Arc::clone(&self.acceptance);
+        // Keep the wake and cancellation paired with the commit, even when the
+        // requesting window closes before receiving the result. This hold only
+        // serializes user decisions, never delivery.
+        acceptance
+            .run_held(
+                id,
+                async move {
+                    let op = self.owned(request, &context).await?;
+                    let session = op.plan.session_id;
+                    if op.phase != Phase::Canceled {
+                        self.write(session, vec![op.cancel(None)]).await?;
+                        if let Some(token) = lock(&self.running).get(&id) {
+                            token.cancel();
+                        }
+                        self.wake();
+                    }
+                    self.status(session).await
+                },
+                |_| {},
+            )
+            .await
+            .map_err(internal)?
+    }
+
+    pub(super) async fn retry(
+        &self,
+        request: SessionTransferRequest,
+        context: HandlerContext,
+    ) -> Result<SessionTransferStatus, HandlerError> {
+        let op = self.owned(request, &context).await?;
+        let grant = self.hosted.remote_grant().await.ok_or_else(denied)?;
+        original_endpoint(&grant, &op)?;
+        let session = op.plan.session_id;
+        if op.retry {
+            let resume = statement(
+                "UPDATE session_transfers SET retry=0,reason=NULL
+                 WHERE id=? AND retry=1 AND incoming=0",
+                vec![request.transfer_id.to_string().into()],
+            );
+            self.hosted
+                .with_grant(&grant, self.write(session, vec![resume]))
+                .await?;
+        }
+        self.wake();
+        self.status(session).await
+    }
+
+    /// The enabled registration owns this future. Dropping it cancels the network
+    /// waits. A local disk or database effect keeps its operation hold until settled.
+    pub(crate) async fn follow(self: &Arc<Self>, grant: &RemoteGrant) {
+        let mut active = FuturesUnordered::new();
+        self.wake();
+        loop {
+            tokio::select! {
+                biased;
+                () = grant.stop.cancelled() => return,
+                () = self.stop.cancelled() => return,
+                Some(rescan) = active.next(), if !active.is_empty() => {
+                    if rescan { self.wake(); }
+                    continue;
+                },
+                () = self.wake.notified() => {}
+            }
+            if grant.active_machines().is_none() {
+                continue;
+            }
+            let ids = match self.pending().await {
+                Ok(ids) => ids,
+                Err(error) => {
+                    log_error(&error);
+                    continue;
+                }
+            };
+            for id in ids {
+                let cancel = grant.stop.child_token();
+                {
+                    let mut running = lock(&self.running);
+                    if running.contains_key(&id) {
+                        continue;
+                    }
+                    running.insert(id, cancel.clone());
+                }
+                let service = Arc::clone(self);
+                let grant = grant.clone();
+                let running = Running { service: self, id };
+                active.push(async move {
+                    let _running = running;
+                    let work = Arc::clone(&service.operations);
+                    let stop = cancel.clone();
+                    let task = async move {
+                        let _resource = grant.hold().ok_or(HandlerError::Canceled)?;
+                        service.execute(id, &grant, &stop).await
+                    };
+                    match work.run_held(id, task, |_| {}).await {
+                        Ok(Ok(rescan)) => rescan || cancel.is_cancelled(),
+                        Ok(Err(error)) => {
+                            log_error(&error);
+                            cancel.is_cancelled()
+                        }
+                        Err(error) => {
+                            log_error(&internal(error));
+                            false
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    async fn execute(
+        &self,
+        id: SessionTransferId,
+        grant: &RemoteGrant,
+        cancel: &CancellationToken,
+    ) -> Result<bool, HandlerError> {
+        let Some(mut op) = self.operation(id).await? else {
+            return Ok(false);
+        };
+        if matches!(op.phase, Phase::Complete | Phase::Canceled | Phase::Failed) {
+            let _drain = self.staging.write(id).await;
+            let removed = op.storage.is_some();
+            self.clear(&op).await?;
+            if op.discard_pending {
+                let endpoint = original_endpoint(grant, &op)?;
+                if !endpoint.reachable {
+                    return Ok(removed);
+                }
+                let client = self
+                    .control
+                    .machine_client(grant, &op.plan.machine_id, cancel)
+                    .await?;
+                check_live(grant, &endpoint, cancel)?;
+                let answer = client
+                    .rpc
+                    .call_until::<SessionTransferDiscard>(
+                        &SessionTransferRequest { transfer_id: id },
+                        cancel,
+                    )
+                    .await
+                    .map_err(remote_error)?;
+                if !matches!(answer.phase, None | Some(Phase::Canceled)) {
+                    return Err(changed());
+                }
+                self.writer
+                    .write(vec![statement(
+                        "UPDATE session_transfers SET discard_pending=0
+                     WHERE id=? AND discard_pending=1",
+                        vec![id.to_string().into()],
+                    )])
+                    .await
+                    .map_err(internal)?;
+                return Ok(true);
+            }
+            return Ok(removed);
+        }
+        if op.incoming || op.retry {
+            return Ok(false);
+        }
+        let Err(error) = self.run(&mut op, grant, cancel).await else {
+            return Ok(true);
+        };
+        if cancel.is_cancelled() || grant.stop.is_cancelled() {
+            return Ok(false);
+        }
+        log_error(&error);
+        let Some(current) = self.operation(id).await? else {
+            return Ok(false);
+        };
+        if matches!(
+            current.phase,
+            Phase::Complete | Phase::Canceled | Phase::Failed
+        ) {
+            return Ok(true);
+        }
+        let reason = match &error {
+            HandlerError::Refused(problem) if problem.message.chars().count() <= 1024 => {
+                problem.message.as_str()
+            }
+            _ if disconnected(&error) => "Connect the receiving computer and try again",
+            _ => "Couldn’t finish the transfer · Try again",
+        };
+        // A stale selection cannot be repaired by retransmitting the same bytes.
+        // After cutover the only permitted repair is finishing this same activation.
+        let failed = current.phase != Phase::Opening
+            && matches!(&error,
+            HandlerError::Refused(problem)
+                if problem.code == RefusalCode::SessionChangeRefused);
+        let save = if failed {
+            current.cancel(Some(reason))
+        } else {
+            statement(
+                "UPDATE session_transfers SET retry=1,reason=? WHERE id=? AND phase=? AND retry=0",
+                vec![
+                    reason.to_owned().into(),
+                    id.to_string().into(),
+                    phase(current.phase),
+                ],
+            )
+        };
+        self.write(current.plan.session_id, vec![save]).await?;
+        Ok(failed)
+    }
+
+    async fn run(
+        &self,
+        op: &mut Operation,
+        grant: &RemoteGrant,
+        cancel: &CancellationToken,
+    ) -> Result<(), HandlerError> {
+        let endpoint = original_endpoint(grant, op)?;
+        if op.phase == Phase::Waiting {
+            self.wait_for_idle(op, grant, &endpoint, cancel).await?;
+        }
+        check_live(grant, &endpoint, cancel)?;
+        if op.phase == Phase::Preparing {
+            self.capture(op, cancel).await?;
+        }
+        check_live(grant, &endpoint, cancel)?;
+        let client = self
+            .control
+            .machine_client(grant, &endpoint.machine, cancel)
+            .await?;
+        let mut status = client.status.clone();
+        let mut failed = None;
+        loop {
+            let waiting = endpoint.connected_generation(grant, &mut status, failed);
+            let generation = tokio::select! {
+                () = cancel.cancelled() => return Err(HandlerError::Canceled),
+                ready = tokio::time::timeout(LINK_REOPEN_WINDOW, waiting) => {
+                    ready.map_err(internal)?.map_err(internal)?.ok_or_else(denied)?
+                }
+            };
+            let result = self.deliver(op, grant, &endpoint, &client, cancel).await;
+            match result {
+                Err(error) if disconnected(&error) => failed = Some(generation),
+                outcome => return outcome,
+            }
+        }
+    }
+
+    async fn wait_for_idle(
+        &self,
+        op: &mut Operation,
+        grant: &RemoteGrant,
+        endpoint: &Endpoint,
+        cancel: &CancellationToken,
+    ) -> Result<(), HandlerError> {
+        let session = op.plan.session_id;
+        let mut events = self.followers.change_count(&session);
+        let mut terminals = self.shells.activity();
+        loop {
+            check_live(grant, endpoint, cancel)?;
+            drop(events.borrow_and_update());
+            drop(terminals.borrow_and_update());
+            let hold = self.transition_lock.acquire(session).await;
+            let source = self.source(session, true).await?;
+            if source.provider != op.plan.provider
+                || (op.plan.mode == Mode::Move && source.ownership != op.revision)
+            {
+                return Err(changed());
+            }
+            if matches!(source.waiting, Some(Busy::Reconciling)) {
+                return Err(refuse("Wait for terminal history to load and try again"));
+            }
+            let Some(busy) = source.waiting else {
+                let Some(_admission) = SESSION_WRITES.try_write(session) else {
+                    drop(hold);
+                    tokio::select! {
+                        () = cancel.cancelled() => return Err(HandlerError::Canceled),
+                        free = SESSION_WRITES.write(session) => drop(free),
+                    }
+                    continue;
+                };
+                self.provider_sessions
+                    .require_writer(session, WriterRead::Current)
+                    .await
+                    .map_err(|_| refuse("Check the conversation history before moving it"))?;
+                op.plan.revision = source.revision;
+                let freeze = statement(
+                    "UPDATE session_transfers SET phase='preparing',reason=NULL,plan=?
+                     WHERE id=? AND phase='waiting' AND retry=0
+                     AND NOT EXISTS(SELECT 1 FROM session_frozen WHERE session_id=?3)
+                     AND (SELECT MAX(sequence) FROM session_events WHERE session_id=?3)=?4",
+                    vec![
+                        serde_json::to_string(&op.plan).map_err(internal)?.into(),
+                        op.plan.transfer_id.to_string().into(),
+                        session.to_string().into(),
+                        i64::from(source.revision).into(),
+                    ],
+                );
+                check_live(grant, endpoint, cancel)?;
+                self.hosted
+                    .with_grant(grant, self.write(session, vec![freeze]))
+                    .await?;
+                op.phase = Phase::Preparing;
+                return Ok(());
+            };
+            drop(hold);
+            if op.reason.as_ref().map(|v| v.as_str()) != Some(busy.reason()) {
+                let update = statement(
+                    "UPDATE session_transfers SET reason=? WHERE id=? AND phase='waiting'",
+                    vec![
+                        busy.reason().to_owned().into(),
+                        op.plan.transfer_id.to_string().into(),
+                    ],
+                );
+                self.write(session, vec![update]).await?;
+                op.reason = Some(super::preview::words(busy.reason()));
+            }
+            tokio::select! {
+                () = cancel.cancelled() => return Err(HandlerError::Canceled),
+                result = events.changed() => result.map_err(internal)?,
+                result = terminals.changed(), if matches!(busy, Busy::Terminal) =>
+                    result.map_err(internal)?,
+                result = self.provider_sessions.conversation_writer(session,WriterRead::AfterExit),
+                    if matches!(busy, Busy::External) => {
+                        if result.map_err(internal)? != ConversationWriter::Available {
+                            return Err(refuse("Check the conversation history before moving it"));
+                        }
+                    }
+            }
+        }
+    }
+
+    async fn frozen(&self, op: &Operation) -> Result<(), HandlerError> {
+        let source = self.source(op.plan.session_id, false).await?;
+        if source.provider != op.plan.provider
+            || source.revision != op.plan.revision
+            || (op.plan.mode == Mode::Move && source.ownership != op.revision)
+        {
+            return Err(changed());
+        }
+        if let Some(busy) = source.waiting {
+            return Err(refuse(busy.reason()));
+        }
+        Ok(())
+    }
+
+    async fn capture(
+        &self,
+        op: &mut Operation,
+        cancel: &CancellationToken,
+    ) -> Result<(), HandlerError> {
+        let id = op.plan.transfer_id;
+        let session = op.plan.session_id;
+        let transition = self.transition_lock.acquire(session).await;
+        if cancel.is_cancelled() {
+            return Err(HandlerError::Canceled);
+        }
+        self.frozen(op).await?;
+        if !self
+            .idle_sleep
+            .release_for_transfer(&transition)
+            .await
+            .map_err(internal)?
+        {
+            return Err(refuse("Finish current work before moving the session"));
+        }
+        drop(transition);
+        if op.storage.is_some() {
+            // A crash before committing the inventory never exposed these bytes.
+            self.clear(op).await?;
+            op.storage = None;
+        }
+        if cancel.is_cancelled() {
+            return Err(HandlerError::Canceled);
+        }
+        let root = self.allocate(op).await?;
+        let files = self
+            .forks
+            .capture_transfer(
+                root.path(),
+                &op.plan,
+                op.destination,
+                self.payloads.as_ref(),
+            )
+            .await
+            .map_err(transfer_error)?;
+        let (total, inventory) = blocks::capture(self, &id, &root, files, cancel).await?;
+        op.total = SafeInt::new(total).ok_or_else(changed)?;
+        op.inventory = Some(inventory.clone());
+        self.frozen(op).await?;
+        self.write(
+            session,
+            vec![statement(
+                "UPDATE session_transfers SET phase='sending',total=?,inventory_digest=?
+             WHERE id=? AND phase='preparing' AND retry=0",
+                vec![
+                    i64::from(op.total).into(),
+                    inventory.as_str().to_owned().into(),
+                    id.to_string().into(),
+                ],
+            )],
+        )
+        .await?;
+        op.phase = Phase::Sending;
+        Ok(())
+    }
+
+    pub(super) async fn authorize_send(&self, id: &SessionTransferId) -> Result<(), HandlerError> {
+        let id = *id;
+        let grant = self.hosted.remote_grant().await.ok_or_else(denied)?;
+        let (machine, pin): (String, String) = self
+            .read(move |db| {
+                Ok(db
+                    .prepare_cached(
+                        "SELECT machine_id,pin FROM session_transfers WHERE id=? AND incoming=0
+                   AND retry=0 AND phase IN ('sending','checking','opening')",
+                    )?
+                    .query_row([id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))?)
+            })
+            .await?;
+        let machine =
+            sidekicks_contracts::machine::id::MachineId::new(machine).ok_or_else(denied)?;
+        Endpoint::of(&grant, &machine)
+            .filter(|endpoint| endpoint.pin == pin)
+            .ok_or_else(denied)?;
+        Ok(())
+    }
+
+    async fn deliver(
+        &self,
+        op: &mut Operation,
+        grant: &RemoteGrant,
+        endpoint: &Endpoint,
+        client: &RemoteClient,
+        cancel: &CancellationToken,
+    ) -> Result<(), HandlerError> {
+        let id = op.plan.transfer_id;
+        let request = SessionTransferRequest { transfer_id: id };
+        let session = op.plan.session_id;
+        check_live(grant, endpoint, cancel)?;
+        let remote = if op.phase == Phase::Opening {
+            client
+                .rpc
+                .call_current::<SessionTransferReceipt>(&request, cancel)
+                .await
+                .map_err(remote_error)?
+        } else {
+            self.authorize_send(&id).await?;
+            client
+                .rpc
+                .call_current::<SessionTransferPrepare>(
+                    &SessionTransferPrepareRequest {
+                        plan: op.plan.clone(),
+                        destination_session_id: op.destination,
+                        ownership_revision: op.revision,
+                        inventory_digest: op.inventory.clone().ok_or_else(changed)?,
+                        total_bytes: op.total,
+                    },
+                    cancel,
+                )
+                .await
+                .map_err(remote_error)?
+        };
+        let mut received = remote.phase;
+        if received == Some(Phase::Sending) {
+            let root = self.storage(op).await?;
+            blocks::send(self, &id, &root, client, cancel).await?;
+        }
+        if op.phase == Phase::Sending {
+            self.write(session, vec![op.advance(Phase::Checking)])
+                .await?;
+            op.phase = Phase::Checking;
+        }
+        if received == Some(Phase::Sending)
+            || (received == Some(Phase::Checking) && op.phase != Phase::Opening)
+        {
+            check_live(grant, endpoint, cancel)?;
+            received = client
+                .rpc
+                .call_current::<SessionTransferVerify>(&request, cancel)
+                .await
+                .map_err(remote_error)?
+                .phase;
+        }
+        if op.phase == Phase::Checking {
+            if received != Some(Phase::Checking) {
+                return Err(changed());
+            }
+            if op.plan.mode == Mode::Move {
+                let root = self.storage(op).await?;
+                self.forks
+                    .verify_transfer(root.path(), &op.plan)
+                    .await
+                    .map_err(transfer_error)?;
+            }
+            let _transition = self.transition_lock.acquire(session).await;
+            if op.plan.mode == Mode::Move {
+                self.frozen(op).await?;
+            }
+            check_live(grant, endpoint, cancel)?;
+            self.hosted
+                .with_grant(grant, self.write(session, op.relinquish()))
+                .await?;
+            op.phase = Phase::Opening;
+        }
+        if received == Some(Phase::Checking) {
+            check_live(grant, endpoint, cancel)?;
+            received = client
+                .rpc
+                .call_current::<SessionTransferActivate>(&request, cancel)
+                .await
+                .map_err(remote_error)?
+                .phase;
+        }
+        if received != Some(Phase::Complete) {
+            return Err(changed());
+        }
+        self.write(session, vec![op.advance(Phase::Complete)]).await
+    }
+}
+
+fn original_endpoint(grant: &RemoteGrant, op: &Operation) -> Result<Endpoint, HandlerError> {
+    if op.incoming || grant.identity.machine_id != op.plan.source_machine_id {
+        return Err(denied());
+    }
+    Endpoint::of(grant, &op.plan.machine_id)
+        .filter(|endpoint| endpoint.pin == op.pin)
+        .ok_or_else(denied)
+}
+
+fn check_live(
+    grant: &RemoteGrant,
+    endpoint: &Endpoint,
+    cancel: &CancellationToken,
+) -> Result<(), HandlerError> {
+    if cancel.is_cancelled() || grant.stop.is_cancelled() {
+        return Err(HandlerError::Canceled);
+    }
+    if !endpoint.current(grant) {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+fn disconnected(error: &HandlerError) -> bool {
+    matches!(error,HandlerError::Internal(source) if matches!(
+        source.downcast_ref::<ClientError>(),Some(ClientError::Unavailable{..})))
+}
+
+fn log_error(error: &HandlerError) {
+    tracing::warn!(
+        error = &RedactedError::new(error) as &(dyn std::error::Error + 'static),
+        "could not finish a session transfer"
+    );
+}

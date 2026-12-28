@@ -256,6 +256,20 @@ fn read_shell_settings(
         async move {
             let project_rows = reads
                 .read(ReadLength::Short, move |connection| {
+                    // An open reserves a table slot before this read. A transfer checks
+                    // those reservations again after its durable admission freeze.
+                    if !sidekicks_store::events::session::ownership::writable(
+                        connection, session_id,
+                    )
+                    .map_err(WorkingFolderReadError::from)?
+                    {
+                        return Err(ShellSessionReadError::Folder(
+                            WorkingFolderReadError::Refused(DomainError::new(
+                                "Open the terminal on the computer running this session",
+                                RefusalCode::SessionChangeRefused,
+                            )),
+                        ));
+                    }
                     let folder = read_working_folder(connection, &session_id)?;
                     Ok::<_, ShellSessionReadError>(read_project_environment_rows(
                         connection, &folder,

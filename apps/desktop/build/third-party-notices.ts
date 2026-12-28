@@ -141,6 +141,12 @@ export function thirdPartyNoticesPlugins(
           );
         });
         mkdirSync(THIRD_PARTY_NOTICES_DIRECTORY, { recursive: true });
+        if (bundleName === "main") {
+          writeFileSync(
+            path.join(THIRD_PARTY_NOTICES_DIRECTORY, "daemon.txt"),
+            readFileSync(new URL("../../../crates/sidekicks-daemon/NOTICE", import.meta.url)),
+          );
+        }
         writeFileSync(
           path.join(THIRD_PARTY_NOTICES_DIRECTORY, `${bundleName}.txt`),
           thirdParty.length === 0

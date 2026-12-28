@@ -133,6 +133,7 @@ impl DeviceFollower {
         &self,
         grant: &RemoteGrant,
         messages: &crate::orchestration::session_messages::SessionMessageService,
+        transfers: Option<&crate::ipc::handlers::session::transfer::SessionTransfers>,
     ) {
         let mut readings = self.values.subscribe();
         let mut identities = grant.peers();
@@ -148,6 +149,9 @@ impl DeviceFollower {
                 ()=&mut following=>return,
             }
             peers.outbox.send_replace(());
+            if let Some(transfers) = transfers {
+                transfers.wake();
+            }
         }
     }
 

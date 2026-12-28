@@ -17,6 +17,8 @@ use sidekicks_contracts::preview::page_host::PREVIEW_PAGE_LINK_METHOD_DESCRIPTOR
 use sidekicks_contracts::preview::page_host::PreviewSaveRead;
 use sidekicks_contracts::preview::port::PreviewPortShareSubscribe;
 use sidekicks_contracts::session::peer::SESSION_PEER_METHOD_DESCRIPTORS;
+use sidekicks_contracts::session::transfer::SESSION_TRANSFER_PEER_METHOD_DESCRIPTORS;
+use sidekicks_contracts::session::transfer::blocks::SESSION_TRANSFER_BLOCK_METHOD_DESCRIPTORS;
 use sidekicks_ipc::registry::{
     DispatchError, EncodedFeed, EncodedValue, HandlerContext, Reply, Request, read_params,
 };
@@ -55,6 +57,8 @@ fn eligible(method: &str) -> bool {
         && !SESSION_PEER_METHOD_DESCRIPTORS
             .methods
             .iter()
+            .chain(SESSION_TRANSFER_PEER_METHOD_DESCRIPTORS.methods)
+            .chain(SESSION_TRANSFER_BLOCK_METHOD_DESCRIPTORS.methods)
             .chain(PREVIEW_PAGE_LINK_METHOD_DESCRIPTORS.methods)
             .chain(MACHINE_METHOD_DESCRIPTORS.methods)
             .any(|entry| entry.method == method)
