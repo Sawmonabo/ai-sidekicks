@@ -610,10 +610,8 @@ async fn apply_turn_settings(
 }
 
 /// A run's turn as `turn/start` carries it, and what the turn changes once Codex accepts it: the
-/// effective permission level determines the reviewer. Resolve the requested output speed
-/// against the current model catalog. Commands run on the session's own
-/// environment, added first where the service has not had it since its start. Fails as the
-/// catalog read or the environment's add fails.
+/// effective permission level determines the reviewer. Resolve output speed against the
+/// current model catalog and add the session environment if needed. Either step can fail.
 pub(crate) async fn compose_run_turn(
     record: &mut CodexSessionRecord,
     connection: &CodexAppServerConnection,
@@ -644,6 +642,7 @@ pub(crate) async fn compose_run_turn(
         .compose(connection, &record.provider_account_id, &turn.messages)
         .await?;
     let params = CodexTurnStartParams {
+        additional_context: record.input_context(&record.thread_id),
         cyber_access_program,
         skill_pack,
         thread_id: record.thread_id.clone(),

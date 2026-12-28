@@ -1,10 +1,30 @@
-//! Conversation instructions for one Codex start, fork or reactivation.
+//! Conversation instructions and the client context delivered with a lead's input.
 
-use sidekicks_provider::hand_over::PlanningTranscript;
-
-use super::CodexThreadSettings;
+use super::{CodexInputContext, CodexThreadSettings};
+use crate::app_server_protocol::{AdditionalContextEntry, AdditionalContextKind};
 use crate::mcp::session_table::CodexLoadedServers;
+use crate::session::state::CodexSessionRecord;
 use crate::tools::CodexToolAccess;
+
+impl CodexSessionRecord {
+    /// A resumed thread can keep its earlier developer instructions. Send the complete
+    /// client context with the input so Codex can compare each stable key with its history.
+    pub(crate) fn input_context(&self, thread_id: &str) -> Option<CodexInputContext> {
+        if thread_id != self.thread_id || self.thread_settings.agent.is_some() {
+            return None;
+        }
+        let transcript = self.thread_settings.planning_transcript.as_ref()?;
+        let entry = AdditionalContextEntry {
+            kind: AdditionalContextKind::Application,
+            value: transcript.context().to_owned(),
+            name: None,
+        };
+        Some(CodexInputContext::from([(
+            "planning_transcript".to_owned(),
+            entry,
+        )]))
+    }
+}
 
 impl CodexThreadSettings {
     /// A copy has no session callbacks. Only its existing grants can require an override.
@@ -21,9 +41,6 @@ impl CodexThreadSettings {
             agent.as_deref(),
             notes.as_deref(),
             loaded.session_instructions,
-            self.planning_transcript
-                .as_ref()
-                .map(PlanningTranscript::context),
         ];
         if additions.iter().all(Option::is_none) {
             return None;

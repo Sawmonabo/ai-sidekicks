@@ -533,6 +533,7 @@ pub(crate) async fn start_turn(
         .request_guarded_start(
             TURN_START_METHOD,
             &CodexTurnStartParams {
+                additional_context: None,
                 cyber_access_program: None,
                 skill_pack: std::sync::Arc::clone(skill_pack),
                 thread_id: copy_thread_id.to_owned(),

@@ -7,6 +7,7 @@
 //! `turn/start` and `thread/settings/update` params, whose members carry absent, `null` and a value
 //! as three meanings, and the Build or Plan collaboration mode they carry.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -22,9 +23,9 @@ use sidekicks_provider::driver::session_control::{
 use sidekicks_std::file::real_location::resolve_real_location;
 
 use crate::app_server_protocol::{
-    ApprovalsReviewer, AskForApproval, CollaborationMode, ModeKind, ReasoningEffort, Settings,
-    ThreadForkParams, ThreadHistoryMode, ThreadResumeParams, ThreadStartParams,
-    TurnEnvironmentParams, UserInput,
+    AdditionalContextEntry, ApprovalsReviewer, AskForApproval, CollaborationMode, ModeKind,
+    ReasoningEffort, Settings, ThreadForkParams, ThreadHistoryMode, ThreadResumeParams,
+    ThreadStartParams, TurnEnvironmentParams, UserInput,
 };
 use crate::lifecycle::naming::REASONING_EFFORT_KEY;
 use crate::mcp::session_table::CodexLoadedServers;
@@ -179,6 +180,9 @@ enum ThreadOpening<'a> {
 #[serde(transparent)]
 pub(crate) struct CodexServiceTierChange(pub(crate) Option<String>);
 
+/// The active client context shared by turn starts and steers.
+pub(crate) type CodexInputContext = HashMap<String, AdditionalContextEntry>;
+
 /// The `turn/start` params the daemon sends: the turn's input and the overrides it carries from
 /// that turn on. `service_tier` keeps its three meanings: absent keeps the thread's tier, `null`
 /// returns it to standard, a value sets it.
@@ -198,6 +202,9 @@ pub(crate) struct CodexTurnStartParams {
     pub(crate) thread_id: String,
     /// The turn's input.
     pub(crate) input: Vec<UserInput>,
+    /// Omission keeps Codex's active context. A map replaces the entire set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) additional_context: Option<CodexInputContext>,
     /// Who answers the turn's asks, from this turn on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) approvals_reviewer: Option<ApprovalsReviewer>,

@@ -361,6 +361,7 @@ pub(super) fn terminal_turn_params(
     client_user_message_id: Option<String>,
 ) -> CodexTurnStartParams {
     CodexTurnStartParams {
+        additional_context: None,
         cyber_access_program: None,
         skill_pack: Arc::default(),
         thread_id: thread_id.to_owned(),

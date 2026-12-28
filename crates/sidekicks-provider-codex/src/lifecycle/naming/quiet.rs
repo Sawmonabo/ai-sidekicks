@@ -279,6 +279,7 @@ pub(crate) fn compose_quiet_turn(
     output_schema: Option<Value>,
 ) -> CodexTurnStartParams {
     CodexTurnStartParams {
+        additional_context: None,
         cyber_access_program: None,
         skill_pack: Arc::default(),
         thread_id,

@@ -44,6 +44,7 @@ use crate::session::establishment::answer_steer::CodexAnswerTarget;
 use crate::session::establishment::continuation::receipt;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender};
 use crate::session::state::{CodexSessionRecord, CodexSteerContent, CodexTurnMessage};
+use crate::thread::settings::CodexInputContext;
 use crate::thread::view::read_steered_turn_id;
 use crate::transport::connection::CodexAppServerConnection;
 
@@ -83,6 +84,7 @@ impl From<Vec<UserInput>> for CodexInput<CodexSteerInput> {
 /// One steer registered on its record and waiting to be written, off the session's task.
 pub(crate) struct CodexSteerSend {
     source: CodexMessageSource,
+    additional_context: Option<CodexInputContext>,
     recipient: Box<dyn Fn(&BridgeGrant) -> bool + Send + Sync>,
     /// Recheck the held answer's original payer after the preceding send.
     pub(crate) held: Option<Arc<CodexAnswerTarget>>,
@@ -217,6 +219,7 @@ pub(crate) fn register_codex_steer_on_turn(
     record.last_steer_send = Some(settled.shared());
     Ok(CodexSteerSend {
         source: CodexMessageSource::of(record),
+        additional_context: record.input_context(&thread_id),
         recipient: Box::new(record.bridge_recipient()),
         held: None,
         connection,
@@ -542,7 +545,7 @@ impl CodexSteerSend {
             input,
             expected_turn_id: self.targeted_turn_id.clone(),
             client_user_message_id: Some(self.message_id.to_string()),
-            additional_context: None,
+            additional_context: self.additional_context.clone(),
             responsesapi_client_metadata: None,
             responsesapi_client_metadata_patch: None,
         }

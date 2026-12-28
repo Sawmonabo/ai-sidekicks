@@ -413,6 +413,7 @@ impl CodexFrameDelivery {
         }
         target.hook_admission.verify(&record.service)?;
         let params = CodexTurnStartParams {
+            additional_context: None,
             thread_id: thread.to_owned(),
             input: vec![compose_codex_text_input(words)],
             approvals_reviewer: Some(compose_codex_approvals_reviewer(level).into()),
