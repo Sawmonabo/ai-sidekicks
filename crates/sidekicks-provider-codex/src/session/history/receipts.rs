@@ -2,10 +2,12 @@
 //! on its own. Absence needs a complete, settled and stable provider record.
 
 use std::collections::{HashMap, HashSet};
+use std::error::Error;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use serde_json::value::RawValue;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::MessageDispatch;
 use sidekicks_provider::driver::run_control::TakenMessages;
@@ -147,7 +149,10 @@ pub(crate) async fn terminal_receipt(
     let page = read_items_page(connection, thread, &turn, None, ItemReading::Full).await;
     let opened = page
         .inspect_err(|error| {
-            tracing::warn!(%error, "Codex could not verify the opening of a delivered turn");
+            tracing::warn!(
+                error = &RedactedError::new(error) as &(dyn Error + 'static),
+                "Codex could not verify the opening of a delivered turn"
+            );
         })
         .ok()
         .and_then(|page| {
@@ -185,7 +190,10 @@ async fn read_record(
         Ok(Ok(complete)) => complete,
         Ok(Err(error)) if sought.values().all(Option::is_none) => return Err(error),
         Ok(Err(error)) => {
-            tracing::warn!(%error, "Codex could not finish reading message receipts");
+            tracing::warn!(
+                error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                "Codex could not finish reading message receipts"
+            );
             false
         }
         Err(_) => false,

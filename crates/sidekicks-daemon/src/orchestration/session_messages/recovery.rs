@@ -1,5 +1,7 @@
 //! Follow the same provider turn after restart without replaying a send.
 
+use std::error::Error;
+
 use futures::future::{BoxFuture, select_all};
 use sidekicks_contracts::event::envelope::DAEMON_SCOPE_SENTINEL_SESSION_ID;
 use sidekicks_contracts::run::id::RunId;
@@ -62,7 +64,7 @@ impl SessionMessageService {
                     Ok(false) => break,
                     Err(error) => {
                         tracing::error!(
-                            error = &error as &(dyn std::error::Error + 'static),
+                            error = &RedactedError::new(&error) as &(dyn Error + 'static),
                             "could not follow the incoming session chain"
                         );
                         break;
@@ -82,7 +84,7 @@ impl SessionMessageService {
     /// Recover the original sender and provider receipt for each in-flight message.
     pub(crate) async fn prepare_recovery(
         &self,
-    ) -> Result<MessageRecovery, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<MessageRecovery, Box<dyn Error + Send + Sync>> {
         self.recover_notes().await?;
         let waits = self.reserve_waits().await?;
         let mut tasks = Vec::new();
@@ -145,7 +147,7 @@ impl SessionMessageService {
         self: &std::sync::Arc<Self>,
         restored: MessageRecovery,
         tasks: &crate::agent_tools::tasks::BackgroundTasks,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
         self.restore_inboxes()?;
         self.follow_restored(restored.waits).await?;
         for (context, message) in restored.tasks {
@@ -206,7 +208,8 @@ impl SessionMessageService {
                                 Some(Ok(false)) => {}
                                 Some(Err(error)) => {
                                     tracing::warn!(
-                                        error = &error as &(dyn std::error::Error + 'static),
+                                        error =
+                                            &RedactedError::new(&error) as &(dyn Error + 'static),
                                         "could not confirm a session message after restart"
                                     );
                                     if send.is_terminal_target
@@ -374,7 +377,7 @@ impl SessionMessageService {
                 Ok(receipt) => receipt,
                 Err(error) if reminder.is_some() => {
                     tracing::warn!(
-                        error = &RedactedError::new(&error) as &(dyn std::error::Error + 'static),
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
                         "could not confirm a reminder after restart"
                     );
                     SessionMessageReceipt::Unconfirmed
@@ -447,7 +450,7 @@ impl SessionMessageService {
                     .await
             {
                 tracing::error!(
-                    error = &error as &(dyn std::error::Error + 'static),
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
                     "could not follow a recovered delivery"
                 );
             }
@@ -561,7 +564,7 @@ impl SessionMessageService {
                 ) => return,
                 Err(error) => {
                     tracing::warn!(
-                        error = &error as &(dyn std::error::Error + 'static),
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
                         "could not read a session reply after restart"
                     );
                     return;
