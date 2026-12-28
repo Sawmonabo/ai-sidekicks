@@ -14,6 +14,9 @@ use crate::cleanup_failures::CleanupFailures;
 use crate::file::clone_open_file::clone_bytes;
 use crate::missing_entry::MissingEntry as _;
 
+/// Observe the staged file before publication. A failure discards the stage.
+pub(super) type CopyProgress<'a> = &'a (dyn Fn(&File) -> io::Result<()> + Sync);
+
 /// A trusted directory retained through selection and publication. Descendants
 /// must remain below it, without links or a change of mount.
 #[derive(Debug)]
@@ -31,7 +34,7 @@ pub struct CopySource<'a> {
     facts: FileFacts,
     mode: u32,
     times: Option<FileTimes>,
-    progress: Option<&'a (dyn Fn(&File) -> io::Result<()> + Sync)>,
+    progress: Option<CopyProgress<'a>>,
     check_stream: Option<&'a (dyn Fn() -> io::Result<()> + Sync)>,
 }
 
@@ -157,7 +160,7 @@ impl CopyRoot {
         path: &'a Path,
         entry: &IdentifiedEntry,
         times: Option<FileTimes>,
-        progress: Option<&'a (dyn Fn(&File) -> io::Result<()> + Sync)>,
+        progress: Option<CopyProgress<'a>>,
     ) -> io::Result<CopySource<'a>> {
         let folder = parent(path)?;
         let held = self.folder(folder)?;

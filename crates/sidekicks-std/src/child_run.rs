@@ -11,6 +11,7 @@ use sidekicks_platforms::{
 };
 use tokio::io::AsyncWrite;
 use tokio::process::Command;
+use tokio::time::error::Elapsed;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -28,6 +29,12 @@ pub enum ChildRunError {
     /// It did not exit within its deadline.
     #[error("the program did not exit within its deadline")]
     TimedOut,
+}
+
+impl From<Elapsed> for ChildRunError {
+    fn from(_: Elapsed) -> Self {
+        Self::TimedOut
+    }
 }
 
 // Both read paths can outlive their requester while queued or preparing
@@ -97,13 +104,10 @@ pub async fn run_child_to_end(
     };
     if let Some(tracker) = tree_ends {
         timeout_at(until, tracker.spawn(owner))
-            .await
-            .map_err(|_| ChildRunError::TimedOut)?
+            .await?
             .map_err(|error| ChildRunError::Start(io::Error::other(error)))?
     } else {
-        timeout_at(until, owner)
-            .await
-            .map_err(|_| ChildRunError::TimedOut)?
+        timeout_at(until, owner).await?
     }
 }
 
@@ -237,9 +241,7 @@ pub async fn run_child_to_reap<R: Send + 'static>(
             resource,
         ))
     });
-    timeout_at(until, owner)
-        .await
-        .map_err(|_| io::ErrorKind::TimedOut)??
+    timeout_at(until, owner).await??
 }
 
 /// A private resource held until the child's whole tree has ended. A dropped

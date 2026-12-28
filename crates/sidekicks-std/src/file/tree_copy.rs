@@ -8,13 +8,14 @@ use std::ffi::OsString;
 use std::fs::{File, FileTimes, Metadata, Permissions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::vec::IntoIter;
 
 use sidekicks_platforms::{
     DirectoryIdentity, EntryIdentity, HeldFolder, IdentifiedEntry, check_no_nested_mounts,
     entry_identity, real_path, recreate_link,
 };
 
-use crate::file::clone_or_copy::{CopyPolicy, CopyRoot};
+use crate::file::clone_or_copy::{CopyPolicy, CopyProgress, CopyRoot};
 use crate::missing_entry::MissingEntry as _;
 
 // Keep eight recent directory streams and selected pairs. Reserve room for
@@ -24,6 +25,8 @@ use crate::missing_entry::MissingEntry as _;
 const OPEN_LEVELS: usize = 8;
 const MAX_OPEN_LEVELS: usize = 32;
 const PENDING_NAME_BYTES: usize = 2 * 1024 * 1024;
+
+type ReserveFolder<'a> = &'a mut dyn FnMut(&HeldFolder) -> io::Result<()>;
 
 /// What a copy does with what its destination already has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +103,7 @@ pub fn copy_tree_beneath(
     (destination_root, destination): (&Path, &Path),
     policy: TreeCopyPolicy,
     follower: Option<&dyn TreeCopyFollower>,
-    mut reserve: Option<&mut dyn FnMut(&HeldFolder) -> io::Result<()>>,
+    mut reserve: Option<ReserveFolder<'_>>,
 ) -> Result<(), TreeCopyError> {
     let select = |path: &Path| {
         CopyRoot::open(path).map_err(|source| TreeCopyError::Entry {
@@ -186,7 +189,7 @@ pub fn copy_tree_beneath(
                 }
                 Ok(())
             };
-            let progress = follower.map(|_| &report as &(dyn Fn(&File) -> io::Result<()> + Sync));
+            let progress = follower.map(|_| &report as CopyProgress<'_>);
             let file = from.tree_source(path, entry, times, progress)?;
             file.clone_or_copy(&to, target, CopyPolicy::Create, check)
                 .map(|_| {
@@ -443,7 +446,7 @@ fn too_many_handles() -> io::Error {
 
 struct Names<I: Iterator> {
     stream: Option<std::iter::Peekable<I>>,
-    queued: std::vec::IntoIter<OsString>,
+    queued: IntoIter<OsString>,
     bytes: usize,
 }
 
@@ -451,7 +454,7 @@ impl<I: Iterator<Item = io::Result<OsString>>> Names<I> {
     fn new(stream: I) -> Self {
         Self {
             stream: Some(stream.peekable()),
-            queued: Default::default(),
+            queued: IntoIter::default(),
             bytes: 0,
         }
     }
@@ -486,7 +489,7 @@ impl<I: Iterator<Item = io::Result<OsString>>> Names<I> {
     fn next(&mut self) -> io::Result<Option<OsString>> {
         if let Some(name) = self.queued.next() {
             if self.queued.len() == 0 {
-                self.queued = Default::default();
+                self.queued = IntoIter::default();
                 self.bytes = 0;
             }
             return Ok(Some(name));
@@ -504,7 +507,7 @@ fn walk(
     let mut path = source.to_owned();
     loop {
         let failure = |source| TreeCopyError::Entry {
-            path: path.to_owned(),
+            path: path.clone(),
             source,
         };
         let entry = if tolerate_missing && path != source {

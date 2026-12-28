@@ -24,10 +24,11 @@ pub fn manifest_reader(
         }
         let file = FileSnapshot::read(path, limit, |facts| {
             if let Some(remaining) = remaining
-                && facts.size <= limit as u64
+                && let Ok(size) = usize::try_from(facts.size)
+                && size <= limit
             {
                 *remaining = remaining
-                    .checked_sub(facts.size as usize)
+                    .checked_sub(size)
                     .ok_or_else(|| io::Error::other("the combined manifests are too large"))?;
             }
             Ok(())

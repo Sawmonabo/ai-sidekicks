@@ -102,7 +102,7 @@ impl<Key: Eq + Hash + Clone, Settlement: Clone> KeyedWaits<Key, Settlement> {
     /// Arms a wait on `key`. Arm before the action whose result settles it: a settlement sent
     /// before the wait is armed finds no waiter.
     pub fn arm(&self, key: Key) -> ArmedWait<Key, Settlement> {
-        self.arm_held(&mut lock(&self.waits), key, (), |_| false)
+        self.arm_held(&mut lock(&self.waits), key, (), |()| false)
     }
 }
 
