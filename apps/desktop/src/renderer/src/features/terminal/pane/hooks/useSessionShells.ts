@@ -21,7 +21,7 @@ import type { TerminalId, TerminalListEntry } from "@ai-sidekicks/contracts/term
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
-import { followShellList } from "#renderer/services/daemon/terminal/list.js";
+import { followShellList, type ShellListFrame } from "#renderer/services/daemon/terminal/list.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
 import { tabIdOf, type ShellHistory } from "../history.js";
@@ -95,6 +95,7 @@ export function useSessionShells(
 
   // The list can show and lose a shell before its open reply identifies it.
   const newestOpen = useRef<Set<TerminalId> | undefined>(undefined);
+  const confirmOpen = useRef<((id: TerminalId) => void) | undefined>(undefined);
   const handoff = useRef<{ sessionId: SessionId; terminalId: TerminalId } | undefined>(undefined);
   const reserveFocus = useShellFocus(sessionId);
   const visitFocus = useRef<TakeShellFocus | undefined>(undefined);
@@ -178,7 +179,9 @@ export function useSessionShells(
   useEffect(() => {
     let isFirstRead = true;
     const endedOnArrival = new Set<TerminalId>();
-    return followShellList(bridge, sessionId, (frame) => {
+    let checking =
+      handoff.current?.sessionId === sessionId ? handoff.current.terminalId : undefined;
+    function receive(frame: ShellListFrame): void {
       if (frame.kind === "reopenRefusal") {
         if (!isLinkLoss(frame.refusal)) {
           publish((current) => ({ ...current, refusal: frame.refusal }));
@@ -194,10 +197,14 @@ export function useSessionShells(
       // the complete listing above can retire the shared streams. A requested handoff
       // stays visible even when the transferred program has already finished.
       const requested =
-        handoff.current?.sessionId === sessionId ? handoff.current.terminalId : undefined;
+        handoff.current?.sessionId === sessionId ? handoff.current.terminalId : checking;
       if (isFirstRead || endedOnArrival.size > 0) {
         for (const shell of frame.terminals) {
-          if (shell.status.state === "running" || shell.terminalId === requested)
+          if (
+            shell.status.state === "running" ||
+            shell.terminalId === requested ||
+            (requested !== undefined && shell.restoredTabId === requested)
+          )
             endedOnArrival.delete(shell.terminalId);
           else if (isFirstRead) endedOnArrival.add(shell.terminalId);
         }
@@ -212,9 +219,14 @@ export function useSessionShells(
       const focus = deliberateOpen ? visitFocus.current : undefined;
       publish((current) => {
         const view = restoreLayout(current, terminals);
+        const vanished =
+          checking !== undefined &&
+          current.awaitedTerminalId === checking &&
+          !terminals.some((shell) => shell.terminalId === view.awaitedTerminalId);
         return {
           ...view,
           ...activeShellAfter(view, terminals, focus),
+          ...(vanished && { awaitedTerminalId: undefined, splitFrom: undefined }),
           terminals,
           heldTerminalIdsAsked: current.heldTerminalIdsAsked.filter((asked) =>
             terminals.some((shell) => shell.terminalId === asked),
@@ -225,9 +237,27 @@ export function useSessionShells(
         requestShell(focus, { endedOnArrival: [...endedOnArrival] });
       }
       handoff.current = undefined;
+      checking = undefined;
       isFirstRead = false;
-    });
+    }
+    let release = followShellList(bridge, sessionId, receive);
+    confirmOpen.current = (id) => {
+      if (checking === id) return;
+      release();
+      checking = id;
+      release = followShellList(bridge, sessionId, receive);
+    };
+    return () => {
+      confirmOpen.current = undefined;
+      release();
+    };
   }, [bridge, requestShell, publish, sessionId, isPassive]);
+
+  // Only a subscription started after the reply can prove an unseen shell is gone.
+  // An older frame that omits it may still be on the way when the reply arrives.
+  useEffect(() => {
+    if (value.awaitedTerminalId !== undefined) confirmOpen.current?.(value.awaitedTerminalId);
+  }, [bridge, sessionId, isPassive, value.awaitedTerminalId]);
 
   const selectShell = useCallback(
     (terminalId: TerminalId, focusBody = true) => {
@@ -440,8 +470,11 @@ function afterOpen(
   splitFrom?: TerminalId,
   wasListed = false,
 ): SessionShellsState {
-  if (current.terminals?.some((shell) => shell.terminalId === terminalId)) {
-    return { ...current, ...shownAfterOpen(terminalId, splitFrom), focus };
+  const listed = current.terminals?.find(
+    (shell) => shell.terminalId === terminalId || shell.restoredTabId === terminalId,
+  );
+  if (listed) {
+    return { ...current, ...shownAfterOpen(listed.terminalId, splitFrom), focus };
   }
   if (wasListed) return { ...current, focus: current.focus ?? focus };
   return { ...current, awaitedTerminalId: terminalId, splitFrom, focus };

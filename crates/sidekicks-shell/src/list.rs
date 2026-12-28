@@ -114,21 +114,22 @@ impl ShellListFollowers {
     /// Reads and sends the list while a change or a new follower waits for it.
     async fn send_until_current(&self) {
         loop {
-            let is_changed = {
+            // A new follower must see a read started after it joined. In particular, an
+            // open reply can arrive while an earlier list is still reading its holders.
+            let recipients: Vec<LatestValueOutletId> = {
                 let mut followers = self.lock();
                 if !followers.is_stale && followers.awaiting_first.is_empty() {
                     followers.is_sending = false;
                     return;
                 }
-                std::mem::replace(&mut followers.is_stale, false)
+                if std::mem::take(&mut followers.is_stale) {
+                    followers.outlets.ids().collect()
+                } else {
+                    followers.awaiting_first.iter().copied().collect()
+                }
             };
             let update = (self.read_list)().await;
             let mut followers = self.lock();
-            let recipients: Vec<LatestValueOutletId> = if is_changed {
-                followers.outlets.ids().collect()
-            } else {
-                followers.awaiting_first.iter().copied().collect()
-            };
             for id in recipients {
                 followers.awaiting_first.remove(&id);
                 followers.outlets.send_to(id, &update);
