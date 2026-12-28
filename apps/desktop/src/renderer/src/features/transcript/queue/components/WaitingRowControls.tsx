@@ -82,14 +82,15 @@ export function WaitingRowGrip(props: WaitingRowControlsProps): React.JSX.Elemen
   useAnnounceWhenChanged(movedHere?.sentence, "polite", { attempt: movedHere });
   if (
     waitingRow.item?.state !== WAITING_STATE ||
-    waitingRows.isServiceUnreachable ||
     isHandOffSeed(waitingRow.item) ||
     waitingRows.editingRowKey === rowKey
   ) {
     return null;
   }
-  const disabled = waitingRows.queue.pendingItemIds.has(waitingRow.item.id);
+  const disabled =
+    waitingRows.isServiceUnreachable || waitingRows.queue.pendingItemIds.has(waitingRow.item.id);
   const onKeyDown = (event: React.KeyboardEvent): void => {
+    if (disabled) return;
     if (event.key === "ArrowUp" || event.key === "ArrowDown") {
       event.preventDefault();
       moveRow(rowKey, event.key === "ArrowUp" ? -1 : 1);
@@ -99,7 +100,7 @@ export function WaitingRowGrip(props: WaitingRowControlsProps): React.JSX.Elemen
     disabled,
     className: "meridian-waiting-row__grip",
     "aria-label": "Move",
-    ref: drag.handleRef(rowKey),
+    ref: disabled ? null : drag.handleRef(rowKey),
   };
   if (!coarse) return <button type="button" {...grip} onKeyDown={onKeyDown} />;
   const index = movableKeys.indexOf(rowKey);
@@ -141,21 +142,23 @@ export function WaitingRowControls(props: WaitingRowControlsProps): React.JSX.El
   const { queue, composerRequests, runAct } = waitingRows;
   if (
     item?.state !== WAITING_STATE ||
-    waitingRows.isServiceUnreachable ||
     isHandOffSeed(item) ||
     waitingRows.editingRowKey === rowKey
   ) {
     return null;
   }
   const queueItemId = item.id;
-  const isPending = queue.pendingItemIds.has(queueItemId);
+  const availability = {
+    isPending: queue.pendingItemIds.has(queueItemId),
+    offline: waitingRows.isServiceUnreachable,
+  };
   return (
     <span className="meridian-waiting-row__acts">
       {item.kind === "message" ? (
         <WaitingRowAction
           word="Edit"
           icon="pencil"
-          isPending={isPending}
+          {...availability}
           onPress={() => {
             runAct(rowKey, "Edit", "queue-edit", () =>
               queue.actOnItem(queueItemId, async () => {
@@ -179,7 +182,7 @@ export function WaitingRowControls(props: WaitingRowControlsProps): React.JSX.El
       <WaitingRowAction
         word="Remove"
         icon="trash"
-        isPending={isPending}
+        {...availability}
         onPress={() => {
           runAct(rowKey, "Remove", "queue-cancel", () => queue.cancelItem(queueItemId));
         }}
@@ -188,7 +191,7 @@ export function WaitingRowControls(props: WaitingRowControlsProps): React.JSX.El
         <WaitingRowAction
           word="Send now"
           icon="bolt"
-          isPending={isPending}
+          {...availability}
           onPress={() => {
             runAct(rowKey, "Send now", "queue-send-now", () =>
               queue.actOnItem(queueItemId, () => composerRequests.sendNow(queueItemId)),
@@ -287,6 +290,7 @@ function WaitingRowAction(props: {
   readonly word: WaitingRowAct;
   readonly icon: GlyphName;
   readonly isPending: boolean;
+  readonly offline: boolean;
   readonly onPress: () => void;
 }): React.JSX.Element {
   const locked = useConversationLock() !== undefined;
@@ -294,7 +298,11 @@ function WaitingRowAction(props: {
     <button
       type="button"
       className="meridian-icon-action meridian-waiting-row__action"
-      disabled={props.isPending || (locked && (props.word === "Send now" || props.word === "Edit"))}
+      disabled={
+        props.offline ||
+        props.isPending ||
+        (locked && (props.word === "Send now" || props.word === "Edit"))
+      }
       aria-busy={props.isPending}
       onClick={props.onPress}
     >

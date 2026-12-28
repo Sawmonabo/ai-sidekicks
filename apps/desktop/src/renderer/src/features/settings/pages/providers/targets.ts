@@ -185,7 +185,16 @@ export function accountSwitchControls(
   { provider, name }: ProviderSection,
   accounts: readonly ListedProviderAccount[],
   policies: readonly AccountSwitchPolicy[] | undefined,
-) {
+): Readonly<{
+  controls: Readonly<
+    Record<"panel" | keyof typeof ACCOUNT_SWITCH_DEFAULTS, SettingsControlWith<"heading">>
+  >;
+  expected: AccountSwitchPolicy | null;
+  rows: readonly (Pick<ListedProviderAccount, "accountId" | "label"> & {
+    readonly included: boolean;
+    readonly control: SettingsControl;
+  })[];
+}> {
   const available = accounts.filter((account) => showsUsageControls(account, false));
   const panel = { id: `switching-${provider}`, label: "Account switching", heading: name };
   const heading = `${name} › ${panel.label}`;

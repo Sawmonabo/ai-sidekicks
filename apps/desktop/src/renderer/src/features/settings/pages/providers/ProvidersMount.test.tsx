@@ -2,6 +2,7 @@
 // the scenario's scripted replies through `callDaemon`, and the registry's tail reaching the page;
 // and the account list's own words while it is read and after a refused read.
 
+import { MACHINE_SETTINGS_DEFAULTS } from "@ai-sidekicks/contracts/machine/settings";
 import type { DistroName } from "@ai-sidekicks/contracts/place";
 import type { ProviderInstallUpdateProgress } from "@ai-sidekicks/contracts/provider/install";
 import type {
@@ -32,6 +33,26 @@ afterEach(() => {
   cleanup();
 });
 
+/** The settings feed is healthy while these cases exercise provider failures. */
+function providersFixture(): FixtureBridge {
+  const fixture = createFixtureBridge({ scenario: CONCURRENT_STREAMING_SCENARIO });
+  const reading = { settings: MACHINE_SETTINGS_DEFAULTS };
+  return {
+    ...fixture,
+    bridge: {
+      ...fixture.bridge,
+      machineSettings: {
+        ...fixture.bridge.machineSettings,
+        read: async () => reading,
+        subscribe: (deliver) => {
+          deliver(reading);
+          return () => undefined;
+        },
+      },
+    },
+  };
+}
+
 /** The Providers page over `fixture`, before its first registry read lands. */
 function renderProvidersPage(fixture: FixtureBridge): HTMLElement {
   const { container } = render(
@@ -49,7 +70,7 @@ async function mountProvidersPage(): Promise<{
   readonly container: HTMLElement;
   readonly fixture: FixtureBridge;
 }> {
-  const fixture = createFixtureBridge({ scenario: CONCURRENT_STREAMING_SCENARIO });
+  const fixture = providersFixture();
   const container = renderProvidersPage(fixture);
   await settleScheduledRead(fixture.scenarioEngine.clock);
   return { container, fixture };
@@ -57,7 +78,7 @@ async function mountProvidersPage(): Promise<{
 
 /** The connection stays closed for the opening registry read and its automatic retries. */
 function fixtureRefusingRegistryReads(): FixtureBridge {
-  const fixture = createFixtureBridge({ scenario: CONCURRENT_STREAMING_SCENARIO });
+  const fixture = providersFixture();
   const { daemon } = fixture.bridge;
   let refusals = 0;
   return {
@@ -104,7 +125,7 @@ describe("ProvidersMount", () => {
   });
 
   it("keeps an update on its Windows command when the Windows app has no accounts", async () => {
-    const fixture = createFixtureBridge({ scenario: CONCURRENT_STREAMING_SCENARIO });
+    const fixture = providersFixture();
     const place = {
       installation: {
         state: "installed",

@@ -45,6 +45,10 @@ export interface ProviderUsageLimitSignal {
    */
   credentialGeneration: CredentialGeneration;
   /**
+   * The spent allowance's usage window ID, when the provider identified it.
+   */
+  limitId?: string;
+  /**
    * When the spent window resets, where the provider named it.
    */
   resetBoundary?: ProviderUsageLimitResetBoundary;

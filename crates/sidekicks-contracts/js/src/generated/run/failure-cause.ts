@@ -71,6 +71,10 @@ export type RunFailureCause =
        */
       credentialGeneration: CredentialGeneration;
       /**
+       * The spent allowance's usage window ID, when the provider identified it.
+       */
+      limitId?: string;
+      /**
        * An explicit workspace usage limit. Absent for an ordinary plan limit.
        */
       workspaceRole?: UsageWorkspaceRole;

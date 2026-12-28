@@ -8,6 +8,10 @@
 
 .meridian-waiting-row__action:disabled {
   color: var(--meridian-text-muted);
+  cursor: default;
+}
+
+.meridian-waiting-row__action[aria-busy="true"] {
   cursor: progress;
 }
 
@@ -21,6 +25,10 @@
   background-image: radial-gradient(circle, var(--meridian-text-faint) 1px, transparent 1.5px);
   background-size: 50% 25%;
   cursor: grab;
+}
+
+.meridian-waiting-row__grip:disabled {
+  cursor: default;
 }
 
 /* Under the bubble at its right edge, faint, so it reads as the row's own state. */

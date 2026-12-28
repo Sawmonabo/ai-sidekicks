@@ -9,6 +9,7 @@ import type { SubscribeAcknowledgmentResponse } from "../jsonrpc/streaming.js";
 import type { EmptyPayload } from "../method-descriptor.js";
 import type { Place, PlacedPath } from "../place.js";
 import type { ProjectId } from "../project.js";
+import type { ProviderAccountId } from "../provider/account/record.js";
 import type { ProviderDeclarationId, ProviderPlaceSwitch } from "../provider/declaration.js";
 import type { ProviderId } from "../provider/id.js";
 import type { ExecutionMode } from "../repo/mount.js";
@@ -119,6 +120,9 @@ export const PROJECT_BRANCH_PATTERN_REFUSED_CODE = "project.branchPattern.refuse
 /** A saved wake opt-out whose cleanup can be retried even while window starts are paused. */
 export const MACHINE_WAKE_HELPER_CLEANUP_FAILED_CODE = "machine.wakeHelper.cleanupFailed" as const;
 
+/** The caller must review the provider's latest account choices before editing again. */
+export const MACHINE_ACCOUNT_SWITCHING_CHANGED_CODE = "machine.accountSwitching.changed" as const;
+
 /** The placeholder a branch-name pattern holds exactly once: the tail of the session's title. */
 export const BRANCH_NAME_TITLE_PLACEHOLDER = "{title}" as const;
 
@@ -130,6 +134,25 @@ export const EMAIL_DIGEST_PERIODS = ["hour", "fourHours", "day"] as const;
 
 /** How the app handles commands an agent sends to a shared terminal. */
 export const SHARED_SHELL_MODES = ["byLevel", "ask", "disabled"] as const;
+
+/** Lowest selectable percentage of a usage window. */
+export const ACCOUNT_SWITCH_THRESHOLD_MIN = 50 as const;
+
+/** The window is exhausted at this percentage. */
+export const ACCOUNT_SWITCH_THRESHOLD_MAX = 100 as const;
+
+/** The available choices for ordering eligible accounts. */
+export const ACCOUNT_SWITCH_PREFERENCES = ["soonestReset", "accountOrder"] as const;
+
+/** Choices for a provider without saved settings. */
+export const ACCOUNT_SWITCH_DEFAULTS = {
+  enabled: false,
+  accounts: [],
+  shortThreshold: 100,
+  weeklyThreshold: 100,
+  preference: "soonestReset",
+  autoContinue: false,
+} as const;
 
 /** Every [`VoiceMode`]. */
 export const VOICE_MODES = ["hold", "tap"] as const;
@@ -144,6 +167,7 @@ export const MACHINE_SETTINGS_DEFAULTS: Readonly<MachineSettings> = {
   keepAccountsFresh: true,
   startUsageWindowsAutomatically: true,
   wakeForWindowStart: false,
+  accountSwitching: [],
   lowerCreditModelDismissed: false,
   keepCrashReports: true,
   editorId: null,
@@ -395,6 +419,10 @@ export type ProviderRowValue = [ProviderPlaceSwitch, ...ProviderPlaceSwitch[]] |
  */
 export type SharedShellMode = "byLevel" | "ask" | "disabled";
 /**
+ * How to choose among accounts with enough capacity for the current work.
+ */
+export type AccountSwitchPreference = "soonestReset" | "accountOrder";
+/**
  * Change one member. Backup, notification and voice controls change independently.
  */
 export type MachineSettingsChange =
@@ -412,6 +440,18 @@ export type MachineSettingsChange =
     }
   | {
       wakeForWindowStart: boolean;
+    }
+  | {
+      accountSwitching: {
+        /**
+         * The policy the person edited, or `null` if none was saved.
+         */
+        expected: AccountSwitchPolicy | null;
+        /**
+         * The new policy for this provider.
+         */
+        policy: AccountSwitchPolicy;
+      };
     }
   | {
       lowerCreditModelDismissed: boolean;
@@ -803,6 +843,39 @@ export interface CommandApprovalSettings {
   yoloConfirmGit: boolean;
 }
 /**
+ * One provider's choices. The service checks current account membership and capacity at use.
+ */
+export interface AccountSwitchPolicy {
+  /**
+   * The provider whose accounts may participate.
+   */
+  provider: ProviderId;
+  /**
+   * Allow automatic changes to the provider's current account.
+   */
+  enabled: boolean;
+  /**
+   * Selected managed accounts in preference order. An empty list selects none.
+   */
+  accounts: ProviderAccountId[];
+  /**
+   * Short-window usage percentage at which to look for a better account.
+   */
+  shortThreshold: number;
+  /**
+   * Weekly usage percentage at which to look for a better account.
+   */
+  weeklyThreshold: number;
+  /**
+   * How to rank eligible alternatives.
+   */
+  preference: AccountSwitchPreference;
+  /**
+   * Allow a single continuation when a chat stopped by a rolling limit has capacity again.
+   */
+  autoContinue: boolean;
+}
+/**
  * A machine's account at one issuer. Contains no credentials.
  */
 export interface RemoteControlOwner {
@@ -869,6 +942,10 @@ export interface MachineSettings {
    * Wake this computer for a reset while automatic window starts are on.
    */
   wakeForWindowStart: boolean;
+  /**
+   * At most one account policy per provider, independent of scheduled maintenance.
+   */
+  accountSwitching: AccountSwitchPolicy[];
   /**
    * Hide lower-credit model suggestions across sessions and sign-ins.
    */
@@ -1038,6 +1115,8 @@ export interface MachineSettingsUpdateResponse {
 }
 
 export {
+  validateAccountSwitchPolicy,
+  validateAccountSwitchPreference,
   validateBackupSettings,
   validateBackupSettingsChange,
   validateBranchNamePattern,

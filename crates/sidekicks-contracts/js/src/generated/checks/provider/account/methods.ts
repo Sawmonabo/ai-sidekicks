@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The `provider.account.*` methods not in the sign-in module (update, delete, current update, probe, memory import, usage and resets) and the namespace's method table.
+// Account discovery, management, usage and the namespace's method table.
 
 import { type CompiledSchemaCheck, ucs2length } from "../../../../schema-check.js";
 import type {

@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The `provider.account.*` methods not in the sign-in module (update, delete, current update, probe, memory import, usage and resets) and the namespace's method table.
+// Account discovery, management, usage and the namespace's method table.
 
 import type { WireDate, WireInstant } from "../../internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse } from "../../jsonrpc/streaming.js";
@@ -11,6 +11,7 @@ import type { UsdMicros } from "../../session/cost.js";
 import type { SessionId } from "../../session/id.js";
 import type { WorkflowRunId } from "../../workflow/run/id.js";
 import type { ProviderId } from "../id.js";
+import type { ProviderRequest } from "../settings.js";
 import type {
   BillingMode,
   CredentialGeneration,
@@ -72,6 +73,42 @@ export const PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE = "provider.account.notAuth
 export const PROVIDER_ACCOUNT_MEMORY_ALREADY_IMPORTED_CODE =
   "provider.account.memory.alreadyImported" as const;
 
+/**
+ * The terminal's native sign-in on this machine. Discovery grants no access.
+ */
+export type ProviderAccountDiscoverResponse =
+  | {
+      status: "unavailable";
+    }
+  | {
+      status: "ambiguous";
+    }
+  | {
+      status: "matched";
+      /**
+       * The managed registration.
+       */
+      providerAccountId: ProviderAccountId;
+    }
+  | {
+      status: "candidate";
+      /**
+       * The email on the terminal profile.
+       */
+      email: string;
+      /**
+       * The provider's workspace or organization identifier.
+       */
+      orgId: string;
+      /**
+       * The provider's display name for the workspace.
+       */
+      orgName?: string;
+      /**
+       * The subscription name, where reported.
+       */
+      plan?: string;
+    };
 /**
  * The wake helper's state on this machine, reported by `daemon.status.read`.
  */
@@ -542,6 +579,13 @@ export {
 
 /** The methods of {@link PROVIDER_ACCOUNT_METHOD_DESCRIPTORS}, each with its kind. */
 export interface ProviderAccountMethodDescriptors {
+  readonly "provider.account.discover": {
+    readonly method: "provider.account.discover";
+    readonly procedureType: "query";
+    readonly mutating: false;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
   readonly "provider.account.list": {
     readonly method: "provider.account.list";
     readonly procedureType: "query";
@@ -657,6 +701,10 @@ export interface ProviderAccountMethodDescriptors {
 }
 /** The params, result and emission types of each method of {@link PROVIDER_ACCOUNT_METHOD_DESCRIPTORS}. */
 export interface ProviderAccountMethodTypes {
+  readonly "provider.account.discover": {
+    readonly params: ProviderRequest;
+    readonly result: ProviderAccountDiscoverResponse;
+  };
   readonly "provider.account.list": {
     readonly params: ProviderAccountListRequest;
     readonly result: ProviderAccountListResponse;
@@ -726,6 +774,13 @@ export interface ProviderAccountMethodTypes {
 /** Every `provider.account.*` method: its name, how it answers, and its shapes. */
 export const PROVIDER_ACCOUNT_METHOD_DESCRIPTORS: ProviderAccountMethodDescriptors =
   /* @__PURE__ */ Object.freeze({
+    "provider.account.discover": /* @__PURE__ */ Object.freeze({
+      method: "provider.account.discover",
+      procedureType: "query",
+      mutating: false,
+      keyed: false,
+      takesCallSlot: true,
+    }),
     "provider.account.list": /* @__PURE__ */ Object.freeze({
       method: "provider.account.list",
       procedureType: "query",

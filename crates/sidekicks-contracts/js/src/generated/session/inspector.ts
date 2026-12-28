@@ -3,8 +3,11 @@
 
 // The session's inspector sections, live inboxes and the `Auto memory` switch.
 
+import type { WireInstant } from "../internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse } from "../jsonrpc/streaming.js";
 import type { ProviderId } from "../provider/id.js";
+import type { RunId } from "../run/id.js";
+import type { QueueItemId } from "../run/queue.js";
 import type { TagList } from "../tag.js";
 import type { SessionAddressedRequest } from "./controls/methods.js";
 import type { SessionId } from "./id.js";
@@ -110,6 +113,9 @@ export type SessionContextUsage =
  * One complete replacement on the context stream. Each fact changes independently.
  */
 export type SessionContextUpdate =
+  | {
+      quotaContinuation: QuotaContinuation | null;
+    }
   | {
       costChanged: true;
     }
@@ -663,6 +669,23 @@ export interface SessionContextReading {
    * Whether a compaction of the session's conversation runs now; live only, never stored.
    */
   isCompacting: boolean;
+}
+/**
+ * A pending automatic Continue. Its id can cancel only this wait.
+ */
+export interface QuotaContinuation {
+  /**
+   * The interrupted chat run.
+   */
+  runId: RunId;
+  /**
+   * Cancel through the ordinary lead queue.
+   */
+  queueItemId: QueueItemId;
+  /**
+   * The exhausted window's reported reset, if known.
+   */
+  resetsAt?: WireInstant;
 }
 /**
  * One memory path reported by the provider or actively granted to this project.

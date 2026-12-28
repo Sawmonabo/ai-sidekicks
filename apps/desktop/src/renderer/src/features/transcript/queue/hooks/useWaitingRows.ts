@@ -52,7 +52,7 @@ export function useWaitingRows(input: WaitingRowsInput): WaitingRows {
         .map(([rowKey]) => rowKey),
     [waitingRowByKey],
   );
-  const { items, reorderItems } = queue;
+  const { items, actOnItem, reorderItems } = queue;
   const move = useCallback(
     async (rowKey: string, anchorKey: string, side: keyof QueueMoveAnchor): Promise<boolean> => {
       const moved = waitingRowByKey.get(rowKey);
@@ -68,29 +68,35 @@ export function useWaitingRows(input: WaitingRowsInput): WaitingRows {
       ) {
         return false;
       }
-      latestPress.current += 1;
-      const press = latestPress.current;
-      setRefusal(undefined);
-      const anchor: QueueMoveAnchor =
-        side === "before" ? { before: anchorItemId } : { after: anchorItemId };
-      const order = reorderedQueueItemIds(items, movedItemId, anchor);
-      try {
-        await reorderItems(order);
-      } catch (rejection) {
-        if (press === latestPress.current) {
-          setRefusal(refusedAct(rowKey, "Move", QUEUE_REORDER_ORIGIN, rejection));
+      // A drag can already hold the pointer when another view starts acting on this item.
+      // A skipped move must settle the drag just like a refused reorder.
+      let reordered = false;
+      await actOnItem(movedItemId, async () => {
+        latestPress.current += 1;
+        const press = latestPress.current;
+        setRefusal(undefined);
+        const anchor: QueueMoveAnchor =
+          side === "before" ? { before: anchorItemId } : { after: anchorItemId };
+        const order = reorderedQueueItemIds(items, movedItemId, anchor);
+        try {
+          await reorderItems(order);
+        } catch (rejection) {
+          if (press === latestPress.current) {
+            setRefusal(refusedAct(rowKey, "Move", QUEUE_REORDER_ORIGIN, rejection));
+          }
+          return;
         }
-        return false;
-      }
-      setLastMove({
-        rowKey,
-        sentence:
-          `Moved ${waitingRowNounOf(movedItem)} to position ` +
-          `${String(order.indexOf(movedItemId) + 1)} of ${String(order.length)}.`,
+        setLastMove({
+          rowKey,
+          sentence:
+            `Moved ${waitingRowNounOf(movedItem)} to position ` +
+            `${String(order.indexOf(movedItemId) + 1)} of ${String(order.length)}.`,
+        });
+        reordered = true;
       });
-      return true;
+      return reordered;
     },
-    [waitingRowByKey, items, reorderItems, isServiceUnreachable],
+    [waitingRowByKey, items, actOnItem, reorderItems, isServiceUnreachable],
   );
   const drag = useReorderDrag(
     "vertical",

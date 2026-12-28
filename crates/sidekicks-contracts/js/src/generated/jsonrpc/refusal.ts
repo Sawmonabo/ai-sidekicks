@@ -110,6 +110,7 @@ export const REFUSAL_CODE_CATEGORIES = {
   "git.readFailed": "internal",
   "git.review.notFound": "notFound",
   "highlight.readReplaced": "canceled",
+  "machine.accountSwitching.changed": "aborted",
   "machine.editorList.unavailable": "unavailable",
   "machine.folder.topLevel.notOffered": "invalidArgument",
   "machine.keyChanged": "alreadyExists",
@@ -440,6 +441,7 @@ export type RefusalCode =
   | "git.readFailed"
   | "git.review.notFound"
   | "highlight.readReplaced"
+  | "machine.accountSwitching.changed"
   | "machine.folder.topLevel.notOffered"
   | "machine.editorList.unavailable"
   | "machine.keyChanged"
