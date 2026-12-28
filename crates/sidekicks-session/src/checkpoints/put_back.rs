@@ -59,6 +59,14 @@ struct Selection<'a> {
     fork: Option<ForkRestore>,
 }
 
+/// Only the accepted recovery needs the exact writes behind the shared paths.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecoveryRead {
+    Preview,
+    Freeze,
+    Resume,
+}
+
 pub use super::store::files::HeldFilePlan;
 
 /// The prepared reads for restore metadata, copies, coverage and a saved retry.
@@ -171,7 +179,8 @@ impl CheckpointFiles {
         let settled = self.turn_capture.wait_for_last_run().await?;
         let mut plan = self.read(point, Some((settled, read_bound)), None).await?;
         if point.compares_live_files() {
-            plan.check_recovery_writers(&self.reads, point).await?;
+            plan.check_recovery_writers(&self.reads, point, RecoveryRead::Preview)
+                .await?;
         }
         let plan = self.check_links(plan, None).await?;
         self.describe(point, plan, response);
@@ -348,8 +357,9 @@ impl CheckpointFiles {
             if self.working_folder(point).await? != selected || !plan.matches_folder(&selected) {
                 return Err(PutBackError::NoCheckout);
             }
-            if point.compares_live_files() {
-                plan.check_recovery_writers(&self.reads, point).await?;
+            if destination.is_none() && point.compares_live_files() {
+                plan.check_recovery_writers(&self.reads, point, RecoveryRead::Freeze)
+                    .await?;
             }
         }
         Ok(Selection {

@@ -31,7 +31,7 @@ use super::shadows::{Shadow, ShadowId, VolumeFolder, read_shadow, volume_folders
 use super::uncovered::{UncoveredWork, uncovered_work};
 use super::{
     Checkpoint, CheckpointBoundary, CheckpointVersion, CheckpointWrite, ReachedBindings,
-    StoredCheckpointVersion, WriteHistory, failed_edits,
+    StoredCheckpointVersion, failed_edits,
 };
 use crate::checkpoints::after_images::{AfterImage, RecordedImage};
 use crate::checkpoints::command_windows::CommandWindows;
@@ -603,12 +603,11 @@ pub(in crate::checkpoints) fn read_file_plan(
                 let index = versions
                     .binary_search_by(|stored| stored.version.path.cmp(&path))
                     .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                let stored = &mut versions[index];
-                if let Some(history) = &mut stored.history {
-                    history.record(write, point);
-                } else {
-                    stored.history = Some(Box::new(WriteHistory::new(write)));
-                }
+                versions[index]
+                    .history
+                    .get_or_insert_default()
+                    .writes
+                    .push(write);
             }
             Ok((
                 other,

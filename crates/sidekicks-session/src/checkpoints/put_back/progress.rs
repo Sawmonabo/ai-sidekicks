@@ -24,7 +24,7 @@ use super::preparation::{Eligible, Proof};
 use super::publication::Stage;
 use super::{
     COPIES_LOCK, CaptureRoot, Checkpoint, CheckpointFiles, CopyHold, Counts, FilePlan,
-    FilesPutBack, PutBackError, failure,
+    FilesPutBack, PutBackError, RecoveryRead, failure,
 };
 use crate::checkpoints::distribution;
 use crate::checkpoints::store::StoredCheckpointVersion;
@@ -337,6 +337,13 @@ impl CheckpointFiles {
         let mut plan = selected.plan;
         plan.apply_consent(point, compared, include);
         let git = self.turn_capture.snapshots().packing().git();
+        // Only the host receipt needs the write chain. Keep it out of the
+        // guest request and the local worker's copy of the plan.
+        let history = plan
+            .versions
+            .iter_mut()
+            .map(|stored| stored.history.take())
+            .collect::<Vec<_>>();
         let batch = if plan.is_empty() {
             Batch::default()
         } else if let Some(place) = distribution_place(plan.place.as_ref()) {
@@ -348,6 +355,9 @@ impl CheckpointFiles {
         };
         if batch.paths.len() != plan.versions.len() {
             return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+        }
+        for (stored, writes) in plan.versions.iter_mut().zip(history) {
+            stored.history = writes;
         }
         Ok(PreparedFiles {
             point: point.clone(),
@@ -405,12 +415,17 @@ impl CheckpointFiles {
         let mut plan = files.plan.clone();
         if point.compares_live_files() {
             // Do not re-diff this checkout. It already includes completed replacements.
-            plan.recheck_recovery_writers(&self.reads, point).await?;
+            plan.check_recovery_writers(&self.reads, point, RecoveryRead::Resume)
+                .await?;
             plan.apply_consent(point, &files.compared, &files.included);
         } else {
             let mut fresh = self.read(point, None, files.copies.clone()).await?;
             fresh.apply_consent(point, &files.compared, &files.included);
             plan.limit_to_frozen_writes(fresh);
+        }
+        // Leave the frozen evidence in files.plan for final settlement.
+        for stored in &mut plan.versions {
+            stored.history = None;
         }
         if distribution_place(plan.place.as_ref()).is_some() {
             // Consent is settled per writer. The guest consumes only excluded_paths,

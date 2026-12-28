@@ -391,38 +391,29 @@ impl PendingFiles {
             let Some(history) = first.history else {
                 continue;
             };
-            let latest = if history.latest.session_id == identity.session_id {
-                Some(history.latest)
-            } else {
-                // The foreign write authorized this publication. Its removal
-                // must not expose the displaced owner's old result either.
-                if !matches!(result, PathResult::AlreadyRestored) {
-                    invalidated.push(history.latest);
-                }
-                None
-            };
-            let mut own = history.earlier_own_writes.into_iter().chain(latest);
-            match result {
-                PathResult::Published(shadow) if calls.is_some() => {
-                    if let (Some(previous), Some(published)) = (history.predecessor, shadow)
-                        && previous.mode == published.mode
+            if calls.is_some()
+                && let (Some(previous), PathResult::Published(Some(published))) =
+                    (history.predecessor, &result)
+                && previous.mode == published.mode
+            {
+                updates.push(Reinstated {
+                    previous,
+                    path: first.version.path,
+                    facts: published.facts,
+                });
+            }
+            for write in history.writes {
+                let own = write.session_id == identity.session_id;
+                match result {
+                    PathResult::Published(_) if own && calls.is_some() => writes.push(write),
+                    // A partial patch retry can count a verified original again.
+                    PathResult::Published(_) | PathResult::AlreadyRestored
+                        if own && point.is_bring_back() =>
                     {
-                        updates.push(Reinstated {
-                            previous,
-                            path: first.version.path,
-                            facts: published.facts,
-                        });
+                        restored_patch.push(write);
                     }
-                    writes.extend(own);
-                }
-                // Count this patch's verified original on another partial retry,
-                // even if the person had already put it back before this attempt.
-                PathResult::Published(_) | PathResult::AlreadyRestored if point.is_bring_back() => {
-                    restored_patch.extend(own);
-                }
-                PathResult::AlreadyRestored => {}
-                PathResult::Unconfirmed | PathResult::Published(_) => {
-                    invalidated.extend(own.next_back());
+                    PathResult::AlreadyRestored => {}
+                    PathResult::Unconfirmed | PathResult::Published(_) => invalidated.push(write),
                 }
             }
         }

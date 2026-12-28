@@ -14,14 +14,13 @@ use sidekicks_store::database::stored_column::{
 };
 
 use super::predecessor::Predecessor;
-use super::{Checkpoint, CommandWindowId, snapshot_id};
+use super::{CommandWindowId, snapshot_id};
 
-/// A shared result can displace this session's own write until that result is retired.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+/// Retiring a later checkpoint can expose any earlier result in the selected write chain.
+#[derive(Default, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(in crate::checkpoints) struct WriteHistory {
-    pub(super) latest: CheckpointWrite,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) earlier_own_writes: Vec<CheckpointWrite>,
+    /// Every selected write to this path in recording order, including other sessions.
+    pub(in crate::checkpoints) writes: Vec<CheckpointWrite>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) predecessor: Option<Box<Predecessor>>,
 }
@@ -39,27 +38,6 @@ pub(in crate::checkpoints) struct CheckpointWrite {
     /// Live recovery also checks for an in-place retirement of the stored result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::checkpoints) stored_result: Option<Sha256Hex>,
-}
-
-impl WriteHistory {
-    /// Select the author of the last result without claiming any preceding writes.
-    pub(in crate::checkpoints) fn new(latest: CheckpointWrite) -> Self {
-        Self {
-            latest,
-            earlier_own_writes: Vec::new(),
-            predecessor: None,
-        }
-    }
-
-    /// Follow the writes in order. Only a helper can retire all its own versions.
-    pub(in crate::checkpoints) fn record(&mut self, write: CheckpointWrite, point: &Checkpoint) {
-        let prior = std::mem::replace(&mut self.latest, write);
-        if !point.is_helper() && self.latest.session_id == point.session_id {
-            self.earlier_own_writes.clear();
-        } else if prior.session_id == point.session_id {
-            self.earlier_own_writes.push(prior);
-        }
-    }
 }
 
 impl CheckpointWrite {

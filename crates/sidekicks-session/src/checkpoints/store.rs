@@ -343,7 +343,7 @@ pub struct StoredCheckpointVersion {
     pub sequence: SafeInt<0>,
     /// The version.
     pub version: CheckpointVersion,
-    /// The last active write and this session's displaced versions to settle with it.
+    /// The selected writes to settle if this restore replaces the path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::checkpoints) history: Option<Box<WriteHistory>>,
 }

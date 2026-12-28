@@ -1,7 +1,6 @@
 //! Restore a saved turn when a provider has unlogged work or a new fork
 //! starts from a commit that lacks the selected turn's uncommitted files.
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
@@ -27,7 +26,7 @@ use super::inspection::Inspection;
 use super::versions::checkout_path;
 use super::{CaptureHold, CommandWindows};
 use crate::checkpoints::after_images::{AfterImage, RecordedImage};
-use crate::checkpoints::put_back::PutBackError;
+use crate::checkpoints::put_back::{PutBackError, RecoveryRead};
 use crate::checkpoints::schema::{CheckpointVersionContent, CheckpointVersionLeg, NotKeptReason};
 use crate::checkpoints::store::files::{
     ACTIVE_WRITE, CopyHold, FilePlan, PENDING_PATHS, restore_source,
@@ -273,43 +272,16 @@ impl CommandWindows {
 }
 
 impl FilePlan {
-    /// Freeze the last writer after the live capture, under the restore hold when applying.
+    /// Read shared paths after live capture. Under the restore hold, freeze
+    /// the exact writers or check that the accepted selection still holds.
     pub(in crate::checkpoints) async fn check_recovery_writers(
         &mut self,
         reads: &DatabaseReadPool,
         point: &Checkpoint,
+        purpose: RecoveryRead,
     ) -> Result<(), PutBackError> {
-        let mut history = self.recovery_history(reads, point).await?;
-        for stored in &mut self.versions {
-            stored.history = history.remove(&stored.version.path);
-        }
-        Ok(())
-    }
-
-    /// A retry cannot adopt a new writer, even when the initial comparison found none.
-    pub(in crate::checkpoints) async fn recheck_recovery_writers(
-        &mut self,
-        reads: &DatabaseReadPool,
-        point: &Checkpoint,
-    ) -> Result<(), PutBackError> {
-        let history = self.recovery_history(reads, point).await?;
-        for stored in &self.versions {
-            let path = &stored.version.path;
-            if stored.history.as_ref() != history.get(path) {
-                self.after_images
-                    .insert(path.clone(), AfterImage::Unverified);
-            }
-        }
-        Ok(())
-    }
-
-    async fn recovery_history(
-        &mut self,
-        reads: &DatabaseReadPool,
-        point: &Checkpoint,
-    ) -> Result<HashMap<FilesystemPath, Box<WriteHistory>>, PutBackError> {
         if self.versions.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(());
         }
         let paths = self
             .versions
@@ -317,9 +289,9 @@ impl FilePlan {
             .map(|stored| stored.version.path.clone())
             .collect::<Vec<_>>();
         let point = point.clone();
-        let writers = reads
-            .read(ReadLength::Short, move |reader| {
-                recovery_writers(reader, &point, &paths)
+        let mut writers = reads
+            .read(ReadLength::Long, move |reader| {
+                recovery_writers(reader, &point, &paths, purpose)
             })
             .await?;
         self.also_changed_by = writers
@@ -330,16 +302,31 @@ impl FilePlan {
         for path in writers.pending {
             self.after_images.insert(path, AfterImage::Unverified);
         }
-        Ok(writers.history)
+        if purpose == RecoveryRead::Preview {
+            return Ok(());
+        }
+        for stored in &mut self.versions {
+            let path = &stored.version.path;
+            let history = writers.history.remove(path);
+            if purpose == RecoveryRead::Freeze {
+                stored.history = history;
+            } else if history != stored.history {
+                // A retry cannot adopt a new writer, even if there was none.
+                self.after_images
+                    .insert(path.clone(), AfterImage::Unverified);
+            }
+        }
+        Ok(())
     }
 }
 
-// Keep the last active write per session in storage order. A later shared
-// write can mask this session's own result until that other row is retired.
+// Read every selected write in storage order. Only the consent list groups
+// repeated writes by the same session into a single path.
 fn recovery_writers(
     reader: &Connection,
     point: &Checkpoint,
     paths: &[FilesystemPath],
+    purpose: RecoveryRead,
 ) -> Result<RecoveryWriters, PutBackError> {
     static WRITERS: LazyLock<String> = LazyLock::new(|| {
         let pending = PENDING_PATHS.as_str();
@@ -347,25 +334,25 @@ fn recovery_writers(
         format!(
             "WITH requested AS (SELECT value AS path FROM json_each(@paths)),
           writers(session_id, path, written) AS (
-          SELECT other.session_id, changes.path, max(changes.rowid) AS written
+          SELECT other.session_id, changes.path, changes.rowid
           FROM session_checkpoints AS other
           JOIN checkpoint_versions AS changes ON changes.checkpoint_id = other.checkpoint_id
           JOIN sessions AS other_session ON other_session.id = other.session_id
           WHERE changes.path IN (SELECT path FROM requested)
+            AND (@history OR other.session_id <> @sessionId)
             AND {active}
             AND other_session.place IS (SELECT place FROM sessions WHERE id = @sessionId)
             AND changes.recorded_at >= COALESCE(
               (SELECT occurred_at FROM session_events
                 WHERE session_id = @sessionId AND sequence = @end),
               (SELECT created_at FROM sessions WHERE id = @sessionId))
-          GROUP BY other.session_id, changes.path
           UNION ALL
           SELECT NULL, path, NULL FROM ({pending}) WHERE path IN (SELECT path FROM requested))
-          SELECT owner.session_id, owner.path, latest.checkpoint_id, latest.sequence,
-                 latest.recorded_at, latest.window_id, latest.tool_call_id, latest.executing_run_id,
-                 latest.after_image
+          SELECT owner.session_id, owner.path, version.checkpoint_id, version.sequence,
+                 version.recorded_at, version.window_id, version.tool_call_id,
+                 version.executing_run_id, version.after_image
             FROM writers AS owner
-            LEFT JOIN checkpoint_versions AS latest ON latest.rowid = owner.written
+            LEFT JOIN checkpoint_versions AS version ON @history AND version.rowid = owner.written
            ORDER BY owner.path, owner.written"
         )
     });
@@ -374,6 +361,7 @@ fn recovery_writers(
     let mut rows = statement.query(named_params! {
         "@sessionId": point.session_id.text().as_str(),
         "@paths": serde_json::to_string(paths)?,
+        "@history": purpose != RecoveryRead::Preview,
         "@end": point.stop_sequence()
     })?;
     while let Some(row) = rows.next()? {
@@ -382,6 +370,15 @@ fn recovery_writers(
             writers.pending.push(path);
             continue;
         };
+        if owner != point.session_id {
+            let shared = writers.others.entry(owner).or_default();
+            if shared.last() != Some(&path) {
+                shared.push(path.clone());
+            }
+        }
+        if purpose == RecoveryRead::Preview {
+            continue;
+        }
         let mut write =
             CheckpointWrite::read(row, 2, owner)?.ok_or(rusqlite::Error::InvalidQuery)?;
         if let Some(recorded) =
@@ -393,15 +390,7 @@ fn recovery_writers(
                 &[&recorded.checkout],
             ));
         }
-        if owner != point.session_id {
-            writers.others.entry(owner).or_default().push(path.clone());
-        }
-        match writers.history.entry(path) {
-            Entry::Occupied(mut entry) => entry.get_mut().record(write, point),
-            Entry::Vacant(entry) => {
-                entry.insert(Box::new(WriteHistory::new(write)));
-            }
-        }
+        writers.history.entry(path).or_default().writes.push(write);
     }
     Ok(writers)
 }
