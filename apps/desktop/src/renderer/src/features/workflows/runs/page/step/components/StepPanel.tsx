@@ -2,7 +2,10 @@ import { StepExecution } from "./StepExecution.js";
 import { Tabs } from "@base-ui/react/tabs";
 import { useMemo, useState } from "react";
 
-import type { WorkflowDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
+import type {
+  WorkflowDocument,
+  WorkflowVersionId,
+} from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import { WORKFLOW_STEP_TABS } from "@ai-sidekicks/contracts/workflow/run/step/methods";
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
@@ -15,9 +18,14 @@ import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { WorkflowRefusal } from "#renderer/features/workflows/components/WorkflowRefusal.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
+import {
+  callDaemon,
+  type DaemonReply,
+  unwrapDaemonReply,
+} from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useWorkflowCall } from "#renderer/features/workflows/hooks/useWorkflowCall.js";
+import { useWorkflowQuery } from "#renderer/features/workflows/hooks/useWorkflowQuery.js";
 import { useWorkflowChecks } from "#renderer/features/workflows/param-form/hooks/useWorkflowChecks.js";
 import { costFigures } from "#renderer/features/workflows/runs/cost.js";
 import type { PayerReading } from "#renderer/lib/provider-accounts/listing.js";
@@ -65,6 +73,8 @@ const STEP_TAB_LABELS: Readonly<Record<StepTab, string>> = {
 /** What the step panel draws one node's steps from, and where its acts lead. */
 export interface StepPanelProps {
   readonly run: WorkflowRunReadResponse;
+  /** Undefined until the library answers, null when the definition has been deleted. */
+  readonly latestVersionId: WorkflowVersionId | null | undefined;
   /** The run's pinned version and the versions whose step data it reused. */
   readonly documents:
     | Pick<Extract<RunDocumentRead, { kind: "read" }>, "versions" | "versionNumbers">
@@ -104,8 +114,29 @@ export interface StepPanelProps {
  * on its chip. Attached tools have run actions only, since they have no step of their own.
  */
 export function StepPanel(props: StepPanelProps): React.JSX.Element {
-  const { run, nodeId } = props;
-  const pinned = props.documents?.versions.get(run.workflowVersionId);
+  const { run, nodeId, latestVersionId, documents, bridge } = props;
+  const pinned = documents?.versions.get(run.workflowVersionId);
+  // Only historical runs need another read to check the current pin destination.
+  const known =
+    latestVersionId == null ? latestVersionId : documents?.versions.get(latestVersionId);
+  const { state } = useWorkflowQuery(
+    bridge,
+    known === undefined && pinned !== undefined ? (latestVersionId ?? undefined) : undefined,
+    async (signal) => {
+      const reply = await callDaemon(
+        bridge,
+        "workflow.definition.read",
+        { definitionId: run.definitionId },
+        { signal },
+      );
+      if (reply.status === "refused" && reply.refusal.code === "workflow.definition.notFound")
+        return null;
+      const saved = unwrapDaemonReply(reply);
+      return saved.deletedAt === undefined ? saved.document : null;
+    },
+    { shouldRetryFailedReads: true },
+  );
+  const target = known === undefined && state.kind === "loaded" ? state.value : known;
   const { passes, picked, attached } = useMemo(
     () => nodeExecution(run.steps, nodeId, props.selectedExecution, pinned),
     [run.steps, nodeId, props.selectedExecution, pinned],
@@ -128,10 +159,11 @@ export function StepPanel(props: StepPanelProps): React.JSX.Element {
           </ActionButton>
         </header>
         {picked === undefined ? (
-          <StepActs {...props} step={undefined} document={undefined} />
+          <StepActs {...props} target={target} step={undefined} document={undefined} />
         ) : (
           <StepBody
             {...props}
+            target={target}
             step={picked.step}
             execution={executionWords(picked, passes)}
             key={stepKeyText(picked.step)}
@@ -142,8 +174,12 @@ export function StepPanel(props: StepPanelProps): React.JSX.Element {
   );
 }
 
+interface StepContentProps extends StepPanelProps {
+  readonly target: WorkflowDocument | null | undefined;
+}
+
 function StepBody(
-  props: StepPanelProps & { readonly step: WorkflowStep; readonly execution: string },
+  props: StepContentProps & { readonly step: WorkflowStep; readonly execution: string },
 ): React.JSX.Element {
   const { run, step, bridge } = props;
   const [selectedTab, setTab] = useState<StepTab>();
@@ -261,7 +297,7 @@ function StepBody(
           ) : null}
           {tab === "error" ? (
             <StepRecordTab stored={step.error} view={view} label={label}>
-              <StepError step={step} />
+              <StepError run={run} step={step} />
             </StepRecordTab>
           ) : null}
         </Tabs.Panel>
@@ -273,7 +309,7 @@ function StepBody(
 
 /** Keep and Copy belong to the run. Only an actual execution has step actions. */
 function StepActs(
-  props: StepPanelProps & {
+  props: StepContentProps & {
     readonly step: WorkflowStep | undefined;
     readonly document: WorkflowDocument | undefined;
   },
@@ -302,7 +338,10 @@ function StepActs(
     }),
   );
   const announce = useAnnounce();
-  const pinScope = useReadScope(bridge, `${run.workflowRunId}/${props.nodeId}/pin`);
+  const pinScope = useReadScope(
+    bridge,
+    `${run.workflowRunId}/${props.nodeId}/pin/${props.latestVersionId ?? ""}`,
+  );
   const pin = useWorkflowCall(
     (ran: WorkflowStep) => pinOutput(bridge, run, ran, pinScope.openRound().signal),
     () => {
@@ -331,20 +370,26 @@ function StepActs(
           <WorkflowRefusal action="change Keep" refusal={keep.state.refusal} />
         ) : null}
       </span>
-      {step !== undefined && (
+      {props.target !== null && step !== undefined && (
         <RunControl
           label="Pin this output as builder test data"
-          availability={pinAvailability(props.document, step, kinds)}
+          availability={pinAvailability(props.document, step, kinds, props.target)}
           act={pin.state}
           onPress={() => pin.take(step)}
         />
       )}
-      <RunControl
-        label="Copy this run into the builder"
-        availability={copy.availability}
-        act={{ kind: "idle" }}
-        onPress={() => props.onCopyRun(run)}
-      />
+      {props.target !== null && (
+        <RunControl
+          label="Copy this run into the builder"
+          availability={
+            props.latestVersionId === undefined && copy.availability.kind === "allowed"
+              ? { kind: "refused", reason: "The workflow list is unavailable" }
+              : copy.availability
+          }
+          act={{ kind: "idle" }}
+          onPress={() => props.onCopyRun(run)}
+        />
+      )}
       {step?.status === "failed" ? (
         <RunControl
           label="Fix in a fresh session"

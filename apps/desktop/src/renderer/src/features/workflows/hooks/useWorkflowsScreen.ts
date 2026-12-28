@@ -86,8 +86,6 @@ export interface WorkflowsScreenHold {
   readonly filters: RunFiltersHold;
   /** What the account registry says about the account a cost was paid from. */
   readonly payerOf: (providerAccountId: string) => PayerReading;
-  /** A saved workflow's current name, while the saved workflows are read and list it. */
-  readonly definitionNameFor: (definitionId: string) => string | undefined;
   readonly nextWaiting: NextWaiting;
   readonly pauseAct: WorkflowCallState<WorkflowNewRunHoldState>;
   readonly setPaused: (held: boolean) => void;
@@ -246,11 +244,6 @@ export function useWorkflowsScreen(
   );
   const definitions = library.state.kind === "loaded" ? library.state.value.definitions : undefined;
   const libraryFailure = failedRead(library, "Couldn't load workflows");
-  const definitionNameFor = useCallback(
-    (definitionId: string) =>
-      definitions?.find((definition) => definition.id === definitionId)?.name,
-    [definitions],
-  );
   const openRun = useCallback(
     (workflowRunId: string) => {
       frameStore.navigate(workflowRunsRoute(workflowRunId));
@@ -348,7 +341,6 @@ export function useWorkflowsScreen(
     },
     filters,
     payerOf,
-    definitionNameFor,
     nextWaiting,
     pauseAct: pause.state,
     setPaused: pause.take,

@@ -31,33 +31,39 @@ export function canPinNode(
   nodeId: string,
   kinds: readonly WorkflowNodeKindSpec[] | undefined,
 ): boolean | undefined {
+  if (document === undefined) return undefined;
   const node = findDocumentNode(document, nodeId);
-  if (node === undefined || kinds === undefined) return undefined;
+  if (node === undefined) return false;
+  if (kinds === undefined) return undefined;
   const kind = kindOf(kinds, node);
   return kind === undefined ? undefined : deriveWorkflowHandles(kind, node).canPin;
 }
 
-/** Whether `Pin this output` may act on this step of a run pinned to `document`. */
+/** Both the output's source and the destination for the pin must allow a single main output. */
 export function pinAvailability(
   document: WorkflowDocument | undefined,
   step: WorkflowStep,
   kinds: readonly WorkflowNodeKindSpec[] | undefined,
+  target: WorkflowDocument | undefined,
 ): RunControlAvailability {
   if (step.outputRef.kind === "inline" && carriesFile(step.outputRef.items)) {
     return { kind: "hidden" };
   }
   const canPin = canPinNode(document, step.nodeId, kinds);
-  if (canPin === false) return { kind: "hidden" };
+  const acceptsPin = target === document ? canPin : canPinNode(target, step.nodeId, kinds);
+  if (canPin === false || acceptsPin === false) return { kind: "hidden" };
   if (step.outputItemCounts.length === 0) {
     return step.status === "pending" ||
       step.status === "running" ||
       step.status === "waiting" ||
       step.status === "waitingMemory"
-      ? { kind: "refused", reason: "Wait for this step to finish." }
+      ? { kind: "refused", reason: "Wait for this step to finish" }
       : { kind: "hidden" };
   }
-  return canPin === undefined
-    ? { kind: "refused", reason: "This step’s outputs are unavailable" }
+  if (canPin === undefined)
+    return { kind: "refused", reason: "This step’s outputs are unavailable" };
+  return acceptsPin === undefined
+    ? { kind: "refused", reason: "The saved step’s outputs are unavailable" }
     : { kind: "allowed" };
 }
 
@@ -70,17 +76,17 @@ export function copyPin(
   if (document === undefined) {
     return {
       step: undefined,
-      availability: { kind: "refused", reason: "The run’s workflow version is unavailable." },
+      availability: { kind: "refused", reason: "The run’s workflow version is unavailable" },
     };
   }
   const { latest: step } = nodeExecution(run.steps, document.trigger.id, undefined, document);
   if (step === undefined) return { step, availability: { kind: "hidden" } };
-  const availability = pinAvailability(document, step, kinds);
+  const availability = pinAvailability(document, step, kinds, document);
   return {
     step,
     availability:
       availability.kind === "refused"
-        ? { kind: "refused", reason: "The trigger’s output is unavailable." }
+        ? { kind: "refused", reason: "The trigger’s output is unavailable" }
         : availability,
   };
 }

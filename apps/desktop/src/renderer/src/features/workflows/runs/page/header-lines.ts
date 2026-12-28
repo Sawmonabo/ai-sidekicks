@@ -14,7 +14,7 @@ import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { costFigures } from "../cost.js";
 import { restartLabel, spentAccountWords, stepSubject, WAIT_CAUSE_WORDS } from "../../words.js";
-import { isGoing, runHeaderControls } from "../controls.js";
+import { isGoing, retryAvailability, runHeaderControls } from "../controls.js";
 import { blockingStep, currentStep, isPersonWaitCause } from "../steps.js";
 import { liveStepPosition, liveStepWords } from "../row.js";
 import { credentialRemedy, isPersonWaitTimeout } from "./step/receipts.js";
@@ -168,9 +168,10 @@ function failedLines(run: WorkflowRunReadResponse, names: RunHeaderNames): RunHe
   if (step === undefined) {
     return { happened: [run.error?.message ?? "This run failed"], needs };
   }
+  const canRetry = retryAvailability(run, step).kind === "allowed";
   const remedy = credentialRemedy(step);
   if (remedy !== undefined && step.error !== undefined) {
-    return { happened: [step.error.message], needs: remedy };
+    return { happened: [step.error.message], needs: canRetry ? remedy : needs };
   }
   const kind = names.nodeKind(step.nodeId);
   const subject = stepSubject(kind);
@@ -178,9 +179,10 @@ function failedLines(run: WorkflowRunReadResponse, names: RunHeaderNames): RunHe
     // A person's wait that ran out is waited on again from the same input.
     return {
       happened: [`${subject} timed out`],
-      needs: isPersonWaitTimeout(step, kind)
-        ? "Press Retry from this step to wait for an answer again"
-        : needs,
+      needs:
+        canRetry && isPersonWaitTimeout(step, kind)
+          ? "Press Retry from this step to wait for an answer again"
+          : needs,
     };
   }
   if (step.resolution?.kind === "declined") {

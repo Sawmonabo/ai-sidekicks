@@ -9,6 +9,7 @@ import type { WorkflowVersionsHandoff } from "../../handoffs.js";
 import type { SessionPointerControl, SessionPointerOutcome } from "../../open-session.js";
 import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
 import type { WorkflowDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
+import type { WorkflowDefinitionSummary } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
 import { ScreenBack } from "#renderer/components/ScreenBack/ScreenBack.js";
@@ -38,8 +39,8 @@ export interface RunPageProps {
   readonly isFolded?: boolean;
   readonly sources: WorkflowReadSources;
   readonly workflowRunId: string;
-  /** A saved workflow's current name, while the saved workflows are read and list it. */
-  readonly definitionNameFor: (definitionId: string) => string | undefined;
+  /** The complete live library, undefined until the read succeeds. */
+  readonly definitions: readonly WorkflowDefinitionSummary[] | undefined;
   readonly payerOf: (providerAccountId: string) => PayerReading;
   readonly onShowVersion: (handoff: WorkflowVersionsHandoff) => void;
   readonly onCopyRun: (run: WorkflowRunReadResponse) => void;
@@ -125,7 +126,8 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
       { sessionId: run.sessionId, workflowRunId: run.workflowRunId, from, to },
       pressedControl,
     );
-  const name = workflowNameOf(run, props.definitionNameFor(run.definitionId), document);
+  const definition = props.definitions?.find((entry) => entry.id === run.definitionId);
+  const name = workflowNameOf(run, definition?.name, document);
   const showStep =
     props.isFolded && page.selectedNodeId !== undefined && artifacts.selected === GRAPH_TAB;
   const backToRun = (): void => {
@@ -221,6 +223,11 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
             {page.selectedNodeId === undefined ? null : (
               <StepPanel
                 run={run}
+                latestVersionId={
+                  props.definitions === undefined
+                    ? undefined
+                    : (definition?.latestWorkflowVersionId ?? null)
+                }
                 onOpenArtifact={artifacts.open}
                 documents={documentRead.kind === "read" ? documentRead : undefined}
                 kinds={catalog.state.kind === "loaded" ? catalog.state.value.kinds : undefined}

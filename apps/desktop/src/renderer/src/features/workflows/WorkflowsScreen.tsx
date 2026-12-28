@@ -295,7 +295,7 @@ function AnsweredWorkflowsScreen(props: {
                   key={openRunId}
                   sources={screen.sources}
                   workflowRunId={openRunId}
-                  definitionNameFor={screen.definitionNameFor}
+                  definitions={screen.definitions}
                   payerOf={screen.payerOf}
                   onOpenRun={screen.openRun}
                   onBackToList={screen.backToList}

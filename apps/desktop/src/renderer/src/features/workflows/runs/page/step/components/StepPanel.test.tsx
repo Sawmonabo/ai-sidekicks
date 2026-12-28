@@ -74,6 +74,7 @@ function renderPanel(
     <LiveAnnouncerProvider>
       <StepPanel
         run={run}
+        latestVersionId={run.workflowVersionId}
         documents={{ versions, versionNumbers }}
         kinds={options.kinds}
         nodeId="summary"

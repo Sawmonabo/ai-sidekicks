@@ -1,8 +1,10 @@
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
+import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { codeWords } from "#renderer/lib/code-words.js";
+import { retryAvailability } from "#renderer/features/workflows/runs/controls.js";
 import { processEndLine } from "#shared/signal-words.js";
 import { credentialRemedy } from "../receipts.js";
 
@@ -11,7 +13,10 @@ import { credentialRemedy } from "../receipts.js";
  * its message, and, where the step's process ended on its own, its exit code or signal over the
  * last lines it printed.
  */
-export function StepError(props: { readonly step: WorkflowStep }): React.JSX.Element {
+export function StepError(props: {
+  readonly run: WorkflowRunReadResponse;
+  readonly step: WorkflowStep;
+}): React.JSX.Element {
   const { error, processExit } = props.step;
   const remedy = credentialRemedy(props.step);
   if (error === undefined) {
@@ -30,7 +35,9 @@ export function StepError(props: { readonly step: WorkflowStep }): React.JSX.Ele
         </p>
       )}
       <p className="meridian-workflow-step__error-message">{error.message}</p>
-      {remedy !== undefined && <p className="meridian-workflow-step__note">{remedy}</p>}
+      {remedy !== undefined && retryAvailability(props.run, props.step).kind === "allowed" && (
+        <p className="meridian-workflow-step__note">{remedy}</p>
+      )}
       {processExit === undefined ? null : (
         <>
           <p className="meridian-workflow-step__error-item">{exitWords(processExit)}</p>

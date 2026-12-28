@@ -391,10 +391,11 @@ export function Inspector(props: Inspection): React.JSX.Element {
             </label>
           </>
         ) : tab === "Error" ? (
+          run !== undefined &&
           step !== undefined && (
             <>
-              <StepError step={step} />
-              {run !== undefined && credentialRemedy(step) !== undefined && (
+              <StepError run={run} step={step} />
+              {credentialRemedy(step) !== undefined && (
                 <RetryStep
                   key={run.workflowRunId}
                   run={run}
