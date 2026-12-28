@@ -5,24 +5,25 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::sign_in::{
     McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading, McpSignInSelection,
     NoPersonServerEntry,
 };
-use sidekicks_provider::driver::mcp_server::address::names_server_at;
+use sidekicks_provider::driver::mcp_server::address::{McpSignInEndpoint, names_server_at};
 use sidekicks_provider::driver::mcp_server::read::{McpServerSignInSettings, binding_distribution};
 
 use super::owner_client_secret::read_claude_owner_client_secret;
 use super::{ClaudeMcpSignInSources, folder, read_sign_in_entry};
 use crate::lifecycle::ClaudeDriver;
 use crate::mcp::config::{
-    ClaudeOAuthMember, ClaudeServerEntryReader, HEADERS_MEMBER, HTTP_TYPE, OAUTH_MEMBER, SSE_TYPE,
-    URL_MEMBER, normalize_transport_type,
+    ClaudeDeclaredEntry, ClaudeOAuthMember, ClaudeServerEntryReader, HEADERS_MEMBER, HTTP_TYPE,
+    OAUTH_MEMBER, SSE_TYPE, URL_MEMBER, normalize_transport_type,
 };
+use crate::mcp::variables::{ClaudePluginPlaceholders, fill_entry_plugin_placeholders};
 use crate::session::transport::mcp_status::ClaudeMcpStatusReply;
 
 type Entry = Map<String, Value>;
@@ -34,15 +35,14 @@ pub(crate) async fn read_selected(
     selection: McpSignInSelection,
 ) -> Result<McpSignInEntryReading, DriverError> {
     let mut entries = ClaudeServerEntryReader::new(&sources.person, &sources.plugin_home);
-    let entry = read_sign_in_entry(
+    let (entry, settings) = read_sign_in_entry(
         sources,
         &mut entries,
         &request.binding,
         request.provider_account_id.as_ref(),
     )
-    .await?;
-    let settings = settings(&entry);
-    let profile = profile(sources, &settings)?;
+    .await?
+    .into_sign_in(&request.binding)?;
     let refused = || {
         DriverError::from(NoPersonServerEntry {
             binding: request.binding.clone(),
@@ -51,6 +51,7 @@ pub(crate) async fn read_selected(
     if Some(&settings) != selection.settings.as_ref() {
         return Err(refused());
     }
+    let profile = profile(sources, &settings)?;
     let effective = effective_entry(sources, request, &entry).await?;
     let address = reading(effective.as_ref());
     if !selection.accepts(Some(&settings), &address, &profile) {
@@ -72,13 +73,51 @@ pub(crate) async fn read_selected(
     })
 }
 
-pub(super) fn settings(entry: &Entry) -> McpServerSignInSettings {
-    entry
-        .get(OAUTH_MEMBER)
-        .and_then(|oauth| ClaudeOAuthMember::deserialize(oauth).ok())
-        .unwrap_or_default()
-        .read_sign_in()
-        .0
+impl ClaudeDeclaredEntry {
+    /// Bind the exact entry to the inventory read before any substitution.
+    /// The client registration still uses Claude's plugin placeholders.
+    pub(super) fn into_sign_in(
+        self,
+        binding: &McpServerBindingRef,
+    ) -> Result<(Entry, McpServerSignInSettings), DriverError> {
+        let url = self
+            .entry
+            .get(URL_MEMBER)
+            .and_then(Value::as_str)
+            .ok_or_else(|| NoPersonServerEntry {
+                binding: binding.clone(),
+            })?;
+        let endpoint = McpSignInEndpoint::declared(url)?;
+        let entry = self.into_sign_in_values(binding)?;
+        let settings = entry
+            .get(OAUTH_MEMBER)
+            .and_then(|oauth| ClaudeOAuthMember::deserialize(oauth).ok())
+            .unwrap_or_default()
+            .read_sign_in(endpoint)
+            .0;
+        Ok((entry, settings))
+    }
+
+    /// Fill plugin paths for an entry Claude Code will receive outside its plugin.
+    pub(super) fn into_sign_in_values(
+        self,
+        binding: &McpServerBindingRef,
+    ) -> Result<Entry, DriverError> {
+        let entry = match self.plugin_folders {
+            Some(folders) => fill_entry_plugin_placeholders(
+                self.entry,
+                &ClaudePluginPlaceholders::new(&folders, None),
+            ),
+            None => self.entry,
+        };
+        match entry {
+            Value::Object(entry) => Ok(entry),
+            _ => Err(NoPersonServerEntry {
+                binding: binding.clone(),
+            }
+            .into()),
+        }
+    }
 }
 
 pub(super) fn profile(
@@ -226,10 +265,7 @@ pub(super) async fn effective_entry(
 // using a different server with the same name from the deployment.
 fn shadowed(sources: &ClaudeMcpSignInSources<'_>, request: &McpServerAddressRead) -> bool {
     sources.managed_mcp_servers.is_some()
-        && !matches!(
-            request.binding,
-            sidekicks_contracts::mcp::server::McpServerBindingRef::Managed { .. }
-        )
+        && !matches!(request.binding, McpServerBindingRef::Managed { .. })
 }
 
 fn remote(entry: &Entry) -> bool {
@@ -323,6 +359,7 @@ pub(crate) async fn read_claude_server_addresses(
                 request.provider_account_id.as_ref(),
             )
             .await
+            .and_then(|entry| entry.into_sign_in_values(binding))
             {
                 Err(error) => readings[i] = Err(error),
                 Ok(entry) if !remote(&entry) => {

@@ -491,6 +491,7 @@ mod tests {
             request.provider_account_id.as_ref(),
         )
         .await
+        .and_then(|entry| entry.into_sign_in_values(&request.binding))
         .expect("the declaration is readable");
         let read =
             read_claude_owner_client_secret(&sources, &request.binding, &entry, &entry).await;

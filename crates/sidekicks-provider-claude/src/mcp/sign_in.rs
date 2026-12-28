@@ -59,7 +59,6 @@ use crate::mcp::ClaudeMcpProcess;
 use crate::mcp::config::{
     ClaudeDeclaredEntry, ClaudePersonConfigFiles, ClaudeServerEntryReader, URL_MEMBER,
 };
-use crate::mcp::variables::{ClaudePluginPlaceholders, fill_entry_plugin_placeholders};
 use crate::session::account_servers::ClaudeAccountReadAsk;
 use crate::session::process::ClaudeStreamFrame;
 use crate::session::transport::channel::ClaudeProcessChannel;
@@ -273,14 +272,14 @@ pub(crate) async fn sign_in_with_claude_client(
         }));
     }
     let name = request.binding.server_name().clone();
-    let entry = read_sign_in_entry(
+    let (entry, settings) = read_sign_in_entry(
         &sources,
         &mut ClaudeServerEntryReader::new(&sources.person, &sources.plugin_home),
         &request.binding,
         Some(&request.provider_account_id),
     )
-    .await?;
-    let settings = address::settings(&entry);
+    .await?
+    .into_sign_in(&request.binding)?;
     let configured_client_id = settings.client_id.clone();
     let profile = address::profile(&sources, &settings)?;
     let no_entry = || {
@@ -545,20 +544,16 @@ fn sign_in_parent(data_folder: &Path) -> PathBuf {
         .fold(data_folder.to_path_buf(), |folder, part| folder.join(part))
 }
 
-// The entry `binding`'s server declares: the person's own, re-read with its values through
-// `entries`, for a user, local, project or plugin server, a plugin's placeholders filled, since
-// Claude Code fills them only in the plugin's own files; and for an organization's server the
-// administrator's MCP file's entry of its name, else the one `account`'s managed settings
-// declare where its process loaded it, since Claude Code takes the file's entry where both define
-// a name. Fails with `NoPersonServerEntry` for a connector, whose sign-in is the account's own,
-// for an organization's server the file does not declare and no `account` is read for, and where
-// no entry declares the server or Claude Code did not load it, so another provider's flow is asked.
+// Re-read a user, local, project or plugin entry as written, including its plugin folders.
+// For an organization server, Claude Code takes the administrator's MCP file entry
+// first, then the account's managed settings entry if its process loaded it.
+// Missing entries and connectors managed by the account return NoPersonServerEntry.
 async fn read_sign_in_entry(
     sources: &ClaudeMcpSignInSources<'_>,
     entries: &mut ClaudeServerEntryReader<'_>,
     binding: &McpServerBindingRef,
     account: Option<&ProviderAccountId>,
-) -> Result<Map<String, Value>, DriverError> {
+) -> Result<ClaudeDeclaredEntry, DriverError> {
     let internal = |error: Box<dyn Error + Send + Sync>| DriverError::Internal(error);
     let no_entry = || {
         DriverError::from(NoPersonServerEntry {
@@ -575,7 +570,7 @@ async fn read_sign_in_entry(
                     .get(server_name.as_str())
                     .cloned()
             };
-            if let Some(account) = account {
+            let declared = if let Some(account) = account {
                 let report = sources
                     .driver
                     .account_servers
@@ -594,7 +589,11 @@ async fn read_sign_in_entry(
                 })
             } else {
                 file_entry()
-            }
+            };
+            declared.map(|entry| ClaudeDeclaredEntry {
+                entry,
+                plugin_folders: None,
+            })
         }
         McpServerBindingRef::User { .. }
         | McpServerBindingRef::Local { .. }
@@ -602,27 +601,9 @@ async fn read_sign_in_entry(
         | McpServerBindingRef::Plugin { .. } => entries
             .read(binding)
             .await
-            .map_err(|error| internal(Box::new(error)))?
-            .map(
-                |ClaudeDeclaredEntry {
-                     entry,
-                     plugin_folders,
-                 }| match plugin_folders {
-                    Some(folders) => fill_entry_plugin_placeholders(
-                        entry,
-                        &ClaudePluginPlaceholders::new(&folders, None),
-                    ),
-                    None => entry,
-                },
-            ),
+            .map_err(|error| internal(Box::new(error)))?,
     };
-    match entry {
-        Some(Value::Object(entry)) => Ok(entry),
-        Some(
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_),
-        )
-        | None => Err(no_entry()),
-    }
+    entry.ok_or_else(no_entry)
 }
 
 impl Drop for KeychainItemRemoval {

@@ -29,7 +29,7 @@ pub struct ServerAddressReading {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServerAddressIdentity(String);
 
-/// The endpoint observed in one provider report. A query or credential can
+/// The endpoint observed in a declaration or provider report. A query or credential can
 /// distinguish two endpoints without leaving the process in a declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct McpSignInEndpoint([u8; 32]);
@@ -38,8 +38,13 @@ impl McpSignInEndpoint {
     /// Compare the same complete address as a server lookup, including its query.
     pub fn of(address: &str) -> Result<Self, DriverError> {
         let identity = read_server_address(address).identity;
-        let folded = identity.as_ref().map_or(address, |value| value.0.as_str());
-        let revision = crate::driver::private_revision(("mcp-sign-in-endpoint", folded), || {
+        Self::declared(identity.as_ref().map_or(address, |value| value.0.as_str()))
+    }
+
+    /// Identify the complete declaration as written. Normalizing a template
+    /// can change variable names or defaults before the provider expands it.
+    pub fn declared(address: &str) -> Result<Self, DriverError> {
+        let revision = crate::driver::private_revision(("mcp-sign-in-endpoint", address), || {
             DriverError::Internal(Box::new(std::io::Error::other(
                 "Could not identify the MCP sign-in endpoint",
             )))

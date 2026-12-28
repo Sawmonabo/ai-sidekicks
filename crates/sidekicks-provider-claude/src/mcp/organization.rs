@@ -159,7 +159,7 @@ pub(crate) fn add_file_declarations(
             entry.transport.as_deref(),
             address,
             program,
-            Some(&entry.oauth),
+            entry.url.as_deref().map(|url| (&entry.oauth, url)),
         ) && !account
             .organization_entries
             .contains_key(server.binding.server_name())
@@ -207,7 +207,7 @@ pub(crate) fn read_claude_organization_servers(
             entry
                 .command
                 .map(|command| (command, entry.args.unwrap_or_default())),
-            Some(&entry.oauth),
+            entry.url.as_deref().map(|url| (&entry.oauth, url)),
         ) {
             if let (McpServerBindingRef::Managed { server_name, .. }, Some(written)) =
                 (&server.binding, written.as_object())
@@ -342,7 +342,7 @@ fn managed_server(
     transport: Option<&str>,
     address: Option<ServerAddressReading>,
     program: Option<(String, Vec<String>)>,
-    oauth: Option<&ClaudeOAuthMember>,
+    oauth: Option<(&ClaudeOAuthMember, &str)>,
 ) -> Option<ClaudeMcpServer> {
     let server_name = McpServerName::new(name.to_owned()).ok()?;
     let transport = normalize_transport_type(transport);
@@ -352,8 +352,9 @@ fn managed_server(
             None,
         ),
         (Some(transport @ ("http" | "sse")), Some(address), _) => {
-            let (sign_in_settings, oauth_scopes) =
-                oauth.map(ClaudeOAuthMember::read_sign_in).unzip();
+            let (sign_in_settings, oauth_scopes) = oauth
+                .and_then(|(member, url)| member.declared_sign_in(url))
+                .unzip();
             (
                 remote_server_view(
                     transport,

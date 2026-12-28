@@ -105,6 +105,7 @@ async fn a_declaration_reads_names_only_and_no_value_reaches_debug() {
     assert_eq!(
         declaration(&reading, &user("remote")).sign_in_settings,
         Some(McpServerSignInSettings {
+            declared_endpoint: None,
             client_id: Some("client-1".to_owned()),
             callback_url: Some("http://127.0.0.1:5555/callback".to_owned()),
             authorization_server_metadata_url: None,

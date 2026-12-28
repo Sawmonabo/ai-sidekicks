@@ -260,7 +260,7 @@ type McpServerInventoryEntry = McpServerBindingRef & {
   canSignIn: boolean; // an applicable account may sign in through this route
   canSignOut: boolean; // a readable, revocable native grant or an existing shared grant, even when policy blocks sign-in
   signInByProvider: boolean; // the selected account handles this sign-in
-  observedSignIn?: Sha256Hex; // opaque comparison of the binding and sign-in owner, echoed on a displayed action
+  observedSignIn?: Sha256Hex; // opaque comparison of the binding, sign-in owner and target, echoed on a displayed action
   keptOutBy?: McpPolicyKeepOut[]; // unique entries, each a policy a provider applies that keeps this server out of its sessions, with where it is set and, where it reaches one project or one account only, which; the page reads it as the dimmed `Off by policy` marker beside the state word, which stays one of the five. Absent where no policy keeps the server out; never empty
 } & (
     | {
@@ -530,8 +530,11 @@ interface McpLiveApplicationResult {
 // A resolved different address never inherits it. A missing flow or target is refused
 // with mcp.server.signInUnsupported. A credential store that refuses removal returns
 // mcp.server.signOutFailed and the grant remains in use.
-// Both commands compare the displayed owner and target before dispatch. A missing
-// account decision, changed native account, route or endpoint is refused with
+// Both commands compare the displayed owner and target before dispatch. For sign-in,
+// Claude Code entries use the complete declared URL before variable expansion.
+// Codex entries use the endpoint the selected account reported. Neither comparison
+// exposes the URL or depends on grants held for other servers.
+// A missing account decision, changed native account, route or endpoint is refused with
 // mcp.server.configUnreadable. The comparison grants no authority. Direct commands
 // without a displayed entry resolve the owner and target at invocation.
 //   mcp.server.reconnect         McpServerBindingRef & {sessionId?: SessionId, bindingId?: string}

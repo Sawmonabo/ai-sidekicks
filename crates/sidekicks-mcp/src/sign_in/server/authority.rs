@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::mcp::governance::McpServerSignInUnsupportedReason;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
-use sidekicks_contracts::mcp::server::config::{McpServerAddress, McpServerConfigView};
+use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_ipc::registry::HandlerError;
@@ -77,8 +77,6 @@ pub(super) fn metadata_address(
 pub(in crate::sign_in) enum ObservedTarget<'a> {
     /// A provider decision or the displayed declaration before address expansion.
     Declaration,
-    /// The inventory already resolved this endpoint during its credential lookup.
-    Reached(McpSignInEndpoint),
     /// The exact revocable shared grant.
     SharedGrant(&'a ServerAddressDigest),
 }
@@ -95,34 +93,23 @@ pub(super) fn observed_sign_in(
     declaration: &McpServerDeclaration,
     target: ObservedTarget<'_>,
 ) -> Sha256Hex {
-    let (native, endpoint) = match &declaration.account_sign_in {
+    let native = match &declaration.account_sign_in {
         Some(McpAccountSignIn::Reported {
             selected,
-            endpoint,
-            native,
-        }) => (native.and(selected.as_ref()), Some(*endpoint)),
-        _ => (None, None),
+            native: Some(_),
+            ..
+        }) => selected.as_ref(),
+        _ => None,
     };
     let (grant, endpoint) = match target {
         ObservedTarget::SharedGrant(digest) => (Some(digest.as_str()), None),
-        ObservedTarget::Reached(address) => (None, Some(address)),
-        ObservedTarget::Declaration => (None, endpoint),
-    };
-    // With no held credentials, inventory need not expand a private address.
-    let declared = match &declaration.config {
-        McpServerConfigView::Http { url, .. } | McpServerConfigView::Sse { url, .. }
-            if endpoint.is_none() && grant.is_none() =>
-        {
-            Some(url)
-        }
-        _ => None,
+        ObservedTarget::Declaration => (None, declaration.sign_in_endpoint()),
     };
     digest_canonical_json(&serde_json::json!({
         "binding": declaration.binding,
         "native": declaration.native_sign_in().is_some(),
         "account": native,
         "endpoint": endpoint,
-        "declared": declared,
         "grant": grant,
     }))
     .expect("sign-in comparisons have bounded JSON depth")
@@ -140,28 +127,16 @@ pub(in crate::sign_in) fn check_target(
     Ok(())
 }
 
-/// Verify the provider's report against the actual entry used to start authorization.
+/// Verify a reported endpoint against the actual address used to start authorization.
+/// A declared template is checked by the driver before it expands the selected entry.
 pub(super) fn check_launch(
     declaration: &McpServerDeclaration,
-    observed: Option<&Sha256Hex>,
     address: &McpServerAddress,
 ) -> Result<(), HandlerError> {
-    if let Some(McpAccountSignIn::Reported { endpoint, .. }) = &declaration.account_sign_in {
-        if McpSignInEndpoint::of(address.as_str())? != *endpoint {
-            return Err(changed(&declaration.binding));
-        }
-        return Ok(());
-    }
-    // Some shared entries were already expanded by the inventory's custody lookup.
-    // Compare that evidence to the actual address read for launch.
-    if observed
-        .is_some_and(|value| *value != observed_sign_in(declaration, ObservedTarget::Declaration))
+    if let Some(McpAccountSignIn::Reported { endpoint, .. }) = &declaration.account_sign_in
+        && McpSignInEndpoint::of(address.as_str())? != *endpoint
     {
-        check_target(
-            declaration,
-            observed,
-            ObservedTarget::Reached(McpSignInEndpoint::of(address.as_str())?),
-        )?;
+        return Err(changed(&declaration.binding));
     }
     Ok(())
 }

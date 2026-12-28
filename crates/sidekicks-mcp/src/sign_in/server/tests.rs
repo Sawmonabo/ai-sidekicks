@@ -345,6 +345,7 @@ fn connector_binding() -> McpServerBindingRef {
 fn websocket_declaration(metadata_address: &str) -> McpServerDeclaration {
     McpServerDeclaration {
         sign_in_settings: Some(McpServerSignInSettings {
+            declared_endpoint: None,
             client_id: None,
             callback_url: None,
             authorization_server_metadata_url: Some(metadata_address.to_owned()),

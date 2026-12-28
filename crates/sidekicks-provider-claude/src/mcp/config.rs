@@ -15,7 +15,7 @@ use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::plugin::PluginToken;
 use sidekicks_platforms::is_path_gone;
-use sidekicks_provider::driver::mcp_server::address::read_server_address;
+use sidekicks_provider::driver::mcp_server::address::{McpSignInEndpoint, read_server_address};
 use sidekicks_provider::driver::mcp_server::read::McpServerSignInSettings;
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
@@ -153,8 +153,8 @@ pub(crate) struct ClaudeMcpServer {
     pub(crate) organization_managed: Option<bool>,
     /// The connector's own description where the account's list supplied it.
     pub(crate) description: Option<String>,
-    /// The sign-in settings its entry's `oauth` member names, for an `http` or `sse` server
-    /// signed in to at its address; `None` for a program, a WebSocket server and a connector.
+    /// The endpoint comparison and OAuth settings for a declared HTTP or SSE server.
+    /// A status row alone cannot supply them.
     pub(crate) sign_in_settings: Option<McpServerSignInSettings>,
     /// The id of the plugin it was read from, `<name>@<marketplace>`, by which Claude Code's
     /// plugin list gives its verdict; `None` for every server no plugin declares.
@@ -334,15 +334,34 @@ pub(crate) async fn read_claude_mcp_config(
 }
 
 impl ClaudeOAuthMember {
+    /// Capture the complete declaration before redaction. An unreadable
+    /// comparison leaves the server visible without an actionable sign-in.
+    pub(super) fn declared_sign_in(
+        &self,
+        url: &str,
+    ) -> Option<(McpServerSignInSettings, Option<Vec<String>>)> {
+        match McpSignInEndpoint::declared(url) {
+            Ok(endpoint) => Some(self.read_sign_in(endpoint)),
+            Err(error) => {
+                tracing::warn!(%error, "could not identify the declared MCP sign-in address");
+                None
+            }
+        }
+    }
+
     /// The sign-in settings and the scopes a remote entry with this member names: the client id,
     /// the callback Claude Code registers for a positive `callbackPort`
     /// (`http://localhost:<port>/callback`), the metadata address as written, and the space-split
     /// scopes, `None` where they name none. Every remote entry's settings ask for `offline_access`
     /// where the authorization server lists it, as Claude Code does.
-    pub(super) fn read_sign_in(&self) -> (McpServerSignInSettings, Option<Vec<String>>) {
+    pub(super) fn read_sign_in(
+        &self,
+        declared_endpoint: McpSignInEndpoint,
+    ) -> (McpServerSignInSettings, Option<Vec<String>>) {
         let absent = ClaudeServerOAuth::default();
         let oauth = self.read().unwrap_or(&absent);
         let settings = McpServerSignInSettings {
+            declared_endpoint: Some(declared_endpoint),
             client_id: oauth.client_id.read().cloned(),
             callback_url: oauth
                 .callback_port
@@ -542,7 +561,8 @@ fn read_server_entry(
             Some((config, None))
         }
         Some(transport @ (HTTP_TYPE | SSE_TYPE | WS_TYPE)) => {
-            let address = read_server_address(entry.url.as_deref()?);
+            let declared = entry.url.as_deref()?;
+            let address = read_server_address(declared);
             let url = address.stripped_url;
             let url_query_param_names =
                 (!address.query_param_names.is_empty()).then_some(address.query_param_names);
@@ -555,7 +575,8 @@ fn read_server_entry(
                 };
                 return Some((config, None));
             }
-            let (sign_in_settings, oauth_scopes) = entry.oauth.read_sign_in();
+            let (sign_in_settings, oauth_scopes) = entry.oauth.declared_sign_in(declared).unzip();
+            let oauth_scopes = oauth_scopes.flatten();
             let config = if transport == HTTP_TYPE {
                 McpServerConfigView::Http {
                     url,
@@ -585,7 +606,7 @@ fn read_server_entry(
                     tool_timeout_sec: None,
                 }
             };
-            Some((config, Some(sign_in_settings)))
+            Some((config, sign_in_settings))
         }
         Some(_) => Some((McpServerConfigView::Unknown { enabled: None }, None)),
     }

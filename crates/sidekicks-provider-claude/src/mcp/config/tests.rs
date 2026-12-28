@@ -3,6 +3,7 @@ use std::path::Path;
 
 use serde_json::json;
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
+use sidekicks_provider::driver::mcp_server::address::McpSignInEndpoint;
 use sidekicks_provider::driver::mcp_server::read::McpServerSignInSettings;
 
 use super::{ClaudeMcpConfigSources, ClaudePersonConfigFiles, read_claude_mcp_config};
@@ -22,6 +23,10 @@ fn write_json(file: &Path, value: &serde_json::Value) {
 // out; and by any of `clientId`, `callbackPort`, `scopes` or `authServerMetadataUrl` dropped.
 #[tokio::test]
 async fn a_declaration_reads_names_only_and_no_value_reaches_debug() {
+    let remote_url = concat!(
+        "https://alice-userinfo:hunter2-password@Mcp.Example.com/mcp",
+        "?api_key=query-secret-value&team=a"
+    );
     let scratch = tempfile::tempdir().expect("a scratch folder");
     let home = scratch.path().join("home");
     write_json(
@@ -29,10 +34,7 @@ async fn a_declaration_reads_names_only_and_no_value_reaches_debug() {
         &json!({ "mcpServers": {
             "remote": {
                 "type": "http",
-                "url": concat!(
-                    "https://alice-userinfo:hunter2-password@Mcp.Example.com/mcp",
-                    "?api_key=query-secret-value&team=a"
-                ),
+                "url": remote_url,
                 "headers": {
                     "Authorization": "Bearer bearer-secret-token",
                     "X-Api-Key": "header-secret-value",
@@ -112,6 +114,9 @@ async fn a_declaration_reads_names_only_and_no_value_reaches_debug() {
         [
             None,
             Some(&McpServerSignInSettings {
+                declared_endpoint: Some(
+                    McpSignInEndpoint::declared(remote_url).expect("the remote endpoint")
+                ),
                 client_id: Some("owner-client".to_owned()),
                 callback_url: Some("http://localhost:8080/callback".to_owned()),
                 authorization_server_metadata_url: Some(

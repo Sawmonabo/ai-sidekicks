@@ -277,6 +277,7 @@ pub(crate) fn read_codex_server_entry(
         // Callback settings without an issued client belong to Codex's own flow.
         .filter(|oauth| oauth.client_id.as_deref().is_some_and(is_owner_id))
         .map(|oauth| McpServerSignInSettings {
+            declared_endpoint: None,
             client_id: oauth.client_id.clone(),
             callback_url: oauth.callback_url.clone(),
             // Codex names no metadata address and asks for the entry's scopes exactly.

@@ -344,6 +344,9 @@ pub struct McpServerToolDefaults {
 /// authorization server's metadata is read; never the client's secret.
 #[derive(Clone, PartialEq, Eq)]
 pub struct McpServerSignInSettings {
+    /// Private comparison of the complete URL before expansion when the declaration
+    /// supplies the endpoint. Account reports provide their own endpoint instead.
+    pub declared_endpoint: Option<McpSignInEndpoint>,
     /// The client's id, presented at sign-in.
     pub client_id: Option<String>,
     /// The callback address registered for the client, whole; a driver whose provider derives
@@ -419,6 +422,15 @@ pub struct McpProbeReading {
 }
 
 impl McpServerDeclaration {
+    /// The complete target the person can select, before any later expansion.
+    pub fn sign_in_endpoint(&self) -> Option<McpSignInEndpoint> {
+        match &self.account_sign_in {
+            Some(McpAccountSignIn::Reported { endpoint, .. }) => Some(*endpoint),
+            Some(McpAccountSignIn::Unread) => None,
+            None => self.sign_in_settings.as_ref()?.declared_endpoint,
+        }
+    }
+
     /// The provider's observed status on its own route. A shared flow uses daemon custody.
     pub fn native_sign_in(&self) -> Option<McpNativeSignInState> {
         match self.account_sign_in.as_ref()? {
@@ -665,6 +677,7 @@ impl fmt::Debug for McpServerSignInSettings {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("McpServerSignInSettings")
+            .field("has_declared_endpoint", &self.declared_endpoint.is_some())
             .field("client_id", &self.client_id)
             .field("callback_url", &self.callback_url)
             .field(

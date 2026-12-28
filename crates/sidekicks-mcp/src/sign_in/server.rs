@@ -28,7 +28,6 @@ use sidekicks_provider::driver::contract::sign_in::{
     McpServerAddressRead, McpServerAddressReading, McpSignInCallback, McpSignInPurpose,
     McpSignInSelection, RedirectAddress,
 };
-use sidekicks_provider::driver::mcp_server::address::McpSignInEndpoint;
 use sidekicks_provider::driver::mcp_server::read::{
     McpNativeSignInState, McpServerDeclaration, McpServerSignInSettings,
 };
@@ -186,11 +185,7 @@ impl SignInTargetReads {
         // The inventory lists each account's connectors too, so a connector is looked up here.
         let (declaration, accounts, mut provider_accounts) =
             self.find_declaration(binding, SignInRead::Command).await?;
-        // A provider that supplied the endpoint in its own report can reject a
-        // stale selection before reading any private registration settings.
-        if declaration.account_sign_in.is_some() {
-            authority::check_target(&declaration, observed, ObservedTarget::Declaration)?;
-        }
+        authority::check_target(&declaration, observed, ObservedTarget::Declaration)?;
         let settings = declaration.sign_in_settings.as_ref();
         // Validate metadata before reading the owner's secret or running a helper.
         let authorization_server_metadata =
@@ -274,7 +269,7 @@ impl SignInTargetReads {
                         ));
                     }
                 };
-                authority::check_launch(&declaration, observed, &address)?;
+                authority::check_launch(&declaration, &address)?;
                 let asks_offline_access_where_listed =
                     settings.is_some_and(|settings| settings.asks_offline_access_where_listed);
                 let mut owner_client =
@@ -594,7 +589,9 @@ impl SignInTargetReads {
                 McpBindingKey::of(binding),
                 InventorySignIn {
                     observed: Some(observed_sign_in(declaration, ObservedTarget::Declaration)),
-                    permitted,
+                    // A status row alone cannot identify an entry for launch.
+                    // It may still have a shared grant that can be removed.
+                    permitted: permitted && declaration.sign_in_endpoint().is_some(),
                     can_sign_out: native == Some(McpNativeSignInState::Revocable) && reachable,
                     requires_proof: false,
                 },
@@ -651,11 +648,6 @@ impl SignInTargetReads {
                             ObservedTarget::SharedGrant(&digest),
                         ));
                     }
-                } else if row.declaration.account_sign_in.is_none() {
-                    mark.observed = Some(observed_sign_in(
-                        &row.declaration,
-                        ObservedTarget::Reached(McpSignInEndpoint::of(address.as_str())?),
-                    ));
                 }
             } else if !native {
                 // A keep-out or an unreadable address leaves the previous address
