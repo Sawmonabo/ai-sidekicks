@@ -154,7 +154,7 @@ pub(in crate::checkpoints) static PENDING_PATHS: LazyLock<String> = LazyLock::ne
     )
 });
 
-/// Which versions from another session are writes available for Undo.
+/// Writes still in effect, including patches that have only partly been undone.
 pub(in crate::checkpoints) static ACTIVE_WRITE: LazyLock<String> = LazyLock::new(|| {
     let patch = <&str>::from(CheckpointVersionLeg::BringBack);
     format!(
@@ -169,8 +169,9 @@ pub(in crate::checkpoints) static ACTIVE_WRITE: LazyLock<String> = LazyLock::new
 // original image from versions_after, but protect the last result of each path.
 // A command captures a whole checkout. If another command ran there at the same
 // time, even an apparent after-image cannot prove which run changed the path.
-// Feed later writes by this helper's siblings or lead into the chain without an
-// after-image, so no shared-file opt-in can authorize undoing their work.
+// Same-session writes outside the selection can block Undo but never grant
+// consent or enter its receipt. Helpers also guard the open command window.
+// For a patch or turn, only a write after this path's first selected row counts.
 static WRITES: LazyLock<String> = LazyLock::new(|| {
     let available = selected_versions!();
     let pending = PENDING_PATHS.as_str();
@@ -213,20 +214,20 @@ static WRITES: LazyLock<String> = LazyLock::new(|| {
            changes.leg, CASE WHEN other.session_id <> @sessionId THEN changes.checkpoint_id END,
            changes.sequence, changes.recorded_at, changes.window_id, changes.tool_call_id,
            changes.executing_run_id
-     FROM (SELECT DISTINCT path FROM own) AS paths
+     FROM (SELECT path, min(written) AS first_write, min(started) AS started
+             FROM own GROUP BY path) AS paths
      JOIN checkpoint_versions AS changes ON changes.path = paths.path
      JOIN session_checkpoints AS other ON other.checkpoint_id = changes.checkpoint_id
      JOIN sessions AS other_session ON other_session.id = other.session_id
      WHERE @onlyTurn IS NULL
-       AND (other.session_id <> @sessionId OR (@helperCalls IS NOT NULL AND NOT EXISTS
-           (SELECT 1 FROM own WHERE written = changes.rowid)))
+       AND changes.rowid NOT IN (SELECT written FROM own)
        AND {active}
        AND other_session.place IS (SELECT place FROM sessions WHERE id = @sessionId)
-       AND changes.recorded_at >= CASE WHEN @helperCalls IS NOT NULL THEN
-          (SELECT min(started) FROM own WHERE path = changes.path)
-          ELSE (SELECT created_at FROM session_checkpoints
-                                  WHERE session_id = @sessionId AND run_id = @runId
-                                    AND epoch = @epoch AND position = @position LIMIT 1) END
+       AND CASE WHEN @helperCalls IS NOT NULL THEN changes.recorded_at >= paths.started
+                WHEN other.session_id = @sessionId THEN changes.rowid > paths.first_write
+                ELSE changes.recorded_at >= (SELECT created_at FROM session_checkpoints
+                      WHERE session_id = @sessionId AND run_id = @runId
+                        AND epoch = @epoch AND position = @position LIMIT 1) END
     ORDER BY written"
     )
 });
@@ -687,7 +688,7 @@ pub(in crate::checkpoints) fn read_file_plan(
                     mode,
                 }),
                 CheckpointVersionKind::Shadow,
-            ) if other.is_none() && facts.link_count == 1 => {
+            ) if other.is_none() && image.is_some() && facts.link_count == 1 => {
                 let next = shadow.expect("a shadow version names a shadow");
                 let before = read_shadow(&snapshot, session_id, next)?;
                 if before.facts.as_ref() != Some(facts) {
