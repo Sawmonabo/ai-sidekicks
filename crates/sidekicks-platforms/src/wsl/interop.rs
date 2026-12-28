@@ -1,9 +1,14 @@
 //! The Windows program alongside the running daemon, used from a distribution whose server
-//! has stopped, and for service commands through the installed guest CLI.
+//! has stopped, and for service commands through the installed guest CLI. Guest path
+//! translation uses the running distribution's mount table.
 
 use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
 
-use crate::DaemonRunFolder;
+use tokio::process::Command;
+
+use crate::{ChildTreeOutput, DaemonRunFolder, PathRules};
 
 impl DaemonRunFolder {
     /// The Windows program path published for in-distribution clients. Fail if the
@@ -73,12 +78,12 @@ impl GuestCli {
 
     /// Translates a distribution path for the service, using WSL's own mounts.
     /// Fails on an invalid path or a failed translation. No Windows program runs.
-    pub async fn service_path(self, path: &std::path::Path) -> io::Result<std::path::PathBuf> {
+    pub async fn service_path(self, path: &Path) -> io::Result<PathBuf> {
         #[cfg(target_os = "linux")]
         {
             if path
                 .to_str()
-                .is_some_and(|name| crate::PathRules::Windows.names_complete_location(name))
+                .is_some_and(|name| PathRules::Windows.names_complete_location(name))
             {
                 return Ok(path.to_owned());
             }
@@ -86,7 +91,7 @@ impl GuestCli {
             tokio::time::timeout(super::CALL_DEADLINE, async {
                 let absolute =
                     tokio::task::spawn_blocking(move || std::path::absolute(path)).await??;
-                translated_path(&absolute, crate::PathRules::Windows).await
+                translated_path(&absolute, PathRules::Windows).await
             })
             .await?
         }
@@ -104,10 +109,10 @@ impl GuestCli {
         tokio::time::timeout(super::CALL_DEADLINE, async {
             let host = self.host_cli().await?;
             let distribution = std::env::var("WSL_DISTRO_NAME").map_err(io::Error::other)?;
-            let output = tokio::process::Command::new(&host.0)
+            let output = Command::new(&host.0)
                 .args(["daemon", "bridge"])
                 .arg(format!("--distribution={distribution}"))
-                .stdin(std::process::Stdio::null())
+                .stdin(Stdio::null())
                 .kill_on_drop(true)
                 .output()
                 .await?;
@@ -118,7 +123,7 @@ impl GuestCli {
 }
 
 /// The Windows program discovered for this guest invocation.
-pub struct HostCli(std::path::PathBuf);
+pub struct HostCli(PathBuf);
 
 impl HostCli {
     /// Replaces the CLI on this terminal, preserving the Windows command's exit.
@@ -139,10 +144,9 @@ impl HostCli {
 }
 
 #[cfg(target_os = "linux")]
-async fn host_program() -> io::Result<std::path::PathBuf> {
+async fn host_program() -> io::Result<PathBuf> {
     use crate::linux::address_opening::can_reach_display;
     use crate::run_folder::RUN_FOLDER_NAME;
-    use tokio::process::Command;
 
     if std::env::var_os("WSL_DISTRO_NAME").is_none()
         || !tokio::task::spawn_blocking(|| can_reach_display(&[])).await?
@@ -174,7 +178,7 @@ async fn host_program() -> io::Result<std::path::PathBuf> {
         .filter_map(|line| line.split_once('='))
         .find_map(|(key, value)| key.eq_ignore_ascii_case("LOCALAPPDATA").then_some(value))
         .ok_or_else(|| io::Error::other("the Windows account folder is missing"))?;
-    let run = translated_path(folder.as_ref(), crate::PathRules::Posix)
+    let run = translated_path(folder.as_ref(), PathRules::Posix)
         .await?
         .join(RUN_FOLDER_NAME)
         .join("run");
@@ -188,31 +192,60 @@ async fn host_program() -> io::Result<std::path::PathBuf> {
         }
     })
     .await??;
-    translated_path(program.as_ref(), crate::PathRules::Posix).await
+    translated_path(program.as_ref(), PathRules::Posix).await
 }
 
 #[cfg(target_os = "linux")]
-async fn translated_path(
-    path: &std::path::Path,
-    target: crate::PathRules,
-) -> io::Result<std::path::PathBuf> {
-    let option = match target {
-        crate::PathRules::Posix => "-u",
-        crate::PathRules::Windows => "-w",
-    };
-    let output = tokio::process::Command::new("wslpath")
-        .arg(option)
-        .arg(path)
+async fn translated_path(path: &Path, target: PathRules) -> io::Result<PathBuf> {
+    const FAILURE: &str = "WSL could not translate the path";
+    let output = translation_command("wslpath", path, target)
         .kill_on_drop(true)
         .output()
         .await?;
     let text = std::str::from_utf8(&output.stdout).map_err(io::Error::other)?;
-    let path = text.strip_suffix('\n').unwrap_or(text);
-    if !output.status.success()
-        || path.contains(['\r', '\n'])
-        || !target.names_complete_location(path)
-    {
-        return Err(io::Error::other("WSL could not translate the path"));
+    check_translation(output.status, FAILURE)?;
+    let path = translated_name(text);
+    if path.contains(['\r', '\n']) || !target.names_complete_location(path) {
+        return Err(io::Error::other(FAILURE));
     }
     Ok(path.into())
+}
+
+/// Build the guest service's Windows path lookup without searching its environment.
+/// Run it as a bounded child tree and pass the result to [`translated_guest_folder`].
+pub fn guest_folder_command(path: &Path) -> Command {
+    let mut command = translation_command("/usr/bin/wslpath", path, PathRules::Windows);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+/// Read the Windows spelling of a guest folder. Fail on an unsuccessful exit or invalid UTF-8.
+pub fn translated_guest_folder(output: ChildTreeOutput) -> io::Result<String> {
+    check_translation(output.status, "WSL could not translate the folder path")?;
+    let text = String::from_utf8(output.stdout).map_err(io::Error::other)?;
+    Ok(translated_name(&text).to_owned())
+}
+
+fn translation_command(program: &str, path: &Path, target: PathRules) -> Command {
+    let option = match target {
+        PathRules::Posix => "-u",
+        PathRules::Windows => "-w",
+    };
+    let mut command = Command::new(program);
+    command.arg(option).arg(path);
+    command
+}
+
+fn check_translation(status: ExitStatus, failure: &'static str) -> io::Result<()> {
+    if !status.success() {
+        return Err(io::Error::other(failure));
+    }
+    Ok(())
+}
+
+fn translated_name(text: &str) -> &str {
+    text.strip_suffix('\n').unwrap_or(text)
 }

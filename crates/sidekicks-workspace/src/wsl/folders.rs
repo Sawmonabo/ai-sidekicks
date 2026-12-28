@@ -2,17 +2,15 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::time::Duration;
 
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
-use sidekicks_platforms::{BaseEnvironmentSource, Spawner, base_environment_source};
+use sidekicks_platforms::{BaseEnvironmentSource, Spawner, base_environment_source, wsl};
 use sidekicks_std::child_run::run_child_to_end;
-use tokio::process::Command;
 
 /// Return the parent of the guest data folder for worktree storage. Fail if unavailable.
 pub(crate) fn home(spawner: &Spawner) -> io::Result<PathBuf> {
-    sidekicks_platforms::wsl::guest_folders(spawner)?
+    wsl::guest_folders(spawner)?
         .data
         .parent()
         .map(PathBuf::from)
@@ -37,16 +35,7 @@ pub(super) async fn login_name() -> io::Result<String> {
 pub(super) async fn windows_path(spawner: &Spawner, path: PathBuf) -> io::Result<String> {
     let result = run_child_to_end(
         spawner,
-        move || {
-            let mut command = Command::new("/usr/bin/wslpath");
-            command
-                .arg("-w")
-                .arg(path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            Ok(command)
-        },
+        move || Ok(wsl::guest_folder_command(&path)),
         None,
         Duration::from_secs(10),
         FILE_PATH_MAX_LEN * 4 + 2,
@@ -54,9 +43,5 @@ pub(super) async fn windows_path(spawner: &Spawner, path: PathBuf) -> io::Result
     )
     .await
     .map_err(io::Error::other)?;
-    if !result.status.success() {
-        return Err(io::Error::other("WSL could not translate the folder path"));
-    }
-    let path = String::from_utf8(result.stdout).map_err(io::Error::other)?;
-    Ok(path.strip_suffix('\n').unwrap_or(&path).to_owned())
+    wsl::translated_guest_folder(result)
 }

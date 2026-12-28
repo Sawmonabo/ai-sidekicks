@@ -54,7 +54,7 @@ impl Operation for Request {
 /// The operation a workspace stream runs on the distribution's filesystem.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Work {
-    /// Run Git with the distribution's executable and login environment.
+    /// The guest service’s Git executable and environment.
     Git(transport::Command),
     /// Compare configured remotes locally so their URLs stay in the distribution.
     MatchRemotes(PathBuf, Option<crate::git::repository::RequestRepositories>),

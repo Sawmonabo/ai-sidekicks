@@ -57,7 +57,9 @@ pub use guest::{
     GuestRequestHold, guest_environment, guest_folders, hold_guest_request, is_isolated_home,
     prepare_guest, runtime_folders, serve, stop_recorded_server,
 };
-pub use interop::{GuestCli, HostCli, InteropDisabled};
+pub use interop::{
+    GuestCli, HostCli, InteropDisabled, guest_folder_command, translated_guest_folder,
+};
 pub use stream::{MAX_FRAME_BYTES, WslReceiver, WslSender, WslStream, read_frame, write_frame};
 
 /// Whether this platform can launch a WSL distribution.
