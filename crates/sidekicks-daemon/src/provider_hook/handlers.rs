@@ -202,8 +202,8 @@ impl Event<'_> {
         let mut last = Value::Null;
         let mut blocked = None;
         let mut failure = None;
-        let mut outcomes = stream::iter(rows)
-            .map(|row| self.run(row))
+        let mut outcomes = stream::iter(0..rows.len())
+            .map(|index| self.run(&rows[index]))
             .buffered(PARALLEL_HANDLERS);
         while let Some(outcome) = outcomes.next().await {
             match outcome {
@@ -261,8 +261,8 @@ impl Event<'_> {
         classify: fn(&str, &ChildTreeOutput) -> AgentCommandResult,
         blocks_failure: bool,
     ) -> Result<FileAnswer, Failure> {
-        let mut commands = stream::iter(handlers)
-            .map(|handler| self.file_command(handler, raw))
+        let mut commands = stream::iter(0..handlers.len())
+            .map(|index| self.file_command(&handlers[index], raw))
             .buffered(PARALLEL_HANDLERS);
         let mut blocked = None;
         let mut last = FileAnswer::Skip;

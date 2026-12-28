@@ -89,13 +89,13 @@ pub(super) fn register_usage_actions(
     )
 }
 
-async fn on_sign_in<T>(
-    sources: &ProviderAccountMethodSources,
+async fn on_sign_in<'sources, T>(
+    sources: &'sources ProviderAccountMethodSources,
     method: &'static str,
     context: &HandlerContext,
     target: &ProviderUsageAccount,
     act: impl AsyncFnOnce(
-        &dyn ProviderUsageActionLegs,
+        &'sources dyn ProviderUsageActionLegs,
         &RegisteredAccount,
         &ProviderAccountFolders,
     ) -> Result<T, DriverError>,

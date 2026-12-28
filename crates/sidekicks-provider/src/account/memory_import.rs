@@ -130,7 +130,7 @@ pub async fn import_memory(
         }
         Ok(())
     };
-    let check = async || {
+    let check = || async {
         run_on_blocking_thread(verify.clone())
             .await
             .map_err(ProviderAccountRegistryError::from)
@@ -149,7 +149,7 @@ pub async fn import_memory(
     };
     let mut report = ImportReport::default();
     for guest in homes? {
-        let check_owner = async || {
+        let check_owner = || async {
             check().await?;
             if let Some(guest) = &guest {
                 guest
@@ -177,7 +177,7 @@ pub async fn import_memory(
                 provider: account.provider.clone(),
                 selection,
             };
-            permit.request(spawner, guest, &request, &check).await
+            permit.request(spawner, guest, &request, check()).await
         } else {
             let data = registry.data_folder().to_owned();
             copy_stores(
@@ -186,7 +186,7 @@ pub async fn import_memory(
                 descriptor,
                 selection,
                 verify.clone(),
-                async || permit.begin().map_err(io::Error::other),
+                async { permit.begin().map_err(io::Error::other) },
             )
             .await
             .map_err(MemoryImportError::Copy)
@@ -274,7 +274,7 @@ impl ImportPermit<'_> {
         spawner: &Spawner,
         guest: &GuestHome,
         request: &Request,
-        check_home: impl AsyncFnOnce() -> Result<(), ProviderAccountRegistryError>,
+        check_home: impl Future<Output = Result<(), ProviderAccountRegistryError>> + Send,
     ) -> Result<ImportReport, MemoryImportError> {
         let deadline = tokio::time::Instant::now() + wsl::CALL_DEADLINE;
         let mut stream = tokio::time::timeout_at(
@@ -295,7 +295,7 @@ impl ImportPermit<'_> {
         }
         // The guest may have spent most of the deadline staging a file.
         // Recheck the native registration before granting this distribution.
-        let authorization = tokio::time::timeout_at(deadline, check_home())
+        let authorization = tokio::time::timeout_at(deadline, check_home)
             .await
             .map_err(|elapsed| MemoryImportError::Copy(elapsed.into()))
             .and_then(|checked| checked.map_err(MemoryImportError::Registry))
@@ -330,7 +330,7 @@ pub(crate) async fn copy_guest(
     verify: impl Fn() -> io::Result<()> + Send + 'static,
 ) -> io::Result<()> {
     timeout(wsl::CALL_DEADLINE, async {
-        let count = copy_stores(data, shared, descriptor, selection, verify, async || {
+        let count = copy_stores(data, shared, descriptor, selection, verify, async {
             stream.reply(&ImportProgress::Ready).await?;
             if stream.read_reply::<bool>().await? {
                 Ok(())
@@ -352,7 +352,7 @@ async fn copy_stores(
     descriptor: &'static ProviderDescriptor,
     mut selection: ImportSelection,
     verify: impl Fn() -> io::Result<()> + Send + 'static,
-    authorize: impl AsyncFnOnce() -> io::Result<()>,
+    authorize: impl Future<Output = io::Result<()>> + Send,
 ) -> io::Result<ImportReport> {
     let mut private_folders = Vec::new();
     let other = wsl::other_data_folder(&data);
@@ -468,7 +468,7 @@ async fn copy_stores(
         Ok(answer) = requested => answer,
     };
     answer
-        .send(authorize().await)
+        .send(authorize.await)
         .map_err(|_unheard| io::ErrorKind::Interrupted)?;
     copying.await?
 }
