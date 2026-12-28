@@ -1,6 +1,6 @@
 import "./AppearancePage.css";
 
-import { useCallback, useState, useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import { RadioGroup } from "@base-ui/react/radio-group";
 import { Radio } from "@base-ui/react/radio";
 
@@ -171,20 +171,13 @@ const SCHEME_OPTIONS: readonly SchemePreference[] = [SYSTEM_SCHEME_PREFERENCE, .
 const TEXT_SIZE_LABELS = ["Small", "Default", "Large", "Larger"] as const;
 
 function TranscriptWidth({ choices }: { readonly choices: AppearanceChoices }): React.JSX.Element {
-  const { record, save } = choices;
-  const [preview, setPreview] = useState<number>();
+  const { record, save, previewWidth, cancelPreview } = choices;
   const control = APPEARANCE_CONTROLS.transcriptWidth;
-  const width = preview ?? record.transcriptWidth;
+  const width = record.transcriptWidth;
   const defaultWidth = DEFAULT_APPEARANCE_RECORD.transcriptWidth;
   const widthText = (value: number): string =>
     `${formatCount(Math.round(value * record.textSize))} px`;
   const valueText = widthText(width);
-  const commit = (transcriptWidth: number): void => {
-    setPreview(transcriptWidth);
-    void save({ transcriptWidth }).then(() => {
-      setPreview((current) => (current === transcriptWidth ? undefined : current));
-    });
-  };
   return (
     <PreferenceRow
       control={control}
@@ -205,9 +198,10 @@ function TranscriptWidth({ choices }: { readonly choices: AppearanceChoices }): 
             step={1}
             value={width}
             valueText={valueText}
-            onPreview={setPreview}
-            onCommit={commit}
-            onReset={() => commit(defaultWidth)}
+            onPreview={previewWidth}
+            onCancel={cancelPreview}
+            onCommit={(transcriptWidth) => void save({ transcriptWidth })}
+            onReset={() => void save({ transcriptWidth: defaultWidth })}
           />
           <span aria-hidden="true" className="meridian-settings-appearance__pixels">
             {valueText}

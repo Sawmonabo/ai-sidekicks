@@ -21,7 +21,9 @@ export class AppearanceClient {
   /** The asks waiting for main's first delivery, settled when it comes or the client closes. */
   readonly #waitingForFirstDelivery = new Set<PromiseSettlers<PaintedAppearance>>();
   readonly #stopHearing: Unsubscribe;
+  /** Keep main's actual deliveries separate from the width shown during a drag. */
   #painted: PaintedAppearance | undefined;
+  #preview: { transcriptWidth: number } | undefined;
   #pending: { choice: AppearanceChoice; painted: PaintedAppearance } | undefined;
   #isClosed = false;
 
@@ -34,25 +36,39 @@ export class AppearanceClient {
         waiting.resolve(painted);
       }
       this.#waitingForFirstDelivery.clear();
-      for (const listener of this.#listeners) {
-        listener(painted);
-      }
+      this.#publish();
     });
   }
 
-  /** Main's last delivery, including a scheme that it applied but could not save. */
+  /** Every window sees the preview over the latest appearance, including scheme changes. */
   public get painted(): PaintedAppearance | undefined {
-    return this.#painted;
+    const painted = this.#painted;
+    if (!painted || !this.#preview) return painted;
+    return { ...painted, record: { ...painted.record, ...this.#preview } };
   }
 
   /** Calls `listener` with what was heard last, if anything, and with every change after it. */
   public subscribe(listener: (painted: PaintedAppearance) => void): Unsubscribe {
     this.#listeners.add(listener);
-    if (this.#painted !== undefined) {
-      listener(this.#painted);
+    const painted = this.painted;
+    if (painted !== undefined) {
+      listener(painted);
     }
     return () => {
       this.#listeners.delete(listener);
+    };
+  }
+
+  /** A canceled drag or a late save can release only its own preview, even at the same width. */
+  public previewTranscriptWidth(transcriptWidth: number): Unsubscribe {
+    const previous = this.#preview?.transcriptWidth ?? this.#painted?.record.transcriptWidth;
+    const preview = { transcriptWidth };
+    this.#preview = preview;
+    if (transcriptWidth !== previous) this.#publish();
+    return () => {
+      if (this.#preview !== preview) return;
+      this.#preview = undefined;
+      if (transcriptWidth !== this.#painted?.record.transcriptWidth) this.#publish();
     };
   }
 
@@ -91,11 +107,18 @@ export class AppearanceClient {
   public close(): void {
     this.#isClosed = true;
     this.#stopHearing();
+    this.#preview = undefined;
     this.#listeners.clear();
     for (const waiting of this.#waitingForFirstDelivery) {
       waiting.reject(new Error(CLOSED_BEFORE_FIRST_DELIVERY));
     }
     this.#waitingForFirstDelivery.clear();
+  }
+
+  #publish(): void {
+    const painted = this.painted;
+    if (!painted) return;
+    for (const listener of this.#listeners) listener(painted);
   }
 
   // A View menu press takes precedence as soon as main publishes it. Before the next delivery,

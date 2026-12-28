@@ -211,7 +211,8 @@ export class OpenWindows {
   public prepareEveryDocument(prepare: (windowDocument: Document) => void): Unsubscribe {
     this.#documentPreparations.add(prepare);
     for (const { window } of this.#usedLastFirst) {
-      prepare(window.document);
+      // A closed child can still be listed until the task after pagehide.
+      if (!window.closed) prepare(window.document);
     }
     return () => {
       this.#documentPreparations.delete(prepare);

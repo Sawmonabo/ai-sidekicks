@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import type { AppearanceClient } from "#renderer/services/window/appearance-client.js";
@@ -15,6 +15,8 @@ export interface AppearanceChoices {
   readonly schemeFailure: SchemeSaveFailure | null;
   readonly isStanding: boolean;
   readonly refusedChange: Change | undefined;
+  readonly previewWidth: (width: number) => void;
+  readonly cancelPreview: () => void;
   readonly save: (change: Change) => Promise<void>;
 }
 
@@ -23,23 +25,36 @@ export function useAppearanceChoices(client: AppearanceClient): AppearanceChoice
   const [reading, setReading] = useState(() => ({ painted: client.painted, isStanding: true }));
   const [refusedChange, setRefusedChange] = useState<Change>();
   const latest = useRef<Change | undefined>(undefined);
-  useEffect(
-    () =>
-      client.subscribe((painted) => {
-        setReading((previous) => ({
-          painted,
-          isStanding:
-            previous.painted === undefined ||
-            (previous.isStanding &&
-              previous.painted.schemeSaveFailure === painted.schemeSaveFailure),
-        }));
-      }),
-    [client],
-  );
+  const preview = useRef<(() => void) | undefined>(undefined);
+  useLayoutEffect(() => {
+    const unsubscribe = client.subscribe((painted) => {
+      setReading((previous) => ({
+        painted,
+        isStanding:
+          previous.painted === undefined ||
+          (previous.isStanding && previous.painted.schemeSaveFailure === painted.schemeSaveFailure),
+      }));
+    });
+    return () => {
+      unsubscribe();
+      cancelPreview();
+    };
+  }, [client]);
+
+  function cancelPreview(): void {
+    preview.current?.();
+    preview.current = undefined;
+  }
 
   async function save(change: Change): Promise<void> {
     latest.current = change;
     setRefusedChange(undefined);
+    // After release the write owns the preview, even if this page closes before it settles.
+    const finish =
+      change.transcriptWidth === undefined
+        ? undefined
+        : client.previewTranscriptWidth(change.transcriptWidth);
+    if (finish) preview.current = undefined;
     try {
       await client.choose(change);
     } catch (failure) {
@@ -47,6 +62,8 @@ export function useAppearanceChoices(client: AppearanceClient): AppearanceChoice
       if (latest.current === change) {
         setRefusedChange(change);
       }
+    } finally {
+      finish?.();
     }
   }
 
@@ -55,6 +72,10 @@ export function useAppearanceChoices(client: AppearanceClient): AppearanceChoice
     schemeFailure: reading.painted?.schemeSaveFailure ?? null,
     isStanding: reading.isStanding,
     refusedChange,
+    previewWidth: (width) => {
+      preview.current = client.previewTranscriptWidth(width);
+    },
+    cancelPreview,
     save,
   };
 }
