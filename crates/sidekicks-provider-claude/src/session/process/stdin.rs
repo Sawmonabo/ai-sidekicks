@@ -477,7 +477,25 @@ where
             if closed.is_cancelled() {
                 return Poll::Ready(Some(Err(LineFailure::Input(input_closed()))));
             }
-            match Pin::new(&mut *input).poll_write(context, &bytes[*written..]) {
+            let mut poll = || Pin::new(&mut *input).poll_write(context, &bytes[*written..]);
+            let result = if *written == 0
+                && let Some(opening) = guard
+                    .and_then(LineGuard::continuation)
+                    .and_then(|hand| hand.opening.as_ref())
+            {
+                let sent = opening.submit(|| {
+                    let result = poll();
+                    let accepted = matches!(result, Poll::Ready(Ok(n)) if n > 0);
+                    (result, accepted)
+                });
+                let Some(result) = sent else {
+                    return Poll::Ready(Some(Err(LineFailure::Withdrawn(input_closed()))));
+                };
+                result
+            } else {
+                poll()
+            };
+            match result {
                 Poll::Pending => {
                     needs_verification = hook.is_some();
                     Poll::Pending

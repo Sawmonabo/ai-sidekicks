@@ -104,7 +104,11 @@ impl QueueDelivery {
         };
         let (items, scoped) = {
             let (mut waiting, mut state) = self.lead_waiting_under_lock(run_id).await?;
-            waiting.retain(|item| item.body.as_message().is_some());
+            waiting.retain(|item| {
+                item.body
+                    .as_message()
+                    .is_some_and(|message| message.quota.is_none())
+            });
             let mut lead_waiting = reordered_of(&waiting, reserved).unwrap_or(waiting);
             // A deferred continue carries words before registration. Leave a
             // scoped message and those behind it queued for a live hand instead.

@@ -153,7 +153,7 @@ impl QueueAdmission {
             let mut own_run_items = Vec::new();
             for item in lead_waiting
                 .into_iter()
-                .filter(QueueItemRecord::goes_to_lead)
+                .filter(|item| item.goes_to_lead() && !item.body.is_quota_continuation())
             {
                 match item.body.as_message().cloned() {
                     Some(message) => messages.push(LeadMessage { item, message }),
@@ -375,7 +375,7 @@ impl QueueAdmission {
                 .read_waiting(run_id)
                 .await?
                 .into_iter()
-                .filter(QueueItemRecord::goes_to_lead)
+                .filter(|item| item.goes_to_lead() && !item.body.is_quota_continuation())
                 .collect();
             if waiting.is_empty() {
                 None

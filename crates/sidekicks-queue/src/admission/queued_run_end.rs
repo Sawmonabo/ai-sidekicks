@@ -25,7 +25,9 @@ use sidekicks_session::queue_store::{QueueItemBody, QueueItemOutcome, QueueItemR
 use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::read::{RunStateReader, read_turn_taken_through};
 use sidekicks_session::run::refusals::RunRefusal;
-use sidekicks_session::run::start_request::{DaemonStopRefusal, RunningCompanions};
+use sidekicks_session::run::start_request::{
+    DaemonStopRefusal, OpeningWithdrawn, RunningCompanions,
+};
 use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions, RunWriteError};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::error_description::describe_error;
@@ -74,6 +76,7 @@ pub(super) fn opening_delivery<'attempt>(
     Some(RunningCompanions::Opening(Box::new(move |failure| {
         let outcome = match failure {
             None => QueueItemOutcome::Admitted { run_id },
+            Some(error) if OpeningWithdrawn::caused(error) => QueueItemOutcome::Canceled,
             Some(_) if !is_seed && carries_brief => return RunWriteCompanions::default(),
             Some(error) => {
                 let uncertain =
@@ -136,6 +139,7 @@ impl QueueAdmission {
             self.deps.openings.remove(run_id);
         }
         match settled {
+            Ok(()) if OpeningWithdrawn::caused(&error) => Ok(()),
             Ok(()) => Err(error.into()),
             Err(cleanup) => Err(QueueError::Unsettled(Box::new(CleanupFailures::new(
                 error.into(),
@@ -277,8 +281,14 @@ impl QueueAdmission {
         outcomes: Vec<(QueueItemRecord, QueueItemOutcome)>,
         statements: Vec<WriteStatement>,
     ) -> Result<(), QueueError> {
-        self.end_queued_run(hold, emptied_run(run_id), outcomes, statements, None)
-            .await
+        self.end_queued_run(
+            hold,
+            RunStateChange::messages_removed(run_id),
+            outcomes,
+            statements,
+            None,
+        )
+        .await
     }
 
     /// A late stop took back the queued successor's last messages. Write their draft
@@ -291,8 +301,13 @@ impl QueueAdmission {
     ) -> Result<(), QueueError> {
         let ends =
             stop_message_ends(returned, &WireInstant::now()).map_err(QueueRecordError::from)?;
-        self.commit_queued_end(hold, emptied_run(run_id), ends, returned)
-            .await
+        self.commit_queued_end(
+            hold,
+            RunStateChange::messages_removed(run_id),
+            ends,
+            returned,
+        )
+        .await
     }
 
     /// Stops a queued helper or an unclaimed bridge restart with its canceled opening.
@@ -550,16 +565,6 @@ fn failed_after_end(error: &RunEngineError) -> bool {
     matches!(
         error,
         RunEngineError::Released(_) | RunEngineError::InterruptRelease { .. }
-    )
-}
-
-fn emptied_run(run_id: RunId) -> RunStateChange {
-    RunStateChange::new(
-        run_id,
-        RunStateEntry::Stopped {
-            intended_close: None,
-            trigger: Some(StopTrigger::MessagesRemoved),
-        },
     )
 }
 

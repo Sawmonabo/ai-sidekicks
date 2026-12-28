@@ -43,7 +43,8 @@ impl RunQueue {
         };
         if request.child_handle.is_none()
             && !request.return_to_draft
-            && self.admission.quota.cancel(item_id)
+            && let Some(session) = self.admission.quota.session_for(item_id)
+            && self.cancel_quota(session, Some(item_id)).await?
         {
             return Ok(canceled);
         }

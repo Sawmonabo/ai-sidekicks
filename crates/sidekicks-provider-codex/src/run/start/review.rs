@@ -140,7 +140,7 @@ impl CodexRunStart {
                 deadline.remaining(),
                 run_id,
                 &withdrawn,
-                send.bridge.as_deref(),
+                &send.checks,
             )
             .await
             .and_then(|reply| {

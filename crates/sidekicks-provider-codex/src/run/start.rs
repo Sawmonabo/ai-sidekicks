@@ -701,7 +701,7 @@ impl CodexRunStart {
                     deadline.remaining(),
                     run_id,
                     &withdrawn,
-                    send.bridge.as_deref(),
+                    &send.checks,
                 )
                 .await;
             CodexTurnStartOutcome::of_request(replied, TURN_START_METHOD)

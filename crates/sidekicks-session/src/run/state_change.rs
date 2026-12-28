@@ -14,7 +14,7 @@ use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::driver::usage_limit::{
     ProviderUsageLimitCause, ProviderUsageLimitSignal,
 };
-use sidekicks_contracts::run::control::{AgentRunRolledBackEvent, RunFailureCategory};
+use sidekicks_contracts::run::control::{AgentRunRolledBackEvent, RunFailureCategory, StopTrigger};
 use sidekicks_contracts::run::events::{
     AgentRunCompletedNewState, AgentRunCompletedPayload, AgentRunFailedNewState,
     AgentRunFailedPayload, AgentRunInterruptedNewState, AgentRunInterruptedPayload,
@@ -142,6 +142,17 @@ impl RunStateChange {
             step_limit_report: None,
             entry,
         }
+    }
+
+    /// A queued or starting run lost its last message before the provider took it.
+    pub fn messages_removed(run_id: RunId) -> Self {
+        Self::new(
+            run_id,
+            RunStateEntry::Stopped {
+                intended_close: None,
+                trigger: Some(StopTrigger::MessagesRemoved),
+            },
+        )
     }
 
     /// Makes a spent workflow account resumable on its next turn, retaining the reset boundary.

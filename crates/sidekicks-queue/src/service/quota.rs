@@ -22,6 +22,7 @@ use sidekicks_provider::account::resolver::{
     active_credential_guard, credential_guard, current_account_guard,
 };
 use sidekicks_provider::driver::session_messages::WriterRead;
+use sidekicks_provider::run::posture::opening::OpeningPermit;
 use sidekicks_provider::runtime_binding::store::read_binding;
 use sidekicks_session::interventions::mint_client_key;
 use sidekicks_session::queue_store::quota::quota_wait_guard;
@@ -88,6 +89,7 @@ struct Wait {
     authority: AppendCancellation,
     policy: Arc<dyn QuotaPolicy>,
     destination: Option<(ProviderAccountId, CredentialGeneration)>,
+    permit: Option<OpeningPermit>,
     lead: SessionLead,
     guard: WriteStatement,
 }
@@ -100,29 +102,27 @@ pub(crate) struct QuotaWaits {
 }
 
 impl QuotaWaits {
-    /// Cancel a pending wait or revoke a queued opening before its provider takes it.
-    pub(crate) fn forget(&self, session: SessionId, item: Option<QueueItemId>) -> bool {
+    // Revoke before acknowledging a cancellation. A native write that accepted any
+    // bytes has priority and cannot be taken back as a pending message.
+    fn revoke(&self, session: SessionId, item: Option<QueueItemId>) -> Option<QueueItemId> {
         let mut pending = lock(&self.by_session);
-        if pending
-            .get(&session)
-            .is_none_or(|wait| item.is_some_and(|item| item != wait.notice.queue_item_id))
-        {
-            return false;
+        let wait = pending.get(&session)?;
+        if item.is_some_and(|item| item != wait.notice.queue_item_id) {
+            return None;
         }
-        if let Some(wait) = pending.remove(&session) {
-            wait.cancel.cancel();
-        }
+        let wait = pending.remove(&session)?;
+        let withdrawn = wait.permit.as_ref().is_none_or(OpeningPermit::withdraw);
+        wait.cancel.cancel();
         drop(pending);
         self.changes.settle_all(&session, ());
-        true
+        withdrawn.then_some(wait.notice.queue_item_id)
     }
 
-    /// Cancel by the id announced for this failure, never by conversation alone.
-    pub(crate) fn cancel(&self, item: QueueItemId) -> bool {
-        let session = lock(&self.by_session)
+    /// Resolve only the live intent announced to this queue client.
+    pub(super) fn session_for(&self, item: QueueItemId) -> Option<SessionId> {
+        lock(&self.by_session)
             .iter()
-            .find_map(|(session, wait)| (wait.notice.queue_item_id == item).then_some(*session));
-        session.is_some_and(|session| self.forget(session, Some(item)))
+            .find_map(|(session, wait)| (wait.notice.queue_item_id == item).then_some(*session))
     }
 
     /// No wait outlives the queue.
@@ -141,14 +141,14 @@ impl QuotaWaits {
 
     /// Recheck the actual binding and the interrupted chat just before provider delivery.
     /// A restart, a lost payer or a change of consent leaves no grant to claim.
-    pub(crate) async fn claim(
+    pub(crate) async fn prepare(
         &self,
         pool: &DatabaseReadPool,
         session: SessionId,
         item: QueueItemId,
         binding: &RuntimeBindingId,
         committed: &SessionLead,
-    ) -> Result<(), QueueError> {
+    ) -> Result<OpeningPermit, QueueError> {
         let (policy, destination, guard) = {
             let pending = lock(&self.by_session);
             let wait = pending
@@ -169,6 +169,7 @@ impl QuotaWaits {
         {
             return Err(QueueError::Canceled);
         }
+        let payer = destination.0.clone();
         let binding = binding.clone();
         let provider = committed.binding.provider_name.clone();
         let ready = pool
@@ -190,25 +191,46 @@ impl QuotaWaits {
                 )
             })
             .await?;
-        let granted = {
-            let mut pending = lock(&self.by_session);
-            if !pending
-                .get(&session)
-                .is_some_and(|wait| wait.notice.queue_item_id == item)
-            {
-                return Err(QueueError::Canceled);
-            }
-            pending.remove(&session)
-        };
-        self.changes.settle_all(&session, ());
-        let wait = granted.ok_or(QueueError::Canceled)?;
-        let authorized = ready && !wait.authority.is_canceled();
-        wait.cancel.cancel();
-        authorized.then_some(()).ok_or(QueueError::Canceled)
+        let mut pending = lock(&self.by_session);
+        let wait = pending
+            .get_mut(&session)
+            .filter(|wait| {
+                ready
+                    && wait.notice.queue_item_id == item
+                    && wait.permit.is_none()
+                    && !wait.authority.is_canceled()
+            })
+            .ok_or(QueueError::Canceled)?;
+        let authority = wait.authority.clone();
+        let permit =
+            OpeningPermit::new(payer, move || !authority.is_canceled(), wait.cancel.clone());
+        wait.permit = Some(permit.clone());
+        Ok(permit)
     }
 }
 
 impl RunQueue {
+    /// Cancel an intent or a durable opening still waiting behind an admission gate.
+    /// An opening already reserved by the engine settles alongside its start.
+    pub(super) async fn cancel_quota(
+        &self,
+        session: SessionId,
+        item: Option<QueueItemId>,
+    ) -> Result<bool, QueueError> {
+        let Some(item) = self.admission.quota.revoke(session, item) else {
+            return Ok(false);
+        };
+        let hold = self.session_lock.hold_checked(session).await?;
+        if let Some(queued) = crate::read::item::<QueueError>(&self.pool, item).await?
+            && queued.state == RecordedQueueItemState::Queued
+            && queued.body.is_quota_continuation()
+            && !self.delivery.is_opening(&queued)
+        {
+            self.settle_canceled(&hold, queued).await?;
+        }
+        Ok(true)
+    }
+
     /// Follow this session's waiting status, subscribing before reading the initial value.
     pub fn quota_changes(&self, session: SessionId) -> BoxStream<'static, ()> {
         self.admission.quota.changes.follow(session)
@@ -228,7 +250,8 @@ impl RunQueue {
             let session = failure.session;
             let item = QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id");
             let result = queue.continue_chat(&mut failure, item).await;
-            queue.admission.quota.forget(session, Some(item));
+            let cleanup = queue.cancel_quota(session, Some(item)).await;
+            let result = result.and(cleanup);
             if let Err(error) = result && !error.is_canceled() {
                 tracing::warn!(%session, error = &RedactedError::new(&error) as &(dyn Error + 'static),
                     "could not continue a chat after its usage limit");
@@ -282,6 +305,7 @@ impl RunQueue {
                     cancel: failure.cancel.clone(),
                     policy: Arc::clone(&failure.policy),
                     destination: None,
+                    permit: None,
                     lead: source.lead,
                     guard: guard.clone(),
                 },
@@ -335,7 +359,7 @@ impl RunQueue {
                         return Ok(());
                     };
                     wait.lead = current.lead;
-                    wait.destination = Some(destination);
+                    wait.destination = Some(destination.clone());
                 }
                 let mut body = QueueMessageBody::words(continue_words());
                 body.quota = Some(turn.run_id);
@@ -361,6 +385,13 @@ impl RunQueue {
                     tokio::select! {
                         () = failure.cancel.cancelled() => break,
                         result = failure.settings.changed() => if result.is_err() { break; },
+                        result = failure.capacity.changed() => {
+                            if result.is_err() || failure.policy.ready(model.as_str()).await
+                                .as_ref() != Some(&destination)
+                            {
+                                break;
+                            }
+                        },
                         result = failure.activity.changed() => if result.is_err() { break; },
                     }
                     if !self.still_queued(item, &guard).await? {

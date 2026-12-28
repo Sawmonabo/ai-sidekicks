@@ -46,7 +46,7 @@ use crate::session::starting_level::read_allowed_levels;
 use crate::session::state::{CodexSessionRecord, CodexTurnInput, CodexTurnMessage};
 use crate::thread::settings::{CodexTurnStartParams, compose_codex_relay_environments};
 use crate::thread::view::read_turn_id;
-use crate::transport::connection::CodexAppServerConnection;
+use crate::transport::connection::{CodexAppServerConnection, TurnChecks};
 use crate::transport::diagnostics::{CodexTeardownStep, CodexTransportDiagnostic};
 
 mod adoptions;
@@ -137,7 +137,7 @@ pub(crate) enum CodexTurnBeginAnswer {
 /// A turn's start the record took, to send off the task.
 pub(crate) struct CodexTurnSend {
     /// Recheck this exact recipient while waiting for the socket writer.
-    pub(crate) bridge: Option<Box<dyn Fn() -> Result<(), CodexError> + Send + Sync>>,
+    pub(crate) checks: TurnChecks,
     /// Correlates only this opening's prompt hook with this send.
     pub(crate) notes: super::CodexOpeningNotes,
     /// A held fallback must open a new turn, never reuse a named or active one.
@@ -479,15 +479,7 @@ pub(crate) async fn begin_codex_turn_start(
     });
     let run_id = begin.run_id;
     CodexTurnBeginAnswer::Ready(Box::new(CodexTurnSend {
-        bridge: recipient.map(|check| {
-            Box::new(move || {
-                if delivery.grants().iter().all(&check) {
-                    Ok(())
-                } else {
-                    Err(CodexError::TurnWithdrawn { run_id })
-                }
-            }) as _
-        }),
+        checks: TurnChecks::new(run_id, delivery, &record.provider_account_id, recipient),
         notes,
         excluded_turns,
         connection,

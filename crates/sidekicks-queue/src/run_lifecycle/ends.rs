@@ -254,7 +254,7 @@ impl QueueRunLifecycle {
                 }
                 None => failed_delivery(QueueItemDeliveryFailureCause::RunStopped, None),
             };
-            self.finish_child_messages(&waiting, outcome).await?;
+            self.finish_waiting_messages(&waiting, outcome).await?;
             return match continuation_error {
                 Some(error) => Err(error.into()),
                 None => Ok(()),
@@ -301,23 +301,30 @@ impl QueueRunLifecycle {
         if run.state != RunState::Completed {
             self.settle_hand_back(hold, run_id).await;
         }
+        // A one-shot opening belongs only to this run. It cannot follow a takeover,
+        // a pause or a restart into another turn.
+        let (retired, remaining): (Vec<_>, Vec<_>) =
+            read::public_waiting::<QueueError>(&self.deps.pool, run_id)
+                .await?
+                .into_iter()
+                .partition(|item| item.body.is_quota_continuation());
+        self.finish_waiting_messages(&retired, QueueItemOutcome::Canceled)
+            .await?;
         if is_resting {
             self.rest(session_id, run_id);
             return self.continue_interrupted_run(hold, run_id).await;
         }
         // A message the provider's process keeps for its next turn is not sent again.
-        let waiting: Vec<QueueItemRecord> =
-            read::public_waiting::<QueueError>(&self.deps.pool, run_id)
-                .await?
-                .into_iter()
-                .filter(|item| item.goes_to_lead() && !delivery.is_handed(&item.id))
-                .collect();
+        let waiting: Vec<QueueItemRecord> = remaining
+            .into_iter()
+            .filter(|item| item.goes_to_lead() && !delivery.is_handed(&item.id))
+            .collect();
         self.move_leftovers(hold, run_id, current, waiting).await
     }
 
     // Settle all messages before waking any successor, including a failed restart
     // that leaves the run interrupted and has no state change of its own.
-    async fn finish_child_messages(
+    async fn finish_waiting_messages(
         &self,
         waiting: &[QueueItemRecord],
         outcome: QueueItemOutcome,
@@ -357,7 +364,7 @@ impl QueueRunLifecycle {
             }
             let outcome =
                 failed_delivery(QueueItemDeliveryFailureCause::ContinueFailed, Some(&error));
-            return self.finish_child_messages(waiting, outcome).await;
+            return self.finish_waiting_messages(waiting, outcome).await;
         }
         let next = match opening {
             ChildOpening::Continue => run_id,

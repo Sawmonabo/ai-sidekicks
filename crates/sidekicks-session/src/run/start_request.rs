@@ -26,6 +26,18 @@ pub enum RunningCompanions<'attempt> {
     Opening(Opening<'attempt>),
 }
 
+/// The caller withdrew an opening before the provider accepted any input.
+#[derive(Debug, thiserror::Error)]
+#[error("the opening was withdrawn before delivery")]
+pub struct OpeningWithdrawn;
+
+impl OpeningWithdrawn {
+    /// Only an unsubmitted opening may stop quietly instead of recording a provider failure.
+    pub fn caused(error: &RunEngineError) -> bool {
+        matches!(error, RunEngineError::Driver { source, .. } if source.is::<Self>())
+    }
+}
+
 /// The driver accepted the opening before a later step of the start failed.
 #[derive(Debug, thiserror::Error)]
 #[error("the provider took the opening but completing the start failed")]

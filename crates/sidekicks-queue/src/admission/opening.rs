@@ -441,9 +441,16 @@ impl QueueAdmission {
                     });
                     let carries_seed_or_brief =
                         matches!(opening.item, OpeningItem::Seed(..)) || hand_over.is_some();
+                    let quota = opening.quota;
                     let started = admission
                         .start_driver(session_id, run_id, driver, opening, target, None)
                         .await;
+                    if quota && matches!(started, Err(QueueError::Canceled)) {
+                        return Err(
+                            Box::new(sidekicks_session::run::start_request::OpeningWithdrawn)
+                                as Box<dyn Error + Send + Sync>,
+                        );
+                    }
                     finish_opening(session_id, hand_over, carries_seed_or_brief, started).await
                 }
                 .boxed()
@@ -609,17 +616,21 @@ impl QueueAdmission {
                 .into());
             }
         }
-        if quota {
-            self.quota
-                .claim(
-                    &self.deps.pool,
-                    session_id,
-                    opening_id,
-                    &binding_id,
-                    &committed,
-                )
-                .await?;
-        }
+        let permit = if quota {
+            Some(
+                self.quota
+                    .prepare(
+                        &self.deps.pool,
+                        session_id,
+                        opening_id,
+                        &binding_id,
+                        &committed,
+                    )
+                    .await?,
+            )
+        } else {
+            None
+        };
         let params = StartRunParams {
             run_id,
             opening: RunOpening {
@@ -655,6 +666,7 @@ impl QueueAdmission {
             driver,
             Arc::clone(&self.deps.provider_sessions),
             OpeningInput {
+                permit,
                 params,
                 grant,
                 retry_if_absent: checked_seed.is_none() && !quota,

@@ -37,11 +37,7 @@ type HoldPayer<'a> = &'a (dyn Fn() -> Result<CodexTurnLease, CodexError> + Sync)
 /// Check withdrawal and the selected directories until the socket queues the request.
 #[derive(Clone, Copy)]
 pub(super) enum Dispatch<'a> {
-    Run(
-        RunId,
-        &'a CancellationToken,
-        Option<&'a (dyn Fn() -> Result<(), CodexError> + Send + Sync)>,
-    ),
+    Run(RunId, &'a CancellationToken, &'a super::TurnChecks),
     Guarded {
         guards: &'a [&'a CancellationToken],
         selection: Option<Selection<'a>>,
@@ -428,7 +424,10 @@ impl ConnectionShared {
         };
         let selection = match (dispatch, outgoing) {
             (Some(Dispatch::Guarded { selection, .. }), _) => selection,
-            (Some(Dispatch::Run(_, _, Some(check))), _) => Some(Selection::Check(check)),
+            (Some(Dispatch::Run(_, _, checks)), _) => checks
+                .bridge
+                .as_deref()
+                .map(|check| Selection::Check(check)),
             (_, Outgoing::Automatic(_, folders)) => folders.map(Selection::Folders),
             _ => None,
         };
@@ -447,8 +446,15 @@ impl ConnectionShared {
         tokio::pin!(queue_timeout);
         let abandoned = async {
             match dispatch {
-                Some(Dispatch::Run(run_id, stop, _)) => {
-                    stop.cancelled().await;
+                Some(Dispatch::Run(run_id, stop, checks)) => {
+                    if let Some(opening) = &checks.opening {
+                        tokio::select! {
+                            () = stop.cancelled() => {},
+                            () = opening.withdrawn() => {},
+                        }
+                    } else {
+                        stop.cancelled().await;
+                    }
                     CodexError::TurnWithdrawn { run_id }
                 }
                 Some(Dispatch::Guarded { guards: [], .. }) | None => pending().await,
@@ -539,7 +545,24 @@ impl ConnectionShared {
                         )))));
                     }
                 }
-                let result = send.as_mut().poll(context);
+                let mut poll = || send.as_mut().poll(context);
+                let result = if !delivery.queued.load(Ordering::Relaxed)
+                    && let Some(Dispatch::Run(run_id, _, checks)) = dispatch
+                    && let Some(opening) = &checks.opening
+                {
+                    let result = opening.submit(|| {
+                        let result = poll();
+                        let sent = matches!(result, Poll::Ready(Ok(())))
+                            || delivery.queued.load(Ordering::Relaxed);
+                        (result, sent)
+                    });
+                    let Some(result) = result else {
+                        return Poll::Ready(Some(Err(CodexError::TurnWithdrawn { run_id })));
+                    };
+                    result
+                } else {
+                    poll()
+                };
                 let sent = matches!(result, Poll::Ready(Ok(())));
                 let queued = delivery.queued.load(Ordering::Relaxed);
                 match outgoing {

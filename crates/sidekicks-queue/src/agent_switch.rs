@@ -24,6 +24,7 @@ use sidekicks_provider::hand_over::brief::delivery::{
 use sidekicks_provider::hand_over::brief::frame::ComposedBrief;
 use sidekicks_provider::port::run_host::RunHostError;
 use sidekicks_provider::run::posture::RunDelivery;
+use sidekicks_provider::run::posture::opening::OpeningPermit;
 use sidekicks_session::agents::projection::read_agent_row;
 use sidekicks_session::run::agent::SessionLead;
 use sidekicks_session::run::recovery::RecoveryRequest;
@@ -194,6 +195,8 @@ pub(crate) struct OpeningInput {
     pub(crate) params: StartRunParams,
     /// A scoped send must still reach the recipient approved at enqueue.
     pub(crate) grant: Option<Box<BridgeGrant>>,
+    /// Authority kept until the native writer accepts this opening.
+    pub(crate) permit: Option<OpeningPermit>,
     /// A seed needs a fresh destination check. Automatic continuation is one-shot.
     pub(crate) retry_if_absent: bool,
 }
@@ -391,6 +394,7 @@ pub(crate) async fn send_opening(
     let OpeningInput {
         params,
         grant,
+        permit,
         retry_if_absent,
     } = input;
     let Some(brief) = brief else {
@@ -405,9 +409,19 @@ pub(crate) async fn send_opening(
             recovery: None,
         };
         for attempt in 0..=1 {
-            let input = gateway.attempt().await?;
+            let mut input = gateway.attempt().await?;
+            if let Some(permit) = &permit {
+                input
+                    .delivery
+                    .as_mut()
+                    .ok_or(QueueError::Canceled)?
+                    .guard_opening(permit.clone());
+            }
             match gateway.driver.start_run(input).await {
                 Ok(()) => return Ok(gateway.sent()),
+                Err(_) if permit.as_ref().is_some_and(OpeningPermit::withdrawn) => {
+                    return Err(QueueError::Canceled);
+                }
                 Err(error @ DriverError::Unanswered(_)) if message => {
                     match gateway.received().await {
                         Ok(true) => return Ok(OpeningAnswer::ReceiptOnly(error)),

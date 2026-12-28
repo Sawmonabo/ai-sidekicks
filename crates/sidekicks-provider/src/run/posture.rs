@@ -33,6 +33,7 @@ use crate::callback_tools::host::CallbackToolApprovalBasis;
 use crate::driver::callback_tool::{BridgeGrant, CallbackToolStanding};
 
 mod admission;
+pub mod opening;
 
 /// The reference every run's posture carries; it names the daemon's one curated credential list.
 pub const CURATED_CREDENTIAL_POLICY_REF: &str = "curated-credentials";
@@ -270,6 +271,7 @@ pub struct RunDelivery {
     authority: Arc<ExecutionPostureService>,
     sent: Arc<OnceLock<ExecutionPosture>>,
     grants: Arc<[BridgeGrant]>,
+    opening: Option<opening::OpeningPermit>,
 }
 
 impl RunDelivery {
@@ -279,7 +281,21 @@ impl RunDelivery {
             authority,
             sent: Arc::default(),
             grants: Arc::default(),
+            opening: None,
         }
+    }
+
+    /// Keep a revocable one-shot opening through waits in the provider writer.
+    pub fn guard_opening(&mut self, permit: opening::OpeningPermit) {
+        self.opening = Some(permit);
+    }
+
+    /// Bind the final write to the account the native provider actually holds.
+    pub fn opening_on(
+        &self,
+        payer: &sidekicks_contracts::provider::account::record::ProviderAccountId,
+    ) -> Option<opening::OpeningWrite> {
+        self.opening.as_ref().map(|permit| permit.on(payer))
     }
 
     /// Keep every scoped grant for this one input through any process replacement.

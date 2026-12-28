@@ -12,6 +12,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::held_run_continue::ContinueDispatch;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
+use sidekicks_provider::run::posture::opening::OpeningWrite;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::session::errors::ClaudeSessionError;
@@ -227,6 +228,8 @@ impl ClaudeUserWrite {
 /// that took the line decides whether to keep the continued turn.
 #[derive(Clone)]
 pub(crate) struct ClaudeContinueWrite {
+    /// A one-shot opening remains revocable until stdin accepts its first byte.
+    pub(crate) opening: Option<OpeningWrite>,
     owner: Arc<Mutex<Option<ContinueOwner>>>,
     withdrawn: tokio_util::sync::CancellationToken,
 }
@@ -245,6 +248,7 @@ impl ClaudeContinueWrite {
         settle: impl FnOnce(bool) + Send + 'static,
     ) -> Self {
         Self {
+            opening: None,
             owner: Arc::new(Mutex::new(Some(ContinueOwner {
                 current: Box::new(current),
                 dispatch,
@@ -269,7 +273,14 @@ impl ClaudeContinueWrite {
 
     /// Wake the pending pipe write on withdrawal.
     pub(crate) async fn withdrawn(&self) {
-        self.withdrawn.cancelled().await;
+        if let Some(opening) = &self.opening {
+            tokio::select! {
+                () = self.withdrawn.cancelled() => {},
+                () = opening.withdrawn() => {},
+            }
+        } else {
+            self.withdrawn.cancelled().await;
+        }
     }
 
     /// Only the writer can now tell whether any input left.

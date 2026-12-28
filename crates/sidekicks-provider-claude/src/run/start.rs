@@ -680,8 +680,7 @@ impl ClaudeRunStart {
                 return Err(error);
             }
         };
-        // Armed before the write, so the turn's handshake cannot outrun it; recorded before the
-        // write, since Claude Code may report the message taken before the write returns.
+        // A handshake or receipt may arrive before the write returns.
         self.handshakes
             .arm_run_output_speed(session_id, &live.provider_session_id, run_id);
         {
@@ -710,7 +709,10 @@ impl ClaudeRunStart {
         let approval = target.as_ref().and_then(|target| target.approval.clone());
         let start = self.clone();
         let process = Arc::downgrade(live);
-        frame.continuation = Some(ClaudeContinueWrite::new(
+        let opening = admission
+            .as_ref()
+            .and_then(|(payer, _)| delivery.as_ref()?.opening_on(payer));
+        let mut write = ClaudeContinueWrite::new(
             None,
             move || {
                 process
@@ -731,7 +733,9 @@ impl ClaudeRunStart {
                         .is_none_or(|target| target.owns_turn(&start, session_id, run_id))
             },
             |_| {},
-        ));
+        );
+        write.opening = opening;
+        frame.continuation = Some(write);
         if let Some(delivery) = delivery {
             self.guard_bridge(live, &mut frame, delivery.grants());
         }

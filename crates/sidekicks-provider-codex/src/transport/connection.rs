@@ -57,6 +57,7 @@ mod receive;
 #[cfg(test)]
 pub(crate) mod scripted_service;
 mod turns;
+pub(crate) use turns::TurnChecks;
 mod write;
 pub(crate) use write::CodexRequests;
 

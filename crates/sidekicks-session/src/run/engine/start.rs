@@ -49,8 +49,8 @@ use crate::run::read::{
 };
 use crate::run::refusals::{RunRefusal, require_expected_version};
 use crate::run::start_request::{
-    AfterDelivery, DaemonStopRefusal, RunContinueRequest, RunStartRequest, RunTurnStart,
-    RunningCompanions,
+    AfterDelivery, DaemonStopRefusal, OpeningWithdrawn, RunContinueRequest, RunStartRequest,
+    RunTurnStart, RunningCompanions,
 };
 use crate::run::state_change::{RunStateChange, RunWriteCompanions};
 
@@ -100,18 +100,10 @@ impl RunEngine {
         lock(&self.live).starts_in_flight.contains_key(&run_id)
     }
 
-    /// Starts a queued run: `starting`, every setup gate in order, the driver's start,
-    /// then `running` stamped with the posture sent. A gate's
-    /// failure ends the run `failed` with the gate's failure as its cause, unless an interrupt
-    /// claimed or ended it first, and is returned; a run interrupted in its gates is never handed
-    /// to the driver; a driver step the daemon's stop refused ([`DaemonStopRefusal`]) writes no
-    /// end, the run left `starting`, and is returned; any other failure of the driver's ends the
-    /// run `failed` and is returned, and so does a
-    /// `running` write that fails once the driver has the run, after the driver's turn is
-    /// interrupted. A lead run whose driver step is refused for a turn in flight while a newer lead
-    /// run of its session, a turn its provider started, counts as current gives way to it: it
-    /// ends `stopped` and returns [`RunRefusal::TurnTaken`]. An interrupt that
-    /// arrives after the gates is routed once the start settles (see `RunEngine::route_interrupt`).
+    /// Commit starting, pass the setup gates, deliver the opening and stamp its posture.
+    /// An interrupt can take the run during setup. A daemon stop leaves it for recovery.
+    /// A newer lead or a withdrawn opening stops the unstarted run. Other gate and driver
+    /// failures end it failed. A failed running write also interrupts the delivered turn.
     pub async fn start_run(&self, request: RunStartRequest<'_>) -> Result<RunRead, RunEngineError> {
         let RunStartRequest {
             turn:
@@ -612,7 +604,7 @@ impl RunEngine {
         }
     }
 
-    // Ends a run whose driver could not start it `failed`. Returns what the start fails with.
+    // Settle a refused start and its queue outcome together.
     async fn fail_start(
         &self,
         run_id: RunId,
@@ -743,6 +735,11 @@ impl RunEngine {
         start_error: &RunEngineError,
         companions: RunWriteCompanions,
     ) -> Result<(), RunEngineError> {
+        if OpeningWithdrawn::caused(start_error) {
+            let mut stopped = RunStateChange::messages_removed(run_id);
+            stopped.expected_state = Some(RunState::Starting);
+            return self.change(stopped, companions, None).await.map(drop);
+        }
         let (failure_category, failure_cause, provider_failure_detail) =
             match driver_run_refusal(start_error) {
                 Some((category, cause)) => (category, Some(cause), None),

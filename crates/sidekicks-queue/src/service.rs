@@ -477,7 +477,7 @@ impl RunQueue {
         if let Some(saved) = key.read(&self.pool, session_id).await? {
             return Ok(created_response_of(saved));
         }
-        self.admission.quota.forget(session_id, None);
+        self.cancel_quota(session_id, None).await?;
         self.check_mentions(&request.mentions).await?;
         sidekicks_session::questions::check_queued_answer::<QueueError>(&self.pool, &request)
             .await?;
