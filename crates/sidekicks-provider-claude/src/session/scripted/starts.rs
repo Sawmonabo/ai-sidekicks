@@ -36,6 +36,7 @@ use crate::account::credentials::{
 };
 use crate::mcp::ClaudeMcpProcess;
 use crate::mcp::connectors::{ClaudeAccountServerProcess, ClaudeAccountServersReadRequest};
+use crate::mcp::loads::ClaudeMcpRestrictions;
 use crate::mcp::machine_probe::ClaudeMcpProbeProcessRequest;
 use crate::mcp::sign_in::ClaudeMcpSignInStart;
 use crate::session::answered_commands::ClaudeAttachedAdvisor;
@@ -352,7 +353,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
                 initialize,
                 settings_readback: ClaudeSettingsReadback {
                     memory,
-                    mcp_restrictions: Default::default(),
+                    mcp_restrictions: ClaudeMcpRestrictions::default(),
                     settings_report: ClaudeSettingsReport::default(),
                     attached_advisor: ClaudeAttachedAdvisor::Unreported,
                     resolved_advisor: ClaudeSessionAdvisor::Unpicked,

@@ -12,6 +12,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use secrecy::{ExposeSecret as _, SecretString};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
+use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::provider::account::record::{
     BillingMode, CredentialGeneration, ProviderAccountHealthState, ProviderAccountId,
     ProviderAccountNotification, ProviderAuthMode,
@@ -135,7 +136,7 @@ pub(super) struct Fixture {
     pub(super) notifications: Arc<RecordedNotifications>,
     pub(super) held_requests: Arc<RecordedHeldRequests>,
     pub(super) observer: ProviderAccountObserver,
-    pub(super) settings: watch::Sender<sidekicks_contracts::machine::settings::MachineSettings>,
+    pub(super) settings: watch::Sender<MachineSettings>,
     _keychain_folder: tempfile::TempDir,
 }
 
@@ -198,7 +199,7 @@ impl Fixture {
         request_held
             .register(Arc::clone(&held_requests) as Arc<dyn RequestHeldListener>)
             .expect("a new registration takes its port");
-        let (settings, live_settings) = watch::channel(Default::default());
+        let (settings, live_settings) = watch::channel(MachineSettings::default());
         let observer = ProviderAccountObserver::new(ProviderAccountObserverDeps {
             settings: live_settings,
             registry: Arc::clone(&registry),

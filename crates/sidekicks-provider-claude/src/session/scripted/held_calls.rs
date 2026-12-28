@@ -18,7 +18,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::port::held_tool_calls::{HeldToolCall, HeldToolCallReads};
+use sidekicks_provider::port::held_tool_calls::{HeldToolCall, HeldToolCallReads, HeldToolHeading};
 use sidekicks_provider::port::run_host::test_host::{RecordedDelivery, RecordingRunEngine};
 use sidekicks_provider::run::delivery::LateAppendableRow;
 use sidekicks_std::port_registration::PortRegistration;
@@ -127,7 +127,7 @@ pub(crate) fn held_call(
         binding_id: binding_id(binding),
         tool_call_id: ToolCallId::new(call_id.to_owned()).expect("a call id fits"),
         tool_name: FreeFormText::new("mcp__files__export".to_owned()).expect("a tool name fits"),
-        heading: Default::default(),
+        heading: HeldToolHeading::default(),
         task_id: FreeFormText::new(task_id.to_owned()).expect("a task id fits"),
         survives_restart: true,
         invoked_at: invoked_at.and_then(EventOccurredAt::from_timestamp),

@@ -128,6 +128,7 @@ pub type ServiceWake = Box<
 /// Absent when unsupported. Otherwise the driver reports whether it accepted the answer.
 pub type UsageNoticeSettlement<'driver> = Option<BoxFuture<'driver, Result<bool, DriverError>>>;
 
+// Mockall forwards named arguments, so default methods discard unused inputs in their bodies.
 /// The daemon checks capabilities before dispatch. Drivers refuse via [`DriverError::Refused`].
 #[cfg_attr(any(test, feature = "test-support"), mockall::automock)]
 pub trait ProviderDriver:
@@ -187,7 +188,8 @@ pub trait ProviderDriver:
     ) -> BoxFuture<'_, Result<DriverResumeResult, DriverError>>;
 
     /// Whether a turn can survive daemon restart. Fails if the host cannot be read.
-    fn may_keep_turn(&self, _session: SessionId) -> BoxFuture<'_, Result<bool, DriverError>> {
+    fn may_keep_turn(&self, session: SessionId) -> BoxFuture<'_, Result<bool, DriverError>> {
+        let _ = session;
         Box::pin(async { Ok(false) })
     }
 
@@ -514,7 +516,8 @@ pub trait ProviderDriver:
 
     /// Reads a live session server registration. Drivers whose status ids are stored
     /// runtime bindings can leave the lookup to the caller.
-    fn mcp_live_leg(&self, _leg: McpLegRequest) -> Option<McpLiveLeg> {
+    fn mcp_live_leg(&self, leg: McpLegRequest) -> Option<McpLiveLeg> {
+        let _ = leg;
         None
     }
 
@@ -534,8 +537,9 @@ pub trait ProviderDriver:
     /// The account's own sign-in for this binding, if the provider keeps its credentials.
     fn native_mcp_sign_in(
         self: Arc<Self>,
-        _binding: &McpServerBindingRef,
+        binding: &McpServerBindingRef,
     ) -> Option<Arc<dyn McpNativeSignIn>> {
+        let _ = binding;
         None
     }
 
@@ -774,10 +778,8 @@ pub trait ProviderDriver:
 
     /// Settle an offered usage action on its originating lead. A stale offer returns
     /// `false`. Failure to check or apply the answer returns an error.
-    fn answer_usage_notice(
-        &self,
-        _request: SessionUsageAnswerRequest,
-    ) -> UsageNoticeSettlement<'_> {
+    fn answer_usage_notice(&self, request: SessionUsageAnswerRequest) -> UsageNoticeSettlement<'_> {
+        let _ = request;
         None
     }
 

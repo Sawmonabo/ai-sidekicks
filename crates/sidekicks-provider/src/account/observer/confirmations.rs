@@ -7,11 +7,12 @@ use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, ProviderAccountId, ProviderAccountUsageWindow,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_std::mutex_lock::lock;
 
 use super::{AccountReading, OBSERVATION_INTERVAL, ProviderAccountObserver, UsageReadGate, ladder};
 use crate::account::registry::RegisteredAccount;
-use crate::port::usage_sink::ProviderQuotaWindow;
+use crate::port::usage_sink::{ProviderQuotaWindow, QuotaFiling};
 
 #[derive(Default)]
 pub(super) struct AccountMemory {
@@ -142,7 +143,7 @@ impl ProviderAccountObserver {
                         && actual.window_mins
                             == window.window_mins.map(|value| value.get().cast_signed())
                         && actual.label.as_deref()
-                            == window.label.as_ref().map(|text| text.as_str())
+                            == window.label.as_ref().map(FreeFormText::as_str)
                         && actual.resets_at
                             == window.resets_at.as_ref().and_then(WireInstant::timestamp)
                         && actual.used_percent.to_bits() == window.used_percent.get().to_bits()
@@ -170,7 +171,7 @@ impl ProviderAccountObserver {
             .legs
             .get(&account.provider)
             .and_then(|legs| legs.quota_filing())
-            .is_some_and(|filing| filing.requires_usage_permission())
+            .is_some_and(QuotaFiling::requires_usage_permission)
         {
             return true;
         }

@@ -26,8 +26,9 @@ use super::{
 use crate::account::home_lock::AccountHomeLock;
 use crate::account::registry::tests::create_workflow_steps_table;
 use crate::account::registry::{
-    AccountAdmission, HealthObservation, PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY,
-    ProviderAccountRegistry, RegisteredAccount, open_test_registry,
+    AccountAdmission, HealthObservation, HomePlacements,
+    PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY, ProviderAccountRegistry, RegisteredAccount,
+    open_test_registry,
 };
 use crate::account::resolver::credential_home_folders;
 use crate::account::token_custody::ProviderTokenCustody;
@@ -263,7 +264,7 @@ async fn every_home_the_erase_deletes_is_signed_out_and_a_refused_one_is_answere
         &first_provider(),
         Some(STAND_IN_PROVIDERS[0]),
         super::CredentialHome::at(super::home_path(data_folder.path(), &gone)),
-        Default::default(),
+        HomePlacements::default(),
     )
     .expect("a home with no folder is marked");
     writer

@@ -8,6 +8,7 @@ use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
 
+use super::metadata::LiveRoutePatch;
 use super::{
     RuntimeBinding, RuntimeBindingPatch, RuntimeBindingRelaunch, RuntimeBindingSpawnConfig,
     RuntimeBindingStore, mint_runtime_binding_id, read_binding,
@@ -178,7 +179,7 @@ async fn a_tool_server_set_lands_as_a_list_on_the_runs_newest_resumable_row() {
     store
         .record_relaunch(&RuntimeBindingRelaunch {
             returning_payer: None,
-            live_route: Default::default(),
+            live_route: LiveRoutePatch::default(),
             predecessor_id: older.id.clone(),
             binding_id: newer_id.clone(),
             resume_handle: "conversation-2".to_owned(),

@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use jiff::Timestamp;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::account::record::{
@@ -368,13 +367,9 @@ fn model_name(row: &Value) -> Option<&str> {
 
 fn flat_window(limit: ClaudeLimit<'_>, row: &Value) -> Option<ProviderQuotaWindow> {
     let window = row.as_object()?;
-    Some(
-        limit.window(
-            read_percent(window.get("utilization"))
-                .or_else(|| read_percent(window.get("utilization_precise")))?,
-            read_reset(window).ok()?,
-        ),
-    )
+    let percent = read_percent(window.get("utilization"))
+        .or_else(|| read_percent(window.get("utilization_precise")))?;
+    usage_window(limit, percent, window)
 }
 
 // Classify by kind alone. Scoped rows need their provider-reported display name.
@@ -385,7 +380,7 @@ fn read_limit_row(row: &Map<String, Value>) -> Option<ProviderQuotaWindow> {
         WEEKLY_SCOPED => ClaudeLimit::Model(model_name(row.get("scope")?.get("model")?)?),
         _ => return None,
     };
-    Some(limit.window(read_percent(row.get("percent"))?, read_reset(row).ok()?))
+    usage_window(limit, read_percent(row.get("percent"))?, row)
 }
 
 // A share used, already in percent in this reply.
@@ -395,12 +390,17 @@ fn read_percent(value: Option<&Value>) -> Option<f64> {
         .filter(|percent| percent.is_finite() && *percent >= 0.0)
 }
 
-// An inactive window can have no reset. A malformed reset cannot replace a known one.
-fn read_reset(window: &Map<String, Value>) -> Result<Option<Timestamp>, ()> {
-    match window.get("resets_at") {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => value.as_str().ok_or(())?.parse().map(Some).map_err(|_| ()),
-    }
+// An inactive window can have no reset. Reject a malformed reset without exposing its contents.
+fn usage_window(
+    limit: ClaudeLimit<'_>,
+    percent: f64,
+    window: &Map<String, Value>,
+) -> Option<ProviderQuotaWindow> {
+    let resets_at = match window.get("resets_at") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.as_str()?.parse().ok()?),
+    };
+    Some(limit.window(percent, resets_at))
 }
 
 // Whether the read's debug log names a 401 from the bootstrap or the profile fetch, a sign-in

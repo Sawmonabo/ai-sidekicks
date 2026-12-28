@@ -369,7 +369,9 @@ async fn finish_limits_read(
                 {
                     ProviderObservation::OutOfScope
                 }
-                _ => ProviderObservation::Unanswered,
+                CodexAccountReading::SignedIn { .. }
+                | CodexAccountReading::SignedOut
+                | CodexAccountReading::Unreadable => ProviderObservation::Unanswered,
             },
             refusal,
         },

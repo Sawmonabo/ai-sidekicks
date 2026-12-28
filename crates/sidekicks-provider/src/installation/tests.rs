@@ -65,7 +65,7 @@ async fn updates_follow_the_personal_profile_without_using_an_account_or_its_tok
     let environment = installation_environment(&login, provider, &data)
         .await
         .expect("the managed profile resolves");
-    assert!(environment.is_empty());
+    assert_eq!(environment, [] as [(String, String); 0]);
 
     std::fs::create_dir_all(data.join("accounts")).expect("the account folder is made");
     sidekicks_platforms::make_folder_link(&data.join("accounts"), &personal)
@@ -74,7 +74,7 @@ async fn updates_follow_the_personal_profile_without_using_an_account_or_its_tok
     let environment = installation_environment(&login, provider, &data)
         .await
         .expect("the linked profile resolves");
-    assert!(environment.is_empty());
+    assert_eq!(environment, [] as [(String, String); 0]);
 }
 
 #[test]

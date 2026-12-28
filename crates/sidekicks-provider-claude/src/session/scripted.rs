@@ -57,6 +57,7 @@ use crate::delivery::requests::ClaudeInboundRequests;
 use crate::delivery::stream::ClaudeSessionStream;
 use crate::intervention::ClaudeInterventions;
 use crate::lifecycle::{ClaudeDriver, ClaudeSessionParts};
+use crate::mcp::loads::ClaudeMcpRestrictions;
 use crate::run::routes::{ClaudeChildRunRoute, ClaudeRunRoutes, ClaudeTurnOpener};
 use crate::run::start::ClaudeRunStart;
 use crate::session::added_folders::ClaudeAddedFolderReports;
@@ -180,7 +181,7 @@ pub(crate) fn scripted_live_session(
         tool_conversation: ToolServerConversation::of_session(session_id),
         agent_id: new_agent_id(),
         provider_session_id: SCRIPTED_PROVIDER_SESSION_ID.to_owned(),
-        overlapped_terminal: Default::default(),
+        overlapped_terminal: AtomicBool::default(),
         channel,
         document_environment: BTreeMap::new(),
         spawn_binding: ClaudeSpawnBinding {
@@ -274,7 +275,7 @@ pub(crate) fn scripted_live_session(
             crate::session::mcp_server_readings::ClaudeMcpServerReadings::new(
                 Vec::new(),
                 None,
-                Default::default(),
+                ClaudeMcpRestrictions::default(),
                 Arc::default(),
             ),
         ),
@@ -479,7 +480,7 @@ impl ScriptedSession {
                 binding_id: binding_id("helper"),
                 is_refused: false,
                 is_effort_reported: false,
-                backgrounded: Default::default(),
+                backgrounded: Arc::default(),
             },
         );
         run_id

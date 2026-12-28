@@ -104,6 +104,8 @@ pub enum EngineCall {
     EndRunOnTurnGone(RunId),
 }
 
+type SessionLegKey = (SessionId, ProviderId, Option<AgentId>);
+
 /// A run engine that records each call and answers as the real one would on success: each
 /// delivery with the outcome its kind gets, every ask admitted, every child run started unless a
 /// test asked it refused, every turn opened and numbered within its run.
@@ -116,7 +118,7 @@ pub struct RecordingRunEngine {
     refused_child_runs: Mutex<VecDeque<(RunId, RunSetupRefusal)>>,
     turns_numbered: Mutex<HashMap<RunId, u64>>,
     daemon_turns_held: AtomicUsize,
-    session_legs: Mutex<HashMap<(SessionId, ProviderId, Option<AgentId>), RuntimeBinding>>,
+    session_legs: Mutex<HashMap<SessionLegKey, RuntimeBinding>>,
     token_limit_runs: Mutex<HashSet<RunId>>,
     changed: Notify,
 }

@@ -227,20 +227,16 @@ impl ClaudeProcessChannel for ScriptedChannel {
             .and_then(VecDeque::pop_front);
         let control_subtype = request.subtype();
         // A settings read no test scripted answers as a process whose settings add nothing.
-        let answer = answer.or_else(|| {
+        let mut answer = answer.or_else(|| {
             (subtype == "get_settings").then(|| ScriptedAnswer::Reply(json!({"sources": []})))
         });
         async move {
             if let Some(hold) = hold {
                 // A dropped sender releases the answer too.
                 if let Some(deadline) = answer_by {
-                    tokio::time::timeout_at(deadline, hold)
-                        .await
-                        .map_err(|_| ClaudeSessionError::Unanswered {
-                            subtype: control_subtype,
-                            cause: ClaudeUnansweredCause::Deadline,
-                        })?
-                        .unwrap_or(());
+                    if tokio::time::timeout_at(deadline, hold).await.is_err() {
+                        answer = Some(ScriptedAnswer::Deadline);
+                    }
                 } else {
                     hold.await.unwrap_or(());
                 }

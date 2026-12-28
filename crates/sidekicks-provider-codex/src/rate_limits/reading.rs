@@ -21,7 +21,9 @@ use crate::usage_limit_signal::{
     observe_codex_rate_limit_read,
 };
 
+/// The usage endpoint asked the client to pause further checks.
 pub(crate) const THROTTLED: &str = "429 Too Many Requests";
+/// The usage endpoint refused the sign-in used for this check.
 pub(crate) const UNAUTHORIZED: &str = "401 Unauthorized";
 
 /// Keep only the status of the usage GET. The backend's error envelope can

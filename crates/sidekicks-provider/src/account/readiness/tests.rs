@@ -11,7 +11,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 
 use super::derive_provider_readiness;
 use crate::account::credential_home::CredentialHome;
-use crate::account::registry::{HealthObservation, RegisteredAccount};
+use crate::account::registry::{HealthObservation, HomePlacements, RegisteredAccount};
 use crate::driver::contract::account::ObservedAccountIdentity;
 
 const OBSERVED_AT: &str = "2026-10-29T12:00:00.000Z";
@@ -39,7 +39,7 @@ fn row(
 ) -> RegisteredAccount {
     RegisteredAccount {
         account_id: account_id(id),
-        distribution_homes: Default::default(),
+        distribution_homes: HomePlacements::default(),
         provider: provider(provider_id),
         credential_home: CredentialHome::at(format!("/data/accounts/{id}").into()),
         credential_generation: CredentialGeneration::new(1).expect("a test generation"),

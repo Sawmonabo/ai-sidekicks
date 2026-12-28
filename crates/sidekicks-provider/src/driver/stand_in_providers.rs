@@ -275,7 +275,7 @@ pub fn stand_in_registration(
     build: fn(&DriverServices) -> Arc<dyn ProviderDriver>,
 ) -> ProviderRegistration {
     ProviderRegistration {
-        guest_steps: |_| panic!("stand-in providers have no WSL server"),
+        guest_steps: |_| unreachable!("stand-in providers have no WSL server"),
         descriptor,
         build,
         helper_mode_account_legs: stand_in_helper_mode_account_legs,

@@ -367,8 +367,7 @@ impl ClaudeDeliveryStream {
         let mut allowance = open_turn
             .as_ref()
             .filter(|turn| turn.binding_id == lead.binding_id)
-            .map(|_| std::mem::take(&mut session.lock().turn_readings.allowance))
-            .unwrap_or_default();
+            .map_or_default(|_| std::mem::take(&mut session.lock().turn_readings.allowance));
         if let Some(account) = allowance.rejected_account()
             && !session.permission_mode().current_login(account).await
         {
