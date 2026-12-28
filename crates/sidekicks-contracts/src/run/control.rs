@@ -605,6 +605,8 @@ methods! {
                 AgentQueueItemNotFound,
                 AgentQueueItemChangeRefused,
                 AgentQueueItemRunChanged,
+                QuestionNotFound,
+                QuestionAnswerInvalid,
                 SkillPathRefused,
                 SessionMessageResetRefused,
                 SessionWorkingFolderMissing,

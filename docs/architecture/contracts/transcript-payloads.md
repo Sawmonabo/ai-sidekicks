@@ -582,8 +582,11 @@ interface TurnTasksUpdate {
 // bell entry; pressing the working line's question count opens the card on it. The answered mark is
 // the answering turn's `user.message.sent` row whose `answersQuestionId?` names the question it
 // answers: the message `question.resolve` writes for a held question, and the taken message for a
-// non-waiting one. A question no message names is unanswered. Beside `answersQuestionId?` the same
-// row carries `cloudTask?`, which marks a message sent to the provider's cloud with
+// non-waiting one. Queued answers carry `pickedLabels?: string[]` for actual option
+// presses only. These labels survive reload, including embedded commas and newlines.
+// The quoted message still carries the full reply, including any additional typed text.
+// A withdrawn answer clears its marks. A typed reply alone selects no options.
+// A separate `cloudTask?` marks a message sent to the provider's cloud with
 // `cloud.task.start`. The agent never received it. A fork preserves this distinction with
 // `cloudTask: { inheritedFromParent: true }` without copying task identifiers or actions.
 
@@ -624,8 +627,9 @@ interface QuestionAskedPayload {
   // A saved reply can go to the provider once, even while another question waits in line.
   // Replaying a tool-server form reply also requires the original id and the same named
   // server on every page. A form without a server name can still be answered live.
-  // On a run's question only: true on a tool server's form, the one record a close settles and
-  // whose card offers `Accept`, `Decline` and `Cancel`; absent reads false.
+  // True for a tool server's form or browser request. Both allow Decline and Cancel.
+  // A form offers Accept. A browser request offers Open link, then Done and Cancel
+  // after the browser opens. An absent flag reads false.
   isToolServerForm?: boolean;
   // False only on a question the agent does not wait for (Codex's `agentMessage` item carrying
   // `questions` with `delivery: "async"`): the run keeps running and no card of its own is raised.
@@ -649,9 +653,12 @@ interface QuestionAskedPayload {
     // `number` or `integer` question that is not a number is refused `notANumber`, a number that is
     // not whole for an `integer` one `notAWholeNumber`, and text that is neither `true` nor `false`
     // for a `flag` one `notAFlag`.
-    kind: "choice" | "text" | "number" | "integer" | "flag";
+    // A tool server's browser request has kind `url` and carries the full HTTPS address
+    // in description. The card opens the browser only on request. Done sends the typed
+    // answer `Done` and the server receives the accept action without form content.
+    kind: "choice" | "text" | "number" | "integer" | "flag" | "url";
     heading?: string;
-    // The question's own helper line, drawn faint under its text, where it sent one.
+    // The question's helper line or the browser address shown in full with its host emphasized.
     description?: string;
     options: Array<{
       label: string;
@@ -755,7 +762,7 @@ type QuestionReceipt =
   | { kind: "wait"; waitId: string; outcome: "answered" | "timedOut" | "ended"; at: string }
   | { kind: "chain"; workflowRunId: WorkflowRunId };
 
-// question.resolve — one call answers every page, or closes a tool server's form unanswered.
+// question.resolve — one call answers every page, or closes a tool server's request unanswered.
 // Each question takes one answer. Only an open multi-select permits text alongside the
 // offered labels. The text follows the picks in provider replies and in the transcript.
 // A path page's answer leaves the page as the
@@ -780,7 +787,7 @@ type QuestionResolveRequest =
   | {
       questionId: QuestionId;
       answers?: never;
-      // A tool server's form closed from its card: `Decline`, or `Cancel` and Esc. Its server is
+      // A tool server's form or browser request closes with Decline, Cancel or Esc. Its server is
       // sent `decline` or `cancel` with no content, the record settles `canceled` with
       // `question.canceled` carrying this reason, no turn is written and the run keeps running. A
       // close of any other record is refused `question.notClosable`, nothing sent.

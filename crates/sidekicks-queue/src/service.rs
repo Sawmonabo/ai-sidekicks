@@ -24,8 +24,7 @@ use sidekicks_contracts::run::queue::{
 use sidekicks_contracts::session::controls::methods::SessionCodeReviewStartRequest;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_contracts::wire::id::ClientUuid;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::ProviderAccountReader;
@@ -426,23 +425,12 @@ impl RunQueue {
             .await
     }
 
-    /// Sends one message from `device_id` to the lead of `session_id`, and answers it
-    /// as saved; a send again under the same key answers what the first send saved.
-    /// `replaces_queue_item_id` edits a waiting message, or sends an item not delivered again, a
-    /// review as the same review. A session whose provider process its driver stopped restarting
-    /// after a crash loop has it started again first, through the restart `session.restart` takes.
-    /// Refuses a session the daemon does not hold, one whose provider has no account to run on
-    /// (`provider.account.notRegistered`), one whose provider's process ended again as that start
-    /// brought it up (`provider.process.ended`), a start failing otherwise answering as itself, one
-    /// closed (`session.alreadyClosed`) or being purged (`session.changeRefused`), one whose
-    /// working folder is lost (`session.workingFolder.missing`,
-    /// `session.workingFolder.identityMismatch`, `session.worktree.branchGone`), an edit of a
-    /// message the agent has taken or its provider did not give back, an edit of a waiting review,
-    /// a retry of a message in other words, a review's retry carrying files, skills, an answered
-    /// question or a speed, a skill pick the provider does not list or whose read waited past the
-    /// delivery timeout, a send the store cannot keep and one whose lead run kept moving under it,
-    /// writing nothing. A send into a paused run while an undo or a compaction holds the session's
-    /// lead leaves the run's resume to the release.
+    /// Send, edit or retry one message. A repeated key returns the original admission.
+    /// A provider stopped after a crash loop restarts before admission.
+    /// Refuses a missing, closed or changing session, an unavailable account, provider or
+    /// folder, a changed lead, an invalid queued answer or skill, a message the store cannot
+    /// keep, or an edit or retry the waiting item does not support.
+    /// A send into a paused run under an undo or compaction hold resumes on release.
     pub async fn create(
         &self,
         request: AgentQueueItemCreateRequest,
@@ -488,6 +476,8 @@ impl RunQueue {
             return Ok(created_response_of(saved));
         }
         self.check_mentions(&request.mentions).await?;
+        sidekicks_session::questions::check_queued_answer::<QueueError>(&self.pool, &request)
+            .await?;
         self.check_session_state(session_id).await?;
         self.lost_folders
             .refuse_lost_folder(session_id, request.workspace_id)
@@ -538,6 +528,7 @@ impl RunQueue {
                     skills,
                     skill_picks: request.skills,
                     answers_question_id: request.answers_question_id,
+                    picked_labels: request.picked_labels,
                     output_speed_for_turn: request.output_speed_for_turn,
                     workspace_id: request.workspace_id,
                 },

@@ -10,6 +10,7 @@
 // entities, so new run facts over the same log seal again only the groups whose header they move.
 // A whole derivation carries each stretch's count of the rows the store let go to the next one.
 
+import type { UserMessageSentPayload } from "@ai-sidekicks/contracts/run/queue";
 import type { ReadStretches } from "../runs/read-stretches.js";
 import { hasToolBody } from "../rows/kind.js";
 import { canOpenCommand } from "#renderer/store/session/commands.js";
@@ -378,17 +379,17 @@ class WindowAccumulation {
     const item = payload["queueItemId"];
     if (typeof item !== "string") return;
     if (row.type === "user.message.sent") {
-      const id = payload["answersQuestionId"];
-      const text = payload["message"];
-      const index = typeof id === "string" ? this.#questions.get(id) : undefined;
-      const asked = index === undefined ? undefined : this.#rows.at(index);
-      if (asked === undefined || index === undefined || typeof text !== "string") return;
+      const sent = payload as unknown as UserMessageSentPayload;
+      if (sent.answersQuestionId === undefined) return;
+      const index = this.#questions.get(sent.answersQuestionId);
+      if (index === undefined) return;
+      const asked = this.#rows.at(index);
+      if (asked === undefined) return;
       this.#queuedAnswers.set(item, index);
-      const split = text.indexOf("\n\n");
-      this.#rows.set(index, {
-        ...asked,
-        questionChoice: split === -1 ? text : text.slice(split + 2),
-      });
+      this.#rows.set(index, { ...asked, pickedLabels: sent.pickedLabels ?? [] });
+    } else if (row.type === "agent.queueItem.admitted") {
+      // Retrying a failed delivery can supersede an already admitted message.
+      this.#queuedAnswers.delete(item);
     } else if (
       row.type === "agent.queueItem.canceled" ||
       row.type === "agent.queueItem.superseded"
@@ -398,7 +399,7 @@ class WindowAccumulation {
       if (index !== undefined) {
         const asked = this.#rows.at(index);
         if (asked !== undefined) {
-          const { questionChoice: _answer, ...rest } = asked;
+          const { pickedLabels: _answer, ...rest } = asked;
           this.#rows.set(index, rest);
         }
       }

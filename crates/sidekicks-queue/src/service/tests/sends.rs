@@ -272,6 +272,7 @@ async fn a_send_repeated_after_its_account_was_removed_answers_the_saved_one() {
                 skills: None,
                 replaces_queue_item_id: None,
                 answers_question_id: None,
+                picked_labels: None,
                 output_speed_for_turn: None,
             },
             DeviceId::new("device-1".to_owned()).expect("a test device id"),
@@ -705,6 +706,7 @@ impl Fixture {
             skills: None,
             replaces_queue_item_id: Some(replaces),
             answers_question_id: None,
+            picked_labels: None,
             output_speed_for_turn: None,
         };
         carry(&mut request);

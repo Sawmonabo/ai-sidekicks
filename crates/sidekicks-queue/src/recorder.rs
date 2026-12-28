@@ -11,7 +11,6 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::orchestration::{AgentRunRejectedPayload, OrchestrationRunConfig};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::moved::UserMessageMovedPayload;
 use sidekicks_contracts::run::queue::summary::LeadTurnRetry;
@@ -395,14 +394,7 @@ impl QueueRecorder {
                     })
                     .collect();
                 let first_words = message_first_words(body.content.as_str(), &kinds);
-                sent_message_draft(
-                    &item,
-                    body.content.clone(),
-                    first_words,
-                    body.answers_question_id,
-                    None,
-                    attachments,
-                )?
+                sent_message_draft(&item, body.content.clone(), first_words, None, attachments)?
             }
             // Only the queued opening carries provider instructions and the local transcript path.
             QueueItemBody::PlanMessage { plan_message, .. } => {
@@ -412,7 +404,6 @@ impl QueueRecorder {
                     &item,
                     MessageText::new(words.to_owned()).expect("the plan label contains no NUL"),
                     message_first_words(words, &[]),
-                    None,
                     Some(plan_message.clone()),
                     Vec::new(),
                 )?
@@ -830,13 +821,12 @@ fn admitted_event(item: &QueueItemRecord, run_id: RunId) -> SessionEvent {
 }
 
 // The `user.message.sent` of the words `message` that `item` sends, read as `first_words`, under
-// its device, answering `answers_question_id` or carrying out `plan_message`, and the id the
+// its device, answering a question or carrying out `plan_message`, and the id the
 // provider echoes it under.
 fn sent_message_draft(
     item: &NewQueueItem,
     message: MessageText,
     first_words: MessageContent,
-    answers_question_id: Option<QuestionId>,
     plan_message: Option<PlanMessage>,
     attachments: Vec<MessageAttachmentSummary>,
 ) -> Result<(SessionEventDraft, Option<FreeFormText<EVENT_FIELD_MAX_LEN>>), QueueRecordError> {
@@ -862,7 +852,8 @@ fn sent_message_draft(
         message,
         first_words,
         origin: None,
-        answers_question_id,
+        answers_question_id: body.and_then(|body| body.answers_question_id),
+        picked_labels: body.and_then(|body| body.picked_labels.clone()),
         answer_pages: None,
         plan_message,
         cloud_task: None,

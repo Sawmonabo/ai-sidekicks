@@ -108,7 +108,7 @@ export function TranscriptRow(props: TranscriptRowProps): React.JSX.Element {
       return (
         <Options
           asked={projectedPayload(props.row) as unknown as QuestionAskedPayload}
-          answer={props.row.questionChoice}
+          pickedLabels={props.row.pickedLabels}
         />
       );
     }

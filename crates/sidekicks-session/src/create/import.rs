@@ -458,6 +458,7 @@ pub fn recorded_prompt(
         message,
         origin: None,
         answers_question_id: None,
+        picked_labels: None,
         answer_pages: None,
         plan_message: None,
         cloud_task: None,

@@ -101,7 +101,7 @@ export interface ComposerRenderers {
   /** A question in a running conversation is answered as an ordinary message. */
   readonly questionOptions: (props: {
     readonly asked: QuestionAskedPayload;
-    readonly answer: string | undefined;
+    readonly pickedLabels: readonly string[] | undefined;
   }) => React.JSX.Element;
   /** The same conversion form for a chat in the strip and in the session list. */
   readonly convert: (props: {

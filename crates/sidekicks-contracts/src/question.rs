@@ -475,8 +475,8 @@ question_asked! {
         )]
         #[schemars(with = "Never")]
         pub form_schema: Option<Never>,
-        /// Whether the question is a tool server's form, the one record a close settles and whose
-        /// card offers `Accept`, `Decline` and `Cancel`; absent reads false.
+        /// A tool server's form or browser request can be declined or canceled.
+        /// An absent flag reads false.
         #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
         pub is_tool_server_form: bool,
     }
@@ -636,6 +636,9 @@ pub struct QuestionWaitSettledPayload {
     pub device_id: Option<DeviceId>,
 }
 
+/// The exact option labels in one answer, independent of any additional typed text.
+pub type PickedLabels = BoundedVec<NonEmptyText, 1, { usize::MAX }>;
+
 /// Each question takes one answer. A multi-select may combine picks and free text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
@@ -648,7 +651,7 @@ pub enum QuestionAnswer {
     /// The picked options.
     Picked {
         /// Their labels.
-        labels: BoundedVec<NonEmptyText, 1, { usize::MAX }>,
+        labels: PickedLabels,
         /// A further answer on an open multi-select, after the picked labels.
         #[serde(
             default,

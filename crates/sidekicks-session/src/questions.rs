@@ -19,6 +19,8 @@ pub(crate) mod store;
 pub(crate) mod waiting_for_run;
 pub mod waits;
 
+pub use resolve::check_queued_answer;
+
 /// A settled question's state as the store writes it: answered, or ended unanswered: closed by the
 /// person, or canceled with the turn or the wait that held it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

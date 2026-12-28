@@ -413,6 +413,7 @@ pub fn returned_draft(
             file_mentions: resend.file_mentions.clone(),
             agent_picks: Vec::new(),
             answers_question_id: None,
+            picked_labels: None,
             output_speed_for_turn: resend.output_speed_for_turn.clone(),
             workspace_id: None,
         })

@@ -74,7 +74,7 @@ export function useQuestionDrafts(
       update(index, {
         typedText,
         unreadableNumber,
-        ...(questions[index]?.severalAnswers === true ? {} : { picks: [] }),
+        ...(allowsAdditionalText(questions[index]) ? {} : { picks: [] }),
       }),
     enterSecret: (index, secretValue) => update(index, { secretValue }),
     skip: (index) => update(index, { ...EMPTY_DRAFT, isSkipped: true }),
@@ -84,10 +84,25 @@ export function useQuestionDrafts(
 function initialDraft(prompt: QuestionPrompt): QuestionDraft {
   const value = prompt.default;
   if (prompt.secret || value === undefined) return EMPTY_DRAFT;
-  if (typeof value === "string" && prompt.options.length > 0)
-    return { ...EMPTY_DRAFT, picks: [value] };
-  if (Array.isArray(value)) return { ...EMPTY_DRAFT, picks: value };
+  if (Array.isArray(value) || (typeof value === "string" && prompt.options.length > 0)) {
+    if (prompt.options.length === 0 || (prompt.kind !== "text" && prompt.kind !== "choice"))
+      return EMPTY_DRAFT;
+    const labels = typeof value === "string" ? [value] : value;
+    const options = new Set(prompt.options.map((option) => option.label));
+    return labels.every((label) => options.has(label))
+      ? { ...EMPTY_DRAFT, picks: labels }
+      : EMPTY_DRAFT;
+  }
   return { ...EMPTY_DRAFT, typedText: String(value) };
+}
+
+function allowsAdditionalText(prompt: QuestionPrompt | undefined): boolean {
+  return (
+    prompt !== undefined &&
+    prompt.options.length > 0 &&
+    prompt.severalAnswers &&
+    prompt.required === undefined
+  );
 }
 
 type DraftResult =
@@ -111,9 +126,7 @@ function answerOf(draft: QuestionDraft, prompt: QuestionPrompt): DraftResult {
       answer: {
         kind: "picked",
         labels: [first, ...others],
-        ...(text !== undefined && prompt.severalAnswers && prompt.required === undefined
-          ? { text }
-          : {}),
+        ...(text !== undefined && allowsAdditionalText(prompt) ? { text } : {}),
       },
     };
   // An unreadable number and a deliberately empty optional field both have an empty DOM value.

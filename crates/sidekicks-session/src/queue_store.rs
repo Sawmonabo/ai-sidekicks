@@ -14,7 +14,7 @@ use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::artifacts::attachment_reference::AttachmentReferenceList;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::question::QuestionId;
+use sidekicks_contracts::question::{PickedLabels, QuestionId};
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::run::id::RunId;
@@ -360,6 +360,9 @@ pub struct QueueMessageBody {
     /// The question it answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers_question_id: Option<QuestionId>,
+    /// A queued answer's exact picks, checked against the recorded options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picked_labels: Option<PickedLabels>,
     /// The output-speed level its turn alone runs at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_speed_for_turn: Option<ProviderToken>,
@@ -383,6 +386,7 @@ impl QueueMessageBody {
             skills: None,
             skill_picks: None,
             answers_question_id: None,
+            picked_labels: None,
             output_speed_for_turn: None,
             workspace_id: None,
         }

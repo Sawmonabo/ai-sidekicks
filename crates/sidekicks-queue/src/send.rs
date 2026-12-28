@@ -511,6 +511,7 @@ impl QueueSends {
                 // it no second time.
                 let body = QueueMessageBody {
                     answers_question_id: None,
+                    picked_labels: None,
                     followup: message.body.followup.clone(),
                     ..replaced.clone()
                 };

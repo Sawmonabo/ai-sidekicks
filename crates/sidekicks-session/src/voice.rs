@@ -53,6 +53,7 @@ pub fn spoken_message(
             client_idempotency_key: None,
             run_id: None,
             answers_question_id: None,
+            picked_labels: None,
             answer_pages: None,
             plan_message: None,
             cloud_task: None,

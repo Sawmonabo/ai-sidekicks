@@ -29,7 +29,7 @@ interface QueuedQuestions {
   readonly isOpen: boolean;
   readonly setOpen: (open: boolean) => void;
   readonly select: (questionId: QuestionId) => void;
-  readonly send: (asked: QuestionAskedPayload, text: string) => void;
+  readonly send: (asked: QuestionAskedPayload, answer: QuestionAnswer) => void;
 }
 
 const Questions = createContext<QueuedQuestions | undefined>(undefined);
@@ -38,11 +38,13 @@ const Questions = createContext<QueuedQuestions | undefined>(undefined);
 export function answerRequest(
   asked: QuestionAskedPayload,
   request: AgentQueueItemCreateRequest,
+  answer?: QuestionAnswer,
 ): AgentQueueItemCreateRequest {
   const quote = quotedQuestion(asked.questions[0].text);
   return {
     ...request,
     answersQuestionId: asked.questionId,
+    ...(answer?.kind === "picked" ? { pickedLabels: answer.labels } : {}),
     content: request.content.startsWith(quote) ? request.content : quote + request.content,
   };
 }
@@ -75,12 +77,12 @@ export function QueuedQuestionsProvider(props: {
   const pending = props.questions.filter((asked) => !asked.isAgentWaiting);
   if (open && pending.length === 0) setOpen(false);
   const selected = pending.find((asked) => asked.questionId === target) ?? pending[0];
-  const send = (asked: QuestionAskedPayload, text: string): void => {
+  const send = (asked: QuestionAskedPayload, answer: QuestionAnswer): void => {
     const id = asked.questionId;
     if (!props.access.current() || locked || sessionStore === undefined || inFlight.current.has(id))
       return;
     const message = router.resolveAsTyped(
-      text,
+      quotedQuestion(asked.questions[0].text) + answerText(answer),
       { kind: "session", sessionId: sessionStore.sessionId },
       {},
     );
@@ -88,7 +90,7 @@ export function QueuedQuestionsProvider(props: {
       sessionStore.composerRequests.postLateRefusal(message.refusal);
       return;
     }
-    const request = answerRequest(asked, message.request);
+    const request = answerRequest(asked, message.request, answer);
     const key = request.clientIdempotencyKey;
     inFlight.current.add(id);
     sessionStore.sentMessages.press({ key, content: request.content, sentAt: instantOf(clock) });
@@ -161,7 +163,7 @@ export function QueuedAnswer(): React.JSX.Element | null {
         questions.setOpen(false);
         questions.pending.forEach((asked, index) => {
           const answer = answers[index];
-          if (answer !== undefined) questions.send(asked, answerText(answer));
+          if (answer !== undefined) questions.send(asked, answer);
         });
       }}
     />
@@ -171,10 +173,10 @@ export function QueuedAnswer(): React.JSX.Element | null {
 /** A transcript option sends immediately, without clearing a message being composed. */
 export function QuestionOptions({
   asked,
-  answer,
+  pickedLabels,
 }: {
   readonly asked: QuestionAskedPayload;
-  readonly answer: string | undefined;
+  readonly pickedLabels: readonly string[] | undefined;
 }): React.JSX.Element {
   const questions = useContext(Questions);
   const pending =
@@ -193,9 +195,8 @@ export function QuestionOptions({
           several={prompt.severalAnswers}
           rows={prompt.options.map((option) => ({
             ...option,
-            isPressed:
-              answer === option.label || answer?.split(", ").includes(option.label) === true,
-            press: () => questions?.send(asked, option.label),
+            isPressed: pickedLabels?.includes(option.label) === true,
+            press: () => questions?.send(asked, { kind: "picked", labels: [option.label] }),
           }))}
         />
       )}

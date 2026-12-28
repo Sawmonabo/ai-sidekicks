@@ -130,6 +130,7 @@ impl SessionCreation {
             skills: None,
             replaces_queue_item_id: None,
             answers_question_id: None,
+            picked_labels: None,
             output_speed_for_turn: None,
         })
     }

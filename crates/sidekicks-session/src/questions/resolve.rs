@@ -26,7 +26,7 @@ use sidekicks_contracts::question::{
     read_typed_flag, read_typed_number,
 };
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::UserMessageSentPayload;
+use sidekicks_contracts::run::queue::{AgentQueueItemCreateRequest, UserMessageSentPayload};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -38,13 +38,15 @@ use sidekicks_provider::driver::contract::params_and_results::{
 };
 use sidekicks_provider::port::question::{QuestionReply, ToolServerAnswerDelivery};
 use sidekicks_provider::run::state_entry::RunStateEntry;
-use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::connection::read_pool::{
+    DatabaseReadError, DatabaseReadPool, ReadLength,
+};
 use sidekicks_store::events::session::appender::SessionEventDraft;
 
 use crate::auto_title::message_first_words;
 use crate::driver_resolution::read_run_driver;
 use crate::questions::QuestionSettledState;
-use crate::questions::answer_text::AnswerMessage;
+use crate::questions::answer_text::{AnswerMessage, compose_answer_text};
 use crate::questions::close::canceled_reason;
 use crate::questions::orphaned_answers::insert_orphaned_reply_statement;
 use crate::questions::schema::QuestionState;
@@ -331,6 +333,7 @@ impl QuestionsService {
                 first_words: message_first_words(message.text.as_str(), &[]),
                 message: message.text.into(),
                 answer_pages: Some(message.pages),
+                picked_labels: None,
                 origin: None,
                 answers_question_id: Some(question_id),
                 plan_message: None,
@@ -436,6 +439,74 @@ impl From<QuestionError> for HandlerError {
             | QuestionError::Database(_)
             | QuestionError::Write(_)) => Self::Internal(Box::new(fault)),
         }
+    }
+}
+
+/// Check the queued answer against its original asynchronous prompt. Typed messages
+/// carry no selection, even when their words equal an option. Fail on an unreadable
+/// record, a question outside this session or choices the prompt did not offer.
+pub async fn check_queued_answer<Failure>(
+    pool: &DatabaseReadPool,
+    request: &AgentQueueItemCreateRequest,
+) -> Result<(), Failure>
+where
+    Failure: From<DatabaseReadError> + From<rusqlite::Error> + From<DomainError> + Send + 'static,
+{
+    let Some(question_id) = request.answers_question_id else {
+        return Ok(());
+    };
+    let session_id = request.session_id;
+    let asked = pool
+        .read(ReadLength::Short, move |reader| -> Result<_, Failure> {
+            Ok(read_asked(reader, session_id, &question_id)?)
+        })
+        .await?;
+    let Some(QuestionAskedPayload::Run(asked)) = asked else {
+        return Err(question_not_found(question_id).into());
+    };
+    let invalid = || {
+        answer_invalid(
+            question_id,
+            0,
+            QuestionAnswerInvalidReason::FieldValueInvalid,
+        )
+    };
+    let [prompt] = asked.questions.as_slice() else {
+        return Err(invalid().into());
+    };
+    if asked.is_agent_waiting || prompt.secret || prompt.path {
+        return Err(invalid().into());
+    }
+    let Some(labels) = &request.picked_labels else {
+        return Ok(());
+    };
+    let answer = QuestionAnswer::Picked {
+        labels: labels.clone(),
+        text: None,
+    };
+    if let Some(reason) = refused_answer(prompt, &answer) {
+        return Err(answer_invalid(question_id, 0, reason).into());
+    }
+    // Check the entire selected prefix. Commas inside labels carry no structure.
+    let quote = format!("> {}\n\n", prompt.text.as_str().replace('\n', "\n> "));
+    let picks = compose_answer_text(&[answer]);
+    match request
+        .content
+        .as_str()
+        .strip_prefix(&quote)
+        .and_then(|words| words.strip_prefix(&picks))
+    {
+        Some("") => Ok(()),
+        Some(suffix)
+            if prompt.several_answers
+                && prompt.required.is_none()
+                && suffix
+                    .strip_prefix(", ")
+                    .is_some_and(|text| !is_blank(text)) =>
+        {
+            Ok(())
+        }
+        _ => Err(invalid().into()),
     }
 }
 

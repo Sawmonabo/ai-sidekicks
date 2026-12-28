@@ -18,7 +18,6 @@ use self::summary::{
     LeadTurnRetry, QueueItemSummary, RunQueueStreamChange, RunQueueStreamFrame,
 };
 use crate::agent::definition::binding::ProviderToken;
-use crate::agent::provider_binding::SwitchId;
 use crate::agent::tree::ChildHandle;
 use crate::artifacts::attachment_reference::{AttachmentReferenceList, MessageAttachmentSummary};
 use crate::artifacts::id::ArtifactId;
@@ -30,11 +29,10 @@ use crate::method::KeyedRequest;
 use crate::plan::PlanId;
 use crate::provider::driver::compaction::CompactionNotApplied;
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
-use crate::question::QuestionId;
+use crate::question::{PickedLabels, QuestionId};
 use crate::release_manifest::Sha256Hex;
 use crate::repo::mount::WorkspaceId;
 use crate::run::id::RunId;
-use crate::session::controls::methods::{PermissionLevel, SessionMode};
 use crate::session::id::SessionId;
 use crate::trust_statement::DeviceId;
 use crate::typescript::{Definition, TypeScriptModule};
@@ -54,7 +52,7 @@ mod picks;
 pub mod refusals;
 pub mod summary;
 
-pub use picks::{QueuedAgentPick, QueuedSkillPick};
+pub use picks::{FirstSendDestination, QueuedAgentPick, QueuedSkillPick};
 
 branded_uuid_id! {
     /// Identifies one queued message.
@@ -212,46 +210,18 @@ pub struct SessionMention {
     pub text: MessageContent,
 }
 
-/// The destination a draft confirmed. An omitted control must still match its activation value.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct FirstSendDestination {
-    /// The lead binding event returned by session creation.
-    pub lead_sequence: SafeInt<0>,
-    /// Only the switch accepted for this draft's own edit may be pending.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "SwitchId")]
-    pub pending_switch_id: Option<SwitchId>,
-    /// The access the person explicitly selected.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "PermissionLevel")]
-    pub permission_level: Option<PermissionLevel>,
-    /// The mode the person explicitly selected.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "SessionMode")]
-    pub session_mode: Option<SessionMode>,
-}
-
 /// Sends one message to the lead, whether a turn is running or not (`agent.queueItem.create`). A
 /// message holds words or at least one file: its `content` is blank only beside a file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 #[garde(custom(|request: &Self, (): &()| {
+    if request.picked_labels.is_some() && request.answers_question_id.is_none() {
+        return Err(garde::Error::new("picked labels need a question"));
+    }
     check_words_or_a_file(&request.content, request.attachments.as_ref())
 }))]
+#[schemars(extend("dependentRequired" = { "pickedLabels": ["answersQuestionId"] }))]
 #[schemars(transform = add_words_or_a_file_rule)]
 pub struct AgentQueueItemCreateRequest {
     /// The session.
@@ -344,6 +314,14 @@ pub struct AgentQueueItemCreateRequest {
     )]
     #[schemars(with = "QuestionId")]
     pub answers_question_id: Option<QuestionId>,
+    /// Exact options picked for a queued answer. The message alone carries free text.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "PickedLabels")]
+    pub picked_labels: Option<PickedLabels>,
     /// The output-speed level this send's turn alone runs at, the agent's own level staying as it
     /// is: `Use standard` after a turn failed for want of flex capacity sends the standard level.
     #[serde(
@@ -548,6 +526,14 @@ pub struct UserMessageSentPayload {
     )]
     #[schemars(with = "QuestionId")]
     pub answers_question_id: Option<QuestionId>,
+    /// Exact options picked for a queued answer. The message alone carries free text.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "PickedLabels")]
+    pub picked_labels: Option<PickedLabels>,
     /// The prompts that belong with a held answer. Queued answers quote them in their words.
     #[serde(
         default,

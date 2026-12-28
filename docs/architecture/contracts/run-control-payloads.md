@@ -44,19 +44,16 @@ interface AgentQueueItemCreateRequest {
   // Codex lists there, and refuses the send otherwise (`skill.pathRefused`, `notListed`); no path a
   // client sent reaches a provider.
   skills?: { name: string; folderPath: string }[];
-  // An edit of a message still waiting, made in one call: the named item reads `superseded` and
-  // this one takes its place in the order, so the edited message keeps its position. Refused once
-  // the agent has taken the named message (`agent.queueItem.changeRefused`, `alreadyTaken`), when
-  // Claude Code does not give it back, which then reads not delivered (`notDelivered`), and when
-  // the queue holds no such item (`agent.queueItem.notFound`). The daemon does the replacing itself
-  // — on Claude Code a cancel and a resend inside this call, on Codex a replacement in its own
-  // hold, because a resend there would move the message to the end of the queue — and a client
-  // never sends a cancel and a resend for an edit.
+  // The daemon supersedes the named item in place. Claude Code cancels and resends
+  // in one call. Codex replaces the message on hold. Both preserve queue order.
+  // Missing items return agent.queueItem.notFound. A taken message or failed withdrawal
+  // returns agent.queueItem.changeRefused with alreadyTaken or notDelivered.
   replacesQueueItemId?: QueueItemId;
-  // The question this send answers: Codex's non-waiting question, answered by an ordinary message.
-  // The daemon copies it onto the `user.message.sent` row it writes, the mark that settles the
-  // question on every device. Absent on a send that answers no question.
+  // A queued answer names its asynchronous question. Admission settles it on every device.
   answersQuestionId?: QuestionId;
+  // The daemon checks the selected labels against that prompt and stores them in order on
+  // user.message.sent. Typed replies without picks and skipped questions omit this field.
+  pickedLabels?: [string, ...string[]];
   // A message sent to the provider's cloud is no send here: `cloud.task.start` writes its
   // `user.message.sent` row carrying `cloudTask` (`{taskId, providerAccountId, submission?}`), the one link
   // between the message and its task and the start's one record of the account the task runs

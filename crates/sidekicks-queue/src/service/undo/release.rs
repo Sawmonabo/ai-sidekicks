@@ -117,6 +117,7 @@ impl RunQueue {
                 skills: resend.skills.clone(),
                 replaces_queue_item_id: None,
                 answers_question_id: None,
+                picked_labels: None,
                 output_speed_for_turn: resend.output_speed_for_turn.clone(),
             };
             match self
