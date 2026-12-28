@@ -17,6 +17,7 @@ use sidekicks_contracts::plugin::PluginToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_ipc::redaction::sanitize_failure_chain;
+use sidekicks_platforms::PathRules;
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::{
@@ -196,7 +197,7 @@ impl ClaudeMcpRestrictions {
 pub(crate) struct ClaudeMcpLoad {
     /// No account for a probe of the person's own home.
     pub(crate) account: Option<ProviderAccountId>,
-    /// No root when the process loaded no project.
+    /// The folder where the process observed this load, absent for a home-only reading.
     pub(crate) root: Option<PlacedPath>,
     /// The settings of the very process that reported these names.
     pub(crate) restrictions: ClaudeMcpRestrictions,
@@ -210,17 +211,19 @@ pub(crate) struct ClaudeMcpLoad {
 }
 
 impl ClaudeMcpLoad {
-    /// Reads the effective scope from each row. Local entries passed on the command line are
+    /// Project and local declarations belong to the attached project even when the
+    /// process runs in a separate checkout. Local entries on the command line are
     /// reported as dynamic, so the caller supplies the names it sent from that file.
     pub(crate) fn read(
         rows: &[ClaudeMcpServerStatusRow],
-        root: Option<PlacedPath>,
+        project: Option<&PlacedPath>,
+        folder: Option<PlacedPath>,
         account: Option<ProviderAccountId>,
         local_names: &[String],
         restrictions: ClaudeMcpRestrictions,
     ) -> Self {
         let mut load = Self {
-            root,
+            root: folder,
             account,
             restrictions,
             ..Self::default()
@@ -236,7 +239,7 @@ impl ClaudeMcpLoad {
             if name.as_str() == DAEMON_TOOL_SERVER_NAME || row.is_sdk() {
                 continue;
             }
-            if let Some(binding) = load.binding(row, name.clone(), local_names) {
+            if let Some(binding) = load.binding(row, name.clone(), project, local_names) {
                 if let Some(source) = ManagedSource::of(row) {
                     source.record(&mut load.managed, name.clone(), row);
                 }
@@ -317,10 +320,10 @@ impl ClaudeMcpLoad {
         &self,
         row: &ClaudeMcpServerStatusRow,
         server_name: McpServerName,
+        root: Option<&PlacedPath>,
         local_names: &[String],
     ) -> Option<McpServerBindingRef> {
         let provider = DESCRIPTOR.provider_id();
-        let root = self.root.as_ref();
         let source = row.origin()?;
         Some(match source {
             _ if is_organization_row(row) => McpServerBindingRef::Managed {
@@ -394,17 +397,14 @@ impl Default for ClaudeMcpLoads {
 }
 
 impl ClaudeMcpLoads {
-    /// The latest effective load on this account in this distribution and project.
+    /// The latest effective load on this account in this distribution and folder.
     pub(super) fn at_root(
         &self,
         place: &WslPlace,
         root: &Path,
         account: &ProviderAccountId,
     ) -> Option<Arc<ClaudeMcpLoad>> {
-        let root = PlacedPath {
-            path: FilesystemPath::new(root.to_str()?.to_owned()).ok()?,
-            place: Some(place.clone()),
-        };
+        let root = report_folder(root, Some(place))?;
         lock(&self.reports)
             .peek(&(Some(root), Some(account.clone()), Some(place.clone())))
             .cloned()
@@ -435,6 +435,19 @@ impl ClaudeMcpLoads {
             .map(|(_, load)| Arc::clone(load))
             .collect()
     }
+}
+
+/// The exact directory given to the process. An incomplete path cannot identify a load.
+pub(crate) fn report_folder(folder: &Path, place: Option<&WslPlace>) -> Option<PlacedPath> {
+    let path = folder.to_str()?;
+    let rules = place.map_or(PathRules::NATIVE, |_| PathRules::Posix);
+    if !rules.names_complete_location(path) {
+        return None;
+    }
+    Some(PlacedPath {
+        path: FilesystemPath::new(path.to_owned()).ok()?,
+        place: place.cloned(),
+    })
 }
 
 /// Reads the person's home and attached folders in sequence, using the existing hook-free probe.
@@ -669,7 +682,8 @@ pub(super) async fn read_probe_load(
     })?;
     let load = ClaudeMcpLoad::read(
         &rows.0,
-        root,
+        root.as_ref(),
+        root.clone(),
         account,
         &[],
         ClaudeMcpRestrictions::default(),

@@ -25,7 +25,7 @@ use sidekicks_std::mutex_lock::lock;
 
 use super::{ClaudeMcpDeclarations, ClaudeMcpServerReadings};
 use crate::lifecycle::ClaudeDriver;
-use crate::mcp::loads::{ClaudeMcpLoad, ClaudeMcpRestrictions};
+use crate::mcp::loads::{ClaudeMcpLoad, ClaudeMcpRestrictions, report_folder};
 use crate::mcp::organization::{MANAGED_SETTINGS_SOURCE, read_claude_organization_servers};
 use crate::mcp::precedence::claude_reported_server_name;
 use crate::mcp::timeouts::{ClaudeMcpTimeouts, ClaudeTimeoutDeclarations};
@@ -76,9 +76,17 @@ impl LiveClaudeSession {
         readings: &ClaudeMcpServerReadings,
         restrictions: &ClaudeMcpRestrictions,
     ) -> ClaudeMcpLoad {
+        let project = sink.project_root();
+        let legs = &self.spawn_bound_legs;
+        let place = legs.guest.as_ref().map(|guest| &guest.place);
+        let folder = project
+            .as_ref()
+            .filter(|project| project.place.as_ref() == place)
+            .and_then(|_| report_folder(&legs.working_directory, place));
         let mut load = ClaudeMcpLoad::read(
             rows,
-            sink.project_root(),
+            project.as_ref(),
+            folder,
             Some(self.admitted_provider_account_id()),
             &readings.local_server_names,
             restrictions.clone(),
