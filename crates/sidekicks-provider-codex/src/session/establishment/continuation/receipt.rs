@@ -333,58 +333,47 @@ impl AnswerReceipt {
         struct Turn {
             items: Vec<UserMessage>,
         }
+        let key = self.key.to_string();
         let echoed = reply
             .as_deref()
             .ok()
             .and_then(|reply| read_codex_object::<Started>(reply.get()))
-            .is_some_and(|reply| {
-                reply
-                    .turn
-                    .items
-                    .iter()
-                    .any(|item| item.confirms(&self.key.to_string()))
-            });
+            .is_some_and(|reply| reply.turn.items.iter().any(|item| item.confirms(&key)));
         let outcome = CodexTurnStartOutcome::of_request(reply, TURN_START_METHOD);
-        if let CodexTurnStartOutcome::Started { turn_id } = &outcome
-            && lock(&self.owner.pending).as_ref().is_some_and(|pending| {
-                pending.key == self.key.to_string() && pending.excluded.contains(turn_id)
-            })
-        {
-            return (
-                CodexTurnStartOutcome::Unclear(unconfirmed(TURN_START_METHOD)),
-                false,
-            );
-        }
-        let turn = match &outcome {
-            CodexTurnStartOutcome::NotStarted(_) => return (outcome, false),
-            CodexTurnStartOutcome::Started { turn_id } if echoed => {
-                self.owner
-                    .taken(thread, turn_id.clone(), &self.key.to_string());
-                if self
-                    .echo
-                    .try_recv()
-                    .is_ok_and(|accepted| accepted == *turn_id)
-                {
-                    return (outcome, true);
-                }
-                return (
-                    CodexTurnStartOutcome::Unclear(unconfirmed(TURN_START_METHOD)),
-                    false,
-                );
-            }
+        match &outcome {
+            CodexTurnStartOutcome::NotStarted(_) => (outcome, false),
             CodexTurnStartOutcome::Started { turn_id } => {
+                // Pre-input compaction can wait for a login that needs this
+                // start to settle and its binding to publish. Route the turn
+                // now and leave its exact input with the original listener.
                 if let Some(pending) = lock(&self.owner.pending).as_mut()
-                    && pending.key == self.key.to_string()
+                    && pending.key == key
                 {
+                    if pending.excluded.contains(turn_id) {
+                        return (
+                            CodexTurnStartOutcome::Unclear(unconfirmed(TURN_START_METHOD)),
+                            false,
+                        );
+                    }
                     pending.turn = Some(turn_id.clone());
                 }
-                Some(turn_id.as_str())
+                if echoed {
+                    self.owner.taken(thread, turn_id.clone(), &key);
+                }
+                match self.echo.try_recv() {
+                    Ok(id) if id == *turn_id => (outcome, true),
+                    Err(_) if !echoed => (outcome, false),
+                    _ => (
+                        CodexTurnStartOutcome::Unclear(unconfirmed(TURN_START_METHOD)),
+                        false,
+                    ),
+                }
             }
-            CodexTurnStartOutcome::Unclear(_) => None,
-        };
-        match self.confirm(connection, thread, turn).await {
-            Some(turn_id) => (CodexTurnStartOutcome::Started { turn_id }, true),
-            None => (outcome, false),
+            CodexTurnStartOutcome::Unclear(_) => match self.confirm(connection, thread, None).await
+            {
+                Some(turn_id) => (CodexTurnStartOutcome::Started { turn_id }, true),
+                None => (outcome, false),
+            },
         }
     }
 

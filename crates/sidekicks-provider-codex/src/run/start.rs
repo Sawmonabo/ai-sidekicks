@@ -1,13 +1,8 @@
-//! Starting a Codex turn for a run: the person's words, picked skills and staged files, the turn's
-//! model, speed, mode, reviewer and output schema, or Codex's own review of a set of changes, and
-//! the route that lets the run's steers, interrupts and terminal find the turn. The session's task
-//! checks and records the start and reads Codex's answer; the request goes between, off the task,
-//! one turn start per session at a time. Codex runs a turn the daemon stopped until its end
-//! arrives and folds a turn sent onto a busy conversation into the running one, so no turn starts
-//! before every stopped turn and the person's compaction ended, and every wait and the request of
-//! one start share the start's own deadline. A conversation that owes a fork onto a changed config
-//! forks before the turn, once its turns settle. New starts wait for a pending login. A cold
-//! resume can finish its own answer delivery under the payer it already reserved.
+//! Start one Codex turn or review at a time per session. The session task admits and
+//! routes the turn while the caller sends the request off the task. Codex folds new
+//! input into a busy turn, so wait for stopped turns, compaction and config forks.
+//! New starts also wait for a pending login. A cold resume can finish its answer
+//! start under the reserved payer and confirm the input after publishing the binding.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -51,6 +46,7 @@ use crate::run::start::record::{
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::session::calls::{call_codex_session, wait_for_codex_turns};
 use crate::session::errors::CodexError;
+use crate::session::establishment::answer_steer::HeldAnswer;
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 use crate::session::peer_delivery::CodexPeerGuard;
@@ -152,25 +148,32 @@ pub(crate) struct CodexRunStart {
     withdrawals_by_run: Mutex<HashMap<RunId, CancellationToken>>,
 }
 
-// Keep polling the same request and reply after cancellation. Only the writer knows
-// whether the request was already queued when its caller left.
+// The resume deadline can withdraw an unsent fallback. Once queued, its original
+// start must settle without turning an expired receipt wait into a run stop.
 struct PendingStart<'a> {
     tasks: &'a TaskTracker,
     withdrawn: CancellationToken,
+    fallback: Option<Arc<HeldAnswer>>,
     settlement: Option<BoxFuture<'static, Result<(), CodexError>>>,
 }
 
 impl Drop for PendingStart<'_> {
     fn drop(&mut self) {
         if let Some(settlement) = self.settlement.take() {
-            self.withdrawn.cancel();
+            if !self
+                .fallback
+                .as_deref()
+                .is_some_and(HeldAnswer::fallback_submitted)
+            {
+                self.withdrawn.cancel();
+            }
             self.tasks.spawn(async move {
                 if let Err(error) = settlement.await
                     && !matches!(error, CodexError::TurnWithdrawn { .. })
                 {
                     tracing::warn!(
                         error = &error as &(dyn std::error::Error + 'static),
-                        "could not finish a withdrawn Codex turn start"
+                        "could not finish a pending Codex turn start"
                     );
                 }
             });
@@ -428,15 +431,17 @@ impl CodexRunStart {
         let run_id = begin.run_id;
         let withdrawn = begin.withdrawn.clone();
         let is_opening = opening.is_some();
+        let message = match &begin.turn {
+            CodexTurnKind::Message(turn) => Some(turn),
+            CodexTurnKind::Review { .. } => None,
+        };
         // Publish the route with this start so a previous failure cannot retire its replacement.
         let previous = {
             let mut starts = lock(&self.withdrawals_by_run);
             if let Some(binding) = opening {
                 let routes = &self.dependencies.run_routes;
                 routes.bind_run_delivery(run_id, binding);
-                if let CodexTurnKind::Message(turn) = &begin.turn
-                    && let Some(schema) = &turn.output_schema
-                {
+                if let Some(schema) = message.and_then(|turn| turn.output_schema.as_ref()) {
                     routes.keep_output_schema(run_id, schema.clone());
                 }
             }
@@ -449,6 +454,9 @@ impl CodexRunStart {
         let mut pending = PendingStart {
             tasks: &self.dependencies.tasks,
             withdrawn,
+            fallback: message
+                .and_then(|turn| turn.held_target.as_ref())
+                .map(|target| Arc::clone(&target.answer)),
             settlement: Some(Box::pin(async move {
                 owner
                     .start_held(&inbound, begin, &deadline, is_opening)
@@ -757,11 +765,8 @@ impl CodexRunStart {
         })
     }
 
-    // Takes the turn's start on the session's task once nothing holds it back: a turn the daemon
-    // is stopping and the person's compaction are waited out, and a config fork the conversation
-    // owes runs once the session is idle, each within `deadline`, and an account switch held on
-    // the service lands with no bound, since it waits only for the turns running there; the start
-    // is taken again after each.
+    // Recheck admission after a pending stop, compaction, config fork or login.
+    // A login can take longer than the start deadline. Withdrawal still cuts it short.
     async fn begin_turn(
         &self,
         _hold: &KeyHold<'_, SessionId>,

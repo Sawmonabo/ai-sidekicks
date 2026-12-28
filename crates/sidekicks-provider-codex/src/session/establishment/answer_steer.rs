@@ -60,9 +60,8 @@ pub(crate) struct CodexAnswerSteer {
 }
 
 impl CodexEstablishedSession {
-    /// A cold resume must finish any answer delivery before the queue can publish
-    /// its binding. Let that answer borrow the reservation without extending it
-    /// through the lifetime of a registered steer.
+    /// A cold resume hands off its answer before the queue publishes the binding.
+    /// Borrow that reservation for submission without extending it to a late echo.
     pub(super) fn hold_for_publication(
         &mut self,
         admission: &BindingAdmission,
@@ -156,6 +155,16 @@ impl HeldAnswer {
     /// Cancellation after a possible fallback start is not a refusal.
     pub(crate) fn mark_fallback_sent(&self) {
         self.fallback_sent.store(true, Ordering::Release);
+    }
+
+    /// Only after the failed steer has relinquished this hand can the
+    /// transport's queued state refer to the fallback, even before its reply.
+    pub(crate) fn fallback_submitted(&self) -> bool {
+        self.fallback_sent.load(Ordering::Acquire)
+            || self
+                .admission
+                .as_ref()
+                .is_some_and(ContinueAdmission::is_queued)
     }
 
     /// An exact provider echo resolves the hand even if later settlement fails.
@@ -369,8 +378,8 @@ impl CodexAnswerSteers {
         else {
             return;
         };
-        // Stay inside the owning resume claim. Cancellation must not leave
-        // a detached task able to deliver to a later registration.
+        // Only this resume can submit the answer. A fallback already on the
+        // wire can finish settling after this deadline on its original route.
         let run_id = steer.run_id;
         let answer = Arc::clone(&steer.target.answer);
         let deadline = inbound.answer_echo.remaining();
@@ -446,7 +455,7 @@ impl CodexAnswerSteers {
                         _ if steer.target.answer.confirmed() => {
                             return Some(ContinueReceipt::Delivered(steer.run_id));
                         }
-                        _ if steer.target.answer.fallback_sent.load(Ordering::Acquire) => {
+                        _ if steer.target.answer.fallback_submitted() => {
                             return Some(ContinueReceipt::Unconfirmed(steer.run_id));
                         }
                         Ok(()) | Err(CodexError::Unanswered { .. }) => {
