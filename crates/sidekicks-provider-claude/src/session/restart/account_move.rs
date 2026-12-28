@@ -30,7 +30,7 @@ use super::{
 use crate::delivery::stream::{ClaudeFirstRequest, ClaudeSessionStream};
 use crate::session::establishment::resume::ClaudeResumedConversation;
 use crate::session::slots::ClaudeSlotClose;
-use crate::session::state::LiveClaudeSession;
+use crate::session::state::{ClaudeSlotSettled, LiveClaudeSession};
 
 // One session's moves onto another account: whether its relaunch onto one runs, and the move the
 // next relaunch makes.
@@ -222,17 +222,18 @@ impl ClaudeSessionAccountMoves {
 }
 
 impl ClaudeSessionRestarts {
-    /// Arm only the exact launch the move or maintenance restart prepared.
+    /// Arm only the exact launch the move or maintenance restart prepared. Return its
+    /// settlement signal so a peer cannot start a turn before this launch is recorded.
     pub(crate) fn watch_account_move(
         &self,
         stream: &Arc<ClaudeSessionStream>,
         binding_id: &RuntimeBindingId,
-    ) {
+    ) -> Option<ClaudeSlotSettled> {
         let mut table = lock(&self.table);
         if let Some(ClaudeRestartStage::Relaunching {
             watch,
             stream: starting,
-            ..
+            settled,
         }) = table.restarting.get_mut(&stream.session_id())
             && watch.as_ref().is_none_or(|next| {
                 &next.launch == binding_id && stream.account().is_launched_on(&next.account)
@@ -243,7 +244,9 @@ impl ClaudeSessionRestarts {
             if let Some(next) = watch.take() {
                 stream.watch_first_request(next);
             }
+            return Some(Arc::clone(settled));
         }
+        None
     }
 
     // A stream registered for this session may already belong to its successor.

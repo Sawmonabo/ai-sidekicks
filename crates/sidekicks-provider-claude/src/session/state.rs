@@ -341,6 +341,9 @@ pub(crate) struct LiveClaudeSession {
     /// The socket the process listens on, the path the daemon chose and passed it at its start;
     /// `None` where none could be made.
     pub(crate) messaging_socket: Option<ProcessSocket>,
+    /// A relaunch can publish this process before recording its binding and account.
+    /// The relaunch mark signals its end on every exit, including cancellation.
+    pub(crate) inbox_ready: Option<ClaudeSlotSettled>,
     /// The last reading of each MCP server the process reported, and whether its leg ended.
     pub(crate) mcp_server_readings: Mutex<ClaudeMcpServerReadings>,
     /// Set once a turn Claude Code started by itself was interrupted for want of a run, until that

@@ -181,11 +181,11 @@ impl ClaudeSessionEstablishment {
             ToolCallArgumentStore::new(&sources.data_folder, session_id),
             ClaudeFileToolWrites::start(Arc::clone(&sources.ports.file_tool_writes)),
         ));
-        if let Some(binding_id) = &resumed_binding_id {
+        let inbox_ready = resumed_binding_id.as_ref().and_then(|binding_id| {
             self.task_services
                 .restarts
-                .watch_account_move(&stream, binding_id);
-        }
+                .watch_account_move(&stream, binding_id)
+        });
         // Reserve before any frame is read. Cancellation at any await before
         // installation drops exactly this reservation, even without an error return.
         let hold = if let Some(turn) = &continued_turn {
@@ -433,6 +433,7 @@ impl ClaudeSessionEstablishment {
             process_exit: OnceLock::new(),
             task_ended: SetOnce::new(),
             messaging_socket,
+            inbox_ready,
             mcp_server_readings: Mutex::new(
                 crate::session::mcp_server_readings::ClaudeMcpServerReadings::new(
                     started.local_server_names.clone(),

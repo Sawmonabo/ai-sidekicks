@@ -1,7 +1,7 @@
 //! Each session's inbox, which the driver listens on for the session's whole life under one name,
 //! and the daemon's own, which Claude Code's answers come back to. A connection to a session whose
-//! process is up is passed to that process at once; to one asleep or stopping, its first complete
-//! line is held, the session woken for it, and only then is anything passed on, so a wake that
+//! process is up connects at once. New input waits for that process's relaunch to settle.
+//! A sleeping or stopping session wakes for the first complete line, so a wake that
 //! fails closes the connection having written nothing. A line the daemon's own inbox receives that
 //! answers no forwarded frame is read as a receipt: an idle notice a terminal session's reply wait
 //! awaits settles that wait, and every other receipt's readings are published to the session
@@ -401,6 +401,12 @@ impl ClaudeSessionInboxes {
             loop {
                 if line.is_empty() && read_inbox_line(&mut from_sender, &mut line).await? == 0 {
                     break;
+                }
+                // Hosted and direct peers can both start a turn. Wait only on this
+                // process's own relaunch, with the whole frame read and no locks held.
+                // Process replies and control messages keep flowing independently.
+                if let Some(ready) = &live.inbox_ready {
+                    ready.wait().await;
                 }
                 // A connected sender can write again long after the receiver
                 // was selected or woken. Verify the same live process before

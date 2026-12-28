@@ -268,6 +268,7 @@ pub(crate) fn scripted_live_session(
         process_exit: OnceLock::new(),
         task_ended: SetOnce::new(),
         messaging_socket: None,
+        inbox_ready: None,
         mcp_server_readings: Mutex::new(
             crate::session::mcp_server_readings::ClaudeMcpServerReadings::new(
                 Vec::new(),
