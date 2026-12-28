@@ -27,6 +27,7 @@ use sidekicks_platforms::WallClock;
 use sidekicks_provider::account::home_lock::AccountHomeLock;
 use sidekicks_provider::account::observer::test_ports::{NoLiveTurns, UnreadUsage};
 use sidekicks_provider::account::observer::{ProviderAccountObserver, ProviderAccountObserverDeps};
+use sidekicks_provider::account::registry::removal::RemovalChoice;
 use sidekicks_provider::account::registry::{
     AccountAdmission, HealthObservation, HealthObserver, ProviderAccountRegistry,
 };
@@ -474,20 +475,22 @@ async fn a_session_left_off_the_current_account_moves_onto_it(#[case] mark_left:
                 .expect("the removed account's row goes");
             let made_current = matches!(mark_left, MarkLeft::ByRemoval).then(|| current.clone());
             assert_eq!(marked.new_current, made_current);
-            let choice = fixture
-                .accounts
-                .publication()
+            let mut publication = fixture.accounts.publication().await;
+            let follow = fixture
+                .switch
+                .select_removal(
+                    &marked.provider,
+                    RemovalChoice::Follow {
+                        choice: publication.choose(&marked.provider),
+                        successor: marked.new_current,
+                    },
+                )
+                .expect("the removal owns the follow");
+            drop(publication);
+            tokio::time::timeout(Duration::from_secs(10), follow.start(actor()))
                 .await
-                .choose(&marked.provider);
-            tokio::time::timeout(
-                Duration::from_secs(10),
-                fixture
-                    .switch
-                    .follow_current_account(marked.provider, actor(), choice),
-            )
-            .await
-            .expect("the moves land and the first request settles")
-            .expect("the move's task ends");
+                .expect("the moves land and the first request settles")
+                .expect("the move's task ends");
         }
     }
 

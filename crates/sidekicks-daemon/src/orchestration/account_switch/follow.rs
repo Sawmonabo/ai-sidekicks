@@ -10,7 +10,7 @@
 //! on disk. A session's start waits on the switch's own hold of the account it starts on, as a
 //! switch's move does, so none starts while a sign-in or a reset holds it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::{Arc, Weak};
 
@@ -28,6 +28,7 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::account::readiness::derive_account_readiness;
 use sidekicks_provider::account::registry::publication::{AccountUpdate, DefaultChoice};
+use sidekicks_provider::account::registry::removal::RemovalChoice;
 use sidekicks_provider::account::sign_in::InFlightGuard;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::contract::account::MoveTarget;
@@ -116,81 +117,127 @@ impl Drop for AskedFollow<'_> {
 // replace an earlier move still in a driver, whose heading matters on a switch back.
 pub(super) struct WaitingHome {
     choice: Weak<DefaultChoice>,
-    targets: HashSet<MoveTarget>,
+    // Keep each payer so a removal returning to it releases that target at once.
+    targets: HashMap<MoveTarget, ProviderAccountId>,
     settled: watch::Sender<()>,
 }
 
-impl AccountSwitch {
-    pub(super) fn select_home(
-        &self,
-        provider: &ProviderId,
-        choice: &Arc<DefaultChoice>,
-        waiting: Option<&SwitchPlan>,
-    ) {
-        let mut held = lock(&self.held_moves);
-        // A new explicit choice supersedes the previous one even if the new
-        // account is still signing in, or the choice moves nobody.
-        held.frozen.retain(|(_, id), _| id != provider);
-        held.waiting_home.remove(provider);
-        if let Some(plan) = waiting {
-            // A transfer can hand a conversation back before sign-in finishes.
-            // Keep its start waiting until the switch can reread ownership.
-            let targets = plan
-                .followers
-                .iter()
-                .map(|candidate| candidate.conversation.target)
-                .collect();
-            held.waiting_home.insert(
-                provider.clone(),
-                WaitingHome {
-                    choice: Arc::downgrade(choice),
-                    targets,
-                    settled: watch::channel(()).0,
-                },
-            );
+impl WaitingHome {
+    fn new(choice: &Arc<DefaultChoice>, targets: HashMap<MoveTarget, ProviderAccountId>) -> Self {
+        Self {
+            choice: Arc::downgrade(choice),
+            targets,
+            settled: watch::channel(()).0,
         }
     }
+}
 
-    pub(super) fn finish_home_wait(&self, provider: &ProviderId, intent: &MoveIntent) {
+/// Keeps the removal's choice through cleanup and the move, including when
+/// cleanup fails. Cancellation or an unreadable current account releases its wait.
+pub(crate) struct RemovalFollow {
+    switch: Arc<AccountSwitch>,
+    provider: ProviderId,
+    choice: Arc<DefaultChoice>,
+}
+
+impl RemovalFollow {
+    /// Follow the removal's mark after cleanup. A later choice supersedes it.
+    pub(crate) fn start(self, actor: DeviceId) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            let first = self
+                .switch
+                .follow_current(
+                    self.provider.clone(),
+                    actor,
+                    MoveIntent::Removal(Arc::downgrade(&self.choice)),
+                )
+                .await;
+            drop(self);
+            first.await;
+        })
+    }
+}
+
+impl Drop for RemovalFollow {
+    fn drop(&mut self) {
+        self.switch
+            .finish_home_wait(&self.provider, &Arc::downgrade(&self.choice));
+    }
+}
+
+impl AccountSwitch {
+    // Publish every explicit choice under the same hold as its mark.
+    pub(super) fn select_home(&self, choice: &Arc<DefaultChoice>, plan: &SwitchPlan) {
+        let targets = plan
+            .followers
+            .iter()
+            .map(|follower| (follower.conversation.target, follower.account.clone()))
+            .collect();
+        let mut held = lock(&self.held_moves);
+        held.frozen.retain(|(_, id), _| id != &plan.provider);
+        held.waiting_home
+            .insert(plan.provider.clone(), WaitingHome::new(choice, targets));
+    }
+
+    /// Transfer only already deferred conversations to the successor at publication.
+    /// A thaw during cleanup or sign-in must observe the new wait before it can start.
+    pub(crate) fn select_removal(
+        self: &Arc<Self>,
+        provider: &ProviderId,
+        change: RemovalChoice,
+    ) -> Option<RemovalFollow> {
+        let (choice, successor) = match change {
+            RemovalChoice::Unchanged => return None,
+            RemovalChoice::Cleared => {
+                let mut held = lock(&self.held_moves);
+                held.waiting_home.remove(provider);
+                held.frozen.retain(|(_, id), _| id != provider);
+                return None;
+            }
+            RemovalChoice::Follow { choice, successor } => (choice, successor),
+        };
+        let mut held = lock(&self.held_moves);
+        let mut targets = held
+            .waiting_home
+            .remove(provider)
+            .map(|prior| prior.targets)
+            .unwrap_or_default();
+        for (_, groups) in held.frozen.extract_if(|(_, id), _| id == provider) {
+            for group in groups {
+                targets.extend(group.targets);
+            }
+        }
+        if let Some(to) = successor {
+            // Only a settled payer can rule out a move. The follow will read
+            // the binding again if a driver still owns an earlier handoff.
+            targets.retain(|target, payer| {
+                *payer != to
+                    || held
+                        .targets
+                        .get(target)
+                        .is_some_and(|pending| pending.provider == *provider)
+            });
+        }
+        if !targets.is_empty() {
+            held.waiting_home
+                .insert(provider.clone(), WaitingHome::new(&choice, targets));
+        }
+        Some(RemovalFollow {
+            switch: Arc::clone(self),
+            provider: provider.clone(),
+            choice,
+        })
+    }
+
+    pub(super) fn finish_home_wait(&self, provider: &ProviderId, choice: &Weak<DefaultChoice>) {
         let mut held = lock(&self.held_moves);
         if held
             .waiting_home
             .get(provider)
-            .is_some_and(|home| home.choice.ptr_eq(intent.choice()))
+            .is_some_and(|home| home.choice.ptr_eq(choice))
         {
             held.waiting_home.remove(provider);
         }
-    }
-
-    /// Moves each of `provider`'s leads that follows its current account and stands on another
-    /// onto it, for `actor`, on a task of its own: once no sign-in or reset holds the current
-    /// account, under the provider's lock, and only while it still holds the mark, whether or not
-    /// it can run. Nothing moves where the provider has no current account. Answers the task,
-    /// which ends once every move has landed and each moved lead's first request has settled.
-    pub(crate) fn follow_current_account(
-        self: &Arc<Self>,
-        provider: ProviderId,
-        actor: DeviceId,
-        choice: Arc<DefaultChoice>,
-    ) -> JoinHandle<()> {
-        let switch = Arc::clone(self);
-        tokio::spawn(async move {
-            {
-                let publication = switch.deps.accounts.publication().await;
-                if publication.is_latest(&provider, &Arc::downgrade(&choice)) {
-                    switch.select_home(&provider, &choice, None);
-                }
-            }
-            let first = switch
-                .follow_current(
-                    provider,
-                    actor,
-                    MoveIntent::Removal(Arc::downgrade(&choice)),
-                )
-                .await;
-            drop(choice);
-            first.await;
-        })
     }
 
     /// Follow the account whose login was established only while that choice is current.
@@ -423,7 +470,7 @@ impl SessionAccountStarts for SwitchAccountStarts {
         let switch = self.switch.upgrade()?;
         let held = lock(&switch.held_moves);
         if let Some(home) = held.waiting_home.get(provider)
-            && home.targets.contains(&target)
+            && home.targets.contains_key(&target)
         {
             return Some(home.settled.subscribe());
         }

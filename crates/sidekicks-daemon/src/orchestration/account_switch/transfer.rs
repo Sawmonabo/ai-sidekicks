@@ -1,7 +1,7 @@
 //! A transfer or an uncommitted hand-over can freeze a conversation while other sessions move.
 //! Only a switch that skipped actual conversations can retry them on release.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::error::Error;
 use std::sync::Arc;
 
@@ -23,14 +23,14 @@ use super::{AccountSwitch, MoveSource, SwitchPlan};
 // remain alive after settlement to observe the first request.
 pub(super) struct FrozenTargets {
     pending: Arc<DeferredMove>,
-    targets: HashSet<MoveTarget>,
+    pub(super) targets: HashMap<MoveTarget, ProviderAccountId>,
     settled: watch::Sender<()>,
 }
 
 impl FrozenTargets {
     pub(super) fn pending_move(&self, target: MoveTarget) -> Option<watch::Receiver<()>> {
         self.targets
-            .contains(&target)
+            .contains_key(&target)
             .then(|| self.settled.subscribe())
     }
 }
@@ -79,7 +79,7 @@ impl AccountSwitch {
                         && prior.intent.choice().ptr_eq(intent.choice())
                         && prior.to == plan.to
                         && prior.arrival == follower.arrival
-                        && group.targets.contains(&target)
+                        && group.targets.contains_key(&target)
                 })
             });
             // If the automatic read raced a thaw, resume the original request
@@ -96,7 +96,7 @@ impl AccountSwitch {
                 .iter_mut()
                 .find(|group| group.pending.intent.owns_choice() == intent.owns_choice())
             {
-                group.targets.insert(target);
+                group.targets.insert(target, follower.account.clone());
             } else {
                 let pending = Arc::new(DeferredMove {
                     to: plan.to.clone(),
@@ -112,7 +112,7 @@ impl AccountSwitch {
                 );
                 groups.push(FrozenTargets {
                     pending,
-                    targets: HashSet::from([target]),
+                    targets: HashMap::from([(target, follower.account.clone())]),
                     settled: watch::channel(()).0,
                 });
             }
@@ -215,7 +215,8 @@ impl AccountSwitch {
             .await
             .unwrap_or_default();
         followers.retain(|candidate| {
-            candidate.arrival == pending.arrival && targets.contains(&candidate.conversation.target)
+            candidate.arrival == pending.arrival
+                && targets.contains_key(&candidate.conversation.target)
         });
         if followers
             .iter()

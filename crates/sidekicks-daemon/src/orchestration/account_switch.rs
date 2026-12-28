@@ -350,6 +350,7 @@ impl AccountSwitch {
                     mut publication,
                 }) => {
                     let choice = publication.choose(&provider);
+                    switch.select_home(&choice, &plan);
                     // Publish before answering or releasing the lock. Losing the caller
                     // cannot suppress either half of the change.
                     if let Some(left) = &mark.left {
@@ -381,7 +382,6 @@ impl AccountSwitch {
                         .map(|follower| follower.conversation.target.session_id)
                         .collect::<Vec<_>>();
                     moving.dedup();
-                    switch.select_home(&provider, &choice, Some(&plan));
                     let _unheard = answer.send(Ok((mark, moving)));
                     let intent = MoveIntent::Manual(Arc::downgrade(&choice));
                     let first_requests = if let Some(in_flight_guard) = guard {
@@ -601,7 +601,7 @@ impl AccountSwitch {
         let in_flight_guard = match self.wait_for_account(&to).await {
             Ok(guard) => guard,
             Err(error) => {
-                self.finish_home_wait(&provider, &intent);
+                self.finish_home_wait(&provider, intent.choice());
                 tracing::warn!(
                     %error,
                     "the account is unavailable, so its sessions stay where they are"
@@ -614,7 +614,7 @@ impl AccountSwitch {
             .read_current_followers(provider.clone(), to.clone(), &intent, None)
             .await
         else {
-            self.finish_home_wait(&provider, &intent);
+            self.finish_home_wait(&provider, intent.choice());
             drop(hold);
             self.let_go_in_flight(Some(in_flight_guard));
             return futures::future::ready(()).boxed();
@@ -731,7 +731,7 @@ impl AccountSwitch {
         // Keep the prior signal until named moves own their targets. A new
         // turn on an already open process may observe the handoff at any time.
         let release_wait = || match &source {
-            MoveSource::Batch(intent) => self.finish_home_wait(&plan.provider, intent),
+            MoveSource::Batch(intent) => self.finish_home_wait(&plan.provider, intent.choice()),
             MoveSource::Thaw { session, pending } => {
                 self.finish_deferred(&(*session, plan.provider.clone()), pending);
             }

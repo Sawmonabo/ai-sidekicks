@@ -121,6 +121,7 @@ pub(super) fn register_provider_account_registration(
                             &sources.providers,
                             &sources.home_lock,
                             |provider, successor, choice| {
+                                follow = sources.account_switch.select_removal(provider, choice);
                                 sources.publisher.publish_removal(
                                     method,
                                     &device,
@@ -130,16 +131,11 @@ pub(super) fn register_provider_account_registration(
                                     sources.publisher.publish_change(method, &device, account);
                                 }
                                 sources.observer.forget(&request.account_id);
-                                follow = choice.map(|choice| (provider.clone(), choice));
                             },
                         )
                         .await;
-                    if let Some((provider, choice)) = follow {
-                        drop(
-                            sources
-                                .account_switch
-                                .follow_current_account(provider, device, choice),
-                        );
+                    if let Some(follow) = follow {
+                        drop(follow.start(device));
                     }
                     removal?;
                     Ok::<_, HandlerError>(ProviderAccountDeleteResponse {

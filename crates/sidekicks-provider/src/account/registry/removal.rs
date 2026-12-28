@@ -128,6 +128,21 @@ pub struct MarkedRemoval {
     pub new_current: Option<ProviderAccountId>,
 }
 
+/// How the removal changed ownership of the current account's pending moves.
+pub enum RemovalChoice {
+    /// A switch already owns the unchanged default.
+    Unchanged,
+    /// The old choice ended without a known successor.
+    Cleared,
+    /// The removal owns the follow until its moves settle.
+    Follow {
+        /// The claim published with the mark.
+        choice: Arc<DefaultChoice>,
+        /// The new default, or none when an existing default stayed current.
+        successor: Option<ProviderAccountId>,
+    },
+}
+
 /// The registry row whose retained home was verified and published. The
 /// account stays marked in the registry until provider withdrawal succeeds.
 pub struct VerifiedRemoval<'a> {
@@ -223,7 +238,7 @@ impl ProviderAccountRegistry {
         token_custody: &ProviderTokenCustody,
         drivers: &ProviderRegistry,
         home_lock: &AccountHomeLock,
-        publish: impl FnOnce(&ProviderId, Option<&RegisteredAccount>, Option<Arc<DefaultChoice>>),
+        publish: impl FnOnce(&ProviderId, Option<&RegisteredAccount>, RemovalChoice),
     ) -> Result<MarkedRemoval, ProviderAccountRemovalError> {
         let account_id = in_flight.account_id();
         let _home = home_lock.hold(account_id.clone()).await;
@@ -259,10 +274,13 @@ impl ProviderAccountRegistry {
                 Err(ProviderAccountRegistryError::StepWaiting) => continue,
                 // Only decoding the returned ids can fail after this write committed.
                 Err(error @ ProviderAccountRegistryError::Query(_)) => {
-                    if was_current {
+                    let choice = if was_current {
                         drop(publication.choose(&account.provider));
-                    }
-                    publish(&account.provider, None, None);
+                        RemovalChoice::Cleared
+                    } else {
+                        RemovalChoice::Unchanged
+                    };
+                    publish(&account.provider, None, choice);
                     publication.resync();
                     return Err(error.into());
                 }
@@ -272,11 +290,20 @@ impl ProviderAccountRegistry {
                 // Even the last removal supersedes older waiting moves. No successor means
                 // no move, even if another account joins while cleanup runs.
                 let choice = publication.choose(&marked.provider);
-                marked.new_current.as_ref().map(|_| choice)
+                match &marked.new_current {
+                    Some(id) => RemovalChoice::Follow {
+                        choice,
+                        successor: Some(id.clone()),
+                    },
+                    None => RemovalChoice::Cleared,
+                }
             } else if publication.automatic(&marked.provider).is_some() {
-                Some(publication.choose(&marked.provider))
+                RemovalChoice::Follow {
+                    choice: publication.choose(&marked.provider),
+                    successor: None,
+                }
             } else {
-                None
+                RemovalChoice::Unchanged
             };
             let successor = match &marked.new_current {
                 Some(id) => self.read(id.clone()).await.map(Some),
