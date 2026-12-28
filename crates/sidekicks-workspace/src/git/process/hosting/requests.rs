@@ -3,16 +3,18 @@
 
 use serde::Deserialize;
 use sidekicks_contracts::git::hosting::{
-    ChangeRequestMergeability, ChangeRequestReviewDecision, ChangeRequestState,
-    ChangeRequestSummary, GitHostKind, LabelCandidate, ReviewerCandidate,
+    ChangeRequestState, ChangeRequestSummary, GitHostKind, LabelCandidate, ReviewerCandidate,
 };
 use sidekicks_contracts::git::local::ChangeRequestFormValues;
-use sidekicks_contracts::git::shared::{ChangeRequestNumber, GitRefName, HostingAddress};
+use sidekicks_contracts::git::shared::{
+    ChangeRequestNumber, GitRefName, HostHandle, HostingAddress,
+};
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::wire::text::NonEmptyText;
 
 use super::{
-    GitHosting, HostingError, Output, account_status, github, invoke, request_order, run, tool_name,
+    GitHosting, HostingError, Output, account_status, github, gitlab, invoke, request_order, run,
+    tool_name,
 };
 use crate::git::diff::DiffError;
 use crate::git::diff::branch::merge_base;
@@ -37,14 +39,15 @@ struct MergeRequest {
     target_project_id: u64,
     web_url: HostingAddress,
     state: String,
-    draft: bool,
-    detailed_merge_status: Option<String>,
+    #[serde(flatten)]
+    status: gitlab::Status,
 }
 
 /// Conditional list validator, scoped to one subscriber group's remote and branch.
 #[derive(Default)]
 pub struct SummaryCache {
     endpoint: String,
+    viewer: Option<HostHandle>,
     tag: Option<String>,
 }
 
@@ -113,7 +116,8 @@ impl GitHosting<'_> {
             self.project_path(&format!("{suffix}?{}", query.finish()))
         };
         let endpoint = format!("{host}/{path}");
-        let tag = if cache.endpoint == endpoint {
+        let viewer = self.viewer().await?;
+        let tag = if cache.endpoint == endpoint && cache.viewer.as_ref() == Some(&viewer) {
             cache.tag.as_deref()
         } else {
             self.require_account().await?;
@@ -140,13 +144,14 @@ impl GitHosting<'_> {
                 let requests = rows
                     .into_iter()
                     .filter(|row| row.source_project_id == Some(row.target_project_id))
-                    .map(MergeRequest::summary)
+                    .map(|row| row.status.summary(row.iid, row.web_url, &row.state))
                     .collect::<Result<_, _>>()?;
                 (requests, tag)
             }
         };
         summaries.sort_by_key(|row| request_order(row.state, row.number));
         cache.endpoint = endpoint;
+        cache.viewer = Some(viewer);
         // Mergeability settles asynchronously and need not change a list validator.
         cache.tag = if summaries
             .iter()
@@ -205,7 +210,8 @@ impl GitHosting<'_> {
         base: &GitRefName,
         head: &GitObjectId,
     ) -> Result<FileStream, DiffError> {
-        let tracking = format!("refs/remotes/{}/{}", self.remote, base.as_str());
+        let remote = self.remote.as_ref().ok_or(DiffError::Incomplete)?;
+        let tracking = format!("refs/remotes/{remote}/{}", base.as_str());
         let local = format!("refs/heads/{}", base.as_str());
         let refs = read_ref_heads(
             self.git,
@@ -331,33 +337,8 @@ impl GitHosting<'_> {
                 .await?
             }
         };
-        Ok(serde_json::from_slice(&bytes)?)
-    }
-}
-
-impl MergeRequest {
-    fn summary(self) -> Result<ChangeRequestSummary, HostingError> {
-        let status = self.detailed_merge_status.as_deref();
-        Ok(ChangeRequestSummary {
-            number: self.iid,
-            url: Some(self.web_url),
-            state: match self.state.as_str() {
-                "opened" => ChangeRequestState::Open,
-                "merged" => ChangeRequestState::Merged,
-                "closed" | "locked" => ChangeRequestState::Closed,
-                _ => return Err(HostingError::Refused),
-            },
-            is_draft: self.draft,
-            mergeable: match status {
-                Some("mergeable") => Some(ChangeRequestMergeability::Mergeable),
-                Some("conflict") => Some(ChangeRequestMergeability::Conflicting),
-                _ => None,
-            },
-            review_decision: match status {
-                Some("requested_changes") => Some(ChangeRequestReviewDecision::ChangesRequested),
-                Some("not_approved") => Some(ChangeRequestReviewDecision::ReviewRequired),
-                _ => None,
-            },
-        })
+        let created: Created = serde_json::from_slice(&bytes)?;
+        self.verify_url(created.number, &created.url)?;
+        Ok(created)
     }
 }

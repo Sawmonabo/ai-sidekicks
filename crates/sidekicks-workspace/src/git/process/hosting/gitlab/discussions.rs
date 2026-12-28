@@ -54,17 +54,24 @@ struct Reply {
 }
 
 /// Reads all discussions at the current head. A malformed anchor or comment fails the read.
-pub(super) async fn threads(
+pub(super) async fn read_all(
     host: &GitHosting<'_>,
     path: &str,
     refs: Option<&DiffRefs>,
-) -> Result<Vec<ReviewThread>, HostingError> {
+) -> Result<(Vec<ReviewThread>, Vec<ReviewThreadComment>), HostingError> {
     let discussions: Vec<Discussion> = host.api_pages(&format!("{path}/discussions")).await?;
-    discussions
-        .into_iter()
-        .filter(|discussion| !discussion.individual_note)
-        .filter_map(|discussion| discussion.into_thread(refs).transpose())
-        .collect()
+    let mut threads = Vec::new();
+    let mut comments = Vec::new();
+    for discussion in discussions {
+        if discussion.individual_note {
+            for note in discussion.notes.into_iter().filter(|note| !note.system) {
+                comments.push(note.into_comment()?);
+            }
+        } else if let Some(thread) = discussion.into_thread(refs)? {
+            threads.push(thread);
+        }
+    }
+    Ok((threads, comments))
 }
 
 /// The host does not return a summary id. An older or ambiguous match cannot confirm the send.

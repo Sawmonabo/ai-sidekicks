@@ -3,11 +3,12 @@
 
 use std::collections::HashSet;
 
+use semver::Version;
 use serde::Deserialize;
 use sidekicks_contracts::git::hosting::{
-    ChangeRequestCheck, ChangeRequestCheckStatus, ChangeRequestDetail, ChangeRequestReview,
-    ChangeRequestReviewDecision, GitCheckLogReadRequest, GitCheckLogReadResponse, ReviewContext,
-    ReviewerVerdict,
+    ChangeRequestCheck, ChangeRequestCheckStatus, ChangeRequestDetail, ChangeRequestMergeability,
+    ChangeRequestReview, ChangeRequestReviewDecision, ChangeRequestState, ChangeRequestSummary,
+    GitCheckLogReadRequest, GitCheckLogReadResponse, ReviewContext, ReviewerVerdict,
 };
 use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostHandle, HostingAddress};
 use sidekicks_contracts::repo::git_reads::GitObjectId;
@@ -16,10 +17,12 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use super::{DiffRefs, GitHosting, HostingError};
 
 mod discussions;
+mod merge;
 mod position;
 mod review;
 
 pub(super) use discussions::{reply, resolve};
+pub(super) use merge::apply;
 pub(super) use review::{reconcile, submit};
 
 const HEAD_CHANGED: &str = "The merge request moved on. Reload the diff.";
@@ -30,9 +33,20 @@ struct User {
     username: NonEmptyText,
 }
 
+#[derive(Deserialize)]
+pub(super) struct Status {
+    draft: bool,
+    detailed_merge_status: Option<String>,
+    has_conflicts: Option<bool>,
+}
+
 /// Merge request metadata shared by the diff and the review.
 #[derive(Deserialize)]
 pub(super) struct MergeRequest {
+    #[serde(flatten)]
+    status: Status,
+    iid: ChangeRequestNumber,
+    target_project_id: u64,
     id: u64,
     state: String,
     /// The branch carrying the change.
@@ -87,10 +101,35 @@ pub(super) async fn read(
     host: &GitHosting<'_>,
     number: ChangeRequestNumber,
 ) -> Result<MergeRequest, HostingError> {
-    host.api("GET", &request_path(host, number), None).await
+    let request: MergeRequest = host.api("GET", &request_path(host, number), None).await?;
+    if request.iid != number {
+        return Err(HostingError::Refused);
+    }
+    host.verify_url(number, &request.web_url)?;
+    Ok(request)
 }
 
-/// Reads every request on the branch, failing the read if any host facts are unavailable.
+/// Returns the signed-in account's stable numeric ID.
+pub(super) async fn viewer(host: &GitHosting<'_>) -> Result<HostHandle, HostingError> {
+    let user: User = host.api("GET", "user", None).await?;
+    Ok(handle(user.id))
+}
+
+async fn version(host: &GitHosting<'_>) -> Result<Version, HostingError> {
+    #[derive(Deserialize)]
+    struct Server {
+        version: String,
+    }
+    let server: Server = host.api("GET", "version", None).await?;
+    let release = server
+        .version
+        .strip_suffix("-ee")
+        .or_else(|| server.version.strip_suffix("-ce"))
+        .unwrap_or(&server.version);
+    Version::parse(release).map_err(|error| HostingError::Host(error.to_string()))
+}
+
+/// Reads branch matches through the same request reader as explicit links.
 pub(super) async fn details(
     host: &GitHosting<'_>,
     branch: &str,
@@ -102,38 +141,102 @@ pub(super) async fn details(
     let viewer: User = host.api("GET", "user", None).await?;
     let mut requests = Vec::with_capacity(summaries.len());
     for summary in summaries {
-        let path = request_path(host, summary.number);
-        let request = read(host, summary.number).await?;
-        let approvals_path = format!("{path}/approvals");
-        let (reviewers, approvals, threads, jobs) = tokio::try_join!(
-            reviewers(host, &path),
-            host.api::<Approvals>("GET", &approvals_path, None),
-            discussions::threads(host, &path, request.diff_refs.as_ref()),
-            jobs(host, request.head_pipeline.as_ref()),
-        )?;
-        let mut detail = ChangeRequestDetail {
-            review_context: request.context(viewer.id),
-            number: summary.number,
-            url: request.web_url,
-            state: summary.state,
-            is_draft: summary.is_draft,
-            mergeable: summary.mergeable,
-            review_decision: summary.review_decision,
-            viewer_is_author: viewer.id == request.author.id,
-            title: request.title,
-            head_branch: request.source_branch,
-            author: request.author.username,
-            description: request.description.and_then(NonEmptyText::new),
-            reviews: Vec::new(),
-            requested_reviewers: Vec::new(),
-            threads,
-            checks: jobs.into_iter().map(Job::into_check).collect(),
-            head_commit_id: request.sha,
-        };
-        approvals.apply(&mut detail, reviewers);
-        requests.push(detail);
+        let current = read_detail(host, summary.number, &viewer).await?;
+        if current.head_branch.as_str() == branch {
+            requests.push(current);
+        }
     }
     Ok(requests)
+}
+
+/// Reads one request without assuming its head belongs to the checked-out project.
+pub(super) async fn detail(
+    host: &GitHosting<'_>,
+    number: ChangeRequestNumber,
+) -> Result<ChangeRequestDetail, HostingError> {
+    let viewer: User = host.api("GET", "user", None).await?;
+    read_detail(host, number, &viewer).await
+}
+
+async fn read_detail(
+    host: &GitHosting<'_>,
+    number: ChangeRequestNumber,
+    viewer: &User,
+) -> Result<ChangeRequestDetail, HostingError> {
+    let path = request_path(host, number);
+    let request = read(host, number).await?;
+    let approvals_path = format!("{path}/approvals");
+    let (reviewers, approvals, (threads, comments), jobs, source) = tokio::try_join!(
+        reviewers(host, &path),
+        host.api::<Approvals>("GET", &approvals_path, None),
+        discussions::read_all(host, &path, request.diff_refs.as_ref()),
+        jobs(host, request.head_pipeline.as_ref()),
+        merge::options(host, &request, viewer),
+    )?;
+    let (head_repository, merge) = source;
+    let summary = request
+        .status
+        .summary(number, request.web_url.clone(), &request.state)?;
+    let mut detail = ChangeRequestDetail {
+        review_context: request.context(viewer.id),
+        number,
+        url: request.web_url,
+        state: summary.state,
+        is_draft: summary.is_draft,
+        mergeable: summary.mergeable,
+        review_decision: summary.review_decision,
+        viewer_is_author: viewer.id == request.author.id,
+        viewer_login: viewer.username.clone(),
+        comments,
+        merge,
+        title: request.title,
+        head_repository,
+        head_branch: request.source_branch,
+        author: request.author.username,
+        description: request.description.and_then(NonEmptyText::new),
+        reviews: Vec::new(),
+        requested_reviewers: Vec::new(),
+        threads,
+        checks: jobs.into_iter().map(Job::into_check).collect(),
+        head_commit_id: request.sha,
+    };
+    approvals.apply(&mut detail, reviewers);
+    Ok(detail)
+}
+
+impl Status {
+    pub(super) fn summary(
+        &self,
+        number: ChangeRequestNumber,
+        url: HostingAddress,
+        state: &str,
+    ) -> Result<ChangeRequestSummary, HostingError> {
+        let status = self.detailed_merge_status.as_deref();
+        Ok(ChangeRequestSummary {
+            number,
+            url: Some(url),
+            state: match state {
+                "opened" => ChangeRequestState::Open,
+                "merged" => ChangeRequestState::Merged,
+                "closed" | "locked" => ChangeRequestState::Closed,
+                _ => return Err(HostingError::Refused),
+            },
+            is_draft: self.draft,
+            mergeable: match status {
+                _ if self.has_conflicts == Some(true) => {
+                    Some(ChangeRequestMergeability::Conflicting)
+                }
+                Some("mergeable") => Some(ChangeRequestMergeability::Mergeable),
+                Some("conflict") => Some(ChangeRequestMergeability::Conflicting),
+                _ => None,
+            },
+            review_decision: match status {
+                Some("requested_changes") => Some(ChangeRequestReviewDecision::ChangesRequested),
+                Some("not_approved") => Some(ChangeRequestReviewDecision::ReviewRequired),
+                _ => None,
+            },
+        })
+    }
 }
 
 /// Reads only a job on the current head pipeline. A stale or unrelated job cannot supply a log.

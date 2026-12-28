@@ -7,15 +7,16 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::git::hosting::{
-    ChangeRequestDetail, ChangeRequestState, GitCheckLogReadRequest, GitCheckLogReadResponse,
-    GitHostKind, GitReviewSubmitRequest, GitReviewSubmitResponse, GitReviewThreadReplyRequest,
-    GitReviewThreadReplyResponse, GitReviewThreadResolveRequest, GitReviewThreadResolveResponse,
-    ResolvedThreadState,
+    ChangeRequestDetail, ChangeRequestIdentity, ChangeRequestState, GitCheckLogReadRequest,
+    GitCheckLogReadResponse, GitHostKind, GitReviewSubmitRequest, GitReviewSubmitResponse,
+    GitReviewThreadReplyRequest, GitReviewThreadReplyResponse, GitReviewThreadResolveRequest,
+    GitReviewThreadResolveResponse, ResolvedThreadState,
 };
-use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostingAddress};
+use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostHandle, HostingAddress};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::review_note::ReviewNote;
+use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::redaction::{scrub_credentials, strip_url_queries};
 use sidekicks_platforms::find_executables;
 use sidekicks_platforms::wsl::{Operation, WslStream};
@@ -33,6 +34,7 @@ mod api;
 mod github;
 mod gitlab;
 mod log;
+mod merge;
 mod publication;
 mod requests;
 
@@ -362,6 +364,26 @@ pub(crate) fn preferred_remote(remotes: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+async fn remote_names(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+) -> Result<String, HostingError> {
+    let read = GitCall::read(background_read(root, &["remote"]));
+    Ok(String::from_utf8_lossy(&git.run(place, read).await?.stdout).into_owned())
+}
+
+async fn remote_repository(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    remote: &str,
+) -> Result<String, HostingError> {
+    let read = GitCall::read(background_read(root, &["remote", "get-url", "--", remote]));
+    let output = git.run(place, read).await?;
+    Ok(repository_key_of(&String::from_utf8_lossy(&output.stdout))?)
+}
+
 /// The installed signed-in command for one repository.
 pub struct GitHosting<'repo> {
     git: &'repo GitRunner,
@@ -369,7 +391,7 @@ pub struct GitHosting<'repo> {
     place: Option<&'repo Place>,
     kind: GitHostKind,
     repository: String,
-    remote: String,
+    remote: Option<String>,
 }
 
 impl<'repo> GitHosting<'repo> {
@@ -380,13 +402,38 @@ impl<'repo> GitHosting<'repo> {
         root: &'repo Path,
         pool: &DatabaseReadPool,
     ) -> Result<Self, HostingError> {
-        let read = GitCall::read(background_read(root, &["remote"]));
-        let remotes = git.run(place, read).await?;
-        let remote = preferred_remote(&String::from_utf8_lossy(&remotes.stdout))
-            .ok_or(HostingError::NotAvailable)?;
-        let read = GitCall::read(background_read(root, &["remote", "get-url", "--", &remote]));
-        let output = git.run(place, read).await?;
-        let repository = repository_key_of(&String::from_utf8_lossy(&output.stdout))?;
+        let remotes = remote_names(git, place, root).await?;
+        let remote = preferred_remote(&remotes).ok_or(HostingError::NotAvailable)?;
+        let repository = remote_repository(git, place, root, &remote).await?;
+        Self::for_repository(git, place, root, pool, repository, Some(remote)).await
+    }
+
+    /// Opens a specific repository independently of the checkout's branch and preferred remote.
+    /// Rejects malformed identities, unregistered hosts and changes of hosting service.
+    pub async fn for_request(
+        git: &'repo GitRunner,
+        place: Option<&'repo Place>,
+        root: &'repo Path,
+        pool: &DatabaseReadPool,
+        request: &ChangeRequestIdentity,
+    ) -> Result<Self, HostingError> {
+        let repository = request.repository().ok_or(HostingError::Refused)?;
+        let host =
+            Self::for_repository(git, place, root, pool, repository.to_owned(), None).await?;
+        if host.kind != request.host_kind {
+            return Err(HostingError::Refused);
+        }
+        Ok(host)
+    }
+
+    async fn for_repository(
+        git: &'repo GitRunner,
+        place: Option<&'repo Place>,
+        root: &'repo Path,
+        pool: &DatabaseReadPool,
+        repository: String,
+        remote: Option<String>,
+    ) -> Result<Self, HostingError> {
         let (host, path) = repository
             .split_once('/')
             .ok_or(HostingError::NotAvailable)?;
@@ -420,6 +467,87 @@ impl<'repo> GitHosting<'repo> {
         })
     }
 
+    /// Binds a repository-local number to its host. A malformed remote cannot supply an identity.
+    pub fn identity(
+        &self,
+        number: ChangeRequestNumber,
+    ) -> Result<ChangeRequestIdentity, HostingError> {
+        ChangeRequestIdentity::in_repository(self.kind, &self.repository, number)
+            .ok_or(HostingError::Refused)
+    }
+
+    /// Refuses implicit selection when the number could refer to another remote.
+    pub(crate) async fn unambiguous_request(
+        &self,
+        number: ChangeRequestNumber,
+    ) -> Result<ChangeRequestIdentity, HostingError> {
+        for name in remote_names(self.git, self.place, self.root).await?.lines() {
+            let repository = remote_repository(self.git, self.place, self.root, name).await?;
+            if !repository.eq_ignore_ascii_case(&self.repository) {
+                return Err(HostingError::Host(
+                    "Multiple repositories · Paste the full request URL".into(),
+                ));
+            }
+        }
+        self.identity(number)
+    }
+
+    async fn comparison_remote(&self) -> Result<String, HostingError> {
+        for name in remote_names(self.git, self.place, self.root).await?.lines() {
+            let repository = remote_repository(self.git, self.place, self.root, name).await?;
+            if repository.eq_ignore_ascii_case(&self.repository) {
+                return Ok(name.to_owned());
+            }
+        }
+        Err(HostingError::Host(
+            "Open the request's repository to load its files".into(),
+        ))
+    }
+
+    /// The authenticated account for this host in this execution environment.
+    pub async fn viewer(&self) -> Result<HostHandle, HostingError> {
+        match self.kind {
+            GitHostKind::Github => github::viewer(self).await,
+            GitHostKind::Gitlab => gitlab::viewer(self).await,
+        }
+    }
+
+    fn verify_url(
+        &self,
+        number: ChangeRequestNumber,
+        url: &HostingAddress,
+    ) -> Result<(), HostingError> {
+        if ChangeRequestIdentity::from_url(url) != Some(self.identity(number)?) {
+            return Err(HostingError::Host(
+                "The request's repository changed · Check its URL".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn head_repository(&self, project: &str) -> Option<NonEmptyText> {
+        let repository = format!("{}/{project}", self.address().0);
+        ChangeRequestIdentity::canonical_repository(self.kind, &repository)
+            .and_then(NonEmptyText::new)
+    }
+
+    /// Reads one request, including a closed request or one from a fork, on any branch.
+    /// A redirect to another repository cannot silently reassign a link.
+    pub async fn detail(
+        &self,
+        number: ChangeRequestNumber,
+    ) -> Result<ChangeRequestDetail, HostingError> {
+        match self.kind {
+            GitHostKind::Github => github::detail(self, number).await,
+            GitHostKind::Gitlab => gitlab::detail(self, number).await,
+        }
+    }
+
+    /// The host and project path used to scope account-specific reads.
+    pub fn repository(&self) -> &str {
+        &self.repository
+    }
+
     /// The remote's hosting vocabulary.
     pub fn kind(&self) -> GitHostKind {
         self.kind
@@ -437,13 +565,18 @@ impl<'repo> GitHosting<'repo> {
         number: ChangeRequestNumber,
         url: &HostingAddress,
     ) -> Result<(), HostingError> {
+        self.verify_url(number, url)?;
+        let expected = self.identity(number)?;
         let branch = self.branch().await?.ok_or(HostingError::NotAvailable)?;
-        if self
-            .summaries(&branch)
-            .await?
-            .iter()
-            .any(|row| row.number == number && row.url.as_ref() == Some(url))
-        {
+        if self.summaries(&branch).await?.iter().any(|row| {
+            row.number == number
+                && row
+                    .url
+                    .as_ref()
+                    .and_then(ChangeRequestIdentity::from_url)
+                    .as_ref()
+                    == Some(&expected)
+        }) {
             Ok(())
         } else {
             Err(HostingError::Host(
@@ -602,17 +735,11 @@ impl<'repo> GitHosting<'repo> {
                 }
             }
         };
-        let mut fetch = vec![
-            "fetch",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--no-recurse-submodules",
-            "--no-auto-maintenance",
-            "--refmap=",
-            "--",
-            &self.remote,
-        ];
-        let initial = fetch.len();
+        self.verify_url(
+            number,
+            pair.request_url.as_ref().ok_or(HostingError::Refused)?,
+        )?;
+        let mut missing = Vec::new();
         for commit in [&pair.base.commit, &pair.head.commit] {
             let probe = GitCall::read(background_read(
                 self.root,
@@ -620,11 +747,23 @@ impl<'repo> GitHosting<'repo> {
             ));
             match self.git.run(self.place, probe).await {
                 Ok(_) => (),
-                Err(error) if error.exit_code().is_some() => fetch.push(commit.as_str()),
+                Err(error) if error.exit_code().is_some() => missing.push(commit.as_str()),
                 Err(error) => return Err(error.into()),
             }
         }
-        if fetch.len() > initial {
+        if !missing.is_empty() {
+            let remote = self.comparison_remote().await?;
+            let mut fetch = vec![
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--no-recurse-submodules",
+                "--no-auto-maintenance",
+                "--refmap=",
+                "--",
+                remote.as_str(),
+            ];
+            fetch.extend(missing);
             self.git
                 .run(
                     self.place,

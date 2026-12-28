@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::OptionalExtension as _;
+use sidekicks_contracts::git::hosting::ChangeRequestIdentity;
 use sidekicks_contracts::git::local::{
     GitBranchContextReadResponse, PendingGitOperation, PendingGitOperationKind,
 };
-use sidekicks_contracts::git::shared::GitRefName;
+use sidekicks_contracts::git::shared::{ChangeRequestNumber, GitRefName};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
@@ -106,6 +107,31 @@ impl Checkout {
     /// Opens the configured tool on this session's side of the platform boundary.
     pub async fn hosting(&self) -> Result<GitHosting<'_>, HostingError> {
         GitHosting::open(&self.git, self.place.as_ref(), &self.root, &self.pool).await
+    }
+
+    /// Opens an explicitly selected request in this checkout's execution environment.
+    /// Its host must be public or registered here, even for an imported link.
+    pub async fn request_host(
+        &self,
+        request: &ChangeRequestIdentity,
+    ) -> Result<GitHosting<'_>, HostingError> {
+        GitHosting::for_request(
+            &self.git,
+            self.place.as_ref(),
+            &self.root,
+            &self.pool,
+            request,
+        )
+        .await
+    }
+
+    /// Resolves a bare number only if all configured remotes identify the same repository.
+    pub async fn request_number(
+        &self,
+        number: ChangeRequestNumber,
+    ) -> Result<ChangeRequestIdentity, HostingError> {
+        let host = self.hosting().await?;
+        host.unambiguous_request(number).await
     }
 
     /// Reads the ship strip, including the editable text offered for a request.

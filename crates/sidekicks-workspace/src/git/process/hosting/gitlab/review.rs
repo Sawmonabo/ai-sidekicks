@@ -21,11 +21,6 @@ use super::{
 };
 
 #[derive(Deserialize)]
-struct Server {
-    version: String,
-}
-
-#[derive(Deserialize)]
 struct Draft {
     id: u64,
     author_id: u64,
@@ -257,14 +252,7 @@ async fn decide(
 
 async fn supports_draft_selection(host: &GitHosting<'_>) -> Result<bool, HostingError> {
     // Before GitLab 19.7 bulk_publish silently ignores ids, including an empty selection.
-    let server: Server = host.api("GET", "version", None).await?;
-    let release = server
-        .version
-        .strip_suffix("-ee")
-        .or_else(|| server.version.strip_suffix("-ce"))
-        .unwrap_or(&server.version);
-    let version = Version::parse(release).map_err(|error| HostingError::Host(error.to_string()))?;
-    Ok(version >= Version::new(19, 7, 0))
+    Ok(super::version(host).await? >= Version::new(19, 7, 0))
 }
 
 async fn current(

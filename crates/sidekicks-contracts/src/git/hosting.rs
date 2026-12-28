@@ -22,6 +22,12 @@ use crate::wire::list::BoundedVec;
 use crate::wire::literal;
 use crate::wire::text::{BoundedText, FreeFormText, NonEmptyText};
 
+mod identity;
+mod merge;
+
+pub use identity::ChangeRequestIdentity;
+pub use merge::{MergeAction, MergeMethod, MergeOptions};
+
 ts_constants! {
     /// The longest host name DNS allows.
     pub const GIT_HOST_NAME_MAX_LEN: usize = 253;
@@ -285,7 +291,7 @@ change_request! {
     }
 }
 
-/// `git.changeRequest.subscribe`: the session's branch and the depth to read at.
+/// Read the current branch or one explicitly selected request at the given depth.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -294,6 +300,15 @@ pub struct GitChangeRequestSubscribeRequest {
     pub session_id: SessionId,
     /// The depth.
     pub depth: ChangeRequestReadDepth,
+    /// The selected request. Omit for current-branch discovery.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ChangeRequestIdentity")]
+    #[garde(dive)]
+    pub request: Option<ChangeRequestIdentity>,
 }
 
 /// One comment in a review thread; the first is the note that opened it.
@@ -392,12 +407,27 @@ change_request! {
         pub review_context: ReviewContext,
         /// The title on the hosting service.
         pub title: NonEmptyText,
+        /// The host and path of the source repository, absent for an unavailable fork.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "NonEmptyText")]
+        pub head_repository: Option<NonEmptyText>,
         /// The source branch, paired with the target in the review context.
         pub head_branch: NonEmptyText,
         /// The author on the hosting service.
         pub author: NonEmptyText,
         /// Whether the person wrote it.
         pub viewer_is_author: bool,
+        /// The account reading this request, for distinguishing its own comments.
+        pub viewer_login: NonEmptyText,
+        /// Standalone discussion comments and review summaries.
+        #[garde(dive)]
+        pub comments: Vec<ReviewThreadComment>,
+        /// What this account can do at the reviewed head.
+        pub merge: MergeOptions,
         /// Its description.
         #[serde(
             default,
@@ -814,6 +844,10 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           reading a failing check's log.",
     definitions: &[
         Definition::read::<GitHostKind>(),
+        Definition::read::<ChangeRequestIdentity>(),
+        Definition::read::<MergeMethod>(),
+        Definition::read::<MergeOptions>(),
+        Definition::read::<MergeAction>(),
         Definition::read::<ChangeRequestState>(),
         Definition::read::<ChangeRequestMergeability>(),
         Definition::read::<ChangeRequestReviewDecision>(),
