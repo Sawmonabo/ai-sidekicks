@@ -391,7 +391,7 @@ impl Armed {
             {
                 Some(*watch.deadline.borrow())
             }
-            _ => None,
+            Source::Direct | Source::Schedule(_) | Source::Files(_) | Source::Events(_) => None,
         }
     }
 

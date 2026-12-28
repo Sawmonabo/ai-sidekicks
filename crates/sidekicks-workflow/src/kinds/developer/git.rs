@@ -75,7 +75,7 @@ impl NodeExecutor for Git {
                     .into_iter()
                     .chain(write_args.iter().copied()),
             )
-            .map_err(|_| failed("A Git argument cannot contain a null byte."))?;
+            .map_err(|_nul| failed("A Git argument cannot contain a null byte."))?;
             let arguments = in_folder(&folder, &write_args);
             context
                 .approve(StepAction::Command {

@@ -4,6 +4,7 @@ use std::error::Error;
 
 use sidekicks_contracts::workflow::run::events::WorkflowNodeRun;
 use sidekicks_store::events::log_service::SessionAppendRefusal;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::SessionEventLinkage;
 use sidekicks_store::events::session::ownership;
 
@@ -55,7 +56,7 @@ impl WorkflowRunStarter {
                     .receipt
                     .as_ref()
                     .and_then(|receipt| receipt.cancellation.clone());
-                if cancel.as_ref().is_some_and(|caller| caller.is_canceled()) {
+                if cancel.as_ref().is_some_and(AppendCancellation::is_canceled) {
                     return Err(WorkflowRunStartError::Canceled);
                 }
                 cancel
@@ -82,9 +83,16 @@ impl WorkflowRunStarter {
         } else {
             None
         };
-        let outcome = self
-            .prepare_and_write(start, checked, retried, node_run, workflow_run_id, cancel)
-            .await;
+        // Keep the transaction and its cleanup off every caller's future.
+        let outcome = Box::pin(self.prepare_and_write(
+            start,
+            checked,
+            retried,
+            node_run,
+            workflow_run_id,
+            cancel,
+        ))
+        .await;
         if !matches!(outcome, Ok(WorkflowStartOutcome::Started(_)))
             && let Some(retire) = retire
             && let Err(error) = retire.await

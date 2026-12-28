@@ -27,7 +27,7 @@ fn key(position: u64) -> String {
     format!("start:{position:020}")
 }
 
-fn position(key: String) -> Result<u64, std::num::ParseIntError> {
+fn position(key: &str) -> Result<u64, std::num::ParseIntError> {
     key.trim_start_matches("start:").parse()
 }
 
@@ -196,8 +196,8 @@ impl Armed {
                             definition.id,
                             &definition.node.id,
                             WorkflowScheduleChange::Fired,
-                            fire.at.clone(),
-                            definition.next.clone(),
+                            &fire.at,
+                            definition.next.as_ref(),
                         );
                     } else if webhook {
                         changes.webhook(Some(definition.id));
@@ -247,7 +247,7 @@ impl TriggerServices {
                             Ok(WaitingFire {
                                 id: text_column(row, 0, |id| WorkflowDefinitionId::new(&id))?,
                                 queued: text_column(row, 1, |text| serde_json::from_str(&text))?,
-                                next: optional_text_column(row, 2, position)?,
+                                next: optional_text_column(row, 2, |key| position(&key))?,
                             })
                         })
                         .optional()?,
@@ -272,8 +272,8 @@ impl WorkflowEngine {
                 Ok::<_, PortError>(statement.query_row([], |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
-                        optional_text_column(row, 1, position)?,
-                        optional_text_column(row, 2, position)?,
+                        optional_text_column(row, 1, |key| position(&key))?,
+                        optional_text_column(row, 2, |key| position(&key))?,
                     ))
                 })?)
             })

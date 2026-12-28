@@ -260,7 +260,7 @@ impl WorkflowDefinitionStore {
         let result = self
             .writer
             .write_and_read(statements, None, move |reader, results| {
-                checked_definition(reader, definition_id, None, "items")?;
+                checked_definition(&reader, definition_id, None, "items")?;
                 Ok(results[1].row_count != 0)
             })
             .await;
@@ -304,7 +304,7 @@ impl WorkflowDefinitionStore {
         match self
             .writer
             .write_and_read(vec![statement], None, move |reader, _| {
-                checked_definition(reader, definition_id, None, field)
+                checked_definition(&reader, definition_id, None, field)
             })
             .await
         {

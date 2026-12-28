@@ -148,7 +148,11 @@ impl StepFailure {
                 .expect("the tool warning is non-empty");
                 Self::OutcomeUnknown(error)
             }
-            other => other,
+            Self::Failed(_)
+            | Self::OutcomeUnknown(_)
+            | Self::Process { .. }
+            | Self::EndsRun(_)
+            | Self::Declined { .. } => self,
         }
     }
 }

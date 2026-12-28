@@ -129,12 +129,12 @@ impl CodePackages {
 }
 
 async fn cache_bytes(root: StoredTree) -> io::Result<u64> {
-    run_on_blocking_thread(move || allocated_bytes(root))
+    run_on_blocking_thread(move || allocated_bytes(&root))
         .await
         .map_err(io::Error::from)
 }
 
-fn allocated_bytes(root: StoredTree) -> io::Result<u64> {
+fn allocated_bytes(root: &StoredTree) -> io::Result<u64> {
     if !root.is_present() {
         return Ok(0);
     }

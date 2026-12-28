@@ -859,32 +859,25 @@ pub(super) async fn cancel_now(
 async fn offer_to_waves(
     live: &mut LiveRun,
     follow_ups: &mut VecDeque<StepReport>,
-    mut report: StepReport,
+    report: StepReport,
 ) -> Option<StepReport> {
-    let mut index = 0;
-    while index < live.waves.len() {
-        let step = report.step.clone();
-        match live.waves[index].settle(report) {
-            WaveSettle::Passed(passed) => {
-                report = passed;
-                index += 1;
-            }
-            WaveSettle::Pending { run_to_stop } => {
-                stop_agent_run(&live.record, &step, Ok(run_to_stop)).await;
-                return None;
-            }
-            WaveSettle::Closed {
-                reports,
-                run_to_stop,
-            } => {
-                live.waves.remove(index);
-                follow_ups.extend(reports);
-                stop_agent_run(&live.record, &step, Ok(run_to_stop)).await;
-                return None;
-            }
+    let Some(index) = live.waves.iter().position(|wave| wave.accepts(&report)) else {
+        return Some(report);
+    };
+    let step = report.step.clone();
+    let run_to_stop = match live.waves[index].settle(report) {
+        WaveSettle::Pending { run_to_stop } => run_to_stop,
+        WaveSettle::Closed {
+            reports,
+            run_to_stop,
+        } => {
+            live.waves.remove(index);
+            follow_ups.extend(reports);
+            run_to_stop
         }
-    }
-    Some(report)
+    };
+    stop_agent_run(&live.record, &step, Ok(run_to_stop)).await;
+    None
 }
 
 #[cfg(test)]

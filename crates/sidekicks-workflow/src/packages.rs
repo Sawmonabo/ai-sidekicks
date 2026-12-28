@@ -49,8 +49,11 @@ pub trait PackageTools: Send + Sync {
 
 /// One service per daemon, shared by the version store, the executors and Runtime settings.
 pub struct CodePackages {
+    /// Root used to select and verify package folders and caches.
     pub(crate) data_folder: RemovalRoot,
+    /// Installed runtimes and the machine's cache policy.
     pub(crate) tools: Arc<dyn PackageTools>,
+    /// Serializes changes to the installed packages of each workflow.
     pub(crate) folders: KeyedLock<WorkflowDefinitionId>,
     bun: Mutex<()>,
     python: Mutex<()>,

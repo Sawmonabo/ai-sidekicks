@@ -569,7 +569,7 @@ impl WorkflowDefinitionStore {
                 statements,
                 Some(self.cleanup.on_commit()),
                 move |reader, _| {
-                    checked_definition(reader, definition_id, Some(prepared), "document")
+                    checked_definition(&reader, definition_id, Some(prepared), "document")
                 },
             )
             .await;
@@ -710,7 +710,7 @@ impl WorkflowDefinitionStore {
         let result = self
             .writer
             .write_and_read(statements, None, move |reader, _| {
-                checked_definition(reader, definition_id, Some(prepared), "document")
+                checked_definition(&reader, definition_id, Some(prepared), "document")
             })
             .await;
         let saved = match (result, copied_version_id) {

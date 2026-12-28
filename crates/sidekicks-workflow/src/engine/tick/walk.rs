@@ -374,7 +374,7 @@ impl RunWalk {
         turn.skipped.push(WalkSkip {
             step,
             run_index,
-            reason: if node.is_disabled {
+            reason: if node.is_disabled() {
                 WalkSkipReason::Disabled
             } else {
                 WalkSkipReason::NoItems
@@ -570,7 +570,7 @@ impl RunWalk {
         let Some(round) = self.rounds[place].open.get(&run_index) else {
             return;
         };
-        if !node.readies_on_first_input {
+        if !node.readies_on_first_input() {
             if round.is_full_with_items() {
                 let round = self.take_round(place, run_index);
                 self.run_round(place, run_index, &round, turn);
@@ -605,7 +605,7 @@ impl RunWalk {
         let sources = round.sources();
         let graph = Arc::clone(&self.graph);
         let node = graph.node(place);
-        if !node.is_disabled {
+        if !node.is_disabled() {
             let step = self.take_ready_step(place);
             let lineage = round.lineage.clone();
             self.ready(place, step, run_index, sources, lineage, turn);

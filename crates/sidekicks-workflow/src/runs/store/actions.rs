@@ -72,7 +72,7 @@ struct Execution {
     node_name: String,
     provider: Option<ProviderId>,
     project_id: Option<ProjectId>,
-    execution_root: Option<FilesystemPath>,
+    working_folder: Option<FilesystemPath>,
     managed: bool,
     fix_session_id: Option<SessionId>,
     fix_position: Option<i64>,
@@ -163,7 +163,7 @@ impl WorkflowRunStore<'_> {
             project_id: optional_text_column(row, column(row, "project_id")?, |id| {
                 ProjectId::new(&id)
             })?,
-            execution_root: optional_text_column(
+            working_folder: optional_text_column(
                 row,
                 column(row, "execution_root")?,
                 FilesystemPath::new,
@@ -259,7 +259,7 @@ impl WorkflowEngine {
                 return Err(refuse("Finish opening the first failed step's fix session.").into());
             }
         }
-        let project = match (execution.project_id, execution.execution_root.as_ref()) {
+        let project = match (execution.project_id, execution.working_folder.as_ref()) {
             (Some(project), Some(root)) => Some((project, root.clone())),
             (None, Some(_)) if !execution.managed => {
                 return Err(refuse("The step's project is no longer attached.").into());

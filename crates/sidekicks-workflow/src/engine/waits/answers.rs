@@ -145,7 +145,8 @@ impl EngineAnswers {
             at,
             reply,
         };
-        self.ask(EngineTickInput::KeepGoing(intake), replied).await
+        self.ask(EngineTickInput::KeepGoing(Box::new(intake)), replied)
+            .await
     }
 
     // Sends `answer` to the wait `wait_id`, with an approval's gate and card answers, given at

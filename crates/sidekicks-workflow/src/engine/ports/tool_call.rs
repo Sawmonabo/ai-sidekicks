@@ -221,7 +221,7 @@ impl AttachedReceipt {
     }
 
     /// Record a scrubbed answer without resurrecting an already settled step.
-    pub fn finish(&self, answer: ToolAnswer) -> WriteStatement {
+    pub fn finish(&self, answer: &ToolAnswer) -> WriteStatement {
         WriteStatement {
             sql: Cow::Borrowed(
                 "UPDATE workflow_tool_results SET result_json = ?
@@ -229,7 +229,7 @@ impl AttachedReceipt {
                     AND request_digest = ? AND result_json IS NULL",
             ),
             bindings: StatementBindings::Positional(vec![
-                serde_json::to_string(&answer)
+                serde_json::to_string(answer)
                     .expect("a tool answer holds JSON")
                     .into(),
                 self.workflow.text().as_str().to_owned().into(),
@@ -304,7 +304,7 @@ impl ToolCommandId {
             *body = members;
         }
         let (run_id, execution_index, item_index) = match self {
-            Self::Attached(call) => return Some(call.finish(ToolAnswer::Mcp(end))),
+            Self::Attached(call) => return Some(call.finish(&ToolAnswer::Mcp(end))),
             Self::Item {
                 run_id,
                 execution_index,

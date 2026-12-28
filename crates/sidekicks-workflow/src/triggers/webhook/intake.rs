@@ -110,7 +110,9 @@ impl WebhookDeliveryId {
         let Some(first) = values.next() else {
             return Ok(None);
         };
-        let key = first.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+        let key = first
+            .to_str()
+            .map_err(|_invalid_key| StatusCode::BAD_REQUEST)?;
         if values.next().is_some()
             || !(1..=128).contains(&key.len())
             || !key.bytes().all(|byte| byte.is_ascii_graphic())
@@ -132,14 +134,23 @@ pub(super) async fn read(request: Request) -> Result<Payload, StatusCode> {
     let delivery = WebhookDeliveryId::read(request.headers())?;
     let bytes = tokio::time::timeout(BODY_TIMEOUT, Bytes::from_request(request, &()))
         .await
-        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|_elapsed| StatusCode::REQUEST_TIMEOUT)?
         .map_err(|error| error.status())?;
     let input = if bytes.is_empty() {
         serde_json::json!({})
     } else {
-        serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?
+        serde_json::from_slice(&bytes).map_err(|error| {
+            // Parser messages can quote the request body.
+            tracing::debug!(
+                category = ?error.classify(),
+                line = error.line(),
+                column = error.column(),
+                "invalid webhook JSON"
+            );
+            StatusCode::BAD_REQUEST
+        })?
     };
-    check_json_depth(&input).map_err(|_| StatusCode::BAD_REQUEST)?;
+    check_json_depth(&input).map_err(|_too_deep| StatusCode::BAD_REQUEST)?;
     Ok(Payload {
         delivery,
         hash: blake3::hash(&bytes),

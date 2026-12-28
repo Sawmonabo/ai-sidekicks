@@ -217,8 +217,8 @@ impl Armed {
                 id,
                 &self.definition.node.id,
                 event,
-                at.clone(),
-                next.clone(),
+                at,
+                next.as_ref(),
             );
         }
         self.definition.last = Some(last);
@@ -356,8 +356,8 @@ impl Worker {
                                     id,
                                     &armed.definition.node.id,
                                     WorkflowScheduleChange::Armed,
-                                    upcoming.clone(),
-                                    next.clone(),
+                                    upcoming,
+                                    next.as_ref(),
                                 );
                         }
                         armed.definition.next = next;

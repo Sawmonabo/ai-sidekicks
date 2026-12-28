@@ -84,7 +84,7 @@ pub(crate) enum EngineTickInput {
     /// A person's answer to a step waiting on them.
     Answer(PersonWaitIntake),
     /// A `Keep going` of a chain whose question waits.
-    KeepGoing(KeepGoingIntake),
+    KeepGoing(Box<KeepGoingIntake>),
     /// A person's cancel of a run.
     Cancel(RunCancelIntake),
     /// A person's Resume of a run.
@@ -481,7 +481,7 @@ impl EngineTick {
                 EngineTickInput::Answer(intake) => {
                     self.route_answer(intake, &mut order, &mut answers);
                 }
-                EngineTickInput::KeepGoing(intake) => self.keep_going(intake).await,
+                EngineTickInput::KeepGoing(intake) => self.keep_going(*intake).await,
                 EngineTickInput::Cancel(intake) => cancel_intakes.push(intake),
                 EngineTickInput::Resume(intake) => {
                     if let Some(unheld) =

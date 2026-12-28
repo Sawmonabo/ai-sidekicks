@@ -337,7 +337,7 @@ pub async fn retry_run_removals(
             };
             let run = owed.run;
             let retry = owed.retry(data, packing, writer);
-            let Some(result) = stop.run_until_cancelled(retry).await else {
+            let Some(result) = stop.run_until_cancelled(std::pin::pin!(retry)).await else {
                 return Ok(());
             };
             if let Err(error) = result {

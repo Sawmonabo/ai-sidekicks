@@ -470,15 +470,14 @@ impl RunCommands {
                 .map_err(|error| HandlerError::Internal(Box::new(error)))?;
         }
         receipt.own_folder = request.session_id.is_none() && project_id.is_none();
-        let (session_id, reservation) = match request.session_id {
-            Some(session) => (session, None),
-            None => {
-                let session = self
-                    .sessions
-                    .for_workflow(route.definition_id, route.name, project_id)
-                    .await?;
-                (session.id, Some(session))
-            }
+        let (session_id, reservation) = if let Some(session) = request.session_id {
+            (session, None)
+        } else {
+            let session = self
+                .sessions
+                .for_workflow(route.definition_id, route.name, project_id)
+                .await?;
+            (session.id, Some(session))
         };
         let mode = request.mode.unwrap_or(WorkflowRequestableRunMode::Manual);
         let started_by = match mode {

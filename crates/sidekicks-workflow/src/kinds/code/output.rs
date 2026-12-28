@@ -98,7 +98,7 @@ pub(super) async fn decode(
             if measure.bytes > EXPANDED_BYTES as u64 {
                 return Err(over_budget());
             }
-            return Err(invalid_items(error));
+            return Err(invalid_items(&error));
         }
         drop(reader);
         // Reserve both the decoded items and the text needed for payload storage.
@@ -124,9 +124,9 @@ pub(super) async fn decode(
             file.rewind().map_err(failed)?;
             let result = serde_json::from_reader(BufReader::new(file.as_file_mut()));
             file.close().map_err(failed)?;
-            result.map_err(invalid_items)?
+            result.map_err(|error| invalid_items(&error))?
         } else {
-            serde_json::from_slice(&bytes).map_err(invalid_items)?
+            serde_json::from_slice(&bytes).map_err(|error| invalid_items(&error))?
         };
         items.validate().map_err(failed)?;
         let total = if items.is_empty() { retained } else { total };
@@ -142,7 +142,7 @@ fn spill_output(bytes: &[u8], redaction: &RunRedaction) -> Result<NamedTempFile,
     let mut file = NamedTempFile::new().map_err(failed)?;
     if redaction.has_match(bytes) {
         // A needle can be a number. Scrub as JSON to keep the file readable.
-        let mut value = serde_json::from_slice(bytes).map_err(invalid_items)?;
+        let mut value = serde_json::from_slice(bytes).map_err(|error| invalid_items(&error))?;
         redaction.scrub_json(&mut value);
         serde_json::to_writer(&mut file, &value).map_err(failed)?;
     } else {
@@ -151,7 +151,7 @@ fn spill_output(bytes: &[u8], redaction: &RunRedaction) -> Result<NamedTempFile,
     Ok(file)
 }
 
-fn invalid_items(error: serde_json::Error) -> StepFailure {
+fn invalid_items(error: &serde_json::Error) -> StepFailure {
     failed(format!("Expected a JSON array of items. {error}"))
 }
 

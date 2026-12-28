@@ -340,10 +340,10 @@ impl ApprovedGitWrite {
         for (name, value) in variables {
             environment.push((
                 name.into_string()
-                    .map_err(|_| "Invalid Git environment name.")?,
+                    .map_err(|_non_unicode| "Invalid Git environment name.")?,
                 value
                     .into_string()
-                    .map_err(|_| "Invalid Git environment value.")?,
+                    .map_err(|_non_unicode| "Invalid Git environment value.")?,
             ));
         }
         Ok(argv)

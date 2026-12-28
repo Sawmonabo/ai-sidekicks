@@ -347,7 +347,9 @@ impl WorkflowTriggers {
                             .await?,
                         ),
                     };
-                    let changed = listener.has_changed().map_err(|_| HandlerError::Canceled)?;
+                    let changed = listener
+                        .has_changed()
+                        .map_err(|_stopped| HandlerError::Canceled)?;
                     if !changed && binding.setting == configured() {
                         return Ok(WorkflowWebhookListenerReadResponse {
                             port: binding.setting.0,
@@ -574,7 +576,7 @@ impl Worker {
                 id,
                 &armed.definition.node.id,
                 WorkflowScheduleChange::Disarmed,
-                at,
+                &at,
                 None,
             );
         } else {
@@ -712,13 +714,7 @@ impl Worker {
         }
         let changes = &self.services.engine.definitions.changes_for_clients;
         if let Some(at) = &definition.next {
-            changes.schedule(
-                id,
-                &node.id,
-                WorkflowScheduleChange::Armed,
-                at.clone(),
-                Some(at.clone()),
-            );
+            changes.schedule(id, &node.id, WorkflowScheduleChange::Armed, at, Some(at));
         } else {
             changes.definition(id);
         }

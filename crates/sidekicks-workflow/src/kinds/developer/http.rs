@@ -83,8 +83,9 @@ fn headers(context: &StepContext, params: &Parameters) -> Result<HeaderMap, Step
                     .filter(|value| !value.starts_with("secret://"))
             })
             .ok_or_else(|| failed(format!("Header {} needs a value.", index + 1)))?;
-        let mut value = HeaderValue::from_str(value)
-            .map_err(|_| failed(format!("Header {} has an invalid value.", index + 1)))?;
+        let mut value = HeaderValue::from_str(value).map_err(|_invalid_header| {
+            failed(format!("Header {} has an invalid value.", index + 1))
+        })?;
         value.set_sensitive(true);
         headers.try_append(name, value).map_err(failed)?;
     }

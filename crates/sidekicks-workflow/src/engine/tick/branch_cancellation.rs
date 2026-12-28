@@ -50,8 +50,6 @@ pub(crate) enum WaveSettle {
         /// The member's agent run, where it settled on a spent account, for the tick to stop.
         run_to_stop: Option<Box<dyn AgentStepRun>>,
     },
-    /// The report is no member's settlement, handed back for the tick to write as it is.
-    Passed(StepReport),
 }
 
 /// Cancels every loser of `deciding`'s turn for `reason`, answering a `Canceling` for each running
@@ -98,15 +96,14 @@ impl BranchWave {
         }
     }
 
-    /// Takes `report` into the wave. A member's settlement counts as canceled whatever it says, and
-    /// its outputs are dropped, but an agent run kept on a spent account comes back to be stopped;
-    /// every other report comes back as `Passed`.
-    pub(crate) fn settle(&mut self, report: StepReport) -> WaveSettle {
-        let is_member_settlement = matches!(report.kind, StepReportKind::Settled(_))
-            && self.members.contains(&report.step);
-        if !is_member_settlement {
-            return WaveSettle::Passed(report);
-        }
+    /// Only a settlement for a member of this wave counts toward closing it.
+    pub(super) fn accepts(&self, report: &StepReport) -> bool {
+        matches!(report.kind, StepReportKind::Settled(_)) && self.members.contains(&report.step)
+    }
+
+    /// Count an accepted member as canceled and drop its outputs. An agent run kept on
+    /// a spent account comes back to the tick to be stopped.
+    pub(super) fn settle(&mut self, report: StepReport) -> WaveSettle {
         let run_to_stop = if let StepReportKind::Settled(StepSettlement::AccountSpent {
             run, ..
         }) = report.kind

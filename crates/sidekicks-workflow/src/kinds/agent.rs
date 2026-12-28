@@ -26,7 +26,7 @@ pub(crate) fn kinds() -> [NodeKind; 3] {
         kind(
             "agent.run",
             "Ask a sidekick to do a task and return its answer.",
-            json!([
+            &json!([
                 {"id": "definition", "type": "agent", "label": "Sidekick"},
                 binding,
                 {"id": "prompt", "type": "text", "label": "Prompt", "required": true},
@@ -37,7 +37,7 @@ pub(crate) fn kinds() -> [NodeKind; 3] {
         kind(
             TEAM,
             "The first sidekick leads and can call the others for help.",
-            json!([
+            &json!([
                 {"id": "agents", "type": "collection", "multiple": true, "required": true,
                     "label": "Sidekicks", "fields": [saved, binding]},
                 {"id": "goal", "type": "text", "label": "Goal", "required": true}
@@ -46,7 +46,7 @@ pub(crate) fn kinds() -> [NodeKind; 3] {
         kind(
             QUESTION,
             "Ask one sidekick a question and return its answer.",
-            json!([
+            &json!([
                 saved, binding,
                 {"id": "question", "type": "text", "label": "Question", "required": true}
             ]),
@@ -54,7 +54,7 @@ pub(crate) fn kinds() -> [NodeKind; 3] {
     ]
 }
 
-fn kind(id: &'static str, description: &str, params: Value) -> NodeKind {
+fn kind(id: &'static str, description: &str, params: &Value) -> NodeKind {
     let (_, name) = WORKFLOW_NODE_KIND_NAMES
         .iter()
         .find(|(key, _)| *key == id)

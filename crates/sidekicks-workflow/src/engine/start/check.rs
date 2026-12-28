@@ -32,6 +32,7 @@ use sidekicks_policy::authorizer::PolicyDecision;
 use sidekicks_policy::workflow_start::{WorkflowAction, WorkflowTarget};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_store::events::session::appender::SessionEventLinkage;
 use sidekicks_workspace::project::records::read_project_root_on;
 use sidekicks_workspace::repo::errors::RepoRefusal;
 use sidekicks_workspace::working_folder::{SessionWorkingFolder, read_working_folder};
@@ -250,7 +251,7 @@ impl WorkflowRunStarter {
         Ok(CheckedStart {
             sandbox_background_browser,
             fire: None,
-            activation: Default::default(),
+            activation: SessionEventLinkage::default(),
             definition_id: version.definition_id,
             workflow_name: body.name,
             trigger_node: WorkflowRunTrigger {

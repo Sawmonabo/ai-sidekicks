@@ -88,7 +88,7 @@ const FIX_SENT: &str = "EXISTS (
 
 static READ_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     let selected = format!(
-        r#"SELECT {RUN_COLUMNS}, {origin}, {LIVE_STEP_COLUMNS}, {RUN_EPOCH_SQL} AS epoch,
+        "SELECT {RUN_COLUMNS}, {origin}, {LIVE_STEP_COLUMNS}, {RUN_EPOCH_SQL} AS epoch,
         json_extract(version.definition_body, '$.edges') AS edges,
         root.id AS root_run_id, root_version.definition_id AS root_definition_id,
         json_extract(root_version.definition_body, '$.name') AS root_workflow_name,
@@ -107,7 +107,7 @@ static READ_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
       LEFT JOIN workflow_gate_resolutions AS answer
         ON answer.workflow_run_id = run.id AND answer.node_id IS NULL
       {live}
-      WHERE run.id = @run_id"#,
+      WHERE run.id = @run_id",
         origin = CHAT_ORIGIN.as_str(),
         live = LIVE_STEP.as_str(),
         chain_wait = chain_question_waiting_condition("run.id"),

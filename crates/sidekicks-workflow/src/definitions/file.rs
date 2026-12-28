@@ -161,14 +161,15 @@ pub(crate) async fn import_definition(
         biased;
         () = cancel.cancelled() => return Err(HandlerError::Canceled),
         result = read => result.map_err(|error| {
-            match error.kind() {
-                io::ErrorKind::FileTooLarge => {
-                    field_issue("filePath", "This workflow file is too large.").into()
-                }
-                io::ErrorKind::IsADirectory | io::ErrorKind::InvalidData => {
-                    invalid_document(&[], "Choose a regular workflow file.")
-                }
-                _ => HandlerError::Internal(Box::new(error)),
+            if error.kind() == io::ErrorKind::FileTooLarge {
+                field_issue("filePath", "This workflow file is too large.").into()
+            } else if matches!(
+                error.kind(),
+                io::ErrorKind::IsADirectory | io::ErrorKind::InvalidData
+            ) {
+                invalid_document(&[], "Choose a regular workflow file.")
+            } else {
+                HandlerError::Internal(Box::new(error))
             }
         })??,
     };

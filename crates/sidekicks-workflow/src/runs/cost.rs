@@ -61,10 +61,13 @@ static COSTS: LazyLock<String> = LazyLock::new(|| {
 /// One committed view of a run and, when requested, each execution in it.
 #[derive(Default)]
 pub(crate) struct RunCosts {
+    /// Combined charges for the run when any were recorded.
     pub(crate) total: Option<WorkflowCost>,
+    /// Requested step charges keyed by execution index.
     pub(crate) steps: HashMap<SafeInt<0>, WorkflowCost>,
 }
 
+#[derive(Clone, Copy)]
 enum ReceiptScope {
     Totals,
     Full,

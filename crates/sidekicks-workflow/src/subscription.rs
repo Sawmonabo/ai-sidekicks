@@ -61,7 +61,7 @@ pub(crate) fn register(
             let definition = request.definition_id;
             if request.session_id.is_some() || definition.is_some() {
                 pool.read(ReadLength::Short, move |connection| {
-                    check_request(connection, request, session_exists)
+                    check_request(connection, &request, session_exists)
                 })
                 .await?;
             }
@@ -84,7 +84,7 @@ pub(crate) fn register(
 
 fn check_request(
     reader: &Connection,
-    request: WorkflowSubscribeRequest,
+    request: &WorkflowSubscribeRequest,
     session_exists: SessionExists,
 ) -> Result<(), ReadError> {
     if let Some(id) = request.session_id

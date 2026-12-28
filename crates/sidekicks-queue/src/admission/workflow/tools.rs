@@ -297,10 +297,8 @@ impl RunQueue {
             }
             _ => None,
         };
-        if let Some(answer) = answer {
-            deps.recorder
-                .record_dispatch(vec![receipt.finish(answer)])
-                .await?;
+        if let Some(statement) = answer.map(|answer| receipt.finish(&answer)) {
+            deps.recorder.record_dispatch(vec![statement]).await?;
         }
         result
     }
@@ -387,8 +385,7 @@ impl RunQueue {
                     .ok_or("The original workflow agent is unavailable.")?;
             prior.attach(state).await?
         } else {
-            self.run_workflow_agent(request, scope, Some(guard), receipt)
-                .await?
+            Box::pin(self.run_workflow_agent(request, scope, Some(guard), receipt)).await?
         };
         let outcome = tokio::select! {
             biased;
@@ -424,7 +421,7 @@ impl WorkflowTurn {
     fn member_task(
         &self,
         index: usize,
-        input: Map<String, Value>,
+        mut input: Map<String, Value>,
         permission_level: PermissionLevel,
     ) -> Result<AgentStepRequest, PortError> {
         let member = self
@@ -433,9 +430,8 @@ impl WorkflowTurn {
             .get(index)
             .ok_or("Choose one of this team's sidekicks.")?;
         let task = input
-            .get("task")
-            .and_then(Value::as_str)
-            .filter(|task| !task.trim().is_empty())
+            .remove("task")
+            .filter(|task| task.as_str().is_some_and(|text| !text.trim().is_empty()))
             .ok_or("Give the sidekick a task.")?;
         let mut params = Map::new();
         params.insert(
@@ -445,7 +441,7 @@ impl WorkflowTurn {
         if let Some(binding) = &member.binding {
             params.insert("binding".into(), serde_json::to_value(binding)?);
         }
-        params.insert("prompt".into(), Value::String(task.to_owned()));
+        params.insert("prompt".into(), task);
         Ok(AgentStepRequest {
             session_id: self.session_id,
             step: self.opening.step.clone(),

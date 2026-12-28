@@ -297,7 +297,7 @@ impl WorkflowChanges {
     /// A delete has its own key so an older outstanding read cannot swallow it.
     pub(crate) fn removed(&self, id: WorkflowDefinitionId) {
         self.publish(Some(id), |listener| {
-            listener.row(Row::RemovedDefinition(id))
+            listener.row(Row::RemovedDefinition(id));
         });
     }
 
@@ -309,8 +309,8 @@ impl WorkflowChanges {
         id: WorkflowDefinitionId,
         node: &WorkflowNodeId,
         event: WorkflowScheduleChange,
-        scheduled_at: WireInstant,
-        next_fire_at: Option<WireInstant>,
+        scheduled_at: &WireInstant,
+        next_fire_at: Option<&WireInstant>,
     ) {
         self.publish(Some(id), |listener| {
             listener.send(Change::Schedule {
@@ -318,7 +318,7 @@ impl WorkflowChanges {
                 node_id: node.clone(),
                 event,
                 scheduled_at: scheduled_at.clone(),
-                next_fire_at: next_fire_at.clone(),
+                next_fire_at: next_fire_at.cloned(),
             });
             listener.row(Row::Definition(id));
         });

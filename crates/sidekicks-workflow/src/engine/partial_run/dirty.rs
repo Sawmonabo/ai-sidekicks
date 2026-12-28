@@ -143,7 +143,7 @@ pub(super) fn dirty_nodes(
                 continue;
             }
             let node = graph.node(place);
-            if !node.is_disabled
+            if !node.is_disabled()
                 && let Some(agents) = callers.get(&place)
             {
                 marked.extend(agents);

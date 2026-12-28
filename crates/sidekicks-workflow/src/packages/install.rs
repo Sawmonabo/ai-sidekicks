@@ -207,7 +207,7 @@ impl CodePackages {
                         .await?;
                 }
                 LockedPackages::Uv { lock } => {
-                    self.install_python(&folder, &cache, lock, cancel).await?
+                    self.install_python(&folder, &cache, lock, cancel).await?;
                 }
             }
             if cancel.is_cancelled() {

@@ -56,23 +56,25 @@ pub(crate) struct InputSlot {
     pub(crate) feeders: Vec<usize>,
 }
 
+/// Disabled nodes wait for every input before passing through the first slot.
+enum InputPolicy {
+    Disabled,
+    All,
+    FirstWithItems,
+}
+
 /// One node of a run's graph.
 pub(crate) struct RunGraphNode {
     /// The node.
     pub(crate) id: WorkflowNodeId,
     /// Whether the node's own output can be replaced with test data.
     pub(crate) can_pin: bool,
-    /// Whether the node is switched off, so its rounds are skipped and pass their first input on.
-    pub(crate) is_disabled: bool,
+    inputs: InputPolicy,
     /// For a node of the loop kind, each of whose steps starts a pass of its loop, the main output
     /// that starts its body; `None` for any other node.
     pub(crate) loop_output: Option<usize>,
     /// Whether a body return advances the current batch sequence.
     pub(crate) keeps_batches: bool,
-    /// Whether the node's step runs on the first main input that settles with items, the branches
-    /// feeding its other inputs canceled; never for a disabled node, whose rounds wait for every
-    /// input.
-    pub(crate) readies_on_first_input: bool,
     /// How many inputs the kind's spec lists, tool inputs included.
     pub(crate) input_count: usize,
     /// Its main input slots, slot k at index k.
@@ -80,6 +82,18 @@ pub(crate) struct RunGraphNode {
     /// For each main output, the error output last where the node has one, the slots it feeds,
     /// sorted by the target's place and then by slot.
     pub(crate) outputs: Vec<Vec<SlotTarget>>,
+}
+
+impl RunGraphNode {
+    /// Disabled rounds skip execution and pass on their first input.
+    pub(crate) fn is_disabled(&self) -> bool {
+        matches!(self.inputs, InputPolicy::Disabled)
+    }
+
+    /// The first input with items wins and cancels the branches feeding the others.
+    pub(super) fn readies_on_first_input(&self) -> bool {
+        matches!(self.inputs, InputPolicy::FirstWithItems)
+    }
 }
 
 /// A run's graph: its nodes sorted by `(order, id)`, so a node's place is its visiting rank and no
@@ -147,7 +161,13 @@ impl RunGraph {
             graph_nodes.push(RunGraphNode {
                 id: node.id.clone(),
                 can_pin: rules.handles.can_pin,
-                is_disabled,
+                inputs: if is_disabled {
+                    InputPolicy::Disabled
+                } else if kind.is_some_and(|kind| kind.executor.readies_on_first_input(node)) {
+                    InputPolicy::FirstWithItems
+                } else {
+                    InputPolicy::All
+                },
                 loop_output: kind.and_then(|kind| kind.loop_output),
                 keeps_batches: node.kind.0.as_str() == "flow.loopItems"
                     && !is_disabled
@@ -156,8 +176,6 @@ impl RunGraph {
                         .as_map()
                         .get("reset")
                         .is_some_and(|value| value.0 == true),
-                readies_on_first_input: !is_disabled
-                    && kind.is_some_and(|kind| kind.executor.readies_on_first_input(node)),
                 input_count: rules.handles.inputs.len(),
                 slots: main_inputs
                     .iter()

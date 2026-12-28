@@ -143,7 +143,7 @@ impl PartialRunPlan {
         for (node_id, steps) in self.reused.into_iter().chain(self.inputs) {
             let place = graph.place(&node_id);
             covered[place] = true;
-            if graph.node(place).is_disabled && matches!(target, ReplayTarget::NewRun) {
+            if graph.node(place).is_disabled() && matches!(target, ReplayTarget::NewRun) {
                 continue;
             }
             for settled in steps {

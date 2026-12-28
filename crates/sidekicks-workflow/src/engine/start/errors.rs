@@ -12,6 +12,7 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::database::writer::WriteError;
 use sidekicks_store::events::log_service::EventAppendError;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::{SessionEventAppendError, SessionEventDraftError};
 use sidekicks_store::machine::registry::MachineRegistryReadError;
 use sidekicks_workspace::run_setup_gates::RunSetupGateError;
@@ -167,7 +168,7 @@ impl WorkflowRunStartError {
                 .receipt
                 .as_ref()
                 .and_then(|receipt| receipt.cancellation.as_ref())
-                .is_some_and(|socket| socket.is_canceled())
+                .is_some_and(AppendCancellation::is_canceled)
         {
             return Self::Canceled;
         }
@@ -181,7 +182,9 @@ impl WorkflowRunStartError {
                 Self::Refused(crate::agent_tools::expired())
             }
             SessionEventAppendError::Append(EventAppendError::Canceled) => Self::Canceled,
-            other => Self::Append(other),
+            SessionEventAppendError::OccurredAt(_) | SessionEventAppendError::Append(_) => {
+                Self::Append(error)
+            }
         }
     }
 

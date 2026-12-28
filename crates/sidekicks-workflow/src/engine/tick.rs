@@ -98,8 +98,9 @@ pub(crate) struct RunScope {
     pub(crate) project: Option<ProjectId>,
     /// The folder the run's steps work in.
     pub(crate) working_folder: PathBuf,
-    /// Where the checkout lives and, for a run's own folder, its path in the distribution.
+    /// Where the checkout lives.
     pub(crate) place: Option<sidekicks_contracts::place::Place>,
+    /// Access to the run's own folder in its distribution.
     pub(crate) guest_folder: Option<Arc<crate::wsl::GuestRunFolder>>,
     /// Whether the run holds an execution context in a repository, so its end sweeps its session
     /// out of a tree removed while the run worked there; a run that bound nothing sweeps nothing.

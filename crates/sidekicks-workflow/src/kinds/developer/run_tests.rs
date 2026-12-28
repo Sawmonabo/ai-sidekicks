@@ -51,7 +51,7 @@ impl NodeExecutor for RunTests {
                     WorkflowStepProcessExit::Code(code) => parse(
                         [&result.stdout, &result.stderr],
                         code.exit_code.get(),
-                        cancel,
+                        &cancel,
                     )?,
                     WorkflowStepProcessExit::Signal(_) => Vec::new(),
                 };
@@ -114,7 +114,7 @@ impl TestReport {
     }
 }
 
-fn parse(streams: [&[u8]; 2], exit_code: i64, cancel: CancellationToken) -> Items {
+fn parse(streams: [&[u8]; 2], exit_code: i64, cancel: &CancellationToken) -> Items {
     let mut rows = Rows::new(cancel.clone());
     for stream in streams {
         let text = String::from_utf8_lossy(stream);

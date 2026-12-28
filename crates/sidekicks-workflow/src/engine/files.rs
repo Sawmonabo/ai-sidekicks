@@ -85,7 +85,9 @@ impl GuestEdit {
 
 /// Keep the spelling used by Review together with the optional guest observation.
 pub(crate) struct EditTarget {
+    /// Exact path spelling recorded for review.
     pub(crate) path: PathBuf,
+    /// Disk identity observed while the distribution was running.
     pub(crate) guest: Option<GuestEdit>,
 }
 

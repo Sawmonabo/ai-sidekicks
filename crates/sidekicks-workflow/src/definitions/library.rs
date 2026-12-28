@@ -557,19 +557,18 @@ fn read_definition_from_row(
     row: &Row<'_>,
     prepared: Option<PreparedVersion>,
 ) -> Result<WorkflowDefinitionReadResponse, WorkflowLibraryError> {
-    let (document, package_warnings) = match prepared {
-        Some(version) => (
+    let (document, package_warnings) = if let Some(version) = prepared {
+        (
             document_from_row(row, Some(version.body))?,
             version.warnings,
-        ),
-        None => {
-            let document = document_from_row(row, None)?;
-            let locks: CodeLocks = text_column(row, column(row, "code_locks_json")?, |text| {
-                serde_json::from_str(&text)
-            })?;
-            let warnings = locks.warnings(&document.nodes);
-            (document, warnings)
-        }
+        )
+    } else {
+        let document = document_from_row(row, None)?;
+        let locks: CodeLocks = text_column(row, column(row, "code_locks_json")?, |text| {
+            serde_json::from_str(&text)
+        })?;
+        let warnings = locks.warnings(&document.nodes);
+        (document, warnings)
     };
     let webhook = webhook_from_row(definition_id, row)?;
     let is_webhook = row.get::<_, bool>(column(row, "is_latest")?)?
@@ -655,7 +654,7 @@ pub(super) struct SavedVersion {
 /// Check the ordinary read inside this write's savepoint. A competing layout edit,
 /// retained pins and a save that keeps the previous version all affect the actual reply.
 pub(super) fn checked_definition(
-    reader: WriteRead<'_>,
+    reader: &WriteRead<'_>,
     definition_id: WorkflowDefinitionId,
     prepared: Option<PreparedVersion>,
     field: &'static str,

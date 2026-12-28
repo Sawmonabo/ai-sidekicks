@@ -148,10 +148,10 @@ impl From<HandlerError> for WorkflowToolError {
             HandlerError::Internal(error) => Self::Fault(error),
             HandlerError::Canceled => Self::Refused("Canceled.".to_owned()),
             HandlerError::Refused(error) if error.code == RefusalCode::AuthCallerRefused => {
-                Self::Denied(error.message.clone())
+                Self::Denied(error.message)
             }
             HandlerError::Refused(error) => {
-                let mut message = error.message.clone();
+                let mut message = error.message;
                 if let Some(detail) = error.detail {
                     if let Some(findings) =
                         detail.get("findings").and_then(serde_json::Value::as_array)
@@ -357,7 +357,7 @@ impl WorkflowTools {
         };
         // After preparation begins, the starter must finish it or clean up.
         if let Some(node) = node {
-            Ok(node_answer(permit.execute(start, node, None).await?))
+            Ok(node_answer(&permit.execute(start, node, None).await?))
         } else {
             let run = permit.start(start, None).await?;
             Ok(run_answer(name, run.workflow_run_id))
@@ -374,6 +374,7 @@ impl WorkflowTools {
             receipt
                 .prior::<WorkflowNodeExecute>(&self.engine)
                 .await?
+                .as_ref()
                 .map(node_answer)
         } else {
             receipt
@@ -551,7 +552,7 @@ fn run_answer(name: &str, run: WorkflowRunId) -> String {
     format!("Started {name} · run {run}.")
 }
 
-fn node_answer(answer: WorkflowNodeExecuteResponse) -> String {
+fn node_answer(answer: &WorkflowNodeExecuteResponse) -> String {
     let names = |nodes: &[WorkflowNodeId]| {
         nodes
             .iter()

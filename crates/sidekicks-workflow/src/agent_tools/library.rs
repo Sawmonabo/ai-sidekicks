@@ -492,13 +492,13 @@ impl WorkflowTools {
             }
             status
         };
-        Ok(if !author.is_user() {
+        Ok(if author.is_user() {
+            status
+        } else {
             format!(
                 "{status} · saved as version {}.",
                 saved.version_number.get()
             )
-        } else {
-            status
         })
     }
 
