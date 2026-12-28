@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use futures::FutureExt as _;
 use futures::future::Either;
 use sidekicks_agent::tools::session::ask::{SessionAskArguments, SessionAskResult, not_asked_self};
 use sidekicks_contracts::session::controls::methods::SideQuestionId;
@@ -86,7 +87,8 @@ impl SessionToolExecutor {
                 name,
                 answer: copy.await?,
             })
-        };
+        }
+        .boxed();
         // A withdrawn permission stops the foreground wait. After a handoff the
         // existing task owns the copy and its stop request.
         let held = tokio::select! {

@@ -123,9 +123,10 @@ impl AgentBridge {
             .reads
             .read(ReadLength::Short, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
-                Ok::<_, CallbackToolPortError>(resolve_discussion(
-                    &snapshot, session, bound, caller, &address,
-                )?)
+                // Keep one selected agent and route through both holds and any follow-up.
+                Ok::<_, CallbackToolPortError>(
+                    resolve_discussion(&snapshot, session, bound, caller, &address)?.map(Box::new),
+                )
             })
             .await?;
         let Some(target) = target else {

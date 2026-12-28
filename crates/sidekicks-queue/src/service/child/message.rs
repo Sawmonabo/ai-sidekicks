@@ -93,7 +93,7 @@ impl RunQueue {
     /// turn. A retry after its turn ends still returns the first receipt.
     pub async fn message_peer(
         &self,
-        mut target: Discussion,
+        mut target: Box<Discussion>,
         message: BridgeMessage,
         scope: Option<Arc<BridgeScope>>,
         cancel: AppendCancellation,
@@ -132,7 +132,7 @@ impl RunQueue {
                     Some(ChildFollowup {
                         steer: None,
                         previous: run_id,
-                        discussion: Some(Box::new(target)),
+                        discussion: Some(target),
                         release: None,
                         helper: None,
                         replaces: None,
@@ -156,7 +156,7 @@ impl RunQueue {
         {
             drop(hold);
             return self
-                .message_idle_helper(target, key, message.content, cancel)
+                .message_idle_helper(*target, key, message.content, cancel)
                 .await;
         }
         if !self.accepts_queue_input(&target) {

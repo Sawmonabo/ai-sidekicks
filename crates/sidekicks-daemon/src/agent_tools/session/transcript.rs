@@ -105,20 +105,21 @@ impl SessionToolExecutor {
         let tool = call.tool_name.as_str();
         row.failed = outcome.is_err();
         let result = match outcome {
-            Err(AgentToolError::Failed(_)) => "Failed".into(),
-            Err(AgentToolError::Refused(words) | AgentToolError::Denied(words)) => words.clone(),
+            Err(AgentToolError::Failed(_)) => "Failed",
             // An answer's first line can itself be "Waiting". Only the actual wait
             // remains open for the separate wake-up event.
             Ok(_) if waiting && tool != ask::DESCRIPTION.name => return Ok(()),
             Ok(_) if tool == ask::DESCRIPTION.name || row.result.is_some() => {
                 return self.write_row(call, row).await;
             }
-            Ok(_) if tool == start::DESCRIPTION.name => "Started".into(),
-            Ok(_) if tool == send::DESCRIPTION.name => "Sent".into(),
-            Ok(_) if tool == update::DESCRIPTION.name => "Updated".into(),
-            Ok(words) => words.clone(),
+            Ok(_) if tool == start::DESCRIPTION.name => "Started",
+            Ok(_) if tool == send::DESCRIPTION.name => "Sent",
+            Ok(_) if tool == update::DESCRIPTION.name => "Updated",
+            Err(AgentToolError::Refused(words) | AgentToolError::Denied(words)) | Ok(words) => {
+                words.as_str()
+            }
         };
-        record_result(&mut row, &result);
+        record_result(&mut row, result);
         self.write_row(call, row).await
     }
 

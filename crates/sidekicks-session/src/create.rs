@@ -370,9 +370,7 @@ impl SessionCreation {
             .run_held(
                 key.clone(),
                 async move {
-                    creation
-                        .create_held(&original_key, &request, client.as_ref())
-                        .await
+                    Box::pin(creation.create_held(&original_key, &request, client.as_ref())).await
                 },
                 move |answer: &Result<SessionCreateResponse, SessionCreateError>| match answer {
                     Ok(created) => tracing::info!(

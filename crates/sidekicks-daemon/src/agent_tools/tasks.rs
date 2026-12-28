@@ -113,7 +113,7 @@ impl BackgroundTasks {
         call: &CallbackToolInvocation,
         caller: Caller,
         copy_id: SideQuestionId,
-        ask: impl Future<Output = ToolResult<SessionAskResult>> + Send + 'static,
+        ask: BoxFuture<'static, ToolResult<SessionAskResult>>,
     ) -> Result<ToolResult<SessionAskResult>, String> {
         let Some(conversation) = caller.conversation.filter(|_| caller.handles) else {
             return Ok(ask.await);
@@ -240,13 +240,12 @@ impl BackgroundTasks {
         &self,
         mut call: BackgroundStart,
         caller: Caller,
-        work: impl Future<Output = T> + Send + 'static,
+        mut work: BoxFuture<'static, T>,
         withdrawn: impl FnOnce() -> Option<T> + Send,
         finish: impl FnOnce(T) -> BackgroundResult + Send + 'static,
         receipt: Option<AgentCallReceipt>,
     ) -> Result<T, String> {
         let started = Instant::now();
-        let mut work = work.boxed();
         tokio::select! {
             biased;
             result = &mut work => return Ok(result),
@@ -444,10 +443,14 @@ impl BackgroundTasks {
             terminal: task.terminal.clone(),
             child,
         };
-        let notify = self
-            .messages
-            .queue_task_result(session, &target, id, body, end);
-        match stop.run_until_cancelled(notify).await {
+        let notified = {
+            let notify = self
+                .messages
+                .queue_task_result(session, &target, id, body, end);
+            tokio::pin!(notify);
+            stop.run_until_cancelled(notify).await
+        };
+        match notified {
             Some(Ok(false)) => {
                 let retired = if let Some(receipt) = receipt {
                     receipt.abandon().await.map_err(AgentToolError::failed)
