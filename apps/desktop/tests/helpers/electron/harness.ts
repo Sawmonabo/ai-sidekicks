@@ -34,7 +34,6 @@ import {
   withProfileRemoval,
 } from "../cleanup/disposition.js";
 import { electronTestEnvironment } from "../display/launch.js";
-import { MAIN_ENTRY_PATH } from "../fixture/bundle.js";
 import { startIsolatedService } from "../isolated-service.js";
 import { composeLaunchArgs } from "../launch/args.js";
 import { BodyAllowance, withBoundedBody } from "../launch/body.js";
@@ -150,9 +149,9 @@ async function launchApp(options: LaunchAppOptions): Promise<LaunchedApp> {
   let application: ElectronApplication;
   try {
     application = await electron.launch({
+      chromiumSandbox: true,
       args: composeLaunchArgs({
         profileDirectory: profile.directory,
-        mainEntryPath: MAIN_ENTRY_PATH,
         isPreciseHeapReadingRequired: options.isPreciseHeapReadingRequired === true,
         platform: process.platform,
         ...(options.scenarioId === undefined ? {} : { fixtureScenarioId: options.scenarioId }),

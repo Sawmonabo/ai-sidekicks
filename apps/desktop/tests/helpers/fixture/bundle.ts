@@ -6,7 +6,7 @@ import { statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-/** The desktop package root (`apps/desktop/`), where every spawn runs and paths resolve from. */
+/** Launch this directory so Electron reads the desktop version used in the service handshake. */
 export const PACKAGE_ROOT: string = resolve(
   dirname(fileURLToPath(import.meta.url)),
   "..",
@@ -14,7 +14,7 @@ export const PACKAGE_ROOT: string = resolve(
   "..",
 );
 
-/** The built main entry every Electron tier launches. Produced by `pnpm build:fixtures`. */
+/** The built entry used to check the bundle and locate the development service. */
 export const MAIN_ENTRY_PATH: string = join(PACKAGE_ROOT, "out", "main", "index.js");
 
 /** The `electron` launcher shim, by absolute path so a spawn does not depend on `$PATH`. */

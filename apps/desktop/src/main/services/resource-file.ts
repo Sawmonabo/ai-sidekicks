@@ -15,9 +15,8 @@ export interface InstallLocation {
   /** `app.isPackaged`. */
   readonly isPackaged: boolean;
   /**
-   * The folder holding main's built entry (`out/main/` in a development checkout). Not
-   * `app.getAppPath()`, which is that same folder when Electron is handed the entry file itself,
-   * as the test launches do, and the package's folder when it is handed the package.
+   * The folder holding main's built entry (`out/main/` in a development checkout).
+   * `app.getAppPath()` points to the package root when Electron launches the package.
    */
   readonly mainBundleFolder: string;
   /** `process.resourcesPath`: the installed app's resources folder. */

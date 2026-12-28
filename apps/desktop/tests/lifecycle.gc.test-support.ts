@@ -24,7 +24,7 @@ import { UNOBTRUSIVE_WINDOWS_ENV } from "#main/windows/reveal.js";
 import { GC_PROBE_TAG } from "#shared/probe-tags.js";
 import { spawnChildCleanedUpAtSettleTime } from "./helpers/electron/child/cleanup.js";
 import { TEST_TIMEOUT_SLACK_MS } from "./helpers/electron/child/spawner.js";
-import { ELECTRON_BIN, MAIN_ENTRY_PATH, PACKAGE_ROOT } from "./helpers/fixture/bundle.js";
+import { ELECTRON_BIN, PACKAGE_ROOT } from "./helpers/fixture/bundle.js";
 import { electronTestDisplayArgs, electronTestEnvironment } from "./helpers/display/launch.js";
 import { createLaunchProfile } from "./helpers/launch/profile.js";
 import {
@@ -99,13 +99,12 @@ export async function spawnElectronGcProbe(): Promise<GcProbeSpawnResult> {
   );
   const profile = createLaunchProfile("sidekicks-gc-test-");
 
-  // `--js-flags=--expose-gc` must precede the entry script so Electron forwards it to V8; the
-  // suite asserts `globalGcAvailable` to fail loudly without it.
+  // `--js-flags=--expose-gc` must precede the package path so Electron forwards it to V8.
   const electronArgs = [
     "--js-flags=--expose-gc",
     ...electronTestDisplayArgs(),
     `--user-data-dir=${profile.directory}`,
-    MAIN_ENTRY_PATH,
+    PACKAGE_ROOT,
   ];
 
   return new Promise<GcProbeSpawnResult>((resolve) => {

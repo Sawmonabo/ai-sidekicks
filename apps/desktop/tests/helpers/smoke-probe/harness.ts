@@ -12,7 +12,7 @@ import {
 } from "#shared/probe-tags.js";
 import { spawnChildCleanedUpAtSettleTime } from "../electron/child/cleanup.js";
 import { TEST_TIMEOUT_SLACK_MS } from "../electron/child/spawner.js";
-import { ELECTRON_BIN, MAIN_ENTRY_PATH, PACKAGE_ROOT } from "../fixture/bundle.js";
+import { ELECTRON_BIN, PACKAGE_ROOT } from "../fixture/bundle.js";
 import {
   ISOLATED_SERVICE_START_CEILING_MS,
   startSpawnHarnessService,
@@ -129,9 +129,9 @@ export interface SpawnResult {
 
 /** What a caller adds to the launch's command line. */
 export interface SpawnElectronOptions {
-  /** Chromium switches, placed before the entry script so the browser process reads them. */
+  /** Chromium switches, placed before the package path so the browser process reads them. */
   readonly chromiumSwitches?: readonly string[];
-  /** The app's own arguments, placed after the entry script, where main reads them. */
+  /** The app's own arguments, placed after the package path, where main reads them. */
   readonly appArguments?: readonly string[];
 }
 
@@ -216,7 +216,7 @@ export async function spawnElectron(options: SpawnElectronOptions = {}): Promise
     `--user-data-dir=${profile.directory}`,
     ...(options.chromiumSwitches ?? []),
     ...electronTestDisplayArgs(),
-    MAIN_ENTRY_PATH,
+    PACKAGE_ROOT,
     ...(options.appArguments ?? []),
   ];
   return new Promise<SpawnResult>((resolve) => {

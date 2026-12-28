@@ -12,6 +12,7 @@ import process from "node:process";
 import { ENDURANCE_WORKLOADS } from "#fixtures/index.js";
 import { ENDURANCE_OPTION } from "#shared/fixture-launch.js";
 import { electronTestDisplayArgs } from "../display/launch.js";
+import { PACKAGE_ROOT } from "../fixture/bundle.js";
 
 /** The platform a launch resolves its graphics stack for. */
 export type LaunchPlatform = typeof process.platform;
@@ -64,8 +65,6 @@ function softwareGraphicsSwitchesFor(platform: LaunchPlatform): readonly string[
 export interface LaunchArgsOptions {
   /** This launch's private profile, which nothing may displace. */
   readonly profileDirectory: string;
-  /** The built main entry Electron runs — the one positional argument. */
-  readonly mainEntryPath: string;
   /** Whether this launch measures a heap and so needs the unbucketized instrument. */
   readonly isPreciseHeapReadingRequired: boolean;
   /** The host being launched on, which decides the graphics stack. */
@@ -80,11 +79,8 @@ export interface LaunchArgsOptions {
  * The whole `args` array for one launch, in the order Electron receives it.
  *
  * A fresh, mutable array every call: `_electron.launch` declares `args` mutable, and a shared
- * array would leak one launch's switches into the next. The profile comes first and the entry
- * path after the switches; the order is legibility (Chromium's `base::CommandLine` lets the last
- * duplicate win, measured). The protection is that no switch repeats `--user-data-dir`, whose
- * loss puts the launch back on Electron's machine-wide `SingletonLock`, so it quits before
- * opening a window.
+ * array would leak one launch's switches into the next. Keep a single `--user-data-dir` before
+ * the package path so every launch gets its own `SingletonLock`.
  */
 export function composeLaunchArgs(options: LaunchArgsOptions): string[] {
   const fixtureOption = ENDURANCE_WORKLOADS.some(
@@ -97,8 +93,7 @@ export function composeLaunchArgs(options: LaunchArgsOptions): string[] {
     ...softwareGraphicsSwitchesFor(options.platform),
     ...electronTestDisplayArgs(options.platform),
     ...(options.isPreciseHeapReadingRequired ? [PRECISE_MEMORY_INFO_FLAG] : []),
-    options.mainEntryPath,
-    // The application's own arguments follow the entry path, where the main process reads them.
+    PACKAGE_ROOT,
     ...(options.fixtureScenarioId === undefined ? [] : [fixtureOption, options.fixtureScenarioId]),
     ...(options.appLink === undefined ? [] : [options.appLink]),
   ];
