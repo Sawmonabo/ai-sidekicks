@@ -62,13 +62,23 @@ struct Command {
     succeeded: bool,
 }
 
+#[derive(Clone, Copy)]
+enum CommandCursor {
+    Start,
+    Next { after: i64, through: i64 },
+}
+
 // Seek directly to the next command, even across a very large answer or copied transcript.
-// Only the hosting classifier decides whether a command could open a request.
+// Fix the end in the first page's snapshot. The follower and its overflow replay cover
+// later commands, so continuous arrivals cannot postpone retries indefinitely.
 static COMMANDS: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT rowid, session_id, sequence, run_id, payload
+        "WITH scan(last_rowid) AS (
+             SELECT COALESCE(@through, (SELECT MAX(rowid) FROM {SESSION_EVENTS_TABLE}))
+         )
+         SELECT rowid, session_id, sequence, run_id, payload, (SELECT last_rowid FROM scan)
            FROM {SESSION_EVENTS_TABLE} AS event WHERE {predicate}
-            AND rowid>?1 AND {readable}
+            AND rowid>@after AND rowid<=(SELECT last_rowid FROM scan) AND {readable}
           ORDER BY rowid LIMIT {BATCH}",
         predicate = COMMAND_ACTION_SQL.as_str(),
         readable = outside_skipped_ranges_sql("event")
@@ -139,15 +149,21 @@ fn command_write(action: Option<ToolCallAction>) -> Option<HostingWrite> {
 fn page(
     reader: &Connection,
     damage: &DamagedFromSequenceReader,
-    after: i64,
-) -> Result<(i64, Vec<Finished>), Failure> {
+    cursor: CommandCursor,
+) -> Result<(Option<CommandCursor>, Vec<Finished>), Failure> {
+    let (after, through) = match cursor {
+        CommandCursor::Start => (0, None),
+        CommandCursor::Next { after, through } => (after, Some(through)),
+    };
     let mut commands = reader.prepare_cached(&COMMANDS)?;
-    let mut rows = commands.query([after])?;
-    let mut cursor = after;
+    let mut rows = commands.query(named_params! { "@after": after, "@through": through })?;
+    let mut next = None;
     let mut results = Vec::new();
     while let Some(row) = rows.next()? {
         // Advance even over malformed candidates. Only a database failure retries the page.
-        cursor = row.get(0)?;
+        let after = row.get(0)?;
+        let through = row.get(5)?;
+        next = (after < through).then_some(CommandCursor::Next { after, through });
         let Ok(id) = row.get_ref(1)?.as_str() else {
             continue;
         };
@@ -183,7 +199,7 @@ fn page(
             results.push(Finished { session, sequence });
         }
     }
-    Ok((cursor, results))
+    Ok((next, results))
 }
 
 /// Install before the first page. Overflow requests another pass, including any
@@ -222,7 +238,7 @@ pub(super) fn start(
     });
     tokio::spawn(async move {
         let _events = events;
-        let mut cursor = Some(0);
+        let mut cursor = Some(CommandCursor::Start);
         let mut backlog = Vec::new();
         let mut delayed = HashSet::new();
         let mut rescan = false;
@@ -234,13 +250,13 @@ pub(super) fn start(
                 () = stop.cancelled() => break,
                 Some(done) = receive.recv() => (done, true),
                 () = replay.notified(), if pass_finished => {
-                    cursor = Some(0);
+                    cursor = Some(CommandCursor::Start);
                     continue;
                 }
                 () = async { if let Some(at) = retry { sleep_until(at).await; } },
                     if retry.is_some() && pass_finished => {
                     if rescan {
-                        cursor = Some(0);
+                        cursor = Some(CommandCursor::Start);
                         delayed.clear();
                         rescan = false;
                     } else {
@@ -253,14 +269,14 @@ pub(super) fn start(
                     if let Some(done) = backlog.pop() {
                         (done, false)
                     } else {
-                        let after = cursor.take().expect("a recovery page is pending");
+                        let pending = cursor.take().expect("a recovery page is pending");
                         let damage = Arc::clone(&actions.damage);
                         let batch = actions.reads.read(ReadLength::Long, move |reader| {
-                            page(reader, damage.as_ref(), after)
+                            page(reader, damage.as_ref(), pending)
                         }).await;
                         match batch {
                             Ok((next, rows)) => {
-                                cursor = (next > after).then_some(next);
+                                cursor = next;
                                 backlog = rows;
                             }
                             Err(error) => {
