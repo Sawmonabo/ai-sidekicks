@@ -350,7 +350,8 @@ impl TurnCapture {
             Ok(())
         });
         // After the follow attaches, so each turn end is the follow's or the pass's.
-        let settling = Arc::clone(self).settle_last_run();
+        // Keep the large pass off the stack as the recovery gate and task tracker take it.
+        let settling = Box::pin(Arc::clone(self).settle_last_run());
         let settling = async move {
             recovered.await;
             settling.await;
@@ -399,7 +400,7 @@ impl TurnCapture {
                 return;
             }
         }
-        let settling = Arc::clone(self).settle_last_run();
+        let settling = Box::pin(Arc::clone(self).settle_last_run());
         self.spawn_until_cut(&self.last_run_cut, settling, &Handle::current());
         let mut pass = self.last_run_pass.subscribe();
         drop(

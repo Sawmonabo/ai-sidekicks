@@ -13,27 +13,23 @@ use sidekicks_ipc::caller_process::descent::CallerCheck;
 use sidekicks_ipc::protocol_negotiation::ProtocolNegotiator;
 use sidekicks_ipc::registry::MethodRegistryBuilder;
 use sidekicks_ipc::stream::subscriptions::Subscriptions;
-use sidekicks_platforms::{KeepAwakeHold, PowerSourceWatch, WakeWatch, WallClock, WallClockTimer};
 use sidekicks_policy::authorizer::Authorizer;
 use sidekicks_recovery::database_file::copy::DatabaseFileCopier;
 use sidekicks_recovery::database_file::sqlite_shell::SqliteShell;
 use sidekicks_session::directory::list_feed::SessionListFeed;
-use sidekicks_session::search::index::live::{LiveIndex, LiveIndexOptions};
 use sidekicks_session::waiting_changes::clear_waiting_changes;
 use sidekicks_shell::orphan::guard::open_orphan_guard;
 use sidekicks_std::keyed_lock::KeyedLock;
-use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::data_folder::program_link_folder;
 use sidekicks_store::database::connection::writer_open::{
     DAEMON_DATABASE_FILE_NAME, SEARCH_INDEX_FOLDER_NAME,
 };
 use sidekicks_store::machine::identity_key::MachineIdentity;
-use sidekicks_store::machine::local::read_or_mint_local_machine;
 use sidekicks_workspace::git::process::{GitLimits, GitRunner};
 use sidekicks_workspace::managed::watermark::{
     managed_writes_watermark_path, read_managed_writes_watermark,
 };
-use tokio::{runtime::Handle, sync::Notify};
+use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent_tools::bridge::AgentBridge;
@@ -45,12 +41,10 @@ use crate::daemon::backup::git_folders::BackupGitFolders;
 use crate::daemon::backup::roots::mirror_roots_reader;
 use crate::daemon::backup::run::{BackupDeps, Backups, backup_manifest_facts};
 use crate::daemon::configuration::ConfigurationStore;
-use crate::daemon::keep_awake::{KeepAwakeDeps, keep_machine_awake};
 use crate::daemon::process::damage_gate::DispatchDamageWatch;
 use crate::daemon::process::database::{DatabaseFileStart, open_database_file};
-use crate::daemon::process::jobs::{IdleMemoryCollect, JobDeps, schedule_jobs};
+use crate::daemon::process::jobs::{JobDeps, schedule_jobs};
 use crate::daemon::process::mcp_attribution::McpAttributionFills;
-use crate::daemon::process::method_inputs::wire_forms::device_id_of;
 use crate::daemon::process::method_inputs::{MethodInputsStart, register_method_inputs};
 use crate::daemon::process::method_tables::gate_chain;
 use crate::daemon::process::providers::pricing::{
@@ -62,7 +56,7 @@ use crate::daemon::process::providers::{
 use crate::daemon::process::repo_services::{
     RepoServiceStart, build_repo_services, make_worktrees_folder, start_repo_attachments,
 };
-use crate::daemon::process::session_services::{follow_binding_cursors, start_session_attachments};
+use crate::daemon::process::session_services::start_session_attachments;
 use crate::daemon::process::start::environment::{PreparedEnvironment, read_backup_settings};
 use crate::daemon::process::start::error::DaemonStartError;
 use crate::daemon::process::start::options::DaemonStartOptions;
@@ -86,10 +80,13 @@ use crate::orchestration::session_directory::SessionDirectory;
 
 mod environment;
 pub(crate) mod error;
+mod machine;
 pub(crate) mod options;
+mod recovery;
 
 impl DaemonProcess {
-    // The start's steps, each part kept in the process as it is taken, so a failure releases it.
+    // Install each part as it starts so a failure releases it. Await sibling phases on this
+    // task so each poll can return its stack space before the next phase starts.
     pub(super) async fn run_start(
         &mut self,
         options: DaemonStartOptions,
@@ -151,7 +148,6 @@ impl DaemonProcess {
             local_ipc_path: run_folder.socket_path.clone(),
         })?;
         let index_folder = data_folder.join(SEARCH_INDEX_FOLDER_NAME);
-        // Taken before the database's hold on the process, which lasts to the method tables.
         let accept_stop = self.accept_stop();
         let stop_work_step = self.stop_work_step();
         let close_data_folder_step = self.close_data_folder_step();
@@ -180,7 +176,6 @@ impl DaemonProcess {
                 .await
                 .map_err(DaemonStartError::IsolatedData)?;
         }
-        let database_path = database.database_path.clone();
         let writer = Arc::clone(&database.writer);
         let reads = Arc::clone(&database.pool);
         sidekicks_platforms::wsl::configure(
@@ -205,62 +200,16 @@ impl DaemonProcess {
         let followers = Arc::clone(&database.followers);
         let status = Arc::clone(&database.status);
         let damage = DispatchDamageWatch(Arc::clone(&database.damage));
-        let live_runs = database.live_runs.clone();
         let attention_changes = database.attention_changes.clone();
-        let idle_memory = Arc::clone(self.idle_memory.insert(Arc::new(IdleMemoryCollect::start(
-            live_runs.clone(),
-            self.work_stop.clone(),
-        ))));
-        // The power source is heard for as long as the hold moves.
-        let power_source = PowerSourceWatch::start();
-        let live_settings = settings
-            .watch()
-            .await
-            .map_err(DaemonStartError::MachineSettings)?;
-        let keep_awake = KeepAwakeDeps {
-            hold: KeepAwakeHold::new().map_err(DaemonStartError::KeepAwake)?,
-            live_runs: live_runs.clone(),
-            settings: live_settings.clone(),
-            is_on_power: power_source.receiver(),
-            stop: self.work_stop.clone(),
-        };
-        self.keep_awake = Some(tokio::spawn(async move {
-            keep_machine_awake(keep_awake).await;
-            drop(power_source);
-        }));
-        let machine = read_or_mint_local_machine(&reads, &writer, &self.spawner).await?;
-        let machine_device_id = device_id_of(&machine.machine_id)?;
-        let wall_clock: Arc<dyn WallClock> =
-            Arc::new(WallClockTimer::new().map_err(DaemonStartError::WallClock)?);
-        // With no wake heard, a wall-clock job still runs at its instant, only not at once after
-        // a sleep that passed it.
-        let wake_watch = match WakeWatch::start().await {
-            Ok(wake_watch) => Some(wake_watch),
-            Err(error) => {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "the computer's wakes cannot be heard, so the scheduler runs without them"
-                );
-                None
-            }
-        };
-        let scheduler = Arc::clone(self.scheduler.insert(Arc::new(Scheduler::start(
-            Arc::clone(&wall_clock),
-            wake_watch,
-            live_runs,
-        ))));
-        let search_index = Arc::clone(self.search_index.insert(Arc::new(LiveIndex::start(
-            LiveIndexOptions {
-                find_descriptor: crate::provider_table::table_descriptor_lookup(),
-                database_path,
-                index_folder,
-                program: daemon_program.to_path_buf(),
-                spawner: self.spawner.clone(),
-                reads: Arc::clone(&reads),
-                writer: Arc::clone(&writer),
-                scheduler: Arc::clone(&scheduler),
-            },
-        ))));
+        let machine::MachineServices {
+            machine,
+            machine_device_id,
+            live_settings,
+            idle_memory,
+            wall_clock,
+            scheduler,
+            search_index,
+        } = Box::pin(self.start_machine_services(&settings, daemon_program, index_folder)).await?;
         self.check_stop("capturing the providers' base environment")?;
         let git = GitRunner::new(
             self.spawner.clone(),
@@ -466,40 +415,43 @@ impl DaemonProcess {
         self.hosted_account = Some(inputs.hosted_account);
         self.browser_retirement = Some(inputs.browser.0.start_retirement());
         self.workflows = Some(inputs.workflows);
-        // Before the recovery pass and any session start, so every held request reaches it.
-        let pricing = build_pricing(PricingStart {
-            limits: Arc::clone(&inputs.limits),
-            providers: &providers,
-            reads: Arc::clone(&reads),
-            writer: Arc::clone(&writer),
-            scheduler: Arc::clone(&scheduler),
-            clock: wall_clock,
-            data_folder: &data_folder,
-            daemon_started_at,
-            account_notices: inputs.provider_accounts.account_notices(),
-        })
-        .await?;
-        self.recovery = Some(inputs.recovery);
-        let attention = inputs.attention;
-        let web_address_sender = inputs.web_address_sender;
-        self.project_list_feed = Some(inputs.project_list_feed);
-        self.clones = inputs.clones;
-        self.worktree_setup = Some(inputs.worktree_setup);
-        self.plan_hand_off = Some(inputs.plan_hand_off);
-        // Before the recovery pass and the socket, whose runs capture.
-        self.workspace_work
-            .insert(inputs.workspace_work)
-            .expect_moved_captures()
+        let prepare_work = async {
+            // Before the recovery pass and any session start, so every held request reaches it.
+            let pricing = build_pricing(PricingStart {
+                limits: Arc::clone(&inputs.limits),
+                providers: &providers,
+                reads: Arc::clone(&reads),
+                writer: Arc::clone(&writer),
+                scheduler: Arc::clone(&scheduler),
+                clock: wall_clock,
+                data_folder: &data_folder,
+                daemon_started_at,
+                account_notices: inputs.provider_accounts.account_notices(),
+            })
             .await?;
-        // Before the socket serves, so no creation is under way.
-        settle_interrupted_creations(self.worktree_creator.insert(inputs.worktree_creator)).await;
-        // Before the socket serves and any process starts, since no process outlives the daemon.
-        if let Err(error) = clear_waiting_changes(&reads, &inputs.session.appender).await {
-            tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                "the changes the last processes left waiting could not be cleared"
-            );
-        }
+            self.recovery = Some(inputs.recovery);
+            self.project_list_feed = Some(inputs.project_list_feed);
+            self.clones = inputs.clones;
+            self.worktree_setup = Some(inputs.worktree_setup);
+            self.plan_hand_off = Some(inputs.plan_hand_off);
+            // Before the recovery pass and the socket, whose runs capture.
+            self.workspace_work
+                .insert(inputs.workspace_work)
+                .expect_moved_captures()
+                .await?;
+            // Before the socket serves, so no creation is under way.
+            settle_interrupted_creations(self.worktree_creator.insert(inputs.worktree_creator))
+                .await;
+            // Clear waits left by old processes before the socket can start new ones.
+            if let Err(error) = clear_waiting_changes(&reads, &inputs.session.appender).await {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "the changes the last processes left waiting could not be cleared"
+                );
+            }
+            Ok::<_, DaemonStartError>(pricing)
+        };
+        let pricing = Box::pin(prepare_work).await?;
         let mcp_inventory = inputs.mcp_inventory;
         let mcp_owed_sign_outs = inputs.mcp_owed_sign_outs;
         let mcp_mutations = Arc::clone(self.mcp_mutations.insert(inputs.mcp_mutations));
@@ -514,189 +466,196 @@ impl DaemonProcess {
                 .start(self.work_stop.clone())
                 .map_err(crate::daemon::process::jobs::JobScheduleError::from)?;
         }
-        // Recovery needs the route on its first spawn. A stop releases the key read.
-        let tool_server_key = {
-            let key_read = self
-                .tool_server_key_read
-                .as_mut()
-                .expect("the tool-server key's read is spawned before the drivers' build");
-            tokio::select! {
-                read = key_read => Some(read),
-                () = self.work_stop.cancelled() => None,
-            }
-        };
-        let Some(tool_server_key) = tool_server_key else {
-            return Err(DaemonStartStoppedError {
-                step: "waiting for the tool-server key",
-            }
-            .into());
-        };
-        self.tool_server_key_read = None;
-        let session = self.session.insert(inputs.session);
-        let offered_session_tools = Arc::clone(&inputs.offered_session_tools);
         let session_messages = inputs.session_messages;
-        let tasks = BackgroundTasks::new(&providers.ports, Arc::clone(&session_messages));
-        let restored = session_messages
-            .prepare_recovery()
-            .await
-            .map_err(DaemonStartError::SessionMessages)?;
-        providers
-            .ports
-            .session_message_readings
-            .register(session_messages.clone() as _)
-            .map_err(DaemonStartError::ToolServer)?;
-        self.tool_server = register_tool_server(ToolServerStart {
-            actions: crate::agent_tools::session::SessionActions {
-                tasks: tasks.clone(),
-                folders: inputs.folders,
-                forks: inputs.forks,
-                groups: inputs.groups,
-                changes: Arc::clone(&session.changes),
-                tags: Arc::clone(&session.tags),
-                links: Arc::clone(&session.links),
-                providers: Arc::clone(&session.provider_sessions),
-                cursors: Arc::clone(&session.binding_cursors),
-                messages: Arc::clone(&session_messages),
-            },
-            mcp_client: inputs.mcp_client,
-            mcp_dispatch: inputs.mcp_dispatch,
-            sign_ins: inputs.mcp_sign_ins,
-            spawner: self.spawner.clone(),
-            browser: inputs.browser,
-            settings: live_settings.clone(),
-            bridge: Arc::new(AgentBridge {
-                queue: Arc::downgrade(&session.queue),
-                interventions: Arc::downgrade(&session.interventions),
-                providers: Arc::downgrade(&providers.registry),
-                running: Arc::clone(&session.running_commands),
-                reads: Arc::clone(&reads),
-                writer: Arc::clone(&writer),
-                log: event_log,
-                damage: Arc::clone(&session_directory.read_damaged_from_sequence),
-                stop: self.work_stop.clone(),
-                operations: KeyedLock::default(),
-            }),
-            ports: &providers.ports,
-            providers: Arc::clone(&providers.registry),
-            listener: tool_server_listener,
-            listener_stop: tool_server_stop,
-            key: tool_server_key.expect("the tool-server key's read does not panic"),
-            offered: inputs.offered_session_tools,
-            shells: crate::agent_tools::shell::ShellTools::new(
-                Arc::clone(&inputs.shells),
-                Arc::clone(&session.running_commands),
-                &followers,
-            ),
-            workflows: crate::agent_tools::workflow::WorkflowExecutor {
-                device_id: machine_device_id.clone(),
-                tools: self
-                    .workflows
-                    .as_ref()
-                    .expect("workflows start before the tool server")
-                    .tools(&providers),
-                approvals: Arc::clone(&session.approvals.callbacks),
-            },
-            directory: session_directory,
-            pool: Arc::clone(&reads),
-            line_reads: SessionLineReads::new(Arc::clone(&reads), &StoredPlanHolds),
-            index: Arc::clone(&search_index),
-            related: Arc::clone(&session.related_ranking),
-            branches: Arc::clone(
-                &self
-                    .repo
-                    .as_ref()
-                    .expect("the repository services are built before the tool server")
-                    .branches,
-            ),
-            sessions: Arc::clone(&session.sessions),
-            approvals: Arc::clone(&session.approvals.callbacks),
-        })
-        .map_err(DaemonStartError::ToolServer)?;
-        let offered = offered_session_tools
-            .get()
-            .expect("the tool server registers session tools");
-        register_callback_tool_list(&mut builder, offered.tools, Arc::clone(&providers.registry))?;
-        let queue = Arc::clone(&session.queue);
-        let bridge = Bridge::register(
-            &mut builder,
-            &self.spawner,
-            Arc::clone(&reads),
-            list_feed,
-            Arc::clone(&followers),
-            live_settings.clone(),
-            ToolSources {
+        let open_gateway = async {
+            // Recovery needs the route on its first spawn. A stop releases the key read.
+            let tool_server_key = {
+                let key_read = self
+                    .tool_server_key_read
+                    .as_mut()
+                    .expect("the tool-server key's read is spawned before the drivers' build");
+                tokio::select! {
+                    read = key_read => Some(read),
+                    () = self.work_stop.cancelled() => None,
+                }
+            };
+            let Some(tool_server_key) = tool_server_key else {
+                return Err(DaemonStartStoppedError {
+                    step: "waiting for the tool-server key",
+                }
+                .into());
+            };
+            self.tool_server_key_read = None;
+            let session = self.session.insert(inputs.session);
+            let offered_session_tools = Arc::clone(&inputs.offered_session_tools);
+            let tasks = BackgroundTasks::new(&providers.ports, Arc::clone(&session_messages));
+            let restored = session_messages
+                .prepare_recovery()
+                .await
+                .map_err(DaemonStartError::SessionMessages)?;
+            providers
+                .ports
+                .session_message_readings
+                .register(session_messages.clone() as _)
+                .map_err(DaemonStartError::ToolServer)?;
+            self.tool_server = register_tool_server(ToolServerStart {
+                actions: crate::agent_tools::session::SessionActions {
+                    tasks: tasks.clone(),
+                    folders: inputs.folders,
+                    forks: inputs.forks,
+                    groups: inputs.groups,
+                    changes: Arc::clone(&session.changes),
+                    tags: Arc::clone(&session.tags),
+                    links: Arc::clone(&session.links),
+                    providers: Arc::clone(&session.provider_sessions),
+                    cursors: Arc::clone(&session.binding_cursors),
+                    messages: Arc::clone(&session_messages),
+                },
+                mcp_client: inputs.mcp_client,
+                mcp_dispatch: inputs.mcp_dispatch,
+                sign_ins: inputs.mcp_sign_ins,
+                spawner: self.spawner.clone(),
+                browser: inputs.browser,
+                settings: live_settings.clone(),
+                bridge: Arc::new(AgentBridge {
+                    queue: Arc::downgrade(&session.queue),
+                    interventions: Arc::downgrade(&session.interventions),
+                    providers: Arc::downgrade(&providers.registry),
+                    running: Arc::clone(&session.running_commands),
+                    reads: Arc::clone(&reads),
+                    writer: Arc::clone(&writer),
+                    log: event_log,
+                    damage: Arc::clone(&session_directory.read_damaged_from_sequence),
+                    stop: self.work_stop.clone(),
+                    operations: KeyedLock::default(),
+                }),
+                ports: &providers.ports,
                 providers: Arc::clone(&providers.registry),
-                host: Arc::clone(
-                    providers
-                        .ports
-                        .callback_tool_host
-                        .port()
-                        .expect("the tool server registers the callback host"),
+                listener: tool_server_listener,
+                listener_stop: tool_server_stop,
+                key: tool_server_key.expect("the tool-server key's read does not panic"),
+                offered: inputs.offered_session_tools,
+                shells: crate::agent_tools::shell::ShellTools::new(
+                    Arc::clone(&inputs.shells),
+                    Arc::clone(&session.running_commands),
+                    &followers,
                 ),
-                offered: offered.tools,
-            },
-        )?;
-        let terminals = Arc::clone(&session.terminals);
-        let caller_check = CallerCheck::new(
-            Arc::clone(&caller_process_reader),
-            Arc::new(move || terminals.process_ids().into_iter().collect()),
-            Arc::clone(&providers.provider_services),
-        );
-        let negotiator =
-            ProtocolNegotiator::new(session_token.clone(), caller_check.admission_check());
-        let subscriptions = Subscriptions::new(Arc::new(damage.clone()));
-        negotiator.register_handshake(&mut builder)?;
-        subscriptions.register_cancel(&mut builder)?;
-        let registry = Arc::new(builder.freeze());
-        let gates = gate_chain(&negotiator, &registry, status, reads, damage, &idle_memory);
-        assert!(
-            in_flight.set(Arc::downgrade(&gates.in_flight)).is_ok(),
-            "the gate chain is built once"
-        );
-        self.in_flight = Some(Arc::clone(&gates.in_flight));
-        let services = Arc::new(GatewayServices {
-            device_id: Some(machine_device_id),
-            dispatch: gates.dispatch,
-            registry,
-            negotiator,
-            subscriptions,
-            presence: inputs.presence,
-            hooks: Arc::new(ServingSocketHooks {
-                in_flight: gates.in_flight,
-                process_state: Arc::clone(&self.process_state),
-                shells: restart::attach(&mut self.shells, inputs.shells, run_folder).await,
-            }),
-            page_host,
-        });
-        let gateway = bind_socket(
-            || {
-                LocalGateway::start(
-                    Arc::clone(&services),
-                    Arc::clone(&caller_process_reader),
-                    &secure_defaults,
-                )
-            },
-            run_folder,
-            session_token.clone(),
-        )
-        .await?;
-        let gateway = self.gateway.insert(gateway);
-        self.terminal_bridge = Some(
-            terminal_bridge::serve(
-                Arc::clone(&bridge),
+                workflows: crate::agent_tools::workflow::WorkflowExecutor {
+                    device_id: machine_device_id.clone(),
+                    tools: self
+                        .workflows
+                        .as_ref()
+                        .expect("workflows start before the tool server")
+                        .tools(&providers),
+                    approvals: Arc::clone(&session.approvals.callbacks),
+                },
+                directory: session_directory,
+                pool: Arc::clone(&reads),
+                line_reads: SessionLineReads::new(Arc::clone(&reads), &StoredPlanHolds),
+                index: Arc::clone(&search_index),
+                related: Arc::clone(&session.related_ranking),
+                branches: Arc::clone(
+                    &self
+                        .repo
+                        .as_ref()
+                        .expect("the repository services are built before the tool server")
+                        .branches,
+                ),
+                sessions: Arc::clone(&session.sessions),
+                approvals: Arc::clone(&session.approvals.callbacks),
+            })
+            .map_err(DaemonStartError::ToolServer)?;
+            let offered = offered_session_tools
+                .get()
+                .expect("the tool server registers session tools");
+            register_callback_tool_list(
+                &mut builder,
+                offered.tools,
+                Arc::clone(&providers.registry),
+            )?;
+            let bridge = Bridge::register(
+                &mut builder,
+                &self.spawner,
+                Arc::clone(&reads),
+                list_feed,
+                Arc::clone(&followers),
+                live_settings.clone(),
+                ToolSources {
+                    providers: Arc::clone(&providers.registry),
+                    host: Arc::clone(
+                        providers
+                            .ports
+                            .callback_tool_host
+                            .port()
+                            .expect("the tool server registers the callback host"),
+                    ),
+                    offered: offered.tools,
+                },
+            )?;
+            let terminals = Arc::clone(&session.terminals);
+            let caller_check = CallerCheck::new(
+                Arc::clone(&caller_process_reader),
+                Arc::new(move || terminals.process_ids().into_iter().collect()),
+                Arc::clone(&providers.provider_services),
+            );
+            let negotiator =
+                ProtocolNegotiator::new(session_token.clone(), caller_check.admission_check());
+            let subscriptions = Subscriptions::new(Arc::new(damage.clone()));
+            negotiator.register_handshake(&mut builder)?;
+            subscriptions.register_cancel(&mut builder)?;
+            let registry = Arc::new(builder.freeze());
+            let gates = gate_chain(&negotiator, &registry, status, reads, damage, &idle_memory);
+            assert!(
+                in_flight.set(Arc::downgrade(&gates.in_flight)).is_ok(),
+                "the gate chain is built once"
+            );
+            self.in_flight = Some(Arc::clone(&gates.in_flight));
+            let services = Arc::new(GatewayServices {
+                device_id: Some(machine_device_id),
+                dispatch: gates.dispatch,
+                registry,
+                negotiator,
+                subscriptions,
+                presence: inputs.presence,
+                hooks: Arc::new(ServingSocketHooks {
+                    in_flight: gates.in_flight,
+                    process_state: Arc::clone(&self.process_state),
+                    shells: restart::attach(&mut self.shells, inputs.shells, run_folder).await,
+                }),
+                page_host,
+            });
+            let gateway = bind_socket(
+                || {
+                    LocalGateway::start(
+                        Arc::clone(&services),
+                        Arc::clone(&caller_process_reader),
+                        &secure_defaults,
+                    )
+                },
                 run_folder,
-                caller_process_reader,
-                &caller_check,
-                &session_token,
-                gateway.guests.clone(),
-                self.work_stop.clone(),
+                session_token.clone(),
             )
-            .await,
-        );
-        remove_service_status(run_folder)
-            .await
-            .map_err(DaemonStartError::ServiceStatus)?;
-        self.check_stop("binding the socket")?;
+            .await?;
+            let gateway = self.gateway.insert(gateway);
+            self.terminal_bridge = Some(
+                terminal_bridge::serve(
+                    Arc::clone(&bridge),
+                    run_folder,
+                    caller_process_reader,
+                    &caller_check,
+                    &session_token,
+                    gateway.guests.clone(),
+                    self.work_stop.clone(),
+                )
+                .await,
+            );
+            remove_service_status(run_folder)
+                .await
+                .map_err(DaemonStartError::ServiceStatus)?;
+            self.check_stop("binding the socket")?;
+            Ok::<_, DaemonStartError>((services, bridge, tasks, restored))
+        };
+        let (services, bridge, tasks, restored) = Box::pin(open_gateway).await?;
         // A stop that ends the removal leaves the folder marked, so the next start goes on.
         if let Some(cut_short_export) = cut_short_export {
             tokio::spawn(cut_short_export.remove());
@@ -711,91 +670,78 @@ impl DaemonProcess {
                 }
             }
         };
-        let registration = self
-            .providers_registration
-            .insert(register_providers(&providers, index_opened));
+        self.providers_registration = Some(register_providers(&providers, index_opened));
         self.providers = Some(providers);
+        let (has_recovery_run, binding_cursors) =
+            Box::pin(self.recover_sessions(&followers, &inputs.cloud)).await;
         let session = self
             .session
             .as_ref()
             .expect("the session services are built before their follows begin");
-        // Attached before the recovery pass, whose resumes end runs on the bindings they open.
-        let binding_cursors = follow_binding_cursors(session, &followers);
-        // Close old windows before the recovery pass or socket can start new commands.
-        session.settle_command_windows().await;
-        // Recovery must mark damaged sessions before listing turn ends left by the last run.
-        let recovery_ran = Arc::new(Notify::new());
-        let recovered = Arc::clone(&recovery_ran);
-        self.turn_capturing = Some(
-            session
-                .turn_capture
-                .start(&followers, async move { recovered.notified().await }),
-        );
-        // Settle the last stop before other log followers or folder watches start.
-        let has_recovery_run = self
-            .recovery
-            .as_ref()
-            .expect("the recovery pass is built with the start's inputs")
-            .run(&self.work_stop)
-            .await;
-        // An incomplete pass can leave damaged sessions unmarked. Defer dependent work.
-        if has_recovery_run {
-            recovery_ran.notify_one();
-            inputs.cloud.recover(&self.work_stop).await;
-        }
-        self.attention = Some(attention.start(self.work_stop.clone()).await?);
-        // After the pass, so no read or window start meets a run the last stop left live.
-        provider_accounts.start(&followers).await?;
-        self.provider_accounts = Some(provider_accounts);
-        inputs.cloud.poller.resume(None).await;
-        // After the pass too, so the repricing's start pass meets no run the last stop left live.
-        self.pricing = Some(pricing.start(&self.work_stop, !is_isolated));
-        // After the sweep, so a delivery the stop left pending is decided before it is sent.
-        if !is_isolated {
-            self.email_digest = Some(
-                inputs
-                    .email_digest
-                    .start(live_settings.clone(), self.work_stop.clone()),
-            );
-            self.web_address_sender =
-                Some(web_address_sender.start(live_settings.clone(), self.work_stop.clone()));
-        }
-        self.workspace_work
-            .as_mut()
-            .expect("the workspace services are built before their work begins")
-            .start();
-        self.session_attachments =
-            Some(start_session_attachments(session, &followers, binding_cursors).await?);
-        let directory = &session_messages.directory;
-        directory.follow_writers(session, &followers, self.work_stop.clone());
-        let repo = self
-            .repo
-            .as_ref()
-            .expect("the repository services are built before their work begins");
-        self.repo_attachments = Some(start_repo_attachments(repo, &followers).await?);
-        schedule_jobs(
-            &scheduler,
-            JobDeps {
-                writer,
-                diagnostic_expiry: Arc::new(DiagnosticExpiryDeps {
-                    data_folder: removal_root.clone(),
-                    live_files: live_diagnostic_files(service_log_files, drivers),
-                    configuration,
-                }),
-                data_folder: removal_root,
-                settings,
-                backups,
-                bun: (!is_isolated).then_some(bun),
-                version,
-                checkpoint_sweep: Arc::clone(&session.checkpoint_sweep),
-                turn_capture: Arc::clone(&session.turn_capture),
-            },
-        )
-        .await?;
-        artifacts
-            .start(&scheduler)
-            .map_err(DaemonStartError::ArtifactReaper)?;
+        let start_followers = async {
+            self.attention = Some(inputs.attention.start(self.work_stop.clone()).await?);
+            // After the pass, so no read or window start meets a run the last stop left live.
+            provider_accounts.start(&followers).await?;
+            self.provider_accounts = Some(provider_accounts);
+            inputs.cloud.poller.resume(None).await;
+            // Reprice only after recovery has settled the last daemon's runs.
+            self.pricing = Some(pricing.start(&self.work_stop, !is_isolated));
+            // After the sweep, so a delivery the stop left pending is decided before it is sent.
+            if !is_isolated {
+                self.email_digest = Some(
+                    inputs
+                        .email_digest
+                        .start(live_settings.clone(), self.work_stop.clone()),
+                );
+                self.web_address_sender = Some(
+                    inputs
+                        .web_address_sender
+                        .start(live_settings.clone(), self.work_stop.clone()),
+                );
+            }
+            self.workspace_work
+                .as_mut()
+                .expect("the workspace services are built before their work begins")
+                .start();
+            self.session_attachments =
+                Some(start_session_attachments(session, &followers, binding_cursors).await?);
+            let directory = &session_messages.directory;
+            directory.follow_writers(session, &followers, self.work_stop.clone());
+            let repo = self
+                .repo
+                .as_ref()
+                .expect("the repository services are built before their work begins");
+            self.repo_attachments = Some(start_repo_attachments(repo, &followers).await?);
+            schedule_jobs(
+                &scheduler,
+                JobDeps {
+                    writer,
+                    diagnostic_expiry: Arc::new(DiagnosticExpiryDeps {
+                        data_folder: removal_root.clone(),
+                        live_files: live_diagnostic_files(service_log_files, drivers),
+                        configuration,
+                    }),
+                    data_folder: removal_root,
+                    settings,
+                    backups,
+                    bun: (!is_isolated).then_some(bun),
+                    version,
+                    checkpoint_sweep: Arc::clone(&session.checkpoint_sweep),
+                    turn_capture: Arc::clone(&session.turn_capture),
+                },
+            )
+            .await?;
+            artifacts
+                .start(&scheduler)
+                .map_err(DaemonStartError::ArtifactReaper)?;
+            Ok::<(), DaemonStartError>(())
+        };
+        Box::pin(start_followers).await?;
         // A stop leaves the registration to the stop, which ends it within the drain bound.
+        let registration = self
+            .providers_registration
+            .as_mut()
+            .expect("provider registration starts before recovery");
         tokio::select! {
             finished = registration.finished() => {
                 finished.map_err(DaemonStartError::ProvidersRegistration)?;
@@ -816,59 +762,48 @@ impl DaemonProcess {
                 .attach_notice(),
             self.work_stop.clone(),
         ));
-        // Resume accepted file work before any new lead can take the checkout.
-        if has_recovery_run {
-            inputs.run_recovery.recover_files(&self.work_stop).await;
-        }
-        inputs
-            .switches
-            .rearm(&session.interventions, &queue.admission())
-            .await;
-        for (session_id, error) in queue
-            .recover()
-            .await
-            .map_err(|error| DaemonStartError::QueueRecovery(Box::new(error)))?
-        {
-            tracing::warn!(
-                %session_id,
-                error = &error as &(dyn Error + 'static),
-                "a session's waiting runs could not be recovered, so they wait for its next send"
-            );
-        }
-        inputs
-            .limits
-            .recover()
-            .await
-            .map_err(|error| DaemonStartError::QueueRecovery(Box::new(error)))?;
-        session_messages
-            .recover(restored, &tasks)
-            .await
-            .map_err(DaemonStartError::SessionMessages)?;
-        // A returning receipt needs its restored waiting call before it can wake the sender.
-        let remote = inputs.remote_control;
-        self.remote_control = Some(remote.start(services, live_settings, self.work_stop.clone()));
-        if has_recovery_run {
-            let status = &self.database.as_ref().expect("the database is open").status;
+        Box::pin(recovery::recover_queue(
+            session,
+            has_recovery_run.then_some(&inputs.run_recovery),
+            &inputs.switches,
+            &inputs.limits,
+            &self.work_stop,
+        ))
+        .await?;
+        let resume_deliveries = async {
+            session_messages
+                .recover(restored, &tasks)
+                .await
+                .map_err(DaemonStartError::SessionMessages)?;
+            // A returning receipt needs its restored waiting call before it can wake the sender.
+            let remote = inputs.remote_control;
+            self.remote_control =
+                Some(remote.start(services, live_settings, self.work_stop.clone()));
+            if has_recovery_run {
+                let status = &self.database.as_ref().expect("the database is open").status;
+                self.workflows
+                    .as_ref()
+                    .expect("workflows start before recovery")
+                    .engine
+                    .recover(|session_id| status.read_session_write_refusal(session_id).is_none())
+                    .await
+                    .map_err(DaemonStartError::WorkflowRecovery)?;
+                crate::ipc::handlers::repo::actions::watch::start(
+                    inputs.request_actions,
+                    inputs.request_cleanup,
+                    session_messages,
+                    self.work_stop.clone(),
+                    &followers,
+                );
+            }
             self.workflows
                 .as_ref()
                 .expect("workflows start before recovery")
-                .engine
-                .recover(|session_id| status.read_session_write_refusal(session_id).is_none())
-                .await
-                .map_err(DaemonStartError::WorkflowRecovery)?;
-            crate::ipc::handlers::repo::actions::watch::start(
-                inputs.request_actions,
-                inputs.request_cleanup,
-                session_messages,
-                self.work_stop.clone(),
-                &followers,
-            );
-        }
-        self.workflows
-            .as_ref()
-            .expect("workflows start before recovery")
-            .triggers
-            .start();
+                .triggers
+                .start();
+            Ok::<(), DaemonStartError>(())
+        };
+        Box::pin(resume_deliveries).await?;
         bridge.http_ready.send_replace(true);
         self.process_state.mark_ready();
         tracing::info!(
