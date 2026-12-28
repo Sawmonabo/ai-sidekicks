@@ -6,6 +6,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::mcp::server::policy::McpKeepOutPolicy;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWritableBindingRef};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_platforms::PathRules;
@@ -335,34 +336,41 @@ impl<'binding> ClaudeMcpWritePlace<'binding> {
 
     // The command saw the entire declaration. Never forward arbitrary stderr, even
     // a fragment with no quotes. Accept only complete replies naming this binding.
-    fn add_refusal(&self, message: &str) -> McpWriteFailureWords {
+    fn add_refusal(&self, message: &str) -> Option<McpServerWriteRefusal> {
+        let verdict = |prefix, suffix| {
+            McpWriteFailureWords::name_verdict(message, self.server_name, prefix, suffix)
+        };
+        let cannot_add = "Cannot add MCP server \"";
+        if let Some(words) = verdict(
+            "Invalid name ",
+            ". Names can only contain letters, numbers, hyphens, and underscores.",
+        )
+        .or_else(|| verdict(cannot_add, "\": this name is reserved."))
+        {
+            return Some(McpServerWriteRefusal::EntryInvalid { words });
+        }
+        for (suffix, policy) in [
+            (
+                "\": server is explicitly blocked by enterprise policy",
+                McpKeepOutPolicy::DeniedMcpServers,
+            ),
+            (
+                "\": not allowed by enterprise policy",
+                McpKeepOutPolicy::AllowedMcpServers,
+            ),
+        ] {
+            if let Some(words) = verdict(cannot_add, suffix) {
+                return Some(McpServerWriteRefusal::BlockedByPolicy { policy, words });
+            }
+        }
+        // An add was dispatched only for an absent name. A duplicate must name that scope.
         let conflict = match self.scope {
             "project" => " already exists in .mcp.json",
             "local" => " already exists in local config",
             "user" => " already exists in user config",
-            _ => return McpWriteFailureWords::service(""),
+            _ => return None,
         };
-        [
-            (
-                "Invalid name ",
-                ". Names can only contain letters, numbers, hyphens, and underscores.",
-            ),
-            (
-                "Cannot add MCP server \"",
-                "\": server is explicitly blocked by enterprise policy",
-            ),
-            (
-                "Cannot add MCP server \"",
-                "\": not allowed by enterprise policy",
-            ),
-            ("Cannot add MCP server \"", "\": this name is reserved."),
-            ("MCP server ", conflict),
-        ]
-        .into_iter()
-        .find_map(|(prefix, suffix)| {
-            McpWriteFailureWords::name_verdict(message, self.server_name, prefix, suffix)
-        })
-        .unwrap_or_else(|| McpWriteFailureWords::service(""))
+        verdict("MCP server ", conflict).map(|_| McpServerWriteRefusal::EntryChanged)
     }
 }
 
@@ -449,13 +457,16 @@ impl ClaudeMcpCommand<'_> {
         if ended.is_success() {
             return Ok(());
         }
-        let words = match ended.error_output.as_deref() {
-            None | Some(NO_OUTPUT) => McpWriteFailureWords::service(""),
+        let refusal = match ended.error_output.as_deref() {
+            None | Some(NO_OUTPUT) => None,
             Some(message) if command == ADD_COMMAND => self.place.add_refusal(message),
-            Some(message) => McpWriteFailureWords::provider(message),
+            Some(message) => Some(McpServerWriteRefusal::Provider {
+                words: McpWriteFailureWords::provider(message),
+            }),
         };
-        Err(McpServerWriteOutcome::Refused(
-            McpServerWriteRefusal::Provider { words },
+        Err(refusal.map_or_else(
+            || McpServerWriteOutcome::refused_in_words(""),
+            McpServerWriteOutcome::Refused,
         ))
     }
 }

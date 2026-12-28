@@ -8,6 +8,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::inventory::McpToolOverride;
+use sidekicks_contracts::mcp::server::policy::McpKeepOutPolicy;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWritableBindingRef};
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -236,6 +237,13 @@ pub enum McpServerWriteRefusal {
     /// The provider refused the write or the driver could not make it.
     Provider {
         /// What prevented the write.
+        words: McpWriteFailureWords,
+    },
+    /// The provider identified a policy that refused the server before publication.
+    BlockedByPolicy {
+        /// The rule the command identified, without assuming which layer set it.
+        policy: McpKeepOutPolicy,
+        /// The command's answer about the server.
         words: McpWriteFailureWords,
     },
     /// The config's version moved past the one the write expected.

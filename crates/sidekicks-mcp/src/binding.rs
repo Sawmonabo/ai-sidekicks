@@ -4,8 +4,14 @@
 
 use std::path::PathBuf;
 
+use sidekicks_contracts::mcp::governance::McpServerBlockedByPolicyDetails;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
+use sidekicks_contracts::mcp::server::inventory::McpOverrideOrigin;
+use sidekicks_contracts::mcp::server::policy::{McpKeepOutPolicy, McpPolicyKeepOut};
 use sidekicks_contracts::place::PlacedPath;
+use sidekicks_provider::driver::mcp_server::write::McpWriteFailureWords;
+
+use crate::errors::McpRefusal;
 
 pub mod private;
 pub mod resolver;
@@ -129,10 +135,10 @@ pub(crate) fn root_folder(root: &PlacedPath) -> PathBuf {
 /// machine-wide when a caller has no account or project.
 pub(crate) fn check_policy(
     binding: &McpServerBindingRef,
-    policies: &[sidekicks_contracts::mcp::server::policy::McpPolicyKeepOut],
+    policies: &[McpPolicyKeepOut],
     root: Option<&PlacedPath>,
     account: Option<&sidekicks_contracts::provider::account::record::ProviderAccountId>,
-) -> Result<(), crate::errors::McpRefusal> {
+) -> Result<(), McpRefusal> {
     if let Some(policy) = policies.iter().find(|policy| {
         policy
             .project_root
@@ -143,15 +149,28 @@ pub(crate) fn check_policy(
                 .as_ref()
                 .is_none_or(|id| Some(id) == account)
     }) {
-        return Err(crate::errors::McpRefusal::ServerBlockedByPolicy(Box::new(
-            sidekicks_contracts::mcp::governance::McpServerBlockedByPolicyDetails {
-                provider: binding.provider().clone(),
-                server_name: binding.server_name().clone(),
-                policy: policy.policy,
-                origin: policy.origin.clone(),
-                provider_failure_detail: None,
-            },
-        )));
+        return Err(blocked_by_policy(
+            binding,
+            policy.policy,
+            policy.origin.clone(),
+            None,
+        ));
     }
     Ok(())
+}
+
+/// Keep the facts the inventory or the provider's own refusal actually identified.
+pub(crate) fn blocked_by_policy(
+    binding: &McpServerBindingRef,
+    policy: Option<McpKeepOutPolicy>,
+    origin: Option<McpOverrideOrigin>,
+    words: Option<&McpWriteFailureWords>,
+) -> McpRefusal {
+    McpRefusal::ServerBlockedByPolicy(Box::new(McpServerBlockedByPolicyDetails {
+        provider: binding.provider().clone(),
+        server_name: binding.server_name().clone(),
+        policy,
+        origin,
+        provider_failure_detail: words.and_then(McpWriteFailureWords::provider_failure_detail),
+    }))
 }

@@ -5,6 +5,7 @@ use sidekicks_provider::driver::mcp_server::write::{
     McpServerObserved, McpServerWriteRefusal, McpWriteFailureWords,
 };
 
+use crate::binding::blocked_by_policy;
 use crate::errors::{McpConfigFileInvalid, McpConfigWriteConflict, McpRefusal};
 
 /// The daemon's words for a config file another writer held past the write's wait.
@@ -26,6 +27,9 @@ pub(crate) fn mcp_refusal_of_write(
             binding: Box::new(binding.clone()),
             words,
         },
+        McpServerWriteRefusal::BlockedByPolicy { policy, words } => {
+            blocked_by_policy(binding, Some(policy), None, Some(&words))
+        }
         McpServerWriteRefusal::ConfigFileBusy => McpRefusal::ProviderRefusedWrite {
             binding: Box::new(binding.clone()),
             words: McpWriteFailureWords::service(CONFIG_FILE_BUSY_WORDS),
