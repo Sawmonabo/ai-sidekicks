@@ -36,8 +36,8 @@ use crate::groups::store::{
 /// Why a group verb failed; a refused verb keeps nothing.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionGroupError {
-    /// The verb was refused: `session.notFound`, `session.group.refused` or
-    /// `session.group.nameTaken`.
+    /// Refusals use `session.notFound`, `session.group.refused`, `session.group.nameTaken`
+    /// or `session.changeRefused` for a read-only session.
     #[error(transparent)]
     Refused(#[from] DomainError),
     /// The write was not kept.
@@ -79,7 +79,7 @@ impl SessionGroupService {
     /// Makes a group in the session's project with the session moved into it. Fails with
     /// [`SessionGroupError::Refused`]: `session.notFound`, `session.group.refused` for a chat or a
     /// session whose project was forgotten, or `session.group.nameTaken` when another group of the
-    /// project holds the name ignoring case.
+    /// project holds the name ignoring case. A read-only session returns `session.changeRefused`.
     pub async fn create(
         &self,
         request: &SessionGroupCreateRequest,
@@ -126,6 +126,7 @@ impl SessionGroupService {
     /// Moves the session into a group of its own project, or out of any group with `groupId`
     /// `null`. Returns whether the membership changed. Fails with `session.notFound` or
     /// `session.group.refused` for a chat or a group not in the session's project.
+    /// A read-only session returns `session.changeRefused`.
     pub async fn move_session(
         &self,
         request: &SessionGroupMoveRequest,
@@ -164,6 +165,7 @@ impl SessionGroupService {
     }
 
     /// Removes the session only while it still belongs to this group.
+    /// A read-only session returns `session.changeRefused`.
     pub async fn remove_member(
         &self,
         session_id: SessionId,

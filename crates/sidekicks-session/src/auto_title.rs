@@ -3,11 +3,11 @@
 //! nothing or fails, the first words of the first message are the name. The name is written
 //! through the naming path only while the session is still unnamed, so a name the person typed,
 //! before or during, always wins, and a rename to a name while the pass runs cancels it. A session
-//! whose name the person clears is named again the same way, a pass under way finishing as that
-//! naming, and the fresh name is told to its providers, since no provider takes an empty name. A
-//! session left unnamed while the daemon was not following it is named at the next start, one
-//! session at a time. The same name, or those first words, give a worktree's name its title. A
-//! message of files alone reads what it carries wherever its first words stand, worded here once.
+//! whose name the person clears locally is named again the same way. A carried completion or
+//! clear never requests another pass. The fresh name is told to its providers, since no provider
+//! takes an empty name. A session left unnamed while the daemon was not following it is named
+//! at the next start, one session at a time. A worktree uses the same name or the first words
+//! of the message. For files alone it uses a description of the attachments.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -58,12 +58,28 @@ pub const SESSION_AUTO_TITLE_STATEMENT_CAPACITY: usize = 7;
 /// What joins one reply message to the next in the reply the pass reads.
 const REPLY_MESSAGE_SEPARATOR: &str = "\n\n";
 
-// A lead run's completion; a subagent's run reports to its parent, never to the person.
-const FIRST_COMPLETED_RUN_SQL: &str = "SELECT event.run_id, event.sequence, event.historical
+// Select the first lead completion before checking its origin. A returning session may
+// still have its local first run but owe its empty name to a clear on the other computer.
+// Only the latest rename after that run matters, so a fresh local clear still works.
+const NAMING_SEQUENCE_SQL: &str = "SELECT CASE
+    WHEN event.historical = 0 AND COALESCE((
+        SELECT renamed.historical FROM session_events AS renamed
+        WHERE renamed.session_id = event.session_id AND renamed.type = @renamedType
+          AND renamed.sequence > event.sequence
+        ORDER BY renamed.sequence DESC LIMIT 1
+    ), 0) = 0 THEN event.sequence END
   FROM session_events AS event JOIN runs AS run ON run.run_id = event.run_id
-  WHERE event.session_id = @sessionId AND event.type = @completedType
+  WHERE event.session_id = session.id AND event.type = @completedType
     AND run.parent_run_id IS NULL
   ORDER BY event.sequence LIMIT 1";
+
+static FIRST_COMPLETED_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT completion.run_id, completion.sequence FROM sessions AS session
+         JOIN session_events AS completion ON completion.session_id = session.id
+         WHERE session.id = @sessionId AND completion.sequence = ({NAMING_SEQUENCE_SQL})"
+    )
+});
 
 const NAMING_SOURCE_SQL: &str = "SELECT name, first_message_preview FROM sessions
   WHERE id = @sessionId";
@@ -87,13 +103,14 @@ static RUN_REPLY_SQL: LazyLock<String> = LazyLock::new(|| {
 // An unnamed session whose lead run completed an exchange, a cleared one among them. Oldest
 // first: the daemon mints session ids as UUIDv7s, whose text sorts by the millisecond each session
 // was made, so a backlog is named in the order it was made.
-const UNNAMED_COMPLETED_SQL: &str = "SELECT session.id FROM sessions AS session
-  WHERE session.name IS NULL AND session.first_message_preview IS NOT NULL
-    AND (SELECT event.historical FROM session_events AS event JOIN runs AS run
-                  ON run.run_id = event.run_id
-                 WHERE event.session_id = session.id AND event.type = @completedType
-                   AND run.parent_run_id IS NULL ORDER BY event.sequence LIMIT 1) = 0
-  ORDER BY session.id";
+static UNNAMED_COMPLETED_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT session.id FROM sessions AS session
+         WHERE session.name IS NULL AND session.first_message_preview IS NOT NULL
+           AND ({NAMING_SEQUENCE_SQL}) IS NOT NULL
+         ORDER BY session.id"
+    )
+});
 
 /// Why the naming inputs did not read.
 #[derive(Debug, thiserror::Error)]
@@ -239,11 +256,15 @@ impl SessionAutoTitle {
         let follower_runtime = runtime.clone();
         // Runs on the writer's pump, so it only spawns the pass or cancels it.
         let attachment = followers.follow_all(move |event| {
-            if event.envelope.is_historical() {
-                return Ok(());
-            }
             let session_id = event.envelope.session_id();
             let event_type = event.envelope.event_type();
+            if event.envelope.is_historical() {
+                if event_type == SessionEventType::SessionRenamed {
+                    // A previous pass could have yielded ownership for an account move.
+                    auto_title.cancel_pass(session_id);
+                }
+                return Ok(());
+            }
             if event_type == SessionEventType::AgentRunCompleted {
                 auto_title.spawn_pass(session_id, Some(event.sequence), &follower_runtime);
             } else if event_type == SessionEventType::SessionRenamed {
@@ -508,7 +529,7 @@ impl SessionAutoTitle {
         false
     }
 
-    // A rename to a name landed: the session's pass under way ends and writes nothing.
+    // A new name or a carried rename ends the pending pass without a write.
     fn cancel_pass(&self, session_id: SessionId) {
         let canceled = self.lock_pending().by_session.remove(&session_id);
         if let Some(pass) = canceled {
@@ -661,24 +682,22 @@ fn read_naming_input(
     let session = session_id.text();
     let completed_type = SessionEventType::AgentRunCompleted.as_str();
     let first_run = snapshot
-        .prepare_cached(FIRST_COMPLETED_RUN_SQL)?
+        .prepare_cached(&FIRST_COMPLETED_RUN_SQL)?
         .query_row(
             named_params! {
                 "@sessionId": session.as_str(),
                 "@completedType": completed_type,
+                "@renamedType": SessionEventType::SessionRenamed.as_str(),
             },
             |row| {
                 Ok((
                     text_column(row, 0, |text| RunId::new(&text))?,
                     row.get::<_, i64>(1)?,
-                    row.get::<_, bool>(2)?,
                 ))
             },
         )
         .optional()?;
-    // Check the first exchange itself. A later local completion or a cleared name
-    // cannot turn a carried exchange into a fresh paid request.
-    let Some((run_id, first_sequence, false)) = first_run else {
+    let Some((run_id, first_sequence)) = first_run else {
         return Ok(None);
     };
     if completed_at.is_some_and(|sequence| i64::from(sequence) != first_sequence) {
@@ -775,10 +794,11 @@ fn read_run_reply(
 
 fn read_unnamed_completed(reader: &Connection) -> rusqlite::Result<Vec<SessionId>> {
     reader
-        .prepare_cached(UNNAMED_COMPLETED_SQL)?
+        .prepare_cached(&UNNAMED_COMPLETED_SQL)?
         .query_map(
             named_params! {
                 "@completedType": SessionEventType::AgentRunCompleted.as_str(),
+                "@renamedType": SessionEventType::SessionRenamed.as_str(),
             },
             |row| text_column(row, 0, |text| SessionId::new(&text)),
         )?
