@@ -9,6 +9,29 @@ import { isTextEntryTarget } from "#renderer/lib/editable-target.js";
 
 import type { DraftCaret } from "#renderer/store/session/sent-messages.js";
 
+/** The selection in the mounted line, including a selection inside a newer draft. */
+export function lineSelection(line: HTMLTextAreaElement): DraftCaret {
+  return {
+    selectionStart: line.selectionStart,
+    selectionEnd: line.selectionEnd,
+    selectionDirection: line.selectionDirection,
+    textLength: line.value.length,
+  };
+}
+
+/** Apply a transferred selection before the field takes the next keystroke. */
+export function restoreSelection(caret: DraftCaret | undefined, line: HTMLTextAreaElement): void {
+  if (
+    caret &&
+    (caret.selectionStart !== line.selectionStart ||
+      caret.selectionEnd !== line.selectionEnd ||
+      (caret.selectionDirection !== undefined &&
+        caret.selectionDirection !== line.selectionDirection))
+  ) {
+    line.setSelectionRange(caret.selectionStart, caret.selectionEnd, caret.selectionDirection);
+  }
+}
+
 /**
  * What the empty line says, by the session's shape; the same for every send, since Send has no
  * mode.

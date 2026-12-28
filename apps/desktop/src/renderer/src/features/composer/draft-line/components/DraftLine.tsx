@@ -7,14 +7,7 @@ import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js
 import { visibleSessionsTrackList } from "#renderer/store/window/store.js";
 import { ViewDismissalsContext } from "#renderer/hooks/useViewDismissal.js";
 import { isPlainEscape, isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
-import {
-  useCallback,
-  useContext,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useSyncExternalStore,
-} from "react";
+import { useCallback, useContext, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { wakeMarkdownWorker } from "#renderer/components/Markdown/worker/wake.js";
 import { useVoiceControls, type SpeechLine } from "../../voice/hooks/useVoiceControls.js";
 import { TextBox } from "#renderer/components/TextBox/TextBox.js";
@@ -26,7 +19,6 @@ import { readComposerTarget } from "../../target.js";
 import { type SessionShape } from "@ai-sidekicks/contracts/session/methods";
 import { type ComposerProps } from "#renderer/registries/composer/registry.js";
 import { COMPOSER_DRAFT_MAX_ROWS } from "../../bounds.js";
-import { useComposerDraftText } from "../../hooks/useComposerDraftText.js";
 import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { selectSessionShape } from "#renderer/store/session/selectors.js";
 import { DRAFT_LINE_CLASS_NAME, DRAFT_PLACEHOLDERS, isCaretFreeFor } from "../caret.js";
@@ -54,13 +46,12 @@ export function DraftLine(props: DraftLineProps): React.JSX.Element {
   const { composerRequests } = props.sessionStore;
   const edit = useSyncExternalStore(composerRequests.subscribe, composerRequests.editSnapshot);
   const draftKey = composerDraftKey(props.sessionStore.sessionId);
+  // A conversation lock replaces the voice-enabled field while the composer is inert.
+  const resumeTyping = useRef(false);
+  const line = { ...props, draftKey, shape, resumeTyping };
   return (
     <>
-      {props.voice ? (
-        <SpokenLine {...props} voice={props.voice} draftKey={draftKey} shape={shape} />
-      ) : (
-        <MessageLine {...props} draftKey={draftKey} shape={shape} />
-      )}
+      {props.voice ? <SpokenLine {...line} voice={props.voice} /> : <MessageLine {...line} />}
       {edit?.discardRequested === true ? (
         <div className="meridian-composer__discard">
           Discard changes?
@@ -91,6 +82,7 @@ export function MessageLine(
     readonly bridge?: ComposerProps["bridge"];
     readonly frameStore?: ComposerProps["frameStore"];
     readonly sessionStore?: ComposerProps["sessionStore"];
+    readonly resumeTyping?: React.RefObject<boolean>;
     readonly draftKey: string;
     readonly shape: SessionShape | undefined;
   },
@@ -99,11 +91,14 @@ export function MessageLine(
   const preview = speech?.preview;
   const placeholder =
     speech?.placeholder ?? (shape === undefined ? undefined : DRAFT_PLACEHOLDERS[shape]);
-  const { text } = useComposerDraftText(draftStore, draftKey);
+  const {
+    fieldRef: lineRef,
+    onChange: writeInput,
+    value: text,
+  } = useDraftInput(draftStore, draftKey);
   // Never send or autosave provisional words. Typing and dictation have
   // priority and the ordinary draft hand-back merges only a confirmed cut.
   const returning = !text && !speech?.locked && !preview ? props.returning : undefined;
-  const { fieldRef: lineRef, onChange: writeInput } = useDraftInput(draftStore, draftKey);
   const recall = useSentMessageRecall(props, lineRef);
   const onChange = useCallback(
     (event: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -193,18 +188,33 @@ export function MessageLine(
   const wasFocused = useRef<boolean | undefined>(undefined);
   const entryCaretAtMount = useRef(props.sessionStore?.entryCaret);
   const rowRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
+  const { resumeTyping } = props;
+  useLayoutEffect(() => {
+    const line = lineRef.current;
+    if (!line || !resumeTyping) return;
+    return () => {
+      if (line === line.ownerDocument.activeElement) resumeTyping.current = true;
+    };
+  }, [lineRef, resumeTyping]);
+  useLayoutEffect(() => {
     const previous = wasFocused.current;
     wasFocused.current = isFocused;
     const row = rowRef.current;
-    if (!isFocused || row === null || (previous === true && !isFrameFolded)) return;
+    if (
+      !isFocused ||
+      row === null ||
+      row.closest("[inert]") ||
+      (previous === true && !isFrameFolded)
+    )
+      return;
     const { activeElement, body } = row.ownerDocument;
     const takeFocus =
-      previous === undefined
+      previous === undefined && !resumeTyping?.current
         ? entryCaretAtMount.current?.claim() !== false && isCaretFreeFor(row)
         : activeElement === body || activeElement?.closest("[inert]") != null;
+    if (resumeTyping) resumeTyping.current = false;
     if (takeFocus) lineRef.current?.focus();
-  }, [isFocused, isFrameFolded]);
+  }, [isFocused, isFrameFolded, lineRef, resumeTyping]);
 
   return (
     <div ref={rowRef} className="meridian-composer__send">
@@ -269,6 +279,7 @@ export function MessageLine(
 function SpokenLine(
   props: DraftLineProps & {
     readonly voice: NonNullable<DraftLineProps["voice"]>;
+    readonly resumeTyping: React.RefObject<boolean>;
     readonly draftKey: string;
     readonly shape: SessionShape | undefined;
   },

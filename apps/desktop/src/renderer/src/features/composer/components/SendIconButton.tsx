@@ -36,7 +36,14 @@ export function SendIconButton(props: SendIconButtonProps): React.JSX.Element {
         aria-busy={props.isSending === true}
         disabled={props.isSending === true || props.isDisabled === true}
         data-empty={props.isEmpty ? "" : undefined}
-        onClick={props.onPress}
+        onClick={(event) => {
+          // Each Send shares a row with its own text box. Return the caret before dispatch
+          // can disable the button or open another control, never on a late reply.
+          event.currentTarget.parentElement
+            ?.querySelector("textarea")
+            ?.focus({ preventScroll: true });
+          props.onPress?.();
+        }}
       >
         <Glyph name="arrow-up" />
       </button>

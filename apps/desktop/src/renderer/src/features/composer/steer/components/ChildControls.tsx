@@ -138,13 +138,7 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
       ),
     [clock],
   );
-  const { heldDraft, reading } = useHeldDraft(
-    bridge,
-    sessionStore,
-    draftStore,
-    lineCaret,
-    child.childHandle,
-  );
+  const { heldDraft, reading } = useHeldDraft(bridge, sessionStore, draftStore, child.childHandle);
   const editing = useServeComposerRequests(
     sessionStore,
     draftStore,

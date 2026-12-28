@@ -1,7 +1,7 @@
 // A waiting or historical edit owns a temporary composer. The session's original draft keeps
 // receiving hand-backs, copies and service updates while the person edits another row.
 
-import { useCallback, useEffect, useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
 import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
 
@@ -36,14 +36,6 @@ export function useServeComposerRequests(
   const latestSendNow = useLatestRef(sendNow);
   const { composerRequests } = sessionStore;
   const current = useSyncExternalStore(composerRequests.subscribe, composerRequests.editSnapshot);
-  const restoreCaret = useCallback(() => {
-    lineCaret?.place(() =>
-      composerRequests.editSnapshot() === undefined ? heldDraft.takeReturnedCaret() : undefined,
-    );
-  }, [composerRequests, heldDraft, lineCaret]);
-  useEffect(() => {
-    if (!current) restoreCaret();
-  }, [current, restoreCaret]);
   useEffect(() => {
     return composerRequests.serve({
       hasAttachment: (id) => heldDraft.hasAttachment(id),
@@ -63,7 +55,6 @@ export function useServeComposerRequests(
           const caret = lineCaret?.read();
           if (caret) lineCaret?.place(caret);
         }
-        if (handBack.caret !== undefined) restoreCaret();
         return await saved;
       },
       beginEdit: (edit) => {
@@ -131,16 +122,7 @@ export function useServeComposerRequests(
       },
       sendNow: (queueItemId) => latestSendNow.current(queueItemId),
     });
-  }, [
-    composerRequests,
-    draftStore,
-    draftKey,
-    heldDraft,
-    latestSendNow,
-    lineCaret,
-    restoreCaret,
-    staging,
-  ]);
+  }, [composerRequests, draftStore, draftKey, heldDraft, latestSendNow, lineCaret, staging]);
   return current === undefined
     ? undefined
     : editComposition(current.held, draftKey, current, staging);

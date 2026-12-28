@@ -21,7 +21,6 @@ import type { SessionStore } from "#renderer/store/session/store.js";
 import { stagingCallsOver } from "../attachments/hooks/useComposerStaging.js";
 import { ComposerStaging } from "../attachments/staging.js";
 import { composerDraftKey, steerDraftKey } from "../draft-line/draft-key.js";
-import type { DraftLineCaret } from "../draft-line/send/controller-contract.js";
 import { readSendReceipts } from "../draft-line/send/dispatch.js";
 import { ComposerHeldDraft } from "../held-draft/holder.js";
 import type { HeldDraftReading } from "../held-draft/files.js";
@@ -127,7 +126,6 @@ export function useHeldDraft(
   bridge: PlatformBridge,
   sessionStore: SessionStore,
   draftStore: DraftStore,
-  lineCaret: DraftLineCaret,
   child?: string,
 ): HeldDraftBinding {
   const clock = useClock();
@@ -153,15 +151,6 @@ export function useHeldDraft(
     };
   }, [bridge, sessionId, heldDraft, ownerWindow]);
   const reading = useSyncExternalStore(heldDraft.subscribe, heldDraft.snapshot);
-  useEffect(() => {
-    if (heldDraft.hasReturnedCaret) {
-      lineCaret.place(() =>
-        sessionStore.composerRequests.editSnapshot() === undefined
-          ? heldDraft.takeReturnedCaret()
-          : undefined,
-      );
-    }
-  }, [heldDraft, lineCaret, reading, sessionStore]);
   return { heldDraft, staging, reading };
 }
 

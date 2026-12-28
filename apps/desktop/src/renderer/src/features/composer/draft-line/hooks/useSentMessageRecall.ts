@@ -8,7 +8,7 @@ import {
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { useQuestionForMessage } from "../../question-card/QueuedQuestions.js";
 import { useHasWaitingQuestion } from "../../question-card/SessionQuestions.js";
-import { caretAtEnd, caretAtStart } from "../caret.js";
+import { caretAtEnd, caretAtStart, lineSelection } from "../caret.js";
 
 /** Walk one session without caching its transcript. Search leaves the draft untouched until accepted. */
 export function useSentMessageRecall(
@@ -118,11 +118,7 @@ export function useSentMessageRecall(
     const current = walk.current?.message.text === text ? walk.current : undefined;
     const older = event.key === "ArrowUp";
     if (!current && (!older || text !== "")) return;
-    const caret = {
-      selectionStart: field.selectionStart,
-      selectionEnd: field.selectionEnd,
-      textLength: text.length,
-    };
+    const caret = lineSelection(field);
     if (!caretAtStart(caret) && !caretAtEnd(caret)) return;
     event.preventDefault();
     event.stopPropagation();

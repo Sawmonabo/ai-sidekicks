@@ -76,7 +76,6 @@ export class ComposerHeldDraft {
   #returnedEntry: DraftEntry | undefined;
   /** A command keeps its receipt only on the draft entry from that press. */
   public unansweredWorkflow: { entry: DraftEntry; request: WorkflowRunStartRequest } | undefined;
-  #pendingCaret: DraftHandBack["caret"];
   #isRestoring = false;
   /** The newest revision taken or saved here: the one the next save is typed over. */
   #revision = 0;
@@ -169,19 +168,25 @@ export class ComposerHeldDraft {
     const hasUnsavedTyping = !sameDraft(own, previous);
     const landed = hasUnsavedTyping ? mergeDrafts(held, own, previous, prepended) : held;
     this.#synced = held;
-    this.#pendingCaret = undefined;
     this.#returns.changeSettings(own.extras, landed.extras);
+    let carried = false;
     if (prepended || own.text !== previous.text) {
       this.#returns.prepend(landed.text, held.extras, previous.extras);
-      this.#writeReturns(landed.text);
-    } else {
+      // Only a verified suffix still owns its selection, even if Edit brought a caret too.
+      const keepsDraft = landed.text === own.text || landed.text.endsWith(`\n${own.text}`);
+      carried = this.#writeReturns(landed.text, keepsDraft ? { start: 0, end: 0 } : undefined);
+    } else if (landed.text !== own.text) {
       this.#draftStore.write(this.#draftKey, landed.text);
     }
     const press = this.#saving?.takeEditedPress?.(frame.held);
     if (press) {
       for (const [key, form] of press.callFormByPick) this.#callFormByPick.set(key, form);
       this.#returnedEntry = this.#draftStore.read(this.#draftKey);
-      this.#pendingCaret = press.caret && { ...press.caret, textLength: landed.text.length };
+      if (press.caret && !carried && this.#returnedEntry)
+        this.#draftStore.rememberSelection(this.#returnedEntry, {
+          ...press.caret,
+          textLength: landed.text.length,
+        });
     }
     this.#showFiles(landed.extras, frame);
     if (hasUnsavedTyping || this.#saveWatchers.length > 0) {
@@ -263,18 +268,6 @@ export class ComposerHeldDraft {
   /** Retrying a failed save must never reinsert a chip removed from the draft. */
   public hasAttachment(id: string): boolean {
     return this.#reading.extras.attachments?.some((artifactId) => artifactId === id) === true;
-  }
-
-  /** A draft stream can restore a committed Edit while its composer stays mounted. */
-  public get hasReturnedCaret(): boolean {
-    return this.#pendingCaret !== undefined;
-  }
-
-  /** Restore the selection of an unchanged failed press once, when its composer returns. */
-  public takeReturnedCaret(): DraftHandBack["caret"] {
-    const caret = this.#pendingCaret;
-    this.#pendingCaret = undefined;
-    return this.#draftStore.read(this.#draftKey) === this.#returnedEntry ? caret : undefined;
   }
 
   /** Only an explicit choice can replace a stale address with the same spelling. */
@@ -540,22 +533,21 @@ export class ComposerHeldDraft {
     if (unanswered !== undefined) {
       unanswered.onConfirmation = () => this.#withdraw(handBack);
     }
-    this.#writeReturns(text);
+    const carried = this.#writeReturns(text, { start, end: start });
     if (handBack.unansweredWorkflow && !typed && first && this.#returnedEntry)
       this.unansweredWorkflow = {
         entry: this.#returnedEntry,
         request: handBack.unansweredWorkflow,
       };
     const caret = handBack.caret;
-    if (caret && this.#returnedEntry) {
+    if (caret && this.#returnedEntry && !carried) {
       // A later failed press sits after earlier returns and before anything typed since.
-      this.#pendingCaret = {
+      this.#draftStore.rememberSelection(this.#returnedEntry, {
+        ...caret,
         selectionStart: start + Math.min(caret.selectionStart, handBack.words.length),
         selectionEnd: start + Math.min(caret.selectionEnd, handBack.words.length),
         textLength: this.#returnedEntry.text.length,
-      };
-    } else {
-      this.#pendingCaret = undefined;
+      });
     }
     this.#publish({
       ...this.#reading,
@@ -650,6 +642,7 @@ export class ComposerHeldDraft {
     if (this.#mayRefill && !this.#draftStore.read(this.#draftKey)) {
       this.#draftStore.write(this.#draftKey, this.#synced.text);
       if (this.#returnedEntry?.text === this.#synced.text) {
+        this.#draftStore.carrySelection(this.#returnedEntry, this.#draftStore.read(this.#draftKey));
         this.#returnedEntry = this.#draftStore.read(this.#draftKey);
       }
     }
@@ -704,11 +697,16 @@ export class ComposerHeldDraft {
     this.#releaseLine = undefined;
   }
 
-  #writeReturns(text: string): void {
+  #writeReturns(text: string, changed: DraftEntry["replaced"]): boolean {
+    const before = this.#draftStore.read(this.#draftKey);
     this.#isRestoring = true;
     try {
       this.#draftStore.write(this.#draftKey, text);
       this.#returnedEntry = this.#draftStore.read(this.#draftKey);
+      return (
+        changed !== undefined &&
+        this.#draftStore.carrySelection(before, this.#returnedEntry, changed)
+      );
     } finally {
       this.#isRestoring = false;
     }
@@ -719,14 +717,12 @@ export class ComposerHeldDraft {
     if (entry !== this.unansweredWorkflow?.entry) this.unansweredWorkflow = undefined;
     if (entry === this.#returnedEntry) return;
     const extras = this.#returns.edited(entry?.text ?? "", entry?.replaced, this.#reading.extras);
-    this.#pendingCaret = undefined;
     if (this.#returns.isEmpty) this.#forgetReturns();
     else this.#returnedEntry = entry;
     if (extras !== this.#reading.extras) this.#publish({ ...this.#reading, extras });
   }
 
   #forgetReturns(): void {
-    this.#pendingCaret = undefined;
     this.#returns.clear();
     this.#returnedEntry = undefined;
   }
@@ -741,9 +737,7 @@ export class ComposerHeldDraft {
       this.#releaseIdle();
       return;
     }
-    this.#pendingCaret = undefined;
-    if (remaining.text !== (this.#draftStore.read(this.#draftKey)?.text ?? ""))
-      this.#writeReturns(remaining.text);
+    if (remaining.removed) this.#writeReturns(remaining.text, remaining.removed);
     this.#showFiles(remaining.extras, { files: [], retryFiles: this.#reading.retryFiles });
     this.saveNow();
   }

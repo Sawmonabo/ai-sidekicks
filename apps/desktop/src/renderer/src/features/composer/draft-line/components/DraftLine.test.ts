@@ -120,53 +120,70 @@ describe("DraftLine — the unsent body lives in the supplied draft store", () =
 });
 
 describe("DraftLine — a failed message comes back", () => {
-  it("takes its row out, puts the words back and leaves `Send failed` without an unknown cause", async () => {
-    let rejectSend: (rejection: unknown) => void = () => undefined;
-    const sessionStore = openSessionStore();
-    const { line, result } = mountDraftLine({
-      calls: sendCallsAnswering(
-        async () =>
-          await new Promise((_resolve, reject) => {
-            rejectSend = reject;
-          }),
-      ),
-      draftStore: new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT }),
-      sessionStore,
-    });
-
-    fireEvent.change(line, { target: { value: "keep going on the parser" } });
-    await act(async () => {
-      pressSend(result.container);
-    });
-    // In the flow from the press, before the service answers, and out of the line.
-    const [pressed] = sessionStore.sentMessages.snapshot();
-    expect(pressed).toStrictEqual({
-      kind: "sent",
-      key: expect.any(String),
-      content: "keep going on the parser",
-      sentAt: expect.any(String),
-    });
-    expect(line.value).toBe("");
-
-    await act(async () => {
-      rejectSend({
-        code: "agent.queueItem.persistenceUnavailable",
-        message: "The queue cannot be stored right now.",
+  it.each(["without", "with"])(
+    "restores a failed message %s newer typing and leaves only `Send failed`",
+    async (typing) => {
+      let rejectSend: (rejection: unknown) => void = () => undefined;
+      const sessionStore = openSessionStore();
+      const { line, result } = mountDraftLine({
+        calls: sendCallsAnswering(
+          async () =>
+            await new Promise((_resolve, reject) => {
+              rejectSend = reject;
+            }),
+        ),
+        draftStore: new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT }),
+        sessionStore,
       });
-    });
 
-    expect(line.value).toBe("keep going on the parser");
-    expect(sessionStore.sentMessages.snapshot()).toStrictEqual([
-      {
-        kind: "failed",
-        key: pressed?.key,
-        label: "Send failed",
-        failedAt: expect.any(String),
-        afterEventId: undefined,
-      },
-    ]);
-    expect(result.container.querySelector(".meridian-refusal--inline")).toBeNull();
-  });
+      fireEvent.change(line, { target: { value: "keep going on the parser" } });
+      // A native pointer press moves focus before click.
+      result.getByRole("button", { name: "Send" }).focus();
+      await act(async () => {
+        pressSend(result.container);
+      });
+      expect(line.ownerDocument.activeElement).toBe(line);
+      // In the flow from the press, before the service answers, and out of the line.
+      const [pressed] = sessionStore.sentMessages.snapshot();
+      expect(pressed).toStrictEqual({
+        kind: "sent",
+        key: expect.any(String),
+        content: "keep going on the parser",
+        sentAt: expect.any(String),
+      });
+      expect(line.value).toBe("");
+
+      if (typing === "with") {
+        fireEvent.change(line, {
+          target: { value: "one three", selectionStart: 3, selectionEnd: 3 },
+        });
+      }
+      await act(async () => {
+        rejectSend({
+          code: "agent.queueItem.persistenceUnavailable",
+          message: "The queue cannot be stored right now.",
+        });
+      });
+
+      if (typing === "with") {
+        expect(line.value).toBe("keep going on the parser\none three");
+        expect(line.value.slice(0, line.selectionStart)).toBe("keep going on the parser\none");
+        expect(line.value.slice(line.selectionEnd)).toBe(" three");
+      } else {
+        expect(line.value).toBe("keep going on the parser");
+      }
+      expect(sessionStore.sentMessages.snapshot()).toStrictEqual([
+        {
+          kind: "failed",
+          key: pressed?.key,
+          label: "Send failed",
+          failedAt: expect.any(String),
+          afterEventId: undefined,
+        },
+      ]);
+      expect(result.container.querySelector(".meridian-refusal--inline")).toBeNull();
+    },
+  );
 });
 
 describe("DraftLine — one send in flight", () => {

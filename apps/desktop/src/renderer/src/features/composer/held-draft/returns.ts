@@ -215,20 +215,29 @@ export class DraftReturns {
   }
 
   /** Remove just the confirmed message and its line break, leaving neighboring edits alone. */
-  public withdraw(part: DraftHandBack, current: SessionDraftExtras): SessionDraft | undefined {
+  public withdraw(
+    part: DraftHandBack,
+    current: SessionDraftExtras,
+  ): (SessionDraft & { removed: DraftEntry["replaced"] }) | undefined {
     const range = this.#ranges.find((entry) => entry.part === part);
     if (!range) return undefined;
     this.#ranges = this.#ranges.filter((entry) => entry !== range);
+    let removed: DraftEntry["replaced"];
     if (part.words && !range.isEdited) {
       let { start, end } = range;
       if (end < this.#text.length) end++;
       else if (start > 0) start--;
+      removed = { start, end };
       this.#text = this.#text.slice(0, start) + this.#text.slice(end);
       for (const entry of this.#ranges) {
         if (entry.start > start) shiftRange(entry, start - Math.min(entry.start, end));
       }
     }
-    const draft = { text: this.#text, extras: this.#withoutPresses(current, [range.extras]) };
+    const draft = {
+      text: this.#text,
+      extras: this.#withoutPresses(current, [range.extras]),
+      removed,
+    };
     if (this.isEmpty) this.clear();
     return draft;
   }

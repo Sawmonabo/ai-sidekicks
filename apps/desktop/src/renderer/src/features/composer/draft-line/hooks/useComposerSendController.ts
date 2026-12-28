@@ -18,7 +18,7 @@ import type { ComposerCommandLineHandlers } from "../../command-list/line-handle
 import type { ComposerStaging } from "../../attachments/staging.js";
 import type { ComposerHeldDraft } from "../../held-draft/holder.js";
 import { readComposerTarget } from "../../target.js";
-import { draftLineIn, isCaretFreeFor } from "../caret.js";
+import { draftLineIn, isCaretFreeFor, lineSelection, restoreSelection } from "../caret.js";
 import type { DraftLineCaret, SendController } from "../send/controller-contract.js";
 import type { ComposerSendCalls } from "../send/dispatch.js";
 import { useSendController } from "../send/hooks/useSendController.js";
@@ -85,13 +85,7 @@ export function draftLineCaretIn(
   return {
     read: () => {
       const line = lineOf();
-      return line === null
-        ? undefined
-        : {
-            selectionStart: line.selectionStart,
-            selectionEnd: line.selectionEnd,
-            textLength: line.value.length,
-          };
+      return line === null ? undefined : lineSelection(line);
     },
     place: (selection, takeFocus = false) => {
       clock.scheduleFrame(() => {
@@ -106,7 +100,7 @@ export function draftLineCaretIn(
         const caret = typeof selection === "function" ? selection() : selection;
         if (!caret) return;
         line.focus();
-        line.setSelectionRange(caret.selectionStart, caret.selectionEnd);
+        restoreSelection(caret, line);
       });
     },
   };

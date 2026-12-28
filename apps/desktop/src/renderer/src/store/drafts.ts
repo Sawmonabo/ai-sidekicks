@@ -4,6 +4,7 @@
 import type { UnsentEdit } from "#renderer/components/UnsentText/UnsentText.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import type { DraftEdit } from "./session/composer-requests.js";
+import type { DraftCaret } from "./session/sent-messages.js";
 import { HeldValueKey, HeldValues } from "./session/held-values.js";
 
 /** Read the editors' own drafts, including while no pane can edit their original targets. */
@@ -78,6 +79,7 @@ export class DraftStore {
   readonly #subscribersByKey = new Map<string, Set<(draft: DraftEntry | undefined) => void>>();
   readonly #retained = new Map<string, () => void>();
   readonly #savedLines = new WeakSet<DraftEntry>();
+  readonly #selections = new WeakMap<DraftEntry, DraftCaret>();
   readonly #now: () => number;
   readonly #maximumDraftCount: number;
 
@@ -110,6 +112,37 @@ export class DraftStore {
 
   public read(draftKey: string): DraftEntry | undefined {
     return this.#draftsByKey.get(draftKey)?.entry;
+  }
+
+  /** A selection belongs to an exact edit, even when two drafts have identical words. */
+  public selectionFor(entry: DraftEntry): DraftCaret | undefined {
+    return this.#selections.get(entry);
+  }
+
+  public rememberSelection(entry: DraftEntry, caret: DraftCaret): void {
+    this.#selections.set(entry, caret);
+  }
+
+  /** Move a selection with a draft or across an insertion or deletion of returned words. */
+  public carrySelection(
+    before: DraftEntry | undefined,
+    after: DraftEntry | undefined,
+    changed?: DraftEntry["replaced"],
+  ): boolean {
+    // A trailing newline already puts the person on the next line, even when it's empty.
+    if (!before || !after || (changed && changed.start > before.text.length)) return false;
+    const caret = this.selectionFor(before);
+    const offset = after.text.length - before.text.length;
+    // Both ends inside a withdrawn message collapse onto the cut, including its line break.
+    const move = (position: number): number =>
+      !changed || position < changed.start ? position : Math.max(position, changed.end) + offset;
+    this.rememberSelection(after, {
+      ...caret,
+      selectionStart: move(caret?.selectionStart ?? before.text.length),
+      selectionEnd: move(caret?.selectionEnd ?? before.text.length),
+      textLength: after.text.length,
+    });
+    return true;
   }
 
   /** Only the exact line released after a successful save can be refilled from the daemon. */

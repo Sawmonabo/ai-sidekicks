@@ -60,11 +60,13 @@ export function promoteDraft(
     return;
   }
   const { draftStore, draftId } = view;
-  const newer = draftStore.read(draftId)?.text;
+  const newer = draftStore.read(draftId);
   const session = sessionComposition(bridge, sessionStore, draftStore, clock);
   if (newer !== undefined) {
-    returnWordsToDraft(draftStore, composerDraftKey(sessionStore.sessionId), newer);
-    composition.heldDraft.transferPicksTo(session.heldDraft, newer);
+    const key = composerDraftKey(sessionStore.sessionId);
+    returnWordsToDraft(draftStore, key, newer.text);
+    draftStore.carrySelection(newer, draftStore.read(key));
+    composition.heldDraft.transferPicksTo(session.heldDraft, newer.text);
   }
   if (session.staging !== undefined) {
     composition.staging.transferTo(session.staging);
@@ -177,9 +179,6 @@ export async function sendFirstMessage(
       ...(refusal.folder === undefined ? {} : { folder: refusal.folder }),
     });
     staging.restore(copies);
-    await heldDraft.restoreMessage({ words: content, sent: taken });
-    if (caret !== undefined) {
-      lineCaret.place(caret);
-    }
+    await heldDraft.restoreMessage({ words: content, sent: taken, ...(caret ? { caret } : {}) });
   }
 }

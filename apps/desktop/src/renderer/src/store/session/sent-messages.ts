@@ -27,6 +27,7 @@ import { Emitter } from "#renderer/lib/emitter.js";
 export interface DraftCaret {
   readonly selectionStart: number;
   readonly selectionEnd: number;
+  readonly selectionDirection?: HTMLTextAreaElement["selectionDirection"];
   readonly textLength: number;
 }
 

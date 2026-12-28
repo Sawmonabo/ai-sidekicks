@@ -114,7 +114,7 @@ export function MessageComposer(
   const leadRunControls = useLeadRunControls(props.bridge, props.sessionStore);
   const clock = useClock();
   const lineCaret = useMemo(() => draftLineCaretIn(regionRef, clock), [clock]);
-  const regular = useHeldDraft(props.bridge, props.sessionStore, props.draftStore, lineCaret);
+  const regular = useHeldDraft(props.bridge, props.sessionStore, props.draftStore);
   const editor = useServeComposerRequests(
     props.sessionStore,
     props.draftStore,

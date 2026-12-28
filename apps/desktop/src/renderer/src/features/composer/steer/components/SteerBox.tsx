@@ -34,7 +34,6 @@ import { steerDraftKey } from "../../draft-line/draft-key.js";
 import { useDraftInput } from "../../draft-line/hooks/useDraftInput.js";
 import type { DraftLineCaret } from "../../draft-line/send/controller-contract.js";
 import type { ComposerHeldDraft } from "../../held-draft/holder.js";
-import { useComposerDraftText } from "../../hooks/useComposerDraftText.js";
 import type { RunControlDispatcher } from "../../run/controls/services/dispatch.js";
 
 import { useLocalKeybinding } from "#renderer/registries/keybindings/hooks/useLocalKeybinding.js";
@@ -75,7 +74,6 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
   const receiptReads = useReadScope(heldDraft, draftKey);
   const activeDraft = props.editor ?? draftStore;
   const input = useDraftInput(activeDraft, draftKey);
-  const { text: body } = useComposerDraftText(activeDraft, draftKey);
   const forms = heldValues.valueOf(STEER_FORMS, () => new SteerForms());
   const localRefusal = useSyncExternalStore(forms.subscribe, () => forms.refusalOf(childHandle));
 
@@ -243,7 +241,6 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
           fieldClassName="meridian-form__text-area"
           aria-label={label}
           placeholder={`${label}…`}
-          value={body}
           rows={1}
           onKeyDown={(event) => {
             if (event.defaultPrevented || event.nativeEvent.isComposing) return;
@@ -268,7 +265,7 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
             Cancel edit
           </button>
         )}
-        <SendIconButton type="submit" size="compact" isEmpty={body.trim().length === 0} />
+        <SendIconButton type="submit" size="compact" isEmpty={input.value.trim().length === 0} />
       </div>
       {localRefusal === undefined ? null : (
         <InlineRefusal {...localRefusal} attempt={localRefusal} />

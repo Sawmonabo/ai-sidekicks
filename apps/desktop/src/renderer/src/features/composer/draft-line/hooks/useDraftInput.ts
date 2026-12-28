@@ -1,5 +1,7 @@
 import { useCallback, useLayoutEffect, useRef } from "react";
 import type { DraftEntry, DraftStore } from "#renderer/store/drafts.js";
+import { useComposerDraftText } from "../../hooks/useComposerDraftText.js";
+import { lineSelection, restoreSelection } from "../caret.js";
 
 /** Capture the actual selection before paste, typing or deletion, including identical lines.
  * A collapsed selection can delete on either side, so also read the caret after the edit. */
@@ -8,9 +10,22 @@ export function useDraftInput(
   draftKey: string,
 ): {
   fieldRef: React.RefObject<HTMLTextAreaElement | null>;
+  value: string;
   onChange: React.ChangeEventHandler<HTMLTextAreaElement>;
 } {
   const fieldRef = useRef<HTMLTextAreaElement | null>(null);
+  const { entry: rendered, text } = useComposerDraftText(store, draftKey);
+  useLayoutEffect(() => {
+    const field = fieldRef.current;
+    if (field && rendered && field.value === rendered.text)
+      restoreSelection(store.selectionFor(rendered), field);
+  }, [store, rendered]);
+  const remember = useCallback(() => {
+    const field = fieldRef.current;
+    const entry = store.read(draftKey);
+    if (field && entry && field.value === entry.text)
+      store.rememberSelection(entry, lineSelection(field));
+  }, [store, draftKey]);
   const selection = useRef<{ entry: DraftEntry; start: number; end: number } | undefined>(
     undefined,
   );
@@ -25,11 +40,13 @@ export function useDraftInput(
           : undefined;
     };
     field.addEventListener("beforeinput", capture);
+    field.addEventListener("selectionchange", remember);
     return () => {
       field.removeEventListener("beforeinput", capture);
+      field.removeEventListener("selectionchange", remember);
       selection.current = undefined;
     };
-  }, [store, draftKey]);
+  }, [store, draftKey, remember]);
   const onChange = useCallback(
     (event: React.ChangeEvent<HTMLTextAreaElement>) => {
       const { value, selectionStart: caret } = event.currentTarget;
@@ -43,8 +60,9 @@ export function useDraftInput(
         if (end >= selected.end) replaced = { start, end };
       }
       store.write(draftKey, value, replaced);
+      remember();
     },
-    [store, draftKey],
+    [store, draftKey, remember],
   );
-  return { fieldRef, onChange };
+  return { fieldRef, onChange, value: text };
 }
