@@ -126,8 +126,8 @@ impl SessionForks {
             directory: workspace.folder.clone(),
             session_id: capture.destination,
         };
-        let digest = Sha256::digest(account.as_str().as_bytes());
-        let name = format!("prepared-native-{digest:x}");
+        let digest = base16ct::lower::encode_string(&Sha256::digest(account.as_str().as_bytes()));
+        let name = format!("prepared-native-{digest}");
         let source = root.clone();
         let receipt = name.clone();
         let previous = tokio::task::spawn_blocking(move || {

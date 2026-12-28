@@ -98,13 +98,12 @@ impl NotedLineReader {
 
     async fn comparison(
         &self,
-        comparison: &ReviewNoteComparison,
-        requested: &HashMap<&str, Vec<usize>>,
+        commits: Option<(GitObjectId, GitObjectId)>,
+        includes: impl Fn(&str) -> bool,
     ) -> Result<Comparison, DiffError> {
-        let includes = |path: &str| requested.contains_key(path);
         let place = self.place.as_ref();
-        match comparison {
-            ReviewNoteComparison::WorkingTree(_) => {
+        match commits {
+            None => {
                 let plain = self.plain.as_ref().map(|(data, capture)| {
                     (
                         data.as_path(),
@@ -121,10 +120,8 @@ impl NotedLineReader {
                     files: changes.files.noted_files(includes).await?,
                 })
             }
-            ReviewNoteComparison::Committed(note) => {
-                let base = &note.base;
-                let head = &note.head_commit_id;
-                let files = if self.has_commits(base, head).await? {
+            Some((base, head)) => {
+                let files = if self.has_commits(&base, &head).await? {
                     stream_patches(&self.git, place, &self.folder, base.as_str(), head.as_str())
                         .await?
                         .noted_files(includes)
@@ -133,8 +130,8 @@ impl NotedLineReader {
                     Vec::new()
                 };
                 Ok(Comparison {
-                    base: base.clone(),
-                    head: Some(head.clone()),
+                    base,
+                    head: Some(head),
                     files,
                 })
             }
@@ -153,8 +150,8 @@ impl NotedLineReader {
             };
             pairs.entry(pair).or_default().push(index);
         }
-        for group in pairs.into_values() {
-            let comparison = locations[group[0]].comparison;
+        for (pair, group) in pairs {
+            let commits = pair.map(|(base, head)| (base.clone(), head.clone()));
             let mut requested = HashMap::<_, Vec<usize>>::new();
             for index in group {
                 requested
@@ -162,17 +159,19 @@ impl NotedLineReader {
                     .or_default()
                     .push(index);
             }
-            let Comparison { base, head, files } =
-                match self.comparison(comparison, &requested).await {
-                    Ok(comparison) => comparison,
-                    Err(error) => {
-                        tracing::warn!(
-                            error = &error as &(dyn Error + 'static),
-                            "the comparison for held review notes is unavailable"
-                        );
-                        continue;
-                    }
-                };
+            let Comparison { base, head, files } = match self
+                .comparison(commits, |path| requested.contains_key(path))
+                .await
+            {
+                Ok(comparison) => comparison,
+                Err(error) => {
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "the comparison for held review notes is unavailable"
+                    );
+                    continue;
+                }
+            };
             for file in files {
                 let Some(indices) = requested.remove(file.path.as_str()) else {
                     continue;

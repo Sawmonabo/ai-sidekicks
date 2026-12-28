@@ -29,7 +29,7 @@ use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{
-    StoredJsonFault, optional_text_column, safe_int_column, text_column,
+    StoredJsonFault, closed_word, optional_text_column, safe_int_column, text_column,
 };
 use sidekicks_store::events::session::read::readable_event_sql;
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
@@ -823,7 +823,7 @@ pub fn open_sends(reader: &Connection) -> rusqlite::Result<Vec<PendingSend>> {
             latest.content = original
                 .content
                 .filter(|kind| !matches!(kind, SessionMessageKind::Reminder { .. }));
-            let receiver = optional_text_column(row, 2, ProviderId::new)?
+            let receiver = optional_text_column(row, 2, closed_word)?
                 .zip(row.get(3)?)
                 .map(|(provider, conversation)| TerminalReceiver {
                     provider,

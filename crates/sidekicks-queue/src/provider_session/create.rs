@@ -5,8 +5,8 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::agent_run::OpeningBinding;
-use sidekicks_provider::driver::contract::ObservedBinding;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::params_and_results::ObservedBinding;
 use sidekicks_provider::driver::session_control::{PermissionCheck, ResolvedModel};
 use sidekicks_provider::runtime_binding::store::{
     CreateRuntimeBindingInput, RuntimeBindingStoreError, compose_binding_insert,

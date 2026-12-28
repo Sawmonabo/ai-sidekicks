@@ -197,10 +197,14 @@ static SESSIONS_WITH_UNSTARTED_WAITING_SQL: LazyLock<String> = LazyLock::new(|| 
 });
 
 static WAITING_TARGETS_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!("SELECT DISTINCT runs.run_id FROM queue_items JOIN runs ON runs.run_id = queue_items.target_run_id
+    format!(
+        "SELECT DISTINCT runs.run_id FROM queue_items \
+         JOIN runs ON runs.run_id = queue_items.target_run_id
       WHERE queue_items.session_id = ? AND queue_items.state = '{}'
         AND {PUBLIC_ITEM_SQL}
-      ORDER BY runs.run_id", <&'static str>::from(QueueItemState::Queued))
+      ORDER BY runs.run_id",
+        <&'static str>::from(QueueItemState::Queued)
+    )
 });
 
 static SELECT_BY_ID_SQL: LazyLock<String> =
@@ -215,7 +219,8 @@ static SELECT_QUEUE_ITEM_SQL: LazyLock<String> = LazyLock::new(|| {
 
 static SELECT_BY_KEY_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT {COLUMNS}, request_digest FROM queue_items WHERE session_id = ? AND client_idempotency_key = ?"
+        "SELECT {COLUMNS}, request_digest FROM queue_items \
+         WHERE session_id = ? AND client_idempotency_key = ?"
     )
 });
 
@@ -647,7 +652,8 @@ pub fn run_live_statement(run_id: &RunId) -> WriteStatement {
 pub fn interrupted_child_statement(run_id: &RunId) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(
-            "SELECT 1 FROM runs WHERE run_id = @run_id AND state = @state AND parent_run_id IS NOT NULL",
+            "SELECT 1 FROM runs WHERE run_id = @run_id AND state = @state \
+             AND parent_run_id IS NOT NULL",
         ),
         bindings: StatementBindings::Named(vec![
             text_binding("@run_id", run_id.text().as_str()),
@@ -835,7 +841,7 @@ pub fn record_of(row: &Row<'_>) -> rusqlite::Result<QueueItemRecord> {
         created_at: text_column(row, 9, WireInstant::try_from)?,
         updated_at: text_column(row, 10, WireInstant::try_from)?,
         sent_now_id: optional_text_column(row, 11, |text| InterventionId::new(&text))?,
-        device_id: optional_text_column(row, 17, DeviceId::new)?,
+        device_id: optional_text_column(row, 17, closed_word)?,
     })
 }
 

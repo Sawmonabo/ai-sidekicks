@@ -14,7 +14,7 @@ use sidekicks_store::database::stored_column::{
 
 use super::{CommandWindows, WindowFailure};
 use crate::checkpoints::store::{CommandComparison, CommandWindowId};
-use crate::run::checkout::{RunCheckout, read_command_checkout, uses_checkout};
+use crate::run::checkout::{read_command_checkout, uses_checkout};
 
 // Count all uses of a call id in this session, including uncovered, unowned and
 // shared-process calls. An approval can edit the command without changing its call id.

@@ -11,7 +11,7 @@ use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{
-    SessionRestoreAlsoChanged, SessionRestoreUncoveredWork, SnapshotId,
+    SessionRestoreAlsoChanged, SessionRestoreUncoveredWork,
 };
 use sidekicks_provider::cloud::store::{
     ACTIVE_BRING_BACKS, PENDING_BRING_BACKS, can_undo_bring_back,

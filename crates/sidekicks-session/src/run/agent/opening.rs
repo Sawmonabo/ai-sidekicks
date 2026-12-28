@@ -15,7 +15,7 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::queue::MessageText;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_provider::driver::contract::ObservedBinding;
+use sidekicks_provider::driver::contract::params_and_results::ObservedBinding;
 use sidekicks_provider::driver::session_control::ResolvedModel;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::database::stored_column::{
@@ -215,7 +215,8 @@ pub fn read_composer_start(
 ) -> rusqlite::Result<(bool, Option<SessionComposerStart>)> {
     static SQL: LazyLock<String> = LazyLock::new(|| {
         format!(
-            "SELECT request.provider_model_pending, COALESCE(request.opening_level, request.permission_level),
+            "SELECT request.provider_model_pending, \
+                    COALESCE(request.opening_level, request.permission_level),
                     request.session_mode, json_extract(born.payload, '$.mainAgent.binding'),
                     request.opening_controls
                FROM session_create_requests AS request

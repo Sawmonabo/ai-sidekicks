@@ -134,8 +134,9 @@ impl QueueItemReader<'_> {
         )
         });
         let mut statement = self.reader.prepare_cached(&READ)?;
+        let session = session_id.text();
         let params = named_params! {
-            "@session": session_id.text().as_str(),
+            "@session": session.as_str(),
             "@read_bound": bound,
         };
         statement

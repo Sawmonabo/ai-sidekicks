@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use crate::run::agent::SessionLead;
 use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::canonical_json::digest_canonical_json;
@@ -35,7 +34,7 @@ use sidekicks_store::events::session::read::{readable_event_sql, session_read_bo
 use super::RunEngine;
 use super::turns::guards::{TURN_END_TYPES_SQL, no_open_turn_statement};
 use crate::queue_store::{NO_NEWER_CURRENT_LEAD_RUN_SQL, no_live_lead_run_statement};
-use crate::run::agent::{lead_binding_guard, read_lead_revision};
+use crate::run::agent::{SessionLead, lead_binding_guard, read_lead_revision};
 use crate::run::stored_leg::runtime_payer_guard;
 
 impl RunEngine {
@@ -110,6 +109,7 @@ impl RunEngine {
                     banner.as_ref(),
                     bound,
                 )
+                .map_err(RunHostError::from)
             })
             .await?;
         if !visible || self.live_settings.borrow().lower_credit_model_dismissed || !is_current() {
@@ -283,24 +283,31 @@ pub(super) fn unanswered(
 ) -> Result<Option<LowerCreditModel>, RunHostError> {
     static SQL: LazyLock<String> = LazyLock::new(|| {
         format!(
-        "SELECT notice.payload FROM session_events AS notice
+            "SELECT notice.payload FROM session_events AS notice
          WHERE notice.session_id = @session AND notice.type = '{posted}' AND {readable}
            AND CASE WHEN json_valid(notice.payload) THEN
-             json_extract(notice.payload, '$.kind') IN ('lowerCreditModelOffered','lowerCreditModelAnswered')
+             json_extract(notice.payload, '$.kind') IN \
+                 ('lowerCreditModelOffered','lowerCreditModelAnswered')
              AND json_extract(notice.payload, '$.inheritedFromParent') IS NULL END
            AND NOT EXISTS (SELECT 1 FROM session_events AS undone
              WHERE undone.session_id = notice.session_id AND undone.type = '{rolled_back}'
                AND undone.run_id = notice.run_id AND undone.sequence > notice.sequence
                AND {readable_rollback})
          ORDER BY notice.sequence DESC LIMIT 1",
-         rolled_back=SessionEventType::AgentRunRolledBack.as_str(),readable_rollback=readable_event_sql("undone"),
-         posted=SessionEventType::SessionNoticePosted.as_str(),readable=readable_event_sql("notice"))
+            rolled_back = SessionEventType::AgentRunRolledBack.as_str(),
+            readable_rollback = readable_event_sql("undone"),
+            posted = SessionEventType::SessionNoticePosted.as_str(),
+            readable = readable_event_sql("notice"),
+        )
     });
     let notice: Option<SessionNotice> = reader
         .prepare_cached(&SQL)?
         .query_row(
-            named_params! {"@session":source.session_id.text().as_str(),"@read_bound":bound},
-            |row| text_column(row, 0, |text| serde_json::from_str(text)),
+            named_params! {
+                "@session": source.session_id.text().as_str(),
+                "@read_bound": bound,
+            },
+            |row| text_column(row, 0, |text| serde_json::from_str(&text)),
         )
         .optional()?;
     let Some(SessionNotice::LowerCreditModelOffered {
