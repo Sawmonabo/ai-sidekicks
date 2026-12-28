@@ -5,6 +5,7 @@ use super::{GitApprovalSettings, WordText, git_value_letters, is_git_option_amon
 
 /// A provider prefix can be reused after settings change. Only a specific command consults
 /// the person's current choices.
+#[derive(Clone, Copy)]
 pub(super) enum Check<'a> {
     /// Could a longer command under this rule require a fresh approval?
     Prefix,
