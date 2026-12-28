@@ -177,7 +177,13 @@ impl McpInventoryService {
             if let Some(path) = working {
                 read.check_call(Some(path), account)?;
             }
-            if !table.permits_call(declaration, root, account, working) {
+            if !table.permits_call(
+                declaration,
+                driver.project_mcp_servers().as_deref(),
+                root,
+                account,
+                working,
+            ) {
                 return Err(refused());
             }
             return Ok(None);

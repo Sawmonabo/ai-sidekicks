@@ -587,9 +587,13 @@ impl McpInventoryService {
                 let stamp = self.sources.attribution.stamp_read();
                 match driver.read_mcp_servers(request).await {
                     Ok(reading) => {
-                        self.sources
-                            .attribution
-                            .replace_provider_loaded(provider, &reading, accounts, stamp);
+                        self.sources.attribution.replace_provider_loaded(
+                            provider,
+                            driver.project_mcp_servers().as_deref(),
+                            &reading,
+                            accounts,
+                            stamp,
+                        );
                     }
                     Err(error) => {
                         tracing::warn!(

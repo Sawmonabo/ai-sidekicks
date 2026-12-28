@@ -139,6 +139,7 @@ pub(crate) fn remote_declaration(binding: &McpServerBindingRef, url: &str) -> Mc
 /// A driver whose every server read declares `declarations`.
 pub(crate) fn driver_declaring(declarations: Vec<McpServerDeclaration>) -> MockProviderDriver {
     let mut driver = MockProviderDriver::new();
+    driver.expect_project_mcp_servers().returning(|| None);
     driver.expect_read_mcp_servers().returning(move |_request| {
         Box::pin(ready(Ok(ProviderMcpServersReading {
             declarations: declarations.clone(),

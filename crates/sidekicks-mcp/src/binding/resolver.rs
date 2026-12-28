@@ -16,6 +16,7 @@ use sidekicks_contracts::place::{Place, PlacedPath};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::text::TextError;
+use sidekicks_provider::driver::mcp_server::project_servers::ProjectMcpServers;
 use sidekicks_provider::driver::mcp_server::read::{
     McpAccountServers, McpConfiguredServer, McpServerDeclaration, McpSessionConfig,
     ProviderMcpServersReading,
@@ -134,17 +135,14 @@ impl McpAttributionRoots {
     fn permits_at(
         &self,
         declaration: &McpServerDeclaration,
+        name: &McpServerName,
         root: Option<&PlacedPath>,
         account: Option<&ProviderAccountId>,
     ) -> bool {
         let binding = &declaration.binding;
         let provider = binding.provider();
-        let name = binding.server_name();
         let servers = account.and_then(|id| self.account_servers(provider, id));
-        // Plugin reports use the provider's qualified name.
-        let load = root
-            .filter(|_| !matches!(binding, McpServerBindingRef::Plugin { .. }))
-            .and_then(|path| servers?.root_loads.get(path));
+        let load = root.and_then(|path| servers?.root_loads.get(path));
         let winner = load.and_then(|load| load.bindings.get(name));
         // Only the conflicting personal reading of this folder yields to the
         // account's reported winner. Administrator overrides still apply.
@@ -387,11 +385,24 @@ impl McpAttributionTable {
     pub(crate) fn replace_provider_loaded(
         &self,
         provider: &ProviderId,
+        project_servers: Option<&dyn ProjectMcpServers>,
         reading: &ProviderMcpServersReading,
         accounts: McpAccountsAsked,
         stamp: u64,
     ) -> bool {
-        let loaded = read_provider_loaded(reading);
+        let loaded = read_provider_loaded(reading, project_servers);
+        let configs: Vec<_> = reading
+            .session_configs
+            .iter()
+            .filter(|config| {
+                !reading
+                    .failed_roots
+                    .iter()
+                    .any(|failed| Some(&failed.root) == config.root.as_ref())
+            })
+            .cloned()
+            .collect();
+        let root_free = find_root_free(&reading.declarations, &configs, project_servers);
         let is_later = |applied: Option<&u64>| applied.is_some_and(|applied| *applied > stamp);
         let is_newest = {
             let mut roots = lock(&self.roots);
@@ -428,43 +439,11 @@ impl McpAttributionTable {
                     .config_declarations
                     .insert(provider.clone(), reading.declarations.clone());
                 roots.provider_loaded.insert(provider.clone(), loaded);
-                let configs = reading
-                    .session_configs
-                    .iter()
-                    .filter(|config| {
-                        !reading
-                            .failed_roots
-                            .iter()
-                            .any(|failed| Some(&failed.root) == config.root.as_ref())
-                    })
-                    .cloned()
-                    .collect();
+                roots.root_free.insert(provider.clone(), root_free);
                 roots.session_configs.insert(provider.clone(), configs);
                 roots.applied_stamps.insert(provider.clone(), stamp);
                 roots.failed_first_fills.remove(provider);
             }
-            let declared = roots
-                .config_declarations
-                .get(provider)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let mut root_free = find_root_free(declared);
-            if let Some(configs) = roots.session_configs.get(provider)
-                && !configs.is_empty()
-            {
-                root_free
-                    .retain(|_, binding| !matches!(binding, McpServerBindingRef::Plugin { .. }));
-                if let Some(chat) = configs.iter().find(|config| config.root.is_none()) {
-                    for server in &chat.servers {
-                        if server.plugin.is_some() && server.is_enabled {
-                            root_free
-                                .entry(server.binding.server_name().clone())
-                                .or_insert_with(|| server.binding.clone());
-                        }
-                    }
-                }
-            }
-            roots.root_free.insert(provider.clone(), root_free);
             is_newest
         };
         self.resolve_waiting_legs();
@@ -655,7 +634,7 @@ impl McpAttributionTable {
         }
     }
 
-    /// Binding names the provider itself loads here, excluding account-only declarations.
+    /// Reported names the provider itself loads here, excluding account-only declarations.
     pub(crate) fn provider_bindings(
         &self,
         provider: &ProviderId,
@@ -672,13 +651,17 @@ impl McpAttributionTable {
     pub(crate) fn permits_call(
         &self,
         declaration: &McpServerDeclaration,
+        project_servers: Option<&dyn ProjectMcpServers>,
         root: Option<&PlacedPath>,
         account: Option<&ProviderAccountId>,
         working: Option<&PlacedPath>,
     ) -> bool {
+        let Some(name) = reported_name(&declaration.binding, project_servers) else {
+            return false;
+        };
         let roots = lock(&self.roots);
-        roots.permits_at(declaration, root, account)
-            && working.is_none_or(|path| roots.permits_at(declaration, Some(path), account))
+        roots.permits_at(declaration, &name, root, account)
+            && working.is_none_or(|path| roots.permits_at(declaration, &name, Some(path), account))
     }
 
     /// What the provider loads at this root without assuming an account.
@@ -745,10 +728,34 @@ impl fmt::Debug for McpWaitingLegs {
     }
 }
 
+// Native reports can qualify a name with its plugin. Never substitute a bare
+// name for an invalid report, since it can belong to another server.
+fn reported_name(
+    binding: &McpServerBindingRef,
+    project_servers: Option<&dyn ProjectMcpServers>,
+) -> Option<McpServerName> {
+    match project_servers {
+        Some(servers) => McpServerName::new(servers.reported_server_name(binding)).ok(),
+        None => Some(binding.server_name().clone()),
+    }
+}
+
+// The first binding in provider precedence order owns each reported name.
+fn index_binding(
+    names: &mut HashMap<McpServerName, McpServerBindingRef>,
+    binding: &McpServerBindingRef,
+    project_servers: Option<&dyn ProjectMcpServers>,
+) {
+    if let Some(name) = reported_name(binding, project_servers) {
+        names.entry(name).or_insert_with(|| binding.clone());
+    }
+}
+
 // What `reading` says the provider loads at each root by its own config, each name to the first
 // binding the root's list gives it.
 fn read_provider_loaded(
     reading: &ProviderMcpServersReading,
+    project_servers: Option<&dyn ProjectMcpServers>,
 ) -> HashMap<PlacedPath, HashMap<McpServerName, McpServerBindingRef>> {
     reading
         .roots
@@ -756,28 +763,36 @@ fn read_provider_loaded(
         .map(|root| {
             let mut names = HashMap::new();
             for binding in &root.provider_loaded {
-                names
-                    .entry(McpBindingKey::of(binding).server_name)
-                    .or_insert_with(|| binding.clone());
+                index_binding(&mut names, binding, project_servers);
             }
             (root.root.clone(), names)
         })
         .collect()
 }
 
-// The root-free bindings among `declared`, each name to the binding of the scope first in
-// `ROOT_FREE_SCOPES` that declares it.
+// A provider that supplies session configs selects its chat plugins there.
+// Otherwise plugins join the other root-free declarations in scope order.
 fn find_root_free(
     declared: &[McpServerDeclaration],
+    configs: &[McpSessionConfig],
+    project_servers: Option<&dyn ProjectMcpServers>,
 ) -> HashMap<McpServerName, McpServerBindingRef> {
     let mut root_free = HashMap::new();
     for scope in ROOT_FREE_SCOPES {
+        if scope == McpBindingScope::Plugin && !configs.is_empty() {
+            let Some(chat) = configs.iter().find(|config| config.root.is_none()) else {
+                continue;
+            };
+            for server in &chat.servers {
+                if server.plugin.is_some() && server.is_enabled {
+                    index_binding(&mut root_free, &server.binding, project_servers);
+                }
+            }
+            continue;
+        }
         for declaration in declared {
-            let key = McpBindingKey::of(&declaration.binding);
-            if key.scope == scope {
-                root_free
-                    .entry(key.server_name)
-                    .or_insert_with(|| declaration.binding.clone());
+            if McpBindingKey::of(&declaration.binding).scope == scope {
+                index_binding(&mut root_free, &declaration.binding, project_servers);
             }
         }
     }

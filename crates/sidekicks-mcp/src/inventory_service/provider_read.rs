@@ -154,7 +154,13 @@ impl McpInventoryService {
         };
         let attribution = &self.sources.attribution;
         if stored.is_some() {
-            attribution.replace_provider_loaded(provider, &reading, McpAccountsAsked::Asked, stamp);
+            attribution.replace_provider_loaded(
+                provider,
+                driver.project_mcp_servers().as_deref(),
+                &reading,
+                McpAccountsAsked::Asked,
+                stamp,
+            );
         }
         let rows: Vec<(McpBindingKey, McpBindingRow)> =
             resolve_binding_rows(&reading, stored.as_ref())

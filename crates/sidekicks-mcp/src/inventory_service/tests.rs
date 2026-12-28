@@ -171,6 +171,7 @@ async fn open_inventory_over(answers: Vec<DriverAnswer>) -> TestInventory {
     for mut answer in answers {
         let provider_of_registry: Arc<OnceLock<ProviderId>> = Arc::new(OnceLock::new());
         let mut driver = MockProviderDriver::new();
+        driver.expect_project_mcp_servers().returning(|| None);
         let provider_of_driver = Arc::clone(&provider_of_registry);
         let driver_probes = Arc::clone(&probes);
         driver.expect_read_mcp_servers().returning(move |request| {

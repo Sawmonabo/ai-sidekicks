@@ -129,12 +129,14 @@ fn a_fill_finishing_before_an_older_list_keeps_the_lists_account_bindings() {
 
     assert!(table.replace_provider_loaded(
         &provider,
+        None,
         &fill,
         McpAccountsAsked::NotAsked,
         fill_stamp
     ));
     assert!(!table.replace_provider_loaded(
         &provider,
+        None,
         &listing("mail"),
         McpAccountsAsked::Asked,
         list_stamp
@@ -156,12 +158,14 @@ fn a_fill_finishing_before_an_older_list_keeps_the_lists_account_bindings() {
     let newer_list_stamp = table.stamp_read();
     table.replace_provider_loaded(
         &provider,
+        None,
         &listing("calendar"),
         McpAccountsAsked::Asked,
         newer_list_stamp,
     );
     assert!(!table.replace_provider_loaded(
         &provider,
+        None,
         &listing("mail"),
         McpAccountsAsked::Asked,
         list_stamp

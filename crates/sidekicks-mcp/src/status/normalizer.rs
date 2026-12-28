@@ -24,6 +24,7 @@ use sidekicks_workspace::project::records::AttachedProjectRoot;
 
 use super::{McpLegStatusSink, McpServerStatusTracker};
 use crate::binding::resolver::{McpAttributionTable, McpUnresolvedReports, attached_root_path};
+use crate::binding::store::McpBindingKey;
 
 /// Where a session's reported server names are attributed: the binding of each name the session's
 /// own tool servers sent, then the attribution table, read for the provider the session runs on
@@ -73,15 +74,21 @@ impl McpSessionAttribution {
         let root = root.map(attached_root_path).transpose()?;
         let mut unrunnable = HashMap::new();
         if distribution.is_some() {
+            // Native reports can qualify a plugin's name. Attribute launch
+            // failures under the exact name this leg would resolve.
+            let mut bindings = table.provider_bindings(&provider, root.as_ref());
+            bindings.extend(sent.clone());
+            let names: HashMap<_, _> = bindings
+                .into_iter()
+                .map(|(name, binding)| (McpBindingKey::of(&binding), name))
+                .collect();
             for row in table.config_declarations(&provider) {
-                let name = row.binding.server_name();
                 if !row.names_windows_program() {
                     continue;
                 }
-                let resolved = sent
-                    .get(name)
-                    .cloned()
-                    .or_else(|| table.resolve(&provider, root.as_ref(), name));
+                let Some(name) = names.get(&McpBindingKey::of(&row.binding)) else {
+                    continue;
+                };
                 let enabled = tool_servers
                     .iter()
                     .find(|server| server.binding == row.binding)
@@ -96,7 +103,7 @@ impl McpSessionAttribution {
                         },
                         |server| server.is_enabled,
                     );
-                if enabled && resolved.as_ref() == Some(&row.binding) {
+                if enabled {
                     unrunnable.insert(name.clone(), row.binding);
                 }
             }
@@ -146,11 +153,11 @@ pub fn open_mcp_leg_status_producer(
 }
 
 impl McpLegStatusProducer {
-    fn switched_off(&self, binding: &McpServerBindingRef) {
+    fn switched_off(&self, name: &McpServerName, binding: &McpServerBindingRef) {
         self.sink.observe(
             binding,
             McpServerStatusEmission {
-                server_name: binding.server_name().clone(),
+                server_name: name.clone(),
                 reading: McpServerReading::SwitchedOff,
                 failure_text: None,
                 tools: None,
@@ -267,7 +274,7 @@ impl McpServerStatusSink for McpLegStatusProducer {
                     return true;
                 }
                 if &*previous != accepted {
-                    self.switched_off(previous);
+                    self.switched_off(name, previous);
                 }
                 false
             });
@@ -275,7 +282,7 @@ impl McpServerStatusSink for McpLegStatusProducer {
         drop(unavailable);
         for (name, binding) in reported.iter().flatten() {
             if bindings.get(name) != Some(binding) {
-                self.switched_off(binding);
+                self.switched_off(name, binding);
             }
         }
         *reported = Some(bindings);
@@ -390,6 +397,7 @@ mod tests {
         };
         table.replace_provider_loaded(
             &provider(),
+            None,
             &ProviderMcpServersReading {
                 declarations: Vec::new(),
                 roots: vec![McpRootReading {
