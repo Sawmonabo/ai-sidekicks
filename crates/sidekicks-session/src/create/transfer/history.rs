@@ -52,8 +52,8 @@ use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionE
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    AttachmentSelection, Capture, TransferAttachments, TransferError, TransferFiles, TransferIds,
-    changed, check_cancel, files, helpers,
+    AttachmentSelection, Capture, RestoreDestination, TransferAttachments, TransferError,
+    TransferFiles, TransferIds, changed, check_cancel, files, helpers, invalid_field,
 };
 use crate::agent_tree::projection::AgentTreeProjection;
 use crate::checkpoints::store::kept::read_provider_message_id;
@@ -203,9 +203,9 @@ pub(super) fn capture(
     Ok((
         lead,
         Inventory {
-            count,
-            parent,
             has_messages,
+            parent,
+            count,
             anchors,
         },
         files,
@@ -282,83 +282,93 @@ fn portable(event: &mut SessionEvent, session: SessionId) -> Result<bool, Transf
         return Ok(false);
     }
     strip_run_authority(event);
-    match event {
-        Event::UserMessageSent(sent) => {
-            sent.client_idempotency_key = None;
-            if sent.cloud_task.is_some() {
-                sent.cloud_task = Some(CloudTaskLink::Inherited {
-                    inherited_from_parent: True::default(),
-                });
+    if let Event::UserMessageSent(sent) = event {
+        sent.client_idempotency_key = None;
+        if sent.cloud_task.is_some() {
+            sent.cloud_task = Some(CloudTaskLink::Inherited {
+                inherited_from_parent: True::default(),
+            });
+        }
+    } else if let Event::PlanProposed(proposal) = event {
+        proposal.plan_file_path = None;
+    } else if let Event::SessionNoticePosted(SessionNoticePostedPayload::Notice(
+        SessionNotice::RequestUpdated { request, .. },
+    )) = event
+    {
+        if request.repository().is_none() {
+            return Err(changed());
+        }
+    } else if let Event::SessionToolUpdated(SessionToolUpdate::Message(message)) = event {
+        let watch = message.sender_origin == SessionMessageOrigin::RequestWatch;
+        let valid = match &message.content {
+            Some(SessionMessageKind::RequestUpdate { request, .. }) => {
+                watch && request.repository().is_some()
             }
+            Some(_) => !watch,
+            None => true, // A later receipt can omit the content.
+        };
+        if !valid || (watch && message.target_session_id != session) {
+            return Err(changed());
         }
-        Event::PlanProposed(proposal) => {
-            proposal.plan_file_path = None;
-        }
-        Event::SessionNoticePosted(SessionNoticePostedPayload::Notice(
-            SessionNotice::RequestUpdated { request, .. },
-        )) => {
-            if request.repository().is_none() {
-                return Err(changed());
-            }
-        }
-        Event::SessionToolUpdated(SessionToolUpdate::Message(message)) => {
-            let watch = message.sender_origin == SessionMessageOrigin::RequestWatch;
-            let valid = match &message.content {
-                Some(SessionMessageKind::RequestUpdate { request, .. }) => {
-                    watch && request.repository().is_some()
-                }
-                Some(_) => !watch,
-                None => true, // A later receipt can omit the content.
-            };
-            if !valid || (watch && message.target_session_id != session) {
-                return Err(changed());
-            }
-        }
-
-        Event::SessionNoticePosted(SessionNoticePostedPayload::Notice(
-            SessionNotice::ReviewStarted { .. } | SessionNotice::ReviewFinished { .. },
-        ))
-        | Event::SessionGoalUpdated(_)
-        | Event::SessionGoalCleared(_)
-        | Event::SessionContextCompacted(_)
-        | Event::SessionExchangeEnded(_)
-        | Event::SessionSideQuestionAnswered(_)
-        | Event::SessionRestoreCompleted(_)
-        | Event::SessionToolUpdated(SessionToolUpdate::Call(_))
-        | Event::SessionRenamed(_)
-        | Event::PlanAccepted(_)
-        | Event::PlanKept(_)
-        | Event::PlanHandedOff(_)
-        | Event::PlanHandOffFailed(_)
-        | Event::PlanHandOffCompleted(_)
-        | Event::PlanHoldEnded(_)
-        | Event::WorkflowResultsPosted(_) => {}
-        _ => {
-            return Ok(matches!(
-                event.event_type().category(),
-                EventCategory::RunLifecycle
-                    | EventCategory::AgentOutput
-                    | EventCategory::ToolActivity
-                    | EventCategory::InteractiveRequest
-                    | EventCategory::ArtifactPublication
-            ));
-        }
+    } else {
+        return Ok(matches!(
+            event,
+            Event::SessionNoticePosted(SessionNoticePostedPayload::Notice(
+                SessionNotice::ReviewStarted { .. } | SessionNotice::ReviewFinished { .. },
+            )) | Event::SessionGoalUpdated(_)
+                | Event::SessionGoalCleared(_)
+                | Event::SessionContextCompacted(_)
+                | Event::SessionExchangeEnded(_)
+                | Event::SessionSideQuestionAnswered(_)
+                | Event::SessionRestoreCompleted(_)
+                | Event::SessionToolUpdated(SessionToolUpdate::Call(_))
+                | Event::SessionRenamed(_)
+                | Event::PlanAccepted(_)
+                | Event::PlanKept(_)
+                | Event::PlanHandedOff(_)
+                | Event::PlanHandOffFailed(_)
+                | Event::PlanHandOffCompleted(_)
+                | Event::PlanHoldEnded(_)
+                | Event::WorkflowResultsPosted(_)
+        ) || matches!(
+            event.event_type().category(),
+            EventCategory::RunLifecycle
+                | EventCategory::AgentOutput
+                | EventCategory::ToolActivity
+                | EventCategory::InteractiveRequest
+                | EventCategory::ArtifactPublication
+        ));
     }
     Ok(true)
 }
 
+/// One destination snapshot and cancellation scope for history, checkpoints and attachments.
+pub(super) struct Restore<'a> {
+    /// The snapshot used to validate the destination.
+    pub(super) reader: &'a Connection,
+    /// The readable boundary of each local event log.
+    pub(super) damaged: &'a DamagedFromSequenceReader,
+    /// The owner of payload verification and publication.
+    pub(super) attachments: &'a dyn TransferAttachments,
+    /// Stop work when this transfer is canceled.
+    pub(super) cancel: &'a CancellationToken,
+}
+
 pub(super) fn restore(
-    reader: &Connection,
-    damaged: &DamagedFromSequenceReader,
+    restore: &Restore<'_>,
     root: &StoredTree,
     mut capture: Capture,
     binding: &RuntimeBindingId,
     native: Option<&PreparedHistory>,
-    attachments: &dyn TransferAttachments,
     activate: bool,
     mount: RepoMountId,
-    cancel: &CancellationToken,
 ) -> Result<Incoming, TransferError> {
+    let Restore {
+        reader,
+        damaged,
+        attachments,
+        cancel,
+    } = *restore;
     let session = capture.destination;
     let plan = &capture.plan;
     let mut ids = TransferIds {
@@ -404,7 +414,8 @@ pub(super) fn restore(
         expected_row_count: Some(1),
     };
     clean_agent(&mut capture.lead);
-    capture.lead.agent_id = AgentId::new(&ids.map(capture.lead.agent_id)).map_err(|_| changed())?;
+    capture.lead.agent_id =
+        AgentId::new(&ids.map(&capture.lead.agent_id)).map_err(invalid_field)?;
     capture.lead.binding.provider_account_id =
         (!plan.follow_current).then(|| plan.account_id.clone());
     helpers::check_agent(reader, session, capture.lead.agent_id, head.is_some())?;
@@ -484,9 +495,9 @@ pub(super) fn restore(
             *sequence
         } else {
             let value =
-                SafeInt::new(u64::try_from(next).map_err(|_| changed())?).ok_or_else(changed)?;
+                SafeInt::new(u64::try_from(next).map_err(invalid_field)?).ok_or_else(changed)?;
             next = next
-                .checked_add(i64::try_from(row.width).map_err(|_| changed())?)
+                .checked_add(i64::try_from(row.width).map_err(invalid_field)?)
                 .ok_or_else(changed)?;
             value
         };
@@ -600,7 +611,7 @@ pub(super) fn restore(
             continue;
         }
         let at = WireInstant::try_from(envelope.occurred_at.as_str().to_owned())
-            .map_err(|_| changed())?;
+            .map_err(invalid_field)?;
         if let SessionEvent::UserMessageSent(sent) = &event
             && let Some(item) = sent.queue_item_id
         {
@@ -638,21 +649,19 @@ pub(super) fn restore(
     }
     let run = capture
         .run
-        .map(|run| RunId::new(&ids.map(run)).map_err(|_| changed()))
+        .map(|run| RunId::new(&ids.map(&run)).map_err(invalid_field))
         .transpose()?;
     if run.is_some_and(|run| !carried.contains(&run)) || run.is_some() != native.is_some() {
         return Err(changed());
     }
     statements.extend(checkpoints::restore(
-        reader,
-        damaged,
+        restore,
         &mut ids,
         &runs,
         &sequences,
         head,
-        cuts,
+        &cuts,
         capture.history.anchors,
-        cancel,
     )?);
     capture.state.attachments(&mut files.required);
     statements.extend(capture.state.restore(&mut ids)?);
@@ -665,8 +674,7 @@ pub(super) fn restore(
         &root.descendant(&root.path().join("attachments"))?,
         &mut ids,
         &files,
-        activate,
-        chat,
+        RestoreDestination { activate, chat },
         cancel,
     )?;
     Ok(Incoming {
@@ -705,8 +713,13 @@ impl Row {
                 return Err(files::too_large());
             }
             let mut body = Vec::new();
-            body.try_reserve_exact(length)
-                .map_err(|_| files::too_large())?;
+            body.try_reserve_exact(length).map_err(|error| {
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "Couldn't reserve the transferred message body"
+                );
+                files::too_large()
+            })?;
             while body.len() < length {
                 check_cancel(cancel)?;
                 let page = input.fill_buf()?;
@@ -717,7 +730,8 @@ impl Row {
                 body.extend_from_slice(&page[..size]);
                 input.consume(size);
             }
-            row.body = Some(String::from_utf8(body).map_err(|_| changed())?);
+            row.body =
+                Some(String::from_utf8(body).map_err(|error| invalid_field(error.utf8_error()))?);
         }
         Ok(row)
     }
@@ -728,6 +742,16 @@ impl Row {
         ids: &mut TransferIds,
         positions: &BTreeMap<i64, SafeInt<0>>,
     ) -> Result<[u8; 32], TransferError> {
+        fn canonical(payload: &mut Map<String, Value>) {
+            for key in ["subagentId", "parentSubagentId", "providerSubagentId"] {
+                payload.remove(key);
+            }
+            for key in ["providerChild", "target"] {
+                if let Some(Value::Object(nested)) = payload.get_mut(key) {
+                    canonical(nested);
+                }
+            }
+        }
         let event = &self.envelope;
         // Compare both sets of cursors at the same visible boundaries. Only
         // provider-local helper names may differ after a new native installation.
@@ -741,16 +765,6 @@ impl Row {
         } else {
             event.payload.clone()
         };
-        fn canonical(payload: &mut Map<String, Value>) {
-            for key in ["subagentId", "parentSubagentId", "providerSubagentId"] {
-                payload.remove(key);
-            }
-            for key in ["providerChild", "target"] {
-                if let Some(Value::Object(nested)) = payload.get_mut(key) {
-                    canonical(nested);
-                }
-            }
-        }
         canonical(&mut payload);
         let mut hash = Sha256::new();
         hash.update(serde_json::to_vec(&(
@@ -781,7 +795,7 @@ impl Message {
             clean_message(message);
         }
         ids.message(&mut self.body)?;
-        let target = self.target.map(|id| ids.map(id));
+        let target = self.target.map(|id| ids.map(&id));
         let sql = "INSERT INTO queue_items
                  (id,session_id,state,payload,position,created_at,updated_at,
                   target_run_id,provider_message_id,child_handle,device_id)

@@ -522,6 +522,7 @@ pub(super) struct QuestionRecovery {
 
 /// Reattaching an unanswered card still lets the person review the form.
 /// Delivering an orphaned reply would send it immediately.
+#[derive(Clone, Copy)]
 pub(super) enum RecoveryTarget {
     UnsettledCard,
     OrphanedReply,

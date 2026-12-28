@@ -162,12 +162,16 @@ pub fn child_capacity<Hasher: BuildHasher>(
             Some(agent),
         );
     }
+    let recipient = if let ChildStart::Native(call) = start {
+        call.recipient
+    } else {
+        None
+    };
     for (place, node) in tree.nodes.iter().enumerate() {
         if tree.run(node.own_run_id)?.state.is_terminal() {
             continue;
         }
-        if let ChildStart::Native(call) = &start
-            && let Some((provider, id)) = &call.recipient
+        if let Some((provider, id)) = &recipient
             && *provider == node.provider_name
             && id == node.subagent_id.as_str()
         {

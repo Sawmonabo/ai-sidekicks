@@ -145,7 +145,9 @@ pub fn resolve_discussion(
         let Some(carrier) = read_run_provider(reader, &run_id)? else {
             return Ok(None);
         };
-        target.account_pin = agent.binding.provider_account_id.clone();
+        target
+            .account_pin
+            .clone_from(&agent.binding.provider_account_id);
         if carrier.provider != agent.binding.provider_name
             || target
                 .account_pin

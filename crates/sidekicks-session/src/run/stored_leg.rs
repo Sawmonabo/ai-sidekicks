@@ -278,6 +278,7 @@ pub fn runtime_payer_guard(
 }
 
 /// Which properties of a selected binding must remain unchanged through the write.
+#[derive(Clone, Copy)]
 pub enum BindingMatch {
     /// Keep the exact revision used to prepare a provider fork.
     Revision,

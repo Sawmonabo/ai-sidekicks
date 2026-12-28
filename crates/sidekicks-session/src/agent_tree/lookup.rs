@@ -165,6 +165,7 @@ pub(super) fn followup_provider(agent: &AgentRow) -> Option<&ProviderId> {
 }
 
 /// The process that ran a native helper, following the original turn even for nested helpers.
+#[derive(Clone, Copy)]
 pub(super) struct HelperCarrier {
     run: RunId,
     lead: bool,

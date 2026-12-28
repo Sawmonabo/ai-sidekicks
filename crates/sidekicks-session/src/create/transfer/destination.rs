@@ -2,6 +2,7 @@
 //! Retry activation using the exact provider receipt selected on this computer.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 
@@ -189,12 +190,11 @@ impl SessionForks {
             return Err(changed());
         }
         loop {
-            match self
-                .install_on_account(root, plan, session, &receipt, marker, cancel)
+            match Box::pin(self.install_on_account(root, plan, session, &receipt, marker, cancel))
                 .await?
             {
                 Installation::Ready => return Ok(()),
-                Installation::Retry => continue,
+                Installation::Retry => {}
             }
         }
     }
@@ -347,7 +347,7 @@ impl SessionForks {
                 cancel,
             )
             .await?;
-        let key = ClientUuid::new(plan.transfer_id.to_string()).map_err(|_| changed())?;
+        let key = ClientUuid::new(plan.transfer_id.to_string()).map_err(super::invalid_field)?;
         let target = CreateTarget {
             key: &key,
             lead: &lead,
@@ -377,19 +377,21 @@ impl SessionForks {
                 let related = if activate {
                     capture.state.affected_sessions(&snapshot, session)?
                 } else {
-                    Default::default()
+                    HashSet::new()
                 };
                 let incoming = history::restore(
-                    &snapshot,
-                    &*damaged,
+                    &history::Restore {
+                        reader: &snapshot,
+                        damaged: &*damaged,
+                        attachments: store.as_ref(),
+                        cancel: &stop,
+                    },
                     &root_path,
                     capture,
                     &origin,
                     prepared.as_ref(),
-                    store.as_ref(),
                     activate,
                     mount,
-                    &stop,
                 )?;
                 Ok::<_, TransferError>((incoming, prepared, related))
             })

@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::sync::{Arc, LazyLock};
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
@@ -123,29 +124,27 @@ pub struct UnreadableFollower {
 
 /// Lists following leads and independent conversations on this provider. Unreadable entries
 /// are returned individually. Fails when SQLite cannot list the local sessions.
-pub fn read_followers(
+pub fn read_followers<S: BuildHasher>(
     reader: &Connection,
     provider: &ProviderId,
     damaged: &DamagedFromSequenceReader,
     thawed: Option<(SessionId, MoveOwnership)>,
-    hand_overs: &HashMap<SessionId, SessionLead>,
+    hand_overs: &HashMap<SessionId, SessionLead, S>,
 ) -> rusqlite::Result<Vec<Result<Follower, UnreadableFollower>>> {
+    let (selected, thawed) = thawed.unzip();
     let session_ids = reader
         .prepare_cached(&LOCAL_SESSIONS)?
-        .query_map(
-            [thawed.as_ref().map(|(session, _)| session.to_string())],
-            |row| {
-                Ok((
-                    text_column(row, 0, |text| SessionId::new(&text))?,
-                    row.get::<_, i64>(1)?,
-                ))
-            },
-        )?
+        .query_map([selected.as_ref().map(ToString::to_string)], |row| {
+            Ok((
+                text_column(row, 0, |text| SessionId::new(&text))?,
+                row.get::<_, i64>(1)?,
+            ))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut followers = Vec::new();
     for (session_id, arrival) in session_ids {
         let ownership = match &thawed {
-            Some((_, hold)) => Some(Arc::clone(hold)),
+            Some(hold) => Some(Arc::clone(hold)),
             None => SESSION_WRITES.try_read(session_id).map(Arc::new),
         };
         let snapshot = reader.unchecked_transaction()?;
@@ -301,15 +300,15 @@ fn read_target_revision(
 
 /// Protect the target's latest model and pin through the landing append.
 pub fn move_binding_guard(target: MoveTarget, sequence: i64, bound: i64) -> WriteStatement {
-    let Some(agent_id) = target.independent_agent else {
-        return lead_binding_guard(&target.session_id, sequence, bound);
-    };
     static SQL: LazyLock<String> = LazyLock::new(|| {
         format!(
             "SELECT 1 FROM ({}) WHERE sequence = @sequence",
             *INDEPENDENT_BINDING
         )
     });
+    let Some(agent_id) = target.independent_agent else {
+        return lead_binding_guard(&target.session_id, sequence, bound);
+    };
     WriteStatement {
         sql: Cow::Borrowed(&SQL),
         bindings: StatementBindings::Named(vec![

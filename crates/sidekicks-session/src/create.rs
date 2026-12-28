@@ -443,9 +443,9 @@ impl SessionCreation {
     ) -> Result<SessionCreateResponse, SessionCreateError> {
         let session_id =
             SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
-        let (place, project, agent) = resolved
-            .map(|lead| (lead.place, lead.project_id, Some(lead.agent)))
-            .unwrap_or_default();
+        let (place, project, agent) = resolved.map_or_else(Default::default, |lead| {
+            (lead.place, lead.project_id, Some(lead.agent))
+        });
         let (mut new_session, account) = self.prepare_birth(target, session_id, agent).await?;
         new_session.place = place;
         if scratch_for.is_some() {
@@ -547,7 +547,7 @@ impl SessionCreation {
             }
         };
         self.create_in_chat(new_session.session_id, place, async |workspace| {
-            new_session.place = workspace.place.clone();
+            new_session.place.clone_from(&workspace.place);
             self.append_created(new_session, account).await
         })
         .await

@@ -4,8 +4,9 @@
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::{ChildRunProvenance, ProviderChildStart};
 use sidekicks_contracts::session::methods::SessionState;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::id::{UuidText, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::run::delivery::{ChildRunSubagent, HelperApproval};
 use sidekicks_provider::runtime_binding::store::read_binding;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -97,7 +98,7 @@ impl RunEngine {
                 let (agent, handle) = agents.read_conversation_binding(&session, &denied)?;
                 if handle.as_ref() != Some(&node.child_handle)
                     || node.parent_subagent_id != subagent.parent_subagent_id
-                    || node.role.as_deref() != subagent.role.as_ref().map(|role| role.as_str())
+                    || node.role.as_deref() != subagent.role.as_ref().map(FreeFormText::as_str)
                     || agent.agent_id != approval.agent_id
                     || agent.pending_switch.is_some()
                     || agent
@@ -202,7 +203,7 @@ impl RunEngine {
                 text_binding("@agent", queued.agent_id.text().as_str()),
                 text_binding("@updated", &updated),
                 text_binding("@active", <&'static str>::from(SessionState::Active)),
-                nullable_text_binding("@workflow", workflow.as_ref().map(|id| id.as_str())),
+                nullable_text_binding("@workflow", workflow.as_ref().map(UuidText::as_str)),
                 text_binding("@denied", denied.text().as_str()),
             ]),
             expected_row_count: Some(1),

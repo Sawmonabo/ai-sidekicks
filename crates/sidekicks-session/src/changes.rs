@@ -688,9 +688,9 @@ async fn push_current_name(
     let _hold = name_push_lock.acquire(session_id).await;
     let _ownership = SESSION_WRITES.read(session_id).await;
     let (name, is_automatic) = match read_session_facts(pool, session_id).await {
-        Err(SessionChangeError::Refused(_)) => return,
         // A provider change may have overtaken a queued push. Never push it back.
-        Ok(
+        Err(SessionChangeError::Refused(_))
+        | Ok(
             SessionFacts {
                 name_origin: Some(SessionRenameOrigin::Provider),
                 ..

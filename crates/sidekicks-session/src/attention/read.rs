@@ -382,8 +382,7 @@ fn device_banners(
             continue;
         };
         let Some(kind) = allowed_kind(
-            true,
-            NotificationKindSwitches::ALL_ON,
+            Some(NotificationKindSwitches::ALL_ON),
             entry.trigger,
             entry.is_muted,
             entry.resolved_at.is_some(),

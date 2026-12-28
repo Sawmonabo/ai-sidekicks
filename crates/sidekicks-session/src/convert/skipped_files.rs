@@ -60,6 +60,7 @@ impl SessionConversion {
         session_id: SessionId,
         skipped: u64,
     ) -> Result<Option<ConversionNote>, SessionConversionError> {
+        const NAME_BYTES: usize = 900;
         if skipped == 0 {
             return Ok(None);
         }
@@ -77,7 +78,6 @@ impl SessionConversion {
             SessionConversionSkippedFileListResponse::Continuing(page) => page.files.as_slice(),
             SessionConversionSkippedFileListResponse::Terminal(page) => page.files.as_slice(),
         };
-        const NAME_BYTES: usize = 900;
         let mut names = Vec::new();
         let mut length = 0;
         for file in files {

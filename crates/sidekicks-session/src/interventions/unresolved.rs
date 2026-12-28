@@ -192,7 +192,7 @@ pub(crate) fn settle_pending_interrupts(
             authorized: row.authorized,
         })
         .collect();
-    let settled = settle_unresolved(&unresolved, UnresolvedSettleMoment::RunEnded(state), &[])?;
+    let settled = settle_unresolved(&unresolved, &UnresolvedSettleMoment::RunEnded(state), &[])?;
     Ok(RunWriteCompanions {
         statements: settled.statements,
         preceding_events: settled.events,
@@ -206,7 +206,7 @@ pub(crate) fn settle_pending_interrupts(
 /// write's own statements move. Fails when an event breaks a check of its type.
 pub(crate) fn settle_unresolved(
     unresolved: &[UnresolvedIntervention],
-    moment: UnresolvedSettleMoment,
+    moment: &UnresolvedSettleMoment,
     settled_by_writer: &[InterventionId],
 ) -> Result<UnresolvedSettle, SessionEventDraftError> {
     let mut settle = UnresolvedSettle::default();
@@ -216,12 +216,12 @@ pub(crate) fn settle_unresolved(
         }
         let from = row.state;
         // A turn's end tells nothing of an interrupt not yet sent.
-        if moment == UnresolvedSettleMoment::TurnEndedUninterrupted
+        if *moment == UnresolvedSettleMoment::TurnEndedUninterrupted
             && from == UnresolvedInterventionState::Requested
         {
             continue;
         }
-        let is_applied = match (&moment, row.target.intervention_type) {
+        let is_applied = match (moment, row.target.intervention_type) {
             (UnresolvedSettleMoment::RunEnded(end), InterventionType::Interrupt) => {
                 // A concurrent interrupt can end a run before Send now even reached
                 // acceptance. The interrupted state alone cannot confirm that choice.
@@ -232,7 +232,15 @@ pub(crate) fn settle_unresolved(
                     RunState::Stopped => row
                         .choice
                         .is_none_or(|choice| choice.deliver_first.is_none() && row.authorized),
-                    _ => false,
+                    RunState::Queued
+                    | RunState::Starting
+                    | RunState::Running
+                    | RunState::WaitingForApproval
+                    | RunState::WaitingForInput
+                    | RunState::Pausing
+                    | RunState::Paused
+                    | RunState::Completed
+                    | RunState::Failed => false,
                 }
             }
             (UnresolvedSettleMoment::RunEnded(_), InterventionType::FasterModelRetry)
@@ -251,7 +259,7 @@ pub(crate) fn settle_unresolved(
                 InterventionTransition::Apply { from },
                 ReachedState::Applied,
             )
-        } else if let UnresolvedSettleMoment::RetryFailed(reason) = &moment
+        } else if let UnresolvedSettleMoment::RetryFailed(reason) = moment
             && from == UnresolvedInterventionState::Accepted
             && row.target.intervention_type == InterventionType::FasterModelRetry
         {

@@ -239,7 +239,10 @@ pub(super) fn failure_text_of(error: &DispatchError, intervention: InterventionT
                 refusal.code.as_str().to_owned()
             }
             DispatchError::NoDriver(_) => "The provider is unavailable.".to_owned(),
-            _ => "The provider could not retry this turn.".to_owned(),
+            DispatchError::Driver(_)
+            | DispatchError::Engine(_)
+            | DispatchError::RejectionReason(_)
+            | DispatchError::RunContinued => "The provider could not retry this turn.".to_owned(),
         };
     }
     match error {

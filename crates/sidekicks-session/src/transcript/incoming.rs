@@ -2,6 +2,7 @@
 //! queue on an earlier page holds its words. Sender tool calls own their own hits.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
@@ -66,15 +67,6 @@ fn restore_message(
     sequence: i64,
     payload: &mut Map<String, Value>,
 ) -> rusqlite::Result<()> {
-    if payload.contains_key("content")
-        || !matches!(
-            payload.get("state").and_then(Value::as_str),
-            Some("queued" | "delivered" | "replied")
-        )
-        || payload.get("targetSessionId").and_then(Value::as_str) != Some(session)
-    {
-        return Ok(());
-    }
     static MESSAGE_BODY: LazyLock<String> = LazyLock::new(|| {
         format!(
             "SELECT original.payload FROM session_events AS original
@@ -88,6 +80,15 @@ fn restore_message(
             readable_event_sql("original")
         )
     });
+    if payload.contains_key("content")
+        || !matches!(
+            payload.get("state").and_then(Value::as_str),
+            Some("queued" | "delivered" | "replied")
+        )
+        || payload.get("targetSessionId").and_then(Value::as_str) != Some(session)
+    {
+        return Ok(());
+    }
     let original = reader
         .prepare_cached(&MESSAGE_BODY)?
         .query_row(
@@ -216,8 +217,7 @@ pub(crate) fn find_text(
     let files = payload
         .get("attachments")
         .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+        .map_or(&[][..], Vec::as_slice);
     let mut text = match content {
         SessionMessageKind::Message { body, .. } | SessionMessageKind::Answer { body } => {
             let mut text = format!("SessionSend\nfrom {peer}");
@@ -246,7 +246,7 @@ pub(crate) fn find_text(
             if failed {
                 text.push_str("Failed\n");
             }
-            text.push_str(&format!("{peer} {state}"));
+            write!(text, "{peer} {state}").expect("writing to a String cannot fail");
             detail(&mut text, &details);
             text
         }

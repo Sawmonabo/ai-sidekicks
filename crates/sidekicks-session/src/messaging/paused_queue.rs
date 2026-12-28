@@ -624,7 +624,6 @@ pub fn held_for(
     session_id: SessionId,
     source: Option<MessageSource>,
 ) -> rusqlite::Result<Vec<HeldMessage>> {
-    let peer = source.map(MessageSource::address);
     static BOTH: LazyLock<String> = LazyLock::new(|| {
         let pair = "((q.target_session_id = ?1 AND (?2 IS NULL OR q.source_session_id = ?2))
            OR (q.source_session_id = ?1 AND (?2 IS NULL OR q.target_session_id = ?2)))";
@@ -641,6 +640,7 @@ pub fn held_for(
             *HELD, *OPEN
         )
     });
+    let peer = source.map(MessageSource::address);
     reader
         .prepare_cached(&BOTH)?
         .query_map(params![session_id.text().as_str(), peer], held_message)?

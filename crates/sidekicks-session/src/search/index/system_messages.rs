@@ -1,6 +1,8 @@
 //! The words of persisted system messages. Only fields shown in the conversation are
 //! searchable. A payload, event name, identifier or hidden diagnostic is never indexed whole.
 
+use std::fmt::Write as _;
+
 use serde_json::Value;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -27,113 +29,115 @@ pub(super) fn message_text(
     let settings = descriptor.map_or("settings", |description| description.settings_file_word);
     let for_lead = lead.is_some() && event["agentId"].as_str() == lead;
     let text = |key: &str| event[key].as_str();
-    Some(match kind {
-        SessionEventType::SessionCreated => format!(
+    if kind == SessionEventType::SessionCreated {
+        return Some(format!(
             "{} {}",
             words::FORKED_FROM_LABEL,
             event["parent"]["title"].as_str()?
-        ),
-        SessionEventType::SessionContextCompacted => {
-            with_detail(words::COMPACTION_LABEL, text("summary"))
-        }
-        SessionEventType::SessionRestoreCompleted => restore(event, numbers)?,
-        SessionEventType::AgentRunStepLimitReached
-        | SessionEventType::SessionSpendLimitReached
-        | SessionEventType::SessionExchangeEnded
-        | SessionEventType::AgentTurnInterrupted
-        | SessionEventType::AgentChildrenStopped
-        | SessionEventType::AgentRunTokenLimitReached => {
-            interruption(kind, event, numbers, live_children)?
-        }
-        SessionEventType::SessionNoticePosted => notice(event, for_lead, provider, settings)?,
-        SessionEventType::GitSettled => git(event)?,
-        SessionEventType::SessionSideQuestionAnswered => format!(
+        ));
+    }
+    if kind == SessionEventType::SessionContextCompacted {
+        return Some(with_detail(words::COMPACTION_LABEL, text("summary")));
+    }
+    if kind == SessionEventType::SessionRestoreCompleted {
+        return restore(event, numbers);
+    }
+    if kind == SessionEventType::SessionNoticePosted {
+        return notice(event, for_lead, provider, settings);
+    }
+    if kind == SessionEventType::GitSettled {
+        return git(event);
+    }
+    if kind == SessionEventType::SessionSideQuestionAnswered {
+        return Some(format!(
             "{}\n{}\n{}",
             words::SIDE_QUESTION_LABEL,
             text("question")?,
             text("answer")?
-        ),
-        SessionEventType::SessionGoalUpdated
-        | SessionEventType::SessionGoalCleared
-        | SessionEventType::ApprovalReviewerFlagged
-        | SessionEventType::AgentTurnRerouted => agent_message(kind, event, for_lead)?,
-        SessionEventType::AgentRunRecoveryStepsAdded => {
-            let count = event["count"].as_u64()?;
-            if let Some(terminal) = event.get("terminal") {
-                let turn = if count == 1 { "turn" } else { "turns" };
-                let label = format!("Added {} {turn} from the terminal", numbers.count(count));
-                let counts = [
-                    ("input", "input"),
-                    ("output", "output"),
-                    ("cacheRead", "cache read"),
-                    ("cacheWrite", "cache write"),
-                ]
-                .into_iter()
-                .filter_map(|(field, axis)| {
-                    let value = terminal.get(field)?.as_u64()?;
-                    let token = if value == 1 { "token" } else { "tokens" };
-                    Some(format!("{} {axis} {token}", numbers.count(value)))
-                })
-                .collect::<Vec<_>>();
-                with_detail(
-                    &label,
-                    (!counts.is_empty()).then(|| counts.join(" · ")).as_deref(),
-                )
-            } else {
-                let step = if count == 1 { "step" } else { "steps" };
-                format!(
-                    "Added {} {step} from {}'s record after the restart",
-                    numbers.count(count),
-                    provider?
-                )
-            }
-        }
-        SessionEventType::AgentRunFailed => {
-            let Some(exit) = event.get("processExit") else {
-                let cause = &event["failureCause"];
-                let code = cause["code"].as_str()?;
-                if cause["cause"] == "setupFailed"
-                    && (code == RefusalCode::ProviderUnavailable.as_str()
-                        || code == RefusalCode::GitActionUnavailable.as_str())
-                {
-                    return cause["message"].as_str().map(str::to_owned);
-                }
-                return None;
-            };
+        ));
+    }
+    if kind == SessionEventType::AgentRunRecoveryStepsAdded {
+        let count = event["count"].as_u64()?;
+        return Some(if let Some(terminal) = event.get("terminal") {
+            let turn = if count == 1 { "turn" } else { "turns" };
+            let label = format!("Added {} {turn} from the terminal", numbers.count(count));
+            let counts = [
+                ("input", "input"),
+                ("output", "output"),
+                ("cacheRead", "cache read"),
+                ("cacheWrite", "cache write"),
+            ]
+            .into_iter()
+            .filter_map(|(field, axis)| {
+                let value = terminal.get(field)?.as_u64()?;
+                let token = if value == 1 { "token" } else { "tokens" };
+                Some(format!("{} {axis} {token}", numbers.count(value)))
+            })
+            .collect::<Vec<_>>();
             with_detail(
-                &format!(
-                    "{}\n{}",
-                    words::TURN_ENDED_LABEL,
-                    process_end(provider?, exit)
-                ),
-                exit["outputTail"].as_str(),
+                &label,
+                (!counts.is_empty()).then(|| counts.join(" · ")).as_deref(),
             )
-        }
-        SessionEventType::SessionConverted => {
-            let copied = event["copiedCount"].as_u64()?;
-            let skipped = event["skippedCount"].as_u64()?;
-            let unit = if copied == 1 { "file" } else { "files" };
-            let mut label = format!(
-                "{} · {} {unit} copied",
-                words::CONVERTED_TO_PROJECT_LABEL,
-                numbers.count(copied)
-            );
-            if skipped > 0 {
-                label.push_str(&format!(" · {} not copied", numbers.count(skipped)));
+        } else {
+            let step = if count == 1 { "step" } else { "steps" };
+            format!(
+                "Added {} {step} from {}'s record after the restart",
+                numbers.count(count),
+                provider?
+            )
+        });
+    }
+    if kind == SessionEventType::AgentRunFailed {
+        let Some(exit) = event.get("processExit") else {
+            let cause = &event["failureCause"];
+            let code = cause["code"].as_str()?;
+            if cause["cause"] == "setupFailed"
+                && (code == RefusalCode::ProviderUnavailable.as_str()
+                    || code == RefusalCode::GitActionUnavailable.as_str())
+            {
+                return cause["message"].as_str().map(str::to_owned);
             }
-            if let Some(note) = text("note") {
-                label.push_str(&format!("\n{}\n{note}", words::CONVERSION_NOTE_LABEL));
-            }
-            label
+            return None;
+        };
+        return Some(with_detail(
+            &format!(
+                "{}\n{}",
+                words::TURN_ENDED_LABEL,
+                process_end(provider?, exit)
+            ),
+            exit["outputTail"].as_str(),
+        ));
+    }
+    if kind == SessionEventType::SessionConverted {
+        let copied = event["copiedCount"].as_u64()?;
+        let skipped = event["skippedCount"].as_u64()?;
+        let unit = if copied == 1 { "file" } else { "files" };
+        let mut label = format!(
+            "{} · {} {unit} copied",
+            words::CONVERTED_TO_PROJECT_LABEL,
+            numbers.count(copied)
+        );
+        if skipped > 0 {
+            write!(label, " · {} not copied", numbers.count(skipped))
+                .expect("writing to a String cannot fail");
         }
-        SessionEventType::WorktreeBound => format!(
+        if let Some(note) = text("note") {
+            write!(label, "\n{}\n{note}", words::CONVERSION_NOTE_LABEL)
+                .expect("writing to a String cannot fail");
+        }
+        return Some(label);
+    }
+    if kind == SessionEventType::WorktreeBound {
+        return Some(format!(
             "{} {} {} {}",
             words::WORKTREE_LABEL,
             text("name")?,
             words::CREATED_OFF_LABEL,
             text("baseRef")?
-        ),
-        SessionEventType::WorkspacePrepared => match event["movedTo"]["kind"].as_str()? {
+        ));
+    }
+    if kind == SessionEventType::WorkspacePrepared {
+        return Some(match event["movedTo"]["kind"].as_str()? {
             "worktree" => format!(
                 "{} {}",
                 words::MOVED_TO_WORKTREE_LABEL,
@@ -141,16 +145,21 @@ pub(super) fn message_text(
             ),
             "repoRoot" => words::MOVED_TO_REPO_ROOT_LABEL.into(),
             _ => return None,
-        },
-        SessionEventType::WorktreeRetired => format!(
+        });
+    }
+    if kind == SessionEventType::WorktreeRetired {
+        return Some(format!(
             "{} {} {}",
             words::WORKTREE_LABEL,
             text("name")?,
             words::REMOVED_LABEL
-        ),
-        SessionEventType::SessionSweptToCheckout => words::SWEPT_TO_CHECKOUT_LABEL.into(),
-        _ => return None,
-    })
+        ));
+    }
+    if kind == SessionEventType::SessionSweptToCheckout {
+        return Some(words::SWEPT_TO_CHECKOUT_LABEL.into());
+    }
+    interruption(kind, event, numbers, live_children)
+        .or_else(|| agent_message(kind, event, for_lead))
 }
 
 fn interruption(
@@ -172,95 +181,93 @@ fn interruption(
         label
     };
     let text = |key: &str| event[key].as_str();
-    Some(match kind {
-        SessionEventType::AgentRunStepLimitReached => {
-            format!(
-                "{} · {}",
-                words::STEP_LIMIT_LABEL,
-                numbers.count(event["count"].as_u64()?)
-            )
-        }
-        SessionEventType::SessionSpendLimitReached => {
-            let amount = event["spendLimitUsdMicros"].as_u64()?;
-            let dollars = if (1..=500_000).contains(&amount) {
-                format!("0.{:04}", amount.saturating_add(50) / 100)
-            } else {
-                let cents = amount.saturating_add(5_000) / 10_000;
-                format!("{}.{:02}", cents / 100, cents % 100)
-            };
-            format!("{} · ${dollars}", words::SPEND_LIMIT_LABEL)
-        }
-        SessionEventType::SessionExchangeEnded => {
-            let lead = if text("runId").is_some() && event["turnNumber"].is_u64() {
-                format!("{} · exchange", label())
-            } else {
-                "Exchange".to_owned()
-            };
-            let mut line = format!("{lead} with {} ended", text("peerName")?);
-            if let Some(count) = event["undeliveredMessageCount"]
-                .as_u64()
-                .filter(|count| *count > 0)
-            {
-                let noun = if count == 1 { "message" } else { "messages" };
-                line = format!("{line} · {} {noun} not delivered", numbers.count(count));
-            }
-            line
-        }
-        SessionEventType::AgentTurnInterrupted if text("cause") == Some("spendLimit") => {
-            words::SPEND_INTERRUPTION_LABEL.into()
-        }
-        SessionEventType::AgentTurnInterrupted
-            if text("cause").is_none() && text("origin") == Some("provider") =>
+    Some(if kind == SessionEventType::AgentRunStepLimitReached {
+        format!(
+            "{} · {}",
+            words::STEP_LIMIT_LABEL,
+            numbers.count(event["count"].as_u64()?)
+        )
+    } else if kind == SessionEventType::SessionSpendLimitReached {
+        let amount = event["spendLimitUsdMicros"].as_u64()?;
+        let dollars = if (1..=500_000).contains(&amount) {
+            format!("0.{:04}", amount.saturating_add(50) / 100)
+        } else {
+            let cents = amount.saturating_add(5_000) / 10_000;
+            format!("{}.{:02}", cents / 100, cents % 100)
+        };
+        format!("{} · ${dollars}", words::SPEND_LIMIT_LABEL)
+    } else if kind == SessionEventType::SessionExchangeEnded {
+        let lead = if text("runId").is_some() && event["turnNumber"].is_u64() {
+            format!("{} · exchange", label())
+        } else {
+            "Exchange".to_owned()
+        };
+        let mut line = format!("{lead} with {} ended", text("peerName")?);
+        if let Some(count) = event["undeliveredMessageCount"]
+            .as_u64()
+            .filter(|count| *count > 0)
         {
-            label()
+            let noun = if count == 1 { "message" } else { "messages" };
+            line = format!("{line} · {} {noun} not delivered", numbers.count(count));
         }
-        SessionEventType::AgentChildrenStopped => {
-            let label = match text("word")? {
-                "stopped" => words::CHILDREN_STOPPED_LABEL,
-                "interrupted" => words::CHILDREN_INTERRUPTED_LABEL,
-                _ => return None,
-            };
-            let names = event["names"]
-                .as_array()?
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ");
-            with_detail(label, Some(&names))
+        line
+    } else if kind == SessionEventType::AgentTurnInterrupted {
+        match text("cause") {
+            Some("spendLimit") => words::SPEND_INTERRUPTION_LABEL.into(),
+            None if text("origin") == Some("provider") => label(),
+            _ => return None,
         }
-        SessionEventType::AgentRunTokenLimitReached => format!(
+    } else if kind == SessionEventType::AgentChildrenStopped {
+        let label = match text("word")? {
+            "stopped" => words::CHILDREN_STOPPED_LABEL,
+            "interrupted" => words::CHILDREN_INTERRUPTED_LABEL,
+            _ => return None,
+        };
+        let names = event["names"]
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        with_detail(label, Some(&names))
+    } else if kind == SessionEventType::AgentRunTokenLimitReached {
+        format!(
             "{} · {}",
             words::TOKEN_LIMIT_LABEL,
             compact_count(event["tokenLimit"].as_u64()?)
-        ),
-        _ => return None,
+        )
+    } else {
+        return None;
     })
 }
 
 fn agent_message(kind: SessionEventType, event: &Value, for_lead: bool) -> Option<String> {
     let text = |key: &str| event[key].as_str();
-    Some(match kind {
-        SessionEventType::SessionGoalUpdated if for_lead => match text("status")? {
-            "active" if event["replaced"] == true => words::GOAL_UPDATED_LABEL.into(),
-            "active" => words::GOAL_SET_LABEL.into(),
-            "paused" => words::GOAL_PAUSED_LABEL.into(),
-            "blocked" => words::GOAL_BLOCKED_LABEL.into(),
-            "budgetLimited" => words::GOAL_BUDGET_LABEL.into(),
-            "usageLimited" => words::GOAL_USAGE_LABEL.into(),
-            "complete" => words::GOAL_COMPLETED_LABEL.into(),
-            "impossible" => with_detail(words::GOAL_IMPOSSIBLE_LABEL, text("reason")),
-            _ => return None,
-        },
-        SessionEventType::SessionGoalCleared if for_lead => words::GOAL_CLEARED_LABEL.into(),
-        SessionEventType::ApprovalReviewerFlagged if for_lead => {
+    Some(
+        if kind == SessionEventType::SessionGoalUpdated && for_lead {
+            match text("status")? {
+                "active" if event["replaced"] == true => words::GOAL_UPDATED_LABEL.into(),
+                "active" => words::GOAL_SET_LABEL.into(),
+                "paused" => words::GOAL_PAUSED_LABEL.into(),
+                "blocked" => words::GOAL_BLOCKED_LABEL.into(),
+                "budgetLimited" => words::GOAL_BUDGET_LABEL.into(),
+                "usageLimited" => words::GOAL_USAGE_LABEL.into(),
+                "complete" => words::GOAL_COMPLETED_LABEL.into(),
+                "impossible" => with_detail(words::GOAL_IMPOSSIBLE_LABEL, text("reason")),
+                _ => return None,
+            }
+        } else if kind == SessionEventType::SessionGoalCleared && for_lead {
+            words::GOAL_CLEARED_LABEL.into()
+        } else if kind == SessionEventType::ApprovalReviewerFlagged && for_lead {
             let label = if text("signal") == Some("reviewWarning") {
                 words::REVIEW_WARNING_LABEL
             } else {
                 words::REVIEW_REQUIRED_LABEL
             };
             with_detail(label, text("text"))
-        }
-        SessionEventType::AgentTurnRerouted if text("agentId").is_none() || for_lead => {
+        } else if kind == SessionEventType::AgentTurnRerouted
+            && (text("agentId").is_none() || for_lead)
+        {
             let sentence = match text("sentence") {
                 Some(sentence) => sentence.to_owned(),
                 None => format!("{} to {}", text("fromModel")?, text("toModel")?),
@@ -280,9 +287,10 @@ fn agent_message(kind: SessionEventType, event: &Value, for_lead: bool) -> Optio
                 &format!("{} · {sentence}", words::MODEL_SWITCHED_LABEL),
                 detail,
             )
-        }
-        _ => return None,
-    })
+        } else {
+            return None;
+        },
+    )
 }
 
 fn with_detail(label: &str, detail: Option<&str>) -> String {
@@ -598,11 +606,8 @@ fn restore(event: &Value, numbers: &LocalNumberFormat) -> Option<String> {
     for file in skipped {
         let reason: SessionRestoreSkipReason =
             serde_json::from_value(file["reason"].clone()).ok()?;
-        text.push_str(&format!(
-            "\n{} · {}",
-            file["path"].as_str()?,
-            reason.label()
-        ));
+        write!(text, "\n{} · {}", file["path"].as_str()?, reason.label())
+            .expect("writing to a String cannot fail");
     }
     Some(text)
 }

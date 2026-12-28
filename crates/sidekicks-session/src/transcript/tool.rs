@@ -1,6 +1,7 @@
 //! Display facts paired with a tool opening. The original identifier and action in the log
 //! remain untouched. A later use of the same call id starts another call.
 
+use std::fmt::Write as _;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
@@ -447,9 +448,10 @@ pub fn imported_heading(word: &str, input: &str) -> String {
 
 /// Malformed input supplies no subject, even when the tool itself is verified.
 pub(super) fn imported_subject(input: &str) -> String {
-    serde_json::from_str::<Map<String, Value>>(input)
-        .map(|arguments| session_subject(&arguments))
-        .unwrap_or_default()
+    serde_json::from_str::<Map<String, Value>>(input).map_or_else(
+        |_malformed| String::new(),
+        |arguments| session_subject(&arguments),
+    )
 }
 
 /// Only a verified opening can supply a subject. Imported requests can
@@ -465,7 +467,7 @@ pub(super) fn stored_subject(
             .is_some_and(|length| length <= PAGE_MAX_BYTES as u64)
     {
         let mut input = String::new();
-        let _ = body.stream_column(reader, column, |frame| {
+        let _read = body.stream_column(reader, column, |frame| {
             input.push_str(frame);
             ControlFlow::<()>::Continue(())
         })?;
@@ -536,7 +538,7 @@ impl SessionText {
                 } else {
                     "files"
                 };
-                result.push_str(&format!(" · {count} {unit}"));
+                write!(result, " · {count} {unit}").expect("writing to a String cannot fail");
             }
         }
         let mut text = if self.failed {
@@ -585,7 +587,8 @@ fn reply_start(
     let matched = body.stream_column(reader, 2, |frame| {
         let ignored = skip.min(frame.len() as u64);
         skip -= ignored;
-        let Some(rest) = remaining.strip_prefix(&frame.as_bytes()[ignored as usize..]) else {
+        let ignored = usize::try_from(ignored).expect("bounded by the frame length");
+        let Some(rest) = remaining.strip_prefix(&frame.as_bytes()[ignored..]) else {
             return ControlFlow::Break(());
         };
         remaining = rest;
@@ -647,7 +650,7 @@ pub fn session_text(
                 {
                     let mut start = 0;
                     if kind != FAILED {
-                        let _ = body.stream_column(reader, 2, |frame| {
+                        let _read = body.stream_column(reader, 2, |frame| {
                             start += (frame.len() - answer_frame(frame, &mut skip).len()) as u64;
                             if skip == 0 {
                                 ControlFlow::Break(())

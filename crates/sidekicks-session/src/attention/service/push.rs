@@ -11,6 +11,7 @@ use sidekicks_contracts::device::DeviceNotificationSettingsUpdateRequest;
 use sidekicks_contracts::machine::settings::{NotificationKind, RemoteControlOwner};
 use sidekicks_contracts::trust_statement::{DeviceId, TrustStatementHash};
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::text_binding;
 use sidekicks_store::database::stored_column::{
@@ -94,8 +95,7 @@ impl Batch {
         let mut windows = Windows::default();
         for entry in &self.entries {
             if let Some(kind) = allowed_kind(
-                settings.notify_outside_the_app,
-                settings.kinds,
+                settings.notify_outside_the_app.then_some(settings.kinds),
                 entry.trigger,
                 entry.muted_at.is_some(),
                 entry.is_resolved,
@@ -221,8 +221,12 @@ impl AttentionService {
                 .await
             {
                 Ok(version) => after = version.get(),
-                Err(_) => {
-                    tracing::warn!("Couldn't read the starting attention count for push");
+                Err(error) => {
+                    let diagnostic = RedactedError::new(&error);
+                    tracing::warn!(
+                        error = &diagnostic as &(dyn std::error::Error + 'static),
+                        "Couldn't read the starting attention count for push"
+                    );
                     if changes.changed().await.is_err() {
                         return;
                     }

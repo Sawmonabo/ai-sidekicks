@@ -488,8 +488,10 @@ impl TranscriptStreamState {
                     .open_rows
                     .remove(&anchor_sequence)
                     .expect("the row was just found open");
-                let (block_starts, block_cut_failure) =
-                    open_row.cut.as_ref().map(finished).unwrap_or_default();
+                let (block_starts, block_cut_failure) = open_row
+                    .cut
+                    .as_ref()
+                    .map_or_else(Default::default, finished);
                 ended_rows.push(SessionStreamEndedRow {
                     row_id: open_row.row_id,
                     block_starts,

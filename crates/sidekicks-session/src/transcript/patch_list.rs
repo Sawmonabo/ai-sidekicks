@@ -23,7 +23,7 @@ use sidekicks_contracts::transcript::content::{
 };
 use sidekicks_contracts::transcript::row::TranscriptOmittedPatch;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::BoundedText;
+use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
@@ -297,7 +297,7 @@ where
             named_params! {
                 "@session_id": request.session_id.text().as_str(),
                 "@tool_call_id": request.tool_call_id.as_str(),
-                "@row_id": request.row_id.as_ref().map(|id| id.as_str()),
+                "@row_id": request.row_id.as_ref().map(FreeFormText::as_str),
                 "@read_bound": read_bound,
             },
             |row| Ok((row.get(0)?, row.get(1)?)),

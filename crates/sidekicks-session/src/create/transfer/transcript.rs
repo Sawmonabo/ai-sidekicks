@@ -33,7 +33,7 @@ use crate::checkpoints::copies::COPIES_LOCK;
 type WriteCopy = Box<dyn FnOnce(&File) -> io::Result<()> + Send + Sync>;
 type Hold = Arc<KeyReadHold<'static, SessionId>>;
 
-// Repeated checkpoint passes in one process cannot confirm a disposition.
+/// Identifies repeat checkpoint passes from the same process so they cannot confirm retirement.
 pub(crate) static PROCESS: LazyLock<String> = LazyLock::new(|| mint_uuid_v7().to_string());
 
 fn ticket() -> ClientUuid {
@@ -479,8 +479,8 @@ impl TranscriptCopy {
     }
 }
 
-// A successful publication consumes its exact ticket. An incoming operation
-// must also be durably canceled before cleanup can act, even after a restart.
+/// Select tickets left after a failed creation or a durably canceled or failed incoming
+/// transfer without a surviving owner. A successful publication consumes its exact ticket.
 pub(crate) const ABANDONED: &str = "(
     (p.transfer_id IS NULL AND NOT EXISTS(
         SELECT 1 FROM session_create_requests WHERE session_id=p.session_id))
@@ -492,7 +492,9 @@ pub(crate) const ABANDONED: &str = "(
 /// Immediate rollback selects the active operation. A recovery pass selects
 /// exactly the ticket it observed, even if a retry now owns the session slot.
 pub(crate) enum Retirement {
+    /// Roll back the current transfer or a local copy with no transfer ID.
     Operation(Option<SessionTransferId>),
+    /// Retire only the reservation observed during recovery.
     Ticket(ClientUuid),
 }
 

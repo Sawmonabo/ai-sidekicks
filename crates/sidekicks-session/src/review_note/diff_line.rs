@@ -267,7 +267,7 @@ impl NotedLineReader {
                 tracing::warn!(
                     error = &error as &(dyn Error + 'static),
                     "the expanded lines for held review notes are unavailable"
-                )
+                );
             }
         }
         Ok(())

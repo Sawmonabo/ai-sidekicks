@@ -44,7 +44,9 @@ use crate::agent_tree::agent_queue_handle;
 use crate::agent_tree::read::interruptions::can_stop;
 use crate::agent_tree::read::{AgentTreeReadError, resolve_child};
 use crate::agent_tree::store::read_node;
-use crate::agent_tree::sweep::{AgentTreeSweep, AgentTreeSweepError, DescendantStop, SweepRoot};
+use crate::agent_tree::sweep::{
+    AgentTreeSweep, AgentTreeSweepError, Descendant, DescendantStop, SweepRoot,
+};
 use crate::agents::projection::read_agent_row;
 use crate::directory::lookups::session_exists;
 use crate::interventions::service::InterventionService;
@@ -373,7 +375,7 @@ impl ChildRunControls {
             && (targets.is_empty()
                 || !targets
                     .iter()
-                    .map(|target| target.run_id())
+                    .map(Descendant::run_id)
                     .eq(request.confirmed_runs))
         {
             return Ok(AgentChildRunStopAllResponse {

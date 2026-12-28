@@ -101,10 +101,10 @@ impl AdmittedSeed {
                 .into(),
             bindings: StatementBindings::Positional(vec![
                 ids.destination.to_string().into(),
-                ids.map(self.artifact).into(),
-                ids.map(self.plan).into(),
+                ids.map(&self.artifact).into(),
+                ids.map(&self.plan).into(),
                 self.source.to_string().into(),
-                ids.map(self.item).into(),
+                ids.map(&self.item).into(),
                 self.title.clone().into(),
                 self.provider.as_str().to_owned().into(),
                 self.prompt_digest.to_vec().into(),

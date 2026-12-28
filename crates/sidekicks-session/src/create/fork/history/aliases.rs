@@ -46,39 +46,34 @@ impl HelperAliases {
         if self.by_provider.is_empty() {
             return;
         }
-        match event {
-            SessionEvent::AgentRunQueued(AgentRunQueuedPayload::SessionAgent(start)) => {
-                if let Some(child) = &start.provider_child {
-                    for run in [Some(start.run_id), start.parent_run_id]
-                        .into_iter()
-                        .flatten()
-                    {
-                        self.by_run.insert(
-                            (run, child.subagent_id.as_str().to_owned()),
-                            child.provider.to_string(),
-                        );
-                    }
-                }
-            }
-            SessionEvent::AgentSubagentStarted(start) => {
+        if let SessionEvent::AgentRunQueued(AgentRunQueuedPayload::SessionAgent(start)) = event
+            && let Some(child) = &start.provider_child
+        {
+            for run in [Some(start.run_id), start.parent_run_id]
+                .into_iter()
+                .flatten()
+            {
                 self.by_run.insert(
-                    (start.run_id, start.subagent_id.as_str().to_owned()),
-                    start.provider.to_string(),
+                    (run, child.subagent_id.as_str().to_owned()),
+                    child.provider.to_string(),
                 );
             }
-            SessionEvent::UsageContextWindowUpdated(reading) => {
-                if let (Some(run), Some(id)) = (reading.run_id, &reading.subagent_id)
-                    && let Some(provider) = self.by_run.get(&(run, id.as_str().to_owned()))
-                    && let Some(current) = self
-                        .by_provider
-                        .get(provider)
-                        .and_then(|ids| ids.get(id.as_str()))
-                {
-                    payload.insert("subagentId".to_owned(), Value::String(current.clone()));
-                }
-                return;
+        } else if let SessionEvent::AgentSubagentStarted(start) = event {
+            self.by_run.insert(
+                (start.run_id, start.subagent_id.as_str().to_owned()),
+                start.provider.to_string(),
+            );
+        } else if let SessionEvent::UsageContextWindowUpdated(reading) = event {
+            if let (Some(run), Some(id)) = (reading.run_id, &reading.subagent_id)
+                && let Some(provider) = self.by_run.get(&(run, id.as_str().to_owned()))
+                && let Some(current) = self
+                    .by_provider
+                    .get(provider)
+                    .and_then(|ids| ids.get(id.as_str()))
+            {
+                payload.insert("subagentId".to_owned(), Value::String(current.clone()));
             }
-            _ => {}
+            return;
         }
         translate_helper_ids(payload, |provider, id| {
             self.by_provider.get(provider)?.get(id).map(String::as_str)

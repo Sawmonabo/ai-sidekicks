@@ -34,6 +34,7 @@ use crate::run::agent::{SessionLead, lead_binding_guard, read_lead_revision, use
 use crate::run::stored_leg::{read_lead_binding_on, runtime_payer_guard};
 
 /// Which choice governs the next step in the session.
+#[derive(Clone, Copy)]
 pub(super) enum StartChoice {
     /// The draft's optional permission choice.
     Draft(Option<PermissionLevel>),
@@ -120,11 +121,11 @@ impl StartTarget {
             id,
             lead,
             payer,
-            guards,
             folder,
             use_provider_model,
-            requested,
             exact,
+            requested,
+            guards,
         })
     }
 
@@ -245,23 +246,22 @@ impl SessionCreation {
                     && read.response.larger_window == lead.larger_window
             })
             .and_then(|read| read.model_offered);
-        let offered = match offered {
-            Some(listed) => listed,
-            None => {
-                let models = driver
-                    .list_models(ListModelsParams {
-                        independent_agent: None,
-                        session_id: Some(id),
-                        provider_account_id: Some(payer.account_id.clone()),
-                    })
-                    .await?;
-                model_for_binding(
-                    &models,
-                    lead.model_id.as_str(),
-                    lead.larger_window.is_some(),
-                )
-                .is_some()
-            }
+        let offered = if let Some(listed) = offered {
+            listed
+        } else {
+            let models = driver
+                .list_models(ListModelsParams {
+                    independent_agent: None,
+                    session_id: Some(id),
+                    provider_account_id: Some(payer.account_id.clone()),
+                })
+                .await?;
+            model_for_binding(
+                &models,
+                lead.model_id.as_str(),
+                lead.larger_window.is_some(),
+            )
+            .is_some()
         };
         ProviderAxisInvalid::check_model_listed(agent_id, lead.model_id.as_str(), offered)
             .map_err(DriverError::from)?;

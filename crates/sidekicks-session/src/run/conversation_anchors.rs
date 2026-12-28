@@ -24,6 +24,7 @@ use sidekicks_contracts::transcript::row::TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE;
 use sidekicks_contracts::transcript::turn_attribution::{
     TOOL_CALL_OPENING_EVENT_TYPE, TURN_STARTED_EVENT_TYPE,
 };
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::native_helpers::HelperRewind;
 use sidekicks_provider::driver::record_reading::{
     ConversationAnchor, MessageReceipts, ProviderStep, RecordAnchor, StepEffect,
@@ -192,6 +193,26 @@ impl ConversationRuns {
         binding: &RuntimeBindingId,
         head: i64,
     ) -> rusqlite::Result<Self> {
+        // Returning sessions keep their original birth, so bind transferred runs explicitly.
+        // A later fresh hand-over in this very session has a different origin.
+        static COPIED: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT queued.run_id FROM session_events queued
+              WHERE queued.session_id = @session AND queued.type = @queued
+                AND queued.correlation_id = @origin AND {}
+                AND EXISTS (SELECT 1 FROM session_events birth
+                             WHERE birth.session_id = @session AND birth.type = @created
+                               AND birth.correlation_id = @origin AND {})
+              UNION
+             SELECT queued.run_id FROM session_transfer_runs carried
+               JOIN session_events queued ON queued.session_id = carried.session_id
+                AND queued.run_id = carried.run_id AND queued.type = @queued
+              WHERE carried.session_id = @session AND carried.origin = @origin AND {}",
+                readable_event_sql("queued"),
+                readable_event_sql("birth"),
+                readable_event_sql("queued"),
+            )
+        });
         let (origin, provider): (String, String) = reader
             .prepare_cached(
                 "SELECT coalesce(binding.conversation_origin, binding.id), binding.provider_name
@@ -214,26 +235,6 @@ impl ConversationRuns {
                 |row| text_column(row, 0, |id| RunId::new(&id)),
             )?
             .collect::<rusqlite::Result<_>>()?;
-        // Returning sessions keep their original birth, so bind transferred runs explicitly.
-        // A later fresh hand-over in this very session has a different origin.
-        static COPIED: LazyLock<String> = LazyLock::new(|| {
-            format!(
-                "SELECT queued.run_id FROM session_events queued
-              WHERE queued.session_id = @session AND queued.type = @queued
-                AND queued.correlation_id = @origin AND {}
-                AND EXISTS (SELECT 1 FROM session_events birth
-                             WHERE birth.session_id = @session AND birth.type = @created
-                               AND birth.correlation_id = @origin AND {})
-              UNION
-             SELECT queued.run_id FROM session_transfer_runs carried
-               JOIN session_events queued ON queued.session_id = carried.session_id
-                AND queued.run_id = carried.run_id AND queued.type = @queued
-              WHERE carried.session_id = @session AND carried.origin = @origin AND {}",
-                readable_event_sql("queued"),
-                readable_event_sql("birth"),
-                readable_event_sql("queued"),
-            )
-        });
         let mut statement = reader.prepare_cached(&COPIED)?;
         let copied = statement
             .query_map(
@@ -464,7 +465,7 @@ pub fn read_conversation_anchors(
     let mut terminal_imports = HashSet::new();
     visit(reader, session_id, head, Pass::Recovery, |event| {
         let sequence = i64::from(event.sequence);
-        let operation = event.correlation_id.as_ref().map(|id| id.as_str());
+        let operation = event.correlation_id.as_ref().map(FreeFormText::as_str);
         match event.event_type.as_str() {
             REQUESTED_EVENT_TYPE => {
                 if let SessionEvent::AgentRunRecoveryRequested(request) =
@@ -607,11 +608,13 @@ pub fn read_conversation_anchors(
             if message.target_session_id != *session_id || message.is_terminal_target {
                 return Ok(());
             }
-            let confirmed = match message.state {
-                SessionMessageState::Delivered | SessionMessageState::Replied => true,
-                _ if attempts.contains(event.id.as_str()) => false,
-                _ => return Ok(()),
-            };
+            let confirmed = matches!(
+                message.state,
+                SessionMessageState::Delivered | SessionMessageState::Replied
+            );
+            if !confirmed && !attempts.contains(event.id.as_str()) {
+                return Ok(());
+            }
             if message.run_id.is_none() {
                 if message.receiver_run_id.is_none() {
                     prefix.note_receiver(reader, &message, head + 1)?;
@@ -626,7 +629,7 @@ pub fn read_conversation_anchors(
             return Ok(());
         };
         let stamp = attributed.stamp;
-        let operation = event.correlation_id.as_ref().map(|id| id.as_str());
+        let operation = event.correlation_id.as_ref().map(FreeFormText::as_str);
         let terminal = operation.is_some_and(|id| terminal_imports.contains(id));
         if !terminal && !owners.contains(stamp.run_id) {
             return Ok(());

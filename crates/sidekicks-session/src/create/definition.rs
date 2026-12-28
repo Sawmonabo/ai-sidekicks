@@ -63,14 +63,13 @@ impl SessionCreation {
                 target.request_head = project.request_head.as_deref();
                 target.group_id = request.group_id;
             }
-            match self
-                .start_session(
-                    target,
-                    Some(agent),
-                    scratch_for,
-                    client.map(|caller| caller.keep_pick.as_ref()),
-                )
-                .await
+            match Box::pin(self.start_session(
+                target,
+                Some(agent),
+                scratch_for,
+                client.map(|caller| caller.keep_pick.as_ref()),
+            ))
+            .await
             {
                 // The model list and inherited defaults belong to the account just replaced.
                 Err(SessionCreateError::LeadAccountChanged) => {}

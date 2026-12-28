@@ -45,15 +45,16 @@ use sidekicks_store::events::session::appender::{
 };
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionEventReads};
 
+use super::errors::refusal;
 use super::{ForkError, SessionForks, Source, refused};
 use crate::agent_tree::projection::AgentTreeProjection;
 use crate::agent_tree::store::mint_child_handle;
 use crate::agent_tree::{agent_queue_handle, child_queue_agent};
 use crate::agents::hand_over::copy_hand_over_brief;
 use crate::checkpoints::fork::ForkPoint;
+use crate::checkpoints::store::insert_checkpoint_statement;
 use crate::checkpoints::store::kept::fork_checkpoints;
 use crate::checkpoints::store::uncovered::transferred::WorkReader;
-use crate::checkpoints::store::{Checkpoint, insert_checkpoint_statement};
 use crate::create::transfer::{
     AttachmentSelection, TransferAttachments, TransferError, TransferIds,
 };
@@ -87,28 +88,30 @@ impl SessionForks {
         fork: SessionId,
     ) -> Result<History, ForkError> {
         let attachments = Arc::clone(&self.attachments);
-        let pressed = source.pressed.clone();
-        let through = source.sequence;
-        let owners = Arc::clone(&source.owners);
-        let late_queue = source.late_queue();
+        let selection = Selection {
+            parent: source.pressed.session_id,
+            selected: source.pressed.run_id,
+            through: source.sequence,
+            owners: Arc::clone(&source.owners),
+            late_queue: source.late_queue(),
+        };
         let damaged = Arc::clone(&self.read_damaged_from_sequence);
         self.creation
             .reads
             .read(ReadLength::Long, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
-                read_history(
-                    &snapshot,
-                    &*damaged,
-                    pressed,
-                    through,
-                    fork,
-                    owners,
-                    late_queue,
-                    attachments.as_ref(),
-                )
+                read_history(&snapshot, &*damaged, selection, fork, attachments.as_ref())
             })
             .await
     }
+}
+
+struct Selection {
+    parent: SessionId,
+    selected: RunId,
+    through: i64,
+    owners: Arc<ConversationRuns>,
+    late_queue: Option<i64>,
 }
 
 struct Prefix {
@@ -134,15 +137,17 @@ struct Prefix {
 fn read_history(
     reader: &Connection,
     damaged: &DamagedFromSequenceReader,
-    pressed: Checkpoint,
-    through: i64,
+    selection: Selection,
     fork: SessionId,
-    owners: Arc<ConversationRuns>,
-    late_queue: Option<i64>,
     attachments: &dyn TransferAttachments,
 ) -> Result<History, ForkError> {
-    let selected = pressed.run_id;
-    let parent = pressed.session_id;
+    let Selection {
+        parent,
+        selected,
+        through,
+        owners,
+        late_queue,
+    } = selection;
     let mut prefix = Prefix {
         aliases: HelperAliases::read(reader, parent)?,
         session_id: fork,
@@ -250,7 +255,18 @@ pub(super) fn attachment_error(error: TransferError) -> ForkError {
         TransferError::Database(error) => error.into(),
         TransferError::Record(error) => error.into(),
         TransferError::Refused(reason) => refused(reason),
-        _ => refused("A session attachment is unavailable"),
+        cause @ (TransferError::Domain(_)
+        | TransferError::Pool(_)
+        | TransferError::File(_)
+        | TransferError::Driver(_)
+        | TransferError::Creation(_)
+        | TransferError::History(_)
+        | TransferError::Binding(_)
+        | TransferError::Workspace(_)
+        | TransferError::Link(_)
+        | TransferError::Append(_)) => refusal("A session attachment is unavailable")
+            .with_source(cause)
+            .into(),
     }
 }
 
@@ -404,8 +420,9 @@ impl Prefix {
             causation_id: envelope.causation_id,
             occurred_at: Some(
                 WireInstant::try_from(envelope.occurred_at.as_str().to_owned()).map_err(
-                    |_invalid_time| {
-                        refused("An event in the selected history has no readable time")
+                    |error| {
+                        refusal("An event in the selected history has no readable time")
+                            .with_source(error)
                     },
                 )?,
             ),
@@ -580,58 +597,55 @@ pub(in crate::create) fn clean_agent(agent: &mut AgentSubscribeEntry) {
 /// A copied step and its helpers must not supply the opening or the permission
 /// stamp used to admit a follow-up. Every cross-machine run has this restriction.
 pub(in crate::create) fn strip_run_authority(event: &mut SessionEvent) {
-    match event {
-        SessionEvent::AgentRunQueued(AgentRunQueuedPayload::SessionAgent(start)) => {
-            start.effective_run_config = None;
+    if let SessionEvent::AgentRunQueued(queued) = event {
+        match queued {
+            AgentRunQueuedPayload::SessionAgent(start) => start.effective_run_config = None,
+            AgentRunQueuedPayload::ResolvedAgent(start) => {
+                start.workflow = None;
+                start.effective_run_config = None;
+                clean_agent(&mut start.resolved_agent);
+            }
         }
-        SessionEvent::AgentRunQueued(AgentRunQueuedPayload::ResolvedAgent(start)) => {
-            start.workflow = None;
-            start.effective_run_config = None;
-            clean_agent(&mut start.resolved_agent);
-        }
-        SessionEvent::AgentRunRunning(row) => row.execution_posture = None,
-        _ => {}
+    } else if let SessionEvent::AgentRunRunning(row) = event {
+        row.execution_posture = None;
     }
 }
 
 /// Keep agent history and posted results. The workflow owns its graph, waits
 /// and intermediate publications. Check the parent before stripping the opening.
 pub(in crate::create) fn portable_workflow(event: &mut SessionEvent) -> Result<bool, ForkError> {
-    match event {
-        SessionEvent::AgentRunQueued(AgentRunQueuedPayload::ResolvedAgent(start)) => {
-            if let Some(opening) = &start.workflow
-                && start.reached_by == Some(ChildRunProvenance::WorkflowStep)
-                && start.parent_run_id.is_none_or(|id| {
-                    id.text().as_str() != opening.step.workflow_run_id.text().as_str()
-                })
-            {
-                return Err(runs::invalid_tree());
-            }
+    if let SessionEvent::AgentRunQueued(AgentRunQueuedPayload::ResolvedAgent(start)) = event {
+        if let Some(opening) = &start.workflow
+            && start.reached_by == Some(ChildRunProvenance::WorkflowStep)
+            && start
+                .parent_run_id
+                .is_none_or(|id| id.text().as_str() != opening.step.workflow_run_id.text().as_str())
+        {
+            return Err(runs::invalid_tree());
         }
-        SessionEvent::WorkflowResultsPosted(post) => {
-            if !matches!(
-                post.status,
-                WorkflowRunStatus::Succeeded
-                    | WorkflowRunStatus::Failed
-                    | WorkflowRunStatus::Canceled
-                    | WorkflowRunStatus::Crashed
-            ) {
-                return Err(refused("The workflow result is incomplete"));
-            }
-            // The receiving log decides whether a local run exists. Ignore this
-            // display bit when comparing a returning prefix to its original.
-            post.historical = None;
+    } else if let SessionEvent::WorkflowResultsPosted(post) = event {
+        if !matches!(
+            post.status,
+            WorkflowRunStatus::Succeeded
+                | WorkflowRunStatus::Failed
+                | WorkflowRunStatus::Canceled
+                | WorkflowRunStatus::Crashed
+        ) {
+            return Err(refused("The workflow result is incomplete"));
         }
-        SessionEvent::ArtifactPublished(row) => return Ok(row.workflow_run_id.is_none()),
-        _ => {
-            return Ok(!matches!(
-                event.event_type().category(),
-                EventCategory::WorkflowLifecycle
-                    | EventCategory::WorkflowPhaseLifecycle
-                    | EventCategory::WorkflowParallelCoordination
-                    | EventCategory::WorkflowGateResolution
-            ));
-        }
+        // The receiving log decides whether a local run exists. Ignore this
+        // display bit when comparing a returning prefix to its original.
+        post.historical = None;
+    } else if let SessionEvent::ArtifactPublished(row) = event {
+        return Ok(row.workflow_run_id.is_none());
+    } else {
+        return Ok(!matches!(
+            event.event_type().category(),
+            EventCategory::WorkflowLifecycle
+                | EventCategory::WorkflowPhaseLifecycle
+                | EventCategory::WorkflowParallelCoordination
+                | EventCategory::WorkflowGateResolution
+        ));
     }
     Ok(true)
 }
@@ -666,8 +680,9 @@ pub(in crate::create) fn inherit_links(
             if message.target_session_id == parent {
                 message.target_session_id = session;
                 if let Some(run) = &mut message.receiver_run_id {
-                    *run = RunId::new(&ids.map(*run))
-                        .map_err(|_| refused("The receiving run is unavailable"))?;
+                    *run = RunId::new(&ids.map(run)).map_err(|error| {
+                        refusal("The receiving run is unavailable").with_source(error)
+                    })?;
                 }
             }
             if message.sender_origin == SessionMessageOrigin::Hosted
@@ -723,11 +738,10 @@ pub(in crate::create) fn rekey(
                     // A standalone queue is named by its agent. Preserve its namespace
                     // so a provider start cannot turn it into a valid native handle.
                     if child_queue_agent(&handle).is_some() {
-                        *id = ids
-                            .child(handle)
+                        ids.child(handle)
                             .map_err(attachment_error)?
                             .as_str()
-                            .to_owned();
+                            .clone_into(id);
                     } else {
                         let mapped = ids
                             .mapped
@@ -770,23 +784,23 @@ pub(in crate::create) fn rebind_positions(
     ids: &mut TransferIds,
     sequences: &BTreeMap<i64, SafeInt<0>>,
 ) -> Result<(), ForkError> {
-    let invalid = || refused("The session recovery point is unavailable");
-    match event {
-        SessionEvent::AgentRunRecoveryStepsUnseen(unseen) => {
-            unseen.from_sequence = *sequences
-                .range(i64::from(unseen.from_sequence)..)
-                .next()
-                .ok_or_else(invalid)?
-                .1;
-        }
-        SessionEvent::SessionRestoreCompleted(restore) => match &mut restore.target {
+    let invalid = || refusal("The session recovery point is unavailable");
+    if let SessionEvent::AgentRunRecoveryStepsUnseen(unseen) = event {
+        unseen.from_sequence = *sequences
+            .range(i64::from(unseen.from_sequence)..)
+            .next()
+            .ok_or_else(invalid)?
+            .1;
+    } else if let SessionEvent::SessionRestoreCompleted(restore) = event {
+        match &mut restore.target {
             SessionRestoreTarget::Message { anchor_cursor }
             | SessionRestoreTarget::AfterTurn { anchor_cursor } => {
-                let old = decode_event_cursor(anchor_cursor).map_err(|_| invalid())?;
+                let old = decode_event_cursor(anchor_cursor)
+                    .map_err(|error| invalid().with_source(error))?;
                 if old != START_OF_LOG_POSITION {
                     let (_, sequence) = sequences.range(..=old).next_back().ok_or_else(invalid)?;
-                    *anchor_cursor =
-                        encode_event_cursor(i64::from(*sequence)).map_err(|_| invalid())?;
+                    *anchor_cursor = encode_event_cursor(i64::from(*sequence))
+                        .map_err(|error| invalid().with_source(error))?;
                 }
             }
             SessionRestoreTarget::Snapshot { snapshot_id }
@@ -794,8 +808,7 @@ pub(in crate::create) fn rebind_positions(
                 *snapshot_id =
                     SnapshotId::new(ids.map(snapshot_id.as_str())).ok_or_else(invalid)?;
             }
-        },
-        _ => {}
+        }
     }
     Ok(())
 }

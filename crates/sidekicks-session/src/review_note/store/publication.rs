@@ -304,7 +304,7 @@ impl HeldReview<'_> {
             ReviewNoteComparison::Committed(pair) if pair.scope == ReviewNoteScope::Branch => {
                 pair.branch.as_ref()
             }
-            _ => None,
+            ReviewNoteComparison::Committed(_) | ReviewNoteComparison::WorkingTree(_) => None,
         });
         let Some(first) = sources.next() else {
             return Ok(());

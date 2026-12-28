@@ -89,7 +89,7 @@ impl IndexBatchBuilder {
                 Ok(()) => {
                     if output && !in_output {
                         documents.begin_transcript_output(&mut |document| {
-                            self.batch.long_row_documents.push(document)
+                            self.batch.long_row_documents.push(document);
                         });
                         in_output = true;
                     }

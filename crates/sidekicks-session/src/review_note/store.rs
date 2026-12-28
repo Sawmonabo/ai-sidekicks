@@ -45,8 +45,8 @@ use sidekicks_store::database::statement::{
     StatementBindings, StatementResult, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{
-    closed_word, optional_safe_int_column, optional_text_column, returned_parsed, safe_int_column,
-    text_column,
+    StoredJsonFault, closed_word, optional_safe_int_column, optional_text_column, returned_parsed,
+    safe_int_column, text_column,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_workspace::git::diff::DiffError;
@@ -643,7 +643,7 @@ async fn checked_quotes(
     locations: &[NoteLocation<'_>],
 ) -> Vec<Option<String>> {
     if let Some(CheckedNoteReader { reader, recheck }) = source {
-        let quotes = reader.read(locations).await;
+        let quotes = Box::pin(reader.read(locations)).await;
         if recheck.await {
             return quotes;
         }
@@ -765,6 +765,10 @@ fn read_stored_notes(
 #[error("the stored review note's {0} does not read")]
 struct StoredNoteMemberInvalid(&'static str);
 
+#[derive(Debug, thiserror::Error)]
+#[error("the stored review note's review branch does not read")]
+struct InvalidReviewBranch(#[source] StoredJsonFault);
+
 // Reads the columns `select_notes!` takes, in its order.
 fn stored_note_of(row: &Row<'_>) -> rusqlite::Result<StoredNote> {
     let scope = text_column(row, 1, closed_word)?;
@@ -780,7 +784,7 @@ fn stored_note_of(row: &Row<'_>) -> rusqlite::Result<StoredNote> {
             head_commit_id,
             request_number,
             branch: optional_text_column(row, 17, |text| {
-                serde_json::from_str(&text).map_err(|_| StoredNoteMemberInvalid("review branch"))
+                serde_json::from_str(&text).map_err(|error| InvalidReviewBranch(error.into()))
             })?,
             request_url: optional_text_column(row, 15, |text| {
                 sidekicks_contracts::web_address::WebAddress::new(&text)

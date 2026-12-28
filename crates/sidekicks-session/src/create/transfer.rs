@@ -170,6 +170,14 @@ pub struct InheritedFiles {
     pub transcript: Option<TranscriptCopy>,
 }
 
+/// Where to restore transferred attachments and whether to publish them.
+pub struct RestoreDestination {
+    /// Only activation publishes verified payloads in the local store.
+    pub activate: bool,
+    /// A chat's fresh mount and the versions recorded on the source.
+    pub chat: Option<(RepoMountId, ChatVersions)>,
+}
+
 /// The content store selects this session's history, drafts and current chat versions.
 pub trait TransferAttachments: Send + Sync + 'static {
     /// Give the local fork its own references to the selected immutable payloads.
@@ -205,8 +213,7 @@ pub trait TransferAttachments: Send + Sync + 'static {
         root: &StoredTree,
         ids: &mut TransferIds,
         files: &AttachmentSelection,
-        activate: bool,
-        chat: Option<(RepoMountId, ChatVersions)>,
+        destination: RestoreDestination,
         cancel: &CancellationToken,
     ) -> Result<TransferFiles, TransferError>;
     /// Reuse the artifact owner's plan fold for historical proposals and decisions.
@@ -236,51 +243,45 @@ pub struct AttachmentSelection {
 
 impl AttachmentSelection {
     pub(super) fn include(&mut self, event: &SessionEvent) -> Result<(), TransferError> {
-        match event {
-            SessionEvent::UserMessageSent(sent) => {
-                for item in &sent.attachments {
-                    if let MessageAttachmentSummary::Stored(file) = item {
-                        self.required.insert(file.artifact_id);
-                        self.sent.insert(file.artifact_id, file.clone());
-                    }
-                }
-                if let Some(plan) = &sent.plan_message {
-                    self.required.extend(plan.seed_artifact_id);
-                    if plan.kind == PlanMessageKind::Seed && sent.queue_item_id.is_none() {
-                        return Err(changed());
-                    }
-                }
-            }
-            SessionEvent::PlanProposed(row) => {
-                self.required.insert(row.artifact_id);
-                self.plans.insert(
-                    row.artifact_id,
-                    (
-                        row.plan_id,
-                        row.run_id,
-                        Sha256::digest(row.text.as_bytes()).into(),
-                    ),
-                );
-            }
-            SessionEvent::WorkflowResultsPosted(post) => {
-                for file in &post.files {
+        if let SessionEvent::UserMessageSent(sent) = event {
+            for item in &sent.attachments {
+                if let MessageAttachmentSummary::Stored(file) = item {
                     self.required.insert(file.artifact_id);
-                    let (owner, first) = self
-                        .posted
-                        .entry(file.artifact_id)
-                        .or_insert_with(|| (post.workflow_run_id, file.clone()));
-                    if *owner != post.workflow_run_id || *first != *file {
-                        return Err(TransferError::Refused(
-                            "The workflow result files are inconsistent",
-                        ));
-                    }
+                    self.sent.insert(file.artifact_id, file.clone());
                 }
             }
-            SessionEvent::ArtifactPublished(row) => {
-                self.published.extend(row.artifact_id);
-                self.published.extend(row.diff_artifact_id);
+            if let Some(plan) = &sent.plan_message {
+                self.required.extend(plan.seed_artifact_id);
+                if plan.kind == PlanMessageKind::Seed && sent.queue_item_id.is_none() {
+                    return Err(changed());
+                }
             }
-            _ => {}
+        } else if let SessionEvent::PlanProposed(row) = event {
+            self.required.insert(row.artifact_id);
+            self.plans.insert(
+                row.artifact_id,
+                (
+                    row.plan_id,
+                    row.run_id,
+                    Sha256::digest(row.text.as_bytes()).into(),
+                ),
+            );
+        } else if let SessionEvent::WorkflowResultsPosted(post) = event {
+            for file in &post.files {
+                self.required.insert(file.artifact_id);
+                let (owner, first) = self
+                    .posted
+                    .entry(file.artifact_id)
+                    .or_insert_with(|| (post.workflow_run_id, file.clone()));
+                if *owner != post.workflow_run_id || *first != *file {
+                    return Err(TransferError::Refused(
+                        "The workflow result files are inconsistent",
+                    ));
+                }
+            }
+        } else if let SessionEvent::ArtifactPublished(row) = event {
+            self.published.extend(row.artifact_id);
+            self.published.extend(row.diff_artifact_id);
         }
         Ok(())
     }
@@ -302,7 +303,7 @@ impl TransferIds {
         post: &mut WorkflowResultsPostedPayload,
     ) -> Result<(), TransferError> {
         post.workflow_run_id =
-            WorkflowRunId::new(&self.map(post.workflow_run_id)).map_err(|_| changed())?;
+            WorkflowRunId::new(&self.map(&post.workflow_run_id)).map_err(invalid_field)?;
         for file in &mut post.files {
             file.artifact_id = self.artifact(file.artifact_id)?;
         }
@@ -312,8 +313,8 @@ impl TransferIds {
     pub(super) fn message(&mut self, body: &mut QueueItemBody) -> Result<(), TransferError> {
         if let QueueItemBody::Message(message) = body {
             if let Some(id) = &mut message.answers_question_id {
-                *id = sidekicks_contracts::question::QuestionId::new(&self.map(*id))
-                    .map_err(|_| changed())?;
+                *id = sidekicks_contracts::question::QuestionId::new(&self.map(id))
+                    .map_err(invalid_field)?;
             }
             if let Some(attachments) = &mut message.attachments {
                 for id in &mut attachments.0 {
@@ -323,7 +324,7 @@ impl TransferIds {
         }
         if let QueueItemBody::PlanMessage { plan_message, .. } = body {
             plan_message.plan_id =
-                PlanId::new(&self.map(plan_message.plan_id)).map_err(|_| changed())?;
+                PlanId::new(&self.map(&plan_message.plan_id)).map_err(invalid_field)?;
             plan_message.seed_artifact_id = plan_message
                 .seed_artifact_id
                 .map(|id| self.artifact(id))
@@ -343,7 +344,7 @@ impl TransferIds {
     }
 
     /// An independent copy always maps the same original id to the same fresh id.
-    pub fn map(&mut self, id: impl ToString) -> String {
+    pub fn map(&mut self, id: &(impl std::fmt::Display + ?Sized)) -> String {
         let id = id.to_string();
         if !self.copying() {
             return id;
@@ -494,7 +495,7 @@ impl SessionForks {
                     )?;
                     let anchor_cursor =
                         sidekicks_contracts::session::event_cursor::encode_event_cursor(head)
-                            .map_err(|_| changed())?;
+                            .map_err(invalid_field)?;
                     history.parent = Some(SessionCreatedParent {
                         session_id: session,
                         title,
@@ -699,6 +700,15 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), TransferError> {
 
 fn no_store() -> TransferError {
     TransferError::Refused("This provider cannot transfer conversations")
+}
+
+// Preserve validation diagnostics locally without returning transferred values to a peer.
+fn invalid_field(error: impl std::error::Error + 'static) -> TransferError {
+    tracing::debug!(
+        error = &error as &(dyn std::error::Error + 'static),
+        "A session field failed transfer validation"
+    );
+    changed()
 }
 
 fn changed() -> TransferError {

@@ -362,9 +362,10 @@ fn read_source(
         .pop()
         .ok_or_else(invalid)?;
     let item = if reply {
-        match SessionEvent::from_envelope(&row)? {
-            SessionEvent::UserMessageSent(sent) => sent.queue_item_id,
-            _ => start.turn_opening_id,
+        if let SessionEvent::UserMessageSent(sent) = SessionEvent::from_envelope(&row)? {
+            sent.queue_item_id
+        } else {
+            start.turn_opening_id
         }
     } else {
         message_id

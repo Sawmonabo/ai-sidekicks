@@ -230,7 +230,14 @@ impl McpServerStatusSink for ReportedToolServerKeeper {
             servers
                 .configured(&provider, &account, root.as_ref(), opening.as_deref())
                 .await
-                .map_err(|_| "The current tool server settings could not be read.".to_owned())
+                .map_err(|error| {
+                    let diagnostic = sidekicks_ipc::redaction::RedactedError::new(&error);
+                    tracing::warn!(
+                        error = &diagnostic as &dyn std::error::Error,
+                        "The current tool server settings could not be read"
+                    );
+                    "The current tool server settings could not be read.".to_owned()
+                })
         }
         .boxed()
     }

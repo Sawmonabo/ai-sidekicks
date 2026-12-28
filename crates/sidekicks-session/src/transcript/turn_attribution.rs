@@ -561,7 +561,7 @@ impl SessionTurnAttribution {
                     event
                         .payload
                         .get(COMMAND_OPENING_SEQUENCE)
-                        .and_then(|value| value.as_i64()),
+                        .and_then(serde_json::Value::as_i64),
                 )
             } else {
                 CallOccurrence::Latest

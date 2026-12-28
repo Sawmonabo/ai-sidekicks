@@ -14,13 +14,12 @@ use sidekicks_contracts::artifacts::manifest::Extensible;
 use sidekicks_contracts::artifacts::operations::ArtifactPictureSize;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::plan::PlanId;
-use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_session::create::transfer::{
-    AdmittedSeed, AttachmentSelection, ChatEntry, ChatVersions, InheritedFiles,
+    AdmittedSeed, AttachmentSelection, ChatEntry, ChatVersions, InheritedFiles, RestoreDestination,
     TransferAttachment as Attachment, TransferAttachments, TransferError, TransferFiles,
     TransferIds, read_transfer_file, write_transfer_file,
 };
@@ -424,7 +423,7 @@ impl TransferAttachments for PayloadStore {
                 ]),
                 expected_row_count: Some(1),
             });
-            let id = ArtifactId::new(&ids.map(original)).map_err(invalid_field)?;
+            let id = ArtifactId::new(&ids.map(&original)).map_err(invalid_field)?;
             append(&mut statements, row, id, hash, ids, None)?;
         }
         let transcript = seed
@@ -519,8 +518,7 @@ impl TransferAttachments for PayloadStore {
         root: &StoredTree,
         ids: &mut TransferIds,
         files: &AttachmentSelection,
-        activate: bool,
-        chat: Option<(RepoMountId, ChatVersions)>,
+        RestoreDestination { activate, chat }: RestoreDestination,
         cancel: &CancellationToken,
     ) -> Result<TransferFiles, TransferError> {
         check_cancel(cancel)?;
@@ -597,7 +595,7 @@ impl TransferAttachments for PayloadStore {
             };
             let original = row.manifest.id;
             let id = if ids.destination != ids.source {
-                ArtifactId::new(&ids.map(original)).map_err(invalid_field)?
+                ArtifactId::new(&ids.map(&original)).map_err(invalid_field)?
             } else if row.workspace_path.is_some()
                 && !files.required.contains(&original)
                 && !files.published.contains(&original)
@@ -651,17 +649,17 @@ fn append(
     };
     let preview = row
         .preview_of
-        .map(|(parent, count)| ArtifactId::new(&ids.map(parent)).map(|parent| (parent, count)))
+        .map(|(parent, count)| ArtifactId::new(&ids.map(&parent)).map(|parent| (parent, count)))
         .transpose()
         .map_err(invalid_field)?;
     let run_id = manifest
         .run_id
-        .map(|run| RunId::new(&ids.map(run)))
+        .map(|run| RunId::new(&ids.map(&run)))
         .transpose()
         .map_err(invalid_field)?;
     let plan_id = row
         .plan
-        .map(|id| PlanId::new(&ids.map(id)))
+        .map(|id| PlanId::new(&ids.map(&id)))
         .transpose()
         .map_err(invalid_field)?;
     append_manifest_rows(

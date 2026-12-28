@@ -252,10 +252,10 @@ impl LiveIndex {
             .boxed()
             .shared();
         Self {
+            find_descriptor,
+            commits,
             shared,
             finished,
-            commits,
-            find_descriptor,
         }
     }
 

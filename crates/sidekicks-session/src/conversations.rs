@@ -52,6 +52,7 @@ static PLAN_FILE_PATHS_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// Whether other sessions' claims must protect a copy against removal.
+#[derive(Clone, Copy)]
 pub enum ConversationRead<'a> {
     /// Apply the memory choice to every distinct thread the session opened.
     Memory,

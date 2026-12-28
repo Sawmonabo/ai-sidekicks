@@ -220,21 +220,17 @@ impl SessionCreation {
                     Ok::<_, SessionCreateError>((payer, root))
                 })
                 .await?;
-            let (place, folder) = match &fix.project {
-                Some((id, directory)) => {
-                    let root = root.ok_or_else(|| project_folder_not_attached(*id))?;
-                    let path = PathBuf::from(directory.as_str());
-                    let path = self
-                        .workspaces
-                        .check_binding(root.repo_mount_id, Some(&path))
-                        .await?;
-                    (root.place, path)
-                }
-                None => {
-                    let chat =
-                        workspace.ok_or(SessionCreateError::ChatWithoutMount { session_id })?;
-                    (chat.place.clone(), chat.path.clone())
-                }
+            let (place, folder) = if let Some((id, directory)) = &fix.project {
+                let root = root.ok_or_else(|| project_folder_not_attached(*id))?;
+                let path = PathBuf::from(directory.as_str());
+                let path = self
+                    .workspaces
+                    .check_binding(root.repo_mount_id, Some(&path))
+                    .await?;
+                (root.place, path)
+            } else {
+                let chat = workspace.ok_or(SessionCreateError::ChatWithoutMount { session_id })?;
+                (chat.place.clone(), chat.path.clone())
             };
             let (lead, _) = self
                 .read_initial_lead(&payer, place.clone(), Some(folder), None, None)

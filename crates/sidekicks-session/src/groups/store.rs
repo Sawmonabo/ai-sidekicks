@@ -8,6 +8,7 @@ use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::session::groups::SessionGroupId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
+use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
@@ -111,7 +112,7 @@ pub(crate) fn group_move_guard_statement(
         sql: Cow::Borrowed("SELECT group_id IS NOT @groupId FROM sessions WHERE id = @sessionId"),
         bindings: StatementBindings::Named(vec![
             text_binding("@sessionId", session_id.text().as_str()),
-            nullable_text_binding("@groupId", target.as_ref().map(|id| id.as_str())),
+            nullable_text_binding("@groupId", target.as_ref().map(UuidText::as_str)),
         ]),
         expected_row_count: Some(1),
     }

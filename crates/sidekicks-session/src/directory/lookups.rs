@@ -88,9 +88,6 @@ pub(crate) fn listed_titles(
     senders: &HashSet<&str>,
     snapshots: &HashSet<&str>,
 ) -> rusqlite::Result<HashMap<String, String>> {
-    if senders.is_empty() {
-        return Ok(HashMap::new());
-    }
     static READ: LazyLock<String> = LazyLock::new(|| {
         format!(
             "SELECT s.id, {title}, s.shape, {project} IS NOT NULL,
@@ -104,6 +101,9 @@ pub(crate) fn listed_titles(
             unfinished = unfinished_create_sql("s.id", "s.state"),
         )
     });
+    if senders.is_empty() {
+        return Ok(HashMap::new());
+    }
     let mut statement = reader.prepare_cached(&READ)?;
     let mut rows = statement.query([json_list_value(senders), json_list_value(snapshots)])?;
     let mut titles = HashMap::new();

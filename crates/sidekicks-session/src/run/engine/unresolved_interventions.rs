@@ -56,7 +56,7 @@ impl RunEngine {
                 Ok::<_, RunEngineError>(read_unresolved_interventions(reader, &run_id)?)
             })
             .await?;
-        Ok(settle_unresolved(&unresolved, moment, settled_by_writer)?)
+        Ok(settle_unresolved(&unresolved, &moment, settled_by_writer)?)
     }
 
     /// When a pause holds there is no run transition to settle a stop that lost its
@@ -106,18 +106,20 @@ impl RunEngine {
         hold: Option<&SessionAppendHold>,
     ) -> Result<(RunRead, Vec<(InterventionId, InterruptChoice)>), RunEngineError> {
         let run_id = change.run_id;
-        let moment = match &change.entry {
-            RunStateEntry::Failed {
-                failure_cause: Some(RunFailureCause::FasterModelRetryFailed { .. }),
-                provider_failure_detail,
-                ..
-            } => UnresolvedSettleMoment::RetryFailed(
-                provider_failure_detail.clone().unwrap_or_else(|| {
+        let moment = if let RunStateEntry::Failed {
+            failure_cause: Some(RunFailureCause::FasterModelRetryFailed { .. }),
+            provider_failure_detail,
+            ..
+        } = &change.entry
+        {
+            UnresolvedSettleMoment::RetryFailed(provider_failure_detail.clone().unwrap_or_else(
+                || {
                     FreeFormText::new("The provider could not start the new turn.".to_owned())
                         .expect("a bounded reason")
-                }),
-            ),
-            _ => UnresolvedSettleMoment::RunEnded(RunState::from(change.entry.state())),
+                },
+            ))
+        } else {
+            UnresolvedSettleMoment::RunEnded(RunState::from(change.entry.state()))
         };
         let writer_statements = companions.statements.len();
         let mut is_read_again = false;

@@ -577,7 +577,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionFolderMoves for SessionWorkingFo
                     return Ok(());
                 }
                 Err(failure) => return Err(failure.into()),
-            };
+            }
             self.sweep_session_from_removed_tree(*session_id, Some(hold))
                 .await?;
             Ok(())

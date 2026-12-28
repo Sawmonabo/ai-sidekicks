@@ -206,8 +206,7 @@ impl SessionTagService {
             .read(ReadLength::Long, move |connection| {
                 let after = request
                     .after_tag
-                    .map(|tag| fold_name(tag.as_str()))
-                    .unwrap_or_default();
+                    .map_or_else(Default::default, |tag| fold_name(tag.as_str()));
                 let mut statement = connection.prepare_cached(TAGS_IN_USE_SQL)?;
                 let mut tags = Vec::new();
                 // Once even the unquoted text fills a frame, the candidates include a

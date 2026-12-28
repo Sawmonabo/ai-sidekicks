@@ -40,7 +40,7 @@ use crate::review_note::store::{insert_note, portable_notes};
 pub(super) struct SessionStateCapture {
     /// Remains independent of the link, which can be removed before the first run.
     pub(super) request_head: Option<Box<SessionRequestHead>>,
-    drafts: Vec<Draft>,
+    drafts: Vec<SavedDraft>,
     staged: Vec<Staged>,
     notes: Vec<ReviewNote>,
     reminders: Vec<SessionReminder>,
@@ -50,7 +50,7 @@ pub(super) struct SessionStateCapture {
 
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Draft {
+struct SavedDraft {
     child: Option<ChildHandle>,
     draft: SessionDraft,
     revision: SafeInt<0>,
@@ -105,7 +105,7 @@ impl SessionStateCapture {
             let held = read_held_draft(reader, &session, child.as_ref())?;
             let mut draft = held.draft;
             draft.extras.workspace_id = None;
-            drafts.push(Draft {
+            drafts.push(SavedDraft {
                 child,
                 draft,
                 revision: held.revision,
@@ -281,7 +281,7 @@ impl SessionStateCapture {
                 ),
                 bindings: StatementBindings::Positional(vec![
                     session.to_string().into(),
-                    ids.map(staged.artifact).into(),
+                    ids.map(&staged.artifact).into(),
                     staged.pick.as_str().to_owned().into(),
                     staged.at.as_str().to_owned().into(),
                     i64::from(staged.position).into(),
@@ -359,7 +359,7 @@ impl TransferIds {
         }
         if let Some(agent) = child_queue_agent(&original) {
             return Ok(agent_queue_handle(
-                AgentId::new(&self.map(agent)).map_err(|_| changed())?,
+                AgentId::new(&self.map(&agent)).map_err(super::invalid_field)?,
             ));
         }
         self.mapped
@@ -370,6 +370,6 @@ impl TransferIds {
     }
 
     pub(super) fn artifact(&mut self, id: ArtifactId) -> Result<ArtifactId, TransferError> {
-        ArtifactId::new(&self.map(id)).map_err(|_| changed())
+        ArtifactId::new(&self.map(&id)).map_err(super::invalid_field)
     }
 }

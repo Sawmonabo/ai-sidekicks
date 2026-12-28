@@ -436,13 +436,13 @@ impl From<DatabaseReadError> for RunWriteError {
 // One write: a state change of a run, or the forward rollback of the conversation to a cut the
 // provider confirmed, across every run the cut reaches, oldest first, each advancing its run's
 // version and moving it through no state.
-#[derive(Clone, Debug, PartialEq)]
-enum RunWrite {
-    Transition(RunStateChange),
-    Rollback { cuts: Vec<RunCut> },
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RunWrite<'a> {
+    Transition(&'a RunStateChange),
+    Rollback { cuts: &'a [RunCut] },
 }
 
-impl RunWrite {
+impl RunWrite<'_> {
     // The run the write leads with, which a companion's leading event is drafted from.
     fn run_id(&self) -> RunId {
         match self {
@@ -500,7 +500,7 @@ impl RunWriter {
         hold: Option<&SessionAppendHold>,
     ) -> Result<RunRead, RunWriteError> {
         let mut written = self
-            .write_retrying(RunWrite::Transition(change), companions, hold)
+            .write_retrying(RunWrite::Transition(&change), companions, hold)
             .await?;
         Ok(written.pop().expect("a state change writes its one run"))
     }
@@ -519,7 +519,7 @@ impl RunWriter {
         companions: RunWriteCompanions,
         hold: &SessionAppendHold,
     ) -> Result<Vec<RunRead>, RunWriteError> {
-        self.write_retrying(RunWrite::Rollback { cuts }, companions, Some(hold))
+        self.write_retrying(RunWrite::Rollback { cuts: &cuts }, companions, Some(hold))
             .await
     }
 
@@ -527,13 +527,13 @@ impl RunWriter {
     // times.
     async fn write_retrying(
         &self,
-        write: RunWrite,
+        write: RunWrite<'_>,
         companions: RunWriteCompanions,
         hold: Option<&SessionAppendHold>,
     ) -> Result<Vec<RunRead>, RunWriteError> {
         for attempt in 1..MAX_WRITE_ATTEMPTS {
             if let AttemptOutcome::Written(runs) = self
-                .attempt(write.clone(), companions.clone(), attempt > 1, hold)
+                .attempt(write, companions.clone(), attempt > 1, hold)
                 .await?
             {
                 return Ok(runs);
@@ -550,7 +550,7 @@ impl RunWriter {
     // decision, made on a first read, never a change that lost its race to the run's end.
     async fn attempt(
         &self,
-        write: RunWrite,
+        write: RunWrite<'_>,
         companions: RunWriteCompanions,
         is_retry: bool,
         hold: Option<&SessionAppendHold>,
@@ -609,7 +609,7 @@ impl RunWriter {
                     session_id: run.session_id,
                     state: new_state.into(),
                 };
-                let event = change.into_draft(&swap)?;
+                let event = change.clone().into_draft(&swap)?;
                 // The swap is the last statement before the companions'.
                 let guard = RowGuard::Swap {
                     new_state,

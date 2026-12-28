@@ -149,7 +149,7 @@ impl SelectedFolders {
                     match PreparedCopy::prepare(&folders, &path)? {
                         Preparation::Copy(copy) => copies.push(copy),
                         Preparation::Skip(reason) => {
-                            outcomes.push(Outcome::new(&path, key, Some(reason)))
+                            outcomes.push(Outcome::new(&path, key, Some(reason)));
                         }
                         Preparation::Gone => {}
                     }
@@ -290,7 +290,7 @@ impl Outcome {
 // Use the native bytes for each component, with a stable slash even on Windows.
 fn record_key(relative: &Path) -> Vec<u8> {
     let mut key = Vec::new();
-    for name in relative.iter() {
+    for name in relative {
         if !key.is_empty() {
             key.extend_from_slice(&os_text_stable_bytes(OsStr::new("/")));
         }

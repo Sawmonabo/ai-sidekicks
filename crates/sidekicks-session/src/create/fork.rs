@@ -27,6 +27,7 @@ use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use sidekicks_provider::driver::contract::settings::resolve_auto_memory;
@@ -237,12 +238,21 @@ impl SessionForks {
             .project
             .is_none()
             .then(|| ChatBeingCreated::enter(&self.creation.chats_being_created, session_id));
-        let (destination, files) = self.prepare_folder(&source, session_id).await?;
+        let (destination, mut files) = self.prepare_folder(&source, session_id).await?;
         let has_transcript = history.transcript.is_some();
-        let result = match self
-            .make_copy(&mut source, &destination, history, resume, &request, files)
-            .await
-        {
+        let copy = self
+            .make_copy(
+                &mut source,
+                &destination,
+                history,
+                resume,
+                &request,
+                &mut files,
+            )
+            .await;
+        // Release an unused plan before cleaning up a failed fork.
+        drop(files);
+        let result = match copy {
             Ok(result) => result,
             Err(error) => {
                 let mut cleanup: Vec<Box<dyn Error + Send + Sync>> = match destination.tree {
@@ -358,7 +368,7 @@ impl SessionForks {
         mut history: History,
         resume: ResumeSessionParams,
         request: &SessionForkRequest,
-        files: Option<HeldFilePlan>,
+        files: &mut Option<HeldFilePlan>,
     ) -> Result<SessionForkResponse, ForkError> {
         let session_id = destination.session_id;
         let driver = self
@@ -375,12 +385,13 @@ impl SessionForks {
         // Recheck the source and its enabled state after folder creation, immediately
         // before the provider side effect. Carry the same guards into the local append.
         let provider = &source.binding.provider_name;
-        let settings = self.creation.enabled_settings(provider).await?;
-        self.creation
-            .providers
-            .check_capability(provider, DriverCapabilityFlag::SessionFork)?;
-        let auto_memory =
-            resolve_auto_memory(source.auto_memory, &settings.provider_settings, provider);
+        let auto_memory = {
+            let settings = self.creation.enabled_settings(provider).await?;
+            self.creation
+                .providers
+                .check_capability(provider, DriverCapabilityFlag::SessionFork)?;
+            resolve_auto_memory(source.auto_memory, &settings.provider_settings, provider)
+        };
         if resume.provider_account_id != source.binding.spawn_config.provider_account_id {
             return Err(refused("Session settings changed"));
         }
@@ -419,7 +430,9 @@ impl SessionForks {
             provider_account_id: source.binding.spawn_config.provider_account_id.clone(),
             runtime_metadata: handle.runtime_metadata.clone(),
         };
-        let result = async {
+        // Keep the copied history and the checkout work together until the local write settles.
+        let files = files.take();
+        let result = Box::pin(async {
             if !prompts.is_empty() {
                 let parent = request.session_id;
                 let owners = Arc::clone(&source.owners);
@@ -465,7 +478,7 @@ impl SessionForks {
             self.record(source, destination, history, handle, request, &answer)
                 .await?;
             Ok(answer)
-        }
+        })
         .await;
         let cleanup = match settlement {
             ForkSettlement::PurgeOnFailure if result.is_ok() => return result,
@@ -483,7 +496,11 @@ impl SessionForks {
         match result {
             Ok(answer) => {
                 if let Err(error) = cleanup {
-                    tracing::warn!(%session_id, %error, "could not retire the copy receipt after recording the fork");
+                    tracing::warn!(
+                        %session_id,
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                        "could not retire the copy receipt after recording the fork"
+                    );
                 }
                 Ok(answer)
             }
@@ -498,108 +515,127 @@ impl SessionForks {
         &self,
         source: &Source,
         destination: &Destination,
-        mut history: History,
+        history: History,
         handle: ProviderSessionHandle,
         request: &SessionForkRequest,
         answer: &SessionForkResponse,
     ) -> Result<(), ForkError> {
         let session_id = destination.session_id;
-        let binding = &source.lead.binding;
-        let lead = session_lead(binding);
-        let target = CreateTarget {
-            use_provider_model: false,
-            effort_toggle: None,
-            key: &request.client_idempotency_key,
-            lead: &lead,
-            permission_level: Some(source.requested_level),
-            session_mode: Some(source.session.session_mode),
-            shape: source.session.shape,
-            project_id: source.project.as_ref().map(|project| project.project_id),
-            execution_mode: ExecutionMode::BoundRoot,
-            request_head: None,
-            group_id: None,
-            directory: destination
-                .tree
-                .as_ref()
-                .map(|_| destination.folder.to_string_lossy().into_owned()),
-        };
-        // Guard the account that owns this conversation. Keep the lead's
-        // pin choice separate from the account used for the copy.
-        history.main_agent.binding = binding.clone();
-        history.main_agent.binding.provider_account_id =
-            Some(source.binding.spawn_config.provider_account_id.clone());
-        history.main_agent.pending_switch = None;
-        let (mut birth, account) = self
-            .creation
-            .prepare_birth(target, session_id, Some(history.main_agent))
-            .await?;
-        birth.agent.binding.provider_account_id = binding.provider_account_id.clone();
-        birth.place = source.session.place.clone();
-        let created_at = WireInstant::now();
-        let mut prelude = created_prelude(&birth, &account, &created_at);
-        if let Some(enabled) = source.auto_memory {
-            prelude.push(auto_memory_change_statement(
-                &session_id,
-                enabled,
-                created_at.as_str(),
-            ));
-        }
-        prelude.push(WriteStatement {
-            sql: Cow::Borrowed("UPDATE session_create_requests SET fork_result = @result WHERE session_id = @session"),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@session", session_id.text().as_str()),
-                text_binding("@result", &serde_json::to_string(answer)?),
-            ]),
-            expected_row_count: Some(1),
-        });
-        // The fork exists even if its first prompt fails or the caller loses the reply.
-        prelude.push(recorded_session_link_statement(&RecordedSessionLink {
-            source_session_id: session_id,
-            target_session_id: request.session_id,
-            kind: SessionLinkKind::CopiedFrom,
-            occurred_at: created_at.as_str().to_owned(),
-        }));
-        prelude.push(inherit_switch_offs(request.session_id, session_id));
-        prelude.append(&mut history.statements);
-        let (binding_row, _) = compose_binding_insert(CreateRuntimeBindingInput {
-            id: history.binding_id.clone(),
-            run_id: history.lead_run,
-            provider_name: source.binding.provider_name.clone(),
-            contract_version: source.binding.contract_version.clone(),
-            spawned_version: handle.spawned_version,
-            resume_handle: Some(handle.resume_handle),
-            spawn_config: source.binding.spawn_config.clone(),
-            runtime_metadata: handle.runtime_metadata,
-        })?;
-        prelude.push(binding_row);
-        birth.agent.created_at = created_at.clone();
-        let created = SessionEvent::SessionCreated(Box::new(SessionCreatedPayload {
-            session_id,
-            shape: source.session.shape,
-            main_agent: Some(birth.agent),
-            workflow_definition_id: None,
-            parent: Some(SessionCreatedParent {
-                session_id: request.session_id,
-                anchor_cursor: source.anchor.clone(),
-                title: source.title.clone(),
-            }),
-            scratch_for_definition_id: None,
-            actor: None,
-            place: birth.place,
-        }));
-        let mut appends = vec![(
-            SessionEventDraft::of_session(session_id, &created)?,
-            SessionEventLinkage {
-                transactional_prelude: prelude,
-                occurred_at: Some(created_at),
-                correlation_id: Some(
-                    FreeFormText::new(history.binding_id.as_str().to_owned())
-                        .expect("a minted binding id fits"),
+        let History {
+            mut main_agent,
+            lead_run,
+            binding_id,
+            points,
+            mut appends,
+            statements,
+            transcript,
+        } = history;
+        // Finish the birth event before inheriting files. Only its draft is needed for the append.
+        let first = {
+            let binding = &source.lead.binding;
+            let lead = session_lead(binding);
+            let target = CreateTarget {
+                use_provider_model: false,
+                effort_toggle: None,
+                key: &request.client_idempotency_key,
+                lead: &lead,
+                permission_level: Some(source.requested_level),
+                session_mode: Some(source.session.session_mode),
+                shape: source.session.shape,
+                project_id: source.project.as_ref().map(|project| project.project_id),
+                execution_mode: ExecutionMode::BoundRoot,
+                request_head: None,
+                group_id: None,
+                directory: destination
+                    .tree
+                    .as_ref()
+                    .map(|_| destination.folder.to_string_lossy().into_owned()),
+            };
+            // Guard the account that owns this conversation. Keep the lead's
+            // pin choice separate from the account used for the copy.
+            main_agent.binding = binding.clone();
+            main_agent.binding.provider_account_id =
+                Some(source.binding.spawn_config.provider_account_id.clone());
+            main_agent.pending_switch = None;
+            let (mut birth, account) = self
+                .creation
+                .prepare_birth(target, session_id, Some(main_agent))
+                .await?;
+            birth
+                .agent
+                .binding
+                .provider_account_id
+                .clone_from(&binding.provider_account_id);
+            birth.place.clone_from(&source.session.place);
+            let created_at = WireInstant::now();
+            let mut prelude = created_prelude(&birth, &account, &created_at);
+            if let Some(enabled) = source.auto_memory {
+                prelude.push(auto_memory_change_statement(
+                    &session_id,
+                    enabled,
+                    created_at.as_str(),
+                ));
+            }
+            prelude.push(WriteStatement {
+                sql: Cow::Borrowed(
+                    "UPDATE session_create_requests SET fork_result = @result \
+                     WHERE session_id = @session",
                 ),
-                ..SessionEventLinkage::default()
-            },
-        )];
-        appends.append(&mut history.appends);
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@session", session_id.text().as_str()),
+                    text_binding("@result", &serde_json::to_string(answer)?),
+                ]),
+                expected_row_count: Some(1),
+            });
+            // The fork exists even if its first prompt fails or the caller loses the reply.
+            prelude.push(recorded_session_link_statement(&RecordedSessionLink {
+                source_session_id: session_id,
+                target_session_id: request.session_id,
+                kind: SessionLinkKind::CopiedFrom,
+                occurred_at: created_at.as_str().to_owned(),
+            }));
+            prelude.push(inherit_switch_offs(request.session_id, session_id));
+            prelude.extend(statements);
+            let (binding_row, _) = compose_binding_insert(CreateRuntimeBindingInput {
+                id: binding_id.clone(),
+                run_id: lead_run,
+                provider_name: source.binding.provider_name.clone(),
+                contract_version: source.binding.contract_version.clone(),
+                spawned_version: handle.spawned_version,
+                resume_handle: Some(handle.resume_handle),
+                spawn_config: source.binding.spawn_config.clone(),
+                runtime_metadata: handle.runtime_metadata,
+            })?;
+            prelude.push(binding_row);
+            birth.agent.created_at = created_at.clone();
+            let created = SessionEvent::SessionCreated(Box::new(SessionCreatedPayload {
+                session_id,
+                shape: source.session.shape,
+                main_agent: Some(birth.agent),
+                workflow_definition_id: None,
+                parent: Some(SessionCreatedParent {
+                    session_id: request.session_id,
+                    anchor_cursor: source.anchor.clone(),
+                    title: source.title.clone(),
+                }),
+                scratch_for_definition_id: None,
+                actor: None,
+                place: birth.place,
+            }));
+            (
+                SessionEventDraft::of_session(session_id, &created)?,
+                SessionEventLinkage {
+                    transactional_prelude: prelude,
+                    occurred_at: Some(created_at),
+                    correlation_id: Some(
+                        FreeFormText::new(binding_id.as_str().to_owned())
+                            .expect("a minted binding id fits"),
+                    ),
+                    ..SessionEventLinkage::default()
+                },
+            )
+        };
+        appends.insert(0, first);
         if let Some(name) = &request.name {
             let rename = renamed_event(
                 session_id,
@@ -612,7 +648,6 @@ impl SessionForks {
                 SessionEventLinkage::default(),
             ));
         }
-        let transcript = history.transcript;
         let append = |mut appends: Vec<(SessionEventDraft, SessionEventLinkage)>| async move {
             let _transcript = if let Some(copy) = transcript {
                 Some(
@@ -655,7 +690,7 @@ impl SessionForks {
                     original,
                     tree,
                     &kept,
-                    history.points,
+                    points,
                 )
                 .await?;
             appends[0].1.transactional_prelude.extend(inherited);

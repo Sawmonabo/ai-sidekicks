@@ -51,44 +51,35 @@ impl Requests {
     ) -> Result<(), ForkError> {
         self.plans.apply(envelope, event, statements)?;
         self.questions.apply(envelope, event, statements)?;
-        match event {
-            SessionEvent::PlanProposed(plan) if plan.holds_request => {
-                self.held_plans.insert(plan.plan_id, envelope.clone());
-            }
-            SessionEvent::PlanAccepted(plan) => {
-                self.held_plans.remove(&plan.plan_id);
-            }
-            SessionEvent::PlanKept(plan) => {
-                self.held_plans.remove(&plan.plan_id);
-            }
-            SessionEvent::PlanHandedOff(plan) => {
-                self.held_plans.remove(&plan.plan_id);
-            }
-            SessionEvent::PlanHoldEnded(plan) => {
-                self.held_plans.remove(&plan.plan_id);
-            }
-            SessionEvent::QuestionAsked(QuestionAskedPayload::Run(asked))
-                if asked.is_agent_waiting =>
-            {
-                self.held_questions.insert(asked.question_id, None);
-            }
-            SessionEvent::QuestionAsked(QuestionAskedPayload::Wait(asked)) => {
-                self.held_questions
-                    .insert(asked.question_id, Some(asked.wait_id));
-            }
-            SessionEvent::QuestionCanceled(canceled) => {
-                self.held_questions.remove(&canceled.question_id);
-            }
-            SessionEvent::QuestionWaitSettled(settled) => {
-                self.held_questions
-                    .retain(|_, wait| *wait != Some(settled.wait_id));
-            }
-            SessionEvent::UserMessageSent(sent) if sent.queue_item_id.is_none() => {
-                if let Some(question) = sent.answers_question_id {
-                    self.held_questions.remove(&question);
-                }
-            }
-            _ => {}
+        if let SessionEvent::PlanProposed(plan) = event
+            && plan.holds_request
+        {
+            self.held_plans.insert(plan.plan_id, envelope.clone());
+        } else if let SessionEvent::PlanAccepted(plan) = event {
+            self.held_plans.remove(&plan.plan_id);
+        } else if let SessionEvent::PlanKept(plan) = event {
+            self.held_plans.remove(&plan.plan_id);
+        } else if let SessionEvent::PlanHandedOff(plan) = event {
+            self.held_plans.remove(&plan.plan_id);
+        } else if let SessionEvent::PlanHoldEnded(plan) = event {
+            self.held_plans.remove(&plan.plan_id);
+        } else if let SessionEvent::QuestionAsked(QuestionAskedPayload::Run(asked)) = event
+            && asked.is_agent_waiting
+        {
+            self.held_questions.insert(asked.question_id, None);
+        } else if let SessionEvent::QuestionAsked(QuestionAskedPayload::Wait(asked)) = event {
+            self.held_questions
+                .insert(asked.question_id, Some(asked.wait_id));
+        } else if let SessionEvent::QuestionCanceled(canceled) = event {
+            self.held_questions.remove(&canceled.question_id);
+        } else if let SessionEvent::QuestionWaitSettled(settled) = event {
+            self.held_questions
+                .retain(|_, wait| *wait != Some(settled.wait_id));
+        } else if let SessionEvent::UserMessageSent(sent) = event
+            && sent.queue_item_id.is_none()
+            && let Some(question) = sent.answers_question_id
+        {
+            self.held_questions.remove(&question);
         }
         Ok(())
     }

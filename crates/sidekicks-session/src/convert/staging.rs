@@ -311,7 +311,7 @@ fn destination_folder(
     let mut parent = HeldFolder::open_stored(root, root)?;
     parent.require_identity(root, folders.identities.project)?;
     let mut folder = root.to_owned();
-    for name in relative.iter() {
+    for name in relative {
         let child = folder.join(name);
         if entry_identity(&child).none_if_missing()?.is_none() {
             match parent.create_held_child(&folder, name) {

@@ -17,6 +17,7 @@ use sidekicks_contracts::run::queue::FirstSendDestination;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::{IdError, UuidText};
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -372,7 +373,10 @@ pub fn first_send_guard(
             ),
             nullable_text_binding(
                 "@switch",
-                expected.pending_switch_id.as_ref().map(|id| id.as_str()),
+                expected
+                    .pending_switch_id
+                    .as_ref()
+                    .map(FreeFormText::as_str),
             ),
             nullable_text_binding(
                 "@level",

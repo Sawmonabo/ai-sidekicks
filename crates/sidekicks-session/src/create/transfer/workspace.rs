@@ -63,24 +63,24 @@ fn checkpoint_file(
         root.held()?
             .open_isolated_file(root.path(), Path::new(name))
     };
-    let (file, facts) = match open()? {
-        Some(existing) => existing,
-        None => {
-            let Some(bytes) = saved else { return Ok(None) };
-            if bytes.len() > GIT_OUTPUT_MAX_BYTES {
-                return Err(files::too_large());
-            }
-            files::write_transfer_file(root, name, |output| {
-                output.write_all(bytes)?;
-                Ok(())
-            })?;
-            open()?.ok_or_else(changed)?
+    let (file, facts) = if let Some(existing) = open()? {
+        existing
+    } else {
+        let Some(bytes) = saved else { return Ok(None) };
+        if bytes.len() > GIT_OUTPUT_MAX_BYTES {
+            return Err(files::too_large());
         }
+        files::write_transfer_file(root, name, |output| {
+            output.write_all(bytes)?;
+            Ok(())
+        })?;
+        open()?.ok_or_else(changed)?
     };
     if facts.size > GIT_OUTPUT_MAX_BYTES as u64 {
         return Err(files::too_large());
     }
-    let mut bytes = Vec::with_capacity(facts.size as usize);
+    let mut bytes =
+        Vec::with_capacity(usize::try_from(facts.size).expect("bounded by GIT_OUTPUT_MAX_BYTES"));
     (&file).take(facts.size).read_to_end(&mut bytes)?;
     if bytes.len() as u64 != facts.size
         || saved.is_some_and(|expected| expected != bytes.as_slice())
@@ -370,16 +370,15 @@ impl SessionForks {
                     .ok_or_else(changed)?;
                 let workspace = if plan.files.is_some() {
                     let payload = prepare()?;
-                    self.creator
-                        .prepare_transfer(
-                            session,
-                            project,
-                            mount,
-                            &payload,
-                            plan.transfer_id,
-                            files::mark(root, PREPARING, session),
-                        )
-                        .await?
+                    Box::pin(self.creator.prepare_transfer(
+                        session,
+                        project,
+                        mount,
+                        &payload,
+                        plan.transfer_id,
+                        files::mark(root, PREPARING, session),
+                    ))
+                    .await?
                 } else {
                     let folder = self
                         .creation

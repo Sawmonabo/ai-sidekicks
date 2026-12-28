@@ -19,6 +19,7 @@ use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::session::ownership::ConversationWriter;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::cloud::terminal::{OpenConversation, handoff_refused};
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -76,6 +77,14 @@ enum StopReason<'a> {
     External(RuntimeBindingId),
     Terminal(&'a RuntimeBinding),
     Release(BoxFuture<'a, Result<(), DriverError>>),
+}
+
+fn handoff_check_failed(error: &IdleSleepError) -> HandlerError {
+    tracing::warn!(
+        error = &RedactedError::new(error) as &(dyn Error + 'static),
+        "A terminal handoff check failed"
+    );
+    handoff_refused()
 }
 
 impl SessionIdleSleep {
@@ -248,7 +257,7 @@ impl SessionIdleSleep {
         let external = matches!(reason, StopReason::External(_));
         let stopped = self.stop_unless_held(session_id, reason).await;
         let released = external && matches!(stopped, Ok(StopOutcome::Asleep));
-        let is_wake_due = self.settle_stop(session_id, stopped);
+        let is_wake_due = self.settle_stop(session_id, stopped, false);
         drop(held);
         if released {
             self.deps.writer_changes.add(session_id);
@@ -275,7 +284,7 @@ impl SessionIdleSleep {
         let (driver, current) = self
             .session_driver(session_id)
             .await
-            .map_err(|_| handoff_refused())?;
+            .map_err(|error| handoff_check_failed(&error))?;
         if current.as_ref() != Some(&binding) {
             return Err(handoff_refused());
         }
@@ -294,12 +303,12 @@ impl SessionIdleSleep {
                 let (_, current) = self
                     .session_driver(session_id)
                     .await
-                    .map_err(|_| handoff_refused())?;
+                    .map_err(|error| handoff_check_failed(&error))?;
                 if current.as_ref() != Some(&binding)
                     || self
                         .read_holds(driver.as_ref(), session_id)
                         .await
-                        .map_err(|_| handoff_refused())?
+                        .map_err(|error| handoff_check_failed(&error))?
                         .is_held
                     || driver
                         .conversation_writer(session_id, &binding, WriterRead::Current)
@@ -324,12 +333,7 @@ impl SessionIdleSleep {
         } else {
             Err(handoff_refused())
         };
-        let outcome = if was_asleep {
-            Ok(StopOutcome::Asleep)
-        } else {
-            stopped
-        };
-        self.settle_handoff(session_id, outcome);
+        self.settle_handoff(session_id, stopped, was_asleep);
         answer
     }
 
@@ -347,19 +351,17 @@ impl SessionIdleSleep {
         let stopped = self.stop_unless_held(session_id, reason).await;
         let released = matches!(stopped, Ok(StopOutcome::Asleep))
             && !self.is_triggered_while_stopping(session_id);
-        self.settle_handoff(
-            session_id,
-            if was_asleep && !released {
-                Ok(StopOutcome::Asleep)
-            } else {
-                stopped
-            },
-        );
+        self.settle_handoff(session_id, stopped, was_asleep);
         released
     }
 
-    fn settle_handoff(&self, session_id: SessionId, outcome: Result<StopOutcome, IdleSleepError>) {
-        if self.settle_stop(session_id, outcome) {
+    fn settle_handoff(
+        &self,
+        session_id: SessionId,
+        outcome: Result<StopOutcome, IdleSleepError>,
+        was_asleep: bool,
+    ) {
+        if self.settle_stop(session_id, outcome, was_asleep) {
             let idle = self.shared();
             self.transitions.spawn(async move {
                 idle.resume(session_id, None).await;
@@ -371,7 +373,21 @@ impl SessionIdleSleep {
         &self,
         session_id: SessionId,
         stopped: Result<StopOutcome, IdleSleepError>,
+        was_asleep: bool,
     ) -> bool {
+        if let Err(error) = &stopped {
+            tracing::warn!(
+                session_id = %session_id,
+                error = &RedactedError::new(error) as &(dyn Error + 'static),
+                "an idle session's stop failed"
+            );
+        }
+        // A refused handoff must leave a sleeping session asleep, even on a failed check.
+        let stopped = if was_asleep {
+            Ok(StopOutcome::Asleep)
+        } else {
+            stopped
+        };
         let (still_awake, is_wake_due) = {
             let mut sessions = lock(&self.sessions);
             let Some(entry) = sessions.get_mut(&session_id) else {
@@ -405,13 +421,6 @@ impl SessionIdleSleep {
                 (Ok(StopOutcome::Held | StopOutcome::NeverSleeps) | Err(_), _) => (kept, false),
             }
         };
-        if let Err(error) = &stopped {
-            tracing::warn!(
-                session_id = %session_id,
-                error = error as &(dyn Error + 'static),
-                "an idle session's stop failed; it stays awake"
-            );
-        }
         // Each trigger kept while the stop decided against it finds its session up.
         answer_triggers(still_awake, &Ok(()));
         is_wake_due

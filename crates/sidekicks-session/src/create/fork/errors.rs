@@ -129,5 +129,9 @@ impl From<ForkError> for HandlerError {
 
 /// A fork cannot start at the requested point.
 pub(super) fn refused(reason: &'static str) -> ForkError {
-    DomainError::new(reason, RefusalCode::SessionChangeRefused).into()
+    refusal(reason).into()
+}
+
+pub(super) fn refusal(reason: &'static str) -> DomainError {
+    DomainError::new(reason, RefusalCode::SessionChangeRefused)
 }

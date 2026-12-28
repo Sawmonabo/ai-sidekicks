@@ -16,7 +16,9 @@ use sidekicks_store::database::writer::history::METADATA_BYTES;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use tokio_util::sync::CancellationToken;
 
-use super::{CopiedRuns, ForkError, TransferError, TransferIds, changed, check_cancel, files};
+use super::{
+    CopiedRuns, ForkError, TransferError, TransferIds, changed, check_cancel, files, invalid_field,
+};
 use crate::checkpoints::restore_cuts::retire_returned_points;
 use crate::checkpoints::store::kept::visit_fork_checkpoints;
 use crate::checkpoints::store::uncovered::transferred::{TransferredWork, WorkReader};
@@ -102,16 +104,20 @@ impl ReturningCuts {
 }
 
 pub(super) fn restore(
-    reader: &Connection,
-    damaged: &DamagedFromSequenceReader,
+    restore: &super::Restore<'_>,
     ids: &mut TransferIds,
     runs: &CopiedRuns,
     sequences: &BTreeMap<i64, SafeInt<0>>,
     head: Option<i64>,
-    cuts: ReturningCuts,
+    cuts: &ReturningCuts,
     anchors: Vec<Anchor>,
-    cancel: &CancellationToken,
 ) -> Result<Vec<WriteStatement>, TransferError> {
+    let super::Restore {
+        reader,
+        damaged,
+        cancel,
+        ..
+    } = *restore;
     let session = ids.destination;
     let mut statements = Vec::new();
     let mut charge = budget(cancel);
@@ -141,7 +147,7 @@ pub(super) fn restore(
             .ok_or_else(changed)?;
         point.session_id = session;
         point.message_sequence = *sequence;
-        point.run_id = RunId::new(&ids.map(point.run_id)).map_err(|_| changed())?;
+        point.run_id = RunId::new(&ids.map(&point.run_id)).map_err(invalid_field)?;
         if !runs.contains(point.run_id) {
             return Err(changed());
         }
@@ -157,7 +163,7 @@ pub(super) fn restore(
             report = work.reconcile(&point, report, &mut charge)?;
         } else {
             let opening = opening
-                .map(|item| QueueItemId::new(&ids.map(item)).map_err(|_| changed()))
+                .map(|item| QueueItemId::new(&ids.map(&item)).map_err(invalid_field))
                 .transpose()?;
             statements.push(insert_checkpoint_statement(&point, opening));
         }

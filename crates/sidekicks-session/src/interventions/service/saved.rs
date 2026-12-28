@@ -12,6 +12,7 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::stored_column::StoredJsonFault;
 
 use super::errors::InterventionError;
 use super::reached_state::{ReachedState, response};
@@ -52,8 +53,12 @@ impl InterventionService {
         // daemon belongs to the first submission, even when a retry sees another turn.
         let original = match saved.intervention_type {
             InterventionType::Interrupt => Some(
-                serde_json::from_str::<PersonInterruptRecord>(&saved.payload)
-                    .map_err(|_| idempotency_conflict(run_id, saved.intervention_id))?,
+                serde_json::from_str::<PersonInterruptRecord>(&saved.payload).map_err(|error| {
+                    InterventionError::Refused(
+                        conflict(run_id, saved.intervention_id)
+                            .with_source(StoredJsonFault::from(error)),
+                    )
+                })?,
             ),
             InterventionType::FasterModelRetry => None,
         };
@@ -168,13 +173,15 @@ fn reached_state_of(saved: SavedIntervention) -> Result<ReachedState, Interventi
 /// The refusal of a request that reuses the key of `run_id`'s intervention `saved` and asks for
 /// something else.
 pub(super) fn idempotency_conflict(run_id: RunId, saved: InterventionId) -> InterventionError {
-    InterventionError::Refused(
-        DomainError::new(
-            "The idempotency key was already used for a different intervention on this run",
-            RefusalCode::AgentInterventionIdempotencyConflict,
-        )
-        .with_detail(json!({ "targetRunId": run_id, "interventionId": saved })),
+    InterventionError::Refused(conflict(run_id, saved))
+}
+
+fn conflict(run_id: RunId, saved: InterventionId) -> DomainError {
+    DomainError::new(
+        "The idempotency key was already used for a different intervention on this run",
+        RefusalCode::AgentInterventionIdempotencyConflict,
     )
+    .with_detail(json!({ "targetRunId": run_id, "interventionId": saved }))
 }
 
 /// `refused` with the failed read of whether its row settled since beside it, both kept.

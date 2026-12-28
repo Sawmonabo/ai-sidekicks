@@ -16,12 +16,14 @@ use sidekicks_workspace::run_setup_gates::ParentRun;
 use super::engine::errors::RunEngineError;
 use super::state_change::RunWriteCompanions;
 
+type Opening<'a> = Box<dyn FnOnce(Option<&RunEngineError>) -> RunWriteCompanions + Send + 'a>;
+
 /// The queue work that commits with the run after a driver attempt.
 pub enum RunningCompanions<'attempt> {
     /// Only a running provider turn takes over the previous lead's waiting messages.
     TakeOver,
     /// An opening settles with the run. The argument is the error if delivery failed.
-    Opening(Box<dyn FnOnce(Option<&RunEngineError>) -> RunWriteCompanions + Send + 'attempt>),
+    Opening(Opening<'attempt>),
 }
 
 /// The driver accepted the opening before a later step of the start failed.

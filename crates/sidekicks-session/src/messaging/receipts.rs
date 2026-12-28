@@ -180,6 +180,7 @@ pub fn claim(
 }
 
 /// Only a start can reserve a key before it knows its destination.
+#[derive(Clone, Copy)]
 pub enum Destination<'a> {
     /// An existing receiving session.
     Send(SessionId),

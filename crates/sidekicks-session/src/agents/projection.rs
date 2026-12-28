@@ -462,55 +462,54 @@ fn event_statements(
     occurred_at: &str,
     mut conflict_of: impl FnMut(&AgentId) -> BirthConflict,
 ) -> Result<Vec<WriteStatement>, ProjectionContradiction> {
-    let owner = match event {
-        SessionEvent::SessionCreated(created) => created.session_id,
-        SessionEvent::AgentRunQueued(queued) => queued.session_id(),
-        SessionEvent::AgentProviderBindingChanged(changed) => changed.session_id,
-        SessionEvent::AgentProviderBindingChangeFailed(failed) => failed.session_id,
-        _ => return Ok(Vec::new()),
+    let check_owner = |owner: SessionId| {
+        if owner != session_id {
+            return Err(ProjectionContradiction(
+                "The agent event belongs to a different session".to_owned(),
+            ));
+        }
+        Ok(())
     };
-    if owner != session_id {
-        return Err(ProjectionContradiction(
-            "The agent event belongs to a different session".to_owned(),
-        ));
-    }
-    let agent = match event {
-        SessionEvent::SessionCreated(created) => {
-            let Some(lead) = &created.main_agent else {
-                return Ok(Vec::new());
-            };
-            lead
-        }
-        SessionEvent::AgentRunQueued(AgentRunQueuedPayload::ResolvedAgent(queued)) => {
-            &queued.resolved_agent
-        }
-        SessionEvent::AgentRunQueued(AgentRunQueuedPayload::SessionAgent(queued)) => {
-            return Ok(vec![WriteStatement {
-                sql: Cow::Borrowed(
-                    "SELECT 1 WHERE NOT EXISTS (
+    let agent = if let SessionEvent::SessionCreated(created) = event {
+        check_owner(created.session_id)?;
+        let Some(lead) = &created.main_agent else {
+            return Ok(Vec::new());
+        };
+        lead
+    } else if let SessionEvent::AgentRunQueued(queued) = event {
+        check_owner(queued.session_id())?;
+        match queued {
+            AgentRunQueuedPayload::ResolvedAgent(queued) => &queued.resolved_agent,
+            AgentRunQueuedPayload::SessionAgent(queued) => {
+                return Ok(vec![WriteStatement {
+                    sql: Cow::Borrowed(
+                        "SELECT 1 WHERE NOT EXISTS (
                        SELECT 1 FROM agents WHERE id = ? AND session_id <> ?)",
-                ),
-                bindings: StatementBindings::Positional(vec![
-                    queued.agent_id.to_string().into(),
-                    session_id.to_string().into(),
-                ]),
-                expected_row_count: Some(1),
-            }]);
+                    ),
+                    bindings: StatementBindings::Positional(vec![
+                        queued.agent_id.to_string().into(),
+                        session_id.to_string().into(),
+                    ]),
+                    expected_row_count: Some(1),
+                }]);
+            }
         }
-        SessionEvent::AgentProviderBindingChanged(changed)
-            if changed.inherited_from_parent.is_none() =>
-        {
-            return Ok(vec![land_binding_statement(changed, occurred_at)]);
+    } else if let SessionEvent::AgentProviderBindingChanged(changed) = event {
+        check_owner(changed.session_id)?;
+        if changed.inherited_from_parent.is_some() {
+            return Ok(Vec::new());
         }
-        SessionEvent::AgentProviderBindingChangeFailed(failed) => {
-            return Ok(vec![clear_statement(
-                Some(session_id),
-                &failed.agent_id,
-                &failed.switch_id,
-                occurred_at,
-            )]);
-        }
-        _ => return Ok(Vec::new()),
+        return Ok(vec![land_binding_statement(changed, occurred_at)]);
+    } else if let SessionEvent::AgentProviderBindingChangeFailed(failed) = event {
+        check_owner(failed.session_id)?;
+        return Ok(vec![clear_statement(
+            Some(session_id),
+            &failed.agent_id,
+            &failed.switch_id,
+            occurred_at,
+        )]);
+    } else {
+        return Ok(Vec::new());
     };
     let sql = match conflict_of(&agent.agent_id) {
         BirthConflict::Keep => INSERT_NEW_AGENT_SQL.as_str(),

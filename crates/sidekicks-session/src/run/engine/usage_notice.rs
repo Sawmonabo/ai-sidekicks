@@ -359,9 +359,9 @@ pub(super) fn settle_at_turn(
         .card
         .as_ref()
         .is_some_and(|card| card.dismiss_on_turn)
-        || !RunStateReader::new(reader)
+        || RunStateReader::new(reader)
             .read_run_parentage(run)?
-            .is_some_and(|source| source.parent_run_id.is_none())
+            .is_none_or(|source| source.parent_run_id.is_some())
     {
         return Ok(None);
     }

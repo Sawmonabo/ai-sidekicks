@@ -131,8 +131,7 @@ pub(crate) fn decide(
         settings.notify_outside_app && !is_muted && !is_resolved
     } else {
         allowed_kind(
-            settings.notify_outside_app,
-            settings.kinds,
+            settings.notify_outside_app.then_some(settings.kinds),
             trigger,
             is_muted,
             is_resolved,
@@ -141,8 +140,10 @@ pub(crate) fn decide(
         .is_some()
     };
     let is_web_address_sent = allowed_kind(
-        settings.web_address.enabled,
-        settings.web_address.kinds,
+        settings
+            .web_address
+            .enabled
+            .then_some(settings.web_address.kinds),
         trigger,
         is_muted,
         is_resolved,
@@ -223,14 +224,14 @@ fn decision_statement(decided: &DeliveryDecision, quiet: bool) -> WriteStatement
 
 /// The same switches, mute and quiet rule for every notification channel.
 pub(crate) fn allowed_kind(
-    enabled: bool,
-    kinds: NotificationKindSwitches,
+    kinds: Option<NotificationKindSwitches>,
     trigger: AttentionTrigger,
     is_muted: bool,
     is_resolved: bool,
     is_app_in_front: bool,
 ) -> Option<NotificationKind> {
-    if !enabled || is_resolved || (is_app_in_front && trigger != AttentionTrigger::WorkflowNotify) {
+    let kinds = kinds?;
+    if is_resolved || (is_app_in_front && trigger != AttentionTrigger::WorkflowNotify) {
         return None;
     }
     match trigger {

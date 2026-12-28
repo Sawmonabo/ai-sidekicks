@@ -407,11 +407,11 @@ impl RunInboundDispatch {
             }
             InboundDelivery::SessionEvent { row } => {
                 let transactional_prelude = session_row_statements(&row);
-                let correlation_id = match &row {
-                    SessionScopedRow::GoalUpdated { observation, .. } => {
-                        observation.as_ref().map(GoalObservation::correlation_id)
-                    }
-                    _ => None,
+                let correlation_id = if let SessionScopedRow::GoalUpdated { observation, .. } = &row
+                {
+                    observation.as_ref().map(GoalObservation::correlation_id)
+                } else {
+                    None
                 };
                 let (session_id, preceding, event) = row.into_events();
                 let linkage = SessionEventLinkage {
