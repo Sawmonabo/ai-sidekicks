@@ -381,6 +381,7 @@ impl CodexSessionEstablishment {
         let selected = (!params.use_provider_model).then_some(params);
         let composed = self
             .compose_thread_settings(CodexSettingsRequest {
+                planning_transcript: None,
                 session_id: params.session_id,
                 model: params.model.as_str(),
                 larger_window: selected.and_then(|choice| choice.larger_window),

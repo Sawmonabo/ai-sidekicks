@@ -58,10 +58,12 @@ mod destination;
 mod files;
 mod helpers;
 mod history;
+mod seed;
 mod state;
 mod workspace;
 
 pub use files::{read as read_transfer_file, write_transfer_file};
+pub use seed::{AdmittedSeed, read_admitted_seed};
 
 /// A refused operation leaves ownership with the source until cutover. A failure after
 /// cutover must retry the same operation on the destination.
@@ -156,6 +158,14 @@ pub struct TransferFiles {
     pub holds: Box<dyn Send>,
 }
 
+/// A local copy owns the new transcript only after its birth commits.
+pub struct InheritedFiles {
+    /// Insert the immutable references with the copied history.
+    pub statements: Vec<WriteStatement>,
+    /// A private publication that rolls back with a refused birth.
+    pub transcript: Option<sidekicks_platforms::HeldTemporary>,
+}
+
 /// The content store selects this session's history, drafts and current chat versions.
 pub trait TransferAttachments: Send + Sync + 'static {
     /// Give the local fork its own references to the selected immutable payloads.
@@ -164,7 +174,7 @@ pub trait TransferAttachments: Send + Sync + 'static {
         reader: &Connection,
         ids: &mut TransferIds,
         files: &AttachmentSelection,
-    ) -> Result<Vec<WriteStatement>, TransferError>;
+    ) -> Result<InheritedFiles, TransferError>;
     /// Copy selected originals and previews into the private operation directory.
     fn capture(
         &self,
@@ -214,6 +224,8 @@ pub struct AttachmentSelection {
     /// Seed artifact, plan and its original planning session. A hand-off
     /// supplies no local proposal or proposing run.
     pub seeds: HashMap<ArtifactId, (PlanId, SessionId)>,
+    // Earlier attempts can also appear as admitted in a copied history.
+    attempts: seed::Attempts,
     /// Plan, proposing run and digest of the text recorded in the conversation.
     pub plans: HashMap<ArtifactId, (PlanId, RunId, [u8; 32])>,
 }
@@ -230,11 +242,8 @@ impl AttachmentSelection {
                 }
                 if let Some(plan) = &sent.plan_message {
                     self.required.extend(plan.seed_artifact_id);
-                    if plan.kind == PlanMessageKind::Seed
-                        && let (Some(seed), Some(source)) =
-                            (plan.seed_artifact_id, plan.source_session_id)
-                    {
-                        self.seeds.insert(seed, (plan.plan_id, source));
+                    if plan.kind == PlanMessageKind::Seed && sent.queue_item_id.is_none() {
+                        return Err(changed());
                     }
                 }
             }

@@ -375,6 +375,21 @@ CREATE INDEX idx_session_hand_offs_planning ON session_hand_offs(planning_sessio
 CREATE INDEX idx_session_hand_offs_pending ON session_hand_offs(session_id)
  WHERE seed_queued = 0 OR end_requested = 1;
 
+-- History only. This receipt cannot start a new hand-off or retry an old send.
+CREATE TABLE session_admitted_seeds (
+  session_id           TEXT PRIMARY KEY REFERENCES session_create_requests(session_id)
+                       ON DELETE CASCADE,
+  artifact_id          TEXT NOT NULL UNIQUE,
+  plan_id              TEXT NOT NULL,
+  planning_session_id  TEXT NOT NULL,
+  queue_item_id        TEXT NOT NULL UNIQUE,
+  title                TEXT NOT NULL,
+  provider_name        TEXT NOT NULL,
+  prompt_digest        BLOB NOT NULL CHECK(length(prompt_digest) = 32),
+  transcript_size      INTEGER NOT NULL CHECK(transcript_size >= 0),
+  transcript_digest    TEXT NOT NULL
+) STRICT;
+
 -- A chat's conversion: the session.convert key it runs under, the project mount it attached and
 -- the working tree it copies into, written as soon as the mount is, so a retry resumes there. One
 -- per chat. Keep both folder identities and the current batch of unpublished copies.

@@ -528,6 +528,7 @@ pub(crate) fn compose_claude_relaunch(live: &LiveClaudeSession) -> Option<Resume
     let settings = lock(&live.settings).clone();
     let legs = &live.spawn_bound_legs;
     Some(ResumeSessionParams {
+        planning_transcript: legs.planning_transcript.clone(),
         admission: None,
         session_id: live.session_id,
         binding_id: mint_runtime_binding_id(),

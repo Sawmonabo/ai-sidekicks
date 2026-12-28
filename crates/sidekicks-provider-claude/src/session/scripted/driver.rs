@@ -642,6 +642,7 @@ pub(crate) fn create_params(session_id: SessionId) -> CreateSessionParams {
 /// with no run in progress and nothing else asked for.
 pub(crate) fn resume_params(session_id: SessionId) -> ResumeSessionParams {
     ResumeSessionParams {
+        planning_transcript: None,
         admission: None,
         session_id,
         binding_id: mint_runtime_binding_id(),

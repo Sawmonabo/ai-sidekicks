@@ -376,8 +376,7 @@ impl ProviderSessions {
         }
     }
 
-    /// Resumes under the caller's session and account holds. Records the opening only once
-    /// the provider has taken the conversation and its runs have settled.
+    /// Under the caller's session and account holds, record the opening once its runs settle.
     pub(super) async fn relaunch(
         &self,
         session_id: SessionId,
@@ -425,6 +424,9 @@ impl ProviderSessions {
             function_legs_for,
         } = self
             .compose_resume(session_id, &leg, minted_id.clone(), lead)
+            .await?;
+        params.planning_transcript = self
+            .planning_transcript(session_id, &leg.provider_name)
             .await?;
         let continued_words = match relaunch {
             Relaunch::Continue(words) => Some(words),

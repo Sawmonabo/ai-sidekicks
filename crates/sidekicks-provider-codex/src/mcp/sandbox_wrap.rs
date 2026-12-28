@@ -420,6 +420,7 @@ mod tests {
             )),
         };
         CodexThreadSettings {
+            planning_transcript: None,
             hook_admission: None,
             skill_pack: Arc::default(),
             agent: None,

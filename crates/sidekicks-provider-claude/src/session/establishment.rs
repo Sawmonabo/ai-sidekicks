@@ -153,6 +153,7 @@ impl ClaudeSessionEstablishment {
         let claim = self.slots.claim_create(session_id)?;
         let provider_session_id = mint_uuid_v7().to_string();
         let request = ClaudeSpawnRequest {
+            planning_transcript: None,
             session_id,
             agent_id: params.agent_id,
             model: params.model.as_str().to_owned(),
@@ -324,6 +325,7 @@ impl ClaudeSessionEstablishment {
             );
         }
         legs.agent = sources.agent.clone();
+        legs.planning_transcript = request.planning_transcript;
         legs.agent_settings = request.agent_settings;
         // Saved agents have exactly their own declared scope, including no notes.
         if legs.agent_settings.is_some() {

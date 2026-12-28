@@ -50,8 +50,8 @@ pub mod test_fixture;
 
 /// The statements the plans' services prepare on a read connection: the plans of a session still
 /// waiting with and without a held request, a verdict's row and text, the seed manifest,
-/// and the outstanding proposal and failed hand-offs.
-pub const PLANS_STATEMENT_CAPACITY: usize = 7;
+/// the transferred receipt and its original, the outstanding proposal and failed hand-offs.
+pub const PLANS_STATEMENT_CAPACITY: usize = 9;
 
 /// The media type a plan's artifact, and its seed copy in a fresh session, is kept under.
 pub(crate) const PLAN_MEDIA_TYPE: &str = "text/markdown";

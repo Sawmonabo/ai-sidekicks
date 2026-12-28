@@ -144,6 +144,7 @@ async fn a_fork_that_fails_before_adoption_leaves_the_channel_on_its_predecessor
         environment: Vec::new(),
     };
     let legs = ClaudeSpawnBoundLegs {
+        planning_transcript: None,
         project_id: None,
         project_notes: None,
         payer: crate::account::ClaudeSessionAccount::new(
@@ -333,6 +334,7 @@ async fn a_session_process_starts_with_the_persons_servers_less_every_switched_o
         ],
     };
     let legs = ClaudeSpawnBoundLegs {
+        planning_transcript: None,
         project_id: None,
         project_notes: None,
         payer: crate::account::ClaudeSessionAccount::new(account("own"), own.clone()),

@@ -60,6 +60,7 @@ use sidekicks_session::run::engine::test_fixture::{
 use sidekicks_session::run::epochs::ExecutionEpochs;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::{TestDatabase, insert_lead, test_session_id};
@@ -414,11 +415,10 @@ impl Opening {
             machine_device_id: DeviceId::new(TEST_MACHINE_DEVICE.to_owned())
                 .expect("the test names a device"),
             writer,
-            data_folder: database
-                .path()
-                .parent()
-                .expect("the database has a folder")
-                .to_owned(),
+            data_folder: RemovalRoot::open(
+                database.path().parent().expect("the database has a folder"),
+            )
+            .expect("the test data folder opens"),
             spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
                 .expect("the test spawner starts"),
             pool: Arc::clone(&pool),

@@ -20,6 +20,8 @@ use super::resume::ClaudeContinuedTurn;
 
 /// What a resume or create asks a spawn to start with, beside its legs.
 pub(crate) struct ClaudeSpawnRequest {
+    /// Verified planning transcript on a resumed recipient's filesystem.
+    pub(crate) planning_transcript: Option<sidekicks_provider::hand_over::PlanningTranscript>,
     /// The session.
     pub(crate) session_id: SessionId,
     /// The session's lead.

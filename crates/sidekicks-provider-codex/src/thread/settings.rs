@@ -88,6 +88,8 @@ pub(crate) async fn set_codex_project_config(
 /// Everything one conversation's thread settings are composed from.
 #[derive(Clone)]
 pub(crate) struct CodexThreadSettings {
+    /// Local planning transcript for this lead's resume and later reactivations.
+    pub(crate) planning_transcript: Option<sidekicks_provider::hand_over::PlanningTranscript>,
     /// Authorization captured before preparing this opening, shared by resends.
     pub(crate) hook_admission: Option<std::sync::Arc<HookAdmission>>,
     /// The account's installed project pack and its native skill overrides.

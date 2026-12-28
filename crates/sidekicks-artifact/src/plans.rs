@@ -6,5 +6,5 @@ pub(crate) mod record;
 pub mod schema;
 pub mod service;
 pub mod store;
-mod text;
+pub(crate) mod text;
 pub mod verdict;

@@ -599,8 +599,28 @@ impl SessionForks {
                 SessionEventLinkage::default(),
             ));
         }
-        let Some((tree, original)) = &destination.tree else {
+        let transcript = history.transcript;
+        let append = |appends| async move {
+            let transcript = if let Some(file) = transcript {
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        file.verify()?;
+                        Ok::<_, PutBackError>(file)
+                    })
+                    .await
+                    .map_err(PutBackError::from)??,
+                )
+            } else {
+                None
+            };
             self.creation.appender.append_together(appends).await?;
+            if let Some(transcript) = transcript {
+                transcript.keep();
+            }
+            Ok::<_, ForkError>(())
+        };
+        let Some((tree, original)) = &destination.tree else {
+            append(appends).await?;
             return Ok(());
         };
         let project = source
@@ -628,7 +648,7 @@ impl SessionForks {
             appends[0].1.transactional_prelude.extend(inherited);
             tree.require_current(&self.git).await?;
             kept.verify()?;
-            self.creation.appender.append_together(appends).await?;
+            append(appends).await?;
             Ok::<_, ForkError>(())
         }
         .await;

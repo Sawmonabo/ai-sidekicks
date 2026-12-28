@@ -113,12 +113,9 @@ pub(crate) struct ClaudeSessionTaskServices {
     pub(crate) scheduler: Arc<Scheduler>,
     /// Every provider's background work, which the background-work hook refuses.
     pub(crate) background_work: Arc<BackgroundWorkForms>,
-    /// The session's agent tree, once registered, which the message-target check reads a
-    /// helper's stored stop from, the helper-wake check whether it has ended and the send hook
-    /// whether a recipient is a helper.
+    /// The agent tree used to check message targets, helper stops and wake-ups.
     pub(crate) agent_tree_lookup: Arc<PortRegistration<Arc<dyn AgentTreeLookup>>>,
-    /// The daemon's session directory, once registered, which the send hook looks another session
-    /// up in.
+    /// The session directory the send hook uses to resolve other sessions.
     pub(crate) session_directory_lookup: Arc<PortRegistration<Arc<dyn SessionDirectoryLookup>>>,
     /// Spawn sources for peer checks and the current session's hand-off plan.
     pub(crate) sources: Arc<ClaudeSpawnSources>,
@@ -154,9 +151,9 @@ pub(crate) struct ClaudeSessionTask {
     live: Arc<LiveClaudeSession>,
     stream: Arc<ClaudeSessionStream>,
     has_hand_off_plan: bool,
+    sent_transcript_path: bool,
     tool_server_calls: ClaudeToolServerCalls,
-    // The turn-ending `result` the stream set aside, whose settlement, the next `Terminal`
-    // arrival, does not run.
+    // The stream withheld the result, so skip settlement on the next terminal arrival.
     is_settlement_withheld: bool,
     // What a resumed process sent before naming the session it runs.
     hold: ClaudeConversationHold,
@@ -175,6 +172,7 @@ impl ClaudeSessionTask {
             live,
             stream,
             has_hand_off_plan,
+            sent_transcript_path: false,
             tool_server_calls: ClaudeToolServerCalls::default(),
             is_settlement_withheld: false,
             hold: ClaudeConversationHold::default(),
@@ -472,7 +470,8 @@ impl ClaudeSessionTask {
         let account = &live.admitted_provider_account_id();
         match route {
             ClaudeRequestRoute::ResupplyPlan(hook) => {
-                hook.answer(live, services.sources.ports.plans.port(), || {
+                let plans = services.sources.ports.plans.port();
+                hook.answer(live, plans, &mut self.sent_transcript_path, || {
                     self.has_hand_off_plan
                         && !self.stream.is_answering_other_conversation()
                         && services.self_started.start.is_live(live)

@@ -76,6 +76,7 @@ pub(super) struct History {
     pub(super) points: Vec<ForkPoint>,
     pub(super) appends: Vec<(SessionEventDraft, SessionEventLinkage)>,
     pub(super) statements: Vec<WriteStatement>,
+    pub(super) transcript: Option<sidekicks_platforms::HeldTemporary>,
 }
 
 impl SessionForks {
@@ -227,10 +228,10 @@ fn read_history(
     }
     prefix.end_holds()?;
     prefix.settle()?;
-    let mut statements = attachments
+    let mut inherited = attachments
         .inherit(reader, &mut prefix.ids, &prefix.files)
         .map_err(attachment_error)?;
-    statements.append(&mut prefix.statements);
+    inherited.statements.append(&mut prefix.statements);
     Ok(History {
         points,
         binding_id: prefix.binding_id,
@@ -239,7 +240,8 @@ fn read_history(
             .ok_or_else(|| refused("The session has no lead"))?,
         lead_run,
         appends: prefix.appends,
-        statements,
+        statements: inherited.statements,
+        transcript: inherited.transcript,
     })
 }
 
@@ -410,13 +412,26 @@ impl Prefix {
             ..SessionEventLinkage::default()
         };
         if let Some(item) = item
-            && let SessionEvent::UserMessageSent(prompt) = &event
+            && let SessionEvent::UserMessageSent(prompt) = &mut event
             && let Some(new_item) = prompt.queue_item_id
         {
             let mut source = QueueItemReader::new(reader)
                 .get(&item)?
                 .filter(|item| item.session_id == parent)
                 .ok_or_else(|| refused("The queued message is missing"))?;
+            if let SessionEvent::UserMessageSent(sent) = &original {
+                self.files
+                    .include_seed(
+                        item,
+                        sent.plan_message.as_ref(),
+                        &source.body,
+                        source.child_handle.is_some(),
+                    )
+                    .map_err(attachment_error)?;
+            }
+            if source.body.is_hand_off_seed() {
+                prompt.client_idempotency_key = None;
+            }
             let child = source
                 .child_handle
                 .as_ref()

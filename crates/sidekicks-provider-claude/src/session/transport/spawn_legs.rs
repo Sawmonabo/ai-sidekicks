@@ -23,6 +23,8 @@ use crate::spawn::settings::ClaudeSessionAdvisor;
 /// The legs a session's process is started with.
 #[derive(Clone)]
 pub(crate) struct ClaudeSpawnBoundLegs {
+    /// Local transcript reference for the recipient's lead hook and its relaunches.
+    pub(crate) planning_transcript: Option<sidekicks_provider::hand_over::PlanningTranscript>,
     /// Original host registration of the account supplying this process's sign-in.
     pub(crate) payer: ClaudeSessionAccount,
     /// The attached project of the selected checkout. A detached folder cannot share notes.

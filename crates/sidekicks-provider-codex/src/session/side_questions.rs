@@ -649,6 +649,7 @@ async fn request_copy_fork(
     guards: &[&CancellationToken],
 ) -> Result<(Box<RawValue>, ThreadHooks, CollaborationTools), CodexError> {
     settings.profile_folders.command_channel = None;
+    settings.planning_transcript = None;
     let settings: &CodexThreadSettings = settings;
     let purpose = if is_project_untrusted {
         CodexServerRead::UntrustedCopy {

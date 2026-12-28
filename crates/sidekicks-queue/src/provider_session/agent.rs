@@ -147,7 +147,7 @@ impl ProviderSessions {
     ) {
         if let Some(saved) = &agent.resolved_configuration {
             session.agent_settings = Some(sidekicks_agent::definition::memory::agent_settings(
-                &self.deps.data_folder,
+                self.deps.data_folder.path(),
                 folder,
                 &agent.name,
                 saved,

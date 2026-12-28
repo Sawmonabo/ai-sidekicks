@@ -163,6 +163,12 @@ pub(super) fn capture(
                             .get(&item)?
                             .filter(|item| item.session_id == session)
                             .ok_or_else(changed)?;
+                        files.include_seed(
+                            item,
+                            sent.plan_message.as_ref(),
+                            &record.body,
+                            record.child_handle.is_some(),
+                        )?;
                         let mut body = record.body;
                         if let QueueItemBody::Message(message) = &mut body {
                             clean_message(message);
@@ -462,6 +468,16 @@ pub(super) fn restore(
             return Err(changed());
         }
         files.include(&original_event)?;
+        if let SessionEvent::UserMessageSent(sent) = &original_event
+            && let (Some(item), Some(message)) = (sent.queue_item_id, &row.message)
+        {
+            files.include_seed(
+                item,
+                sent.plan_message.as_ref(),
+                &message.body,
+                message.child.is_some(),
+            )?;
+        }
         let inherited = retained.get(count);
         count += 1;
         let sequence = if let Some((_, sequence)) = inherited {

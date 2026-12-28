@@ -1,5 +1,7 @@
 //! Conversation instructions for one Codex start, fork or reactivation.
 
+use sidekicks_provider::hand_over::PlanningTranscript;
+
 use super::CodexThreadSettings;
 use crate::mcp::session_table::CodexLoadedServers;
 use crate::tools::CodexToolAccess;
@@ -19,6 +21,9 @@ impl CodexThreadSettings {
             agent.as_deref(),
             notes.as_deref(),
             loaded.session_instructions,
+            self.planning_transcript
+                .as_ref()
+                .map(PlanningTranscript::context),
         ];
         if additions.iter().all(Option::is_none) {
             return None;

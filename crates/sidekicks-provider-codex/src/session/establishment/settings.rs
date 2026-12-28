@@ -63,6 +63,8 @@ pub(crate) use notes::CodexProjectNotes;
 
 /// What a start or a resume composes the conversation's settings from.
 pub(super) struct CodexSettingsRequest<'params> {
+    pub(super) planning_transcript:
+        Option<&'params sidekicks_provider::hand_over::PlanningTranscript>,
     pub(super) session_id: SessionId,
     pub(super) agent_settings:
         Option<&'params sidekicks_provider::driver::agent_run::AgentSettings>,
@@ -249,6 +251,7 @@ impl CodexSessionEstablishment {
             command_environment.extend(hook.marker(request.session_id, common));
         }
         let thread_settings = CodexThreadSettings {
+            planning_transcript: request.planning_transcript.cloned(),
             hook_admission: None,
             skill_pack: Arc::default(),
             agent: dependencies.agent.clone(),
@@ -712,6 +715,7 @@ pub(super) fn compose_resume_settings_request(
     params: &ResumeSessionParams,
 ) -> CodexSettingsRequest<'_> {
     CodexSettingsRequest {
+        planning_transcript: params.planning_transcript.as_ref(),
         session_id: params.session_id,
         model: params.model.as_str(),
         larger_window: params.larger_window,

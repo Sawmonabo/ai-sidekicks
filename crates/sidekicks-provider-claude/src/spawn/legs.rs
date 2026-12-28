@@ -271,6 +271,7 @@ pub(crate) async fn build_claude_spawn_bound_legs(
     };
     let pack = crate::session_pack::load_pack(services.session_packs, request.session_id).await?;
     let legs = ClaudeSpawnBoundLegs {
+        planning_transcript: None,
         project_id: context.project_id,
         project_notes: None,
         payer: context.payer,

@@ -392,7 +392,6 @@ pub(crate) fn build_session_services(
         mcp_first_observations,
         stop,
     } = start;
-    let data_folder = storage.path().to_owned();
     // The fallible steps first, so a failure leaves no follow or task begun.
     let terminals = Arc::new(Terminals::new(
         spawner.clone(),
@@ -411,7 +410,7 @@ pub(crate) fn build_session_services(
         Arc::clone(&read_damaged_from_sequence),
         snapshots,
         Arc::clone(&writer),
-        data_folder.clone(),
+        storage.path().to_owned(),
     ));
     let edit_checkpoints = Arc::new(EditCheckpoints::new(
         git.clone(),
@@ -435,7 +434,7 @@ pub(crate) fn build_session_services(
         reads: Arc::clone(&reads),
         writer: Arc::clone(&writer),
         packing: sweep_packing,
-        data_folder: storage,
+        data_folder: storage.clone(),
         clock: Arc::clone(&clock),
         windows: Arc::clone(&command_windows),
     }));
@@ -575,7 +574,7 @@ pub(crate) fn build_session_services(
                 }
             })
         }),
-        data_folder,
+        data_folder: storage,
         spawner: spawner.clone(),
         pool: Arc::clone(&reads),
         appender: Arc::clone(&appender),

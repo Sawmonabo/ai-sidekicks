@@ -8,13 +8,14 @@ use rusqlite::{Connection, OptionalExtension as _};
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::plan::PlanId;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::run::queue::PlanMessageKind;
+use sidekicks_contracts::run::queue::{PlanMessageKind, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::port::plan::HandOffPlan;
 use sidekicks_session::create::hand_off::{HandOffLead, seed_not_admitted_sql};
+use sidekicks_session::create::transfer::{AdmittedSeed, read_admitted_seed};
 use sidekicks_session::queue_store::plan_message::{PlanPrompt, SeedMarkdown};
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemReader, RecordedQueueItemState};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
@@ -29,7 +30,7 @@ use crate::publish::ArtifactPublishService;
 static SEED: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT m.id, m.content_hash, m.size_bytes, h.plan_id, h.planning_session_id,
-                h.client_idempotency_key, h.lead, h.seed_queued
+                h.client_idempotency_key, h.lead, h.seed_queued, h.title
          FROM session_hand_offs AS h
          JOIN sessions AS s ON s.id = h.session_id AND s.state = '{active}'
          LEFT JOIN artifact_manifests AS m
@@ -43,26 +44,28 @@ static SEED: LazyLock<String> = LazyLock::new(|| {
 
 /// The original artifact and the one hand-off that can authorize it.
 #[derive(PartialEq, Eq)]
-pub(super) struct SeedManifest {
+pub(crate) struct SeedManifest {
     /// The destination's own plan artifact.
-    pub(super) artifact: ArtifactId,
+    pub(crate) artifact: ArtifactId,
     /// The original plan's digest.
     pub(super) hash: ContentHash,
     /// The original plan's length in bytes.
     pub(super) size: SafeInt<0>,
     /// The plan that was handed off.
-    pub(super) plan: PlanId,
+    pub(crate) plan: PlanId,
     /// The session that proposed it.
-    pub(super) source: SessionId,
+    pub(crate) source: SessionId,
+    /// The title assigned when the plan was handed off.
+    pub(crate) title: String,
     /// The key of the original seed message.
     pub(super) key: ClientUuid,
     /// The provider chosen for this hand-off.
-    pub(super) provider: ProviderId,
+    pub(crate) provider: ProviderId,
 }
 
 impl SeedManifest {
     /// Reads the authorized copy and whether the first send has committed.
-    pub(super) fn read(
+    pub(crate) fn read(
         reader: &Connection,
         session: SessionId,
     ) -> rusqlite::Result<Option<(Self, bool)>> {
@@ -77,6 +80,7 @@ impl SeedManifest {
                         size: safe_int_column(row, 2)?,
                         plan: text_column(row, 3, |id| PlanId::new(&id))?,
                         source: text_column(row, 4, |id| SessionId::new(&id))?,
+                        title: row.get(8)?,
                         key: text_column(row, 5, closed_word)?,
                         provider: lead.selected().provider_name.clone(),
                     },
@@ -86,13 +90,12 @@ impl SeedManifest {
             .optional()
     }
 
-    // Only the effective attempt can authorize resupply. A retry takes its own key
-    // while preserving the same hand-off, source, artifact and prompt.
-    fn queued_markdown(
+    /// Read the effective lead attempt. Reject mismatches and withhold unadmitted prompts.
+    pub(crate) fn queued_markdown(
         &self,
         reader: &Connection,
         session: SessionId,
-    ) -> Result<Option<SeedMarkdown>, PlanError> {
+    ) -> Result<Option<(QueueItemId, SeedMarkdown)>, PlanError> {
         let item = QueueItemReader::new(reader)
             .get_plan_message(&session, &self.plan, PlanMessageKind::Seed)?
             .ok_or(PlanError::SeedMismatch)?;
@@ -108,9 +111,61 @@ impl SeedManifest {
             && plan_message.seed_artifact_id == Some(self.artifact)
             && plan_message.source_session_id == Some(self.source)
         {
-            return Ok((item.state == RecordedQueueItemState::Admitted).then_some(markdown));
+            return Ok(
+                (item.state == RecordedQueueItemState::Admitted).then_some((item.id, markdown))
+            );
         }
         Err(PlanError::SeedMismatch)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Supply {
+    Live(SeedManifest),
+    Retained(AdmittedSeed, ContentHash, SafeInt<0>),
+}
+
+impl Supply {
+    fn read(reader: &Connection, session: SessionId) -> Result<Option<(Self, bool)>, PlanError> {
+        let Some(seed) = read_admitted_seed(reader, session)? else {
+            return Ok(SeedManifest::read(reader, session)?
+                .map(|(seed, queued)| (Self::Live(seed), queued)));
+        };
+        // A receipt outlives its active session, just like the original hand-off.
+        let payload = reader
+            .prepare_cached(
+                "SELECT m.content_hash, m.size_bytes FROM sessions s
+               LEFT JOIN artifact_manifests m ON m.session_id=s.id AND m.id=?2
+                 AND m.plan_id=?3 AND m.run_id IS NULL
+                 AND json_extract(m.metadata, '$.sourceSessionId')=?4
+               WHERE s.id=?1 AND s.state=?5",
+            )?
+            .query_row(
+                rusqlite::params![
+                    session.to_string(),
+                    seed.artifact.to_string(),
+                    seed.plan.to_string(),
+                    seed.source.to_string(),
+                    <&'static str>::from(SessionState::Active)
+                ],
+                |row| {
+                    Ok((
+                        text_column(row, 0, ContentHash::from_stored)?,
+                        safe_int_column(row, 1)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(payload.map(|(hash, size)| (Self::Retained(seed, hash, size), true)))
+    }
+}
+
+/// The original retains its final whitespace. A crossing keeps exactly the prepared words.
+fn supplied_text(original: String, markdown: SeedMarkdown) -> Result<String, PlanError> {
+    match markdown {
+        SeedMarkdown::Original(words) if words.as_str() == original.trim_end() => Ok(original),
+        SeedMarkdown::Original(_) => Err(PlanError::SeedMismatch),
+        SeedMarkdown::Crossing(words) => Ok(words.into_string()),
     }
 }
 
@@ -124,23 +179,25 @@ pub(super) async fn read_seed(
 ) -> Result<Option<HandOffPlan>, PlanError> {
     let Some((seed, _)) = reads
         .read(ReadLength::Short, move |reader| {
-            Ok::<_, PlanError>(SeedManifest::read(reader, session)?)
+            let snapshot = reader.unchecked_transaction()?;
+            Supply::read(&snapshot, session)
         })
         .await?
     else {
         return Ok(None);
     };
-    if seed.provider != provider {
+    let (recipient, hash, size) = match &seed {
+        Supply::Live(seed) => (&seed.provider, &seed.hash, seed.size),
+        Supply::Retained(seed, hash, size) => (&seed.provider, hash, *size),
+    };
+    if *recipient != provider {
         return Ok(None);
     }
-    let text = publisher
-        .payload_store()
-        .read_text(&seed.hash, seed.size)
-        .await;
+    let text = publisher.payload_store().read_text(hash, size).await;
     reads
         .read(ReadLength::Short, move |reader| {
             let snapshot = reader.unchecked_transaction()?;
-            let Some((current, queued)) = SeedManifest::read(&snapshot, session)? else {
+            let Some((current, queued)) = Supply::read(&snapshot, session)? else {
                 return Ok(None);
             };
             if current != seed {
@@ -150,14 +207,16 @@ pub(super) async fn read_seed(
             if !queued {
                 return Ok(Some(HandOffPlan::Pending));
             }
-            let Some(markdown) = seed.queued_markdown(&snapshot, session)? else {
-                return Ok(Some(HandOffPlan::Pending));
+            let markdown = match seed {
+                Supply::Live(seed) => {
+                    let Some((_, markdown)) = seed.queued_markdown(&snapshot, session)? else {
+                        return Ok(Some(HandOffPlan::Pending));
+                    };
+                    markdown
+                }
+                Supply::Retained(seed, _, _) => seed.markdown(&snapshot, session)?,
             };
-            let ready = match markdown {
-                SeedMarkdown::Original(words) if words.as_str() == original.trim_end() => original,
-                SeedMarkdown::Original(_) => return Err(PlanError::SeedMismatch),
-                SeedMarkdown::Crossing(words) => words.into_string(),
-            };
+            let ready = supplied_text(original, markdown)?;
             Ok(Some(HandOffPlan::Ready(ready)))
         })
         .await

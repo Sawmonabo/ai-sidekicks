@@ -54,6 +54,7 @@ use sidekicks_session::run::stored_leg::{read_agent_leg, returning_payer};
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::appender::SessionEventAppender;
@@ -154,7 +155,7 @@ pub struct ProviderSessionsDeps {
     pub keep_resolved_effort:
         Arc<dyn Fn(SessionId, LastLeadModel) -> BoxFuture<'static, ()> + Send + Sync>,
     /// Home of the shared agent memory and each session's retained transcripts.
-    pub data_folder: PathBuf,
+    pub data_folder: RemovalRoot,
     /// Resolve the receiving provider's running guest mount at delivery.
     pub spawner: Spawner,
     /// The read pool every read of a session's bindings, mode and level goes through.

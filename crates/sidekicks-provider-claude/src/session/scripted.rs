@@ -187,6 +187,7 @@ pub(crate) fn scripted_live_session(
             output_schema_digest: None,
         },
         spawn_bound_legs: ClaudeSpawnBoundLegs {
+            planning_transcript: None,
             project_id: None,
             project_notes: None,
             payer: crate::account::ClaudeSessionAccount::new(

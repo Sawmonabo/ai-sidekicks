@@ -407,6 +407,7 @@ impl ClaudeSessionEstablishment {
         });
         let resume_handle = params.resume_handle.clone();
         let request = ClaudeSpawnRequest {
+            planning_transcript: params.planning_transcript,
             session_id,
             agent_id: params.agent_id,
             model: params.model.as_str().to_owned(),
@@ -670,6 +671,7 @@ fn runs_as_asked(live: &LiveClaudeSession, params: &ResumeSessionParams) -> bool
     let requested = &live.requested_spawn;
     let settings = lock(&live.settings);
     live.agent_id == params.agent_id
+        && legs.planning_transcript == params.planning_transcript
         && live.admitted_provider_account_id() == params.provider_account_id
         && legs.tool_servers.as_slice() == params.tool_servers.as_deref().unwrap_or_default()
         && requested.callback_tools == params.callback_tools

@@ -6,7 +6,7 @@
 //! every holder lists the same versions. Each manifest names its current owning session.
 //!
 //! A hand-off's seed lists as accepted using the destination's own hand-off row, even after
-//! a purge removes the planning session. Withdrawing the hand-off removes that entry.
+//! a purge removes the planning session. A copied session uses its own admission receipt.
 
 use std::sync::LazyLock;
 
@@ -28,14 +28,17 @@ use crate::refusals::ArtifactError;
 // A session lists only plans it proposed or received through a hand-off it still holds.
 static PLAN_ENTRIES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT {MANIFEST_COLUMNS}, manifests.plan_id, COALESCE(plans.title, hand_off.title),
+        "SELECT {MANIFEST_COLUMNS}, manifests.plan_id, COALESCE(plans.title, hand_off.title, seed.title),
        CASE WHEN plans.id IS NULL THEN '{accepted}' ELSE plans.state END
   FROM artifact_manifests AS manifests
   LEFT JOIN plans ON plans.id = manifests.plan_id AND plans.session_id = manifests.session_id
   LEFT JOIN session_hand_offs AS hand_off
     ON hand_off.session_id = manifests.session_id AND hand_off.plan_id = manifests.plan_id
+  LEFT JOIN session_admitted_seeds AS seed
+    ON seed.session_id = manifests.session_id AND seed.plan_id = manifests.plan_id
+    AND seed.artifact_id = manifests.id
   WHERE manifests.session_id = @sessionId AND manifests.plan_id IS NOT NULL
-    AND (plans.id IS NOT NULL OR hand_off.session_id IS NOT NULL)
+    AND (plans.id IS NOT NULL OR hand_off.session_id IS NOT NULL OR seed.session_id IS NOT NULL)
   ORDER BY manifests.created_at, manifests.id",
         accepted = <&'static str>::from(PlanState::Accepted)
     )

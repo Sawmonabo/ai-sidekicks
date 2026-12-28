@@ -434,6 +434,7 @@ pub(crate) mod tests {
             session_id,
             binding_id: mint_runtime_binding_id(),
             resume: ResumeSessionParams {
+                planning_transcript: None,
                 admission: None,
                 session_id,
                 binding_id: mint_runtime_binding_id(),

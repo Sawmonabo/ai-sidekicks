@@ -1,10 +1,5 @@
-//! The params and results of the driver operations that act on a whole session rather than one
-//! run, and the refusal of a level a provider cannot run: the session's opening and its handle, its
-//! resume, close and naming, the helper policy and tool servers it opens with, the level and mode a
-//! new session starts at, the live permission-level and mode moves, a revoked rule's removal, the
-//! session's goal, the commands the daemon answers itself, the side question and the review, the
-//! hand-over brief's summary, the followed command list, the move onto a fork or a new provider
-//! build, and the purge of the provider's own copy of its conversations.
+//! Driver operations on a session, from opening and resuming its conversation through live
+//! settings, side questions, hand-over, forks and removal of the provider's copy.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -177,6 +172,8 @@ impl SessionAccountPin {
 /// spawn record and never from the original request; a leg left out would be shed silently.
 #[derive(Clone)]
 pub struct ResumeSessionParams {
+    /// The imported lead's verified local companion, absent from helpers and side questions.
+    pub planning_transcript: Option<crate::hand_over::PlanningTranscript>,
     /// A cold opening can keep its payer until the caller publishes the resumed binding.
     pub admission: Option<super::agent_run::BindingAdmission>,
     /// The agents this conversation can reach on another provider.

@@ -46,6 +46,7 @@ use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
@@ -394,7 +395,7 @@ pub fn test_provider_sessions(
         machine_device_id: DeviceId::new("machine-device".to_owned())
             .expect("the test names a device"),
         writer,
-        data_folder: data_folder.to_path_buf(),
+        data_folder: RemovalRoot::open(data_folder).expect("the test data folder opens"),
         spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
             .expect("the test spawner starts"),
         pool: Arc::clone(&pool),

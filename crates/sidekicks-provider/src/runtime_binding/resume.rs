@@ -81,6 +81,7 @@ pub fn compose_resume_session_params(
     };
     let spawn_config = binding.spawn_config.clone();
     Ok(ResumeSessionParams {
+        planning_transcript: None,
         admission: None,
         session_id,
         binding_id,

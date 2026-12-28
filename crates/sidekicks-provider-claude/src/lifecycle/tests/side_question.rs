@@ -249,6 +249,7 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
         environment,
     };
     let legs = ClaudeSpawnBoundLegs {
+        planning_transcript: None,
         project_id: None,
         project_notes: None,
         payer: crate::account::ClaudeSessionAccount::new(

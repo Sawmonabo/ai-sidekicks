@@ -484,6 +484,7 @@ fn agent_resume(
     handle: &ProviderSessionHandle,
 ) -> ResumeSessionParams {
     ResumeSessionParams {
+        planning_transcript: None,
         admission: session.opening.map(|binding| binding.admission),
         session_id: session.session_id,
         binding_id,

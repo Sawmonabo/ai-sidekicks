@@ -2,6 +2,7 @@
 //! The receiver selects every payload by validated digest, never by a sender's path.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -18,9 +19,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_session::create::transfer::{
-    AttachmentSelection, ChatEntry, ChatVersions, TransferAttachment as Attachment,
-    TransferAttachments, TransferError, TransferFiles, TransferIds, read_transfer_file,
-    write_transfer_file,
+    AdmittedSeed, AttachmentSelection, ChatEntry, ChatVersions, InheritedFiles,
+    TransferAttachment as Attachment, TransferAttachments, TransferError, TransferFiles,
+    TransferIds, read_transfer_file, write_transfer_file,
 };
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::data_folder::removal::StoredTree;
@@ -45,6 +46,7 @@ use crate::plans::projection::PlansProjection;
 use crate::read::PAYLOAD_MATCH;
 use crate::spool::Spool;
 
+mod seed;
 mod validation;
 
 use validation::{Payload, detach_output, inventory};
@@ -55,6 +57,13 @@ fn changed() -> TransferError {
 
 fn hash(item: &Attachment) -> Result<ContentHash, TransferError> {
     ContentHash::from_stored(item.manifest.digest.as_str().to_owned()).map_err(|_| changed())
+}
+
+fn staged(root: &StoredTree, hash: &ContentHash) -> io::Result<File> {
+    root.held()?
+        .open_isolated_file(root.path(), Path::new(hash.hex()))?
+        .map(|(file, _)| file)
+        .ok_or(io::ErrorKind::NotFound.into())
 }
 
 // A publication alone cannot grant access to an unsent picture. A transfer explicitly
@@ -207,6 +216,9 @@ fn read(
             }
         }
         let mut item = read_row(row)?;
+        if seed::withdrawn(reader, &item, files)? {
+            continue;
+        }
         detach_output(&mut item, files)?;
         if chat.is_none() {
             // A local fork already holds the original folder. Its additional
@@ -351,9 +363,11 @@ impl TransferAttachments for PayloadStore {
         reader: &Connection,
         ids: &mut TransferIds,
         files: &AttachmentSelection,
-    ) -> Result<Vec<WriteStatement>, TransferError> {
+    ) -> Result<InheritedFiles, TransferError> {
         let mut statements = Vec::new();
-        let (rows, _) = read(reader, ids.source, files, None, &CancellationToken::new())?;
+        let cancel = CancellationToken::new();
+        let (rows, _) = read(reader, ids.source, files, None, &cancel)?;
+        let seed = self.select_seed(reader, ids.source, files, &rows, true, &cancel)?;
         for row in rows {
             let hash = hash(&row)?;
             let original = row.manifest.id;
@@ -379,7 +393,13 @@ impl TransferAttachments for PayloadStore {
             let id = ArtifactId::new(&ids.map(original)).map_err(|_| changed())?;
             append(&mut statements, row, id, hash, ids, None)?;
         }
-        Ok(statements)
+        let transcript = seed
+            .map(|seed| seed.inherit(&self.data, ids, &mut statements))
+            .transpose()?;
+        Ok(InheritedFiles {
+            statements,
+            transcript,
+        })
     }
 
     fn plans(&self, session: SessionId) -> Box<dyn SessionProjectionFold> {
@@ -396,8 +416,10 @@ impl TransferAttachments for PayloadStore {
         cancel: &CancellationToken,
     ) -> Result<(Vec<PathBuf>, Option<ChatVersions>), TransferError> {
         let (rows, versions) = read(reader, session, files, Some(folder), cancel)?;
+        let seed = self.select_seed(reader, session, files, &rows, false, cancel)?;
         write_transfer_file(root, "inventory", |file| {
-            serde_json::to_writer(&mut *file, &rows)?;
+            let receipt = seed.as_ref().map(|seed| &seed.receipt);
+            serde_json::to_writer(&mut *file, &(&rows, receipt))?;
             io::Write::flush(file)?;
             if file.get_ref().metadata()?.len() > METADATA_BYTES as u64 {
                 return Err(too_large());
@@ -423,6 +445,11 @@ impl TransferAttachments for PayloadStore {
                 Ok(())
             })?;
             paths.push(root.path().join(name));
+        }
+        if let Some(seed) = seed
+            && !copied.contains(&seed::transcript_hash(&seed.receipt)?)
+        {
+            paths.push(seed.capture(root, cancel)?);
         }
         Ok((paths, versions))
     }
@@ -463,11 +490,15 @@ impl TransferAttachments for PayloadStore {
         cancel: &CancellationToken,
     ) -> Result<TransferFiles, TransferError> {
         check_cancel(cancel)?;
-        let rows: Vec<Attachment> = read_transfer_file(root, "inventory")?;
+        let (rows, receipt): (Vec<Attachment>, Option<AdmittedSeed>) =
+            read_transfer_file(root, "inventory")?;
         let (destination, versions) = chat.unzip();
         let mount = versions.as_ref().map(|versions| versions.mount);
         if inventory(&rows, ids.source, files, mount, cancel)? != versions {
             return Err(changed());
+        }
+        if let Some(seed) = &receipt {
+            seed::check_plan(seed, files, &rows, cancel, |hash, _| staged(root, hash))?;
         }
         let previews = rows
             .iter()
@@ -499,10 +530,7 @@ impl TransferAttachments for PayloadStore {
             if let Some(payload) = verified.get(&hash) {
                 payload.check(&row)?;
             } else {
-                let (input, _) = root
-                    .held()?
-                    .open_isolated_file(root.path(), Path::new(hash.hex()))?
-                    .ok_or_else(changed)?;
+                let input = staged(root, &hash)?;
                 let (input, payload) =
                     Payload::inspect(input, &hash, size, previews.contains(&hash), cancel)?;
                 payload.check(&row)?;
@@ -563,10 +591,21 @@ impl TransferAttachments for PayloadStore {
             };
             append(&mut statements, row, id, hash, ids, workspace)?;
         }
+        // A returning manifest may already exist, but its private companion still
+        // needs verification and its receipt must agree with the original admission.
+        let transcript = self.restore_seed(
+            reader,
+            root,
+            ids,
+            receipt.as_ref(),
+            activate,
+            &mut statements,
+            cancel,
+        )?;
         root.verify()?;
         Ok(TransferFiles {
             statements,
-            holds: Box::new(holds),
+            holds: Box::new((holds, transcript)),
         })
     }
 }

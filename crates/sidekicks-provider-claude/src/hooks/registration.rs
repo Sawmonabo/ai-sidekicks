@@ -50,7 +50,7 @@ const CLAUDE_SETTINGS_SOURCES_MATCHER: &str = "^(user|project|local|policy)_sett
 /// A hook the daemon registers, by what answers it; its callback id names it on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClaudeHookCallback {
-    /// Returns the destination's plan after Claude Code compacts its context.
+    /// Returns the plan after compaction or its local transcript path at the next prompt.
     ResupplyPlan,
     /// Holds a tool call while the run is paused.
     PauseBeforeTool,
@@ -305,6 +305,12 @@ pub(crate) fn compose_claude_initialize_request(
             main.definition(legs, servers.as_ref()),
         );
     }
+    // A resume can reuse a saved system prompt. Supply the local path at prompt submission,
+    // separately from delivery notes so their response and acknowledgment stay exact.
+    let mut user_prompt_submit = vec![unheld(None, ClaudeHookCallback::DeliveryAtPrompt)];
+    if has_hand_off_plan && legs.planning_transcript.is_some() {
+        user_prompt_submit.push(unheld(None, ClaudeHookCallback::ResupplyPlan));
+    }
     ClaudeControlRequest::Initialize {
         disallowed_tools: None,
         hooks: Some(ClaudeHooks {
@@ -316,7 +322,7 @@ pub(crate) fn compose_claude_initialize_request(
             } else {
                 Vec::new()
             },
-            user_prompt_submit: vec![unheld(None, ClaudeHookCallback::DeliveryAtPrompt)],
+            user_prompt_submit,
             pre_tool_use,
             post_tool_use: vec![
                 unheld(None, ClaudeHookCallback::HelperSteerAfterTool),
