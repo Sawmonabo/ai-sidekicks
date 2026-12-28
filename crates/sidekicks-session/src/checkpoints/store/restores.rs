@@ -28,8 +28,9 @@ use sidekicks_store::database::stored_column::{
     StoredJsonFault, optional_text_column, text_column,
 };
 
+use super::Checkpoint;
 use super::predecessor::{Reinstated, reinstate};
-use super::{Checkpoint, CheckpointBoundary, HelperWrite};
+use crate::checkpoints::after_images::AfterImage;
 use crate::checkpoints::put_back::PreparedFiles;
 use crate::checkpoints::restore_cuts::{FilesPutBack, record_cut_statement};
 use crate::queue_store::QueueItemReader;
@@ -347,18 +348,75 @@ pub struct PendingFiles {
     pub superseded: bool,
 }
 
+// The last sequence in a checkpoint can be reused. Match its recording,
+// owner and caller, even if a later turn has started on the same path.
+const SAVED_WRITES: &str = "SELECT versions.rowid FROM json_each(@writes) AS saved
+    JOIN checkpoint_versions AS versions
+      ON versions.checkpoint_id = saved.value ->> '$.checkpoint_id'
+     AND versions.sequence = saved.value ->> '$.sequence'
+     AND versions.recorded_at = saved.value ->> '$.recorded_at'
+     AND versions.window_id IS saved.value ->> '$.window_id'
+     AND versions.tool_call_id IS saved.value ->> '$.tool_call_id'
+     AND versions.executing_run_id IS saved.value ->> '$.executing_run_id'
+    JOIN session_checkpoints AS checkpoints
+      ON checkpoints.checkpoint_id = versions.checkpoint_id
+   WHERE checkpoints.session_id = saved.value ->> '$.session_id'
+     AND versions.after_image IS NOT NULL";
+
 impl PendingFiles {
-    /// Retire only this confirmed helper cut's verified writes with the final receipt.
-    /// The shared prompt stays. Even a covered window stays if any of its paths remain.
-    pub fn retire_helper_writes(self, identity: &RestoreIdentity) -> Vec<WriteStatement> {
+    /// A publication without a verified result cannot leave its original after-image
+    /// authoritative. Keep the version and its copies, including on supersession.
+    /// Only verified helper writes can retire here, with the same final receipt.
+    pub fn settle_writes(self, identity: &RestoreIdentity) -> Vec<WriteStatement> {
         let point = &self.checkpoint;
-        let CheckpointBoundary::Helper { calls } = &point.boundary else {
-            return Vec::new();
+        let calls = point.helper_calls_json();
+        let statement = |sql, mut bindings: Vec<_>| {
+            bindings.extend([
+                text_binding("@sessionId", identity.session_id.text().as_str()),
+                text_binding("@runId", point.run_id.text().as_str()),
+                nullable_text_binding("@helperCalls", calls.as_deref()),
+            ]);
+            WriteStatement {
+                sql: Cow::Borrowed(sql),
+                bindings: StatementBindings::Named(bindings),
+                expected_row_count: None,
+            }
         };
+        let mut statements = Vec::new();
+        let uncertain = self
+            .plan
+            .uncertain_versions()
+            .filter_map(|stored| stored.history.as_ref().map(|history| &history.latest))
+            .collect::<Vec<_>>();
+        if !uncertain.is_empty() {
+            static INVALIDATE: LazyLock<String> = LazyLock::new(|| {
+                format!(
+                    "UPDATE checkpoint_versions
+                    SET after_image = json_replace(after_image, '$.image', json(@image))
+                  WHERE rowid IN ({SAVED_WRITES}
+                    AND (checkpoints.session_id <> @sessionId OR {}))",
+                    helper_versions!()
+                )
+            });
+            statements.push(statement(
+                INVALIDATE.as_str(),
+                vec![
+                    json_list_binding("@writes", &uncertain),
+                    text_binding(
+                        "@image",
+                        &serde_json::to_string(&AfterImage::Unverified)
+                            .expect("a file result is JSON"),
+                    ),
+                ],
+            ));
+        }
+        if calls.is_none() {
+            return statements;
+        }
         let mut writes = Vec::new();
         let mut updates = Vec::new();
         for (first, published) in self.plan.into_restored_versions() {
-            let Some(history) = first.helper else {
+            let Some(history) = first.history else {
                 continue;
             };
             if let (Some(previous), Some(published)) = (history.predecessor, published)
@@ -370,36 +428,21 @@ impl PendingFiles {
                     facts: published.facts,
                 });
             }
-            writes.push(HelperWrite {
-                checkpoint_id: first.checkpoint_id,
-                sequence: first.sequence,
-                recorded_at: history.recorded_at,
-                window_id: first.version.window_id,
-                tool_call_id: first.version.tool_call_id,
-            });
-            writes.extend(history.others);
+            writes.extend(history.earlier_helper_writes);
+            if history.latest.session_id == identity.session_id {
+                writes.push(history.latest);
+            }
         }
-        if writes.is_empty() {
-            return Vec::new();
+        if writes.is_empty() && statements.is_empty() {
+            return statements;
         }
-        // The last sequence in a checkpoint can be reused. Check the original
-        // recording, call or window and owner even if a later turn has started.
-        const VERSIONS: &str = concat!(
-            "DELETE FROM checkpoint_versions WHERE rowid IN (
-                SELECT versions.rowid FROM json_each(@writes) AS saved
-                JOIN checkpoint_versions AS versions
-                  ON versions.checkpoint_id = saved.value ->> '$.checkpoint_id'
-                 AND versions.sequence = saved.value ->> '$.sequence'
-                 AND versions.recorded_at = saved.value ->> '$.recorded_at'
-                 AND versions.window_id IS saved.value ->> '$.window_id'
-                 AND versions.tool_call_id IS saved.value ->> '$.tool_call_id'
-                JOIN session_checkpoints AS checkpoints
-                  ON checkpoints.checkpoint_id = versions.checkpoint_id
-               WHERE checkpoints.session_id = @sessionId AND versions.after_image IS NOT NULL
-                 AND ",
-            helper_versions!(),
-            ")"
-        );
+        static VERSIONS: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "DELETE FROM checkpoint_versions WHERE rowid IN ({SAVED_WRITES}
+                AND checkpoints.session_id = @sessionId AND {})",
+                helper_versions!()
+            )
+        });
         const WINDOWS: &str = concat!(
             "DELETE FROM checkpoint_commands AS commands
               WHERE commands.window_id IN (SELECT value FROM json_each(@windows))
@@ -412,16 +455,6 @@ impl PendingFiles {
                                WHERE checkpoint_id = commands.checkpoint_id
                                  AND window_id = commands.window_id)"
         );
-        let statement = |sql, selection| WriteStatement {
-            sql: Cow::Borrowed(sql),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@sessionId", identity.session_id.text().as_str()),
-                text_binding("@runId", point.run_id.text().as_str()),
-                json_list_binding("@helperCalls", calls),
-                selection,
-            ]),
-            expected_row_count: None,
-        };
         let confirmed = WriteStatement {
             sql: Cow::Borrowed(
                 "SELECT 1 FROM session_restore_cuts WHERE session_id = @sessionId
@@ -437,10 +470,13 @@ impl PendingFiles {
             ]),
             expected_row_count: Some(1),
         };
-        let mut statements = vec![
-            confirmed,
-            statement(VERSIONS, json_list_binding("@writes", &writes)),
-        ];
+        statements.insert(0, confirmed);
+        if !writes.is_empty() {
+            statements.push(statement(
+                VERSIONS.as_str(),
+                vec![json_list_binding("@writes", &writes)],
+            ));
+        }
         if !updates.is_empty() {
             statements.push(reinstate(identity.session_id, &updates));
         }
@@ -449,7 +485,10 @@ impl PendingFiles {
             .filter_map(|write| write.window_id)
             .collect::<HashSet<_>>();
         if !windows.is_empty() {
-            statements.push(statement(WINDOWS, json_list_binding("@windows", &windows)));
+            statements.push(statement(
+                WINDOWS,
+                vec![json_list_binding("@windows", &windows)],
+            ));
         }
         statements
     }

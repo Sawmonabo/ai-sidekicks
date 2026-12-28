@@ -63,6 +63,14 @@ impl Proof {
         current.facts.changed = self.facts.changed;
         current == *self
     }
+
+    // A persistent creation time can distinguish an in-place edit from inode reuse.
+    pub(super) fn identifies(&self, current: Self) -> bool {
+        self.moved(current)
+            || (self.created.is_some()
+                && self.created == current.created
+                && self.facts.identity == current.facts.identity)
+    }
 }
 
 impl Eligible {
@@ -240,9 +248,6 @@ impl FilePlan {
             name: Path::new(relative.file_name().ok_or(io::ErrorKind::InvalidData)?),
         };
         work.require_original()?;
-        if !self.matches_links(data, &version.path) {
-            return Ok(Err(Skip::ChangedSinceCapture));
-        }
         Ok(Ok(work))
     }
 }
@@ -271,6 +276,9 @@ impl PathWork<'_> {
     }
 
     fn inspect(&self) -> io::Result<PathState> {
+        if !self.plan.matches_links(self.data, &self.version.path) {
+            return Ok(PathState::Skipped(Skip::ChangedSinceCapture));
+        }
         // On Windows an ordinary read open of a directory can be denied.
         // Classify it without following links before the checked file open.
         match fs::symlink_metadata(self.folder.join(self.name)) {

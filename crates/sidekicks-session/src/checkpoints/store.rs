@@ -267,6 +267,13 @@ impl Checkpoint {
         matches!(self.boundary, CheckpointBoundary::Helper { .. })
     }
 
+    fn helper_calls_json(&self) -> Option<String> {
+        let CheckpointBoundary::Helper { calls } = &self.boundary else {
+            return None;
+        };
+        Some(serde_json::to_string(calls).expect("call ids serialize"))
+    }
+
     /// A cloud application uses its own snapshot id in place of a local run. Undoing it
     /// reaches only those paths, even after another local turn ran.
     pub fn is_bring_back(&self) -> bool {
@@ -333,28 +340,48 @@ pub struct StoredCheckpointVersion {
     pub sequence: SafeInt<0>,
     /// The version.
     pub version: CheckpointVersion,
-    /// A helper can own several writes behind this one before-image.
+    /// The write authorizing publication and any earlier writes the helper must retire.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(in crate::checkpoints) helper: Option<HelperHistory>,
+    pub(in crate::checkpoints) history: Option<Box<WriteHistory>>,
 }
 
-/// Only helper Undo needs to retire part of a checkpoint. Keep the first
-/// version's existing key and pin every other selected write on this path.
+/// Only helper Undo retires writes before the last after-image, which can be another session's.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
-pub(in crate::checkpoints) struct HelperHistory {
-    recorded_at: WireInstant,
-    others: Vec<HelperWrite>,
+pub(in crate::checkpoints) struct WriteHistory {
+    latest: CheckpointWrite,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier_helper_writes: Vec<CheckpointWrite>,
     #[serde(skip_serializing_if = "Option::is_none")]
     predecessor: Option<Box<predecessor::Predecessor>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
-struct HelperWrite {
+struct CheckpointWrite {
+    session_id: SessionId,
     checkpoint_id: SnapshotId,
     sequence: SafeInt<0>,
     recorded_at: WireInstant,
     window_id: Option<CommandWindowId>,
     tool_call_id: Option<ToolCallId>,
+    executing_run_id: Option<RunId>,
+}
+
+impl CheckpointWrite {
+    /// Read the authorizing row projected by WRITES, excluding unselected siblings.
+    fn read(row: &Row<'_>, session_id: SessionId) -> rusqlite::Result<Option<Self>> {
+        let Some(checkpoint_id) = optional_text_column(row, 9, snapshot_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            session_id,
+            checkpoint_id,
+            sequence: safe_int_column(row, 10)?,
+            recorded_at: text_column(row, 11, WireInstant::try_from)?,
+            window_id: optional_text_column(row, 12, |text| CommandWindowId::parse(&text))?,
+            tool_call_id: optional_text_column(row, 13, ToolCallId::new)?,
+            executing_run_id: optional_text_column(row, 14, |text| RunId::new(&text))?,
+        }))
+    }
 }
 
 /// A command window as it opens, before the command runs.
@@ -685,12 +712,7 @@ impl ReachedBindings {
             epoch: i64::from(point.turn.epoch.0),
             position: i64::from(point.turn.position.0),
             only_turn: None,
-            helper_calls: match &point.boundary {
-                CheckpointBoundary::Helper { calls } => {
-                    Some(serde_json::to_string(calls).expect("call ids serialize"))
-                }
-                _ => None,
-            },
+            helper_calls: point.helper_calls_json(),
             later_run_ids: serde_json::to_string(&later_run_ids)
                 .expect("a list of run ids writes as JSON"),
         }
@@ -861,7 +883,7 @@ pub(super) fn stored_version_of(row: &Row<'_>) -> rusqlite::Result<StoredCheckpo
     Ok(StoredCheckpointVersion {
         checkpoint_id: text_column(row, 0, snapshot_id)?,
         sequence: safe_int_column(row, 1)?,
-        helper: None,
+        history: None,
         version: CheckpointVersion {
             path: text_column(row, 2, FilesystemPath::new)?,
             leg: text_column(row, 3, closed_word)?,

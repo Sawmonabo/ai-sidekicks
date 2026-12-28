@@ -261,6 +261,19 @@ impl PreparedFiles {
             .any(|state| matches!(state, PathState::Restored { .. }))
     }
 
+    /// These exact writes may have been replaced without a final receipt.
+    /// Neither an unadmitted stage nor a verified withdrawal could have published.
+    pub(in crate::checkpoints) fn uncertain_versions(
+        &self,
+    ) -> impl Iterator<Item = &StoredCheckpointVersion> {
+        self.plan.versions.iter().zip(&self.batch.paths).filter_map(
+            |(version, state)| match state {
+                PathState::Pending(_, Some(stage)) if stage.may_have_published() => Some(version),
+                _ => None,
+            },
+        )
+    }
+
     /// Only verified publications can retire their own checkpoint writes.
     pub(in crate::checkpoints) fn into_restored_versions(
         self,

@@ -247,7 +247,7 @@ impl CommandWindows {
             plan.versions.push(StoredCheckpointVersion {
                 checkpoint_id: point.checkpoint_id.clone(),
                 sequence: SafeInt::from_usize(index),
-                helper: None,
+                history: None,
                 version: CheckpointVersion {
                     path: planned.path,
                     leg: CheckpointVersionLeg::Command,

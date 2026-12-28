@@ -139,7 +139,9 @@ impl FilePlan {
                 };
                 if let Some(stage) = pending.clone() {
                     let previous = eligible.clone();
-                    match work.reconcile(&previous, &stage, || update(state, Step::Withdrawing))? {
+                    match work.reconcile(&previous, &stage, &mut git, || {
+                        update(state, Step::Withdrawing)
+                    })? {
                         release @ Step::Released(_) => update(state, release)?,
                         final_step => return Ok(final_step),
                     }
@@ -156,7 +158,9 @@ impl FilePlan {
                     && let PathState::Pending(_, Some(stage)) = state
                 {
                     let stage = stage.clone();
-                    match work.reconcile(&eligible, &stage, || update(state, Step::Withdrawing))? {
+                    match work.reconcile(&eligible, &stage, &mut git, || {
+                        update(state, Step::Withdrawing)
+                    })? {
                         release @ Step::Released(_) => update(state, release)?,
                         final_step => return Ok(final_step),
                     }
@@ -242,7 +246,9 @@ impl PathWork<'_> {
         git: &mut GitCheck<'_>,
         mut record: impl FnMut(Step) -> io::Result<()>,
     ) -> io::Result<Step> {
-        if !self.matches_original(eligible, self.name, false)? {
+        if !self.plan.matches_links(self.data, &self.version.path)
+            || !self.matches_original(eligible, self.name, false)?
+        {
             return Ok(Step::Skipped(Skip::ChangedSinceCapture));
         }
         if eligible.saved.is_none() && eligible.original.is_none() {
@@ -463,14 +469,14 @@ impl PathWork<'_> {
         &self,
         eligible: &Eligible,
         stage: &Stage,
+        git: &mut GitCheck<'_>,
         withdraw: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<Step> {
         let _selected = self.selected_parent(eligible)?;
         let parent = HeldFolder::open_stored(self.target, &self.folder)?;
         stage.verify(self, &parent, eligible)?;
         let target = parent.open_isolated_file(&self.folder, self.name)?;
-        let published = stage.admitted
-            && !stage.withdrawing
+        let published = stage.may_have_published()
             && match (&stage.copy, &target) {
                 (None, None) => true,
                 (Some(copy), Some((file, _))) => copy.owns(Proof::read(file)?),
@@ -481,19 +487,33 @@ impl PathWork<'_> {
             return self.complete(&parent, eligible, stage);
         }
         let claimed = stage.original(self, &parent)?;
-        if claimed.is_some() && target.is_some() {
-            return Err(stage.conflict());
+        if claimed.is_some() {
+            if target.is_some() {
+                return Err(stage.conflict());
+            }
+            git.check(self)?;
         }
         let payload = stage.retire_payload(self, &parent, eligible, claimed.as_ref(), withdraw)?;
         if claimed.is_some() && !payload {
             // A missing payload may have been published and then deleted.
             return Err(stage.conflict());
         }
+        // Without the unpublished payload, a later edit or deletion can hide
+        // a completed replacement. A removal has no payload by design and
+        // can still be ruled out if the original itself remains in place.
+        let uncertain = stage.may_have_published() && !payload;
+        if uncertain {
+            let (None, Some(original), Some((file, _))) = (&stage.copy, eligible.original, &target)
+            else {
+                return Err(stage.conflict());
+            };
+            if !original.identifies(Proof::read(file)?) {
+                return Err(stage.conflict());
+            }
+        }
         stage.discard_empty_claim(self, &parent)?;
         parent.flush(&self.folder)?;
-        if (eligible.original.is_none() && stage.admitted && !stage.withdrawing && !payload)
-            || !self.matches_original(eligible, self.name, true)?
-        {
+        if !self.matches_original(eligible, self.name, !uncertain)? {
             return Ok(Step::Skipped(Skip::ChangedSinceCapture));
         }
         let returned = parent
@@ -505,11 +525,14 @@ impl PathWork<'_> {
 }
 
 impl Stage {
+    pub(super) fn may_have_published(&self) -> bool {
+        self.admitted && !self.withdrawing
+    }
+
     // The writer's close can settle timestamps. Apply the same ownership
     // check as the final read, even to progress received over a guest stream.
     pub(super) fn published(&self, proof: Proof) -> bool {
-        self.admitted
-            && !self.withdrawing
+        self.may_have_published()
             && proof.facts.link_count == 1
             && self.copy.as_ref().is_some_and(|copy| {
                 copy.owns(proof)
@@ -668,13 +691,7 @@ impl Stage {
                         parent.require_identity(&work.folder, self.parent)?;
                         let expected = eligible.original.ok_or(io::ErrorKind::InvalidData)?;
                         let current = Proof::read(original)?;
-                        // A persistent creation time can prove an in-place edit.
-                        // Otherwise require the complete pre-rename facts.
-                        if !expected.moved(current)
-                            && !(expected.created.is_some()
-                                && expected.created == current.created
-                                && expected.facts.identity == current.facts.identity)
-                        {
+                        if !expected.identifies(current) {
                             return Err(self.conflict());
                         }
                         Ok(())
@@ -684,7 +701,7 @@ impl Stage {
             }
             // Record withdrawal while the unpublished payload is still locked.
             // Once it is gone, absence alone cannot distinguish a later deletion.
-            if self.admitted && !self.withdrawing {
+            if self.may_have_published() {
                 withdraw()?;
             }
             found = true;

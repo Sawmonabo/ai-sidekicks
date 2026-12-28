@@ -304,7 +304,7 @@ impl UndoSteps for UndoService {
                     };
                     let pending = proof
                         .pending_files(reader)?
-                        .map(|files| files.retire_helper_writes(&proof));
+                        .map(|files| files.settle_writes(&proof));
 
                     let returned = is_resend_returned(reader, session_id, &key)?;
                     let staged = read_staged_resend(reader, session_id, &key)?;

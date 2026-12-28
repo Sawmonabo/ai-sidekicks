@@ -544,12 +544,12 @@ impl RunQueue {
         key: &ClientUuid,
         receipt: SessionRestoreCompletedPayload,
         record: WriteStatement,
-        helper_retirements: Vec<WriteStatement>,
+        file_settlement: Vec<WriteStatement>,
         staged: Option<&StagedResend>,
     ) -> Result<(), QueueError> {
         let session_id = receipt.session_id;
         let mut statements = vec![record];
-        statements.extend(helper_retirements);
+        statements.extend(file_settlement);
         if let Some(staged) = staged {
             statements.extend(return_staged_resend_statements(staged, &WireInstant::now()));
         }

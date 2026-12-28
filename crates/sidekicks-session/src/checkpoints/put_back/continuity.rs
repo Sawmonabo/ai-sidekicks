@@ -90,7 +90,8 @@ impl ShadowLink<Shadow> {
 }
 
 impl FilePlan {
-    // Both preflight and publication select the path again, including on retry.
+    // Require the chain for admission and each fresh replacement. Returning
+    // an unpublished original uses the stage's own proof instead.
     pub(super) fn matches_links(&self, data: &CaptureRoot, path: &FilesystemPath) -> bool {
         let files = ShadowFiles {
             data,
