@@ -82,9 +82,7 @@ export function AppearancePage({ appearance, bridge }: SettingsPageContext): Rea
             </label>
           ))}
         </RadioGroup>
-        <p className="meridian-settings-page__aside">
-          A theme changes colors only. Every screen, every word and every control stays where it is.
-        </p>
+        <p className="meridian-settings-page__aside">Changes colors only</p>
         <SaveRefusal choices={choices} member="theme" />
       </section>
       <section className="meridian-settings-page__block" aria-label={COLOR_SCHEME_HEADING}>
@@ -117,10 +115,6 @@ export function AppearancePage({ appearance, bridge }: SettingsPageContext): Rea
             </label>
           ))}
         </RadioGroup>
-        <p className="meridian-settings-page__aside">
-          System is the default. It follows whatever this {bridge.app.hostWords.device} is set to,
-          and each theme ships both.
-        </p>
         {choices.schemeFailure !== null && (
           <InlineRefusal
             code="scheme-not-saved"
@@ -129,11 +123,7 @@ export function AppearancePage({ appearance, bridge }: SettingsPageContext): Rea
           />
         )}
         {appliedScheme === undefined && (
-          <Nothing
-            kind="error"
-            placement="inline"
-            title="This window is carrying a scheme this app does not define."
-          />
+          <Nothing kind="error" placement="inline" title="Unknown color scheme" />
         )}
       </section>
       <div className="meridian-settings-page__block">

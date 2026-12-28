@@ -64,9 +64,10 @@ function remoteNote(page: SettingsPageId, note: string, machine: string): string
     case "devices":
       return note;
     case "general":
-      return `What this install is and how it updates itself, kept on this device, and what a new session starts from, kept on ${machine}.`;
+      return `App version and updates on this device · new session defaults on ${machine}`;
     case "notifications":
     case "appearance":
+      return `${note} · Kept on this device`;
     case "keyboard":
       return `${note} Kept on this device.`;
     case "providers":
@@ -74,6 +75,6 @@ function remoteNote(page: SettingsPageId, note: string, machine: string): string
     case "projects":
     case "browser":
     case "runtime":
-      return `${note} Kept on ${machine}.`;
+      return `${note} · Kept on ${machine}`;
   }
 }

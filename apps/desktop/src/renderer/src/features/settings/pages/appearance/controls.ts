@@ -38,16 +38,16 @@ export const APPEARANCE_CONTROLS: Readonly<
   textSize: {
     id: "text-size",
     label: "Text size",
-    hint: "Text and the space around it grow. Icons and corners stay put.",
+    hint: "Scales text and spacing · icons and corners stay the same size",
   },
   transcriptWidth: {
     id: "transcript-width",
     label: "Transcript width",
-    hint: "Sets the reading width for every session. Double-click the knob to reset.",
+    hint: "Applies to every session · double-click the knob to reset",
   },
   screenReaderMode: {
     id: "screen-reader-mode",
     label: "Simplify for a screen reader",
-    hint: "Turns off motion and enables screen reader support in new terminals.",
+    hint: "Turns off motion and enables screen reader support in new terminals",
   },
 };

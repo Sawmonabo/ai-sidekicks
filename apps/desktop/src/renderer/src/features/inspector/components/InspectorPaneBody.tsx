@@ -51,7 +51,6 @@ export function InspectorPaneBody({
         kind="not-checked"
         placement="block"
         title="This pane was opened outside a session"
-        detail="Open a session to inspect its details."
       />
     );
   }

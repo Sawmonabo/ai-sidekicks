@@ -49,7 +49,7 @@ export const GENERAL_CONTROLS: Readonly<
   keepCrashReports: {
     id: "keep-crash-reports",
     label: "Keep crash reports",
-    hint: "Reports stay on this computer, with personal data stripped.",
+    hint: "Reports stay on this computer with personal data removed",
   },
   startOnLastModel: {
     id: "start-on-last-model",
@@ -64,7 +64,7 @@ export const GENERAL_CONTROLS: Readonly<
   defaultCheckout: {
     id: "default-checkout",
     label: "Default checkout for a new project session",
-    hint: "A choice made when a session is created always wins.",
+    hint: "Choosing a checkout when starting a session overrides this default",
   },
 };
 
@@ -94,7 +94,7 @@ export function keepAwakeControlOn(bridge: PlatformBridge): SettingsControl {
     label: bridge.remote
       ? "Keep the machine awake while a sidekick is working"
       : `Keep this ${bridge.app.hostWords.device} awake while a sidekick is working`,
-    hint: "Closing the lid still puts it to sleep.",
+    hint: "Closing the lid still puts it to sleep",
   };
 }
 
@@ -102,7 +102,7 @@ export function keepAwakeControlOn(bridge: PlatformBridge): SettingsControl {
 export function crashReportsControl(bridge: PlatformBridge): SettingsControl {
   const control = GENERAL_CONTROLS.keepCrashReports;
   return bridge.web
-    ? { ...control, hint: "Reports stay on this device, with personal data stripped." }
+    ? { ...control, hint: "Reports stay on this device with personal data removed" }
     : control;
 }
 

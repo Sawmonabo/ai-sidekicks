@@ -65,7 +65,12 @@ describe("closing and moving a shell's tab", () => {
       shellEntry("terminal-2", { holder: { holderDeviceId: OTHER_DEVICE_ID }, leaseVersion: 1 }),
     ]);
     fireEvent.click(screen.getByRole("button", { name: "Close zsh terminal-2" }));
-    expect(await screen.findByText("Another device holds zsh terminal-2. Close it?")).toBeDefined();
+    expect(
+      await screen.findByRole("group", {
+        name: "Close zsh terminal-2?",
+        description: "Another device holds it",
+      }),
+    ).toBeDefined();
     expect(wire.paramsOf("terminal.close")).toStrictEqual([]);
 
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
@@ -74,7 +79,7 @@ describe("closing and moving a shell's tab", () => {
         { sessionId: SESSION_ID, terminalId: "terminal-2", force: true },
       ]);
     });
-    expect(screen.queryByText("Another device holds zsh terminal-2. Close it?")).toBeNull();
+    expect(screen.queryByRole("group", { name: "Close zsh terminal-2?" })).toBeNull();
   });
 });
 

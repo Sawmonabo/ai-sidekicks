@@ -123,7 +123,7 @@ export function ImportProgressLine(props: ImportProgressLineProps): React.JSX.El
 }
 
 /** What a stopped import's row says. */
-const IMPORT_STOPPED_LINE = "Import stopped. The sessions already read are in the sessions list.";
+const IMPORT_STOPPED_LINE = "Import stopped";
 
 function importingWords(providerLabel: string): string {
   return `Importing from ${providerLabel}…`;

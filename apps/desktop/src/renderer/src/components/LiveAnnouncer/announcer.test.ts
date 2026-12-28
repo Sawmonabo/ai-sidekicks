@@ -60,15 +60,15 @@ describe("LiveAnnouncer — a line's newer words replace its older words still w
 
     announcer.announce("standing");
     announcer.announce("another line");
-    announcer.announce("No setting matches “a”.");
-    announcer.announce("No setting matches “ab”.", "polite", {
-      replacing: "No setting matches “a”.",
+    announcer.announce("No setting matches “a”");
+    announcer.announce("No setting matches “ab”", "polite", {
+      replacing: "No setting matches “a”",
     });
 
     clock.advance(HOLD_MS);
     expect(announcer.state.polite).toBe("another line");
     clock.advance(HOLD_MS);
-    expect(announcer.state.polite).toBe("No setting matches “ab”.");
+    expect(announcer.state.polite).toBe("No setting matches “ab”");
     clock.advance(HOLD_MS);
     expect(announcer.state.polite).toBe("");
   });

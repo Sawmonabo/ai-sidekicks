@@ -6,6 +6,7 @@ import { useId } from "react";
 
 import type { TerminalListEntry } from "@ai-sidekicks/contracts/terminal";
 
+import { formatCount } from "#renderer/lib/wire/figures.js";
 import { useInlineConfirm } from "#renderer/hooks/useInlineConfirm.js";
 
 /** The held shells the close asks about, and where the person's answer goes. */
@@ -18,17 +19,27 @@ export interface CloseShellQuestionProps {
 export function CloseShellQuestion(props: CloseShellQuestionProps): React.JSX.Element {
   const { heldShells, onAnswer } = props;
   const questionId = useId();
+  const contextId = useId();
+  const only = heldShells.length === 1 ? heldShells[0] : undefined;
   const confirm = useInlineConfirm(() => {
     onAnswer(false);
   }, "last-button");
   return (
     <div className="meridian-terminal-pane__close-question">
-      <span id={questionId}>{questionOf(heldShells)}</span>
+      <div>
+        <div id={questionId}>{only ? `Close ${only.title}?` : "Close terminals?"}</div>
+        <div id={contextId}>
+          {only
+            ? "Another device holds it"
+            : `Another device holds ${formatCount(heldShells.length)} of them`}
+        </div>
+      </div>
       <div
         ref={confirm.ref}
         className="meridian-terminal-pane__close-answers"
         role="group"
         aria-labelledby={questionId}
+        aria-describedby={contextId}
         onKeyDown={confirm.onKeyDown}
       >
         <button
@@ -52,12 +63,4 @@ export function CloseShellQuestion(props: CloseShellQuestionProps): React.JSX.El
       </div>
     </div>
   );
-}
-
-// One shell is named by its tab's title; several are counted.
-function questionOf(heldShells: readonly TerminalListEntry[]): string {
-  const [onlyShell] = heldShells;
-  return heldShells.length === 1 && onlyShell !== undefined
-    ? `Another device holds ${onlyShell.title}. Close it?`
-    : `Another device holds ${String(heldShells.length)} of these terminals. Close them?`;
 }

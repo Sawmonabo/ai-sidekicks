@@ -226,7 +226,7 @@ export function settingsPagesOn(bridge: PlatformBridge): readonly SettingsPageRe
     {
       pageId: "general",
       keywords: ["version", "about", "build", "update", "upgrade"],
-      note: "What this install is, how it updates itself, and what a new session starts from.",
+      note: "App version, updates and new session defaults",
       controls: generalControlListOn(bridge),
       render: (context) => createElement(GeneralPage, { context }),
     },
@@ -268,9 +268,7 @@ export function settingsPagesOn(bridge: PlatformBridge): readonly SettingsPageRe
         "sandbox",
         "shared shell",
       ],
-      note: bridge.remote
-        ? "Manage provider commands, accounts and approvals."
-        : "Manage provider commands, accounts and approvals. Sign-ins stay on this computer.",
+      note: "Manage provider commands, accounts and approvals",
       body: () => import("./providers/body.js"),
     },
     {
@@ -287,16 +285,13 @@ export function settingsPagesOn(bridge: PlatformBridge): readonly SettingsPageRe
         "check all servers",
         "status",
       ],
-      note: "Check connections and choose which tools your sidekicks can use.",
+      note: "Check connections and choose which tools sidekicks can use",
       body: () => import("./mcp-servers/body.js"),
     },
     {
       pageId: "projects",
       keywords: ["repositories", "clone", "worktree", "environment variables", "branch names"],
-      note: bridge.remote
-        ? "Where repositories go, attached projects, worktree setup and environment variables."
-        : "Where cloned repositories go, every project attached to this computer, what happens " +
-          "after a worktree is made, and the environment rows every process starts with.",
+      note: "Repository locations, attached projects, worktree setup and environment variables",
       controls: Object.values(PROJECT_CONTROLS),
       body: () => import("./projects/ProjectsPage.js"),
     },
@@ -306,10 +301,7 @@ export function settingsPagesOn(bridge: PlatformBridge): readonly SettingsPageRe
       // loaded.
       pageId: "browser",
       keywords: ["web", "site data", "cookies", "storage", "clear"],
-      note: bridge.remote
-        ? "What the browser inside the app remembers, and whether sidekicks can drive it."
-        : "What the browser inside the app remembers, and whether sidekicks can drive it. One set " +
-          "of site data for this computer.",
+      note: "What the browser inside the app remembers, and whether sidekicks can drive it",
       controls: Object.values(BROWSER_CONTROLS),
       body: () => import("./browser/body.js"),
     },
@@ -332,7 +324,7 @@ export function settingsPagesOn(bridge: PlatformBridge): readonly SettingsPageRe
     {
       pageId: "appearance",
       keywords: ["theme", "dark", "light", "color", "scheme", "contrast", "display"],
-      note: "How the app looks.",
+      note: "How the app looks",
       controls: Object.values(APPEARANCE_CONTROLS),
       render: (context) => createElement(AppearancePage, context),
     },
@@ -348,7 +340,7 @@ export function settingsPagesOn(bridge: PlatformBridge): readonly SettingsPageRe
             "Microsoft",
             "password",
           ],
-      note: "When the app tells you something is waiting.",
+      note: "When the app tells you something is waiting",
       controls: bridge.webNotifications
         ? WEB_NOTIFICATION_CONTROLS
         : Object.values(NOTIFICATION_CONTROLS).flatMap((control) =>
@@ -364,9 +356,7 @@ export function settingsPagesOn(bridge: PlatformBridge): readonly SettingsPageRe
         ...(supervisorControls(bridge.daemon) ? ["restart", "stop"] : []),
         "connection",
       ],
-      note:
-        "The background service that runs sidekicks, the folders it can reach, what it keeps, " +
-        "and the port it listens on.",
+      note: "Background service, folder access, storage and port",
       controls: runtimeControlList(bridge),
       render: (context) => createElement(RuntimePage, { context }),
     },
@@ -381,7 +371,7 @@ export function settingsPagesOn(bridge: PlatformBridge): readonly SettingsPageRe
         "passkeys",
         "shared ports",
       ],
-      note: "Computers and devices linked to reach sessions remotely.",
+      note: "Computers and devices linked to reach sessions remotely",
       // A browser follows the signed machine name with the other live search rows.
       controls: bridge.web ? [] : deviceControlList(bridge),
       body: () => import("./devices/Body.js"),

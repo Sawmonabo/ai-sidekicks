@@ -26,6 +26,6 @@ export const BROWSER_CONTROLS = {
     id: "add-git-host",
     label: "Add host",
     heading: "Self-hosted git hosts",
-    hint: "A self-hosted forge registered here lights the pull-request half of Review.",
+    hint: "Enables pull requests in Review for this host",
   },
 } as const satisfies Record<string, SettingsControl>;

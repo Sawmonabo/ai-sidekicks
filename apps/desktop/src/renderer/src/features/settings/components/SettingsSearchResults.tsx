@@ -25,7 +25,7 @@ export function SettingsSearchResults(props: SettingsSearchResultsProps): React.
         <AnnouncedLine
           element="p"
           className="meridian-settings__no-match"
-          words={`No setting matches “${props.query.trim()}”.`}
+          words={`No setting matches “${props.query.trim()}”`}
           politeness="polite"
         />
       ) : (
