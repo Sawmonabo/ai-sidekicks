@@ -23,12 +23,15 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::TextError;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, place_column, text_column,
 };
+use sidekicks_store::events::session::ownership;
 
 use crate::folder::canonical_path::listed_folder_key;
 use crate::git::process::GitRunner;
@@ -39,7 +42,7 @@ use crate::repo::mount::service::{RepoMountRecord, RepoMountService, RepoMountSe
 use crate::schema::MountOrigin;
 
 /// The distinct statements the folder reads keep prepared on each read connection.
-pub const REPO_FOLDER_USAGE_STATEMENT_CAPACITY: usize = 4;
+pub const REPO_FOLDER_USAGE_STATEMENT_CAPACITY: usize = 5;
 
 // A mount's row with its origin's facts; for a chat's folder, its earliest live holder.
 static MOUNT_ORIGIN_COLUMNS: LazyLock<String> = LazyLock::new(|| {
@@ -93,6 +96,19 @@ static BOUND_SESSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+// A forwarded session retains its history here, but will never publish another
+// version on this mount. A temporary freeze can end, so distinguish it from
+// having no current local chat at all.
+static VERSION_HOLDER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "hold.state = 'current' AND holder.state <> '{}' AND {}",
+        <&'static str>::from(SessionState::PurgeRequested),
+        ownership::local_owner_sql("hold.session_id"),
+    )
+});
+static VERSION_HOLDERS: LazyLock<String> =
+    LazyLock::new(|| ordered_holders("@mount", &VERSION_HOLDER));
+
 /// What the mount read adds to a mount's own row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepoMountUsage {
@@ -116,6 +132,9 @@ pub enum RepoFolderUsageError {
     /// SQLite refused the read, or a stored column does not read as its type.
     #[error("the folder rows could not be read")]
     Database(#[from] rusqlite::Error),
+    /// Every local holder is temporarily frozen. Keep the previous watch watermark.
+    #[error("the chat folder is waiting for a writable session")]
+    VersionBusy,
     /// A folder could not be keyed for another reason than a part that names nothing.
     #[error("a folder could not be resolved to its key")]
     Folder(#[source] io::Error),
@@ -296,6 +315,65 @@ impl RepoFolderUsage {
             })
             .await
     }
+
+    /// Admit a watch-only write on the first writable current local holder.
+    /// Return none for a folder kept only as history. Fail on a read error
+    /// or when a transfer has temporarily closed admission on every candidate.
+    pub async fn admit_version(
+        &self,
+        mount: RepoMountId,
+    ) -> Result<Option<(SessionId, KeyReadHold<'static, SessionId>)>, RepoFolderUsageError> {
+        self.reads
+            .read(ReadLength::Short, move |connection| {
+                let mut statement = connection.prepare_cached(&VERSION_HOLDERS)?;
+                let mut rows =
+                    statement.query(named_params! { "@mount": mount.text().as_str() })?;
+                let mut waiting = false;
+                while let Some(row) = rows.next()? {
+                    let id = text_column(row, 0, |text| SessionId::new(&text))?;
+                    waiting = true;
+                    if !ownership::writable(connection, id)? {
+                        continue;
+                    }
+                    let Some(hold) = ownership::SESSION_WRITES.try_read(id) else {
+                        continue;
+                    };
+                    // Release the listing's snapshot before rechecking under
+                    // admission. The transfer could have committed meanwhile.
+                    drop(rows);
+                    if !ownership::writable(connection, id)? {
+                        return Err(RepoFolderUsageError::VersionBusy);
+                    }
+                    return Ok(Some((id, hold)));
+                }
+                if waiting {
+                    return Err(RepoFolderUsageError::VersionBusy);
+                }
+                Ok(None)
+            })
+            .await
+    }
+}
+
+/// Recheck a watch report's current holder in the event transaction. Admission
+/// holds off a transfer, but a purge can still change ownership during the copy.
+pub fn version_holder_guard(mount: RepoMountId, session: SessionId) -> WriteStatement {
+    static GUARD: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT 1 FROM managed_folder_holds hold
+             JOIN sessions holder ON holder.id = hold.session_id
+             WHERE hold.repo_mount_id = @mount AND hold.session_id = @session AND {}",
+            *VERSION_HOLDER
+        )
+    });
+    WriteStatement {
+        sql: GUARD.as_str().into(),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@mount", mount.text().as_str()),
+            text_binding("@session", session.text().as_str()),
+        ]),
+        expected_row_count: Some(1),
+    }
 }
 
 /// The subquery answering the earliest live holder of the chat folder whose mount id the SQL
@@ -305,20 +383,24 @@ impl RepoFolderUsage {
 pub fn earliest_live_holder_sql(mount_id: &str, excluded_session_id: Option<&str>) -> String {
     let excluded = excluded_session_id
         .map_or_default(|session_id| format!(" AND hold.session_id <> {session_id}"));
+    let holders = ordered_holders(mount_id, &format!("hold.state <> 'reserved'{excluded}"));
+    format!("({holders} LIMIT 1)")
+}
+
+fn ordered_holders(mount_id: &str, eligible: &str) -> String {
     format!(
-        "(SELECT hold.session_id
+        "SELECT hold.session_id
           FROM managed_folder_holds AS hold
           LEFT JOIN sessions AS holder ON holder.id = hold.session_id
           LEFT JOIN workspaces AS workspace
             ON workspace.repo_mount_id = hold.repo_mount_id
            AND workspace.session_id = hold.session_id AND workspace.state <> '{archived}'
-         WHERE hold.repo_mount_id = {mount_id}{excluded} AND hold.state <> 'reserved'
+         WHERE hold.repo_mount_id = {mount_id} AND {eligible}
          GROUP BY hold.session_id
          ORDER BY MAX(coalesce(holder.state = '{purge_requested}', 1)) ASC,
                   MAX(hold.state = 'current') DESC,
                   MIN(workspace.created_at) IS NULL ASC, MIN(workspace.created_at) ASC,
-                  hold.session_id ASC
-         LIMIT 1)",
+                  hold.session_id ASC",
         archived = <&'static str>::from(WorkspaceState::Archived),
         purge_requested = <&'static str>::from(SessionState::PurgeRequested),
     )
@@ -334,6 +416,7 @@ impl From<RepoFolderUsageError> for HandlerError {
             }
             fault @ (RepoFolderUsageError::Pool(_)
             | RepoFolderUsageError::Database(_)
+            | RepoFolderUsageError::VersionBusy
             | RepoFolderUsageError::Folder(_)
             | RepoFolderUsageError::Mount(_)
             | RepoFolderUsageError::MountRoot(_)) => Self::Internal(Box::new(fault)),

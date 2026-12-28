@@ -12,7 +12,7 @@ use std::sync::{
 use std::time::SystemTime;
 
 use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};
-use sidekicks_platforms::{HeldFolder, HeldTemporary, open_file_identity};
+use sidekicks_platforms::{HeldFolder, HeldTemporary, StageSelection, open_file_identity};
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::missing_entry::MissingEntry as _;
 #[cfg(any(test, feature = "test-support"))]
@@ -355,6 +355,23 @@ pub(crate) fn reap(folder: &StoredTree, before: SystemTime) -> (u64, Vec<io::Err
             let Some(text) = name.to_str() else {
                 return Ok(());
             };
+            // A crash after the private rename leaves a locked retirement's
+            // payload instead of the UUID. Only that exact idle claim can go.
+            let stages = StageSelection::Retirements;
+            if stages.recognizes(text) {
+                let parent = folder.held()?;
+                let name = Path::new(&name);
+                if let Some((identity, time)) =
+                    parent.open_copy_stage(folder.path(), name, stages)?
+                    && time < before
+                {
+                    parent.remove_idle_stage(folder.path(), name, stages, |entry, changed| {
+                        folder.verify()?;
+                        Ok(entry == identity && changed == time)
+                    })?;
+                }
+                return Ok(());
+            }
             if !UuidTextForm::new(text)
                 .is_ok_and(|id| id.version() == 7 && id.text().as_str() == text)
             {

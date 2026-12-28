@@ -141,7 +141,8 @@ impl ArtifactPipeline {
         }
     }
 
-    /// Reads the file's type and dimensions, then records it together with any preview.
+    /// Reads the file's type and dimensions, then records it together with any preview
+    /// and the caller's staging update or folder ownership guard.
     /// Fails on a spool, store or manifest error. A preview failure keeps the original.
     pub(crate) async fn validate_and_store(
         &self,
@@ -149,7 +150,7 @@ impl ArtifactPipeline {
         payload: SpooledPayload,
         mut manifest: PublishedManifest,
         cancel_before_queue: Option<AppendCancellation>,
-        staging: Option<WriteStatement>,
+        companion: Option<WriteStatement>,
     ) -> Result<ArtifactManifest, ArtifactError> {
         if let Some(picture) = payload.format.and_then(PictureFormat::from_file_format) {
             let spool = Arc::clone(&payload.spool);
@@ -160,7 +161,7 @@ impl ArtifactPipeline {
         }
         self.store(Some(payload.spool), manifest, |manifest| {
             let mut write = published_manifest_write(manifest, None);
-            write.statements.extend(staging);
+            write.statements.extend(companion);
             write.append(appender, cancel_before_queue)
         })
         .await

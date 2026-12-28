@@ -4,8 +4,8 @@
 //!
 //! - A chat folder is held by every chat working in it, and its paths' versions are the folder's:
 //!   one count per path whichever holder wrote it. A version is recorded once, on the chat whose
-//!   tool made the write, else, for a write only the watch reports, on the folder's earliest live
-//!   holder; that chat's log carries its `artifact.published`.
+//!   tool made the write, else, for a write only the watch reports, on the earliest current
+//!   holder that can still write locally. That chat's log carries its `artifact.published`.
 //! - The workspace's watch reports a path, not its bytes, and can merge two writes into one report,
 //!   so each call of the agent's own file tool is kept too: its result claims what the file holds
 //!   after it, a whole text or a patch over the newest stored version of the file it came from, and
@@ -37,7 +37,6 @@ use futures::future::BoxFuture;
 use rusqlite::{OptionalExtension as _, named_params};
 use sidekicks_contracts::artifacts::manifest::ArtifactType;
 use sidekicks_contracts::place::WslPlace;
-use sidekicks_contracts::repo::folders::RepoMountOrigin;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::ComposedText;
@@ -55,7 +54,9 @@ use sidekicks_std::utf8_stream::Utf8Check;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::session::appender::SessionEventAppender;
-use sidekicks_workspace::folder::usage::{RepoFolderUsage, RepoFolderUsageError};
+use sidekicks_workspace::folder::usage::{
+    RepoFolderUsage, RepoFolderUsageError, version_holder_guard,
+};
 use sidekicks_workspace::git::worktree::occupancy::MountOccupancyReader;
 use sidekicks_workspace::git::worktree::watch::WorkingFolderWatcher;
 use sidekicks_workspace::managed::write_watcher::{
@@ -146,7 +147,7 @@ pub(crate) enum ChatFileVersionError {
         /// The provider's own id of the call.
         call_id: String,
     },
-    /// The chat folder's earliest live holder could not be read.
+    /// A watch-only write could not obtain a writable holder.
     #[error(transparent)]
     FolderUsage(#[from] RepoFolderUsageError),
     /// Several tool calls or their waiting disk report failed together.
@@ -477,6 +478,7 @@ impl ChatFileVersions {
         session_id: SessionId,
         write: PathWrite,
     ) -> Result<(), ArtifactError> {
+        let reported = matches!(write, PathWrite::OnDisk(_));
         let (spooled, media_type) = match write {
             PathWrite::OnDisk(ManagedWorkspaceWriteKind::Folder) => {
                 let newest = self.read_newest_version(key).await?;
@@ -535,9 +537,10 @@ impl ChatFileVersions {
             plan_id: None,
             created_at: manifest_created_at(self.clock.as_ref()),
         };
+        let guard = reported.then(|| version_holder_guard(key.0.repo_mount_id, session_id));
         let stored = self
             .pipeline
-            .validate_and_store(&self.appender, spooled.payload, manifest, None, None)
+            .validate_and_store(&self.appender, spooled.payload, manifest, None, guard)
             .await;
         match stored {
             Ok(_admitted) => {
@@ -589,20 +592,6 @@ impl ChatFileVersions {
     ) -> Result<SpooledFile, ArtifactError> {
         let write = self.pipeline.admission.begin_spool()?;
         Ok(tokio::task::spawn_blocking(move || copy_into_spool(source, write)).await??)
-    }
-
-    // The chat a write only the watch reports is recorded on: the folder's earliest live holder,
-    // as the folder's origin names it.
-    async fn earliest_live_holder(
-        &self,
-        folder: &ChatFolder,
-    ) -> Result<SessionId, ChatFileVersionError> {
-        match self.folder_usage.read_origin(&folder.repo_mount_id).await? {
-            RepoMountOrigin::Managed { session_id, .. } => Ok(session_id),
-            RepoMountOrigin::Attached { .. } | RepoMountOrigin::Worktree { .. } => {
-                unreachable!("a mount a chat folder's name finds is a managed mount")
-            }
-        }
     }
 
     fn lock_held_writes(&self) -> MutexGuard<'_, HeldWrites> {

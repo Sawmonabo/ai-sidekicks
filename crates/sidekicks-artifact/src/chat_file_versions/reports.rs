@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::time::SystemTime;
 
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_std::retry::read::read_with_one_retry;
 use sidekicks_workspace::managed::write_watcher::{
@@ -150,18 +151,26 @@ impl ChatFileVersions {
     ) -> Result<(), ChatFileVersionError> {
         read_with_one_retry(
             || async {
-                let holder = self.earliest_live_holder(&key.0).await?;
+                let Some((holder, _admission)) =
+                    self.folder_usage.admit_version(key.0.repo_mount_id).await?
+                else {
+                    // A retained folder can still be read after its last chat
+                    // moved away. No local session owns a new disk write.
+                    return Ok(());
+                };
                 self.record_version(key, holder, PathWrite::OnDisk(kind))
                     .await?;
                 Ok(())
             },
-            |failure| {
-                !matches!(
-                    failure,
-                    ChatFileVersionError::Artifact(
-                        ArtifactError::Refused(_) | ArtifactError::WithCleanup(_)
-                    )
-                )
+            |failure| match failure {
+                // A purge or handover can retire the selected session while
+                // another holder still owns the path.
+                ChatFileVersionError::Artifact(ArtifactError::Refused(refusal)) => matches!(
+                    refusal.code,
+                    RefusalCode::SessionNotFound | RefusalCode::SessionChangeRefused
+                ),
+                ChatFileVersionError::Artifact(ArtifactError::WithCleanup(_)) => false,
+                _ => true,
             },
         )
         .await
