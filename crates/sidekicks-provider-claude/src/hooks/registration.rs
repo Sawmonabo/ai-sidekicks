@@ -107,23 +107,52 @@ pub(crate) struct HelperServers<'a> {
     pub(crate) managed: bool,
 }
 
+enum ServerSource {
+    Configured,
+    Inline,
+}
+
 impl HelperServers<'_> {
-    fn allowed(&self, name: &str, tools: Option<&ClaudeAgentTools<'_>>) -> bool {
-        name != DAEMON_TOOL_SERVER_NAME
-            && !self
-                .switches
-                .iter()
-                .chain(self.rejected)
-                .any(|off| off == name)
-            && tools.is_none_or(|scope| {
-                self.bindings
-                    .iter()
-                    .find(|(key, _)| key.as_str() == name)
-                    .map_or_else(
-                        || scope.allows_server(name),
-                        |(_, binding)| scope.allows_binding(self.bindings, binding),
-                    )
-            })
+    fn allowed(
+        &self,
+        name: &str,
+        source: ServerSource,
+        tools: Option<&ClaudeAgentTools<'_>>,
+    ) -> bool {
+        if name == DAEMON_TOOL_SERVER_NAME || self.switches.iter().any(|off| off == name) {
+            return false;
+        }
+        let rejected = self.rejected.iter().any(|project| project == name);
+        if !rejected && tools.is_none() {
+            return true;
+        }
+        let binding = self
+            .bindings
+            .iter()
+            .find_map(|(key, binding)| (key.as_str() == name).then_some(binding));
+        // A rejection belongs to the project's .mcp.json entry. A reference can
+        // still use a resolved winner. Inline declarations supply their own config.
+        if rejected {
+            let Some(loaded) = binding else {
+                return false;
+            };
+            if self.managed
+                || matches!(source, ServerSource::Inline)
+                || !matches!(
+                    loaded,
+                    McpServerBindingRef::Local { .. } | McpServerBindingRef::User { .. }
+                )
+                || server_name(self.bindings, loaded, true).is_none()
+            {
+                return false;
+            }
+        }
+        tools.is_none_or(|scope| {
+            binding.map_or_else(
+                || scope.allows_server(name),
+                |loaded| scope.allows_binding(self.bindings, loaded),
+            )
+        })
     }
 
     // The app picker selects a whole server. Only a unique provider binding can
@@ -134,7 +163,7 @@ impl HelperServers<'_> {
             .values()
             .find(|binding| binding.server_name().as_str() == name)?;
         let reported = server_name(self.bindings, selected, true)?;
-        if !self.allowed(reported.as_str(), tools) {
+        if !self.allowed(reported.as_str(), ServerSource::Configured, tools) {
             return None;
         }
         let server = compose_claude_tool_server_name(reported.as_str());
@@ -149,10 +178,12 @@ impl HelperServers<'_> {
         entries
             .iter()
             .filter_map(|entry| match entry {
-                HelperServer::Named(name) => self.allowed(name, tools).then(|| entry.clone()),
+                HelperServer::Named(name) => self
+                    .allowed(name, ServerSource::Configured, tools)
+                    .then(|| entry.clone()),
                 HelperServer::Inline(servers) if !self.managed => {
                     let mut entries = servers.clone();
-                    entries.retain(|name, _| self.allowed(name, tools));
+                    entries.retain(|name, _| self.allowed(name, ServerSource::Inline, tools));
                     (!entries.is_empty()).then_some(HelperServer::Inline(entries))
                 }
                 HelperServer::Inline(_) => None,
