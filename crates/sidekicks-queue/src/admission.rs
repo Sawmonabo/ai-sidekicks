@@ -528,7 +528,8 @@ impl QueueAdmission {
                         .await;
                 }
             };
-            let (opening, driver_opening) = loop {
+            let start_failed = QueueItemDeliveryFailureCause::StartFailed;
+            let (mut opening, mut driver_opening) = loop {
                 match self.run_first_compactions(session_id, run_id, None).await? {
                     CompactionsRun::Ran { has_ended } => has_ended_item |= has_ended,
                     // The run stays queued for the daemon's next start.
@@ -575,20 +576,12 @@ impl QueueAdmission {
                         pending = self.pending_reservation(run_id);
                     }
                     Some(opening) => {
-                        if !self
-                            .accepts_opening(
-                                run_id,
-                                &opening,
-                                driver.as_ref(),
-                                QueueItemDeliveryFailureCause::StartFailed,
-                            )
-                            .await?
+                        if binding.hand_over.is_none()
+                            && !self
+                                .accepts_opening(run_id, &opening, driver.as_ref(), start_failed)
+                                .await?
                         {
                             has_ended_item = true;
-                            // A move still sends its own brief, without the displaced instruction.
-                            if binding.hand_over.is_some() {
-                                break (None, DriverOpening::for_brief());
-                            }
                             pending = self.pending_reservation(run_id);
                             continue;
                         }
@@ -653,6 +646,22 @@ impl QueueAdmission {
             } else {
                 None
             };
+            // Only a confirmed move can displace a helper. Keep its reservation until then.
+            if switch_hold.is_some()
+                && let Some(item) = &opening
+                && item
+                    .body
+                    .as_message()
+                    .is_some_and(|message| message.followup.is_some())
+            {
+                let _queue = self.deps.session_lock.hold_session(session_id).await;
+                if !self
+                    .accepts_opening(run_id, item, driver.as_ref(), start_failed)
+                    .await?
+                {
+                    (opening, driver_opening) = (None, DriverOpening::for_brief());
+                }
+            }
             let hand_over = binding.hand_over.clone();
             let follow = hand_over.as_ref().and_then(|_| {
                 self.deps
@@ -710,7 +719,7 @@ impl QueueAdmission {
                 if state != Some(RunState::Failed) && !is_unended {
                     return Err(start_error.into());
                 }
-                // A setup failure also settles a standalone brief ahead of a review.
+                // A setup failure also settles a brief sent alone.
                 let undelivered = hand_over.filter(|pending| !pending.was_delivered());
                 if let Some(hand_over) = &undelivered {
                     hand_over.settle(false).await?;
@@ -728,12 +737,8 @@ impl QueueAdmission {
                             .await?;
                         self.deps.delivery.forget(&[opening.id]);
                     } else {
-                        self.record_failed_opening(
-                            &opening,
-                            &start_error,
-                            QueueItemDeliveryFailureCause::StartFailed,
-                        )
-                        .await?;
+                        self.record_failed_opening(&opening, &start_error, start_failed)
+                            .await?;
                     }
                 }
                 return Err(start_error.into());
