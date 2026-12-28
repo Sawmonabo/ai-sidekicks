@@ -6,7 +6,7 @@
 //! root on this computer, the environment rows that fill the address's variables and each
 //! provider's current account.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::error::Error;
 use std::sync::Arc;
 
@@ -74,23 +74,13 @@ pub(crate) struct SignInTargetRead {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct InventorySignIn {
     pub(crate) permitted: bool,
-    pub(crate) held: bool,
+    pub(crate) can_sign_out: bool,
     pub(crate) requires_proof: bool,
 }
 
 struct RemoteServer<'a> {
     declaration: &'a McpServerDeclaration,
     account: Result<Option<ProviderAccountId>, HandlerError>,
-}
-
-impl RemoteServer<'_> {
-    fn permitted(&self) -> bool {
-        match &self.account {
-            Ok(Some(_)) => true,
-            Ok(None) => self.declaration.native_signed_in.is_none(),
-            Err(_) => false,
-        }
-    }
 }
 
 // An address may be resolved only for an account that could authorize sign-in.
@@ -546,7 +536,6 @@ impl SignInTargetReads {
         &self,
         custody: &Arc<SignInCustody>,
         provider: &ProviderId,
-        driver: &dyn ProviderDriver,
         bindings: &[(McpBindingKey, McpBindingRow)],
         candidates: &[ProviderAccountId],
         unread: &McpUnreadConfig,
@@ -563,65 +552,81 @@ impl SignInTargetReads {
             &accounts,
             selected.as_ref(),
         );
-        let signed = custody.signed_in_servers();
+        let driver = self.providers.lookup(provider)?;
         let mut marks = HashMap::new();
-        let mut native_bindings = HashSet::new();
-        for server in &servers {
-            let native = server.declaration.native_signed_in.is_some();
-            let permitted = server.permitted();
-            let id = McpBindingKey::of(&server.declaration.binding);
-            if native {
-                native_bindings.insert(id.clone());
-            }
+        servers.retain(|server| {
+            let declaration = server.declaration;
+            let binding = &declaration.binding;
+            let native = declaration.native_signed_in;
+            let reachable = native.is_none()
+                || authority::native_flow(&driver, binding, &accounts, selected.as_ref()).is_ok();
+            let permitted = reachable && server.account.is_ok();
             marks.insert(
-                id,
+                McpBindingKey::of(binding),
                 InventorySignIn {
                     permitted,
-                    ..InventorySignIn::default()
+                    can_sign_out: native == Some(true) && reachable,
+                    requires_proof: false,
                 },
             );
-        }
-        if signed.borrow().is_empty() || servers.is_empty() {
+            permitted
+        });
+        let signed = custody.signed_in_servers();
+        if signed.borrow().is_empty() {
             return Ok(marks);
         }
-        // Sign-out still reaches the last declared digest under a new keep-out.
+        let mut addresses = HashMap::new();
+        if !servers.is_empty() {
+            let mut rows = EnvironmentRowReads::read(self).await?;
+            for (binding, address) in self
+                .remote_addresses(driver.as_ref(), servers, &mut rows)
+                .await?
+            {
+                addresses.insert(McpBindingKey::of(&binding), address);
+            }
+        }
+        let key = if addresses.values().any(Option::is_some) {
+            Some(
+                custody
+                    .address_key()
+                    .await
+                    .map_err(|error| HandlerError::Refused(McpRefusal::from(error).into()))?,
+            )
+        } else {
+            None
+        };
         for (id, row) in bindings {
-            if let Some(mark) = marks.get_mut(id)
-                && !mark.permitted
-                && !native_bindings.contains(id)
-                && let Some(digest) = row
+            let Some(mark) = marks.get_mut(id) else {
+                continue;
+            };
+            let address = addresses.get(id);
+            if mark.permitted && address.is_none() {
+                // The provider no longer lists this entry.
+                mark.permitted = false;
+                mark.can_sign_out = false;
+                continue;
+            }
+            let native = row.declaration.native_signed_in.is_some();
+            if let (Some(Some(address)), Some(key)) = (address, &key) {
+                let digest = key.digest(address);
+                if signed.borrow().contains(&digest) {
+                    if native {
+                        mark.requires_proof = requires_proof(custody, &digest, address)
+                            .await
+                            .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+                    } else {
+                        mark.can_sign_out = true;
+                    }
+                }
+            } else if !native {
+                // A keep-out or an unreadable address leaves the previous address
+                // available to sign-out. A different resolved address never does.
+                mark.can_sign_out = row
                     .stored
                     .as_ref()
                     .and_then(|stored| stored.last_declared_address_digest.as_ref())
-            {
-                mark.held = signed.borrow().contains(digest);
+                    .is_some_and(|digest| signed.borrow().contains(digest));
             }
-        }
-        servers.retain(RemoteServer::permitted);
-        if servers.is_empty() {
-            return Ok(marks);
-        }
-        let mut rows = EnvironmentRowReads::read(self).await?;
-        let addresses = self.remote_addresses(driver, servers, &mut rows).await?;
-        let key = custody
-            .address_key()
-            .await
-            .map_err(|error| HandlerError::Refused(McpRefusal::from(error).into()))?;
-        for (binding, address) in addresses {
-            let Some(address) = address else { continue };
-            let digest = key.digest(&address);
-            if !signed.borrow().contains(&digest) {
-                continue;
-            }
-            let id = McpBindingKey::of(&binding);
-            let mark = marks
-                .get_mut(&id)
-                .expect("address belongs to a listed server");
-            mark.held = true;
-            mark.requires_proof = native_bindings.contains(&id)
-                && requires_proof(custody, &digest, &address)
-                    .await
-                    .map_err(|error| HandlerError::Internal(Box::new(error)))?;
         }
         Ok(marks)
     }

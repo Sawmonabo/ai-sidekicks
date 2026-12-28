@@ -689,7 +689,7 @@ impl McpInventoryService {
         {
             let accounts = provider_account_ids(provider, context)?;
             targets
-                .inventory_sign_ins(&custody, provider, driver, &rows, &accounts, &unread)
+                .inventory_sign_ins(&custody, provider, &rows, &accounts, &unread)
                 .await
                 .map_err(McpInventoryError::SignIns)?
         } else {

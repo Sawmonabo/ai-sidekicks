@@ -44,12 +44,13 @@ impl McpInventoryService {
             has_secret_args = args.take().is_some();
         }
         let sign_in_by_provider = declaration.native_signed_in.is_some();
-        let is_signed_in = declaration.native_signed_in.unwrap_or(sign_in.held);
+        let can_sign_out = sign_in.can_sign_out;
+        let is_signed_in = declaration.native_signed_in.unwrap_or(can_sign_out);
         let proof_of_possession_required = sign_in.requires_proof;
         let description = declaration.description;
         let display_name = declaration.display_name;
         let plugin_label = declaration.plugin_label;
-        let can_sign_in = sign_in.permitted;
+        let can_sign_in = sign_in.permitted && !proof_of_possession_required;
         let kept_out_by = declaration.kept_out_by;
         let legs = (!status_reading.legs.is_empty()).then_some(status_reading.legs);
         let (status, observed_at, failure_reason) = match declaration.plugin_verdict {
@@ -107,6 +108,7 @@ impl McpInventoryService {
                     is_signed_in,
                     sign_in_by_provider,
                     can_sign_in,
+                    can_sign_out,
                     kept_out_by,
                     has_secret_args,
                     description,
@@ -158,6 +160,7 @@ impl McpInventoryService {
                 is_signed_in,
                 sign_in_by_provider,
                 can_sign_in,
+                can_sign_out,
                 kept_out_by,
                 has_secret_args,
                 description,

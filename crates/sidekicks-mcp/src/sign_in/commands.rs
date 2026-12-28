@@ -122,23 +122,15 @@ impl McpSignInCommands {
                 &binding,
                 || async {
                     let driver = self.sign_ins.providers.lookup(binding.provider())?;
-                    let (declaration, candidates, mut accounts) =
+                    let (declaration, candidates, accounts) =
                         self.targets.find_declaration(&binding).await?;
                     if declaration.native_signed_in.is_some() {
-                        let account = accounts.remove(binding.provider());
-                        let unsupported = || {
-                            HandlerError::Refused(
-                                McpRefusal::ServerSignInUnsupported {
-                                    binding: Box::new(binding.clone()),
-                                    reason: McpServerSignInUnsupportedReason::NoProviderFlow,
-                                }
-                                .into(),
-                            )
-                        };
-                        let account = account.ok_or_else(unsupported)?;
-                        let native = Arc::clone(&driver)
-                            .native_mcp_sign_in(&binding)
-                            .ok_or_else(unsupported)?;
+                        let (account, native) = super::server::authority::native_flow(
+                            &driver,
+                            &binding,
+                            &candidates,
+                            accounts.get(binding.provider()),
+                        )?;
                         self.sign_ins.end_native_flow(&binding, &account).await;
                         native.sign_out_native(account, binding.clone()).await?;
                         driver.reread_live_mcp_statuses().await;

@@ -1,6 +1,8 @@
 //! A sign-in remains attached to the exact declaration that authorized it, even on
 //! machines where the selected account cannot use the server.
 
+use std::sync::Arc;
+
 use futures::future::BoxFuture;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -10,8 +12,9 @@ use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::sign_in::{
-    McpServerAddressRead, McpSignInPurpose, McpSignInSelection,
+    McpNativeSignIn, McpServerAddressRead, McpSignInPurpose, McpSignInSelection,
 };
 use sidekicks_provider::driver::mcp_server::read::{McpServerDeclaration, McpServerSignInSettings};
 
@@ -64,6 +67,46 @@ pub(super) fn metadata_address(
     Ok(Some(url))
 }
 
+fn native_account<'a>(
+    binding: &McpServerBindingRef,
+    accounts: &[ProviderAccountId],
+    selected: Option<&'a ProviderAccountId>,
+) -> Result<Option<&'a ProviderAccountId>, HandlerError> {
+    if selected.is_some_and(|id| !accounts.contains(id)) {
+        return Err(HandlerError::Refused(
+            McpRefusal::ServerConfigUnreadable {
+                binding: Box::new(binding.clone()),
+            }
+            .into(),
+        ));
+    }
+    Ok(selected)
+}
+
+/// The selected account and its native route must still be available.
+/// A keep-out can prevent a new sign-in but cannot prevent revocation.
+pub(in crate::sign_in) fn native_flow(
+    driver: &Arc<dyn ProviderDriver>,
+    binding: &McpServerBindingRef,
+    accounts: &[ProviderAccountId],
+    selected: Option<&ProviderAccountId>,
+) -> Result<(ProviderAccountId, Arc<dyn McpNativeSignIn>), HandlerError> {
+    let unsupported = || {
+        HandlerError::Refused(
+            McpRefusal::ServerSignInUnsupported {
+                binding: Box::new(binding.clone()),
+                reason: McpServerSignInUnsupportedReason::NoProviderFlow,
+            }
+            .into(),
+        )
+    };
+    let account = native_account(binding, accounts, selected)?.ok_or_else(unsupported)?;
+    let route = Arc::clone(driver)
+        .native_mcp_sign_in(binding)
+        .ok_or_else(unsupported)?;
+    Ok((account.clone(), route))
+}
+
 pub(super) fn permitted_account(
     declaration: &McpServerDeclaration,
     accounts: &[ProviderAccountId],
@@ -73,14 +116,7 @@ pub(super) fn permitted_account(
     let root = declared_root(binding);
     let check = |account| check_policy(binding, &declaration.kept_out_by, root.as_ref(), account);
     if declaration.native_signed_in.is_some() {
-        if selected.is_some_and(|id| !accounts.contains(id)) {
-            return Err(HandlerError::Refused(
-                McpRefusal::ServerConfigUnreadable {
-                    binding: Box::new(binding.clone()),
-                }
-                .into(),
-            ));
-        }
+        let selected = native_account(binding, accounts, selected)?;
         check(selected).map_err(|reason| HandlerError::Refused(reason.into()))?;
         return Ok(selected.cloned());
     }

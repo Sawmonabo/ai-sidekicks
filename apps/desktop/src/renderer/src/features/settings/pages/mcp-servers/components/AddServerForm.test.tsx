@@ -40,6 +40,7 @@ const SERVER_TAKEN: McpServerMutationResponse = {
     proofOfPossessionRequired: false,
     signInByProvider: false,
     canSignIn: false,
+    canSignOut: false,
     isSignedIn: false,
     serverBindingId: "binding-notes" as McpServerBindingId,
     config: { transport: "stdio", command: "notes-mcp", envVarNames: ["NOTES_TOKEN"] },

@@ -44,6 +44,7 @@
           "proofOfPossessionRequired": false,
           "hasSecretArgs": false,
           "canSignIn": false,
+          "canSignOut": false,
           "signInByProvider": false,
           "keptOutBy": [],
           "enabled": true,

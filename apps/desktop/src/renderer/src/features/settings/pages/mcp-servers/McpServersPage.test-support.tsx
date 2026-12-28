@@ -69,6 +69,7 @@ export const FILESYSTEM: McpServerInventoryEntry = {
   proofOfPossessionRequired: false,
   signInByProvider: false,
   canSignIn: false,
+  canSignOut: false,
   isSignedIn: false,
   serverBindingId: bindingIdFor("filesystem"),
   config: {

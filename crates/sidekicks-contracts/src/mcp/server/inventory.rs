@@ -402,7 +402,7 @@ macro_rules! inventory_entry {
                 )]
                 #[schemars(with = "FreeFormText<ERROR_MESSAGE_MAX_LEN>")]
                 failure_reason: Option<FreeFormText<ERROR_MESSAGE_MAX_LEN>>,
-                /// Whether the service holds a sign-in at this server's current address.
+                /// The provider's reported state or the service's held sign-in.
                 is_signed_in: bool,
                 /// A provider-owned flow cannot carry the proof required by the server.
                 proof_of_possession_required: bool,
@@ -426,6 +426,8 @@ macro_rules! inventory_entry {
                 has_secret_args: bool,
                 /// Whether this server accepts a sign-in through the app.
                 can_sign_in: bool,
+                /// Whether this read identifies an existing grant that can be revoked.
+                can_sign_out: bool,
                 /// Whether the provider runs the sign-in in its own service.
                 sign_in_by_provider: bool,
                 /// Each of the provider's policies that keeps the server out of sessions.

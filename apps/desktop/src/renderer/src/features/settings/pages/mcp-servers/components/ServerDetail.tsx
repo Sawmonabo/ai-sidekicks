@@ -146,6 +146,7 @@ export function ServerDetail(props: {
       : undefined;
   const { enabled } = entry;
   const displayName = entry.displayName ?? entry.serverName;
+  const canChangeSignIn = entry.isSignedIn ? entry.canSignOut : entry.canSignIn;
   const sign = entry.isSignedIn ? onSignOut : onSignIn;
   const isFailed = entry.status === "failed";
   return (
@@ -270,7 +271,7 @@ export function ServerDetail(props: {
         </div>
       )}
 
-      {entry.isSignedIn || (entry.canSignIn && !entry.proofOfPossessionRequired) ? (
+      {canChangeSignIn ? (
         <div className="meridian-mcp__detail-block">
           {entry.signInByProvider && !entry.proofOfPossessionRequired && (
             <p className="meridian-settings-page__aside">
