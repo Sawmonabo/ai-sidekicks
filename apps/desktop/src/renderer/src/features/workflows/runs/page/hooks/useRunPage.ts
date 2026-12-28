@@ -1,7 +1,7 @@
-import { AnswerFrame } from "#renderer/components/AnsweredOn/press.js";
+import { AnswerFrame } from "#renderer/services/daemon/answers/press.js";
 import { useCallback, useContext, useEffect, useState } from "react";
 
-import type { CardAccess } from "#renderer/components/AnsweredOn/reading.js";
+import type { CardAccess } from "#renderer/services/daemon/answers/reading.js";
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 import { WORKFLOW_RUN_NOT_FOUND_CODE } from "@ai-sidekicks/contracts/workflow/run/failures";

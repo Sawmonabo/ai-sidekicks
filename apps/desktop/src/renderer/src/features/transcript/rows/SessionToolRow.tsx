@@ -1,5 +1,6 @@
 import { useContext } from "react";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
+import { joinIntoPieces } from "#renderer/lib/text/pieces.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { WebLink } from "#renderer/components/Markdown/WebLink.js";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
@@ -84,7 +85,7 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
         if (answer.status === "refused") throw new RefusalError(answer.refusal);
         if (answer.value.status === "unavailable") throw new Error("Output unavailable");
         const text = answer.value.body.slice(start);
-        return { text: outcome === undefined ? text : [outcome, text].join("\n") };
+        return { text: joinIntoPieces(outcome === undefined ? [text] : [outcome, "\n", text]) };
       });
     }
     if (external) return { text: [word, subject, result, body].filter(Boolean).join("\n") };

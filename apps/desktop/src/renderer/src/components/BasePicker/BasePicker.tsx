@@ -4,9 +4,8 @@ import type {
   ProjectBranchListResponse,
 } from "@ai-sidekicks/contracts/repo/git-reads";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { formatCount, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
-import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { useBrowserBack } from "#renderer/hooks/useBrowserBack.js";
 import { isPlainEscape, isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import "./BasePicker.css";
@@ -17,6 +16,8 @@ const BRANCH_ROWS = 8;
 export function BasePicker({
   base,
   listing,
+  locale,
+  failed,
   retry,
   source,
   head,
@@ -26,6 +27,8 @@ export function BasePicker({
 }: {
   readonly base: string;
   readonly listing: ProjectBranchListResponse | undefined;
+  readonly locale: string;
+  readonly failed: boolean;
   readonly retry: (() => void) | undefined;
   readonly source?: string;
   readonly head?: string;
@@ -59,7 +62,6 @@ export function BasePicker({
   );
   const first = Math.floor(index / BRANCH_ROWS) * BRANCH_ROWS;
   const visible = filtered.slice(first, first + BRANCH_ROWS);
-  const locale = useClockLocale();
   const lastUpdated =
     visible.length > 0 && listing?.countsAsOf !== undefined
       ? ` · Last updated ${formatZonedDateTime(listing.countsAsOf, locale)}`
@@ -84,6 +86,7 @@ export function BasePicker({
       ? undefined
       : () => (isVisibleKeyTarget(trigger.current) ? close : undefined),
   );
+  const failure = failed && <CatalogFailure words="Couldn't load branch list" retry={retry} />;
   return (
     <div
       onKeyDown={(event) => {
@@ -109,11 +112,7 @@ export function BasePicker({
       >
         Base · {base}
       </button>
-      {retry && (
-        <>
-          Couldn't load branch list <TryAgainButton onPress={retry} />
-        </>
-      )}
+      {filter === undefined && failure}
       {filter !== undefined && (
         <div className="meridian-base-picker">
           <input
@@ -190,7 +189,8 @@ export function BasePicker({
             ))}
           </div>
           {reason && <span>{reason}</span>}
-          {choices === undefined && !retry && <span>Loading branches…</span>}
+          {failure}
+          {choices === undefined && !failed && <span>Loading branches…</span>}
           {choices !== undefined && filtered.length === 0 && <span>No matching branches</span>}
           {filtered.length > visible.length && (
             <span>

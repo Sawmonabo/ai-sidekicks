@@ -11,12 +11,14 @@ export const OwnerWindowContext: Context<Window | undefined> = createContext<Win
 /** One primary pointer reading for all controls, including those in portals. */
 export const CoarsePointerContext: Context<boolean> = createContext(false);
 
+interface WindowInsets {
+  readonly top: number;
+  readonly bottom: number;
+  readonly isKeyboardVisible: boolean;
+}
+
 /** Extra clearance above and below anchored popups in the visible viewport, in CSS pixels. */
-export const WindowInsetsContext: Context<{
-  top: number;
-  bottom: number;
-  isKeyboardVisible: boolean;
-}> = createContext({
+export const WindowInsetsContext: Context<WindowInsets> = createContext<WindowInsets>({
   top: 0,
   bottom: 0,
   isKeyboardVisible: false,

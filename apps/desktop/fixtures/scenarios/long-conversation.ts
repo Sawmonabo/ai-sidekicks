@@ -27,7 +27,6 @@ import {
   composeScenarioInstant,
   composeScriptBeats,
   createRunEntryBuilders,
-  newestBeatInstant,
   type ScriptEntry,
 } from "../data/script-entries.js";
 import { defineScenario, type Scenario, type ScenarioBeat } from "../scenario.js";
@@ -50,8 +49,7 @@ import {
   blockAt,
   bodyOf,
 } from "../data/transcript-bodies.js";
-import { sessionReadReply } from "../data/session-record.js";
-import { PROVIDER_LIST_REPLY } from "../data/provider-list.js";
+import { composeProjectScript } from "../data/session-record.js";
 
 // The session and its id stems. Ids are UUID v7 values whose leading bytes are a fixed instant.
 const SESSION_ID = "019b7c40-0280-75e5-8510-ada11a5a77a5";
@@ -327,20 +325,9 @@ export const LONG_CONVERSATION_SCENARIO: Scenario = defineScenario(
   },
   () => {
     const beats = composeLongConversationBeats();
-    return {
-      beats,
-      replies: [
-        PROVIDER_LIST_REPLY,
-        sessionReadReply({
-          sessionId: SESSION_ID,
-          state: "active",
-          shape: "project",
-          createdAt: STARTED_AT_ISO,
-          updatedAt: newestBeatInstant(beats),
-          beats,
-        }),
-        ...SETTINGS_REPLIES,
-      ],
-    };
+    return composeProjectScript(
+      { sessionId: SESSION_ID, createdAt: STARTED_AT_ISO, beats },
+      SETTINGS_REPLIES,
+    );
   },
 );

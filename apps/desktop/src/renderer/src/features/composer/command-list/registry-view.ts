@@ -13,7 +13,6 @@ import { type CommandInvocationOutcome } from "#renderer/registries/commands/reg
 import { type CommandDefinition } from "#renderer/registries/commands/definition.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import { CONSOLE_WORDS } from "./console/words.js";
-import type { ComposerCommandLineHandlers } from "./line-handlers.js";
 import { readCanMoveToBackground } from "../background-requests.js";
 import { visibleBadges } from "../strip/badge.js";
 
@@ -34,7 +33,7 @@ export interface ComposerCommands {
  */
 export function readComposerCommands(
   route: AppRoute,
-  handlers?: ComposerCommandLineHandlers,
+  handlers?: { has(commandId: string): boolean },
 ): ComposerCommands {
   const whenContext = composerWhenContext(route);
   const registered = commandRegistry.commandsFor(whenContext);

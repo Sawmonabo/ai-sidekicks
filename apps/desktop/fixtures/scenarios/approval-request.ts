@@ -17,12 +17,10 @@ import { composeSessionCreatedPayload } from "../data/opening-entries.js";
 import {
   composeScenarioInstant,
   composeScriptBeats,
-  newestBeatInstant,
   type ScriptEntry,
 } from "../data/script-entries.js";
 import { defineScenario, type Scenario } from "../scenario.js";
-import { sessionReadReply } from "../data/session-record.js";
-import { PROVIDER_LIST_REPLY } from "../data/provider-list.js";
+import { composeProjectScript } from "../data/session-record.js";
 
 // UUID v7 values whose leading bytes are this scenario's start instant, so a rendered id
 // identifies its fixture.
@@ -188,19 +186,6 @@ export const APPROVAL_REQUEST_SCENARIO: Scenario = defineScenario(
       startedAtMs: STARTED_AT_MS,
       entries: APPROVAL_REQUEST_SCRIPT,
     });
-    return {
-      beats,
-      replies: [
-        PROVIDER_LIST_REPLY,
-        sessionReadReply({
-          sessionId: SESSION_ID,
-          state: "active",
-          shape: "project",
-          createdAt: STARTED_AT_ISO,
-          updatedAt: newestBeatInstant(beats),
-          beats,
-        }),
-      ],
-    };
+    return composeProjectScript({ sessionId: SESSION_ID, createdAt: STARTED_AT_ISO, beats });
   },
 );

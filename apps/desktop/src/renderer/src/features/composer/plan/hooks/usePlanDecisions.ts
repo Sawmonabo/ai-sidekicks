@@ -8,8 +8,8 @@ import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.j
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
-import { cardRead } from "#renderer/components/AnsweredOn/reading.js";
-import { useCardReading } from "#renderer/components/AnsweredOn/hooks/useCardReading.js";
+import { cardRead } from "#renderer/services/daemon/answers/reading.js";
+import { useCardReading } from "#renderer/services/daemon/answers/hooks/useCardReading.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import { subscribeToSessionEventKinds } from "#renderer/store/session/events/signal.js";

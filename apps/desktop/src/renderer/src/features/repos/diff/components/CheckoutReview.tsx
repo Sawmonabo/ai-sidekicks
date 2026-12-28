@@ -33,6 +33,7 @@ import { useSessionPartition } from "#renderer/store/session/hooks/useOpenSessio
 import { canEditSession } from "#renderer/store/session/directory/state.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
+import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { BasePicker } from "#renderer/components/BasePicker/BasePicker.js";
 import { ShipStrip } from "../../acts/components/ShipStrip.js";
 import { useBranchContext } from "#renderer/services/daemon/session/hooks/useBranchContext.js";
@@ -163,6 +164,8 @@ export function CheckoutReview({
   }, [history, comparison, diff, checkout.isCurrent]);
   const showingRequest = comparison?.scope === "changeRequest";
   const showingBranch = comparison?.scope === "branch";
+  const showBasePicker =
+    !showNotes && !!repoMountId && showingBranch && !!context && !!selectedBase;
   const noOtherBranch = context && branches.listing && !selectedBase;
   const branchCount =
     (showingBranch ? diff?.commits?.count : undefined) ??
@@ -345,12 +348,14 @@ export function CheckoutReview({
           </button>
         )}
         {!showNotes && <span ref={setFoldSlot} />}
-        {!showNotes && repoMountId && showingBranch && context && selectedBase && (
+        {showBasePicker && (
           <BasePicker
             base={diff?.baseRef ?? comparison.base ?? selectedBase}
             initial={selectedBase}
             head={context.headBranch}
             listing={branches.listing}
+            locale={branches.locale}
+            failed={branches.failed}
             retry={branches.retry}
             onOpenChange={(open) => {
               if (open) branches.refresh();
@@ -411,10 +416,8 @@ export function CheckoutReview({
             <TryAgainButton onPress={retryOpening} />
           </div>
         )}
-        {branches.retry && (comparison || !retryOpening) && (
-          <div>
-            Couldn't load branch list <TryAgainButton onPress={branches.retry} />
-          </div>
+        {!showBasePicker && branches.failed && (comparison || !retryOpening) && (
+          <CatalogFailure words="Couldn't load branch list" retry={branches.retry} />
         )}
         {!showNotes && lookup.failure && (
           <InlineRefusal {...lookup.failure} onTryAgain={checkout.retryLost ?? lookup.retry} />
@@ -641,6 +644,7 @@ export function CheckoutReview({
         !comparison &&
         waiting &&
         !retryOpening &&
+        !(scope === "branch" && branches.failed) &&
         (!repoMountId || branch.state.kind === "loaded") && (
           <div className="meridian-diff-pane__empty-state">
             <LoadingNotice clock={clock} placement="block" title="Loading…" />

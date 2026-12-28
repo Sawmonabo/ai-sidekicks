@@ -1,6 +1,7 @@
 import { COPY_OUTCOME_WORDS } from "#renderer/components/CopyButton/CopyButton.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { TerminalId } from "@ai-sidekicks/contracts/terminal";
 import type { ShellHistory } from "../history.js";
 import { FindBox } from "#renderer/components/FindBox/FindBox.js";
@@ -108,7 +109,7 @@ export function ShellScreen(props: {
         // never sends input or takes control of the terminal.
         void callDaemon(props.bridge, "terminal.appearance.report", {
           source: "clearedPane",
-          sessionId: heldIdAsWireId(sessionStore.sessionId),
+          sessionId: heldIdAsWireId<SessionId>(sessionStore.sessionId),
           terminalId: props.terminalId,
         });
         if (isFinding) {

@@ -1,7 +1,8 @@
-import { AnswerAccess } from "#renderer/components/AnsweredOn/reading.js";
+import { AnswerAccess } from "#renderer/services/daemon/answers/reading.js";
 import { useContext, useId } from "react";
+import { useDeviceName } from "#renderer/services/daemon/hooks/useDeviceList.js";
 import { AnsweredOn } from "#renderer/components/AnsweredOn/AnsweredOn.js";
-import { AnsweringCard } from "#renderer/components/AnsweredOn/press.js";
+import { AnsweringCard } from "#renderer/services/daemon/answers/press.js";
 import { useWorkflowAnswer } from "#renderer/features/workflows/hooks/useWorkflowAnswer.js";
 import { stepKeyText } from "../address.js";
 
@@ -57,6 +58,7 @@ export function StepBlocker(props: StepBlockerProps): React.JSX.Element | null {
         (step.waitCause === "reply" && step.question !== undefined)),
     step.resolution?.deviceId,
   );
+  const deviceName = useDeviceName(elsewhere);
   if (wait && !props.answer && step.status === "waiting" && step.waitCause === "approval")
     return (
       <p className="meridian-workflow-run__eyebrow meridian-workflow-run__eyebrow--attention">
@@ -68,7 +70,7 @@ export function StepBlocker(props: StepBlockerProps): React.JSX.Element | null {
       <StepContent {...props} />
     </AnsweringCard>
   );
-  return elsewhere ? <AnsweredOn deviceId={elsewhere}>{content}</AnsweredOn> : content;
+  return elsewhere ? <AnsweredOn name={deviceName}>{content}</AnsweredOn> : content;
 }
 
 function StepContent(props: StepBlockerProps): React.JSX.Element | null {

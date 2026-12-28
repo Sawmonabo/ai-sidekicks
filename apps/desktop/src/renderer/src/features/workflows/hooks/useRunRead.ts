@@ -1,5 +1,5 @@
-import type { CardAccess } from "#renderer/components/AnsweredOn/reading.js";
-import { useCardReading } from "#renderer/components/AnsweredOn/hooks/useCardReading.js";
+import type { CardAccess } from "#renderer/services/daemon/answers/reading.js";
+import { useCardReading } from "#renderer/services/daemon/answers/hooks/useCardReading.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { useEffect } from "react";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";

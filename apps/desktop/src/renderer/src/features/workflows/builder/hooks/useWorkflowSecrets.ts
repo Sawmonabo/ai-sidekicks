@@ -4,24 +4,32 @@ import type {
   WorkflowLeafParamSpec,
   WorkflowParamSpec,
 } from "@ai-sidekicks/contracts/workflow/kind";
-import type { WorkflowSecretSummary } from "@ai-sidekicks/contracts/workflow/secret";
+import type {
+  WorkflowSecretListResponse,
+  WorkflowSecretSummary,
+} from "@ai-sidekicks/contracts/workflow/secret";
 import { formatClockTime, formatDate } from "#renderer/lib/wire/figures.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
-import { projectLists } from "#renderer/store/projects/list.js";
-import { useWorkflowQuery } from "../../hooks/useWorkflowQuery.js";
+import { projectLists, type ProjectListState } from "#renderer/store/projects/list.js";
+import { useWorkflowQuery, type WorkflowQuery } from "../../hooks/useWorkflowQuery.js";
 
 /** One listing for an inspector, including all collection rows. */
-export type WorkflowSecrets = ReturnType<typeof useWorkflowSecrets>;
+export interface WorkflowSecrets extends WorkflowQuery<WorkflowSecretListResponse> {
+  readonly projects: ProjectListState;
+  readonly owners: ReadonlyMap<ProjectId, string>;
+  readonly choices: ReadonlyMap<string, SecretChoice>;
+  readonly retryProjects: () => void;
+}
 
 /** The same metadata supplies the credential field and every nested sensitive parameter. */
 export function useWorkflowSecrets(
   bridge: PlatformBridge,
   specs: readonly WorkflowParamSpec[] | undefined,
-) {
+): WorkflowSecrets {
   const enabled = specs?.some(hasSecret) === true;
   const locale = useClockLocale();
   const feed = projectListFeedFor(bridge);
@@ -77,7 +85,7 @@ function hasSecret(field: WorkflowParamSpec): boolean {
 }
 
 // Distinguish two projects with the same name without exposing an internal id.
-function projectLabels(projects: readonly ProjectListEntry[]): ReadonlyMap<ProjectId, string> {
+function projectLabels(projects: readonly ProjectListEntry[]): WorkflowSecrets["owners"] {
   const counts = new Map<string, number>();
   for (const project of projects) counts.set(project.name, (counts.get(project.name) ?? 0) + 1);
   const labels = new Map<ProjectId, string>();
@@ -97,9 +105,9 @@ function projectLabels(projects: readonly ProjectListEntry[]): ReadonlyMap<Proje
 // Project records sharing a reference remain separately addressable for management.
 function groupSecrets(
   rows: readonly WorkflowSecretSummary[],
-  owners: ReadonlyMap<ProjectId, string>,
+  owners: WorkflowSecrets["owners"],
   locale: string,
-): ReadonlyMap<string, SecretChoice> {
+): WorkflowSecrets["choices"] {
   const choices = new Map<string, SecretChoice>();
   const removed = new Map<string, SecretRecord>();
   for (const secret of rows) {

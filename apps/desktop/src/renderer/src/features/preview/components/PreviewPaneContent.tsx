@@ -1,10 +1,10 @@
 import "./PreviewPaneContent.css";
 
-import { useContext, useEffect, useCallback, useId, useRef } from "react";
+import { useContext, useState, useEffect, useCallback, useId, useRef } from "react";
 import { CoarsePointerContext } from "#renderer/components/OwnerWindow/context.js";
-import { useExternalAddress } from "#renderer/components/RemotePage/hooks/useExternalAddress.js";
+import { useExternalAddress } from "#renderer/services/daemon/preview/hooks/useExternalAddress.js";
 import { RemotePage } from "#renderer/components/RemotePage/RemotePage.js";
-import type { RemotePageSource } from "#renderer/components/RemotePage/source.js";
+import type { PageMenu, RemotePageSource } from "#renderer/components/RemotePage/source.js";
 
 import {
   PREVIEW_ADDRESS_REFUSED_CODE,
@@ -110,6 +110,8 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
   // and the address field with nothing to follow.
   const reported = navigation.kind === "served" ? navigation.state : undefined;
   const reportedUrl = reported?.address;
+  const [menu, showMenu] = useState<PageMenu>();
+  const openAddress = useExternalAddress(bridge, props.remote, menu?.linkUrl);
   const remoteOpen = useExternalAddress(bridge, props.remote, reportedUrl);
   const canOpen =
     reported &&
@@ -286,13 +288,15 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
               key={reported.pageId}
               machine={props.machine}
               source={props.remote}
+              menu={menu}
+              showMenu={showMenu}
+              openAddress={menu?.linkUrl === undefined ? remoteOpen : openAddress}
               blocked={!!props.marks?.tool}
               claimed={props.claimed}
               navigation={{
                 back: reported.backDepth > 0 ? acts.goBack : undefined,
                 forward: reported.forwardDepth > 0 ? acts.goForward : undefined,
                 reload: acts.reload,
-                address: reported.address,
               }}
             />
           ) : null}

@@ -9,7 +9,8 @@ import "./BootCover.css";
 
 import { useState, type ReactNode } from "react";
 
-import { SelectedMachine } from "#renderer/components/MachineSwitch/MachineSwitch.js";
+import { MachineSwitch } from "#renderer/components/MachineSwitch/MachineSwitch.js";
+import { selectedMachine } from "#renderer/services/platform/selected-machine.js";
 import { WebDevices } from "#renderer/features/settings/index.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useMachineName } from "#renderer/services/platform/hooks/useMachineName.js";
@@ -18,6 +19,7 @@ import { FigureSentence } from "#renderer/components/FigureSentence/FigureSenten
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { OpenLoginItems } from "#renderer/components/OpenLoginItems/OpenLoginItems.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { WorkingIndicator } from "#renderer/components/WorkingIndicator/WorkingIndicator.js";
@@ -128,6 +130,7 @@ function RemoteConnection({
   );
   const [showDevices, setShowDevices] = useState(false);
   const name = useMachineName(bridge);
+  const selection = selectedMachine(bridge);
   const state = remote?.state;
   const waiting =
     state === "offline" ||
@@ -137,7 +140,7 @@ function RemoteConnection({
   const words = waiting ? remoteConnectionWords(state, name, "opening") : `Connecting to ${name}…`;
   return (
     <>
-      <SelectedMachine bridge={bridge} />
+      {selection && <MachineSwitch {...selection} />}
       {waiting || showDevices ? null : <WorkingIndicator />}
       <div className="meridian-boot-cover__card-line">
         <AnnouncedLine element="span" words={words} politeness="polite">
@@ -253,6 +256,7 @@ function NotAnsweringCard(props: {
   readonly recovery: ReactNode;
 }): React.JSX.Element {
   const retry = useDaemonStartAction(props.requestStart);
+  const { native } = usePlatformBridge();
   const failure =
     props.cannotStart === undefined ? undefined : describeCannotStart(props.cannotStart);
   const reason = failure?.title ?? NOT_ANSWERING_MESSAGE;
@@ -282,7 +286,7 @@ function NotAnsweringCard(props: {
       </AnnouncedLine>{" "}
       {restoreSessions ? props.recovery : null}
       {props.cannotStart?.reason === "turnedOffInLoginItems" ? (
-        <OpenLoginItems />
+        <OpenLoginItems native={native} />
       ) : !restoreSessions || props.updateFailed ? (
         <TryAgainButton
           word="Retry"

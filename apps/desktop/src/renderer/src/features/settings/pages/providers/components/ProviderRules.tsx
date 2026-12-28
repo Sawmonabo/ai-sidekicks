@@ -212,6 +212,7 @@ function Notices({
   readonly shown?: Rules["ignored"];
 }): ReactNode {
   const clock = useClock();
+  const { openInEditor } = usePlatformBridge().native;
   if (reply === undefined) {
     return (
       <LoadingNotice clock={clock} placement="inline" title={`Reading ${section.name} settings…`} />
@@ -233,7 +234,7 @@ function Notices({
           : `${section.name} · ${placedPath(row.file, row.place)}`}
         {" · "}
         {providerSentences(row.message)}
-        {ref !== undefined && <OpenSettingsFile file={ref} />}
+        {ref !== undefined && <OpenSettingsFile openInEditor={openInEditor} file={ref} />}
       </div>
     );
   });

@@ -4,14 +4,20 @@ import type {
 } from "@ai-sidekicks/contracts/provider/account/methods";
 import { useMemo, useState } from "react";
 
+import type { UsageResetControls } from "#renderer/components/UsageResets/UsageResets.js";
 import { useDaemonRead } from "../../daemon/hooks/useDaemonRead.js";
 import { callDaemon } from "../../daemon/reply.js";
+import { useClock } from "../../platform/hooks/useClock.js";
 import { useClockLocale } from "../../platform/hooks/useClockLocale.js";
 import { usePlatformBridge } from "../../platform/hooks/usePlatformBridge.js";
 
 /** Keep the ordinary account feed count-only. Fetch exact credit IDs only while the list is open. */
-export function useUsageResets({ accountId, credentialGeneration }: ProviderUsageAccount) {
+export function useUsageResets({
+  accountId,
+  credentialGeneration,
+}: ProviderUsageAccount): UsageResetControls {
   const bridge = usePlatformBridge();
+  const clock = useClock();
   const locale = useClockLocale();
   const [open, setOpen] = useState(false);
   const read = useMemo(
@@ -30,6 +36,7 @@ export function useUsageResets({ accountId, credentialGeneration }: ProviderUsag
   const { reply, retry, refresh } = useDaemonRead(read);
   return {
     account: { accountId, credentialGeneration },
+    clock,
     locale,
     open,
     setOpen,

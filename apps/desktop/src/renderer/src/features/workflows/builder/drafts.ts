@@ -167,9 +167,9 @@ export class WorkflowDraftWriter {
 }
 
 /** An interrupted operation cannot submit its next write on a replacement connection. */
-export function interruptedWrite() {
+export function interruptedWrite(): Extract<DaemonReply<never>, { status: "refused" }> {
   return {
     status: "refused",
     refusal: refuse("workflows", CONNECTION_UNAVAILABLE_CODE, NOT_ANSWERING_MESSAGE),
-  } as const;
+  };
 }

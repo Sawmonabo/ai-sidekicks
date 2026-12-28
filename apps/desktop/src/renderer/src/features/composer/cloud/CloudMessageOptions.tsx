@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from "react";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import {
   type CloudEnvironment,
   CLOUD_ENVIRONMENT_LABEL_MAX_LEN,
@@ -89,7 +90,7 @@ function EnvironmentOptions({
       bridge,
       "cloud.environment.list",
       {
-        sessionId: heldIdAsWireId(sessionStore.sessionId),
+        sessionId: heldIdAsWireId<SessionId>(sessionStore.sessionId),
         target: options.target,
       },
       { signal: controller.signal },

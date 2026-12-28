@@ -6,7 +6,7 @@
 
 import { useRef, useState } from "react";
 
-import type { CardAccess } from "#renderer/components/AnsweredOn/reading.js";
+import type { CardAccess } from "#renderer/services/daemon/answers/reading.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type {

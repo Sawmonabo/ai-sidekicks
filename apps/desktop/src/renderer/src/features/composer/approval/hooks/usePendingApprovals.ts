@@ -10,7 +10,7 @@ import type { Clock } from "#renderer/lib/clock.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { cardRead, type CardBatch } from "#renderer/components/AnsweredOn/reading.js";
+import { cardRead, type CardBatch } from "#renderer/services/daemon/answers/reading.js";
 import type { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import {
   NO_TRIGGERING_EVENT_KINDS,

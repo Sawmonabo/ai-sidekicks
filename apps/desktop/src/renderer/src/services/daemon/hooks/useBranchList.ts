@@ -3,9 +3,10 @@ import type { RepoMountId } from "@ai-sidekicks/contracts/repo/mount";
 import type { ProjectBranchListResponse } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { RestoredReview } from "#renderer/store/window/store.js";
 import type { ReviewChange } from "../session/hooks/useBranchContext.js";
-import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
+import { useDaemonRead } from "./useDaemonRead.js";
 import type { PlatformBridge } from "../../platform/bridge.js";
-import { callDaemon, type DaemonReply } from "../reply.js";
+import { useClockLocale } from "../../platform/hooks/useClockLocale.js";
+import { callDaemon } from "../reply.js";
 
 /** Both base pickers use the project's order and the same retry without losing the selected base. */
 export function useBranchList(
@@ -16,30 +17,33 @@ export function useBranchList(
 ): {
   readonly refresh: () => void;
   readonly listing: ProjectBranchListResponse | undefined;
+  readonly locale: string;
+  readonly failed: boolean;
   readonly retry: (() => void) | undefined;
 } {
   const [revision, setRevision] = useState(0);
+  const locale = useClockLocale();
   const refresh = (): void => setRevision((current) => current + 1);
   const current = useMemo(() => ({ revision, change }), [revision, change]);
-  type Reply = DaemonReply<ProjectBranchListResponse>;
-  const { value } = useSubjectRead<Reply, Reply | undefined>(
-    bridge,
-    repoMountId,
-    (_key, signal) => {
-      if (repoMountId === undefined) return;
-      const saved =
-        revision === 0
-          ? takeBranches?.(bridge.transportReconnect.connection, repoMountId)
-          : undefined;
-      if (saved) return Promise.resolve({ status: "served" as const, value: saved });
-      return callDaemon(bridge, "project.branch.list", { repoMountId }, { signal });
-    },
-    { unsettled: () => undefined, settled: (reply) => reply },
+  const { reply, retry } = useDaemonRead<ProjectBranchListResponse>(
+    repoMountId === undefined
+      ? undefined
+      : (signal) => {
+          const saved =
+            revision === 0
+              ? takeBranches?.(bridge.transportReconnect.connection, repoMountId)
+              : undefined;
+          if (saved) return Promise.resolve({ status: "served" as const, value: saved });
+          return callDaemon(bridge, "project.branch.list", { repoMountId }, { signal });
+        },
     current,
+    repoMountId === undefined ? undefined : { subject: bridge, key: repoMountId },
   );
   return {
     refresh,
-    listing: value?.status === "served" ? value.value : undefined,
-    retry: value?.status === "refused" ? refresh : undefined,
+    locale,
+    listing: reply?.status === "served" ? reply.value : undefined,
+    failed: reply?.status === "refused",
+    retry,
   };
 }

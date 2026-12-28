@@ -13,7 +13,6 @@ import {
 import type { Clock } from "#renderer/lib/clock.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import type { MainProcessState } from "#shared/daemon/status-topic.js";
 import {
   UNREPORTED_DAEMON_NOTICE,
   describeCannotStart,
@@ -59,7 +58,7 @@ export function RuntimePage(props: RuntimePageProps): ReactNode {
       {available.stop && available.restart && (
         <section className="meridian-settings-page__block">
           <dl className="meridian-settings-page__facts">
-            {renderSupervisorFacts(props.context.mainProcessState, clock)}
+            {renderSupervisorFacts(props.context, clock)}
           </dl>
         </section>
       )}
@@ -101,7 +100,10 @@ function ConnectedRuntime({ context }: { readonly context: SettingsPageContext }
  * The attempt count appears only on the two arms that have one, which is why the connection
  * is a union.
  */
-function renderSupervisorFacts(state: MainProcessState, clock: Clock): ReactNode {
+function renderSupervisorFacts(
+  { mainProcessState: state, bridge }: SettingsPageContext,
+  clock: Clock,
+): ReactNode {
   const { connection, whileSignedOut } = state;
   const failure =
     state.cannotStart === undefined ? undefined : describeCannotStart(state.cannotStart);
@@ -116,7 +118,7 @@ function renderSupervisorFacts(state: MainProcessState, clock: Clock): ReactNode
               {state.cannotStart?.reason === "turnedOffInLoginItems" ? (
                 <>
                   {" "}
-                  <OpenLoginItems />
+                  <OpenLoginItems native={bridge.native} />
                 </>
               ) : null}
             </div>
@@ -145,7 +147,8 @@ function renderSupervisorFacts(state: MainProcessState, clock: Clock): ReactNode
           <SettingsFact term="While logged out">
             The background service no longer runs while you are logged out, because it is turned off
             in Login Items &amp; Extensions. Turn it on in System Settings › General › Login Items
-            &amp; Extensions, under App Background Activity. <OpenLoginItems />
+            &amp; Extensions, under App Background Activity.{" "}
+            <OpenLoginItems native={bridge.native} />
           </SettingsFact>
           <SettingsFact term={DAEMON_SECRETS_PLAIN}>
             Run sidekicks daemon uninstall to move them to the keychain.

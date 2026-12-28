@@ -9,7 +9,7 @@ import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import type { BellReading } from "#renderer/store/attention/bell.js";
 import { useId, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 
-import { MachineFolderDialog } from "#renderer/components/MachineFolderPicker/MachineFolderDialog.js";
+import { MachineFolderDialog } from "./MachineFolderDialog.js";
 import { WindowToasts } from "./WindowToasts.js";
 import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import { isScreenBehindList, visibleSessionsTrackList } from "#renderer/store/window/store.js";

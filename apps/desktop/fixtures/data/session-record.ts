@@ -5,11 +5,7 @@
 // standing event has landed; the fixture daemon reads the newest position and the standing events
 // from the delivered log.
 
-import type {
-  SessionReadResponse,
-  SessionShape,
-  SessionState,
-} from "@ai-sidekicks/contracts/session/methods";
+import type { SessionShape, SessionState } from "@ai-sidekicks/contracts/session/methods";
 import { encodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
 import {
   START_OF_LOG_POSITION,
@@ -17,12 +13,13 @@ import {
   type SessionId,
 } from "@ai-sidekicks/contracts/session/id";
 
-import type { ScenarioReply } from "#renderer/services/daemon/scenario/reply.fixture.js";
-import type { ScenarioBeat } from "../scenario.js";
-import { findBeatCursor } from "./script-entries.js";
+import type { ScenarioResolvingReply } from "#renderer/services/daemon/scenario/reply.fixture.js";
+import type { ScenarioBeat, ScenarioScript } from "../scenario.js";
+import { PROVIDER_LIST_REPLY } from "./provider-list.js";
+import { findBeatCursor, newestBeatInstant } from "./script-entries.js";
 
 /** What one scenario's session record says beyond its log. */
-export interface SessionRecordInput {
+interface SessionRecordInput {
   readonly sessionId: string;
   readonly state: SessionState;
   readonly shape: SessionShape;
@@ -32,8 +29,27 @@ export interface SessionRecordInput {
   readonly beats: readonly ScenarioBeat[];
 }
 
+/** Append each group of replies after the provider list and active project session. */
+export function composeProjectScript(
+  input: Pick<SessionRecordInput, "sessionId" | "createdAt" | "beats">,
+  ...groups: readonly ScenarioScript["replies"][]
+): ScenarioScript {
+  const replies: ScenarioScript["replies"] = [
+    PROVIDER_LIST_REPLY,
+    sessionReadReply({
+      ...input,
+      state: "active",
+      shape: "project",
+      updatedAt: newestBeatInstant(input.beats),
+    }),
+  ];
+  return { beats: input.beats, replies: replies.concat(...groups) };
+}
+
 /** The `session.read` reply for one scenario's session. */
-export function sessionReadReply(input: SessionRecordInput): ScenarioReply {
+export function sessionReadReply(
+  input: SessionRecordInput,
+): ScenarioResolvingReply<"session.read"> {
   return {
     call: "session.read",
     result: {
@@ -63,6 +79,6 @@ export function sessionReadReply(input: SessionRecordInput): ScenarioReply {
       },
       liveRuns: [],
       standingEvents: [],
-    } satisfies SessionReadResponse,
+    },
   };
 }

@@ -9,7 +9,7 @@ import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js"
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { CONVERSATION_FLOOR_REM, REVIEW_PANE_WIDTH_REM } from "#renderer/styles/palette.js";
-import { readPick } from "../preview.js";
+import { readPick, type Preview } from "../preview.js";
 import type { PendingCopy } from "../staging.js";
 
 /** Read a file beside the first message without creating a workspace or a session. */
@@ -24,7 +24,7 @@ export function PickedFilePane({
   readonly file: PendingCopy;
   readonly close: () => void;
   readonly restoreFocus: () => void;
-  readonly first: { readonly bytes: Uint8Array; readonly sizeBytes: number };
+  readonly first: Preview;
 }): React.JSX.Element {
   const clock = useClock();
   const [page, setPage] = useState(0);

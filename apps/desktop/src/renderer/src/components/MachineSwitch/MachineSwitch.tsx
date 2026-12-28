@@ -1,34 +1,11 @@
 import { formatWireString } from "#renderer/lib/wire/figures.js";
 import { useSyncExternalStore } from "react";
-import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { DeviceListSnapshot } from "@ai-sidekicks/contracts/device";
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import "./MachineSwitch.css";
 
-/** The same selector stays available at the list head and while waiting for a machine. */
-export function SelectedMachine({
-  bridge,
-}: {
-  readonly bridge: PlatformBridge;
-}): React.JSX.Element | null {
-  const directory = bridge.web?.account ?? bridge.desktop?.directory;
-  const machines = bridge.machines;
-  if (!directory || !machines) return null;
-  return (
-    <MachineSwitch
-      directory={directory}
-      machineId={bridge.remote?.machineId}
-      select={machines.select}
-    />
-  );
-}
-
-/** The verified account directory supplies names and reachability. A choice never names a session. */
-export function MachineSwitch({
-  directory,
-  machineId,
-  select,
-}: {
+/** The signed directory and the window's own selection. */
+export interface MachineSwitchProps {
   readonly directory: {
     subscribe(listener: () => void): () => void;
     snapshot(): {
@@ -38,7 +15,14 @@ export function MachineSwitch({
   };
   readonly machineId: MachineId | undefined;
   readonly select: (id: MachineId) => void;
-}): React.JSX.Element | null {
+}
+
+/** The verified account directory supplies names and reachability. A choice never names a session. */
+export function MachineSwitch({
+  directory,
+  machineId,
+  select,
+}: MachineSwitchProps): React.JSX.Element | null {
   const { machines, localId: local } = useSyncExternalStore(
     directory.subscribe,
     directory.snapshot,

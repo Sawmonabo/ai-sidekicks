@@ -1,5 +1,5 @@
-import { createContext } from "react";
-import { answerLost, type DaemonReply } from "#renderer/services/daemon/reply.js";
+import { createContext, type Context } from "react";
+import { answerLost, type DaemonReply } from "../reply.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 
 /** A press only identifies this window when its device agrees with the committed answer. */
@@ -31,6 +31,14 @@ export class AnswerPress {
   }
 }
 
-/** The workflow page uses its own frame. Composer callers supply their tracked card directly. */
-export const AnswerFrame = createContext<WindowStore | undefined>(undefined);
-export const AnsweringCard = createContext<(() => AnswerPress | undefined) | undefined>(undefined);
+type CurrentPress = () => AnswerPress | undefined;
+
+/** The workflow page uses its own frame to identify answers. */
+export const AnswerFrame: Context<WindowStore | undefined> = createContext<WindowStore | undefined>(
+  undefined,
+);
+
+/** Embedded workflow questions share the surrounding composer's tracked card. */
+export const AnsweringCard: Context<CurrentPress | undefined> = createContext<
+  CurrentPress | undefined
+>(undefined);

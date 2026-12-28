@@ -187,7 +187,7 @@ export function freeNodeName(name: string, used: ReadonlySet<string>): string {
 export function graphInput(
   document: WorkflowDraftDocument,
   kinds: readonly WorkflowNodeKindSpec[],
-  handles = new WorkflowHandles(),
+  handles: WorkflowHandles = new WorkflowHandles(),
 ): WorkflowGraphCheckInput {
   const { trigger, nodes, edges } = document;
   const nodeHandles: WorkflowGraphCheckInput["nodeHandles"] = Object.fromEntries(

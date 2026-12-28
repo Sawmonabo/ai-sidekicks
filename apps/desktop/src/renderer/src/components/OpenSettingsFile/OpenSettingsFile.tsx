@@ -2,18 +2,18 @@ import { useState } from "react";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
-import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import type { FilePathRef } from "#shared/preload-api.js";
+import type { FilePathRef, PreloadApi } from "#shared/preload-api.js";
 
 /** Open the provider's ignored file using the editor token issued with its notice. */
 export function OpenSettingsFile({
+  openInEditor,
   file,
   line,
 }: {
+  readonly openInEditor: PreloadApi["native"]["openInEditor"] | undefined;
   readonly file: FilePathRef;
   readonly line?: number | undefined;
 }): React.JSX.Element | null {
-  const { openInEditor } = usePlatformBridge().native;
   const [isOpening, setIsOpening] = useState(false);
   const [failure, setFailure] = useState<string>();
   if (!openInEditor) return null;

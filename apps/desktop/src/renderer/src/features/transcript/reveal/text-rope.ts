@@ -68,7 +68,7 @@ export class RevealTextRope implements PublishedText {
   readonly #retractions: Retraction[] = [];
 
   /** Only the visible ranges survive a handoff from a live lane to the stored reply. */
-  public readonly arrivals = new WordArrivals();
+  public readonly arrivals: WordArrivals = new WordArrivals();
 
   #revealedLength = 0;
   #revision = 0;

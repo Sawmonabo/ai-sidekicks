@@ -39,7 +39,7 @@ import { formatCount } from "#renderer/lib/wire/figures.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { MissingTargetLine } from "#renderer/components/MissingTargetLine/MissingTargetLine.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
-import { AnswerFrame } from "#renderer/components/AnsweredOn/press.js";
+import { AnswerFrame } from "#renderer/services/daemon/answers/press.js";
 import { RunsStrip } from "./components/RunsStrip.js";
 import { GoneSessionStepBackContext } from "./gone-session-step-back.js";
 import { useGoneSessionStepBack } from "./hooks/useGoneSessionStepBack.js";

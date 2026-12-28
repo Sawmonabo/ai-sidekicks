@@ -136,7 +136,8 @@ export const startedAtMs: number = Date.UTC(2026, 0, 1, 11, 5);
 
 const STARTED_AT_ISO: string = new Date(startedAtMs).toISOString();
 
-export const PROJECT = {
+/** The active project whose checkout supplies this session's review. */
+export const PROJECT: ProjectListEntry & { readonly repoMountId: RepoMountId } = {
   ...attachedProject(
     "019b793b-7b60-7061-8510-ada11a5a2401",
     "sidekicks",
@@ -148,7 +149,7 @@ export const PROJECT = {
   sessionCount: 1,
   runningSessionId: SESSION_ID,
   sessionTally: { running: 1, waiting: 0, done: 0 },
-} satisfies ProjectListEntry;
+};
 const BRANCH = "feat/session-store";
 
 /** The session as it appears alone or alongside the other projects. */

@@ -86,8 +86,8 @@ export function sessionsOf(scenario: Scenario): readonly Scenario[] {
   return [scenario, ...(scenario.history ?? [])];
 }
 
-// A scenario's beats and the replies it answers with, some of which read the beats.
-type ScenarioScript = Pick<Scenario, "beats" | "replies">;
+/** A scenario's beats and the replies it answers with, some of which read the beats. */
+export type ScenarioScript = Pick<Scenario, "beats" | "replies">;
 
 /**
  * A scenario whose script is composed the first time its beats or replies are read, and kept, so

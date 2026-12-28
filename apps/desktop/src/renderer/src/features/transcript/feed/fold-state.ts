@@ -18,7 +18,7 @@ export class TranscriptFoldState {
   readonly #openedSummaryRowIds = new Set<string>();
 
   /** A card's own disclosures survive a row scrolling away, alongside the call's fold. */
-  public readonly cardFolds = new HeldValues();
+  public readonly cardFolds: HeldValues = new HeldValues();
 
   /** Fold an open run group, or open a folded one: what a press on its header does. */
   public toggleRunGroup(runGroupKey: string): void {

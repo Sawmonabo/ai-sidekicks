@@ -21,7 +21,7 @@ export class LatestPick {
   }
 
   /** Covering a prepared image gives the same chip a new staging ID. */
-  public prepared(id: string, replacement = id): void {
+  public prepared(id: string, replacement: string = id): void {
     if (this.#prepared.delete(id)) this.#prepared.set(replacement, true);
   }
 
@@ -33,7 +33,7 @@ export class LatestPick {
   public settled(
     id: string,
     parts: readonly ({ artifactId: ArtifactId } | PickedFile)[],
-    offered = parts.length,
+    offered: number = parts.length,
   ): void {
     if (!this.#prepared.delete(id)) return;
     for (const part of parts) {

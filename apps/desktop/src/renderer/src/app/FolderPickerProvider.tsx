@@ -1,3 +1,9 @@
+import type { MachineFolderListRequest } from "@ai-sidekicks/contracts/repo/folders";
+import { MachineFolderView } from "#renderer/components/MachineFolderPicker/context.js";
+import { MachineFolderPicker } from "#renderer/components/MachineFolderPicker/MachineFolderPicker.js";
+import { useMachineFolders } from "#renderer/services/daemon/hooks/useMachineFolders.js";
+import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
+import { useMachineName } from "#renderer/services/platform/hooks/useMachineName.js";
 import { useState, useRef, useCallback } from "react";
 
 import {
@@ -53,5 +59,42 @@ export function FolderPickerProvider({
       });
     },
   };
-  return <FolderPickerContext value={chooser}>{children}</FolderPickerContext>;
+  const picker = request ? (
+    <FolderBrowser key={request.owner} bridge={bridge} request={request} />
+  ) : null;
+  return (
+    <FolderPickerContext value={chooser}>
+      <MachineFolderView value={picker}>{children}</MachineFolderView>
+    </FolderPickerContext>
+  );
+}
+
+function FolderBrowser({
+  bridge,
+  request,
+}: {
+  readonly bridge: PlatformBridge;
+  readonly request: FolderRequest;
+}): React.JSX.Element {
+  const [location, setLocation] = useState<MachineFolderListRequest>({});
+  const [hidden, setHidden] = useState(false);
+  const [filter, setFilter] = useState("");
+  const listing = useMachineFolders(bridge, location, hidden, filter);
+  const name = useMachineName(bridge);
+  const clock = useBridgeClock();
+  return (
+    <MachineFolderPicker
+      {...listing}
+      name={name}
+      clock={clock}
+      finish={request.finish}
+      placed={request.purpose === "attach" || request.purpose === "preference"}
+      location={location}
+      setLocation={setLocation}
+      hidden={hidden}
+      setHidden={setHidden}
+      filter={filter}
+      setFilter={setFilter}
+    />
+  );
 }

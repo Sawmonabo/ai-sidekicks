@@ -1,8 +1,7 @@
-import { useState, useSyncExternalStore } from "react";
-import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
+import { Fragment, useContext, useState, useSyncExternalStore } from "react";
+import { BlockCopyRendererContext } from "../Markdown/block-copy-offer.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { TextBox } from "../TextBox/TextBox.js";
-import { CopyButton } from "../CopyButton/CopyButton.js";
 
 /** A local buffer that can outlive its editor. Discard only the version shown. */
 export interface UnsentEdit {
@@ -50,6 +49,7 @@ function LocalCopy({
 }: {
   readonly words: readonly (string | UnsentEdit)[];
 }): React.JSX.Element {
+  const renderCopy = useContext(BlockCopyRendererContext);
   const [position, choose] = useState(0);
   const index = Math.min(position, words.length - 1);
   const selected = words[index] ?? "";
@@ -92,7 +92,9 @@ function LocalCopy({
         value={text}
         aria-label="Unsent text"
       />
-      <CopyText key={JSON.stringify([index, edit?.label])} text={text} />
+      <Fragment key={JSON.stringify([index, edit?.label])}>
+        {renderCopy?.({ label: "Copy text", content: () => ({ text }) })}
+      </Fragment>
       {edit?.discard && (
         <button type="button" className="meridian-clickable-word" onClick={edit.discard}>
           Discard draft
@@ -100,9 +102,4 @@ function LocalCopy({
       )}
     </>
   );
-}
-
-function CopyText({ text }: { readonly text: string }): React.JSX.Element {
-  const copy = useClipboardCopy({ text });
-  return <CopyButton label="Copy text" look="action" clipboardCopy={copy} />;
 }

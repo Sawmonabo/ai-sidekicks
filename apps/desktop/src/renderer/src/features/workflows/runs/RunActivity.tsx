@@ -1,10 +1,10 @@
 import "./RunActivity.css";
 import "./questions.css";
-import { AnswerAccess } from "#renderer/components/AnsweredOn/reading.js";
+import { AnswerAccess } from "#renderer/services/daemon/answers/reading.js";
 import { ChainQuestion } from "./page/components/ChainQuestion.js";
 import { StepForm } from "./page/step/components/StepForm.js";
 
-import { AnswerFrame } from "#renderer/components/AnsweredOn/press.js";
+import { AnswerFrame } from "#renderer/services/daemon/answers/press.js";
 import { useContext, useMemo } from "react";
 import type { WorkflowRunListResponse } from "@ai-sidekicks/contracts/workflow/run/list";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";

@@ -14,7 +14,7 @@ import type {
 import type { ScenarioOpeningNotice } from "#renderer/services/daemon/scenario/reply.fixture.js";
 
 /** The local checkout in the project list. */
-export const ATLAS_PROJECT = attachedProject(
+export const ATLAS_PROJECT: ProjectListEntry = attachedProject(
   "019b79ee-0280-7c01-8510-ada11a5a2401",
   "atlas",
   "/work/atlas",

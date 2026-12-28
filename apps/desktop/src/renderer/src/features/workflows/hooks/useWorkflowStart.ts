@@ -8,7 +8,7 @@ import type {
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 import { useRunStarts } from "./useRunStarts.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import type { RunIntent } from "../start/requests.js";
+import type { RunIntent, StartResult } from "../start/requests.js";
 import { WorkflowServiceReadyContext } from "../service-ready.js";
 import { HeldStartContext } from "../start/held.js";
 import { useWorkflowCall, type WorkflowCall } from "./useWorkflowCall.js";
@@ -20,10 +20,7 @@ export type PartialExecution = Pick<
 >;
 
 /** One request and form shared by the toolbar and the selected node. */
-export interface WorkflowStart extends WorkflowCall<
-  StartRequest,
-  { workflowRunId: WorkflowRunId }
-> {
+export interface WorkflowStart extends WorkflowCall<StartRequest, StartResult> {
   readonly panel: "manual" | PartialExecution | undefined;
   readonly setPanel: (panel: "manual" | PartialExecution | undefined) => void;
 }
@@ -32,7 +29,7 @@ export interface WorkflowStart extends WorkflowCall<
 export function useWorkflowStart(
   bridge: PlatformBridge,
   onStarted: (id: WorkflowRunId) => void,
-  openExisting = onStarted,
+  openExisting: typeof onStarted = onStarted,
 ): WorkflowStart {
   const [panel, show] = useState<"manual" | PartialExecution>();
   const { call, discard } = useWorkflowStartCall<StartRequest>(
@@ -72,13 +69,16 @@ export function useWorkflowStartCall<Request>(
   bridge: PlatformBridge,
   prepare: (request: Request) => { name: string; intent: RunIntent },
   onStarted: (id: WorkflowRunId) => void,
-  openExisting = onStarted,
+  openExisting: typeof onStarted = onStarted,
   closeForm?: () => void,
-) {
+): {
+  readonly call: WorkflowCall<Request, StartResult>;
+  readonly discard: () => void;
+} {
   const starts = useRunStarts(bridge);
   const ready = useContext(WorkflowServiceReadyContext);
   const followHeldStart = useContext(HeldStartContext);
-  const call = useWorkflowCall<Request, { workflowRunId: WorkflowRunId }>(
+  const call = useWorkflowCall<Request, StartResult>(
     (request) => {
       const { name, intent } = prepare(request);
       const reply = starts.send(intent, followHeldStart === undefined ? undefined : name);

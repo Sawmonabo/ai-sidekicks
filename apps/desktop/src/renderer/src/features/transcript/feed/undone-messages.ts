@@ -1,4 +1,4 @@
-import { foldAdjacentReads } from "../runs/read-stretches.js";
+import { foldAdjacentReads } from "./read-fold.js";
 import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";

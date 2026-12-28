@@ -7,7 +7,11 @@ import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { answerLost, callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { readConflictingWorkflowRun } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import type { DaemonParams, RegisteredDaemonMethod } from "#shared/daemon/method-bindings.js";
+import type {
+  DaemonParams,
+  DaemonResult,
+  RegisteredDaemonMethod,
+} from "#shared/daemon/method-bindings.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 
 /** The submitted command and the local source to which another press must still refer. */
@@ -19,6 +23,9 @@ export type RunIntent =
         readonly version: WorkflowVersionId;
       })
   | (Start<"workflow.run.rerun"> & { readonly version: WorkflowVersionId });
+
+/** Every start command identifies the run to open, even when their other results differ. */
+export type StartResult = Pick<DaemonResult<RunIntent["method"]>, "workflowRunId">;
 
 /** A held start leaves the control that sent it. Runs keeps its refusal until dismissed or retried. */
 export interface HeldFailure {
@@ -118,4 +125,4 @@ type Start<Method extends RegisteredDaemonMethod> = {
   readonly params: Omit<DaemonParams<Method>, "clientIdempotencyKey">;
 };
 
-type StartReply = DaemonReply<{ workflowRunId: WorkflowRunId }>;
+type StartReply = DaemonReply<StartResult>;

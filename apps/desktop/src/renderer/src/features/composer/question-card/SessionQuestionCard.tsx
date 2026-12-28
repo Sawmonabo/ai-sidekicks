@@ -1,4 +1,4 @@
-import type { CardAccess } from "#renderer/components/AnsweredOn/reading.js";
+import type { CardAccess } from "#renderer/services/daemon/answers/reading.js";
 import type { QuestionAskedPayload } from "@ai-sidekicks/contracts/question";
 import { useQuestionAnswer, type ResolveQuestionCall } from "./hooks/useQuestionAnswer.js";
 import { QuestionCard } from "./QuestionCard.js";

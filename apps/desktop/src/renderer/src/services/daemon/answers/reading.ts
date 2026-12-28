@@ -1,5 +1,5 @@
-import { createContext } from "react";
-import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { createContext, type Context } from "react";
+import type { PlatformBridge } from "../../platform/bridge.js";
 import { PushDrivenRead, type PushDrivenReadOptions } from "#renderer/store/reads/push-driven.js";
 
 /** Every answer, including a shortcut or a deferred submit, checks the displayed reading. */
@@ -11,8 +11,11 @@ export interface CardAccess {
 }
 
 /** Embedded workflow controls belong to the question or approval that opened them. */
-export const AnswerAccess = createContext<CardAccess | undefined>(undefined);
+export const AnswerAccess: Context<CardAccess | undefined> = createContext<CardAccess | undefined>(
+  undefined,
+);
 
+/** The read and the connection on which it began. */
 export interface CardBatch<T> {
   readonly connection: symbol;
   readonly result: T;

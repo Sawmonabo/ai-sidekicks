@@ -80,7 +80,6 @@ import type {
   ScenarioRefusalEnvelope,
   ScenarioReply,
 } from "#renderer/services/daemon/scenario/reply.fixture.js";
-import { compareInstants, parseInstant } from "#renderer/lib/instant.js";
 import { minutesAgo } from "./clock.js";
 import { SAVED_WORKFLOWS } from "./definitions.js";
 import { WORKFLOW_RUN_RECORDS, isGoing, isParked, summaryOfRun } from "./run/records.js";
@@ -325,23 +324,19 @@ function definitionList(playback: WorkflowPlayback): WorkflowDefinitionListRespo
   const definitions = SAVED_WORKFLOWS.map(({ summary }) => {
     const history = runs
       .filter(({ read }) => read.definitionId === summary.id)
-      .map(({ read }) => read)
       .sort(
         (a, b) =>
-          compareInstants(parseInstant(a.startedAt), parseInstant(b.startedAt), "newest-first") ||
-          b.workflowRunId.localeCompare(a.workflowRunId),
-      );
+          startedAtMs(b) - startedAtMs(a) ||
+          b.read.workflowRunId.localeCompare(a.read.workflowRunId),
+      )
+      .map(({ read }) => read);
     const latest = history[0];
     // Stable sorting keeps the most recent start first when two runs finished together.
     const finished = history
-      .filter((run) => run.finishedAt !== undefined)
-      .sort((a, b) =>
-        compareInstants(
-          parseInstant(a.finishedAt ?? ""),
-          parseInstant(b.finishedAt ?? ""),
-          "newest-first",
-        ),
-      )[0];
+      .flatMap(({ finishedAt, status }) =>
+        finishedAt === undefined ? [] : [{ at: playback.readStamp(finishedAt), status }],
+      )
+      .sort((a, b) => b.at - a.at)[0];
     return {
       ...summary,
       runCount: history.length,

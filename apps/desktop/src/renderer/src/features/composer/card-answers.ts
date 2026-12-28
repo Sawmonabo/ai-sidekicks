@@ -1,4 +1,4 @@
-import { createContext } from "react";
+import { createContext, type Context } from "react";
 import {
   CARD_ANSWER_PAGE_SIZE,
   type AnswerCard,
@@ -13,7 +13,13 @@ import {
   type ProjectedSessionEvent,
 } from "#renderer/store/session/entities/vocabulary.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
-import { AnswerPress } from "#renderer/components/AnsweredOn/press.js";
+import { AnswerPress } from "#renderer/services/daemon/answers/press.js";
+
+/** The cards and answer receipts visible in one composer. */
+export interface ComposerAnswerState {
+  readonly screen: WindowAnswers;
+  readonly receipts: Receipts;
+}
 
 /** All windows of a session follow the same stream. Only a window showing the card earns a receipt. */
 export class SessionAnswers {
@@ -103,7 +109,7 @@ class WindowAnswers {
   readonly #changes = new Emitter<void>("card answers");
   #receipts: Receipts = {};
 
-  public snapshot = () => this.#receipts;
+  public snapshot = (): Receipts => this.#receipts;
   public subscribe = (listener: () => void): (() => void) => this.#changes.subscribe(listener);
 
   public constructor(frame: WindowStore) {
@@ -175,8 +181,9 @@ class WindowAnswers {
   }
 }
 
-export const ComposerAnswers = createContext<
-  { readonly screen: WindowAnswers; readonly receipts: Receipts } | undefined
+/** The current window's answers, absent outside the session composer. */
+export const ComposerAnswers: Context<ComposerAnswerState | undefined> = createContext<
+  ComposerAnswerState | undefined
 >(undefined);
 
 type Receipts = Partial<Record<Site, Settlement & ApprovalPlace>>;

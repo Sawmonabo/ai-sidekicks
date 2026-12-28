@@ -45,13 +45,14 @@ export function CostSection({
 }): React.JSX.Element {
   const clock = useClock();
   const bridge = usePlatformBridge();
-  const feed = sessionContextFeed(bridge, session, heldIdAsWireId<SessionId>(session.sessionId));
+  const sessionId = heldIdAsWireId<SessionId>(session.sessionId);
+  const feed = sessionContextFeed(bridge, session, sessionId);
   const unreadable = useSharedFeedState(feed, undefined, (current) => current?.unreadableUsageFile);
   const { read, state } = useWindowTriggeredRead(
     bridge.transportReconnect,
     session,
     structuralKey([
-      session.sessionId,
+      sessionId,
       ...(registry?.accounts.flatMap(({ accountId, billingMode }) => [accountId, billingMode]) ??
         []),
     ]),
@@ -62,12 +63,7 @@ export function CostSection({
         shouldRetryFailedReads: true,
         read: async (signal) =>
           unwrapDaemonReply(
-            await callDaemon(
-              bridge,
-              "session.costReceipt.read",
-              { sessionId: heldIdAsWireId(session.sessionId) },
-              { signal },
-            ),
+            await callDaemon(bridge, "session.costReceipt.read", { sessionId }, { signal }),
           ),
         subscribe: (refresh) => {
           const release = subscribeToSessionEventKinds(

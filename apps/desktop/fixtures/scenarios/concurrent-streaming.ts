@@ -42,9 +42,13 @@ import {
   streamLastReply,
   type ScriptEntry,
   createRunEntryBuilders,
-  newestBeatInstant,
 } from "../data/script-entries.js";
-import { defineScenario, type Scenario, type ScenarioBeat } from "../scenario.js";
+import {
+  defineScenario,
+  type Scenario,
+  type ScenarioBeat,
+  type ScenarioScript,
+} from "../scenario.js";
 import {
   BODY_BLOCKS,
   CODE_BLOCKS,
@@ -66,8 +70,7 @@ import { SETTINGS_REPLIES } from "../data/settings/replies.js";
 import { PROJECT_LIST_OPENING_NOTICES } from "../data/project-list.js";
 import { WORKFLOW_OPENING_NOTICES, WORKFLOW_REPLIES } from "../data/workflow/replies.js";
 import { WORKFLOW_FIXTURE_NOW_MS } from "../data/workflow/clock.js";
-import { sessionReadReply } from "../data/session-record.js";
-import { PROVIDER_LIST_REPLY } from "../data/provider-list.js";
+import { composeProjectScript } from "../data/session-record.js";
 
 // The cast and its clock: every identifier in one place. Ids are UUID v7 values whose leading
 // bytes are the scenario's start instant.
@@ -617,24 +620,13 @@ export const CONCURRENT_STREAMING_SCENARIO: Scenario = defineScenario(
 );
 
 /** The same log and replies, optionally playing the last message a word at a time. */
-export function concurrentScript(pace: "original" | "words"): Pick<Scenario, "beats" | "replies"> {
+export function concurrentScript(pace: "original" | "words"): ScenarioScript {
   const beats = composeConcurrentStreamingBeats(
     pace === "words" ? streamLastReply : composeScriptBeats,
   );
-  return {
-    beats,
-    replies: [
-      PROVIDER_LIST_REPLY,
-      sessionReadReply({
-        sessionId: SESSION_ID,
-        state: "active",
-        shape: "project",
-        createdAt: STARTED_AT_ISO,
-        updatedAt: newestBeatInstant(beats),
-        beats,
-      }),
-      ...SETTINGS_REPLIES,
-      ...WORKFLOW_REPLIES,
-    ],
-  };
+  return composeProjectScript(
+    { sessionId: SESSION_ID, createdAt: STARTED_AT_ISO, beats },
+    SETTINGS_REPLIES,
+    WORKFLOW_REPLIES,
+  );
 }

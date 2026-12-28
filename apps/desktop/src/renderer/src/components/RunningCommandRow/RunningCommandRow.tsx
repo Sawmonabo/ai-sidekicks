@@ -5,7 +5,6 @@ import { Glyph } from "../Glyph/Glyph.js";
 import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import type { CommandTail, LiveCommand } from "#renderer/lib/running-command.js";
 import { writeScrollOffset } from "#renderer/lib/scroll/chokepoint.js";
-import { LiveElapsed } from "./LiveElapsed.js";
 import "./RunningCommandRow.css";
 
 /** The working list links to the transcript. Both use the same controls and held output. */
@@ -70,6 +69,7 @@ export function RunningCommandRow(props: RunningCommandProps): React.JSX.Element
     <ListEntry
       row={row}
       onShow={props.onShow}
+      elapsed={props.elapsed}
       name={name}
       actions={actions}
       output={output}
@@ -79,7 +79,7 @@ export function RunningCommandRow(props: RunningCommandProps): React.JSX.Element
 }
 
 type RunningCommandProps = { readonly row: LiveCommand } & (
-  | { readonly onShow: () => void }
+  | { readonly onShow: () => void; readonly elapsed: React.ReactNode }
   | {
       readonly argument: string;
       readonly output: React.ReactNode;
@@ -94,6 +94,7 @@ type RunningCommandProps = { readonly row: LiveCommand } & (
 function ListEntry({
   row,
   onShow,
+  elapsed,
   name,
   actions,
   output,
@@ -101,6 +102,7 @@ function ListEntry({
 }: {
   readonly row: LiveCommand;
   readonly onShow: () => void;
+  readonly elapsed: React.ReactNode;
   readonly name: React.ReactNode;
   readonly actions: React.ReactNode;
   readonly output: React.ReactNode;
@@ -120,9 +122,7 @@ function ListEntry({
             <span className="meridian-running-command__name">{name}</span>
           )}
         </HoverLabel>
-        <span className="meridian-running-command__elapsed">
-          <LiveElapsed startedAt={command.startedAt} />
-        </span>
+        <span className="meridian-running-command__elapsed">{elapsed}</span>
         {actions}
         <button
           type="button"

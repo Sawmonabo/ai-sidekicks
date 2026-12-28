@@ -8,6 +8,7 @@ import { PicturePreview } from "#renderer/components/PicturePreview/PicturePrevi
 import { FileReaderDialog } from "#renderer/components/FileReaderDialog/FileReaderDialog.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { FileReadFailure } from "#renderer/components/Nothing/FileReadFailure.js";
+import { artifactSave } from "#renderer/services/artifacts/save.js";
 import { SaveArtifact } from "#renderer/components/SaveArtifact/SaveArtifact.js";
 import { PlanDocument } from "#renderer/components/PlanDocument/PlanDocument.js";
 import { usePlanDocument } from "#renderer/registries/screens/hooks/usePlanDocument.js";
@@ -165,10 +166,12 @@ function ReaderDialog({ request, session, bridge, close }: DialogProps): React.J
       )}
       {selected && !request.cover && (
         <SaveArtifact
-          bridge={bridge}
-          sessionId={request.sessionId}
-          selected={selected}
-          name={request.plan ? request.name + ".md" : request.name}
+          action={artifactSave(
+            bridge,
+            request.sessionId,
+            selected,
+            request.plan ? request.name + ".md" : request.name,
+          )}
         />
       )}
     </FileReaderDialog>

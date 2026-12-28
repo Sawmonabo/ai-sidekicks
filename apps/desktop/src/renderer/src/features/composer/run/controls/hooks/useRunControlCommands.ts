@@ -72,7 +72,7 @@ function buildRunControlCommand(
     when: WHEN_SESSION_ACTIVE,
     get isUnavailable() {
       const child =
-        readCommandSource()?.closest<HTMLElement>("[data-child-run-id]")?.dataset.childRunId;
+        readCommandSource()?.closest<HTMLElement>("[data-child-run-id]")?.dataset["childRunId"];
       return inputRef.current.admitChild ? child !== row.runId : child !== undefined;
     },
     keywords: [RUN_CONTROL_PRESENTATION[row.control].label],

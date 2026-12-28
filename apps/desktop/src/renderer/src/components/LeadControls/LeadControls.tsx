@@ -1,6 +1,7 @@
+import type { LeadControlsProps } from "./props.js";
 import { availableLevels, LEVEL_WORDS, PERMISSION_ORDER } from "./levels.js";
 import { usePersistent, type AlternativeMenu } from "./usePersistent.js";
-import { useLeadMenus, type LeadMenuBinding } from "./useLeadMenus.js";
+import { useLeadMenus } from "./useLeadMenus.js";
 import {
   LEAD_CONTROL_NAMES,
   useBindComposerControls,
@@ -12,22 +13,11 @@ import { Menu } from "@base-ui/react/menu";
 import { useContext, type ReactNode } from "react";
 
 import { AUTO_EFFORT } from "@ai-sidekicks/contracts/agent/definition";
-import type {
-  AgentBindingSwitchPending,
-  EffortToggleSelection,
-} from "@ai-sidekicks/contracts/agent/provider-binding";
-import type { LastLeadModel } from "@ai-sidekicks/contracts/machine/settings";
+import type { AgentBindingSwitchPending } from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { ProviderModel } from "@ai-sidekicks/contracts/provider/driver/capabilities";
-import type {
-  ProviderLeadReadResponse,
-  ProviderModelReport,
-} from "@ai-sidekicks/contracts/provider/driver/methods";
+import type { ProviderModelReport } from "@ai-sidekicks/contracts/provider/driver/methods";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
-import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
-import type {
-  PermissionLevel,
-  SessionMode,
-} from "@ai-sidekicks/contracts/session/controls/methods";
+import type { PermissionLevel } from "@ai-sidekicks/contracts/session/controls/methods";
 import type {
   ObservedProviderOption,
   ProviderOptionSetting,
@@ -41,7 +31,7 @@ import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import { Nothing } from "../Nothing/Nothing.js";
 import { OverlayMenuPopup } from "../OverlayPopups/OverlayMenuPopup.js";
 import { SpeedChip } from "../SpeedChip/SpeedChip.js";
-import { effortWord, type EffortHistory } from "#renderer/lib/provider-binding/effort.js";
+import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { useModelLabel } from "#renderer/hooks/useModelLabel.js";
 import { WAITING_CHANGE_LINE } from "#renderer/lib/approval-vocabulary.js";
 import { providerSentences, refusedActWords } from "#renderer/lib/code-words.js";
@@ -51,52 +41,12 @@ import {
   modelKeyOf,
   modelLabel,
   nativeModelId,
-  type DriverCatalogReading,
 } from "#renderer/lib/provider-binding/driver-catalog.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { GlyphName } from "#renderer/styles/glyphs.js";
 import { Switch } from "../Switch/Switch.js";
 
 import "./LeadControls.css";
-
-/** The lead read and its current session or draft actions. */
-export interface LeadControlsProps {
-  readonly pending?: AgentBindingSwitchPending | undefined;
-  readonly history: EffortHistory;
-  readonly onToggle:
-    | ((choice: EffortToggleSelection, level: string, target?: ModelTarget) => SelectionResult)
-    | undefined;
-  readonly onModel: (model: ModelTarget, isCurrent: boolean) => SelectionResult;
-  readonly onEffort: ((level: string) => SelectionResult) | undefined;
-  readonly onSpeed: ((speed: string) => void) | undefined;
-  readonly onClearSpeed?: (() => void) | undefined;
-  readonly onMode: (mode: SessionMode) => SelectionResult;
-  readonly onPermission: (level: PermissionLevel) => SelectionResult;
-  readonly outputSpeed: string | undefined;
-  readonly outputSpeedName?: string | undefined;
-  readonly options?: {
-    readonly observed: readonly ObservedProviderOption[];
-    readonly choose: (setting: ProviderOptionSetting) => SelectionResult;
-  };
-  readonly isDraft: boolean;
-  readonly isSessionModel?: boolean | undefined;
-  readonly modelMenu?: LeadMenuBinding;
-  readonly isLevelWaiting?: boolean | undefined;
-  readonly provider: ProviderId | undefined;
-  readonly model: ProviderModel | undefined;
-  readonly modelId: string | undefined;
-  readonly largerWindow: number | undefined;
-  readonly effort: string | null;
-  readonly permissionLevel: PermissionLevel | undefined;
-  readonly sessionMode: SessionMode | undefined;
-  readonly resolved: ProviderLeadReadResponse | undefined;
-  readonly catalog: DriverCatalogReading | undefined;
-  readonly sectionOf: (provider: ProviderId) => ProviderSection;
-  readonly hasFailed: boolean;
-  readonly disabled: boolean;
-  readonly retryCatalog: (() => void) | undefined;
-  readonly manageProviders: (provider?: ProviderId) => void;
-}
 
 /** A draft or session's model, effort, speed, mode and permissions as its reads arrive. */
 export function LeadControls(props: LeadControlsProps): React.JSX.Element {
@@ -382,9 +332,6 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
     </>
   );
 }
-
-type ModelTarget = Omit<LastLeadModel, "effort">;
-type SelectionResult = void | Promise<boolean>;
 
 function outputSpeedControl(
   props: LeadControlsProps,

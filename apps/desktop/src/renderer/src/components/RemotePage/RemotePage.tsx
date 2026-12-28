@@ -1,8 +1,6 @@
 import "./RemotePage.css";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Menu } from "@base-ui/react/menu";
-import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import { useExternalAddress } from "./hooks/useExternalAddress.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useDaemonStartAction } from "#renderer/hooks/useDaemonStartAction.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -17,17 +15,22 @@ export function RemotePage({
   machine,
   claimed,
   navigation,
+  menu,
+  showMenu,
+  openAddress,
   blocked,
 }: {
   readonly blocked?: boolean;
   readonly source: RemotePageSource;
   readonly machine: string;
   readonly claimed?: (event: KeyboardEvent) => boolean;
+  readonly menu: PageMenu | undefined;
+  readonly showMenu: (menu: PageMenu | undefined) => void;
+  readonly openAddress: (() => void) | undefined;
   readonly navigation?: {
     readonly back: (() => void) | undefined;
     readonly forward: (() => void) | undefined;
     readonly reload: () => void;
-    readonly address: string;
   };
 }): React.JSX.Element {
   const picture = useRef<HTMLCanvasElement>(null);
@@ -37,7 +40,6 @@ export function RemotePage({
   const [held, hold] = useState<HeldFile>();
   const [picker, choose] = useState<FilePress>();
   const [report, setReport] = useState<{ detail: string; retry: boolean }>();
-  const [menu, showMenu] = useState<PageMenu>();
   const [input, setInput] = useState<PageInput | null>();
   const [attempt, retry] = useState(0);
   const restart = useDaemonStartAction(source.restart);
@@ -88,8 +90,9 @@ export function RemotePage({
       owner.removeEventListener("visibilitychange", visible);
       handlers?.abort();
       close?.();
+      showMenu(undefined);
     };
-  }, [source, attempt, keys, name]);
+  }, [source, attempt, keys, name, showMenu]);
   const at = (): DOMRect => {
     const canvas = picture.current!;
     const bounds = canvas.getBoundingClientRect();
@@ -100,11 +103,6 @@ export function RemotePage({
   };
   const selection = menu?.selectionText;
   const link = menu?.linkUrl;
-  const openAddress = useExternalAddress(
-    usePlatformBridge(),
-    source,
-    menu ? (link ?? navigation?.address) : undefined,
-  );
   return (
     <div className="meridian-remote-page" inert={blocked}>
       <canvas

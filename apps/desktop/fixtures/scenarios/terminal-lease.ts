@@ -27,13 +27,11 @@ import {
   composeScenarioInstant,
   composeScriptBeats,
   createRunEntryBuilders,
-  newestBeatInstant,
   type ScriptEntry,
 } from "../data/script-entries.js";
 import { FIXTURE_DEVICE_ID } from "../data/this-device.js";
 import { defineScenario, type Scenario, type ScenarioShell } from "../scenario.js";
-import { sessionReadReply } from "../data/session-record.js";
-import { PROVIDER_LIST_REPLY } from "../data/provider-list.js";
+import { composeProjectScript } from "../data/session-record.js";
 
 // Who and what the scenario is about: the session, the owner, a second device and the agent's
 // run. The wire carries these ids as UUIDs.
@@ -317,19 +315,10 @@ export const TERMINAL_LEASE_SCENARIO: Scenario = defineScenario(
       startedAtMs: TERMINAL_SCENARIO_STARTED_AT_MILLISECONDS,
       entries: TERMINAL_LEASE_SCRIPT,
     });
-    return {
+    return composeProjectScript({
+      sessionId: TERMINAL_SCENARIO_SESSION_ID,
+      createdAt: TERMINAL_SCENARIO_STARTED_AT_ISO,
       beats,
-      replies: [
-        PROVIDER_LIST_REPLY,
-        sessionReadReply({
-          sessionId: TERMINAL_SCENARIO_SESSION_ID,
-          state: "active",
-          shape: "project",
-          createdAt: TERMINAL_SCENARIO_STARTED_AT_ISO,
-          updatedAt: newestBeatInstant(beats),
-          beats,
-        }),
-      ],
-    };
+    });
   },
 );

@@ -1,5 +1,5 @@
-import { MachineFolderPicker } from "#renderer/components/MachineFolderPicker/MachineFolderPicker.js";
-import { useLayoutEffect, useRef, useState } from "react";
+import { MachineFolderView } from "#renderer/components/MachineFolderPicker/context.js";
+import { useContext, useLayoutEffect, useRef, useState } from "react";
 
 import { AttachConfirm } from "#renderer/components/AttachConfirm/AttachConfirm.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
@@ -38,6 +38,7 @@ export function NewSessionChoices(
   const [isCloning, setCloning] = useState(false);
   const cloneButton = useRef<HTMLButtonElement>(null);
   const [refusal, setRefusal] = useState<ExtendedRefusal>();
+  const picker = useContext(MachineFolderView);
   const folder = useOpenFolder({
     bridge: props.bridge,
     onPicked: () => {
@@ -102,7 +103,7 @@ export function NewSessionChoices(
     buttons[movedRowIndex(direction, from, buttons.length, false)]?.focus();
   }
 
-  if (folder.request) return <MachineFolderPicker request={folder.request} />;
+  if (folder.request && picker) return picker;
   return (
     <div
       className="meridian-new-session__picker"

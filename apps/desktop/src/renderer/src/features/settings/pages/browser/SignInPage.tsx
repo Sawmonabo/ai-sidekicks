@@ -1,9 +1,11 @@
 import "./SignInPage.css";
 import { Dialog } from "@base-ui/react/dialog";
-import { useContext } from "react";
+import { useContext, useState } from "react";
 import type { PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
 import { OverlayDialogPopup } from "#renderer/components/OverlayPopups/OverlayDialogPopup.js";
 import { CoarsePointerContext } from "#renderer/components/OwnerWindow/context.js";
+import type { PageMenu } from "#renderer/components/RemotePage/source.js";
+import { useExternalAddress } from "#renderer/services/daemon/preview/hooks/useExternalAddress.js";
 import { RemotePage } from "#renderer/components/RemotePage/RemotePage.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useRemotePage } from "#renderer/services/daemon/preview/hooks/useRemotePage.js";
@@ -23,6 +25,8 @@ export function SignInPage({
 }): React.JSX.Element | null {
   const machine = useMachineName(bridge);
   const source = useRemotePage(bridge, pageId);
+  const [menu, showMenu] = useState<PageMenu>();
+  const openAddress = useExternalAddress(bridge, source, menu?.linkUrl);
   const coarse = useContext(CoarsePointerContext);
   if (!source) return null;
   return (
@@ -48,7 +52,13 @@ export function SignInPage({
           ) : null}
           <Dialog.Close className="meridian-action-button">Close</Dialog.Close>
         </div>
-        <RemotePage source={source} machine={machine} />
+        <RemotePage
+          source={source}
+          machine={machine}
+          menu={menu}
+          showMenu={showMenu}
+          openAddress={openAddress}
+        />
       </OverlayDialogPopup>
     </Dialog.Root>
   );

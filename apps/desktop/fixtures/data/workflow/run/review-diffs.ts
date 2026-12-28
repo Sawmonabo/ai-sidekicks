@@ -5,7 +5,7 @@
 
 import type { WorkflowRunSnapshotPoint } from "@ai-sidekicks/contracts/git/local";
 import type { WorkflowNodeId } from "@ai-sidekicks/contracts/workflow/definition/document";
-import type { ScenarioComparison } from "#fixtures/scenario.js";
+import type { Scenario, ScenarioComparison } from "#fixtures/scenario.js";
 import { readMember, readString } from "../../requests.js";
 import { WORKFLOW_RUN_IDS } from "./records.js";
 
@@ -166,7 +166,10 @@ const RELEASE_RUN_UNTIL_PAUSE: ScenarioComparison = {
 };
 
 /** The diff reads a workflow run's `Open in Review` makes, answered by run and snapshot points. */
-export const WORKFLOW_RUN_COMPARISON = { afterMs: 120, select: answerDiffRead };
+export const WORKFLOW_RUN_COMPARISON: NonNullable<Scenario["comparison"]> = {
+  afterMs: 120,
+  select: answerDiffRead,
+};
 
 function answerDiffRead(request: unknown): ScenarioComparison | undefined {
   if (readString(request, "scope") !== "workflowRun") {

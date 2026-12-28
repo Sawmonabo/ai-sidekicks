@@ -18,7 +18,8 @@ import type { SessionStore } from "#renderer/store/session/store.js";
 
 /** One reading shared by the session's transcript and child logs, held only for visible names. */
 export class FileCandidates implements ReadTriggerTarget {
-  public readonly triggeringEventKinds = NO_TRIGGERING_EVENT_KINDS;
+  public readonly triggeringEventKinds: ReadTriggerTarget["triggeringEventKinds"] =
+    NO_TRIGGERING_EVENT_KINDS;
   readonly #bridge: PlatformBridge;
   readonly #session: SessionStore;
   readonly #sessionId: SessionId;

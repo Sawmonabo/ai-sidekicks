@@ -1,12 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { deepEqual } from "@ai-sidekicks/contracts/schema-check";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { sessionDirectoryFeeds } from "#renderer/store/session/directory/feeds.js";
-import type {
-  SessionWebhook,
-  SessionWebhookCreateResponse,
-  SessionWebhookListResponse,
+import {
+  SESSION_WEBHOOK_EVENT_LIMIT,
+  type SessionWebhook,
+  type SessionWebhookCreateRequest,
+  type SessionWebhookCreateResponse,
+  type SessionWebhookListResponse,
 } from "@ai-sidekicks/contracts/session/controls/methods";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -15,6 +17,7 @@ import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
+import { formatCount } from "#renderer/lib/wire/figures.js";
 import { useWorkflowListener } from "#renderer/services/daemon/hooks/useWorkflowListener.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
@@ -56,6 +59,10 @@ interface WebhookProps {
   readonly sessionId: SessionId;
 }
 
+function fitsEventLimit(events: string[]): events is SessionWebhookCreateRequest["events"] {
+  return events.length > 0 && events.length <= SESSION_WEBHOOK_EVENT_LIMIT;
+}
+
 function Subscriptions({ session, sessionId, authorityKey }: WebhookProps): React.JSX.Element {
   const bridge = usePlatformBridge();
   const clock = useClock();
@@ -63,6 +70,7 @@ function Subscriptions({ session, sessionId, authorityKey }: WebhookProps): Reac
   const [issued, setIssued] = useState<SessionWebhookCreateResponse>();
   const [source, setSource] = useState("");
   const [names, setNames] = useState("");
+  const eventHint = useId();
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
   const [removing, setRemoving] = useState<SessionWebhook["subscriptionId"]>();
@@ -131,21 +139,21 @@ function Subscriptions({ session, sessionId, authorityKey }: WebhookProps): Reac
     if (removing && !list.some((row) => row.subscriptionId === removing)) setRemoving(undefined);
   }, [list, expected, issued, removing, current]);
   const events = names.split(",").map((name) => name.trim());
-  const ready = !busy && !locked && list && source.trim() && events.every(Boolean);
+  const withinLimit = fitsEventLimit(events);
+  const request =
+    !busy && !locked && list && source.trim() && withinLimit && events.every(Boolean)
+      ? { sessionId, source: source.trim(), events }
+      : undefined;
   function refresh(): void {
     invalidate();
     latestRead.current.refresh("user-request");
     refreshListener((current) => current + 1);
   }
   async function create(): Promise<void> {
-    if (!ready || epoch.current !== expected) return;
+    if (!request || epoch.current !== expected) return;
     setBusy(true);
     setFailure(undefined);
-    const reply = await callDaemon(bridge, "session.webhooks.create", {
-      sessionId,
-      source: source.trim(),
-      events,
-    });
+    const reply = await callDaemon(bridge, "session.webhooks.create", request);
     setBusy(false);
     refresh();
     if (reply.status === "refused") {
@@ -287,12 +295,23 @@ function Subscriptions({ session, sessionId, authorityKey }: WebhookProps): Reac
             <input
               required
               value={names}
+              aria-describedby={eventHint}
+              aria-invalid={!withinLimit}
               disabled={busy || locked}
               onChange={(event) => setNames(event.currentTarget.value)}
             />
           </label>
-          <span>Comma-separated · Case-sensitive</span>
-          <button type="submit" disabled={!ready} className="meridian-clickable-word">
+          {withinLimit ? (
+            <span id={eventHint}>Comma-separated · Case-sensitive</span>
+          ) : (
+            <AnnouncedLine
+              element="span"
+              id={eventHint}
+              politeness="assertive"
+              words={`Limit is ${formatCount(SESSION_WEBHOOK_EVENT_LIMIT)} event names`}
+            />
+          )}
+          <button type="submit" disabled={!request} className="meridian-clickable-word">
             Add webhook
           </button>
         </form>

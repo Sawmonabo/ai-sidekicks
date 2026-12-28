@@ -337,16 +337,28 @@ type WindowSignInMethods = Extract<
 
 type PortShareMethod = Extract<keyof PreviewPortMethodTypes, `preview.portShare.${string}`>;
 
+type WindowApprovalMethod =
+  | "approval.list"
+  | "approval.resolve"
+  | "approval.rule.list"
+  | "approval.rule.revoke"
+  | "approval.denial.override";
+
+const WINDOW_APPROVAL_METHOD_DESCRIPTORS: Pick<ApprovalMethodDescriptors, WindowApprovalMethod> = {
+  "approval.list": APPROVAL_METHOD_DESCRIPTORS["approval.list"],
+  "approval.resolve": APPROVAL_METHOD_DESCRIPTORS["approval.resolve"],
+  "approval.rule.list": APPROVAL_METHOD_DESCRIPTORS["approval.rule.list"],
+  "approval.rule.revoke": APPROVAL_METHOD_DESCRIPTORS["approval.rule.revoke"],
+  "approval.denial.override": APPROVAL_METHOD_DESCRIPTORS["approval.denial.override"],
+};
+
 /** Every generated method table a window reaches, merged and keyed by each method's wire name. */
 type WindowMethodTables = DaemonBackupMethodDescriptors &
   BrowserMethodDescriptors &
   PreviewMethodDescriptors &
   Pick<AccountSignInMethodDescriptors, WindowSignInMethods> &
   AgentMethodDescriptors &
-  Pick<
-    ApprovalMethodDescriptors,
-    "approval.list" | "approval.resolve" | "approval.rule.list" | "approval.rule.revoke"
-  > &
+  typeof WINDOW_APPROVAL_METHOD_DESCRIPTORS &
   ArtifactMethodDescriptors &
   Omit<AttentionMethodDescriptors, "attention.banner.settle"> &
   CallbackToolMethodDescriptors &
@@ -409,10 +421,7 @@ export type WindowMethodTypes = DaemonBackupMethodTypes &
   PreviewMethodTypes &
   Pick<AccountSignInMethodTypes, WindowSignInMethods> &
   AgentMethodTypes &
-  Pick<
-    ApprovalMethodTypes,
-    "approval.list" | "approval.resolve" | "approval.rule.list" | "approval.rule.revoke"
-  > &
+  Pick<ApprovalMethodTypes, WindowApprovalMethod> &
   ArtifactMethodTypes &
   Omit<AttentionMethodTypes, "attention.banner.settle"> &
   CallbackToolMethodTypes &
@@ -546,10 +555,7 @@ export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDesc
     "account.signInAttempt.cancel":
       ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.signInAttempt.cancel"],
     ...AGENT_METHOD_DESCRIPTORS,
-    "approval.list": APPROVAL_METHOD_DESCRIPTORS["approval.list"],
-    "approval.resolve": APPROVAL_METHOD_DESCRIPTORS["approval.resolve"],
-    "approval.rule.list": APPROVAL_METHOD_DESCRIPTORS["approval.rule.list"],
-    "approval.rule.revoke": APPROVAL_METHOD_DESCRIPTORS["approval.rule.revoke"],
+    ...WINDOW_APPROVAL_METHOD_DESCRIPTORS,
     ...ARTIFACT_METHOD_DESCRIPTORS,
     ...WINDOW_ATTENTION_METHOD_DESCRIPTORS,
     ...CALLBACK_TOOL_METHOD_DESCRIPTORS,

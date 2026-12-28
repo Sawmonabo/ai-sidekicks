@@ -1,5 +1,6 @@
 import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type {
   CloudDestination,
   CloudEnvironment,
@@ -49,7 +50,8 @@ export function useCloudMessage(
 ): CloudSubmission {
   const clock = useClock();
   const locked = useConversationLock() !== undefined;
-  const { sessionId, composerRequests } = sessionStore;
+  const sessionId = heldIdAsWireId<SessionId>(sessionStore.sessionId);
+  const { composerRequests } = sessionStore;
   const sections = useContext(ProviderSectionsContext)?.state;
   const { state } = useWindowTriggeredRead(
     bridge.transportReconnect,
@@ -61,12 +63,7 @@ export function useCloudMessage(
         origin: "cloud-availability",
         read: async (signal) =>
           unwrapDaemonReply(
-            await callDaemon(
-              bridge,
-              "cloud.task.availability.read",
-              { sessionId: heldIdAsWireId(sessionId) },
-              { signal },
-            ),
+            await callDaemon(bridge, "cloud.task.availability.read", { sessionId }, { signal }),
           ),
         subscribe: (refresh) =>
           subscribeToSessionEventKinds(
@@ -163,7 +160,7 @@ export function useCloudMessage(
       prior?.options === options && prior.prompt === prompt ? prior.key : crypto.randomUUID();
     lastSend.current = { options, prompt, key: clientIdempotencyKey };
     const reply = await callDaemon(bridge, "cloud.task.start", {
-      sessionId: heldIdAsWireId(sessionId),
+      sessionId,
       target: options.target,
       clientIdempotencyKey,
       prompt,

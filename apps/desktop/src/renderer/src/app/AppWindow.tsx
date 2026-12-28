@@ -16,7 +16,7 @@ import type { SwitchQuestion } from "./hooks/useMachineSwitch.js";
 import { createPortal, flushSync } from "react-dom";
 
 import { WindowHoverLabel } from "#renderer/components/HoverLabel/WindowHoverLabel.js";
-import { FolderPickerProvider } from "#renderer/components/MachineFolderPicker/FolderPickerProvider.js";
+import { FolderPickerProvider } from "./FolderPickerProvider.js";
 import { OwnerWindowProvider } from "#renderer/components/OwnerWindow/OwnerWindowProvider.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { useLocationHash } from "#renderer/routing/hooks/useLocationHash.js";

@@ -2,6 +2,7 @@ import "./ArtifactContents.css";
 
 import { useCallback, useState } from "react";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
+import { artifactSave } from "#renderer/services/artifacts/save.js";
 import { SaveArtifact } from "#renderer/components/SaveArtifact/SaveArtifact.js";
 import { ArtifactPicture } from "#renderer/components/ArtifactPicture/ArtifactPicture.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
@@ -68,12 +69,7 @@ export function ArtifactContents(props: {
           ]}
         />
         {" · "}
-        <SaveArtifact
-          bridge={bridge}
-          sessionId={reply.manifest.sessionId}
-          selected={reply}
-          name={props.label}
-        />
+        <SaveArtifact action={artifactSave(bridge, reply.manifest.sessionId, reply, props.label)} />
       </p>
       {body.kind === "picture" ? (
         <ArtifactPicture

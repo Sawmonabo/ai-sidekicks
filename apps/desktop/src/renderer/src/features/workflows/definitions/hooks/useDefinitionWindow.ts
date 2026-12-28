@@ -13,7 +13,20 @@ import { scaleStep, SPACE_SCALE_REM } from "#renderer/styles/palette.js";
 export type HoldDefinition = (id: string) => () => void;
 
 /** Measure the native table, including its header, and wake only for the dates being drawn. */
-export function useDefinitionWindow(shown: readonly WorkflowDefinitionSummary[], clock: Clock) {
+export function useDefinitionWindow(
+  shown: readonly WorkflowDefinitionSummary[],
+  clock: Clock,
+): {
+  readonly scrollbar: React.RefCallback<HTMLDivElement>;
+  readonly rows: readonly {
+    readonly definition: WorkflowDefinitionSummary;
+    readonly index: number;
+    readonly gap: number;
+  }[];
+  readonly now: number;
+  readonly hold: HoldDefinition;
+  readonly measure: React.RefCallback<HTMLTableRowElement>;
+} {
   const scroller = useRef<HTMLDivElement>(null);
   const scrollbar = useDrawOverlayScrollbar(scroller);
   const rootPx = useRootFontSizePx();

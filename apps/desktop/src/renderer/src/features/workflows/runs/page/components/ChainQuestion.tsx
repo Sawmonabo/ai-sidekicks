@@ -1,7 +1,8 @@
 import { useContext, useState } from "react";
-import { AnswerAccess } from "#renderer/components/AnsweredOn/reading.js";
+import { AnswerAccess } from "#renderer/services/daemon/answers/reading.js";
+import { useDeviceName } from "#renderer/services/daemon/hooks/useDeviceList.js";
 import { AnsweredOn } from "#renderer/components/AnsweredOn/AnsweredOn.js";
-import { AnsweringCard } from "#renderer/components/AnsweredOn/press.js";
+import { AnsweringCard } from "#renderer/services/daemon/answers/press.js";
 import {
   useSubmitAnswer,
   useWorkflowAnswer,
@@ -60,13 +61,14 @@ export function ChainQuestion(
     answered === undefined && !wait,
     answered?.deviceId,
   );
+  const deviceName = useDeviceName(elsewhere);
   if (answered !== undefined) {
     const content = (
       <p className="meridian-workflow-run__chain-receipt">
         <FigureSentence parts={chainReceipt(answered)} />
       </p>
     );
-    return elsewhere ? <AnsweredOn deviceId={elsewhere}>{content}</AnsweredOn> : content;
+    return elsewhere ? <AnsweredOn name={deviceName}>{content}</AnsweredOn> : content;
   }
   if (wait)
     return (

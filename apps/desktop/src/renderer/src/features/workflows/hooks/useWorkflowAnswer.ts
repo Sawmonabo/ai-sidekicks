@@ -1,12 +1,23 @@
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { useContext, useLayoutEffect, useMemo, useState } from "react";
-import { AnswerFrame, AnswerPress, AnsweringCard } from "#renderer/components/AnsweredOn/press.js";
-import { AnswerAccess } from "#renderer/components/AnsweredOn/reading.js";
-import { useWorkflowCall } from "./useWorkflowCall.js";
+import {
+  AnswerFrame,
+  AnswerPress,
+  AnsweringCard,
+} from "#renderer/services/daemon/answers/press.js";
+import { AnswerAccess } from "#renderer/services/daemon/answers/reading.js";
+import { useWorkflowCall, type WorkflowCall } from "./useWorkflowCall.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 
 /** A recorded workflow answer earns a device label only if this page displayed the open card. */
-export function useWorkflowAnswer(key: string, isWaiting: boolean, deviceId: string | undefined) {
+export function useWorkflowAnswer(
+  key: string,
+  isWaiting: boolean,
+  deviceId: string | undefined,
+): {
+  readonly press: () => AnswerPress | undefined;
+  readonly elsewhere: string | undefined;
+} {
   const frame = useContext(AnswerFrame);
   const fromComposer = useContext(AnsweringCard);
   const attempt = useMemo(
@@ -30,7 +41,7 @@ export function useWorkflowAnswer(key: string, isWaiting: boolean, deviceId: str
 export function useSubmitAnswer<Request, Result>(
   send: (request: Request) => Promise<DaemonReply<Result>>,
   done: (result: Result, request: Request) => void,
-) {
+): Pick<WorkflowCall<Request, Result>, "state" | "take"> & { readonly notice: string | undefined } {
   const current = useContext(AnsweringCard);
   const access = useContext(AnswerAccess);
   useAnnounceWhenChanged(access?.notice ?? null, "polite", { isReadSettlement: true });

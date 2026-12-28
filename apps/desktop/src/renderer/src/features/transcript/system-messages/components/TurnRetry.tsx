@@ -1,6 +1,7 @@
 import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useState, useSyncExternalStore } from "react";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
@@ -68,7 +69,7 @@ export function TurnRetry({
         }
         unwrapDaemonReply(
           await callDaemon(bridge, "agent.queueItem.create", {
-            sessionId: heldIdAsWireId(session.sessionId),
+            sessionId: heldIdAsWireId<SessionId>(session.sessionId),
             clientIdempotencyKey: runId,
             retryTurn: turn,
             content: input.words,

@@ -1,6 +1,8 @@
 import { useContext, useRef } from "react";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { LiveElapsed } from "#renderer/components/RunningCommandRow/LiveElapsed.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { TranscriptRowLayout } from "../components/TranscriptRowLayout/TranscriptRowLayout.js";
@@ -11,6 +13,8 @@ import "./ToolLine.css";
 
 /** The word and input share one line. The result and its details start under the word. */
 export function ToolLine(props: ToolLineProps): React.JSX.Element {
+  const clock = useClock();
+  const locale = useClockLocale();
   const { open, onToggle } = props;
   const name = toolDisplayName(props);
   const selection = useContext(ViewportSelectionTrackerContext);
@@ -92,7 +96,7 @@ export function ToolLine(props: ToolLineProps): React.JSX.Element {
             {props.elapsed === undefined && props.startedAt === undefined ? null : " "}
             <span className="meridian-tool-card__elapsed">
               {props.startedAt !== undefined ? (
-                <LiveElapsed startedAt={props.startedAt} />
+                <LiveElapsed clock={clock} locale={locale} startedAt={props.startedAt} />
               ) : props.elapsed !== undefined ? (
                 <WireFigure value={props.elapsed} />
               ) : null}

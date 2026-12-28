@@ -1,9 +1,12 @@
+import type { PlacedPath } from "@ai-sidekicks/contracts/place";
+import type { Clock } from "#renderer/lib/clock.js";
+import type { DaemonReply } from "#renderer/lib/wire/reply.js";
 import { foldName } from "@ai-sidekicks/contracts/name-fold";
 import type {
   MachineFolderListRequest,
   MachineFolderListResponse,
 } from "@ai-sidekicks/contracts/repo/folders";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useId, useRef } from "react";
+import { useLayoutEffect, useMemo, useState, useId, useRef } from "react";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
@@ -13,83 +16,55 @@ import { useRowWindow } from "#renderer/hooks/useRowWindow.js";
 import { movedRowIndex, WINDOWED_ROW_MOVE_BY_KEY } from "#renderer/hooks/useWindowedRovingIndex.js";
 import { isPlainEscape } from "#renderer/lib/editable-target.js";
 import { distributionRefusal } from "#renderer/lib/place.js";
-import { REFRESH_DEBOUNCE_MS } from "#renderer/lib/reads/refresh/caps.js";
 import { rootFontSizePx } from "#renderer/lib/root-font-size.js";
 import { WINDOWED_ROW_INDEX_ATTRIBUTE } from "#renderer/lib/windowed-row-markers.js";
-import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
-import type { FolderRequest } from "#renderer/services/daemon/hooks/useFolderPicker.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
-import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
-import { useMachineName } from "#renderer/services/platform/hooks/useMachineName.js";
-import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { ENUMERATION_ROW_HEIGHT_REM } from "#renderer/styles/palette.js";
 import "./MachineFolderPicker.css";
 
 /** Browse one machine location. Text can narrow a list but cannot supply a path. */
 export function MachineFolderPicker({
-  request,
+  name,
+  clock,
+  placed,
+  finish,
+  location,
+  setLocation,
+  hidden,
+  setHidden,
+  filter,
+  setFilter,
+  localFilter,
+  shown,
+  reply,
+  retry,
 }: {
-  readonly request: FolderRequest;
+  readonly name: string;
+  readonly clock: Clock;
+  readonly placed: boolean;
+  readonly finish: (selection: (PlacedPath & { readonly name: string }) | null) => void;
+  readonly location: MachineFolderListRequest;
+  readonly setLocation: (location: MachineFolderListRequest) => void;
+  readonly hidden: boolean;
+  readonly setHidden: (hidden: boolean) => void;
+  readonly filter: string;
+  readonly setFilter: (filter: string) => void;
+  readonly localFilter: string;
+  readonly shown: MachineFolderListResponse | undefined;
+  readonly reply: DaemonReply<MachineFolderListResponse> | undefined;
+  readonly retry: (() => void) | undefined;
 }): React.JSX.Element {
-  const bridge = usePlatformBridge();
-  const name = useMachineName(bridge);
-  const clock = useBridgeClock();
-  const [location, setLocation] = useState<MachineFolderListRequest>({});
   const [previous, setPrevious] = useState<MachineFolderListRequest>();
-  const [hidden, setHidden] = useState(false);
-  const [filter, setFilter] = useState("");
   const [active, setActive] = useState(0);
   const input = useRef<HTMLInputElement>(null);
   const id = useId();
   useLayoutEffect(() => {
     input.current?.focus({ preventScroll: true });
   }, [location]);
-  const listing = useDaemonRead(
-    useCallback(
-      (signal: AbortSignal) =>
-        callDaemon(
-          bridge,
-          "machine.folder.list",
-          location.top ? location : { ...location, showHidden: hidden },
-          { signal },
-        ),
-      [bridge, location, hidden],
-    ),
-  );
-  const shown = listing.reply?.status === "served" ? listing.reply.value : undefined;
   const folder = shown && !shown.top ? shown : undefined;
   const distro = typeof folder?.place === "object" ? folder.place : undefined;
-  const query = folder?.more ? filter : "";
-  const [pending, setPending] = useState("");
-  useEffect(() => {
-    if (!query || query === pending) return;
-    const timeout = clock.scheduleTimeout(() => setPending(query), REFRESH_DEBOUNCE_MS);
-    return () => clock.cancel(timeout);
-  }, [clock, query, pending]);
-  // A complete page is filtered locally. Only the machine can find matches past the page limit.
-  const search = useMemo(
-    () =>
-      !folder || !query || query !== pending
-        ? undefined
-        : (signal: AbortSignal) =>
-            callDaemon(
-              bridge,
-              "machine.folder.list",
-              {
-                path: folder.path,
-                ...(distro ? { place: distro } : {}),
-                showHidden: hidden,
-                filter: pending,
-              },
-              { signal },
-            ),
-    [bridge, distro, folder, hidden, pending, query],
-  );
-  const narrowed = useDaemonRead(search);
-  const { reply, retry } = query ? narrowed : listing;
   const result = reply?.status === "served" ? reply.value : undefined;
   const failure = reply?.status === "refused" ? reply.refusal : undefined;
-  const entries = useMemo(() => choices(result, query ? "" : filter), [result, query, filter]);
+  const entries = useMemo(() => choices(result, localFilter), [result, localFilter]);
   const scroller = useRef<HTMLDivElement>(null);
   const scroll = useDrawOverlayScrollbar(scroller);
   const owner = useOwnerWindow();
@@ -111,7 +86,6 @@ export function MachineFolderPicker({
       ? -1
       : segments.findIndex((segment) => segment.kind === "folder" && segment.home);
   const last = segments.at(-1);
-  const placed = request.purpose === "attach" || request.purpose === "preference";
   const path = distro && !placed ? folder?.hostPath : folder?.path;
   function navigate(next: MachineFolderListRequest) {
     setPrevious(folder ? { path: folder.path, ...(distro ? { place: distro } : {}) } : location);
@@ -130,7 +104,7 @@ export function MachineFolderPicker({
   }
   function choose() {
     if (!folder || last?.kind !== "folder" || path === undefined || failure) return;
-    request.finish({
+    finish({
       name: last.name,
       path,
       ...(distro && placed ? { place: distro } : {}),
@@ -168,7 +142,7 @@ export function MachineFolderPicker({
         if (isPlainEscape(event.nativeEvent)) {
           event.preventDefault();
           event.stopPropagation();
-          request.finish(null);
+          finish(null);
         }
       }}
     >
@@ -176,11 +150,7 @@ export function MachineFolderPicker({
         <span>
           Folders on <WireFigure value={name} />
         </span>
-        <button
-          type="button"
-          className="meridian-clickable-word"
-          onClick={() => request.finish(null)}
-        >
+        <button type="button" className="meridian-clickable-word" onClick={() => finish(null)}>
           Cancel
         </button>
       </div>

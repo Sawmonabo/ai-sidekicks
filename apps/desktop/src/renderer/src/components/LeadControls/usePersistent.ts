@@ -5,7 +5,7 @@ import type { LastLeadModel } from "@ai-sidekicks/contracts/machine/settings";
 
 import type { ComposerControl } from "#renderer/hooks/useComposerControls.js";
 import { modelsFor } from "#renderer/lib/provider-binding/driver-catalog.js";
-import type { LeadControlsProps } from "./LeadControls.js";
+import type { LeadControlsProps } from "./props.js";
 
 /** Choose an eligible alternative without touching the ordinary model selection. */
 export interface AlternativeMenu {

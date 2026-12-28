@@ -1,6 +1,6 @@
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
-import { MachineFolderPicker } from "#renderer/components/MachineFolderPicker/MachineFolderPicker.js";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { MachineFolderView } from "#renderer/components/MachineFolderPicker/context.js";
+import { useContext, useEffect, useState, useSyncExternalStore } from "react";
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
@@ -32,6 +32,7 @@ export function FolderRecovery(props: {
   const destinations = useSessionDestinations();
   const [line, setLine] = useState<string>();
   const [isActing, setIsActing] = useState(false);
+  const picker = useContext(MachineFolderView);
   const chooser = useOpenFolder({
     bridge,
     ...(repoMountId === undefined ? {} : { lostMountId: repoMountId }),
@@ -87,7 +88,7 @@ export function FolderRecovery(props: {
     setIsActing(false);
   }
 
-  if (chooser.request) return <MachineFolderPicker request={chooser.request} />;
+  if (chooser.request && picker) return picker;
   return (
     <>
       {repoMountId !== undefined && isRepository === true ? (

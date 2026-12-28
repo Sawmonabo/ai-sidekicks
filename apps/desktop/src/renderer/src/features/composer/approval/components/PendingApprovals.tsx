@@ -25,10 +25,11 @@ import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProj
 import { sessionWorktreeName } from "#renderer/store/projects/list.js";
 import type { ApprovalCommandInput } from "../contributions/commands.js";
 import type { ApprovalPlace } from "../summary.js";
+import { useDeviceName } from "#renderer/services/daemon/hooks/useDeviceList.js";
 import { AnsweredOn } from "#renderer/components/AnsweredOn/AnsweredOn.js";
-import { AnswerAccess, type CardAccess } from "#renderer/components/AnsweredOn/reading.js";
-import { useCardReading } from "#renderer/components/AnsweredOn/hooks/useCardReading.js";
-import { AnsweringCard } from "#renderer/components/AnsweredOn/press.js";
+import { AnswerAccess, type CardAccess } from "#renderer/services/daemon/answers/reading.js";
+import { useCardReading } from "#renderer/services/daemon/answers/hooks/useCardReading.js";
+import { AnsweringCard } from "#renderer/services/daemon/answers/press.js";
 import { ComposerAnswers } from "../../card-answers.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
@@ -262,6 +263,15 @@ export function PendingApprovals(props: {
     (record) => reading?.requester(record, true),
     props.mayFocus,
   );
+  const answeredElsewhere =
+    reading &&
+    ownsCard &&
+    answer?.deviceId &&
+    answer.detachedRunId === props.runId &&
+    record?.id !== answer.card.id
+      ? answer.deviceId
+      : undefined;
+  const deviceName = useDeviceName(answeredElsewhere);
   if (reading === undefined) return null;
   const {
     refusal,
@@ -274,13 +284,9 @@ export function PendingApprovals(props: {
     resolve,
   } = reading;
   const WorkflowSession = workflowSession.renderer();
-  const receipt =
-    ownsCard &&
-    answer?.deviceId &&
-    answer.detachedRunId === props.runId &&
-    record?.id !== answer.card.id ? (
-      <AnsweredOn deviceId={answer.deviceId}>{props.fallback}</AnsweredOn>
-    ) : null;
+  const receipt = answeredElsewhere ? (
+    <AnsweredOn name={deviceName}>{props.fallback}</AnsweredOn>
+  ) : null;
   if (!record && refusal === undefined) return receipt;
   if (
     props.runId !== undefined &&

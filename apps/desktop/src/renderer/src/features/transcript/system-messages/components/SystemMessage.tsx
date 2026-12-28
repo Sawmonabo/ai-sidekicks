@@ -1,5 +1,6 @@
 import { CONVERSION_NOTE_LABEL } from "@ai-sidekicks/contracts/transcript/search";
 import { ConversionFiles } from "./ConversionFiles.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { OpenSettingsFile } from "#renderer/components/OpenSettingsFile/OpenSettingsFile.js";
 import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
 import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
@@ -49,6 +50,7 @@ export interface SystemMessageProps {
 
 /** A conversation event with its explanation, file action or expandable summary. */
 export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
+  const { openInEditor } = usePlatformBridge().native;
   const { systemMessage, onToggleSummary } = props;
   const waiting = useContext(WaitingRowsContext);
   const sessionStore = waiting?.sessionStore;
@@ -131,7 +133,11 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
             <SignInAgain accountId={systemMessage.signInAccount} />
           )}
           {systemMessage.file === undefined ? null : (
-            <OpenSettingsFile file={systemMessage.file.ref} line={systemMessage.file.line} />
+            <OpenSettingsFile
+              openInEditor={openInEditor}
+              file={systemMessage.file.ref}
+              line={systemMessage.file.line}
+            />
           )}
           {failure?.kind === "failed" && failure.folder !== undefined && messages !== undefined ? (
             <FolderRecovery

@@ -1,7 +1,7 @@
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { LoadingNotice } from "../LoadingNotice/LoadingNotice.js";
-import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import type { Clock } from "#renderer/lib/clock.js";
 import { TryAgainButton } from "../TryAgainButton/TryAgainButton.js";
 import type {
   ProviderUsageReset,
@@ -24,12 +24,10 @@ import { WireFigure } from "../WireFigure/WireFigure.js";
 import { OverlayPopoverPopup } from "../OverlayPopups/OverlayPopoverPopup.js";
 import "./UsageResets.css";
 
-/** One sign-in's list and confirmation, usable from either usage or a provider's limit message. */
-export function UsageResets(props: {
+/** The account, read and actions shared by both ways to redeem a reset. */
+export interface UsageResetControls {
   readonly account: ProviderUsageAccount;
-  readonly label: string;
-  readonly disabled: boolean;
-  readonly className: string;
+  readonly clock: Clock;
   readonly locale: string;
   readonly open: boolean;
   readonly setOpen: (open: boolean) => void;
@@ -39,7 +37,16 @@ export function UsageResets(props: {
   readonly redeem: (
     request: ProviderUsageResetRequest,
   ) => Promise<ProviderUsageResetOutcome | null>;
-}): ReactNode {
+}
+
+/** One sign-in's list and confirmation, usable from either usage or a provider's limit message. */
+export function UsageResets(
+  props: UsageResetControls & {
+    readonly label: string;
+    readonly disabled: boolean;
+    readonly className: string;
+  },
+): ReactNode {
   const [step, setStep] = useState<Step>({ kind: "list" });
   const sending = useRef(false);
   const { list, locale, open, setOpen } = props;
@@ -58,6 +65,7 @@ export function UsageResets(props: {
       case "list":
         return (
           <ResetList
+            clock={props.clock}
             list={list}
             locale={locale}
             retry={props.retry}
@@ -211,17 +219,14 @@ type Step =
   | { readonly kind: "done"; readonly answer: ProviderUsageResetOutcome };
 
 function ResetList({
+  clock,
   list,
   locale,
   retry,
   choose,
-}: {
-  readonly list: ProviderUsageResets | null | undefined;
-  readonly locale: string;
-  readonly retry: (() => void) | undefined;
+}: Pick<UsageResetControls, "list" | "locale" | "retry" | "clock"> & {
   readonly choose: (credit: ProviderUsageReset) => void;
 }): ReactNode {
-  const clock = useClock();
   const summary =
     list === undefined
       ? undefined

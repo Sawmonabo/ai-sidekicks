@@ -2,7 +2,7 @@
 
 import "./RunPage.css";
 
-import { AnswerAccess } from "#renderer/components/AnsweredOn/reading.js";
+import { AnswerAccess } from "#renderer/services/daemon/answers/reading.js";
 import { useContext, useLayoutEffect, useRef } from "react";
 
 import type { WorkflowVersionsHandoff } from "../../handoffs.js";

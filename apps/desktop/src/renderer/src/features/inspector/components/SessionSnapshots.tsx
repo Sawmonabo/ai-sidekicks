@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import type { SessionSnapshotListResponse } from "@ai-sidekicks/contracts/session/restore";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { RestorePrompt } from "#renderer/components/RestorePrompt/RestorePrompt.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
@@ -61,7 +62,7 @@ function SnapshotList({ session }: { readonly session: SessionStore }): React.JS
               bridge,
               "session.snapshot.list",
               {
-                sessionId: heldIdAsWireId(session.sessionId),
+                sessionId: heldIdAsWireId<SessionId>(session.sessionId),
               },
               { signal },
             ),

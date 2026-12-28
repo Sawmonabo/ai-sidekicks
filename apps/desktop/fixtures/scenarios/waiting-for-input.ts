@@ -21,12 +21,10 @@ import {
   composeScenarioInstant,
   composeScriptBeats,
   createRunEntryBuilders,
-  newestBeatInstant,
   type ScriptEntry,
 } from "../data/script-entries.js";
 import { defineScenario, type Scenario } from "../scenario.js";
-import { sessionReadReply } from "../data/session-record.js";
-import { PROVIDER_LIST_REPLY } from "../data/provider-list.js";
+import { composeProjectScript } from "../data/session-record.js";
 
 // The ids the beats and the scripted replies both name: UUID v7 values whose leading bytes are
 // this scenario's start instant.
@@ -134,19 +132,6 @@ export const WAITING_FOR_INPUT_SCENARIO: Scenario = defineScenario(
       startedAtMs: STARTED_AT_MS,
       entries: WAITING_FOR_INPUT_SCRIPT,
     });
-    return {
-      beats,
-      replies: [
-        PROVIDER_LIST_REPLY,
-        sessionReadReply({
-          sessionId: SESSION_ID,
-          state: "active",
-          shape: "project",
-          createdAt: STARTED_AT_ISO,
-          updatedAt: newestBeatInstant(beats),
-          beats,
-        }),
-      ],
-    };
+    return composeProjectScript({ sessionId: SESSION_ID, createdAt: STARTED_AT_ISO, beats });
   },
 );

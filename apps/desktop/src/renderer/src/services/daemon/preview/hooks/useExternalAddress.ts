@@ -1,8 +1,8 @@
 import { webAddressFault } from "@ai-sidekicks/contracts/web-address/rule";
 import { isLocalServer, localServerPort } from "#renderer/lib/text/printed-address.js";
-import { useSharedPorts } from "#renderer/services/daemon/hooks/useSharedPorts.js";
+import { useSharedPorts } from "../../hooks/useSharedPorts.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import type { RemotePageSource } from "../source.js";
+import type { RemotePageSource } from "#renderer/components/RemotePage/source.js";
 
 /** Both Preview handoffs use the same live listener. Reading its list must
  * never remount the page or move the input owner. */

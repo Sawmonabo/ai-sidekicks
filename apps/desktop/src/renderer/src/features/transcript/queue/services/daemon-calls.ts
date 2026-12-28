@@ -5,7 +5,11 @@
 
 import type { ChildHandle } from "@ai-sidekicks/contracts/agent/tree";
 import { decodeEventCursor, encodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
-import { START_OF_LOG_POSITION, type EventCursor } from "@ai-sidekicks/contracts/session/id";
+import {
+  START_OF_LOG_POSITION,
+  type EventCursor,
+  type SessionId,
+} from "@ai-sidekicks/contracts/session/id";
 import type { RunQueueStreamFrame } from "@ai-sidekicks/contracts/run/queue";
 
 import { RUN_QUEUE_EVENT_STREAM } from "#shared/daemon/streams.js";
@@ -76,7 +80,7 @@ export function queueCallsThroughDaemon(
       unwrapDaemonReply(
         await callDaemon(bridge, "agent.queueItem.list", {
           ...queue,
-          sessionId: heldIdAsWireId(sessionId),
+          sessionId: heldIdAsWireId<SessionId>(sessionId),
         }),
       ).items,
     tail: (sessionId, onFrame) => {
@@ -96,7 +100,7 @@ export function queueCallsThroughDaemon(
                 method: RUN_QUEUE_EVENT_STREAM,
                 request: {
                   ...queue,
-                  sessionId: heldIdAsWireId(sessionId),
+                  sessionId: heldIdAsWireId<SessionId>(sessionId),
                   afterCursor: position.afterCursor,
                 },
               },

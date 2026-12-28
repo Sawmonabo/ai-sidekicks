@@ -1,5 +1,5 @@
-import { MachineFolderPicker } from "#renderer/components/MachineFolderPicker/MachineFolderPicker.js";
-import { useId, useLayoutEffect, useRef } from "react";
+import { MachineFolderView } from "#renderer/components/MachineFolderPicker/context.js";
+import { useContext, useId, useLayoutEffect, useRef } from "react";
 import { AttachWarning } from "#renderer/components/AttachConfirm/AttachWarning.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
@@ -8,13 +8,14 @@ import "./CloneRepositoryForm.css";
 
 /** Confirming a clone trusts the new folder. The chooser changes its parent for this clone only. */
 export function CloneRepositoryForm(props: CloneRepositoryOptions): React.JSX.Element {
+  const picker = useContext(MachineFolderView);
   const clone = useCloneRepository(props);
   const warningId = useId();
   const field = useRef<HTMLInputElement>(null);
   useLayoutEffect(() => {
     field.current?.focus();
   }, [clone.request]);
-  if (clone.request) return <MachineFolderPicker request={clone.request} />;
+  if (clone.request && picker) return picker;
   return (
     <form
       className="meridian-clone-form"

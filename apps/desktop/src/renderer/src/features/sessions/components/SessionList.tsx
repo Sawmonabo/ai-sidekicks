@@ -48,7 +48,8 @@ import { sessionDirectoryRows } from "../rows/session-directory-rows.js";
 import { SessionListNothing } from "./SessionListNothing.js";
 import { SessionListRefusal } from "./SessionListRefusal.js";
 import { SessionRowGroup } from "./SessionRowGroup.js";
-import { SelectedMachine } from "#renderer/components/MachineSwitch/MachineSwitch.js";
+import { MachineSwitch } from "#renderer/components/MachineSwitch/MachineSwitch.js";
+import { selectedMachine } from "#renderer/services/platform/selected-machine.js";
 import "./SessionList.css";
 
 const NO_PROJECTS: readonly ProjectListEntry[] = [];
@@ -59,6 +60,7 @@ export function SessionList(
   props: Pick<ScreenContext, "bridge" | "frameStore" | "uiStateStore">,
 ): React.JSX.Element {
   const { bridge, frameStore } = props;
+  const selection = selectedMachine(bridge);
   const current = useWindowStore(frameStore, (state) => routeSessionId(state.route));
   const wasFolded = useRef(frameStore.getState().isFrameFolded);
   const isOpen = useWindowStore(frameStore, (state) => state.sessionsTrackList === "sessions");
@@ -336,7 +338,7 @@ export function SessionList(
         rows.onKeyDown(event);
       }}
     >
-      <SelectedMachine bridge={bridge} />
+      {selection && <MachineSwitch {...selection} />}
       <div className="meridian-session-list__tools">
         <div className="meridian-session-list__search">
           <Glyph name="search" />

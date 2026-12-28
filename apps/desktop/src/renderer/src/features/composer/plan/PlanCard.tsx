@@ -4,6 +4,7 @@ import type { PlanHandOffStep } from "@ai-sidekicks/contracts/plan";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { useDeviceName } from "#renderer/services/daemon/hooks/useDeviceList.js";
 import { AnsweredOn } from "#renderer/components/AnsweredOn/AnsweredOn.js";
 import { useDisplayedCards } from "../hooks/useDisplayedCards.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -45,6 +46,7 @@ export function PlanCard(props: PlanCardProps): React.JSX.Element {
   );
   useDismissCompletionOnCard(waiting?.planId);
   const isHandingOff = sending?.verdict === "fresh" || (!waiting && pending?.isHandingOff);
+  const deviceName = useDeviceName(!waiting && !isHandingOff ? receipt?.deviceId : undefined);
   const shownFailures = failures.filter(({ failure }) => sending?.planId !== failure.planId);
   const notice = (waiting && !isHandingOff) || shownFailures.length > 0 ? unavailable : undefined;
   useAnnounceWhenChanged(pending ? (notice ?? null) : undefined, "polite", {
@@ -63,7 +65,7 @@ export function PlanCard(props: PlanCardProps): React.JSX.Element {
   return (
     <>
       {!waiting && !isHandingOff && props.children}
-      {!waiting && !isHandingOff && receipt?.deviceId && <AnsweredOn deviceId={receipt.deviceId} />}
+      {!waiting && !isHandingOff && receipt?.deviceId && <AnsweredOn name={deviceName} />}
       {state.kind === "failed" && (
         <InlineRefusal
           code={state.refusal.code}

@@ -12,6 +12,9 @@ import type { FilePathRef } from "#shared/preload-api.js";
 import { stagingRefusalWords, type PendingCopy } from "./staging.js";
 import type { BrowserPick } from "#renderer/services/web/files.js";
 
+/** One page from the selected file, including its digest when the source supplies one. */
+export type Preview = NativePreview | BrowserPick;
+
 /** Read just this pick, abandoning its private spool as soon as the quick look closes. */
 export async function readPick(
   bridge: PlatformBridge,
@@ -98,8 +101,6 @@ export async function readPick(
     release?.();
   }
 }
-
-type Preview = NativePreview | BrowserPick;
 
 interface NativePreview extends Omit<SessionAttachmentPreviewChunk, "bytes"> {
   readonly ref: FilePathRef;

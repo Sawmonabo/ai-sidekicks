@@ -5,6 +5,7 @@ import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { FileReadFailure } from "#renderer/components/Nothing/FileReadFailure.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { artifactSave } from "#renderer/services/artifacts/save.js";
 import { SaveArtifact } from "#renderer/components/SaveArtifact/SaveArtifact.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
@@ -103,10 +104,12 @@ export function StoredFile({
           )}
           {file && session && !failure && (
             <SaveArtifact
-              bridge={bridge}
-              sessionId={session.sessionId}
-              selected={{ manifest: file.manifest, versionNumber: file.number }}
-              name={title ?? "file"}
+              action={artifactSave(
+                bridge,
+                session.sessionId,
+                { manifest: file.manifest, versionNumber: file.number },
+                title ?? "file",
+              )}
             />
           )}
           {version.number > 1 && (

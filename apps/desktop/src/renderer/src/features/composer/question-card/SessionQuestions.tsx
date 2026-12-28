@@ -6,14 +6,15 @@ import type {
   QuestionListResponse,
   QuestionReceipt,
 } from "@ai-sidekicks/contracts/question";
+import { useDeviceName } from "#renderer/services/daemon/hooks/useDeviceList.js";
 import { AnsweredOn } from "#renderer/components/AnsweredOn/AnsweredOn.js";
 import {
   AnswerAccess,
   cardRead,
   type CardAccess,
-} from "#renderer/components/AnsweredOn/reading.js";
-import { useCardReading } from "#renderer/components/AnsweredOn/hooks/useCardReading.js";
-import { AnswerFrame, AnsweringCard } from "#renderer/components/AnsweredOn/press.js";
+} from "#renderer/services/daemon/answers/reading.js";
+import { useCardReading } from "#renderer/services/daemon/answers/hooks/useCardReading.js";
+import { AnswerFrame, AnsweringCard } from "#renderer/services/daemon/answers/press.js";
 import { useDisplayedCards } from "../hooks/useDisplayedCards.js";
 import { ComposerAnswers } from "../card-answers.js";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
@@ -166,6 +167,7 @@ export function SessionPrompts(
     answer?.deviceId && !pending.some((asked) => questionCard(asked).id === answer.card.id)
       ? answer.deviceId
       : undefined;
+  const deviceName = useDeviceName(answeredElsewhere);
   const waitReplaced =
     answeredElsewhere &&
     receipt?.kind === "wait" &&
@@ -189,9 +191,7 @@ export function SessionPrompts(
         fallback={chainReplaced ? workflowReceipt : null}
       />
       {answeredElsewhere && (
-        <AnsweredOn deviceId={answeredElsewhere}>
-          {waitReplaced ? workflowReceipt : null}
-        </AnsweredOn>
+        <AnsweredOn name={deviceName}>{waitReplaced ? workflowReceipt : null}</AnsweredOn>
       )}
       {state?.kind === "failed" ? (
         <InlineRefusal

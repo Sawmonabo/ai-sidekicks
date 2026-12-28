@@ -1,11 +1,14 @@
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { useState } from "react";
 
-import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import type { PreloadApi } from "#shared/preload-api.js";
 
 /** Return to the system's login controls when startup consent was revoked. */
-export function OpenLoginItems(): React.JSX.Element {
-  const { native } = usePlatformBridge();
+export function OpenLoginItems({
+  native,
+}: {
+  readonly native: Pick<PreloadApi["native"], "openExternal">;
+}): React.JSX.Element {
   const [failure, setFailure] = useState<{ words: string }>();
   return (
     <>

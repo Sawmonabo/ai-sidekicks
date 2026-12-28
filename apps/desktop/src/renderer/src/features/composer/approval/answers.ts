@@ -77,7 +77,7 @@ interface Answers {
 }
 
 class ApprovalAnswers {
-  public readonly cards = new SessionAnswers();
+  public readonly cards: SessionAnswers = new SessionAnswers();
   readonly #session: SessionStore | undefined;
   readonly #drafts = new Map<string, ApprovalDraft>();
   readonly #announced = new Set<string>();
@@ -155,7 +155,10 @@ class ApprovalAnswers {
   }
 
   /** The stream can settle an ask while an older list is in flight. */
-  public isPending(id: string, projection = this.projection()): boolean {
+  public isPending(
+    id: string,
+    projection: WaitingOnPersonRecords | undefined = this.projection(),
+  ): boolean {
     return projection?.requestsByKey.get(approvalRequestKey(id))?.closedAtSequence === undefined;
   }
 

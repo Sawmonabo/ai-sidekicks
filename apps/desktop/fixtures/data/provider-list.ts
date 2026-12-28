@@ -4,13 +4,9 @@
 // has been checked yet and no driver row is declared.
 
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
-import type {
-  ProviderListResponse,
-  ProviderPlanWord,
-  ProviderSection,
-} from "@ai-sidekicks/contracts/provider/settings";
+import type { ProviderPlanWord, ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 
-import type { ScenarioReply } from "#renderer/services/daemon/scenario/reply.fixture.js";
+import type { ScenarioResolvingReply } from "#renderer/services/daemon/scenario/reply.fixture.js";
 
 /** The two providers' sections, Claude Code first, then Codex, each plan word its driver's own. */
 export const PROVIDER_SECTIONS: readonly ProviderSection[] = [
@@ -21,9 +17,9 @@ export const PROVIDER_SECTIONS: readonly ProviderSection[] = [
 ];
 
 /** The `provider.list` reply every scenario answers with. */
-export const PROVIDER_LIST_REPLY: ScenarioReply = {
+export const PROVIDER_LIST_REPLY: ScenarioResolvingReply<"provider.list"> = {
   call: "provider.list",
-  result: { providers: [...PROVIDER_SECTIONS] } satisfies ProviderListResponse,
+  result: { providers: [...PROVIDER_SECTIONS] },
 };
 
 /**
@@ -44,6 +40,7 @@ function providerSection(
     name,
     commandWord,
     allowsExtendedGoalSpelling,
+    commandRoutes: {},
     settingsFileWord,
     planWords: [...planWords],
     builtInTools: [],

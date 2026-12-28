@@ -1,4 +1,4 @@
-import type { CardAccess } from "#renderer/components/AnsweredOn/reading.js";
+import type { CardAccess } from "#renderer/services/daemon/answers/reading.js";
 import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { createContext, useContext, useMemo, useRef, useState } from "react";
 
