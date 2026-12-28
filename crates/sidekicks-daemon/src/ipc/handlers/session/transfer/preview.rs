@@ -30,8 +30,10 @@ use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::registry::{HandlerContext, HandlerError};
 use sidekicks_provider::driver::session_messages::WriterRead;
+use sidekicks_session::messaging::paused_queue::{MessageSource, held_for, read_message_receipt};
 use sidekicks_session::run::agent::read_session_lead;
 use sidekicks_session::run::read::RunStateReader;
+use sidekicks_std::keyed_lock::read_write::KeyWriteHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::stored_column::{place_column, text_column};
 use sidekicks_store::events::session::ownership::{SESSION_WRITES, writable};
@@ -61,6 +63,7 @@ pub(super) enum Busy {
     Work,
     Approval,
     Queued,
+    Delivery,
     Terminal,
     External,
     Reconciling,
@@ -72,6 +75,7 @@ impl Busy {
             Self::Work => "Waiting for current work to finish",
             Self::Approval => "Waiting for approval",
             Self::Queued => "Waiting for queued messages",
+            Self::Delivery => "Waiting for message delivery or a reply",
             Self::Terminal => "Close the terminal to continue",
             Self::External => "Exit the provider in the terminal to continue",
             Self::Reconciling => "Checking conversation history",
@@ -251,30 +255,26 @@ impl SessionTransfers {
             return Err(changed());
         }
         let _transition = self.transition_lock.acquire(session).await;
-        let source = self.source(session, true).await?;
+        let (mut source, admission) = self.before_freeze(session).await?;
         if source.provider != query.provider
             || source.ownership != offer.ownership
             || (source.revision != offer.revision && !request.after_work)
         {
             return Err(changed());
         }
-        if let Some(reason) = source.waiting
-            && !request.after_work
-        {
-            return Err(refuse(reason.reason()));
+        if admission.is_none() {
+            source.waiting.get_or_insert(Busy::Work);
         }
-        let _admission = if source.waiting.is_none() {
-            let admission = SESSION_WRITES
-                .try_write(session)
-                .ok_or_else(|| refuse("Finish current work before moving the session"))?;
+        if let Some(reason) = source.waiting {
+            if !request.after_work {
+                return Err(refuse(reason.reason()));
+            }
+        } else {
             self.provider_sessions
                 .require_writer(session, WriterRead::Current)
                 .await
                 .map_err(|_| refuse("Check the conversation history before moving it"))?;
-            Some(admission)
-        } else {
-            None
-        };
+        }
         let destination = if request.mode == Mode::Move {
             session
         } else {
@@ -339,9 +339,34 @@ impl SessionTransfers {
         self.hosted
             .with_grant(&grant, self.write(session, vec![guard, op.insert()?]))
             .await?;
+        drop(admission);
         lock(&self.previews).remove(&id);
         self.wake();
         self.status(session).await
+    }
+
+    // The transition is already held. Leave admission open for work that still needs
+    // to drain. An effect can commit between the first reading and the exclusive hold,
+    // so only the second snapshot can authorize capture.
+    pub(super) async fn before_freeze(
+        &self,
+        session: SessionId,
+    ) -> Result<(Source, Option<KeyWriteHold<'static, SessionId>>), HandlerError> {
+        let source = self.source(session, true).await?;
+        if source.waiting.is_some() {
+            return Ok((source, None));
+        }
+        let Some(admission) = SESSION_WRITES.try_write(session) else {
+            return Ok((source, None));
+        };
+        let current = self.source(session, true).await?;
+        if current.waiting.is_some() {
+            drop(admission);
+            // A watch dispatch that yielded to our hold still owns its queue entry.
+            self.watch_wake.notify_one();
+            return Ok((current, None));
+        }
+        Ok((current, Some(admission)))
     }
 
     pub(super) async fn source(
@@ -405,7 +430,7 @@ impl SessionTransfers {
                 } else if queued {
                     Some(Busy::Queued)
                 } else {
-                    None
+                    pending_messages(&reader, id)?
                 };
                 Ok(Some(Source {
                     provider: lead.binding.provider_name,
@@ -593,6 +618,39 @@ impl SessionTransfers {
         }
         Ok(response)
     }
+}
+
+fn pending_messages(
+    reader: &rusqlite::Connection,
+    session: SessionId,
+) -> rusqlite::Result<Option<Busy>> {
+    // Use the same live indices as delivery and withdrawal. A terminal address may
+    // alias a session id without either end writing to this session's log.
+    for message in held_for(reader, session, None)? {
+        if message.source == MessageSource::Hosted(session)
+            || (!message.send.is_terminal_target && message.send.target_session_id == session)
+        {
+            return Ok(Some(if message.handed_over {
+                Busy::Delivery
+            } else {
+                Busy::Queued
+            }));
+        }
+    }
+    // Outbound messages to another computer have their own pending index. A
+    // reservation without a readable original cannot be resumed by the outbox.
+    let mut pending = reader.prepare(
+        "SELECT message_id FROM session_peer_deliveries
+         WHERE session_id=? AND finished=0
+           AND json_extract(binding, '$.outgoing')=1 AND json_extract(binding, '$.terminal')=0",
+    )?;
+    for message in pending.query_map([session.text().as_str()], |row| row.get::<_, String>(0))? {
+        let message = message?;
+        if read_message_receipt(reader, session, &message)?.is_some() {
+            return Ok(Some(Busy::Delivery));
+        }
+    }
+    Ok(None)
 }
 
 fn selection(

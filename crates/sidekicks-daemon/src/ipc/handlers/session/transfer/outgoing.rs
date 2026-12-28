@@ -315,14 +315,18 @@ impl SessionTransfers {
         cancel: &CancellationToken,
     ) -> Result<(), HandlerError> {
         let session = op.plan.session_id;
+        // Hosted receipts commit with session events. A peer purge can retire a
+        // delivered message's outstanding reply without another event here.
         let mut events = self.followers.change_count(&session);
+        let mut refreshes = self.list_feed.refreshes();
         let mut terminals = self.shells.activity();
         loop {
             check_live(grant, endpoint, cancel)?;
             drop(events.borrow_and_update());
+            drop(refreshes.borrow_and_update());
             drop(terminals.borrow_and_update());
             let hold = self.transition_lock.acquire(session).await;
-            let source = self.source(session, true).await?;
+            let (source, admission) = self.before_freeze(session).await?;
             if source.provider != op.plan.provider
                 || (op.plan.mode == Mode::Move && source.ownership != op.revision)
             {
@@ -332,7 +336,7 @@ impl SessionTransfers {
                 return Err(refuse("Wait for terminal history to load and try again"));
             }
             let Some(busy) = source.waiting else {
-                let Some(_admission) = SESSION_WRITES.try_write(session) else {
+                let Some(_admission) = admission else {
                     drop(hold);
                     tokio::select! {
                         () = cancel.cancelled() => return Err(HandlerError::Canceled),
@@ -379,6 +383,8 @@ impl SessionTransfers {
             tokio::select! {
                 () = cancel.cancelled() => return Err(HandlerError::Canceled),
                 result = events.changed() => result.map_err(internal)?,
+                result = refreshes.changed(), if matches!(busy, Busy::Delivery) =>
+                    result.map_err(internal)?,
                 result = terminals.changed(), if matches!(busy, Busy::Terminal) =>
                     result.map_err(internal)?,
                 result = self.provider_sessions.conversation_writer(session,WriterRead::AfterExit),
