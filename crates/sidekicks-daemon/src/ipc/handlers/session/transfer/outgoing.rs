@@ -305,14 +305,17 @@ impl SessionTransfers {
         let mut events = self.followers.change_count(&session);
         let mut refreshes = self.list_feed.refreshes();
         let mut terminals = self.shells.activity();
+        // Withdrawing a refused continuation can retire its release without an event.
+        let mut commits = self.writer.follow_commits();
         loop {
             check_live(grant, endpoint, cancel)?;
             drop(events.borrow_and_update());
             drop(refreshes.borrow_and_update());
             drop(terminals.borrow_and_update());
+            drop(commits.borrow_and_update());
             let hold = self.transition_lock.acquire(session).await;
             let (source, admission) = self.before_freeze(session).await?;
-            if source.provider != op.plan.provider
+            if !source.accepts(&op.plan.provider, op.plan.follow_current)
                 || (op.plan.mode == Mode::Move && source.ownership != op.revision)
             {
                 return Err(changed());
@@ -369,6 +372,8 @@ impl SessionTransfers {
                     result.map_err(internal)?,
                 result = terminals.changed(), if matches!(busy, Busy::Terminal) =>
                     result.map_err(internal)?,
+                result = commits.changed(), if matches!(busy, Busy::Limit) =>
+                    result.map_err(internal)?,
                 result = self.provider_sessions.conversation_writer(session,WriterRead::AfterExit),
                     if matches!(busy, Busy::External) => {
                         if result.map_err(internal)? != ConversationWriter::Available {
@@ -381,7 +386,7 @@ impl SessionTransfers {
 
     async fn frozen(&self, op: &Operation) -> Result<(), HandlerError> {
         let source = self.source(op.plan.session_id, false).await?;
-        if source.provider != op.plan.provider
+        if !source.accepts(&op.plan.provider, op.plan.follow_current)
             || source.revision != op.plan.revision
             || (op.plan.mode == Mode::Move && source.ownership != op.revision)
         {
@@ -601,18 +606,20 @@ impl SessionTransfers {
             }
             repaired = true;
         }
-        if op.phase == Phase::Opening && received == Some(Phase::Canceled) {
-            check_live(grant, endpoint, cancel)?;
-            let _transition = self.transition_lock.acquire(session).await;
-            return self
-                .hosted
-                .with_grant(grant, self.write(session, op.hand_back()))
-                .await;
-        }
-        if received != Some(Phase::Complete) {
+        if op.phase != Phase::Opening {
             return Err(changed());
         }
-        self.write(session, vec![op.advance(Phase::Complete)]).await
+        // A terminal answer on the pinned channel is evidence of a committed
+        // outcome. Revocation stops further calls, but cannot undo that outcome.
+        // Settle only this opening, even if the grant ends while we wait locally.
+        match received {
+            Some(Phase::Canceled) => {
+                let _transition = self.transition_lock.acquire(session).await;
+                self.write(session, op.hand_back()).await
+            }
+            Some(Phase::Complete) => self.complete(op).await,
+            _ => Err(changed()),
+        }
     }
 }
 

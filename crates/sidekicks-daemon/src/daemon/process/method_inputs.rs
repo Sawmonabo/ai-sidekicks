@@ -665,6 +665,7 @@ pub(crate) async fn register_method_inputs(
     ));
     let forks = Arc::new(SessionForks {
         attachments: artifacts.payloads.clone(),
+        related_ranking: Arc::clone(&session.related_ranking),
         creation: Arc::clone(&workspace.creation),
         resume: Arc::new(ParentResume(Arc::clone(&session.provider_sessions))),
         read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),

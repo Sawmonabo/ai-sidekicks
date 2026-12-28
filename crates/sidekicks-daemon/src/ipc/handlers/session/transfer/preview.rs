@@ -31,6 +31,8 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::registry::{HandlerContext, HandlerError};
 use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_session::messaging::paused_queue::{MessageSource, held_for, read_message_receipt};
+use sidekicks_session::queue_store::QueueItemReader;
+use sidekicks_session::queue_store::limits::PendingLimit;
 use sidekicks_session::run::agent::read_session_lead;
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_std::keyed_lock::read_write::KeyWriteHold;
@@ -54,6 +56,7 @@ pub(super) struct Offer {
     ownership: SafeInt<1>,
     query: SessionTransferDestinationRequest,
     choices: SessionTransferDestinationResponse,
+    source_pinned: bool,
     files: Option<Sha256Hex>,
     source_checkout: Option<Sha256Hex>,
     selectable: std::collections::HashSet<String>,
@@ -64,6 +67,7 @@ pub(super) struct Offer {
 pub(super) enum Busy {
     Work,
     Approval,
+    Limit,
     Queued,
     Delivery,
     Terminal,
@@ -76,6 +80,7 @@ impl Busy {
         match self {
             Self::Work => "Waiting for current work to finish",
             Self::Approval => "Waiting for approval",
+            Self::Limit => "Waiting for a run to continue after a limit change",
             Self::Queued => "Waiting for queued messages",
             Self::Delivery => "Waiting for message delivery or a reply",
             Self::Terminal => "Close the terminal to continue",
@@ -92,6 +97,12 @@ pub(super) struct Source {
     pub(super) ownership: SafeInt<1>,
     pub(super) waiting: Option<Busy>,
     pub(super) folder: SessionWorkingFolder,
+}
+
+impl Source {
+    pub(super) fn accepts(&self, provider: &ProviderId, follow_current: bool) -> bool {
+        &self.provider == provider && !(self.pinned && follow_current)
+    }
 }
 
 impl SessionTransfers {
@@ -170,6 +181,7 @@ impl SessionTransfers {
             ownership: source.ownership,
             query,
             choices: choices.clone(),
+            source_pinned: source.pinned,
             deferrable: source.waiting.is_some(),
             files: workspace.as_ref().map(|w| w.revision.clone()),
             source_checkout,
@@ -234,6 +246,7 @@ impl SessionTransfers {
             || offer.device != device
             || offer.machine != request.machine_id
             || offer.revision != request.revision
+            || (offer.source_pinned && request.follow_current)
             || (request.after_work && !offer.deferrable)
             || request.files.as_ref().is_some_and(|files| {
                 Some(&files.revision) != offer.files.as_ref()
@@ -285,7 +298,7 @@ impl SessionTransfers {
         }
         let _transition = self.transition_lock.acquire(session).await;
         let (mut source, admission) = self.before_freeze(session).await?;
-        if source.provider != query.provider
+        if !source.accepts(&query.provider, request.follow_current)
             || source.ownership != offer.ownership
             || (source.revision != offer.revision && !request.after_work)
         {
@@ -459,6 +472,13 @@ impl SessionTransfers {
                     Some(Busy::Work)
                 } else if queued {
                     Some(Busy::Queued)
+                } else if QueueItemReader::new(&reader)
+                    .pending_limits(id, events.read_bound(&id, None))?
+                    .iter()
+                    .any(|end| matches!(end, PendingLimit::Current(_)))
+                {
+                    // Continue can owe a fresh send even when no messages are waiting.
+                    Some(Busy::Limit)
                 } else {
                     pending_messages(&reader, id)?
                 };

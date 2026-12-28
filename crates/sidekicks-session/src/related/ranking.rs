@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -38,6 +38,7 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement, te
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
+use sidekicks_store::events::session::ownership::writable_sql;
 use sidekicks_store::events::session::pending::PendingSessions;
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle};
@@ -63,24 +64,34 @@ const LINKS_OF_SESSION_SQL: &str = "
   SELECT source_session_id, kind, 0 AS is_source, use_count, last_at
     FROM session_links WHERE target_session_id = @sessionId";
 
-const STORED_RELATED_SQL: &str = "
-  SELECT related.related_session_id, session.name
+// A transfer can leave the peer on a different computer. Its address is still
+// useful, but Unlink requires both ends to be writable in the same transaction.
+static STORED_RELATED_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "
+  SELECT related.related_session_id, session.name,
+         session.id IS NOT NULL AND {} AND {}
     FROM session_related AS related
-    JOIN sessions AS session ON session.id = related.related_session_id
+    LEFT JOIN sessions AS session ON session.id = related.related_session_id
    WHERE related.session_id = ?
-   ORDER BY related.score DESC, related.related_session_id";
+   ORDER BY related.score DESC, related.related_session_id",
+        writable_sql("related.session_id"),
+        writable_sql("related.related_session_id")
+    )
+});
 
 const DELETE_RELATED_SQL: &str = "DELETE FROM session_related WHERE session_id = ?";
 
-// A session purged while its round was scored is gone from `sessions` by the time the round's
-// write runs, so the write stores no list for it and no entry naming it, and the purge leaves no
-// row behind.
+// Purging a session deletes both directions of its links. Recheck the edge in
+// the write so a stale round cannot reinsert that peer as a remote session.
 const REPLACE_RELATED_SQL: &str = "
   INSERT INTO session_related (session_id, related_session_id, score)
   SELECT @sessionId, scored.value ->> '$[0]', scored.value ->> '$[1]'
     FROM json_each(@scores) AS scored
-    JOIN sessions AS related ON related.id = scored.value ->> '$[0]'
-   WHERE EXISTS (SELECT 1 FROM sessions WHERE id = @sessionId)";
+   WHERE EXISTS (SELECT 1 FROM sessions WHERE id = @sessionId)
+     AND EXISTS (SELECT 1 FROM session_links
+                  WHERE (source_session_id = @sessionId AND target_session_id = scored.value ->> '$[0]')
+                     OR (target_session_id = @sessionId AND source_session_id = scored.value ->> '$[0]'))";
 
 /// Why a session's related list could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -257,7 +268,11 @@ impl SessionRelatedRanking {
         followed.retain(|_, count| count.receiver_count() > 0);
         followed
             .entry(*session_id)
-            .or_insert_with(|| watch::Sender::new(0))
+            .or_insert_with(|| {
+                // A restart may have interrupted scoring after a transfer committed.
+                self.changed.add(*session_id);
+                watch::Sender::new(0)
+            })
             .subscribe()
     }
 
@@ -604,18 +619,19 @@ fn read_stored(
 ) -> rusqlite::Result<SessionRelatedListUpdate> {
     let strongest_links = strongest_links_of(link_ends_of(connection, &session_id)?, now);
     let session_text = session_id.text();
-    let mut statement = connection.prepare_cached(STORED_RELATED_SQL)?;
+    let mut statement = connection.prepare_cached(&STORED_RELATED_SQL)?;
     let stored = statement.query_map([session_text.as_str()], |row| {
         Ok((
             text_column(row, 0, |text| SessionId::new(&text))?,
             optional_text_column(row, 1, FreeFormText::new)?,
+            row.get::<_, bool>(2)?,
         ))
     })?;
     let mut related = Vec::new();
     // A link removed since the last re-score keeps its stored row until the next one, and the list
     // names linked sessions only.
     for row in stored {
-        let (related_session_id, name) = row?;
+        let (related_session_id, name, writable) = row?;
         let Some(pair) = strongest_links.get(&related_session_id) else {
             continue;
         };
@@ -630,7 +646,7 @@ fn read_stored(
             } else {
                 None
             },
-            removable: pair.is_removable,
+            removable: writable && pair.is_removable,
         });
     }
     Ok(SessionRelatedListUpdate {
@@ -639,7 +655,8 @@ fn read_stored(
     })
 }
 
-fn link_ends_of(
+/// All edges touching a session, including peers with no local session row.
+pub(crate) fn link_ends_of(
     connection: &Connection,
     session_id: &SessionId,
 ) -> rusqlite::Result<Vec<SessionLinkEnd>> {

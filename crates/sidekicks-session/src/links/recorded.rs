@@ -5,7 +5,9 @@ use std::borrow::Cow;
 
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::statement::{
+    DATABASE_NOW_SQL, StatementBindings, WriteStatement, text_binding,
+};
 
 // A repeat of the same pair and kind is one more use: `messaged` counts the messages traded.
 const RECORD_LINK_SQL: &str = "INSERT INTO session_links
@@ -39,6 +41,27 @@ pub fn recorded_session_link_statement(link: &RecordedSessionLink) -> WriteState
             text_binding("@targetSessionId", link.target_session_id.text().as_str()),
             text_binding("@kind", <&'static str>::from(link.kind)),
             text_binding("@occurredAt", &link.occurred_at),
+        ]),
+        expected_row_count: None,
+    }
+}
+
+/// Confirm a remote copy on its original computer. The parent can be purged after
+/// capture, and the child may already have moved here before the receipt arrived.
+pub fn acknowledge_copy_statement(child: SessionId, parent: SessionId) -> WriteStatement {
+    WriteStatement {
+        sql: format!(
+            "INSERT INTO session_links
+              (source_session_id,target_session_id,kind,use_count,first_at,last_at)
+             SELECT ?,id,?,1,{DATABASE_NOW_SQL},{DATABASE_NOW_SQL}
+               FROM sessions WHERE id=?
+             ON CONFLICT(source_session_id,target_session_id,kind) DO NOTHING"
+        )
+        .into(),
+        bindings: StatementBindings::Positional(vec![
+            child.to_string().into(),
+            <&str>::from(SessionLinkKind::CopiedFrom).to_owned().into(),
+            parent.to_string().into(),
         ]),
         expected_row_count: None,
     }

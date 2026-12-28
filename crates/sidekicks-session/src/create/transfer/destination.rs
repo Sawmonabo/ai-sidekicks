@@ -372,11 +372,16 @@ impl SessionForks {
         let stop = cancel.clone();
         let store = Arc::clone(&self.attachments);
         let damaged = Arc::clone(&self.read_damaged_from_sequence);
-        let (mut incoming, prepared) = self
+        let (mut incoming, prepared, related) = self
             .creation
             .reads
             .read(ReadLength::Long, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
+                let related = if activate {
+                    capture.state.affected_sessions(&snapshot, session)?
+                } else {
+                    Default::default()
+                };
                 let incoming = history::restore(
                     &snapshot,
                     &*damaged,
@@ -389,7 +394,7 @@ impl SessionForks {
                     mount,
                     &stop,
                 )?;
-                Ok::<_, TransferError>((incoming, prepared))
+                Ok::<_, TransferError>((incoming, prepared, related))
             })
             .await?;
         if previous.is_some() != incoming.returning {
@@ -619,6 +624,8 @@ impl SessionForks {
             }
             return Err(error.into());
         }
+        self.related_ranking
+            .rescore_around(related.into_iter().chain([plan.session_id]));
         Ok(Installation::Ready)
     }
 }

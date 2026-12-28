@@ -60,6 +60,7 @@ use crate::checkpoints::put_back::{CheckpointFiles, HeldFilePlan, PutBackError};
 use crate::checkpoints::restore_cuts::FilesPutBack;
 use crate::console_state::auto_memory_change_statement;
 use crate::links::recorded::{RecordedSessionLink, recorded_session_link_statement};
+use crate::related::ranking::SessionRelatedRanking;
 use crate::run::agent::SessionLead as StoredLead;
 use crate::run::conversation_anchors::ActivePrompts;
 use crate::tool_server_switch_offs::inherit_switch_offs;
@@ -98,6 +99,8 @@ pub struct SessionForks {
     pub creation: Arc<SessionCreation>,
     /// Grants child manifests for selected parent attachments and verifies transferred bytes.
     pub attachments: Arc<dyn super::transfer::TransferAttachments>,
+    /// Refreshes the peers affected by a committed transfer on either computer.
+    pub related_ranking: Arc<SessionRelatedRanking>,
     /// The queue's provider session composer.
     pub resume: Arc<dyn ForkResume>,
     /// The session log's readable limits.

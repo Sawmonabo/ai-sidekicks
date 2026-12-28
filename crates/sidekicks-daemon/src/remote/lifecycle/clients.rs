@@ -49,6 +49,7 @@ impl RemoteControl {
     pub(super) async fn end_deliveries(&self) {
         self.messages.end_machine_deliveries().await;
         if let Some(transfers) = self.transfers.get().and_then(Weak::upgrade) {
+            transfers.wake();
             transfers.retire_incoming().await;
         }
     }

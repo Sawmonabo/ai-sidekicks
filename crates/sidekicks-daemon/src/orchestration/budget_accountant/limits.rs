@@ -23,6 +23,7 @@ use sidekicks_session::directory::lookups::{ENDED_SESSION_STATES_SQL, write_whil
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::read::read_session_live_runs;
 use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_std::keyed_wait::KeyedWaits;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::retry::waits::RETRY_WAITS;
@@ -30,10 +31,12 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::database::writer::{CommitHook, DatabaseWriter};
+use sidekicks_store::events::log_service::SessionAppendRefusal;
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventLinkage,
 };
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
+use sidekicks_store::events::session::ownership;
 use sidekicks_store::events::session::read::session_read_bound;
 use tokio::runtime::Handle;
 
@@ -96,6 +99,9 @@ impl LimitChanges {
             let weak = weak.clone();
             let following = followers.follow_all(move |event| {
                 let envelope = &event.envelope;
+                if envelope.is_historical() {
+                    return Ok(());
+                }
                 let kind = envelope.event_type();
                 let reports = Reports {
                     spend: matches!(
@@ -181,12 +187,13 @@ impl LimitChanges {
                  FROM session_budgets b JOIN sessions s ON s.id=b.session_id
                  LEFT JOIN runs r ON r.session_id=b.session_id
                  LEFT JOIN session_events e ON e.run_id=r.run_id AND e.session_id=b.session_id
-                   AND e.run_version=r.run_version AND e.type IN (?1,?2)
+                   AND e.run_version=r.run_version AND e.historical=0 AND e.type IN (?1,?2)
                    AND NOT EXISTS (SELECT 1 FROM queue_limit_releases q WHERE q.end_event_id=e.id)
-                 WHERE s.state NOT IN ({}) AND
+                 WHERE s.state NOT IN ({}) AND {} AND
                        (b.spend_released_by IS NOT NULL OR b.tokens_raised_by IS NOT NULL)
                  GROUP BY b.session_id",
                     *ENDED_SESSION_STATES_SQL,
+                    ownership::writable_sql("s.id"),
                 );
                 let mut statement = reader.prepare(&sql)?;
                 let ends = [
@@ -223,11 +230,25 @@ impl LimitChanges {
         } else {
             pending.insert(session_id, reports);
             drop(pending);
-            runtime.spawn(Arc::clone(self).drain(session_id));
+            // Reserve the committed report before returning to the writer. Only the
+            // detached task can wait for an earlier capture to finish.
+            let admission = ownership::SESSION_WRITES.try_read(session_id);
+            let service = Arc::clone(self);
+            runtime.spawn(async move {
+                let hold = match admission {
+                    Some(hold) => hold,
+                    None => ownership::SESSION_WRITES.read(session_id).await,
+                };
+                service.drain(session_id, Arc::new(hold)).await;
+            });
         }
     }
 
-    async fn drain(self: Arc<Self>, session_id: SessionId) {
+    async fn drain(
+        self: Arc<Self>,
+        session_id: SessionId,
+        admission: Arc<KeyReadHold<'static, SessionId>>,
+    ) {
         let mut waits = RETRY_WAITS.into_iter();
         loop {
             let reports = {
@@ -240,10 +261,19 @@ impl LimitChanges {
                 }
                 next
             };
-            let result = {
+            let result = async {
                 let _held = self.changes.acquire(session_id).await;
-                self.check(session_id, reports).await
-            };
+                if ownership::writable_through::<BudgetAccountantError>(
+                    &self.accountant.pool,
+                    session_id,
+                )
+                .await?
+                {
+                    self.check(session_id, reports, &admission).await?;
+                }
+                Ok::<_, HandlerError>(())
+            }
+            .await;
             if let Err(error) = result {
                 if matches!(error, HandlerError::Internal(_))
                     && let Some(wait) = waits.next()
@@ -269,7 +299,14 @@ impl LimitChanges {
         change: Change,
         device: DeviceId,
     ) -> Result<SessionBudgetState, HandlerError> {
+        // This task can outlive the caller's admission after a disconnect.
+        let Some(hold) =
+            ownership::admit::<BudgetAccountantError>(&self.accountant.pool, session_id).await?
+        else {
+            return Err(HandlerError::Refused(SessionAppendRefusal::ReadOnly.into()));
+        };
         Arc::clone(&self.changes).run_held(session_id, async move {
+            let admission = Arc::new(hold);
             let previous = self.accountant.budget(session_id).await?;
             let mut limits = SessionLimits {
                 spend_limit: previous.spend_limit_usd_micros,
@@ -295,7 +332,7 @@ impl LimitChanges {
             if reports.spend {
                 self.queue.admission().note_spend_change(session_id);
             }
-            if let Err(error) = self.check(session_id, reports).await {
+            if let Err(error) = self.check(session_id, reports, &admission).await {
                 if matches!(error, HandlerError::Internal(_)) {
                     self.note(&Handle::current(), session_id, reports);
                 }
@@ -309,19 +346,24 @@ impl LimitChanges {
         }).await.map_err(internal)?
     }
 
-    async fn check(&self, session_id: SessionId, reports: Reports) -> Result<(), HandlerError> {
+    async fn check(
+        &self,
+        session_id: SessionId,
+        reports: Reports,
+        admission: &Arc<KeyReadHold<'static, SessionId>>,
+    ) -> Result<(), HandlerError> {
         if (reports.spend || reports.interrupted)
             && let Some(limit) = self.accountant.is_at_spend_limit(session_id).await?
         {
             self.stop(session_id, limit).await?;
         } else if reports.interrupted {
-            self.release(session_id).await?;
+            self.release(session_id, admission).await?;
         }
         if reports.stopped
             && let Some(device) = self.raising_device(session_id, false).await?
         {
             self.queue
-                .continue_token_limited_runs(session_id, device)
+                .continue_token_limited_runs(session_id, device, admission)
                 .await?;
         }
         Ok(())
@@ -352,14 +394,18 @@ impl LimitChanges {
             .await?)
     }
 
-    async fn release(&self, session_id: SessionId) -> Result<(), HandlerError> {
+    async fn release(
+        &self,
+        session_id: SessionId,
+        admission: &Arc<KeyReadHold<'static, SessionId>>,
+    ) -> Result<(), HandlerError> {
         let Some(device) = self.raising_device(session_id, true).await? else {
             return Ok(());
         };
         let statement = hold_statement(session_id, false);
         write_while_session_exists(&self.writer, &session_id, statement).await?;
         self.queue
-            .continue_spend_limited_runs(session_id, device)
+            .continue_spend_limited_runs(session_id, device, admission)
             .await?;
         Ok(())
     }

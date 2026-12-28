@@ -2,7 +2,7 @@
 //! racing the notification that its last provider acknowledged the stop.
 
 use std::error::Error;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use rusqlite::{OptionalExtension as _, named_params};
 use sidekicks_contracts::agent::tree::ChildHandle;
@@ -29,8 +29,11 @@ use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::read::{read_run_through, safe_run_version};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::keyed_lock::KeyHold;
+use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_store::events::log_service::SessionAppendRefusal;
+use sidekicks_store::events::session::ownership;
 use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
 
 use super::RunQueue;
@@ -46,7 +49,8 @@ static LIMITED_RUNS: LazyLock<String> = LazyLock::new(|| {
         JOIN session_events e ON e.session_id = r.session_id AND e.run_id = r.run_id
         LEFT JOIN agent_tree_nodes n ON n.own_run_id = r.run_id
         WHERE r.session_id = @session AND r.state = @state
-          AND e.type = @ended AND e.run_version = r.run_version AND {} AND e.sequence = (
+          AND e.type = @ended AND e.historical=0 AND e.run_version = r.run_version AND {}
+          AND e.sequence = (
               SELECT MAX(last.sequence) FROM session_events last
               WHERE last.session_id = r.session_id AND last.run_id = r.run_id
                 AND last.type = @ended AND {})
@@ -80,9 +84,10 @@ impl RunQueue {
         &self,
         session_id: SessionId,
         device: DeviceId,
+        admission: &Arc<KeyReadHold<'static, SessionId>>,
     ) -> Result<(), QueueError> {
         self.admission.note_run_change(session_id);
-        self.continue_limited(session_id, device, Raised::Spend)
+        self.continue_limited(session_id, device, Raised::Spend, admission)
             .await
     }
 
@@ -91,8 +96,9 @@ impl RunQueue {
         &self,
         session_id: SessionId,
         device: DeviceId,
+        admission: &Arc<KeyReadHold<'static, SessionId>>,
     ) -> Result<(), QueueError> {
-        self.continue_limited(session_id, device, Raised::Tokens)
+        self.continue_limited(session_id, device, Raised::Tokens, admission)
             .await
     }
 
@@ -101,6 +107,7 @@ impl RunQueue {
         session_id: SessionId,
         device: DeviceId,
         raised: Raised,
+        admission: &Arc<KeyReadHold<'static, SessionId>>,
     ) -> Result<(), QueueError> {
         let (hold, settled) = self.session_lock.hold_settled(session_id).await;
         let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
@@ -177,7 +184,7 @@ impl RunQueue {
             )
             .await?;
         match settled {
-            Ok(()) => self.settle_limit_releases(&hold).await,
+            Ok(()) => self.settle_limit_releases(&hold, Some(admission)).await,
             Err(QueueError::SettlementPending(_)) => Ok(()),
             Err(error) => Err(error),
         }
@@ -197,6 +204,11 @@ impl RunQueue {
             return Ok(None);
         };
         let session_id = run.session_id;
+        // This call names only a run. The regular resume goes through the engine's
+        // ownership check, but a step continuation can queue work before entering it.
+        let Some(_admission) = ownership::admit::<QueueError>(&self.pool, session_id).await? else {
+            return Err(QueueError::Refused(SessionAppendRefusal::ReadOnly.into()));
+        };
         // Own this exact end before taking the queue. A concurrent press
         // waits here and then reads the grant the first one may have saved.
         let _end = self.continuing_limits.acquire((run_id, run.version)).await;
@@ -315,6 +327,7 @@ impl RunQueue {
     pub(super) async fn settle_limit_releases(
         &self,
         hold: &KeyHold<'_, SessionId>,
+        admission: Option<&Arc<KeyReadHold<'static, SessionId>>>,
     ) -> Result<(), QueueError> {
         let session_id = *hold.key();
         let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
@@ -337,9 +350,22 @@ impl RunQueue {
                 Ok::<_, QueueError>((pending, granted))
             })
             .await?;
-        if (pending.is_empty() && granted.is_none())
-            || self.admission.reached_limit(session_id).await?.is_some()
-        {
+        if pending.is_empty() && granted.is_none() {
+            return Ok(());
+        }
+        // Settlement can run on a read or recovery. Never wait for capture with the
+        // queue held. Pass this admission to each send that leaves the queue lock.
+        let admission = match admission {
+            Some(hold) => Arc::clone(hold),
+            None => {
+                let Some(hold) = ownership::admit::<QueueError>(&self.pool, session_id).await?
+                else {
+                    return Ok(());
+                };
+                Arc::new(hold)
+            }
+        };
+        if self.admission.reached_limit(session_id).await?.is_some() {
             return Ok(());
         }
         self.refuse_unchangeable(session_id).await?;
@@ -369,7 +395,7 @@ impl RunQueue {
                 continue;
             }
             drop(end);
-            self.continue_after_release(session_id, release);
+            self.continue_after_release(session_id, release, Arc::clone(&admission));
         }
         Ok(())
     }
@@ -505,9 +531,15 @@ impl RunQueue {
 
     // Neither dispatch preparation nor provider recovery can hold the queue
     // lock. Reserve this exact end until the caller has rechecked it.
-    fn continue_after_release(&self, session_id: SessionId, release: LimitRelease) {
+    fn continue_after_release(
+        &self,
+        session_id: SessionId,
+        release: LimitRelease,
+        admission: Arc<KeyReadHold<'static, SessionId>>,
+    ) {
         let queue = self.this.clone();
         self.releases.spawn(async move {
+            let _admission = admission;
             let Some(queue) = queue.upgrade() else { return };
             let Ok(_end) = queue
                 .continuing_limits

@@ -116,9 +116,14 @@ pub(crate) struct SessionTransfers {
     acceptance: Arc<KeyedLock<SessionTransferId>>,
     // Serialize each operation's disk and receipt writes, including late block calls.
     operations: Arc<KeyedLock<SessionTransferId>>,
-    readers: Arc<Mutex<BTreeMap<SessionId, watch::Sender<()>>>>,
+    readers: Arc<Mutex<BTreeMap<SessionId, Reader>>>,
     wake: watch::Sender<()>,
     running: Mutex<BTreeMap<SessionTransferId, CancellationToken>>,
+}
+
+struct Reader {
+    changes: watch::Sender<()>,
+    depends_on_connection: bool,
 }
 
 /// Register both public controls and the restricted peer methods. Fail on a duplicate.
@@ -230,6 +235,12 @@ impl SessionTransfers {
     /// A new signed device reading or listener may release a pending transfer.
     pub(crate) fn wake(&self) {
         self.wake.send_replace(());
+        // Only unsettled handovers and retry controls depend on a live grant.
+        for reader in sidekicks_std::mutex_lock::lock(&self.readers).values() {
+            if reader.depends_on_connection {
+                reader.changes.send_replace(());
+            }
+        }
     }
 }
 

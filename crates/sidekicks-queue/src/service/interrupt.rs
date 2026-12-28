@@ -245,7 +245,7 @@ impl UnreleasedInterrupts for RunQueue {
             }
             // A limit release is a new send. A fault admitting it must not
             // prevent the person from changing or sending their own words.
-            if let Err(error) = self.settle_limit_releases(hold).await {
+            if let Err(error) = self.settle_limit_releases(hold, None).await {
                 tracing::warn!(
                     %session_id,
                     error = &error as &(dyn std::error::Error + 'static),

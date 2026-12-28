@@ -13,6 +13,7 @@ use sidekicks_contracts::session::transfer::{
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::registry::{CallOrigin, HandlerError};
+use sidekicks_session::links::recorded::acknowledge_copy_statement;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
@@ -25,14 +26,16 @@ use sidekicks_store::events::session::read::SessionLogReadError;
 use sidekicks_workspace::working_folder::WorkingFolderReadError;
 use tokio::sync::watch;
 
-use super::{SessionTransfers, changed, internal};
+use super::preview::words;
+use super::{Endpoint, Reader, SessionTransfers, changed, internal};
 
 const BY_ID: &str = "SELECT plan, destination_session_id, incoming, revision, phase, pin,
     request_digest, inventory_digest, total, retry, reason, storage, discard_pending
     FROM session_transfers WHERE id=?";
 
 const STATUS: &str = "SELECT t.id, t.session_id, t.machine_id, t.destination_session_id,
-    t.mode, t.phase, t.verified, t.total, t.retry, t.reason, json_extract(t.plan, '$.deviceId')
+    t.mode, t.phase, t.verified, t.total, t.retry, t.reason,
+    json_extract(t.plan, '$.deviceId'), t.pin
     FROM session_transfers t LEFT JOIN session_owners o ON o.session_id=t.session_id
     WHERE t.incoming=0 AND t.session_id=?1
     AND (t.id=?2 OR (?2 IS NULL AND (o.transfer_id IS NULL OR o.transfer_id=t.id
@@ -150,12 +153,14 @@ impl Operation {
             "UPDATE session_transfers SET phase=?, retry=0, reason=NULL,
                verified=CASE WHEN ? IN ('checking','opening','complete')
                          THEN total ELSE verified END
-             WHERE id=? AND phase=? AND retry=0",
+             WHERE id=? AND phase=? AND retry=0 AND pin=? AND revision=?",
             vec![
                 phase(next),
                 phase(next),
                 self.plan.transfer_id.to_string().into(),
                 phase(self.phase),
+                self.pin.clone().into(),
+                i64::from(self.revision).into(),
             ],
         )
     }
@@ -218,12 +223,14 @@ impl Operation {
     pub(super) fn hand_back(&self) -> Vec<WriteStatement> {
         let mut changes = vec![statement(
             "UPDATE session_transfers SET phase='failed', retry=0, reason=?
-             WHERE id=? AND phase='opening' AND incoming=0",
+             WHERE id=? AND phase='opening' AND incoming=0 AND pin=? AND revision=?",
             vec![
                 "Destination changed · Review the transfer again"
                     .to_owned()
                     .into(),
                 self.plan.transfer_id.to_string().into(),
+                self.pin.clone().into(),
+                i64::from(self.revision).into(),
             ],
         )];
         if self.plan.mode == Mode::Move {
@@ -261,6 +268,20 @@ impl Operation {
 }
 
 impl SessionTransfers {
+    /// A completed receipt publishes the same child-to-parent edge on the sending computer.
+    pub(super) async fn complete(&self, op: &Operation) -> Result<(), HandlerError> {
+        let session = op.plan.session_id;
+        let mut writes = vec![op.advance(Phase::Complete)];
+        if op.plan.mode == Mode::Copy {
+            writes.push(acknowledge_copy_statement(op.destination, session));
+        }
+        self.write(session, writes).await?;
+        self.forks
+            .related_ranking
+            .rescore_around([session, op.destination]);
+        Ok(())
+    }
+
     pub(super) async fn read<T: Send + 'static>(
         &self,
         query: impl FnOnce(&Connection) -> Result<T, ReadError> + Send + 'static,
@@ -314,8 +335,9 @@ impl SessionTransfers {
             .write_then(
                 statements,
                 Box::new(move |_| {
-                    if let Some(notice) = lock(&readers).get(&session) {
-                        notice.send_replace(());
+                    if let Some(notice) = lock(&readers).get_mut(&session) {
+                        notice.depends_on_connection = false;
+                        notice.changes.send_replace(());
                     }
                     list.refresh([session]);
                     wake.notify_one();
@@ -333,16 +355,20 @@ impl SessionTransfers {
 
     pub(super) fn subscribe(&self, session: SessionId) -> watch::Receiver<()> {
         let mut signals = lock(&self.readers);
-        signals.retain(|_, entry| entry.receiver_count() != 0);
+        signals.retain(|_, entry| entry.changes.receiver_count() != 0);
         signals
             .entry(session)
-            .or_insert_with(|| watch::Sender::new(()))
+            .or_insert_with(|| Reader {
+                changes: watch::Sender::new(()),
+                depends_on_connection: false,
+            })
+            .changes
             .subscribe()
     }
 
     pub(super) fn notify(&self, session: SessionId) {
         if let Some(signal) = lock(&self.readers).get(&session) {
-            signal.send_replace(());
+            signal.changes.send_replace(());
         }
     }
 
@@ -383,41 +409,82 @@ impl SessionTransfers {
         transfer: Option<SessionTransferId>,
         origin: CallOrigin,
     ) -> Result<SessionTransferStatus, HandlerError> {
-        self.read(move |db| {
-            let operation = db
-                .prepare_cached(STATUS)?
-                .query_row((id.to_string(), transfer.map(|id| id.to_string())), |row| {
-                    let allowed = controls(&origin, &row.get::<_, String>(10)?);
-                    let phase: Phase = text_column(row, 5, closed_word)?;
-                    Ok(SessionTransferProgress {
-                        transfer_id: text_column(row, 0, |s| SessionTransferId::new(&s))?,
-                        session_id: text_column(row, 1, |s| SessionId::new(&s))?,
-                        machine_id: text_column(row, 2, |s| {
-                            sidekicks_contracts::machine::id::MachineId::new(s)
-                                .ok_or(std::io::ErrorKind::InvalidData)
-                                .map_err(std::io::Error::from)
-                        })?,
-                        destination_session_id: text_column(row, 3, |s| SessionId::new(&s))?,
-                        mode: text_column(row, 4, closed_word)?,
-                        phase,
-                        verified_bytes: safe_int_column(row, 6)?,
-                        total_bytes: safe_int_column(row, 7)?,
-                        can_cancel: allowed
-                            && matches!(
-                                phase,
-                                Phase::Waiting
-                                    | Phase::Preparing
-                                    | Phase::Sending
-                                    | Phase::Checking
-                            ),
-                        can_retry: allowed && row.get(8)?,
-                        reason: optional_text_column(row, 9, FreeFormText::new)?,
+        let reading = self
+            .read(move |db| {
+                Ok(db
+                    .prepare_cached(STATUS)?
+                    .query_row((id.to_string(), transfer.map(|id| id.to_string())), |row| {
+                        let allowed = controls(&origin, &row.get::<_, String>(10)?);
+                        let phase: Phase = text_column(row, 5, closed_word)?;
+                        let retry = row.get::<_, bool>(8)?;
+                        let progress = SessionTransferProgress {
+                            transfer_id: text_column(row, 0, |s| SessionTransferId::new(&s))?,
+                            session_id: text_column(row, 1, |s| SessionId::new(&s))?,
+                            machine_id: text_column(row, 2, |s| {
+                                sidekicks_contracts::machine::id::MachineId::new(s)
+                                    .ok_or(std::io::ErrorKind::InvalidData)
+                                    .map_err(std::io::Error::from)
+                            })?,
+                            destination_session_id: text_column(row, 3, |s| SessionId::new(&s))?,
+                            mode: text_column(row, 4, closed_word)?,
+                            phase,
+                            verified_bytes: safe_int_column(row, 6)?,
+                            total_bytes: safe_int_column(row, 7)?,
+                            can_cancel: allowed
+                                && matches!(
+                                    phase,
+                                    Phase::Waiting
+                                        | Phase::Preparing
+                                        | Phase::Sending
+                                        | Phase::Checking
+                                ),
+                            can_retry: allowed && retry,
+                            reason: optional_text_column(row, 9, FreeFormText::new)?,
+                        };
+                        let pin = if phase == Phase::Opening || retry {
+                            Some(row.get::<_, String>(11)?)
+                        } else {
+                            None
+                        };
+                        Ok((progress, pin))
                     })
-                })
-                .optional()?;
-            Ok(SessionTransferStatus { operation })
+                    .optional()?)
+            })
+            .await?;
+        let Some((mut progress, pin)) = reading else {
+            return Ok(SessionTransferStatus { operation: None });
+        };
+        if let Some(pin) = pin {
+            if transfer.is_none()
+                && let Some(reader) = lock(&self.readers).get_mut(&id)
+            {
+                reader.depends_on_connection = true;
+            }
+            let endpoint = self
+                .hosted
+                .remote_grant()
+                .await
+                .and_then(|grant| Endpoint::of(&grant, &progress.machine_id));
+            let opening = progress.phase == Phase::Opening;
+            let unavailable = match endpoint {
+                Some(peer) if peer.pin == pin => None,
+                Some(_) if opening => {
+                    Some("Identity changed · Only the original computers can confirm the outcome")
+                }
+                Some(_) => Some("Computer identity changed · Cancel and review the transfer again"),
+                None if opening => Some(
+                    "Outcome unconfirmed · Reconnect the original computers using the same account",
+                ),
+                None => Some("Reconnect the original computers or cancel the transfer"),
+            };
+            if let Some(reason) = unavailable {
+                progress.can_retry = false;
+                progress.reason = Some(words(reason));
+            }
+        }
+        Ok(SessionTransferStatus {
+            operation: Some(progress),
         })
-        .await
     }
 }
 

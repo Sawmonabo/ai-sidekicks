@@ -295,6 +295,8 @@ impl SessionTransfers {
                     check(&grant, &endpoint, &op)?;
                     return self.installation_error(&op, error).await;
                 }
+                // A return can also settle a previous outbound move on this computer.
+                self.account_switch.follow_after_thaw(op.destination);
                 self.notify(op.destination);
                 self.watch_wake.notify_one();
                 self.wake();

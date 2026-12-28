@@ -26,6 +26,7 @@ use sidekicks_workspace::run_setup_gates::execution_root::pending_request_head;
 use super::{TransferError, TransferIds, changed};
 use crate::agent_tree::{agent_queue_handle, child_queue_agent};
 use crate::draft_store::read_held_draft;
+use crate::related::ranking::link_ends_of;
 use crate::review_note::store::{insert_note, portable_notes};
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -152,6 +153,23 @@ impl SessionStateCapture {
         ids.extend(self.staged.iter().map(|item| item.artifact));
     }
 
+    /// A return can drop a manual link. Keep both sets of endpoints so the former
+    /// neighbors' scores and subscriptions are refreshed after the write too.
+    pub(super) fn affected_sessions(
+        &self,
+        reader: &Connection,
+        session: SessionId,
+    ) -> rusqlite::Result<HashSet<SessionId>> {
+        let mut affected = HashSet::from([session]);
+        affected.extend(self.related.iter().map(|link| link.peer));
+        affected.extend(
+            link_ends_of(reader, &session)?
+                .into_iter()
+                .map(|link| link.other_session_id),
+        );
+        Ok(affected)
+    }
+
     pub(super) fn restore(
         self,
         ids: &mut TransferIds,
@@ -223,8 +241,27 @@ impl SessionStateCapture {
             insert.expected_row_count = Some(1);
             statements.push(insert);
         }
+        // The current owner's manual links replace the frozen set in both directions.
+        // Links that record events are cumulative, including a copy's own parent edge.
+        statements.push(WriteStatement {
+            sql: Cow::Borrowed(
+                "DELETE FROM session_links WHERE kind=?2
+                 AND (source_session_id=?1 OR target_session_id=?1)",
+            ),
+            bindings: StatementBindings::Positional(vec![
+                session.to_string().into(),
+                <&str>::from(SessionLinkKind::Related).to_owned().into(),
+            ]),
+            expected_row_count: None,
+        });
+        let mut seen = HashSet::new();
         for relation in self.related {
-            if relation.peer == session {
+            let directed = relation.kind != SessionLinkKind::Related;
+            if relation.peer == session
+                || relation.peer == ids.source
+                || u32::try_from(relation.count.get()).is_err()
+                || !seen.insert((relation.peer, relation.kind, directed && relation.incoming))
+            {
                 return Err(changed());
             }
             let (from, to) = if relation.incoming {
@@ -238,6 +275,7 @@ impl SessionStateCapture {
                      (source_session_id,target_session_id,kind,use_count,first_at,last_at)
                      VALUES (?,?,?,?,?,?) ON CONFLICT DO UPDATE SET
                      use_count=max(use_count,excluded.use_count),
+                     first_at=min(first_at,excluded.first_at),
                      last_at=max(last_at,excluded.last_at)",
                 ),
                 bindings: StatementBindings::Positional(vec![
