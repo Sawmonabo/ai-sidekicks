@@ -4,7 +4,9 @@ import type { SettingsControl } from "../../types.js";
 
 const CACHE_HEADING = "Package cache";
 const OPERATIONS_HEADING = "Restart or stop it";
-const OPERATIONS_HINT = "Both stop whatever is in flight.";
+
+/** The consequence under either control, then under the confirmation question. */
+export const RUNNING_WORK_STOPS = "Running work stops";
 
 /** Each cache has its own confirmation and an address for the initial button only. */
 export const CACHE_CHOICES = [
@@ -68,8 +70,13 @@ export const RUNTIME_CONTROLS: Readonly<
   >
 > = {
   state: { id: "state", label: "State" },
-  stop: { id: "stop", label: "Stop", heading: OPERATIONS_HEADING, hint: OPERATIONS_HINT },
-  restart: { id: "restart", label: "Restart", heading: OPERATIONS_HEADING, hint: OPERATIONS_HINT },
+  stop: { id: "stop", label: "Stop", heading: OPERATIONS_HEADING, hint: RUNNING_WORK_STOPS },
+  restart: {
+    id: "restart",
+    label: "Restart",
+    heading: OPERATIONS_HEADING,
+    hint: RUNNING_WORK_STOPS,
+  },
   foldersThisMachineCanReach: {
     id: "folders-this-machine-can-reach",
     label: "Folders this computer can reach",

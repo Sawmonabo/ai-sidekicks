@@ -10,7 +10,7 @@ import { PreferenceToggleRow } from "#renderer/features/settings/components/Pref
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { copyShortText } from "#renderer/services/platform/clipboard/late-copy.js";
-import { WEB_MOMENTS, NOTIFICATION_CONTROLS } from "../controls.js";
+import { WEB_MOMENTS, NOTIFICATION_CONTROLS, deliveryHint } from "../controls.js";
 import { refusalWords } from "../outcome.js";
 import { NotificationRow, type NotificationFile } from "./NotificationRow.js";
 import { DeliverySecret } from "./DeliverySecret.js";
@@ -67,11 +67,11 @@ export function WebAddress(props: {
       <NotificationRow file={file} control={control} field="webAddress">
         <PreferenceToggleRow
           control={control}
-          descriptionLines={
+          descriptionLines={[
             delivery?.address.state === "empty"
-              ? [control.hint, "Save an address first."]
-              : [control.hint]
-          }
+              ? deliveryHint("Save an address first")
+              : control.hint,
+          ]}
           checked={settings.enabled}
           checkedByDefault={MACHINE_SETTINGS_DEFAULTS.notifications.webAddress.enabled}
           isPending={disabled || (!saved && !settings.enabled)}

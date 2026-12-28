@@ -19,7 +19,7 @@ import { PreferenceChoiceRow } from "#renderer/features/settings/components/Pref
 import { PreferenceToggleRow } from "#renderer/features/settings/components/PreferenceToggleRow.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { NOTIFICATION_CONTROLS } from "../controls.js";
+import { NOTIFICATION_CONTROLS, deliveryHint } from "../controls.js";
 import { NotificationRow, type NotificationFile } from "./NotificationRow.js";
 import { DeliverySecret } from "./DeliverySecret.js";
 import { DeliveryTest } from "./DeliveryTest.js";
@@ -85,10 +85,10 @@ export function EmailDigest(props: {
     (microsoft ? credentials.signIn === "signedIn" : credentials.passwordSaved);
   const reason =
     needsServer && !hasServer
-      ? "Add the mail server first."
+      ? "Add the mail server first"
       : microsoft
-        ? "Add the address and sign in first."
-        : "Add the address and its password first.";
+        ? "Add the address and sign in first"
+        : "Add the address and its password first";
   const locked = disabled || editing !== undefined;
   const save = (change: MailboxChange, expected = settings): void => {
     preferences.choose("notifications", { field: "mailbox", change, expected });
@@ -157,9 +157,9 @@ export function EmailDigest(props: {
       <NotificationRow file={file} field="emailDigest" control={control}>
         <PreferenceToggleRow
           control={control}
-          descriptionLines={
-            configured || waiting !== undefined ? [control.hint] : [control.hint, reason]
-          }
+          descriptionLines={[
+            configured || waiting !== undefined ? control.hint : deliveryHint(reason),
+          ]}
           checked={settings.enabled}
           checkedByDefault={DEFAULTS.enabled}
           isPending={locked || (!configured && !settings.enabled)}

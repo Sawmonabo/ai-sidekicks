@@ -8,6 +8,11 @@ const WEB_HEADING = "Send to a web address";
 const EMAIL_HEADING = "Email me what I have not seen";
 const COMPUTER_HEADING = "On this computer";
 
+/** Keep the privacy disclosure alongside the current setup instruction or delivery summary. */
+export function deliveryHint(line: string): string {
+  return `${line} · no transcript text`;
+}
+
 /** Search targets for notification settings. */
 export const NOTIFICATION_CONTROLS: Readonly<
   Record<
@@ -68,7 +73,7 @@ export const NOTIFICATION_CONTROLS: Readonly<
   webAddress: {
     id: "web-address",
     label: WEB_HEADING,
-    hint: "Send selected alerts to ntfy, Slack or another address · no transcript text",
+    hint: deliveryHint("Send selected alerts to ntfy, Slack or another address"),
   },
   address: {
     id: "address",
@@ -81,7 +86,7 @@ export const NOTIFICATION_CONTROLS: Readonly<
   emailDigest: {
     id: "email-digest",
     label: EMAIL_HEADING,
-    hint: "At most one email per period for unseen alerts · no transcript text",
+    hint: deliveryHint("At most one email per period for unseen alerts"),
   },
   sendTo: { id: "send-to", label: "Send to", heading: EMAIL_HEADING },
   mailServer: { id: "mail-server", label: "Mail server", heading: EMAIL_HEADING },

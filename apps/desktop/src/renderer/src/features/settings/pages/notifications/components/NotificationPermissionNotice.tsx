@@ -19,7 +19,7 @@ export function NotificationPermissionNotice({
     <AnnouncedLine
       element="p"
       className="meridian-settings-page__aside"
-      words={`${notice} The bell and the count inside the app keep working.`}
+      words={notice}
       politeness="polite"
     />
   );

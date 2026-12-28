@@ -1,6 +1,6 @@
 import { useSettingsPrerequisite } from "#renderer/features/settings/hooks/useSettingsControlLanding.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
-import { RUNTIME_CONTROLS } from "./controls.js";
+import { RUNNING_WORK_STOPS, RUNTIME_CONTROLS } from "./controls.js";
 // The Runtime page's blocks that call the daemon: its own reported status line, and the stop
 // and restart controls.
 //
@@ -83,23 +83,10 @@ const DAEMON_CONTROL_ORIGIN = "daemon-control";
 /** The code a rejected stop or restart that carried none of its own is reported under. */
 const DAEMON_CONTROL_FAILED = "daemon-control-failed";
 
-/** The line under each confirm's question: what either control interrupts. */
-const RUNNING_WORK_STOPS = "Running work stops";
-
-/** What each control does, and the question its confirm asks over its one line. Written once. */
-const CONTROL_COPY: Readonly<
-  Record<DaemonControl, { readonly verb: string; readonly question: string; readonly line: string }>
-> = {
-  stop: {
-    verb: RUNTIME_CONTROLS.stop.label,
-    question: "Stop the background service?",
-    line: RUNNING_WORK_STOPS,
-  },
-  restart: {
-    verb: RUNTIME_CONTROLS.restart.label,
-    question: "Restart the background service?",
-    line: RUNNING_WORK_STOPS,
-  },
+/** The question each control asks over its consequence. */
+const CONTROL_QUESTION: Readonly<Record<DaemonControl, string>> = {
+  stop: "Stop the background service?",
+  restart: "Restart the background service?",
 };
 
 /** What the blocks that call the daemon are handed. */
@@ -163,7 +150,9 @@ export function DaemonOperationsBlocks(props: DaemonOperationsBlocksProps): Reac
           >
             {operationsHeading.heading}
           </h3>
-          <p className="meridian-settings-page__aside">{operationsHeading.hint}</p>
+          {confirming === undefined && (
+            <p className="meridian-settings-page__aside">{operationsHeading.hint}</p>
+          )}
           {confirming === undefined ? (
             <div className="meridian-settings-page__actions">
               <button
@@ -174,7 +163,7 @@ export function DaemonOperationsBlocks(props: DaemonOperationsBlocksProps): Reac
                   askToConfirm("stop");
                 }}
               >
-                {CONTROL_COPY.stop.verb}
+                {RUNTIME_CONTROLS.stop.label}
               </button>
               <button
                 type="button"
@@ -184,7 +173,7 @@ export function DaemonOperationsBlocks(props: DaemonOperationsBlocksProps): Reac
                   askToConfirm("restart");
                 }}
               >
-                {CONTROL_COPY.restart.verb}
+                {RUNTIME_CONTROLS.restart.label}
               </button>
             </div>
           ) : (
@@ -439,13 +428,13 @@ function renderControlConfirm(
   onConfirm: () => void,
   onCancel: () => void,
 ): ReactNode {
-  const copy = CONTROL_COPY[control];
+  const question = CONTROL_QUESTION[control];
   return (
     <div className="meridian-settings-page__state">
       {/* The question appears on the press, holding its words, so it says them. */}
-      <AnnouncedLine element="div" words={`${copy.question} ${copy.line}`} politeness="polite">
-        <p>{copy.question}</p>
-        <p className="meridian-settings-page__aside">{copy.line}</p>
+      <AnnouncedLine element="div" words={`${question} ${RUNNING_WORK_STOPS}`} politeness="polite">
+        <p>{question}</p>
+        <p className="meridian-settings-page__aside">{RUNNING_WORK_STOPS}</p>
       </AnnouncedLine>
       {control === "stop" ? <TerminalDisconnectNotice /> : null}
       <div className="meridian-settings-page__actions">
@@ -458,7 +447,7 @@ function renderControlConfirm(
           focusableWhenDisabled
           onClick={onConfirm}
         >
-          {copy.verb}
+          {RUNTIME_CONTROLS[control].label}
         </Button>
         <Button
           className="meridian-settings-page__action meridian-action-button"
@@ -483,7 +472,7 @@ function renderControlSettlement(settlement: DaemonControlSettlement | undefined
   if (settlement === undefined) {
     return null;
   }
-  const verb = CONTROL_COPY[settlement.control].verb;
+  const verb = RUNTIME_CONTROLS[settlement.control].label;
   return (
     // A second press that settles the same way is a new settlement, said again.
     <AnnouncedLine
