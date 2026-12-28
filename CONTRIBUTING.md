@@ -26,7 +26,7 @@ Checkout-local tools and the WSL development output live in the ignored `.cache/
 
 ### Running the Windows development build
 
-After `pnpm windows:build`, use PowerShell. For a WSL checkout, first copy the complete `.cache/windows/desktop` folder to a local Windows drive. It includes the Windows desktop, both native modules, the service and CLI, PDFium, notices and a matching Linux guest runtime. The original checkout still runs the Linux desktop.
+After `pnpm windows:build`, use PowerShell. For a WSL checkout, first copy the complete `.cache/windows/desktop` folder to a local Windows drive. It includes the Windows desktop, its native modules, the service and CLI, PDFium, notices and a matching Linux guest runtime. The original checkout still runs the Linux desktop.
 
 | Run from | Start the Windows app | Optional desktop shortcut |
 | --- | --- | --- |

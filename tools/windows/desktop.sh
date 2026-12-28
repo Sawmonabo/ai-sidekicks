@@ -1,5 +1,9 @@
 # Sourced by from-wsl.sh after setup. Build both services from the same revision. The Windows
 # desktop gets its own native modules and a WSL guest, leaving the Linux Electron tree usable.
+if [[ ! -s pnpm-lock.yaml ]]; then
+  echo "The Windows desktop build requires a nonempty pnpm-lock.yaml." >&2
+  exit 1
+fi
 pnpm run build:desktop
 (
   source "$scratch/toolchain.sh"
@@ -15,23 +19,30 @@ cp "target/$target/debug/"{sidekicks,sidekicks-daemon}.exe "$bin/"
 node tools/runtime.mjs --target win-x64 --folder "$bin"
 node tools/runtime.mjs --wsl-output "$bin"
 
-# Deploy from the shared lockfile. Limit injection and hoisting to the Windows copy.
-pnpm --config.inject-workspace-packages=true --config.node-linker=hoisted \
-  --filter @ai-sidekicks/desktop --offline --prod --ignore-scripts deploy "$scratch/production"
+# The Linux install can skip Windows-only optional packages. Fetch missing ones from the lockfile.
+pnpm --config.os=win32 --config.inject-workspace-packages=true --config.node-linker=hoisted \
+  --config.lockfile-dir="$PWD" --config.shared-workspace-lockfile=true \
+  --config.force-legacy-deploy=false \
+  --filter @ai-sidekicks/desktop --prefer-offline --prod --ignore-scripts \
+  deploy "$scratch/production"
 cp -R apps/desktop/{package.json,resources} "$app/"
 cp -R apps/desktop/out/{main,preload,renderer,third-party-notices} "$app/out/"
 # Omit pnpm's private metadata and the Linux command symlinks in .bin.
 mkdir "$app/node_modules"
 mv "$scratch/production/node_modules/"* "$app/node_modules/"
+find "$app/node_modules" -type l -path '*/node_modules/.bin/*' -delete
 client="$app/node_modules/@ai-sidekicks/client-sdk"
 # Keep the Linux addon and its loader out of the Windows copy.
 mv "$client" "$scratch/host-client"
 mkdir "$client"
 cp crates/sidekicks-client-addon/js/package.json "$scratch/addon/"{index.js,index.d.ts,client-sdk.win32-x64-msvc.node} "$client/"
-if [[ ! -s "$app/node_modules/notify-status/notify-status.win32-x64-msvc.node" ]]; then
-  echo "The Windows notification module is missing." >&2
-  exit 1
-fi
+for file in notify-status/notify-status.win32-x64-msvc.node \
+            @koromix/koffi-win32-x64/{index.js,win32_x64/koffi.node}; do
+  if [[ ! -s "$app/node_modules/$file" ]]; then
+    echo "Missing Windows module file: $file" >&2
+    exit 1
+  fi
+done
 
 # Use the version and checksums installed from the lockfile. Keep the Windows copy separate
 # from the Linux Electron installation used by the renderer and the WSLg build.
