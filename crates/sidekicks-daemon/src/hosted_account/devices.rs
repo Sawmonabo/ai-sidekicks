@@ -118,9 +118,16 @@ pub(super) fn trusted_caller(
                     device_id,
                     channel_key: ChannelPublicKey::X25519 { public_key },
                     ..
-                } if id == device_id => Some(public_key.as_bytes() == channel_key),
-                TrustStatement::DeviceRevoked { device_id, .. } if id == device_id => Some(false),
-                _ => None,
+                } => (id == device_id).then(|| public_key.as_bytes() == channel_key),
+                TrustStatement::DeviceRevoked { device_id, .. } => {
+                    (id == device_id).then_some(false)
+                }
+                TrustStatement::DeviceRenamed { .. }
+                | TrustStatement::AccountPasskeyAdded { .. }
+                | TrustStatement::AccountPasskeyRemoved { .. }
+                | TrustStatement::MachineAdded { .. }
+                | TrustStatement::MachineRenamed { .. }
+                | TrustStatement::MachineRemoved { .. } => None,
             })
             .unwrap_or(false),
         CallOrigin::ForwardedMachine {
@@ -135,11 +142,16 @@ pub(super) fn trusted_caller(
                     machine_id,
                     channel_key: ChannelPublicKey::X25519 { public_key },
                     ..
-                } if id == machine_id => Some(public_key.as_bytes() == channel_key),
-                TrustStatement::MachineRemoved { machine_id, .. } if id == machine_id => {
-                    Some(false)
+                } => (id == machine_id).then(|| public_key.as_bytes() == channel_key),
+                TrustStatement::MachineRemoved { machine_id, .. } => {
+                    (id == machine_id).then_some(false)
                 }
-                _ => None,
+                TrustStatement::MachineRenamed { .. }
+                | TrustStatement::AccountPasskeyAdded { .. }
+                | TrustStatement::AccountPasskeyRemoved { .. }
+                | TrustStatement::DeviceLinked { .. }
+                | TrustStatement::DeviceRenamed { .. }
+                | TrustStatement::DeviceRevoked { .. } => None,
             })
             .unwrap_or(false),
     }

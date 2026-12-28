@@ -169,9 +169,9 @@ impl HostedSignIn {
     /// Restrict installation-owned actions to an authenticated local caller.
     /// Refuse a missing or forwarded identity, including another linked machine.
     pub(crate) fn require_local(&self, origin: &CallOrigin) -> Result<(), HandlerError> {
-        if !origin
+        if origin
             .local_device()
-            .is_some_and(|device| device.as_str() == self.services.machines.machine_id().as_str())
+            .is_none_or(|device| device.as_str() != self.services.machines.machine_id().as_str())
         {
             return Err(DomainError::new(
                 "Only available on this computer",

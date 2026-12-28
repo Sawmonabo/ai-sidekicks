@@ -255,16 +255,25 @@ async fn confirm_key(url: &Url, replacement: &Sha256Hex) -> Result<(), HandlerEr
         .config(url)
         .map_err(|error| HandlerError::Internal(Box::new(error)))?;
     let connect = connect_relay(Arc::new(config), url);
-    let reason = match timeout(CALL_TIMEOUT, connect).await {
-        Ok(Ok(_)) => return Ok(()),
-        Ok(Err(_)) if tls.refused() => return Err(mismatch().into()),
-        Ok(Err(_)) => RelayConnectionFailureReason::Unreachable,
-        Err(_) => RelayConnectionFailureReason::TimedOut,
+    let connection_failed = |reason| {
+        DomainError::new(
+            ACCOUNT_RELAY_UNREACHABLE,
+            RefusalCode::RelayConnectionFailed,
+        )
+        .with_detail(RelayConnectionFailedDetails { reason })
     };
-    Err(DomainError::new(
-        ACCOUNT_RELAY_UNREACHABLE,
-        RefusalCode::RelayConnectionFailed,
-    )
-    .with_detail(&RelayConnectionFailedDetails { reason })
-    .into())
+    let refusal = match timeout(CALL_TIMEOUT, connect).await {
+        Ok(Ok(_)) => return Ok(()),
+        Ok(Err(error)) => {
+            let refusal = if tls.refused() {
+                mismatch()
+            } else {
+                connection_failed(RelayConnectionFailureReason::Unreachable)
+            };
+            // DNS and TLS errors can name the endpoint. Keep just the I/O kind.
+            refusal.with_source(io::Error::from(error.kind()))
+        }
+        Err(error) => connection_failed(RelayConnectionFailureReason::TimedOut).with_source(error),
+    };
+    Err(refusal.into())
 }

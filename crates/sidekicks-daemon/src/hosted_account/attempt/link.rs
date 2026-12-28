@@ -1,6 +1,7 @@
 //! Join as this installation. Only the initiating device can sign the enrollment.
 //! Its link secret is discarded as soon as the comparison is ready.
 
+use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -58,7 +59,9 @@ impl HostedSignIn {
         request: AccountSignInLinkRequest,
         cancel: &CancellationToken,
     ) -> Result<(), HandlerError> {
-        let (origin, invitation) = parse_link(request.link)?;
+        let (origin, invitation) = parse_link(&request.link)?;
+        // Only the decoded secret is needed across the first wait.
+        drop(request);
         let mut session = self.begin(cancel).await?;
         let origin = check_origin(&session, origin)?;
         if cancel.is_cancelled() || self.services.stop.is_cancelled() {
@@ -199,7 +202,12 @@ impl HostedSignIn {
         let installed = self.services.identity.key().await.map_err(|error| {
             failed(match error {
                 IdentityKeyError::Lost | IdentityKeyError::Changed => Failure::MachineKeyChanged,
-                _ => Failure::CredentialStoreUnavailable,
+                IdentityKeyError::Store(_)
+                | IdentityKeyError::StoredPin
+                | IdentityKeyError::Read(_)
+                | IdentityKeyError::Query(_)
+                | IdentityKeyError::Write(_)
+                | IdentityKeyError::Random(_) => Failure::CredentialStoreUnavailable,
             })
         })?;
         let session = self.session.lock().await;
@@ -263,7 +271,15 @@ impl HostedSignIn {
                                 .identity
                                 .next_rejoin(current, &proposal.pairing_id)
                                 .await
-                                .map_err(|_error| failed(Failure::CredentialStoreUnavailable))?,
+                                .map_err(|error| {
+                                    // Only the key error's fixed message is safe here.
+                                    let cause: Box<dyn Error> = error.to_string().into();
+                                    tracing::warn!(
+                                        error = cause.as_ref(),
+                                        "could not prepare the next machine enrollment"
+                                    );
+                                    failed(Failure::CredentialStoreUnavailable)
+                                })?,
                         );
                     } else {
                         grant
@@ -350,7 +366,7 @@ impl Grant {
     }
 }
 
-fn parse_link(link: LinkAddress) -> Result<(SiteOrigin, Invitation), DomainError> {
+fn parse_link(link: &LinkAddress) -> Result<(SiteOrigin, Invitation), DomainError> {
     // Split before URL parsing so even a parse error cannot include the secret.
     let (issuer, fragment) = link
         .as_str()

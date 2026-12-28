@@ -67,10 +67,10 @@ impl RemoteGrant {
             return None;
         }
         match &reading.state {
-            State::Read { list, .. } if Self::enabled(list, &self.identity.machine_id) => {
-                Some(Arc::clone(list))
+            State::Read { list, .. } => {
+                Self::enabled(list, &self.identity.machine_id).then(|| Arc::clone(list))
             }
-            _ => None,
+            State::Waiting | State::Unread(_) => None,
         }
     }
 
@@ -90,7 +90,10 @@ impl RemoteGrant {
         let _closed = readings
             .wait_for(|reading| {
                 reading.displaced
-                    || matches!(&reading.state, State::Read { list, .. } if !Self::enabled(list, target))
+                    || matches!(
+                        &reading.state,
+                        State::Read { list, .. } if !Self::enabled(list, target)
+                    )
             })
             .await;
     }

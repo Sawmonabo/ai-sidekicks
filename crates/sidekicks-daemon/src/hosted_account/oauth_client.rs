@@ -321,21 +321,37 @@ struct ProcedureRefusal {
 // Only codes with local wording may leave the signed procedure reader.
 // Never surface the relay's message, even when its code is recognized.
 fn procedure_message(code: RefusalCode) -> Option<&'static str> {
-    Some(match code {
-        RefusalCode::MachinePermissionDenied => "No access to this computer",
-        RefusalCode::MachineRemoteControlOnlyAtThisComputer => {
-            "Turn on Remote Control at that computer"
-        }
-        RefusalCode::MachineRemoteControlOff => "Remote Control is off",
-        RefusalCode::MachineKeyChanged => ACCOUNT_MACHINE_KEY_CHANGED,
-        RefusalCode::DeviceStatementNotFound => "That statement isn’t on this account",
-        RefusalCode::DevicePushRefused => "Couldn’t update this device’s push address",
-        RefusalCode::DeviceStatementRefused => {
-            "Couldn’t verify the change · Check the device list and try again"
-        }
-        RefusalCode::DeviceLinkExpired => DEVICE_LINK_EXPIRED,
-        _ => return None,
-    })
+    const MESSAGES: &[(RefusalCode, &str)] = &[
+        (
+            RefusalCode::MachinePermissionDenied,
+            "No access to this computer",
+        ),
+        (
+            RefusalCode::MachineRemoteControlOnlyAtThisComputer,
+            "Turn on Remote Control at that computer",
+        ),
+        (
+            RefusalCode::MachineRemoteControlOff,
+            "Remote Control is off",
+        ),
+        (RefusalCode::MachineKeyChanged, ACCOUNT_MACHINE_KEY_CHANGED),
+        (
+            RefusalCode::DeviceStatementNotFound,
+            "That statement isn’t on this account",
+        ),
+        (
+            RefusalCode::DevicePushRefused,
+            "Couldn’t update this device’s push address",
+        ),
+        (
+            RefusalCode::DeviceStatementRefused,
+            "Couldn’t verify the change · Check the device list and try again",
+        ),
+        (RefusalCode::DeviceLinkExpired, DEVICE_LINK_EXPIRED),
+    ];
+    MESSAGES
+        .iter()
+        .find_map(|&(allowed, message)| (code == allowed).then_some(message))
 }
 
 /// A signed procedure can return only its own declared refusals, with matching
