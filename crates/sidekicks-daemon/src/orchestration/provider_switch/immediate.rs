@@ -1,6 +1,7 @@
 //! An immediate switch stops only the named agent's run. A dispatch without a confirmed stop
 //! leaves the binding intact, so a brief is never cut from a conversation still in progress.
 
+use std::error::Error;
 use std::sync::Arc;
 
 use sidekicks_contracts::agent::definition::AgentId;
@@ -13,6 +14,7 @@ use sidekicks_contracts::run::intervention::{
     AgentRunInterveneRequest, AgentRunInterveneResponse, InterventionInterruptRequest,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::binding_switch::target_binding;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_queue::admission::QueueAdmission;
@@ -108,7 +110,7 @@ impl ProviderSwitches {
                         return Ok(SwitchSettlement::Abandoned);
                     }
                     tracing::warn!(
-                        error = &*error,
+                        error = &RedactedError::new(error.as_ref()) as &(dyn Error + 'static),
                         "the target could not take the hand-over brief"
                     );
                     return self.finish_hand_over(&hand_over, false).await;
@@ -129,10 +131,10 @@ impl ProviderSwitches {
         switch_id: &SwitchId,
         interventions: &InterventionService,
     ) -> Result<SwitchSettlement, ProviderSwitchError> {
-        let row = self.read_row(agent_id).await?;
+        let mut row = self.read_row(agent_id).await?;
         let Some(mut pending) = row
             .pending_switch
-            .clone()
+            .take()
             .filter(|pending| &pending.switch.switch_id == switch_id)
         else {
             return Ok(SwitchSettlement::Abandoned);
@@ -189,7 +191,10 @@ impl ProviderSwitches {
                     | AgentRunInterveneResponse::Failed { .. },
                 ) => (false, false),
                 Err(error) => {
-                    tracing::warn!(%error, "the agent's interrupt failed");
+                    tracing::warn!(
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                        "the agent's interrupt failed"
+                    );
                     (false, false)
                 }
             };
@@ -221,6 +226,6 @@ impl ProviderSwitches {
                     .await;
             }
         }
-        self.settle(agent_id, switch_id.clone(), None).await
+        Box::pin(self.settle(agent_id, pending.switch.switch_id, None)).await
     }
 }
