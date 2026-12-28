@@ -3,14 +3,13 @@
 use std::fmt::Write as _;
 use std::future::{Ready, ready};
 
-use rusqlite::OptionalExtension as _;
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_contracts::wire::{AnyValue, instant::WireInstant, record::JsonRecord};
+use sidekicks_contracts::wire::{AnyValue, record::JsonRecord};
 use sidekicks_contracts::workflow::definition::builder::WorkflowEnabledUpdateRequest;
 use sidekicks_contracts::workflow::definition::document::{WorkflowDefinitionId, WorkflowDocument};
 use sidekicks_contracts::workflow::definition::methods::{
@@ -26,7 +25,6 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_policy::workflow_start::WorkflowAction;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::stored_column::text_column;
 
 use super::callback::{WorkflowCaller, WorkflowToolError as Error, WorkflowTools};
 use super::inputs::{
@@ -35,7 +33,7 @@ use super::inputs::{
 };
 use super::runs::{date, page};
 use crate::definitions::errors::DefinitionRefusal;
-use crate::definitions::library::{DocumentVersion, WorkflowLibrary, WorkflowLibraryError};
+use crate::definitions::library::{DocumentVersion, WorkflowLibrary};
 use crate::definitions::store::{
     WorkflowDefinitionStoreError, WorkflowSaveAuthor, mint_definition_id,
 };
@@ -447,7 +445,8 @@ impl WorkflowTools {
             .update(&request, author)
             .await
             .map_err(EditError::Save)?;
-        self.triggers
+        let outcome = self
+            .triggers
             .enable(
                 WorkflowEnabledUpdateRequest {
                     definition_id,
@@ -473,26 +472,6 @@ impl WorkflowTools {
         let status = if off {
             format!("{name} no longer runs on a schedule")
         } else {
-            let node_id = request.document.trigger.id;
-            let next = self
-                .engine
-                .reloader
-                .pool
-                .read(ReadLength::Short, move |connection| {
-                    Ok::<_, WorkflowLibraryError>(
-                        connection
-                            .query_row(
-                                "SELECT next_fire_at FROM workflow_triggers
-                     WHERE definition_id = ?1 AND node_id = ?2 AND enabled = 1
-                       AND next_fire_at IS NOT NULL",
-                                (definition_id.text().as_str(), node_id.as_str()),
-                                |row| text_column(row, 0, WireInstant::try_from),
-                            )
-                            .optional()?,
-                    )
-                })
-                .await
-                .map_err(|error| EditError::Request(error.into()))?;
             let mut status = if let Some(description) =
                 crate::triggers::schedule::describe(&request.document.trigger.params, None)
             {
@@ -508,7 +487,7 @@ impl WorkflowTools {
             } else {
                 format!("{name} runs {}", input.expression.as_str())
             };
-            if let Some(next) = next {
+            if let Some(next) = outcome.next_fire {
                 write!(status, " · next {}", date(&next)).expect("writing to a string");
             }
             status
@@ -560,7 +539,10 @@ impl WorkflowTools {
                 caller.and_then(|caller| caller.cancel_before_queue.as_ref()),
             )
             .await?;
-        Ok((name.as_str().to_owned(), answer.armed_trigger_count.get()))
+        Ok((
+            name.as_str().to_owned(),
+            answer.response.armed_trigger_count.get(),
+        ))
     }
 
     /// Runs a person's composer command through the same scheduler, saves and run controls.

@@ -9,6 +9,7 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use serde::de::DeserializeOwned;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::{Port, SafeInt};
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::workflow::definition::builder::{
@@ -117,11 +118,26 @@ pub struct WorkflowTriggers {
     sessions: watch::Sender<Option<Arc<dyn SessionForWorkflow>>>,
 }
 
+/// The switch receipt and the next occurrence at the time the worker applied it.
+pub(crate) struct EnableOutcome {
+    /// The public switch response.
+    pub(crate) response: WorkflowEnabledUpdateResponse,
+    /// The armed schedule's next fire, absent for other triggers and disarms.
+    pub(crate) next_fire: Option<WireInstant>,
+}
+
+// A concurrent save invalidates this attempt. Recovery must retry the latest
+// settings without disarming them, even if only the provider changed.
+enum ArmOutcome {
+    Armed(Option<WireInstant>),
+    Changed,
+}
+
 enum Command {
     Enable(
         WorkflowEnabledUpdateRequest,
         Option<WorkflowVersionId>,
-        oneshot::Sender<Result<WorkflowEnabledUpdateResponse, HandlerError>>,
+        oneshot::Sender<Result<EnableOutcome, HandlerError>>,
     ),
     Rotate(
         WorkflowWebhookTokenRotateRequest,
@@ -266,7 +282,7 @@ impl WorkflowTriggers {
         request: WorkflowEnabledUpdateRequest,
         selected: Option<WorkflowVersionId>,
         cancel: Option<&AppendCancellation>,
-    ) -> Result<WorkflowEnabledUpdateResponse, HandlerError> {
+    ) -> Result<EnableOutcome, HandlerError> {
         let (send, answer) = oneshot::channel();
         let permit = self
             .commands
@@ -288,7 +304,7 @@ impl WorkflowTriggers {
         let triggers = self.clone();
         builder.register::<WorkflowEnabledUpdate, _>(move |request, _| {
             let triggers = triggers.clone();
-            async move { triggers.enable(request, None, None).await }.boxed()
+            async move { Ok(triggers.enable(request, None, None).await?.response) }.boxed()
         })?;
         let commands = self.commands.clone();
         builder.register::<WorkflowWebhookTokenRotate, _>(move |request, _| {
@@ -422,7 +438,7 @@ impl Worker {
         &mut self,
         request: WorkflowEnabledUpdateRequest,
         selected: Option<WorkflowVersionId>,
-    ) -> Result<WorkflowEnabledUpdateResponse, HandlerError> {
+    ) -> Result<EnableOutcome, HandlerError> {
         let WorkflowEnabledUpdateRequest {
             definition_id,
             enabled,
@@ -436,20 +452,27 @@ impl Worker {
         if selected.is_some_and(|selected| selected != definition.version) {
             return Err(unarmable(WORKFLOW_CHANGED));
         }
-        if enabled {
-            self.arm(definition, false).await?;
+        let next_fire = if enabled {
+            match self.arm(definition, false).await? {
+                ArmOutcome::Armed(next) => next,
+                ArmOutcome::Changed => return Err(unarmable(WORKFLOW_CHANGED)),
+            }
         } else {
             self.services
                 .disarm(definition_id, definition.version)
                 .await?;
             self.withdraw(definition_id);
-        }
+            None
+        };
         self.reschedule();
         self.refresh_starts().await?;
-        Ok(WorkflowEnabledUpdateResponse {
-            definition_id,
-            enabled,
-            armed_trigger_count: SafeInt::from_usize(usize::from(enabled)),
+        Ok(EnableOutcome {
+            response: WorkflowEnabledUpdateResponse {
+                definition_id,
+                enabled,
+                armed_trigger_count: SafeInt::from_usize(usize::from(enabled)),
+            },
+            next_fire,
         })
     }
 
@@ -485,16 +508,23 @@ impl Worker {
                 self.disable(id, version).await;
                 continue;
             }
-            if let Err(error) = self.arm(definition, true).await {
-                tracing::error!(%id, error = &error as &(dyn Error + 'static), "a workflow could not rearm");
-                if matches!(error, HandlerError::Refused(_)) {
-                    self.disable(id, version).await;
-                } else {
-                    // Do not run stale settings or discard the saved cursor and pending fires.
-                    self.armed.remove(&id);
-                    self.retry.schedule();
+            match self.arm(definition, true).await {
+                Ok(ArmOutcome::Armed(_)) => continue,
+                Ok(ArmOutcome::Changed) => {}
+                Err(error) => {
+                    tracing::error!(
+                        %id, error = &error as &(dyn Error + 'static),
+                        "a workflow could not rearm"
+                    );
+                    if matches!(error, HandlerError::Refused(_)) {
+                        self.disable(id, version).await;
+                        continue;
+                    }
                 }
             }
+            // Do not run stale settings or discard the saved cursor and pending fires.
+            self.armed.remove(&id);
+            self.retry.schedule();
         }
         self.reschedule();
         if let Err(error) = self.refresh_starts().await {
@@ -549,7 +579,7 @@ impl Worker {
         &mut self,
         mut definition: Definition,
         recovering: bool,
-    ) -> Result<(), HandlerError> {
+    ) -> Result<ArmOutcome, HandlerError> {
         let id = definition.id;
         // A changed version can name new secrets without changing its trigger. Reuse the
         // watcher only after the owner has authorized that version.
@@ -591,7 +621,7 @@ impl Worker {
                 self.chains.notify_one();
             }
             armed.definition = definition;
-            return Ok(());
+            return Ok(ArmOutcome::Armed(armed.definition.next.clone()));
         }
         let node = &definition.node;
         if node.disabled == Some(true) || node.kind_version.get() != 1 {
@@ -605,9 +635,7 @@ impl Worker {
         if session.version != definition.version
             || session.placement.provider != definition.provider
         {
-            return Err(HandlerError::Internal(
-                "The workflow changed during arming.".into(),
-            ));
+            return Ok(ArmOutcome::Changed);
         }
         let existing = session.create.is_none().then_some(session.id);
         let placement = session.placement;
@@ -657,10 +685,14 @@ impl Worker {
             | WorkflowTriggerKind::Webhook
             | WorkflowTriggerKind::SubWorkflow => Source::Direct,
         };
-        self.services
+        let outcome = self
+            .services
             .save_arm(&definition, existing)
             .await
             .map_err(HandlerError::Internal)?;
+        if matches!(outcome, ArmOutcome::Changed) {
+            return Ok(outcome);
+        }
         if self.armed.get(&id).is_some_and(|previous| {
             matches!(previous.source, Source::Schedule(_))
                 && (!matches!(source, Source::Schedule(_))
@@ -694,7 +726,7 @@ impl Worker {
         );
         self.events.notify_one();
         self.chains.notify_one();
-        Ok(())
+        Ok(outcome)
     }
 
     fn reschedule(&mut self) {

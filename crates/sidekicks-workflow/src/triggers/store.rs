@@ -25,7 +25,7 @@ use sidekicks_store::database::writer::WriteError;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 
 use super::paused::QueuedFire;
-use super::{TriggerServices, webhook};
+use super::{ArmOutcome, TriggerServices, webhook};
 use crate::definitions::versions::history::current_version_guard;
 use crate::engine::ports::PortError;
 
@@ -264,7 +264,7 @@ impl TriggerServices {
         &self,
         definition: &Definition,
         session_id: Option<SessionId>,
-    ) -> Result<(), PortError> {
+    ) -> Result<ArmOutcome, PortError> {
         let id = definition.id;
         let node = &definition.node;
         let mut statements = Vec::new();
@@ -285,6 +285,8 @@ impl TriggerServices {
                 expected_row_count: None,
             });
         }
+        // Only the arm statement guards the selected version and provider.
+        let arm_index = statements.len();
         statements.push(WriteStatement {
             sql: ARM_SQL.into(),
             bindings: StatementBindings::Named(vec![
@@ -317,6 +319,13 @@ impl TriggerServices {
         ) {
             statements.push(definition.state("event", &definition.cursor.to_string()));
         }
+        let failed = |refused, cause: PortError| {
+            if refused == Some(arm_index) {
+                Ok(ArmOutcome::Changed)
+            } else {
+                Err(cause)
+            }
+        };
         if let Some(session_id) = session_id {
             let payload = WorkflowTriggerArmedPayload {
                 session_id,
@@ -328,7 +337,8 @@ impl TriggerServices {
             } else {
                 SessionEvent::WorkflowTriggerArmed(payload)
             };
-            self.appender
+            if let Err(error) = self
+                .appender
                 .append(
                     SessionEventDraft::of_session(session_id, &event)?,
                     SessionEventLinkage {
@@ -336,10 +346,13 @@ impl TriggerServices {
                         ..SessionEventLinkage::default()
                     },
                 )
-                .await?;
-        } else {
+                .await
+            {
+                return failed(error.refused_statement_index(), error.into());
+            }
+        } else if let Err(error) = self.writer.write(statements).await {
             // Before the first unattended run there is no session event stream.
-            self.writer.write(statements).await?;
+            return failed(error.refused_statement_index(), error.into());
         }
         if !definition.unchanged && definition.kind == WorkflowTriggerKind::Webhook {
             self.engine
@@ -347,7 +360,7 @@ impl TriggerServices {
                 .changes_for_clients
                 .webhook(Some(id));
         }
-        Ok(())
+        Ok(ArmOutcome::Armed(definition.next.clone()))
     }
 
     /// Drops the trigger, cursor and pending fires together. A concurrent edit must not
