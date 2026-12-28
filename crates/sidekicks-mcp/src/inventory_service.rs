@@ -684,12 +684,12 @@ impl McpInventoryService {
         let (rows, unread, policies) = self
             .read_resolved_rows(provider, driver, context, ask)
             .await?;
-        let signed_in = if let Some((targets, custody)) = self.sign_ins.get()
+        let sign_ins = if let Some((targets, custody)) = self.sign_ins.get()
             && let (Some(targets), Some(custody)) = (targets.upgrade(), custody.upgrade())
         {
             let accounts = provider_account_ids(provider, context)?;
             targets
-                .signed_in_bindings(&custody, provider, driver, &rows, &accounts, &unread)
+                .inventory_sign_ins(&custody, provider, driver, &rows, &accounts, &unread)
                 .await
                 .map_err(McpInventoryError::SignIns)?
         } else {
@@ -699,7 +699,13 @@ impl McpInventoryService {
         let entries = rows
             .into_iter()
             .map(|(key, row)| {
-                let entry = self.entry(&key, row, context, &read_at, signed_in.get(&key).copied());
+                let entry = self.entry(
+                    &key,
+                    row,
+                    context,
+                    &read_at,
+                    sign_ins.get(&key).copied().unwrap_or_default(),
+                );
                 (key, entry)
             })
             .collect();

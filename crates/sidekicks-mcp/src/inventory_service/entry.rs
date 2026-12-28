@@ -1,11 +1,11 @@
 //! The read-only inventory row, including provider verdicts, policy and redacted config.
 
+use sidekicks_contracts::mcp::server::McpServerStatus;
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_contracts::mcp::server::inventory::{
     McpAnsweredInventoryEntry, McpOverrideOrigin, McpServerInventoryEntry,
     McpStoreUnavailableInventoryEntry,
 };
-use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerStatus};
 use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::list::UniqueList;
@@ -17,6 +17,7 @@ use super::{
 };
 use crate::binding::binding_arm;
 use crate::binding::store::PROJECT_SWITCH_SCOPES;
+use crate::sign_in::server::InventorySignIn;
 
 impl McpInventoryService {
     /// Applies this read's provider verdict and withholds write-only arguments before serialization.
@@ -26,7 +27,7 @@ impl McpInventoryService {
         row: McpBindingRow,
         context: &McpInventoryContext,
         read_at: &WireInstant,
-        held_sign_in: Option<bool>,
+        sign_in: InventorySignIn,
     ) -> McpServerInventoryEntry {
         let enabled = row.own_switch();
         let McpBindingRow {
@@ -43,18 +44,12 @@ impl McpInventoryService {
             has_secret_args = args.take().is_some();
         }
         let sign_in_by_provider = declaration.native_signed_in.is_some();
-        let is_signed_in = declaration
-            .native_signed_in
-            .unwrap_or(held_sign_in.is_some());
-        let proof_of_possession_required = sign_in_by_provider && held_sign_in == Some(true);
+        let is_signed_in = declaration.native_signed_in.unwrap_or(sign_in.held);
+        let proof_of_possession_required = sign_in.requires_proof;
         let description = declaration.description;
         let display_name = declaration.display_name;
         let plugin_label = declaration.plugin_label;
-        let can_sign_in =
-            matches!(
-                config,
-                McpServerConfigView::Http { .. } | McpServerConfigView::Sse { .. }
-            ) && !matches!(declaration.binding, McpServerBindingRef::Connector { .. });
+        let can_sign_in = sign_in.permitted;
         let kept_out_by = declaration.kept_out_by;
         let legs = (!status_reading.legs.is_empty()).then_some(status_reading.legs);
         let (status, observed_at, failure_reason) = match declaration.plugin_verdict {

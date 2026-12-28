@@ -70,6 +70,50 @@ pub(crate) struct SignInTargetRead {
     pub(crate) provider_accounts: ProviderAccounts,
 }
 
+/// The action the inventory may offer, independently of an existing sign-in.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InventorySignIn {
+    pub(crate) permitted: bool,
+    pub(crate) held: bool,
+    pub(crate) requires_proof: bool,
+}
+
+struct RemoteServer<'a> {
+    declaration: &'a McpServerDeclaration,
+    account: Result<Option<ProviderAccountId>, HandlerError>,
+}
+
+impl RemoteServer<'_> {
+    fn permitted(&self) -> bool {
+        match &self.account {
+            Ok(Some(_)) => true,
+            Ok(None) => self.declaration.native_signed_in.is_none(),
+            Err(_) => false,
+        }
+    }
+}
+
+// An address may be resolved only for an account that could authorize sign-in.
+// Keep denied declarations for sign-out by their last declared digest.
+fn remote_servers<'a>(
+    declarations: impl Iterator<Item = &'a McpServerDeclaration>,
+    accounts: &[ProviderAccountId],
+    selected: Option<&ProviderAccountId>,
+) -> Vec<RemoteServer<'a>> {
+    declarations
+        .filter(|declaration| {
+            matches!(
+                declaration.config,
+                McpServerConfigView::Http { .. } | McpServerConfigView::Sse { .. }
+            ) && !matches!(declaration.binding, McpServerBindingRef::Connector { .. })
+        })
+        .map(|declaration| RemoteServer {
+            declaration,
+            account: authority::permitted_account(declaration, accounts, selected),
+        })
+        .collect()
+}
+
 /// What the bindings' environment rows are read from, read once for any number of bindings: the
 /// machine's `Every project` rows, the attached roots and each project's rows once read.
 struct EnvironmentRowReads {
@@ -427,12 +471,14 @@ impl SignInTargetReads {
             addresses.extend(
                 self.remote_addresses(
                     driver.as_ref(),
-                    declarations
-                        .declarations
-                        .iter()
-                        .filter(|declaration| declaration.native_signed_in.is_none()),
-                    &declarations.accounts,
-                    provider_accounts.get(&provider),
+                    remote_servers(
+                        declarations
+                            .declarations
+                            .iter()
+                            .filter(|declaration| declaration.native_signed_in.is_none()),
+                        &declarations.accounts,
+                        provider_accounts.get(&provider),
+                    ),
                     &mut rows,
                 )
                 .await?,
@@ -441,27 +487,20 @@ impl SignInTargetReads {
         Ok(addresses)
     }
 
-    async fn remote_addresses<'a>(
+    async fn remote_addresses(
         &self,
         driver: &dyn ProviderDriver,
-        declarations: impl Iterator<Item = &'a McpServerDeclaration> + Send,
-        accounts: &[ProviderAccountId],
-        selected: Option<&ProviderAccountId>,
+        servers: Vec<RemoteServer<'_>>,
         rows: &mut EnvironmentRowReads,
     ) -> Result<Vec<(McpServerBindingRef, Option<McpServerAddress>)>, HandlerError> {
         let mut addresses = Vec::new();
         let mut requests = Vec::new();
-        for declaration in declarations {
-            let is_remote = matches!(
-                declaration.config,
-                McpServerConfigView::Http { .. } | McpServerConfigView::Sse { .. }
-            );
-            if !is_remote || matches!(declaration.binding, McpServerBindingRef::Connector { .. }) {
-                continue;
-            }
-            let Ok(provider_account_id) =
-                authority::permitted_account(declaration, accounts, selected)
-            else {
+        for RemoteServer {
+            declaration,
+            account,
+        } in servers
+        {
+            let Ok(provider_account_id) = account else {
                 addresses.push((declaration.binding.clone(), None));
                 continue;
             };
@@ -501,9 +540,9 @@ impl SignInTargetReads {
         Ok(addresses)
     }
 
-    /// Matches the current full addresses against custody in a single driver read. The displayed
-    /// address has lost its query. Each matched binding records whether native use requires proof.
-    pub(crate) async fn signed_in_bindings(
+    /// Reports which sign-ins this read can start, even when custody is empty.
+    /// Only permitted entries can supply a full address to the driver.
+    pub(crate) async fn inventory_sign_ins(
         &self,
         custody: &Arc<SignInCustody>,
         provider: &ProviderId,
@@ -511,37 +550,63 @@ impl SignInTargetReads {
         bindings: &[(McpBindingKey, McpBindingRow)],
         candidates: &[ProviderAccountId],
         unread: &McpUnreadConfig,
-    ) -> Result<HashMap<McpBindingKey, bool>, HandlerError> {
-        let signed = custody.signed_in_servers();
-        if signed.borrow().is_empty() {
-            return Ok(HashMap::new());
-        }
+    ) -> Result<HashMap<McpBindingKey, InventorySignIn>, HandlerError> {
         let Some(accounts) = readable_accounts(candidates, unread) else {
             return Ok(HashMap::new());
         };
-        let selected = self.read_provider_accounts().await?;
+        let selected = self.read_provider_account(provider).await?;
+        let mut servers = remote_servers(
+            bindings
+                .iter()
+                .map(|(_, row)| &row.declaration)
+                .filter(|declaration| unread.check_binding(&declaration.binding, None).is_ok()),
+            &accounts,
+            selected.as_ref(),
+        );
+        let signed = custody.signed_in_servers();
+        let mut marks = HashMap::new();
+        let mut native_bindings = HashSet::new();
+        for server in &servers {
+            let native = server.declaration.native_signed_in.is_some();
+            let permitted = server.permitted();
+            let id = McpBindingKey::of(&server.declaration.binding);
+            if native {
+                native_bindings.insert(id.clone());
+            }
+            marks.insert(
+                id,
+                InventorySignIn {
+                    permitted,
+                    ..InventorySignIn::default()
+                },
+            );
+        }
+        if signed.borrow().is_empty() || servers.is_empty() {
+            return Ok(marks);
+        }
+        // Sign-out still reaches the last declared digest under a new keep-out.
+        for (id, row) in bindings {
+            if let Some(mark) = marks.get_mut(id)
+                && !mark.permitted
+                && !native_bindings.contains(id)
+                && let Some(digest) = row
+                    .stored
+                    .as_ref()
+                    .and_then(|stored| stored.last_declared_address_digest.as_ref())
+            {
+                mark.held = signed.borrow().contains(digest);
+            }
+        }
+        servers.retain(RemoteServer::permitted);
+        if servers.is_empty() {
+            return Ok(marks);
+        }
         let mut rows = EnvironmentRowReads::read(self).await?;
-        let addresses = self
-            .remote_addresses(
-                driver,
-                bindings
-                    .iter()
-                    .map(|(_, row)| &row.declaration)
-                    .filter(|declaration| unread.check_binding(&declaration.binding, None).is_ok()),
-                &accounts,
-                selected.get(provider),
-                &mut rows,
-            )
-            .await?;
+        let addresses = self.remote_addresses(driver, servers, &mut rows).await?;
         let key = custody
             .address_key()
             .await
             .map_err(|error| HandlerError::Refused(McpRefusal::from(error).into()))?;
-        let native_bindings: HashSet<_> = bindings
-            .iter()
-            .filter_map(|(key, row)| row.declaration.native_signed_in.map(|_| key))
-            .collect();
-        let mut marks = HashMap::new();
         for (binding, address) in addresses {
             let Some(address) = address else { continue };
             let digest = key.digest(&address);
@@ -549,12 +614,14 @@ impl SignInTargetReads {
                 continue;
             }
             let id = McpBindingKey::of(&binding);
-            let native = native_bindings.contains(&id);
-            let proof = native
+            let mark = marks
+                .get_mut(&id)
+                .expect("address belongs to a listed server");
+            mark.held = true;
+            mark.requires_proof = native_bindings.contains(&id)
                 && requires_proof(custody, &digest, &address)
                     .await
                     .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-            marks.insert(id, proof);
         }
         Ok(marks)
     }
@@ -584,23 +651,32 @@ impl SignInTargetReads {
             .expect("a driver answers one reading per read"))
     }
 
-    // Each registered provider's current account; a provider with none is left out.
-    async fn read_provider_accounts(&self) -> Result<ProviderAccounts, HandlerError> {
+    async fn read_provider_account(
+        &self,
+        provider: &ProviderId,
+    ) -> Result<Option<ProviderAccountId>, HandlerError> {
         let reader = self
             .provider_accounts
             .require_port()
             .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-        let mut provider_accounts = ProviderAccounts::new();
-        for (provider, _driver) in self.providers.drivers() {
+        Ok(
             match reader
                 .current_account(provider.clone())
                 .await
                 .map_err(HandlerError::Internal)?
             {
-                CurrentProviderAccount::Current(provider_account_id) => {
-                    provider_accounts.insert(provider.clone(), provider_account_id);
-                }
-                CurrentProviderAccount::NoneRegistered => {}
+                CurrentProviderAccount::Current(account) => Some(account),
+                CurrentProviderAccount::NoneRegistered => None,
+            },
+        )
+    }
+
+    // Each registered provider's current account; a provider with none is left out.
+    async fn read_provider_accounts(&self) -> Result<ProviderAccounts, HandlerError> {
+        let mut provider_accounts = ProviderAccounts::new();
+        for (provider, _driver) in self.providers.drivers() {
+            if let Some(account) = self.read_provider_account(provider).await? {
+                provider_accounts.insert(provider.clone(), account);
             }
         }
         Ok(provider_accounts)

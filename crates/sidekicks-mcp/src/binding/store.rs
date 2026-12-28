@@ -51,11 +51,12 @@ static PROVIDER_BINDINGS_SQL: &str = "WITH pending AS (
        WHERE provider = @provider AND response_json IS NULL AND has_secret_args = 1
      ), saved AS (
        SELECT scope, scope_ref, scope_place, server_name, enabled_override,
-              native_tool_baseline_json, has_secret_args
+              native_tool_baseline_json, has_secret_args, last_declared_address_digest
        FROM mcp_server_bindings WHERE provider = @provider
      )
      SELECT scope, scope_ref, scope_place, server_name, enabled_override,
-            native_tool_baseline_json, coalesce(pending.has_secret_args, saved.has_secret_args)
+            native_tool_baseline_json, coalesce(pending.has_secret_args, saved.has_secret_args),
+            saved.last_declared_address_digest
      FROM saved FULL JOIN pending USING (scope, scope_ref, scope_place, server_name)
      ORDER BY scope, scope_ref, scope_place, server_name";
 
@@ -183,6 +184,8 @@ struct StoredDistroNameFault;
 /// projects the daemon's per-project switch keeps it out of.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct McpStoredBinding {
+    /// The address sign-out can still reach when policy changes.
+    pub(crate) last_declared_address_digest: Option<ServerAddressDigest>,
     /// The original tool fields while the declaration holds native overrides.
     pub(crate) native_tool_baseline: Option<McpToolBaseline>,
     /// Whether to withhold the argument list on reads.
@@ -298,6 +301,9 @@ impl McpBindingStore {
                             serde_json::from_str(&text).map_err(StoredJsonFault::from)
                         })?,
                         has_secret_args: row.get(6)?,
+                        last_declared_address_digest: row
+                            .get::<_, Option<String>>(7)?
+                            .map(ServerAddressDigest::from_stored),
                         ..McpStoredBinding::default()
                     };
                     stored.bindings.insert(key, binding);
