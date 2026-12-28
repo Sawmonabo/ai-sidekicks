@@ -1,3 +1,5 @@
+import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
+
 /** How many files of one pick of several were attached, while any of them was refused. */
 export interface PickCount {
   readonly attached: number;
@@ -10,11 +12,11 @@ export interface PickCount {
  */
 export class LatestPick {
   readonly #prepared = new Map<string, boolean>();
-  #attached = 0;
-  #offered: number;
+  readonly #settled = new Set<ArtifactId>();
+  #refused: number;
 
   public constructor(files: readonly PickedFile[], refused: number) {
-    this.#offered = refused;
+    this.#refused = refused;
     for (const file of files) this.#prepared.set(file.clientStagingId, false);
   }
 
@@ -28,22 +30,36 @@ export class LatestPick {
   }
 
   /** A resource can return several parts, each with its own outcome. */
-  public settled(id: string, attached: number, offered: number): void {
+  public settled(id: string, files: readonly { artifactId: ArtifactId }[], offered: number): void {
     if (!this.#prepared.delete(id)) return;
-    this.#attached += attached;
-    this.#offered += offered;
+    for (const file of files) this.#settled.add(file.artifactId);
+    this.#refused += offered - files.length;
   }
 
-  public count(pending: readonly PickedFile[]): PickCount | undefined {
+  /** Follow an already copied image through a cover, in either reply order. */
+  public replace(previous: ArtifactId, replacement: ArtifactId): boolean {
+    if (!this.#settled.delete(previous)) return false;
+    this.#settled.add(replacement);
+    return true;
+  }
+
+  public count(
+    pending: readonly PickedFile[],
+    visible: readonly ArtifactId[] = [],
+  ): PickCount | undefined {
+    if (this.#refused === 0) return undefined;
     let prepared = 0;
     for (const file of pending) {
       if (this.#prepared.get(file.clientStagingId)) prepared++;
     }
     // A missing chip may still belong to a pressed row. Only count it on its own line.
     if (prepared !== this.#prepared.size) return undefined;
-    const attached = this.#attached + prepared;
-    const offered = this.#offered + prepared;
-    return offered > 1 && attached < offered ? { attached, offered } : undefined;
+    let attached = prepared;
+    for (const id of visible) {
+      if (this.#settled.has(id)) attached++;
+    }
+    const offered = this.#refused + attached;
+    return offered > 1 ? { attached, offered } : undefined;
   }
 }
 

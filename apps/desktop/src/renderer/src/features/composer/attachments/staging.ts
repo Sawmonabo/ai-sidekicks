@@ -141,8 +141,16 @@ export class ComposerStaging {
   #discarded = false;
   readonly #resending = new Map<ArtifactId, MessageAttachmentSummary | undefined>();
 
-  /** The staging as it stands. Stable between changes. */
-  public snapshot = (): ComposerStagingSnapshot => this.#snapshot;
+  /** The composer also follows the held draft. Send or a refused removal can change
+   * its chips without a staging call. Keep the snapshot stable for the same count. */
+  public snapshot = (): ComposerStagingSnapshot => {
+    const { pending, pickCount } = this.#snapshot;
+    const count = this.#latestPick?.count(pending, this.#heldDraft.snapshot().extras.attachments);
+    if (count?.attached !== pickCount?.attached || count?.offered !== pickCount?.offered) {
+      this.#snapshot = { ...this.#snapshot, pickCount: count };
+    }
+    return this.#snapshot;
+  };
 
   /** Watch the staging. */
   public subscribe = (listener: () => void): (() => void) => this.#changes.subscribe(listener);
@@ -382,7 +390,11 @@ export class ComposerStaging {
   public replaceFile(previous: ArtifactId, replacement: SessionAttachmentSummary): void {
     const { extras, files } = this.#heldDraft.snapshot();
     this.#setRemoval({ kind: "staged", artifactId: previous });
-    if (!extras.attachments?.includes(previous)) return;
+    const replaced = this.#latestPick?.replace(previous, replacement.artifactId);
+    if (!extras.attachments?.includes(previous)) {
+      if (replaced) this.#publish(this.#snapshot);
+      return;
+    }
     const attachments = [
       ...new Set(extras.attachments.map((id) => (id === previous ? replacement.artifactId : id))),
     ];
@@ -563,7 +575,7 @@ export class ComposerStaging {
           if (part.status === "failed") failed.push(part.line);
           else added.push(part.file);
         }
-        this.#latestPick?.settled(pick.clientStagingId, added.length - before, result.length);
+        this.#latestPick?.settled(pick.clientStagingId, added.slice(before), result.length);
       });
       if (done.size === 0 && !prepared) return;
       this.#publish({
@@ -770,7 +782,7 @@ export class ComposerStaging {
   }
 
   #publish(snapshot: Omit<ComposerStagingSnapshot, "pickCount">): void {
-    this.#snapshot = { ...snapshot, pickCount: this.#latestPick?.count(snapshot.pending) };
+    this.#snapshot = { ...snapshot, pickCount: undefined };
     this.#changes.emit();
   }
 }
