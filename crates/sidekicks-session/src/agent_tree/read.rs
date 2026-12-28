@@ -373,7 +373,7 @@ pub fn read_agent_tree(
                     .is_some()
                     && bindings.carries(
                         run_agent.agent_id,
-                        &invocation.current_provider,
+                        invocation.followup_provider.as_ref(),
                         &run_agent.binding.provider_name,
                         invocation.carrier,
                     )?

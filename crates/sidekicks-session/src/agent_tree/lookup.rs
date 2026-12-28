@@ -27,6 +27,7 @@ use sidekicks_store::database::stored_column::{closed_word, optional_text_column
 use crate::agent_tree::can_steer_native;
 use crate::agent_tree::read::{held_stop_exists_sql, own_run_state_with_held_stop};
 use crate::agent_tree::store::{read_child_handle, read_node};
+use crate::agents::projection::AgentRow;
 use crate::run::agent::{RunAgentReadError, RunAgentReader};
 use crate::run::conversation_anchors::ConversationRuns;
 use crate::run::read::{RunStateReader, provider_lineage_sql, read_run_provider};
@@ -146,13 +147,21 @@ pub fn helper_owner(
         return Ok(None);
     };
     Ok(HelperBindings::new(reader, session, bound)
-        .carries(
-            agent.agent_id,
-            &agent.binding.provider_name,
-            provider,
-            carrier,
-        )?
+        .carries(agent.agent_id, followup_provider(&agent), provider, carrier)?
         .then_some(agent.agent_id))
+}
+
+/// An ended helper needs the same provider now and when the next turn opens.
+/// A change of payer or settings on that provider keeps the conversation.
+pub(super) fn followup_provider(agent: &AgentRow) -> Option<&ProviderId> {
+    let current = &agent.binding.provider_name;
+    let pending = agent
+        .pending_switch
+        .as_ref()
+        .and_then(|pending| pending.switch.pending_axes.provider_name.as_ref());
+    pending
+        .is_none_or(|next| next == current)
+        .then_some(current)
 }
 
 /// The process that ran a native helper, following the original turn even for nested helpers.
@@ -216,11 +225,11 @@ impl<'a> HelperBindings<'a> {
     pub(super) fn carries(
         &mut self,
         agent: AgentId,
-        current: &ProviderId,
+        current: Option<&ProviderId>,
         provider: &ProviderId,
         carrier: HelperCarrier,
     ) -> rusqlite::Result<bool> {
-        if current != provider {
+        if current != Some(provider) {
             return Ok(false);
         }
         let binding = match self.selected.entry(agent) {
@@ -229,7 +238,7 @@ impl<'a> HelperBindings<'a> {
                 self.reader,
                 self.session,
                 agent,
-                current,
+                provider,
                 self.bound,
             )?),
         };

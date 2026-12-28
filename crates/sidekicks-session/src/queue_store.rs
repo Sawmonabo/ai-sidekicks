@@ -14,6 +14,7 @@ use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::artifacts::attachment_reference::AttachmentReferenceList;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::question::{PickedLabels, QuestionId};
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::mount::WorkspaceId;
@@ -315,6 +316,8 @@ impl QueueItemBody {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HelperFollowup {
+    /// Only the provider that owns the native helper can receive this instruction.
+    pub provider: ProviderId,
     /// The helper receiving the words.
     pub child_handle: ChildHandle,
     /// Its last run, whose transcript takes the message.

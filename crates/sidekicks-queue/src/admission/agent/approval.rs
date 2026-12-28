@@ -113,7 +113,10 @@ impl RunQueue {
             })
             .await?
             .ok_or_else(unavailable)?;
-        if !Arc::ptr_eq(&press.driver, &deps.providers.lookup(&provider)?) {
+        if !deps
+            .providers
+            .matches_driver(&provider, press.driver.as_ref())?
+        {
             return Err(unavailable().into());
         }
         let target = MoveTarget {
@@ -430,13 +433,10 @@ impl QueueAdmission {
             })
             .await?;
         if selected.agent_id != agent
-            || !Arc::ptr_eq(
-                &press.driver,
-                &self
-                    .deps
-                    .providers
-                    .lookup(&selected.binding.provider_name)?,
-            )
+            || !self
+                .deps
+                .providers
+                .matches_driver(&selected.binding.provider_name, press.driver.as_ref())?
             || press
                 .params
                 .account_pin
@@ -457,10 +457,10 @@ impl QueueAdmission {
                     .account_pin
                     .as_ref()
                     .is_some_and(|pin| *pin != binding.spawn_config.provider_account_id)
-                || !Arc::ptr_eq(
-                    &press.driver,
-                    &self.deps.providers.lookup(&binding.provider_name)?,
-                )
+                || !self
+                    .deps
+                    .providers
+                    .matches_driver(&binding.provider_name, press.driver.as_ref())?
             {
                 return Err(unavailable().into());
             }

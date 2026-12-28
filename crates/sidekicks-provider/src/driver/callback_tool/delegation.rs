@@ -131,7 +131,7 @@ impl BridgeGrant {
             || self.provider != agent.binding.provider_name
             || saved.tool_allowlist.as_ref() != Some(&self.tools)
             || saved.native_access != self.native
-            || !std::ptr::addr_eq(providers.lookup(&self.provider)?.as_ref(), driver)
+            || !providers.matches_driver(&self.provider, driver)?
         {
             return Err(out_of_scope());
         }

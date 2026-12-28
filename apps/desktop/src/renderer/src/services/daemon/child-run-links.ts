@@ -11,10 +11,12 @@ import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 import { RUN_STATE_EVENT_TYPES } from "@ai-sidekicks/contracts/transcript/operations";
 
 import type { Clock } from "#renderer/lib/clock.js";
+import { sessionAgentLists } from "#renderer/store/agents/list.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import { subscribeToSessionEventKinds } from "#renderer/store/session/events/signal.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { PlatformBridge } from "../platform/bridge.js";
+import { agentListFeedFor } from "./agent-list.js";
 import { callDaemon, unwrapDaemonReply } from "./reply.js";
 import { RUN_QUEUE_STREAM_CARRIED_KINDS } from "./session/event/stream-kinds.js";
 import { heldIdAsWireId } from "./wire/identifiers.js";
@@ -86,8 +88,28 @@ export function createChildRunLinks(
       if (!signal.aborted) interruptedTurns = links.interruptedTurns;
       return links;
     },
-    subscribe: (onChangeSignal) =>
-      subscribeToSessionEventKinds(sessionStore, CHILD_RUN_LINK_EVENT_KINDS, onChangeSignal),
+    subscribe: (onChangeSignal) => {
+      const releaseEvents = subscribeToSessionEventKinds(
+        sessionStore,
+        CHILD_RUN_LINK_EVENT_KINDS,
+        onChangeSignal,
+      );
+      try {
+        // A pending provider change can disable Steer before a switch event is written.
+        const releaseAgents = sessionAgentLists.watch(
+          agentListFeedFor(bridge),
+          heldIdAsWireId(sessionStore.sessionId),
+          onChangeSignal,
+        );
+        return () => {
+          releaseEvents();
+          releaseAgents();
+        };
+      } catch (failure) {
+        releaseEvents();
+        throw failure;
+      }
+    },
   });
 }
 
@@ -122,6 +144,8 @@ const CHILD_RUN_LINK_EVENT_KINDS: readonly SessionEventType[] = [
   "agent.subagent.backgrounded",
   "agent.subagent.foregrounded",
   "agent.run.rejected",
+  "agent.providerBinding.changed",
+  "agent.providerBinding.changeFailed",
 ];
 
 /** Names the child-run links read in a refusal. */

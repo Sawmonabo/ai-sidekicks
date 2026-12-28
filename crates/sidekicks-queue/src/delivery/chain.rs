@@ -22,7 +22,7 @@ use sidekicks_session::queue_store::{
 use tokio::sync::{oneshot, watch};
 use tracing::Instrument as _;
 
-use crate::delivery::bridge::bridge_grant;
+use crate::delivery::bridge::requires_recipient;
 use crate::delivery::run_end::failed_delivery_outcome;
 use crate::delivery::state::{DeliveryState, HandReply, HandRoute, LeadHoldId, PendingReceipt};
 use crate::delivery::withdraw::{LateWithdraw, WithdrawJob};
@@ -284,11 +284,11 @@ impl QueueDelivery {
             }
             chain_of(&state, session_id).mark_in_flight(Some(run_id));
         }
-        if let Some(grant) = bridge_grant(&item)
+        if requires_recipient(&item)
             && let Err(error) = self
                 .bridge_recipient(session_id, run_id)
                 .await
-                .check(grant, driver)
+                .check_item(&item, driver)
         {
             chain_of(&self.lock_state(), session_id).mark_in_flight(None);
             return self
@@ -374,14 +374,14 @@ impl QueueDelivery {
                 .map(|(number, hand)| ((number, hand.item), hand.payload))
                 .unzip()
         };
-        let recipient = if items.iter().any(|(_, item)| bridge_grant(item).is_some()) {
+        let recipient = if items.iter().any(|(_, item)| requires_recipient(item)) {
             Some(self.bridge_recipient(session_id, run_id).await)
         } else {
             None
         };
         let answers = join_all(items.iter().zip(payloads).map(|((_, item), payload)| {
-            if let Some((grant, recipient)) = bridge_grant(item).zip(recipient.as_ref())
-                && let Err(error) = recipient.check(grant, driver)
+            if let Some(recipient) = &recipient
+                && let Err(error) = recipient.check_item(item, driver)
             {
                 return Box::pin(std::future::ready(Err(error)))
                     as futures::future::BoxFuture<'_, _>;

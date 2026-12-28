@@ -127,6 +127,18 @@ impl ProviderRegistry {
             .map(|registered| Arc::clone(&registered.driver))
     }
 
+    /// Whether this driver is registered for the destination. Refuses an unknown provider.
+    pub fn matches_driver(
+        &self,
+        provider: &ProviderId,
+        driver: &dyn ProviderDriver,
+    ) -> Result<bool, DomainError> {
+        Ok(std::ptr::addr_eq(
+            self.entry(provider)?.driver.as_ref(),
+            driver,
+        ))
+    }
+
     /// The fixed facts `provider`'s driver declares, refused `provider.notFound` when no driver
     /// answers it.
     pub fn descriptor(

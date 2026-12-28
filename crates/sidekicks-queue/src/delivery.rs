@@ -78,6 +78,7 @@ mod state;
 pub mod test_fixture;
 mod withdraw;
 
+pub(crate) use self::bridge::check_followup;
 pub(crate) use self::interrupt::InterruptHoldRelease;
 pub(crate) use self::lead_hand::{LeadHand, needs_speed_opening};
 use self::lead_hand::{after_turn_hands, now_and_reviews_behind_turn};

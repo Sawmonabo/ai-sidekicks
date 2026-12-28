@@ -4,6 +4,9 @@
 
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::run::children::{
+    AgentChildRunControlRefusedDetails, AgentChildRunControlRefusedReason,
+};
 use sidekicks_contracts::run::queue::refusals::{
     AgentQueueItemChangeRefusedDetails, AgentQueueItemChangeRefusedReason,
 };
@@ -21,6 +24,15 @@ pub(crate) enum UnreturnedReason {
     Taken,
     /// The provider did not give the message back, which now reads not delivered.
     NotDelivered,
+}
+
+/// A child conversation that cannot carry a new message on this computer or provider.
+pub(crate) fn conversation_unavailable(reason: AgentChildRunControlRefusedReason) -> DomainError {
+    DomainError::new(
+        "This Sidekick’s conversation is unavailable here",
+        RefusalCode::AgentChildRunControlRefused,
+    )
+    .with_detail(AgentChildRunControlRefusedDetails { reason })
 }
 
 /// An `agent.queueItem.changeRefused` refusal for `reason`, worded by `message`.

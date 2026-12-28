@@ -18,7 +18,7 @@ use sidekicks_store::events::session::read::readable_event_sql;
 
 use super::head::run_ids_json;
 use super::{AgentTreeReadError, LinkDraft, LinkSubject, SessionTree};
-use crate::agent_tree::lookup::HelperCarrier;
+use crate::agent_tree::lookup::{HelperCarrier, followup_provider};
 use crate::agents::projection::AgentRow;
 use crate::queue_store::QueueItemReader;
 use crate::run::agent::{RunAgentReader, queued_run_agent_sql};
@@ -114,8 +114,8 @@ type Readings = HashMap<RunId, (i64, Option<ProviderToken>)>;
 pub(super) struct ChildInvocation {
     /// The agent with the settings this run used.
     pub(super) agent: AgentRow,
-    /// The provider the agent is on now, even after a handover.
-    pub(super) current_provider: ProviderId,
+    /// The provider that can carry a follow-up, before applying display settings.
+    pub(super) followup_provider: Option<ProviderId>,
     /// The actual turn that hosted this invocation.
     pub(super) carrier: HelperCarrier,
 }
@@ -230,8 +230,8 @@ impl Invocations {
         while tree.run(carrier)?.reached_by == Some(ChildRunProvenance::ProviderSubagent) {
             carrier = super::own_run_parent(tree.run(carrier)?.parent_run_id)?;
         }
+        let followup_provider = followup_provider(&run_agent).cloned();
         let binding = &mut run_agent.binding;
-        let current_provider = binding.provider_name.clone();
         if let Some(admitted) = self.bindings.get(&carrier) {
             if let Some(admitted) = admitted {
                 binding.clone_from(admitted);
@@ -281,7 +281,7 @@ impl Invocations {
         }
         Ok(ChildInvocation {
             agent: run_agent,
-            current_provider,
+            followup_provider,
             carrier: HelperCarrier::new(carrier, tree.run(carrier)?.parent_run_id),
         })
     }

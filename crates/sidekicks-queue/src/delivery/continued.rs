@@ -35,7 +35,7 @@ use sidekicks_session::run::state_change::RunWriteCompanions;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
-use crate::delivery::bridge::bridge_grant;
+use crate::delivery::bridge::requires_recipient;
 use crate::delivery::run_end::{failed_delivery, not_delivered_ends};
 use crate::delivery::state::{
     HandReply, HandRoute, HandedMessage, PendingReceipt, is_kept_by_process,
@@ -109,12 +109,12 @@ impl QueueDelivery {
             // A deferred continue carries words before registration. Leave a
             // scoped message and those behind it queued for a live hand instead.
             if let Some(end) = lead_waiting.iter().position(|item| {
-                needs_speed_opening(item) || (process.is_none() && bridge_grant(item).is_some())
+                needs_speed_opening(item) || (process.is_none() && requires_recipient(item))
             }) {
                 lead_waiting.truncate(end);
             }
             let items = state.unhanded_of(lead_waiting, true);
-            let scoped = items.iter().any(|item| bridge_grant(item).is_some());
+            let scoped = items.iter().any(requires_recipient);
             if !scoped {
                 state.mark_handed(&items, run_id, route, process);
             }
@@ -127,9 +127,7 @@ impl QueueDelivery {
             let recipient = self.bridge_recipient(session_id, run_id).await;
             let mut accepted = Vec::new();
             for item in items {
-                if let Some(grant) = bridge_grant(&item)
-                    && let Err(error) = recipient.check(grant, driver.as_ref())
-                {
+                if let Err(error) = recipient.check_item(&item, driver.as_ref()) {
                     let outcome = failed_delivery(
                         QueueItemDeliveryFailureCause::ContinueFailed,
                         Some(&error),

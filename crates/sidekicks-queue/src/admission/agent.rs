@@ -8,12 +8,9 @@ use futures::FutureExt as _;
 use rusqlite::Connection;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
-use sidekicks_contracts::run::children::{
-    AgentChildRunControlRefusedDetails, AgentChildRunControlRefusedReason,
-};
+use sidekicks_contracts::run::children::AgentChildRunControlRefusedReason;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{
     MessageContent, QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason,
@@ -22,7 +19,6 @@ use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::agent::agent_not_found;
 use sidekicks_provider::driver::callback_tool::BridgeGrant;
 use sidekicks_provider::driver::contract::ProviderDriver;
@@ -65,6 +61,7 @@ use crate::error::QueueError;
 use crate::provider_session::account_starts::StartAccountHold;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::read;
+use crate::refusals::conversation_unavailable;
 
 mod approval;
 mod dispatch;
@@ -105,6 +102,7 @@ pub(crate) fn helper_followup(
     parent: &HelperParent,
 ) -> Box<HelperFollowup> {
     Box::new(HelperFollowup {
+        provider: node.provider_name.clone(),
         child_handle: node.child_handle.clone(),
         child_run_id: node.own_run_id,
         through_lead: matches!(parent, HelperParent::Lead(_)),
@@ -210,14 +208,7 @@ pub(crate) fn require_child_target(
         return Err(agent_not_found(&agent).into());
     };
     if !current.can_steer {
-        return Err(DomainError::new(
-            "This Sidekick’s conversation is unavailable here",
-            RefusalCode::AgentChildRunControlRefused,
-        )
-        .with_detail(AgentChildRunControlRefusedDetails {
-            reason: AgentChildRunControlRefusedReason::ChildEnded,
-        })
-        .into());
+        return Err(conversation_unavailable(AgentChildRunControlRefusedReason::ChildEnded).into());
     }
     if let ChildContinuation::Interrupted(run) = target
         && current.run_id != run
@@ -796,6 +787,7 @@ impl AgentStart {
         let deps = &self.admission.deps;
         let (expected_handle, message) = match &self.input {
             AgentInput::Message(message) => {
+                crate::delivery::check_followup(&deps.providers, message, self.driver.as_ref())?;
                 let OpeningItem::Ready(item) = DriverOpening::of(message)
                     .ok_or("the agent's opening is not a message")?
                     .item
