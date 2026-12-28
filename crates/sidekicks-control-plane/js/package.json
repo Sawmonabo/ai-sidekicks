@@ -9,7 +9,10 @@
     "node": ">=24.21.0"
   },
   "exports": {
-    "./passkey": "./passkey.mjs"
+    "./passkey": {
+      "types": "./passkey.d.mts",
+      "default": "./passkey.mjs"
+    }
   },
   "dependencies": {
     "@noble/curves": "2.4.0",

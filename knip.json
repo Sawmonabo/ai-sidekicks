@@ -43,10 +43,10 @@
       "entry": ["tools/*.mjs", "tools/__tests__/*.test.mjs"],
       "project": ["tools/**/*.mjs"],
       "includeEntryExports": true,
-      // Rustup supplies rustfmt for staged files and rustc for host detection. Workbench
-      // provides mbx to schedule builds. The Windows setup installs NASM for native libraries.
+      // Rustup supplies rustc for host detection. Workbench provides mbx to schedule builds.
+      // The Windows setup installs NASM for native libraries.
       // Linux supplies GCC and binutils for locating and inspecting the musl runtime libraries.
-      "ignoreBinaries": ["rustfmt", "rustc", "mbx", "nasm.exe", "gcc", "readelf"]
+      "ignoreBinaries": ["rustc", "mbx", "nasm.exe", "gcc", "readelf"]
     },
 
     "apps/desktop": {
@@ -151,8 +151,8 @@
       "entry": ["!index.js"]
     },
     "crates/sidekicks-control-plane/js": {
-      // The worker serves the browser script directly. Its verifier is a package export.
-      "entry": ["sign-in/passkey.js"]
+      // Rust serves the sign-in script directly and loads push.mjs through wasm-bindgen.
+      "entry": ["sign-in/passkey.js", "push.mjs"]
     },
     "crates/sidekicks-daemon/js": {
       // Each top-level engine is discovered by bundle.mjs and embedded in the daemon.
