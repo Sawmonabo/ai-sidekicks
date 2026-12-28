@@ -38,6 +38,15 @@ const END_CAUSE_PAYLOAD_KEY: &str = "endCause";
 /// that hold one are read at the start, whose set counts that statement.
 pub const HELD_TOOL_CALLS_STATEMENT_CAPACITY: usize = 1;
 
+// Copied rows describe the original conversation. They never give this session
+// a task to resume, stop or wait for. Keep the type literal for the partial index.
+fn local_background_sql() -> String {
+    format!(
+        "held.type = '{}' AND held.historical = 0",
+        SessionEventType::AgentToolCallBackgrounded.as_str()
+    )
+}
+
 // A task owns its own ending, even after the provider reuses the call id. An unnamed close
 // only pairs when no later invocation or competing task could account for it.
 fn closes_held_call_sql() -> String {
@@ -128,7 +137,7 @@ static SELECT_HELD_TOOL_CALLS_SQL: LazyLock<String> = LazyLock::new(|| {
       LIMIT 1) AS opening_sequence
   FROM session_events AS held
   WHERE held.session_id = @session_id
-    AND held.type = '{backgrounded}'
+    AND {local_background}
     AND (@task IS NULL OR json_extract(held.payload, '$.taskId') = @task)
 ),
 {lineage}
@@ -155,7 +164,7 @@ LIMIT {HELD_TOOL_CALLS_READ_MAX}",
         closes_held_call = closes_held_call_sql(),
         same_opening = same_call_sql("invoked", "held"),
         opening_order = opening_order_sql("invoked"),
-        backgrounded = SessionEventType::AgentToolCallBackgrounded.as_str(),
+        local_background = local_background_sql(),
         invoked = SessionEventType::AgentToolCallInvoked.as_str(),
         lineage =
             provider_lineage_sql("SELECT DISTINCT background.run_id AS run_id FROM background"),
@@ -176,15 +185,15 @@ static SELECT_SESSIONS_HOLDING_TOOL_CALLS_SQL: LazyLock<String> = LazyLock::new(
     )
 });
 
-/// Every unresolved background call, including calls beyond a single read's detail limit.
+/// Every unresolved local background call, including calls beyond a single read's detail limit.
 /// The full task identity decides whether a later completion closed it.
 pub fn open_background_calls_sql() -> String {
     format!(
         "SELECT held.session_id, json_extract(held.payload, '$.survivesRestart') AS survives_restart
          FROM session_events AS held
-         WHERE held.type = '{backgrounded}'
+         WHERE {local_background}
            AND NOT EXISTS (SELECT 1 FROM session_events AS close WHERE {closes_held_call})",
-        backgrounded = SessionEventType::AgentToolCallBackgrounded.as_str(),
+        local_background = local_background_sql(),
         closes_held_call = closes_held_call_sql(),
     )
 }

@@ -32,9 +32,11 @@ use sidekicks_ipc::registry::{HandlerContext, HandlerError};
 use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_session::create::hand_off::seed_not_admitted_sql;
 use sidekicks_session::messaging::paused_queue::{MessageSource, held_for, read_message_receipt};
+use sidekicks_session::messaging::waits::wait_holds_session_sql;
 use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_session::queue_store::limits::PendingLimit;
 use sidekicks_session::run::agent::read_session_lead;
+use sidekicks_session::run::held_tool_calls::open_background_calls_sql;
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_std::keyed_lock::read_write::KeyWriteHold;
 use sidekicks_std::mutex_lock::lock;
@@ -49,17 +51,24 @@ use tokio::sync::watch;
 use super::store::{Operation, statement};
 use super::{Endpoint, SessionTransfers, changed, denied, digest, internal, refuse, remote_error};
 
+// A native task can outlive its process or leave the live set before its close
+// commits. A restart can restore it only on the original computer.
+static OPEN_BACKGROUND_CALL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM ({}) WHERE session_id=?1",
+        open_background_calls_sql()
+    )
+});
+
 // Both sessions must stay writable through seed admission or withdrawal, even before
-// birth or after a failed send. The other receipts belong to the hosted caller alone.
+// birth or after a failed send. Waits similarly keep both hosted endpoints writable.
 // A lead can finish its turn before a result is queued or retired, including on recovery.
 pub(super) static DELIVERIES_DRAINED: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT 1 WHERE NOT EXISTS (
            SELECT 1 FROM session_hand_offs AS h
            WHERE (h.planning_session_id=?1 OR h.session_id=?1) AND {}
-         ) AND NOT EXISTS (
-           SELECT 1 FROM session_waits WHERE session_id=?1 AND caller_run<>''
-         ) AND NOT EXISTS (
+         ) AND NOT {wait} AND NOT EXISTS (
            SELECT 1 FROM session_local_receipts
            WHERE source_session_id=?1 AND question IS NOT NULL AND admitted=0
              AND json_extract(question,'$.child')=0 AND json_extract(question,'$.terminal') IS NULL
@@ -69,7 +78,8 @@ pub(super) static DELIVERIES_DRAINED: LazyLock<String> = LazyLock::new(|| {
              AND command.started_at IS NOT NULL AND command.completed_at IS NULL
              AND command.backgrounded=1 AND command.delivered=0 AND command.session_stopped=0
          )",
-        seed_not_admitted_sql("h")
+        seed_not_admitted_sql("h"),
+        wait = wait_holds_session_sql("?1"),
     )
 });
 
@@ -512,6 +522,9 @@ impl SessionTransfers {
                     || !RunStateReader::new(&reader)
                         .list_live_runs(Some(&id))?
                         .is_empty()
+                    || reader
+                        .prepare(&OPEN_BACKGROUND_CALL)?
+                        .exists([id.text().as_str()])?
                 {
                     Some(Busy::Work(None))
                 } else if queued {

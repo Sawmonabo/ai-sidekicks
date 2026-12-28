@@ -3,7 +3,7 @@
 //! after a restart too.
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use rusqlite::{Row, named_params};
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,7 @@ use sidekicks_store::database::statement::{
 use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_store::database::writer::messages::WriteJob;
 use sidekicks_store::database::writer::{DatabaseWriter, PendingWrite};
+use sidekicks_store::events::session::ownership::writable_sql;
 
 use crate::directory::lookups::session_exists_statement;
 use crate::messaging::SessionMessagingError;
@@ -37,13 +38,47 @@ pub const SESSION_WAIT_STORE_STATEMENT_CAPACITY: usize = 3;
 pub const DELETE_SESSION_WAITS_SQL: &str =
     "DELETE FROM session_waits WHERE session_id = @sessionId";
 
-// One row per distinct awaited session; a call recorded again keeps its first rows. The `WHERE`
-// lets SQLite read the upsert clause after an `INSERT … SELECT`.
-const RECORD_SQL: &str = "INSERT INTO session_waits
-    (session_id, tool_call_id, awaited_session_id, form, created_at, target, message_id)
-  SELECT @sessionId, @toolCallId, json_extract(value, '$.session_id'), @form, @createdAt,
-    value, json_extract(value, '$.message_id') FROM json_each(@targets) WHERE true
-  ON CONFLICT (session_id, caller_run, tool_call_id, awaited_session_id) DO NOTHING";
+// A standalone peer wait carries its route. A waiting send commits the outbound
+// binding before its wait, and settlement uses that exact route even after delivery.
+// Neither a scoped peer ID nor a terminal address owns a local session with the same ID.
+const HOSTED_TARGET: &str = "json_extract(pending.target,'$.terminal_provider') IS NULL
+    AND json_extract(pending.target,'$.remote') IS NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM session_peer_deliveries AS peer
+      WHERE peer.message_id=pending.message_id AND json_extract(peer.binding,'$.outgoing')=1
+        AND json_extract(peer.binding,'$.route.source')=pending.session_id
+        AND json_extract(peer.binding,'$.peer')=pending.awaited_session_id)";
+
+/// A selected result still needs the hosted caller's and sender's logs until
+/// settlement retires the wait. Supply a bound session ID or column.
+pub fn wait_holds_session_sql(session: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM session_waits AS pending
+           WHERE (pending.session_id={session} AND pending.caller_run<>'')
+              OR (pending.awaited_session_id={session} AND {HOSTED_TARGET}))"
+    )
+}
+
+// A transfer can freeze either session after directory selection. The expected
+// count rolls back the whole registration on a frozen endpoint or a repeated
+// call, preserving the original wake ID and any outcome already selected.
+static RECORD_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO session_waits
+          (session_id, tool_call_id, awaited_session_id, form, created_at, target, message_id)
+         SELECT pending.session_id, @toolCallId, pending.awaited_session_id, @form, @createdAt,
+                pending.target, pending.message_id
+         FROM (SELECT @sessionId AS session_id, value AS target,
+                      json_extract(value,'$.session_id') AS awaited_session_id,
+                      json_extract(value,'$.message_id') AS message_id FROM json_each(@targets)
+              ) AS pending
+         WHERE (json_extract(pending.target,'$.caller_run') IS NULL OR {caller_writable})
+           AND (NOT ({HOSTED_TARGET}) OR {target_writable})
+         ON CONFLICT (session_id, caller_run, tool_call_id, awaited_session_id) DO NOTHING",
+        caller_writable = writable_sql("pending.session_id"),
+        target_writable = writable_sql("pending.awaited_session_id"),
+    )
+});
 
 const SELECT_OF_SESSION_SQL: &str = "SELECT session_id, tool_call_id, target, form,
     created_at, turn_record, received
@@ -192,7 +227,7 @@ impl SessionWaitStore {
         targets: &[WaitTarget],
     ) -> WriteStatement {
         WriteStatement {
-            sql: Cow::Borrowed(RECORD_SQL),
+            sql: Cow::Borrowed(&RECORD_SQL),
             bindings: StatementBindings::Named(vec![
                 text_binding("@sessionId", session_id.text().as_str()),
                 text_binding("@toolCallId", tool_call_id.as_str()),
