@@ -143,10 +143,11 @@ impl SessionToolExecutor {
 }
 
 fn change_error(error: SessionChangeError) -> AgentToolError {
-    match error {
-        SessionChangeError::Append(SessionEventAppendError::Append(EventAppendError::Canceled)) => {
-            AgentToolError::Denied(CallbackToolStanding::REFUSAL.into())
-        }
-        other => tool_error(other),
+    if let SessionChangeError::Append(SessionEventAppendError::Append(EventAppendError::Canceled)) =
+        error
+    {
+        AgentToolError::Denied(CallbackToolStanding::REFUSAL.into())
+    } else {
+        tool_error(error)
     }
 }

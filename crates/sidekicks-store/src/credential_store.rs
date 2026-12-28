@@ -11,6 +11,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::error::Error;
+use std::io;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -193,7 +194,7 @@ pub struct KeychainRefusal {
 
 impl From<HeldWorkEnd> for KeychainRefusal {
     /// A keychain call run under its item's key that ended without answering is `unavailable`,
-    /// keeping the task's failure where it had one.
+    /// keeping only the task's failure category where it had one.
     fn from(end: HeldWorkEnd) -> Self {
         let refusal = Self::new(
             KeychainRefusalCause::Unavailable,
@@ -201,7 +202,7 @@ impl From<HeldWorkEnd> for KeychainRefusal {
         );
         match end {
             HeldWorkEnd::Unanswered => refusal,
-            HeldWorkEnd::Interrupted(interrupted) => refusal.with_failure(interrupted),
+            HeldWorkEnd::Interrupted(error) => refusal.with_failure(io::Error::from(error)),
         }
     }
 }
@@ -236,7 +237,7 @@ impl KeychainRefusal {
 
     /// The same refusal keeping the keychain's `failure` underneath, which must hold no secret
     /// value.
-    pub(crate) fn with_failure(self, failure: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
+    pub fn with_failure(self, failure: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
         Self {
             failure: Some(failure.into()),
             ..self

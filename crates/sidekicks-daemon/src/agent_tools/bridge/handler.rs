@@ -44,12 +44,6 @@ struct AuthorizedCall {
     cancel: AppendCancellation,
 }
 
-enum Operation {
-    Submit(AgentRunArguments),
-    Stop,
-    Close,
-}
-
 impl AgentBridge {
     /// Answers a checked and approved call. Only a tool result carries an expected refusal.
     pub(crate) async fn execute(
@@ -201,13 +195,13 @@ impl AgentBridge {
             ref cancel,
             ..
         } = grant;
-        let (handle, operation) = match tool {
+        let (handle, submission) = match tool {
             AGENT_RUN => {
                 let mut request: AgentRunArguments = serde_json::from_value(arguments)?;
                 let Some(handle) = request.handle.take() else {
                     return self.run(request, None, grant).await;
                 };
-                (handle, Operation::Submit(request))
+                (handle, Some(request))
             }
             AGENT_MESSAGE => {
                 return self
@@ -216,14 +210,7 @@ impl AgentBridge {
             }
             AGENT_STOP | AGENT_CLOSE => {
                 let AgentHandleArguments { handle } = serde_json::from_value(arguments)?;
-                (
-                    handle,
-                    if tool == AGENT_STOP {
-                        Operation::Stop
-                    } else {
-                        Operation::Close
-                    },
-                )
+                (handle, None)
             }
             _ => return Err("an unregistered agent tool reached the callback host".into()),
         };
@@ -243,27 +230,22 @@ impl AgentBridge {
             return Ok(unknown_handle(&handle));
         };
         let label = peer.label();
+        let close = tool == AGENT_CLOSE;
         if peer.handle.close.is_some() {
-            return Ok(match operation {
-                Operation::Close => completed(format!("{label} was already closed.")),
-                Operation::Submit(_) | Operation::Stop => closed_handle(&handle),
+            return Ok(if close {
+                completed(format!("{label} was already closed."))
+            } else {
+                closed_handle(&handle)
             });
         }
-        let text = match operation {
-            Operation::Stop | Operation::Close => {
-                match self
-                    .stop(&peer, matches!(operation, Operation::Close), cancel)
-                    .await?
-                {
-                    StopOutcome::Stopped => format!("Stopped {label}."),
-                    StopOutcome::Idle => format!("Nothing stopped: {label} is not working."),
-                    StopOutcome::Closed => format!("Closed {label}."),
-                    StopOutcome::Canceled => return Ok(CallbackToolResult::expired()),
-                }
-            }
-            Operation::Submit(submission) => {
-                return self.run(submission, Some(peer), grant).await;
-            }
+        if let Some(submission) = submission {
+            return self.run(submission, Some(peer), grant).await;
+        }
+        let text = match self.stop(&peer, close, cancel).await? {
+            StopOutcome::Stopped => format!("Stopped {label}."),
+            StopOutcome::Idle => format!("Nothing stopped: {label} is not working."),
+            StopOutcome::Closed => format!("Closed {label}."),
+            StopOutcome::Canceled => return Ok(CallbackToolResult::expired()),
         };
         Ok(completed(text))
     }

@@ -179,7 +179,7 @@ impl SessionToolExecutor {
         let mut address = |id: &str, name: &str| {
             let label = listing.labels(&super::Reports::default()).label((id, name));
             if let Some(row) = row.as_deref_mut() {
-                super::super::transcript::address(row, label.clone());
+                super::super::transcript::address(row, &label);
             }
             label
         };

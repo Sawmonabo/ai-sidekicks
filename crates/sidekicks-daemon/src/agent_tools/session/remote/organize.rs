@@ -172,12 +172,14 @@ impl SessionToolExecutor {
             Ok(selected)
         })?;
         if !names.is_empty() {
-            self.address_row(call, row, names.join(", @")).await?;
+            self.address_row(call, row, &names.join(", @")).await?;
         }
         if let Some(peer) = owner {
             let request = selected.resolve(|item| match item {
                 Selected::Peer(row) if peer.same_owner(row) => Ok(row.session.target),
-                _ => Err(AgentToolError::Refused(mixed.into())),
+                Selected::Local(_) | Selected::Peer(_) => {
+                    Err(AgentToolError::Refused(mixed.into()))
+                }
             })?;
             acting_level(call)?;
             let standing = call.standing.as_ref();

@@ -111,7 +111,7 @@ impl AgentBridge {
                 StopAnswer::Canceled => return report.canceled(1 + runs.len()),
                 StopAnswer::AlreadyEnded => {}
                 StopAnswer::Retryable(error) | StopAnswer::Failed(error) => {
-                    report.reasons.push(error)
+                    report.reasons.push(error);
                 }
             }
         }

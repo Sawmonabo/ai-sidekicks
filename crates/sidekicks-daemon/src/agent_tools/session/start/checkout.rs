@@ -242,11 +242,14 @@ impl SessionToolExecutor {
                     })
                     .await
                     .map(|tree| (tree.fs_root, Some(tree.branch_name.as_str().to_owned())))
-                    .map_err(|error| match error {
-                        WorktreeCreationError::Record(ref record) if canceled(record) => {
+                    .map_err(|error| {
+                        if let WorktreeCreationError::Record(record) = &error
+                            && canceled(record)
+                        {
                             AgentToolError::Denied(CallbackToolStanding::REFUSAL.into())
+                        } else {
+                            AgentToolError::Refused(error.to_string())
                         }
-                        other => AgentToolError::Refused(other.to_string()),
                     })
             })
             .await

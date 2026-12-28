@@ -141,34 +141,30 @@ impl SessionToolExecutor {
                 return Err(unavailable());
             }
             let name = &endpoint.name;
-            let incomplete = match rows {
-                Some((sessions, incomplete)) => {
-                    let addresses = sessions
-                        .iter()
-                        .map(|choice| {
-                            let mut row = choice.session.clone();
-                            row.line.last_message = None;
-                            row.line.state = SessionListState::NotReachable;
-                            row
-                        })
-                        .collect();
-                    lock(&peers.known)
-                        .insert(endpoint.machine.clone(), (endpoint.clone(), addresses));
-                    result.sessions.extend(sessions);
-                    incomplete
+            let incomplete = if let Some((sessions, incomplete)) = rows {
+                let addresses = sessions
+                    .iter()
+                    .map(|choice| {
+                        let mut row = choice.session.clone();
+                        row.line.last_message = None;
+                        row.line.state = SessionListState::NotReachable;
+                        row
+                    })
+                    .collect();
+                lock(&peers.known).insert(endpoint.machine.clone(), (endpoint.clone(), addresses));
+                result.sessions.extend(sessions);
+                incomplete
+            } else {
+                if let Some((owner, entries)) = lock(&peers.known).get(&endpoint.machine)
+                    && owner.current(&grant)
+                {
+                    result.offline.extend(entries.iter().map(|row| Destination {
+                        endpoint: endpoint.clone(),
+                        grant: grant.clone(),
+                        session: row.clone(),
+                    }));
                 }
-                None => {
-                    if let Some((owner, entries)) = lock(&peers.known).get(&endpoint.machine)
-                        && owner.current(&grant)
-                    {
-                        result.offline.extend(entries.iter().map(|row| Destination {
-                            endpoint: endpoint.clone(),
-                            grant: grant.clone(),
-                            session: row.clone(),
-                        }));
-                    }
-                    true
-                }
+                true
             };
             if incomplete {
                 result

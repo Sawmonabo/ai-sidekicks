@@ -128,7 +128,7 @@ pub(crate) enum ClaudeCredentialReadError {
     KeychainRefused(#[source] KeychainItemRefusal),
     /// The keychain call's thread stopped.
     #[error("the keychain call on Claude Code's item stopped")]
-    KeychainStopped(#[source] tokio::task::JoinError),
+    KeychainStopped(#[source] std::io::Error),
     /// The keychain did not answer within the call time.
     #[error("the keychain did not answer in time for Claude Code's item")]
     KeychainUnanswered,
@@ -368,7 +368,7 @@ impl ClaudeKeychainItems {
             Ok(Ok(answer)) => Ok(answer),
             Ok(Err(refusal)) => Err(ClaudeCredentialReadError::KeychainRefused(refusal)),
             Err(HeldWorkEnd::Interrupted(error)) => {
-                Err(ClaudeCredentialReadError::KeychainStopped(error))
+                Err(ClaudeCredentialReadError::KeychainStopped(error.into()))
             }
             Err(HeldWorkEnd::Unanswered) => Err(ClaudeCredentialReadError::KeychainUnanswered),
         }

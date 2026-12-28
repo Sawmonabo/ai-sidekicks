@@ -31,10 +31,12 @@ use sidekicks_contracts::daemon::secrets_place::{
     RegistrationDecision, RegistrationStage, SecretsMoveDestination,
 };
 use sidekicks_contracts::keychain::KeychainRefusalCause;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_platforms::{
     KeychainItemRefusal, KeychainSignIn, LoginEnvironment, SignInMove, SignInMoveError,
     SignInTransfer, Spawner, sign_in_move,
 };
+use sidekicks_provider::account::homes::AccountHomesReadError;
 use sidekicks_provider::driver::{ProviderAccountFolders, ProviderDescriptor};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::HeldWorkEnd;
@@ -287,31 +289,37 @@ impl ProviderMove for ProviderTransfers {
                         return Ok(());
                     };
                     for account in &accounts.sign_ins {
-                        account.folders.verify_entry().map_err(|_| {
+                        account.folders.verify_entry().map_err(|error| {
                             unavailable("a registered sign-in folder changed during installation")
+                                .with_failure(io::Error::from(error.kind()))
                         })?;
                     }
                     for (_, transfer) in &accounts.transfers {
-                        transfer.verify().map_err(|_| {
+                        transfer.verify().map_err(|error| {
                             unavailable(
                                 "a transferred sign-in could not be verified during installation",
                             )
+                            .with_failure(io::Error::from(error.kind()))
                         })?;
                     }
                     Ok(())
                 };
                 verify()?;
-                let decision = registration_decision().map_err(|_| {
+                let decision = registration_decision().map_err(|error| {
                     unavailable(
                         "the installer did not confirm whether the system service was registered",
                     )
+                    .with_failure(io::Error::from(error.kind()))
                 })?;
                 verify()?;
                 Ok::<_, KeychainRefusal>((decision, accounts))
             })
             .await
-            .map_err(|_| {
-                MoveRefusal::Unresolved(unavailable("the registration decision was interrupted"))
+            .map_err(|error| {
+                MoveRefusal::Unresolved(
+                    unavailable("the registration decision was interrupted")
+                        .with_failure(io::Error::from(error)),
+                )
             })?
             .map_err(MoveRefusal::Unresolved)?;
             self.accounts = accounts;
@@ -365,7 +373,7 @@ fn registration_decision() -> io::Result<RegistrationDecision> {
     if bytes.len() == DECISION_LIMIT {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    serde_json::from_slice(&bytes).map_err(io::Error::other)
+    serde_json::from_slice(&bytes).map_err(io::Error::from)
 }
 
 // The account, data root and direction selected before queueing travel with every
@@ -422,7 +430,7 @@ where
         Ok(Some(answer)) => answer,
         Ok(None) => Err(unavailable()),
         Err(HeldWorkEnd::Unanswered) => Err(SignInMoveError::Overran),
-        Err(HeldWorkEnd::Interrupted(stopped)) => Err(SignInMoveError::Stopped(stopped)),
+        Err(HeldWorkEnd::Interrupted(stopped)) => Err(SignInMoveError::Stopped(stopped.into())),
     }
 }
 
@@ -453,13 +461,19 @@ async fn name_keychain_sign_ins(
             .iter()
             .filter(|home| home.provider == registration.descriptor.id)
         {
-            let folders = home
-                .folders(&find_descriptor)
-                .map_err(|_| unavailable("an account's folders are not known"))?;
-            if let Some(sign_in) = legs
-                .keychain_sign_in(&folders)
-                .map_err(|_| unavailable("an account's sign-in could not be named"))?
-            {
+            let folders = home.folders(&find_descriptor).map_err(|error| {
+                let refusal = unavailable("an account's folders are not known");
+                if let AccountHomesReadError::UnnamedHome { .. } = error {
+                    // The malformed row's identifier is not a diagnostic.
+                    refusal.with_failure(io::Error::from(io::ErrorKind::InvalidData))
+                } else {
+                    refusal.with_failure(RedactedError::new(&error))
+                }
+            })?;
+            if let Some(sign_in) = legs.keychain_sign_in(&folders).map_err(|error| {
+                unavailable("an account's sign-in could not be named")
+                    .with_failure(RedactedError::new(&error))
+            })? {
                 sign_ins.push(ProviderSignIn {
                     provider: registration.descriptor,
                     sign_in,

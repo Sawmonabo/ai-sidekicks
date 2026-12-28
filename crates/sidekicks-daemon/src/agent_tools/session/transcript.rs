@@ -80,7 +80,7 @@ impl SessionToolExecutor {
         &self,
         call: &CallbackToolInvocation,
         row: Option<&mut SessionToolUpdatedPayload>,
-        labels: String,
+        labels: &str,
     ) -> ToolResult<()> {
         if let Some(row) = row {
             address(row, labels);
@@ -109,9 +109,8 @@ impl SessionToolExecutor {
             Err(AgentToolError::Refused(words) | AgentToolError::Denied(words)) => words.clone(),
             // An answer's first line can itself be "Waiting". Only the actual wait
             // remains open for the separate wake-up event.
-            Ok(_) if tool == ask::DESCRIPTION.name => return self.write_row(call, row).await,
-            Ok(_) if waiting => return Ok(()),
-            Ok(_) if row.result.is_some() => {
+            Ok(_) if waiting && tool != ask::DESCRIPTION.name => return Ok(()),
+            Ok(_) if tool == ask::DESCRIPTION.name || row.result.is_some() => {
                 return self.write_row(call, row).await;
             }
             Ok(_) if tool == start::DESCRIPTION.name => "Started".into(),
@@ -148,7 +147,7 @@ impl SessionToolExecutor {
 }
 
 /// Preserve the input words while adding the selected sessions to the heading.
-pub(super) fn address(row: &mut SessionToolUpdatedPayload, labels: String) {
+pub(super) fn address(row: &mut SessionToolUpdatedPayload, labels: &str) {
     row.subject = if row.subject.is_empty() {
         format!("@{labels}")
     } else {

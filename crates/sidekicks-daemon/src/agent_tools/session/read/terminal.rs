@@ -2,11 +2,13 @@
 //! original turn and selection. An output also names the precise mapped row, so a rewrite
 //! cannot silently change the text behind a line cursor.
 
+use sidekicks_agent::tools::session::PageCursor;
 use sidekicks_agent::tools::session::read::{
     Include, SessionReadArguments, output_not_found, position_unknown,
 };
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::transcript::limits::TRANSCRIPT_ROW_BODY_INLINE_MAX_BYTES;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::import::ConversationReader;
 use sidekicks_provider::driver::import::terminal::{TerminalRead, TerminalRow, TurnPosition};
@@ -59,7 +61,7 @@ impl SessionReading<'_> {
         mut shown: ShownRows,
     ) -> Result<SessionReply, ReadError> {
         let output = arguments.output.as_ref().map(FreeFormText::as_str);
-        let token = output.or_else(|| arguments.cursor.as_ref().map(|cursor| cursor.as_str()));
+        let token = output.or_else(|| arguments.cursor.as_ref().map(PageCursor::as_str));
         let refused = || match output {
             Some(id) => ReadError::Position(output_not_found(id, &self.name)),
             None => ReadError::Position(position_unknown(token.unwrap_or_default(), &self.name)),
@@ -67,11 +69,10 @@ impl SessionReading<'_> {
         let (position, start, revision) = if let Some(token) = token {
             let (turn, index, detail) = self.parse_terminal_id(token).ok_or_else(refused)?;
             if output.is_some() {
-                (
-                    TurnPosition::Named(turn),
-                    index,
-                    Some(blake3::Hash::from_hex(detail).map_err(|_| refused())?),
-                )
+                let Ok(revision) = blake3::Hash::from_hex(detail) else {
+                    return Err(refused());
+                };
+                (TurnPosition::Named(turn), index, Some(revision))
             } else {
                 shown.is_answer_only = detail.starts_with('a');
                 shown.include = INCLUDES
@@ -91,7 +92,7 @@ impl SessionReading<'_> {
                 )));
             }
             (
-                TurnPosition::Latest(arguments.turns.map_or(1, |count| count.get())),
+                TurnPosition::Latest(arguments.turns.map_or(1, SafeInt::get)),
                 0,
                 None,
             )

@@ -106,7 +106,7 @@ async fn combined(
             .address_row(
                 call,
                 row.as_deref_mut(),
-                listing.labels(&reports).label(selected.title()),
+                &listing.labels(&reports).label(selected.title()),
             )
             .await?;
         match selected {
@@ -161,18 +161,17 @@ async fn combined(
                 next
             }
             Source::Peer(rows, related) => {
-                match discovery::peer_page(rows, *related, arguments.clone(), limit).await? {
-                    Some((peer, next)) => {
-                        hits.extend(peer);
-                        next
-                    }
-                    None => {
-                        warnings.push(format!(
-                            "Could not search sessions on {}.",
-                            rows[0].session.line.computer
-                        ));
-                        None
-                    }
+                if let Some((peer, next)) =
+                    discovery::peer_page(rows, *related, arguments.clone(), limit).await?
+                {
+                    hits.extend(peer);
+                    next
+                } else {
+                    warnings.push(format!(
+                        "Could not search sessions on {}.",
+                        rows[0].session.line.computer
+                    ));
+                    None
                 }
             }
         };

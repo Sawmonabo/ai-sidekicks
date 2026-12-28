@@ -51,7 +51,7 @@ impl SessionToolExecutor {
         self.address_row(
             call,
             row.as_deref_mut(),
-            listing.labels(&reports).label(selected.title()),
+            &listing.labels(&reports).label(selected.title()),
         )
         .await?;
         let (name, copy, link) = match selected {

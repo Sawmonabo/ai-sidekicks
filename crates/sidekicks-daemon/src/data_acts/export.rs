@@ -303,15 +303,16 @@ impl DataExports {
             let folder = match ExportFolder::create(&destination) {
                 Ok(folder) => folder,
                 Err(error) => {
-                    let refusal = match error.kind() {
-                        io::ErrorKind::AlreadyExists => DataExportStartRefusal::DestinationExists,
-                        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
-                            DataExportStartRefusal::DestinationNotWritable(error)
-                        }
-                        _ if is_path_gone(&error) => {
-                            DataExportStartRefusal::DestinationNotWritable(error)
-                        }
-                        _ => DataExportStartRefusal::Folder(error),
+                    let refusal = if error.kind() == io::ErrorKind::AlreadyExists {
+                        DataExportStartRefusal::DestinationExists
+                    } else if matches!(
+                        error.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                    ) || is_path_gone(&error)
+                    {
+                        DataExportStartRefusal::DestinationNotWritable(error)
+                    } else {
+                        DataExportStartRefusal::Folder(error)
                     };
                     running.end(failed_progress(&refusal));
                     return Err(refusal);
@@ -613,7 +614,7 @@ fn write_session(
         for event in &page.events {
             write_line(file, event)?;
         }
-        if let Some(unloaded) = page.oversized {
+        if let Some(unloaded) = &page.oversized {
             write_streamed_line(file, connection, unloaded)?;
         }
     }
@@ -638,7 +639,7 @@ const EMPTY_BODY_MEMBER: &[u8] = b"\"body\":\"\"";
 fn write_streamed_line(
     file: &mut BufWriter<&File>,
     connection: &Connection,
-    unloaded: UnloadedBodyEvent,
+    unloaded: &UnloadedBodyEvent,
 ) -> Result<(), ExportError> {
     let shell = serde_json::to_vec(&hydrate_stored_event(StoredEventContentRow {
         envelope: unloaded.event.clone(),

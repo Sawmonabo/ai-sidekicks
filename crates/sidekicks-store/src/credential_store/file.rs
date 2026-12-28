@@ -380,7 +380,7 @@ impl SecretItemsFile {
             pass
         })
         .await
-        .unwrap_or_else(|interrupted| Err(file_failure(interrupted)))
+        .map_err(|error| file_failure(io::Error::from(error)))?
     }
 
     // The pass `seal_again` runs, holding the file's lock from its read through its write.
@@ -454,7 +454,7 @@ impl SecretItemsFile {
             Ok(Some((text, selected)))
         })
         .await
-        .map_err(file_failure)?
+        .map_err(|error| file_failure(io::Error::from(error)))?
     }
 
     // Every service's stored values in the file, nothing when it does not exist yet. A file that

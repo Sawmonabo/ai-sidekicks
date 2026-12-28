@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::{HeldFolder, check_private_run_folder};
+use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::mutex_lock::lock;
 
 use super::ExportError;
@@ -38,8 +39,10 @@ impl ExportFolder {
             bytes: Arc::new(Mutex::new(SafeInt::from_usize(0))),
         };
         if let Err(error) = folder.verify() {
-            let _ = folder.held.remove_empty(path);
-            return Err(error);
+            let failures = folder.held.remove_empty(path).err().into_iter().collect();
+            return Err(
+                CleanupFailures::new(error, failures, "creating the export folder").into_io_error(),
+            );
         }
         Ok(folder)
     }

@@ -73,9 +73,9 @@ pub enum SignInMoveError {
     /// child ended.
     #[error("a step of the sign-in move outlasted its bound, so the move stopped")]
     Overran,
-    /// The task that ran the move ended before the move finished.
+    /// The task ended before the move finished. Tokio's I/O conversion discards panic payloads.
     #[error("the sign-in move's task ended before the move finished")]
-    Stopped(#[source] tokio::task::JoinError),
+    Stopped(#[source] io::Error),
     /// Whether the move left a copy or removed its source could not be confirmed.
     #[error("the sign-in move to {destination} could not be undone because {cause}")]
     CopyLeft {

@@ -182,7 +182,7 @@ pub(in crate::agent_tools) async fn read_session(
             .address_row(
                 activity.call,
                 activity.row.as_deref_mut(),
-                listing.labels(&peers).label(selected.title()),
+                &listing.labels(&peers).label(selected.title()),
             )
             .await?;
         activity.call.standing.as_ref()
@@ -451,7 +451,7 @@ impl SessionReading<'_> {
                 if display.len() < READ_PAGE_MAX_BYTES {
                     let inline = match parts.content {
                         RowContent::Available(text) => Some(text),
-                        _ => None,
+                        RowContent::Large(_) | RowContent::Unavailable => None,
                     };
                     // The turn describes an omitted output only by its size. A subsequent
                     // explicit output read owns the contents, including list entries.

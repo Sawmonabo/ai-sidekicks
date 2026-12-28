@@ -116,7 +116,7 @@ impl SessionToolExecutor {
             .iter()
             .map(|(_, target)| labels.label(target.title()))
             .collect::<Vec<_>>();
-        self.address_row(call, row, names.join(", @")).await?;
+        self.address_row(call, row, &names.join(", @")).await?;
         let mut requests = selected.iter().copied().zip(names);
         let lookups = std::iter::from_fn(move || {
             let ((id, target), name) = requests.next()?;

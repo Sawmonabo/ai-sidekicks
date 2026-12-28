@@ -142,7 +142,7 @@ impl SignInMove {
         );
         tokio::task::spawn_blocking(move || item.read_value())
             .await
-            .map_err(|stopped| KeychainItemRefusal::Unreachable(io::Error::other(stopped)))?
+            .map_err(|error| KeychainItemRefusal::Unreachable(error.into()))?
     }
 
     /// Deletes the keychain item filed under `service` and `account` through the keychain tool
@@ -163,7 +163,7 @@ impl SignInMove {
         );
         tokio::task::spawn_blocking(move || item.delete_value())
             .await
-            .map_err(|stopped| KeychainItemRefusal::Unreachable(io::Error::other(stopped)))?
+            .map_err(|error| KeychainItemRefusal::Unreachable(error.into()))?
     }
 
     /// Move one item to a private file, returning no transfer for an absent source.
@@ -230,7 +230,7 @@ impl SignInMove {
             }
         })
         .await
-        .map_err(SignInMoveError::Stopped)?
+        .map_err(|error| SignInMoveError::Stopped(error.into()))?
     }
 
     async fn transfer(
@@ -275,7 +275,7 @@ impl SignInMove {
             }))
         })
         .await
-        .map_err(SignInMoveError::Stopped)?
+        .map_err(|error| SignInMoveError::Stopped(error.into()))?
     }
 
     /// Remove idle leftovers for this file during the exclusive startup sweep.

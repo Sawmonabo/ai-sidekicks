@@ -177,9 +177,8 @@ impl SessionToolExecutor {
         {
             let line = &mut destination.session.line;
             line.name = listing.labels(&reports).label((&line.id, &line.name));
-            let subject = line.name.clone();
             drop(reports);
-            self.address_row(call, row.as_mut(), subject).await?;
+            self.address_row(call, row.as_mut(), &line.name).await?;
             return self
                 .send_elsewhere(call, listing, request, id, digest, destination)
                 .await;
@@ -189,8 +188,7 @@ impl SessionToolExecutor {
             .labels(&reports)
             .label(Selected::Local(target).title());
         drop(reports);
-        self.address_row(call, row.as_mut(), recipient.clone())
-            .await?;
+        self.address_row(call, row.as_mut(), &recipient).await?;
         let prompt = Prompt {
             recipient,
             hold,
@@ -399,7 +397,7 @@ impl SessionToolExecutor {
         self.address_row(
             call,
             row.as_deref_mut(),
-            listing.labels(&reports).label(selected.title()),
+            &listing.labels(&reports).label(selected.title()),
         )
         .await?;
         let reply = match selected {
@@ -453,7 +451,16 @@ pub(super) fn send_error(error: SessionSendError) -> AgentToolError {
         SessionSendError::Denied => AgentToolError::Denied(error.to_string()),
         SessionSendError::Refused(words) => AgentToolError::Refused(words),
         SessionSendError::Internal(error) => AgentToolError::Failed(error),
-        other => AgentToolError::failed(other),
+        SessionSendError::Directory(_)
+        | SessionSendError::Staging(_)
+        | SessionSendError::Provider(_)
+        | SessionSendError::Driver(_)
+        | SessionSendError::Messaging(_)
+        | SessionSendError::Event(_)
+        | SessionSendError::Draft(_)
+        | SessionSendError::Query(_)
+        | SessionSendError::Read(_)
+        | SessionSendError::RequestRefresh(_) => AgentToolError::failed(error),
     }
 }
 

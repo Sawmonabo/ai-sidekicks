@@ -50,7 +50,7 @@ impl SessionToolExecutor {
         if sessions.is_empty() {
             match authority {
                 Authority::Tool(call) if call.terminal.is_none() => sessions.push(call.session_id),
-                _ => {
+                Authority::Tool(_) | Authority::Peer { .. } => {
                     return Err(AgentToolError::Refused(
                         "Name a session of the project.".into(),
                     ));

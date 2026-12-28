@@ -2,7 +2,7 @@
 //! provider's live tool access. Its authenticated machine channel is the only
 //! caller the receiving host accepts, and that host always resolves locally.
 
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
@@ -23,6 +23,7 @@ use super::{AgentToolError, SessionMessageService, SessionToolExecutor, ToolResu
 use crate::hosted_account::{HostedSignIn, RemoteGrant};
 use crate::orchestration::session_directory::SessionDirectoryListing;
 use crate::orchestration::session_messages::peers::Endpoint;
+use crate::orchestration::session_messages::peers::files::Incoming;
 use crate::remote::lifecycle::{RemoteControl, machine_denied as denied};
 
 mod ask;
@@ -40,15 +41,16 @@ pub(in crate::agent_tools::session) use organize::Authority;
 /// its handlers should hold that host open after shutdown.
 pub(crate) struct Peers {
     /// Files in flight for an authenticated message.
-    pub(crate) files: crate::orchestration::session_messages::peers::files::Incoming,
+    pub(crate) files: Incoming,
     account: Weak<HostedSignIn>,
+    /// Reach the live machine connections without keeping remote control running.
     pub(crate) control: Weak<RemoteControl>,
     /// Only the latest addresses and displayed titles, never last replies or transport handles.
-    known: std::sync::Mutex<directory::Known>,
+    known: Mutex<directory::Known>,
     /// Contact or a newly admitted outbound message can release the next delivery.
     pub(crate) outbox: tokio::sync::watch::Sender<()>,
     /// An external terminal has no hosted event. Keep admitted envelopes across link drops.
-    pub(crate) terminal: std::sync::Mutex<
+    pub(crate) terminal: Mutex<
         std::collections::HashMap<
             sidekicks_contracts::run::queue::QueueItemId,
             sidekicks_contracts::session::peer::send::PeerMessage,
@@ -68,11 +70,11 @@ pub(crate) fn register(
     control: &Arc<RemoteControl>,
 ) -> Result<(), RegistrationError> {
     let peers = Arc::new(Peers {
-        files: Default::default(),
+        files: Incoming::default(),
         account: Arc::downgrade(account),
-        known: Default::default(),
+        known: Mutex::default(),
         outbox: tokio::sync::watch::Sender::new(()),
-        terminal: Default::default(),
+        terminal: Mutex::default(),
         control: Arc::downgrade(control),
         executor: OnceLock::new(),
         changes: tokio::sync::watch::Sender::new(()),
@@ -126,10 +128,9 @@ pub(crate) fn register(
                 ) {
                     return Ok(result);
                 }
-                changes
-                    .changed()
-                    .await
-                    .map_err(|_| HandlerError::Canceled)?;
+                if changes.changed().await.is_err() {
+                    return Err(HandlerError::Canceled);
+                }
             }
         }))
     })?;

@@ -152,7 +152,7 @@ impl DataFolderAccess {
             work(&root)
         })
         .await
-        .map_err(io::Error::other)
+        .map_err(io::Error::from)
     }
 
     /// A standalone test service has no daemon to own the lock.

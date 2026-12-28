@@ -258,9 +258,7 @@ pub(super) async fn after_stop(
     lock: DataFolderLock,
     offline: Option<&OfflineRuntimes>,
 ) -> io::Result<EraseStorage> {
-    let launched = offline
-        .map(OfflineRuntimes::installed_runtimes)
-        .unwrap_or_default();
+    let launched = offline.map_or_default(OfflineRuntimes::installed_runtimes);
     tokio::task::spawn_blocking(move || {
         let root = lock.root();
         let folders = folder_names();

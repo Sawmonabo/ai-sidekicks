@@ -246,7 +246,7 @@ impl SessionToolExecutor {
                 )
             };
             if let Some(row) = row.as_mut() {
-                super::transcript::address(row, recipient.clone());
+                super::transcript::address(row, &recipient);
                 unaddressed = None;
             }
             self.prompt(
@@ -272,7 +272,7 @@ impl SessionToolExecutor {
         if let (Err(_), Some(session), Some(row)) = (&outcome, unaddressed, row.as_mut())
             && let Some(title) = self.created_title(session, &Authority::Tool(call)).await
         {
-            super::transcript::address(row, title);
+            super::transcript::address(row, &title);
         }
         outcome.map_err(|error| prompt_error(created.as_deref(), error, row.as_mut()))
     }
@@ -609,8 +609,8 @@ impl SessionToolExecutor {
         Ok((
             StartedSession {
                 result,
-                checkout,
                 label,
+                checkout,
             },
             target.clone(),
         ))
@@ -795,7 +795,7 @@ fn copy_for_prompt(
             failure,
         } => (session_id, worktree_id, files, failure),
     };
-    let skipped = files.map(|files| files.skipped).unwrap_or_default();
+    let skipped = files.map_or_default(|files| files.skipped);
     if failure.is_none() && skipped.is_empty() {
         return Ok((session_id, Some(worktree_id)));
     }
