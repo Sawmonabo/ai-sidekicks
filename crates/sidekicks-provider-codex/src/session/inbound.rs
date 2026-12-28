@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
 use serde_json::value::RawValue;
-use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -32,7 +31,7 @@ use sidekicks_provider::driver::session_control::{
 };
 use sidekicks_provider::run::posture::RunDelivery;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::app_server_protocol::ITEM_COMPLETED_METHOD;
@@ -137,14 +136,20 @@ pub(crate) enum CodexSessionInbound {
 pub(crate) struct CodexAccountMove {
     /// The supervisor whose ordered login acknowledgment this move follows.
     pub(crate) service: CodexServiceId,
-    /// The independent conversation whose binding moved, absent for the lead.
-    pub(crate) independent_agent: Option<AgentId>,
+    /// The conversation whose binding moved.
+    pub(crate) target: MoveTarget,
     /// The account the session moved onto.
     pub(crate) provider_account_id: ProviderAccountId,
     /// The bindings this login moves or hands back alongside the session's current record.
     pub(crate) bindings: crate::lifecycle::account_move::CodexMoveBindings,
     /// Where the binding move answers a waiting switch after the prior spend is recorded.
-    pub(crate) moved: Option<oneshot::Sender<crate::service::switching::CodexBindingMoveResult>>,
+    pub(crate) moved: oneshot::Sender<crate::service::switching::CodexBindingMoveResult>,
+    /// A conversation the switch did not name reports its own move.
+    pub(crate) report: Option<CodexMoveReport>,
+}
+
+/// Information the daemon needs to record an attached conversation's move.
+pub(crate) struct CodexMoveReport {
     /// The person whose switch moved the session without naming it; `None` where no switch did.
     pub(crate) actor: Option<DeviceId>,
     /// Where the first request of a session a switch moved without naming it settles, where the
@@ -488,6 +493,8 @@ pub(crate) struct CodexSessionInboundSender {
     pub(crate) agent_slots: Option<std::sync::Weak<crate::session::slots::CodexSessionSlots>>,
     /// The owner of this queue across thread forks and service changes.
     pub(crate) target: MoveTarget,
+    // Only this conversation's next model request waits after a failed binding write.
+    binding_hold: watch::Sender<usize>,
     sender: mpsc::UnboundedSender<CodexSessionInbound>,
     depth: Arc<QueueDepth>,
 }
@@ -563,6 +570,7 @@ pub(crate) fn codex_session_inbound(
             answer_echo: Arc::default(),
             agent_slots: None,
             target: target.into(),
+            binding_hold: watch::Sender::new(0),
             sender,
             depth: Arc::clone(&depth),
         },
@@ -625,6 +633,17 @@ pub(crate) async fn drain_codex_session_inbound(
 }
 
 impl CodexSessionInboundSender {
+    /// A later successful move releases requests left waiting on a failed binding write.
+    pub(crate) fn confirm_binding(&self, confirmed: bool) {
+        self.binding_hold.send_replace(usize::from(!confirmed));
+    }
+
+    /// Use the login wait path for this conversation alone until its binding is consistent.
+    pub(crate) fn held_binding(&self) -> Option<watch::Receiver<usize>> {
+        let held = *self.binding_hold.borrow() != 0;
+        held.then(|| self.binding_hold.subscribe())
+    }
+
     /// Waits until a parked call can no longer return to this session.
     pub(crate) async fn closed(&self) {
         self.sender.closed().await;

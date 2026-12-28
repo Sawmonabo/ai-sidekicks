@@ -20,7 +20,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::ProviderToolMetadata;
 use sidekicks_contracts::provider::settings::{CompactPercent, ProviderVersion};
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
+use sidekicks_contracts::run::queue::{MessageText, QueueItemId, QueuedSkillPick};
 use sidekicks_contracts::session::controls::methods::{
     PermissionLevel, SessionMode, SessionReviewTarget, TerminalProviderSession,
 };
@@ -28,7 +28,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 
 use crate::driver::capabilities::{DriverCapabilities, DriverCapabilityFlag};
-use crate::driver::run_control::PickedSkill;
 use crate::driver::session_control::RequestedEffort;
 use crate::outbound_text::OutboundTextOrigin;
 use crate::port::permission_ask::ProviderPermissionAnswer;
@@ -164,7 +163,7 @@ pub enum RunOpeningItem {
         /// The message's files, in staging order.
         attachments: Vec<ArtifactId>,
         /// The skills picked for the message, in the order picked.
-        skills: Vec<PickedSkill>,
+        skills: Vec<QueuedSkillPick>,
     },
     /// The provider's own review.
     Review {

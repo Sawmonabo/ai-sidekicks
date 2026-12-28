@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::agent::definition::{
@@ -37,6 +37,18 @@ use crate::runtime_binding::store::RuntimeBinding;
 use crate::wsl::GuestHome;
 
 pub mod memory;
+
+/// A hand-back changed the effective payer before the driver took this opening.
+/// The caller can read the binding again because no input has been submitted.
+#[derive(Debug, thiserror::Error)]
+#[error("the agent's account changed before opening")]
+pub struct AgentPayerChanged;
+
+impl From<AgentPayerChanged> for DriverError {
+    fn from(error: AgentPayerChanged) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
 
 /// Operations on independent conversations opened for agents and workflow steps.
 pub trait AgentRunDriver {
@@ -144,9 +156,15 @@ impl std::fmt::Debug for AgentWorkspace {
     }
 }
 
+/// Held until the queue records a driver opening against its effective account.
+pub type AgentOpeningAdmission = Arc<OnceLock<Box<dyn Send + Sync>>>;
+
 /// The admitted run and its fixed settings. The caller stores the returned handle before starting
 /// the turn and closes the run even if the binding write or turn start fails.
 pub struct OpenAgentRunParams {
+    /// The driver can keep this conversation's admission through the binding write.
+    /// The queue releases the lease before settling or closing the conversation.
+    pub admission: AgentOpeningAdmission,
     /// The agent, owning session, admitted account, permission level and launch settings.
     pub session: CreateSessionParams,
     /// The agent's name in this session, including on a later automatic resume.
@@ -511,7 +529,8 @@ impl<Parts> Default for AgentRuns<Parts> {
 
 impl<Parts> AgentRuns<Parts> {
     /// Binds an admitted run to its agent's conversation. Fails as the prepared root's read,
-    /// launch or resume fails, or if another session, account or checkout owns the conversation.
+    /// launch or resume fails, or if another session or checkout owns it. The driver
+    /// verifies the effective payer when it opens the conversation.
     pub async fn open<Opening>(
         &self,
         params: OpenAgentRunParams,
@@ -526,6 +545,7 @@ impl<Parts> AgentRuns<Parts> {
         Opening: Future<Output = Result<(Arc<Parts>, ProviderSessionHandle), DriverError>>,
     {
         let OpenAgentRunParams {
+            admission: _,
             session,
             name,
             run_id,

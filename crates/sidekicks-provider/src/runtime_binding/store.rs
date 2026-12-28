@@ -127,7 +127,8 @@ const INSERT_RELAUNCHED_BINDING_SQL: &str = "
      resume_handle, spawn_config, runtime_metadata, created_at, updated_at, conversation_origin)
   SELECT @id, run_id, provider_name, contract_version, @cli_version_raw, @cli_version_semver,
          @resume_handle,
-         json_set(spawn_config, @path_member, @resolved_executable_path),
+         json_set(spawn_config, @path_member, @resolved_executable_path,
+                  @payer_member, coalesce(@payer, json_extract(spawn_config, @payer_member))),
          json_patch(runtime_metadata, @route_patch),
          @timestamp, @timestamp, coalesce(conversation_origin, id)
     FROM runtime_bindings
@@ -197,8 +198,8 @@ pub struct RuntimeBindingSpawnConfig {
         deserialize_with = "sidekicks_contracts::wire::present"
     )]
     pub output_schema: Option<Map<String, Value>>,
-    /// The account the run was admitted against, bound for the run's life, so a resume never moves
-    /// onto the provider's current account.
+    /// The conversation's effective payer, updated only when a provider move lands.
+    /// A resume uses this account even after a failed login hands the conversation back.
     pub provider_account_id: ProviderAccountId,
     /// The requested output-speed level, never the provider's observed state, which would read a
     /// level that stopped being offered as accepted after a restart.
@@ -294,6 +295,8 @@ pub struct RuntimeBindingRebind {
 /// the binding it minted for the session's leg.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeBindingRelaunch {
+    /// Only a return to a provider that missed a switch replaces the predecessor's payer.
+    pub returning_payer: Option<ProviderAccountId>,
     /// The driver's verified route for this conversation, or a withdrawal.
     pub live_route: metadata::LiveRoutePatch,
     /// The binding the session ran on before, whose run, provider and legs carry over.
@@ -644,6 +647,14 @@ pub fn compose_relaunch_statements(
         sql: Cow::Borrowed(INSERT_RELAUNCHED_BINDING_SQL),
         bindings: StatementBindings::Named(vec![
             text_binding("@id", relaunch.binding_id.as_str()),
+            text_binding("@payer_member", &format!("$.{PROVIDER_ACCOUNT_MEMBER}")),
+            nullable_text_binding(
+                "@payer",
+                relaunch
+                    .returning_payer
+                    .as_ref()
+                    .map(|payer| payer.as_str()),
+            ),
             nullable_text_binding("@cli_version_raw", cli_version.printed_version()),
             nullable_text_binding("@cli_version_semver", cli_version.parsed_version.as_deref()),
             text_binding("@resume_handle", &relaunch.resume_handle),

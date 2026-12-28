@@ -40,7 +40,7 @@ impl ClaudeRunControls {
         };
         let live = self.start.live_session(params.session_id)?;
         let (payer, account) = live.account.admission().ok_or_else(unavailable)?;
-        if params.account != payer
+        if params.account_pin.as_ref().is_some_and(|pin| pin != &payer)
             || params.resume_handle.as_ref() != Some(&live.provider_session_id)
             || params
                 .independent

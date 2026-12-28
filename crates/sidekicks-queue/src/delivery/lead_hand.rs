@@ -47,7 +47,7 @@ impl LeadHand {
                 RunOpeningItem::Message {
                     content: message.provider_words(),
                     attachments: message.attachment_ids(),
-                    skills: message.skills.clone().unwrap_or_default(),
+                    skills: message.skill_picks.clone().unwrap_or_default(),
                 }
             }
             QueueItemBody::Review { target }

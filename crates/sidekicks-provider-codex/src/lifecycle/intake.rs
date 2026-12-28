@@ -22,7 +22,6 @@ use crate::app_server_protocol::{
 };
 use crate::delivery::failure_cause::settle_window_cuts;
 use crate::lifecycle::CodexDriverParts;
-use crate::lifecycle::account_move::CodexBindingMove;
 use crate::lifecycle::intake::routed_frames::{CodexRoutedFramesIntake, apply_codex_routed_frames};
 use crate::notification_routing::{CodexRoutedFrames, CodexSessionRouting};
 use crate::output_speed::observe_codex_output_speed_frame;
@@ -339,38 +338,19 @@ impl CodexSessionIntake {
         sender
     }
 
-    // Moves the session onto `account_move`'s account at this place among its frames: its record
-    // at once, and its bindings, the lead's and the record's own, once every spend metered before
-    // is recorded, so that spend stays on the account it left.
+    // Do not publish a service login until all prior spend and this queue's binding
+    // are durable. A failed write leaves the last recorded payer on the conversation.
     async fn move_account(&mut self, account_move: CodexAccountMove) {
         if self
             .record
             .as_ref()
             .is_none_or(|record| record.service.id() != account_move.service)
         {
-            if let Some(waiting) = account_move.moved {
-                let _gone = waiting.send(Err(crate::account::switch::changed_service()));
-            }
+            let _gone = account_move
+                .moved
+                .send(Err(crate::account::switch::changed_service()));
             return;
         }
-        let changed = self
-            .record
-            .as_ref()
-            .is_some_and(|record| record.provider_account_id != account_move.provider_account_id);
-        let record = self
-            .record
-            .as_mut()
-            .map(|record| (&mut record.provider_account_id, record.binding_id.as_ref()));
-        let binding_move = CodexBindingMove::plan(self.session_id, record, account_move);
-        if let Some(record) = &mut self.record {
-            record.invalidate_daybreak();
-            // Retire the previous payer's reads now. Discovery waits for the new login.
-            self.parts.views.show(record);
-            self.parts
-                .provider_commands
-                .discard_listing(record.session_id);
-        }
-        self.refresh_account_tools(changed);
         // Keep the write on this task. LetGo closes the receiver before releasing the record,
         // so a detached move can bypass this queue as soon as the next item starts.
         if self.usage_recorder.is_some() {
@@ -380,15 +360,43 @@ impl CodexSessionIntake {
             // An ended recorder has no remaining writes to order ahead of this move.
             let _ended = before_move.await;
         }
-        binding_move
+        let Some(record) = &mut self.record else {
+            return;
+        };
+        let previous = record.provider_account_id.clone();
+        let binding_id = record.binding_id.clone();
+        let thread = record.thread_id.clone();
+        let parts = Arc::clone(&self.parts);
+        account_move
             .land(
-                &*self.parts.runtime_bindings,
-                &self.parts.ports.session_account_moves,
+                previous,
+                binding_id,
+                Some((&*parts.engine, &thread)),
+                &*parts.runtime_bindings,
+                &parts.ports.session_account_moves,
+                |account, confirmed| {
+                    let record = self
+                        .record
+                        .as_mut()
+                        .expect("the queue owns the live record");
+                    let changed = record.provider_account_id != *account;
+                    if confirmed {
+                        record.provider_account_id.clone_from(account);
+                    }
+                    record.invalidate_daybreak();
+                    parts.views.show(record);
+                    parts.provider_commands.discard_listing(record.session_id);
+                    record.inbound.confirm_binding(confirmed);
+                    self.refresh_account_tools(changed);
+                },
             )
             .await;
         let Some(record) = &mut self.record else {
             return;
         };
+        if record.inbound.held_binding().is_some() {
+            return;
+        }
         // The login queues this move before releasing its hold. Keep the session
         // queue free while the switch finishes, then recheck this exact connection.
         let dependencies = record.service.dependencies();

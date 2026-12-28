@@ -1,6 +1,7 @@
 //! A transfer can freeze a local session while the rest of a provider moves.
 //! Only a switch that skipped actual conversations can retry them on release.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::sync::Arc;
 
@@ -9,16 +10,36 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::transfer::SessionTransferPlan;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_provider::driver::CurrentProviderAccount;
+use sidekicks_provider::driver::contract::account::MoveTarget;
 use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::events::session::ownership::SESSION_WRITES;
+use tokio::sync::watch;
 
+use super::follow::MoveIntent;
 use super::{AccountSwitch, MoveSource, SwitchPlan};
 
-pub(super) struct DeferredMove {
+// The pending signal belongs to the registration, never to the task that can
+// remain alive after settlement to observe the first request.
+pub(super) struct FrozenTargets {
+    pending: Arc<DeferredMove>,
+    targets: HashSet<MoveTarget>,
+    settled: watch::Sender<()>,
+}
+
+impl FrozenTargets {
+    pub(super) fn pending_move(&self, target: MoveTarget) -> Option<watch::Receiver<()>> {
+        self.targets
+            .contains(&target)
+            .then(|| self.settled.subscribe())
+    }
+}
+
+struct DeferredMove {
     to: ProviderAccountId,
     actor: DeviceId,
+    intent: MoveIntent,
+    arrival: i64,
 }
 
 impl AccountSwitch {
@@ -35,7 +56,12 @@ impl AccountSwitch {
     }
 
     // The provider writer serializes this change with both new choices and thawed moves.
-    pub(super) fn defer_transfers(self: &Arc<Self>, plan: &mut SwitchPlan, actor: &DeviceId) {
+    pub(super) fn defer_transfers(
+        self: &Arc<Self>,
+        plan: &mut SwitchPlan,
+        actor: &DeviceId,
+        intent: &MoveIntent,
+    ) {
         let mut held = lock(&self.held_moves);
         held.frozen
             .retain(|(_, provider), _| *provider != plan.provider);
@@ -51,20 +77,28 @@ impl AccountSwitch {
                     let pending = Arc::new(DeferredMove {
                         to: plan.to.clone(),
                         actor: actor.clone(),
+                        intent: intent.clone(),
+                        arrival: follower.arrival,
                     });
                     // Capture may already have ended between the read and this registration.
                     self.retry_transfer(session, provider, Arc::clone(&pending));
-                    pending
-                });
+                    FrozenTargets {
+                        pending,
+                        targets: HashSet::new(),
+                        settled: watch::channel(()).0,
+                    }
+                })
+                .targets
+                .insert(follower.conversation.target);
             false
         });
     }
 
     /// Revisit only work deferred for this transfer. The original switch owns the actor.
     pub(crate) fn follow_after_thaw(self: &Arc<Self>, session: SessionId) {
-        for ((id, provider), pending) in &lock(&self.held_moves).frozen {
+        for ((id, provider), frozen) in &lock(&self.held_moves).frozen {
             if *id == session {
-                self.retry_transfer(session, provider.clone(), Arc::clone(pending));
+                self.retry_transfer(session, provider.clone(), Arc::clone(&frozen.pending));
             }
         }
     }
@@ -77,7 +111,19 @@ impl AccountSwitch {
     ) {
         let switch = Arc::clone(self);
         tokio::spawn(async move {
-            if let Err(error) = switch.resume_transfer(session, provider, &pending).await {
+            if let Err(error) = switch
+                .resume_transfer(session, provider.clone(), &pending)
+                .await
+            {
+                let key = (session, provider);
+                let mut held = lock(&switch.held_moves);
+                if held
+                    .frozen
+                    .get(&key)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.pending, &pending))
+                {
+                    held.frozen.remove(&key);
+                }
                 tracing::warn!(
                     %session, error = &*error, "could not resume a deferred account move"
                 );
@@ -97,33 +143,27 @@ impl AccountSwitch {
         // retains a durable freeze, which the ordinary follower read checks separately.
         let ownership = Arc::new(SESSION_WRITES.read(session).await);
         let hold = self.locks.write(provider.clone()).await;
-        let active = lock(&self.held_moves)
+        let targets = lock(&self.held_moves)
             .frozen
             .get(&key)
-            .is_some_and(|selected| Arc::ptr_eq(selected, pending));
-        if !active {
+            .filter(|entry| Arc::ptr_eq(&entry.pending, pending))
+            .map(|entry| entry.targets.clone());
+        let Some(targets) = targets else {
             self.let_go_in_flight(Some(guard));
             return Ok(());
-        }
-        let current = self
-            .deps
-            .account_reader
-            .current_account(provider.clone())
-            .await?;
-        let chosen = matches!(
-            current,
-            CurrentProviderAccount::Current(ref id) if id == &pending.to
-        );
-        let followers = if chosen {
-            self.read_targets(
+        };
+        let mut followers = self
+            .read_current_followers(
                 provider.clone(),
                 pending.to.clone(),
+                &pending.intent,
                 Some((session, ownership)),
             )
-            .await?
-        } else {
-            Vec::new()
-        };
+            .await
+            .unwrap_or_default();
+        followers.retain(|candidate| {
+            candidate.arrival == pending.arrival && targets.contains(&candidate.conversation.target)
+        });
         if followers
             .iter()
             .any(|candidate| candidate.ownership.is_none())
@@ -147,7 +187,9 @@ impl AccountSwitch {
                 pending.actor.clone(),
                 Some(guard),
                 hold,
-                MoveSource::Thaw,
+                MoveSource::Thaw {
+                    is_following: pending.intent.is_following(),
+                },
             )
             .await;
         watches.await;

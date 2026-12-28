@@ -43,6 +43,7 @@ impl ProviderSessions {
                 leg,
                 Relaunch::Restart(WriterRead::Current),
                 lead,
+                None,
             )
             .await
         else {

@@ -126,7 +126,10 @@ impl CodexSessionControls {
         };
         let is_helper = thread_id != initial.thread_id;
         if params.helper_parent.is_some() != is_helper
-            || params.account != initial.provider_account_id
+            || params
+                .account_pin
+                .as_ref()
+                .is_some_and(|pin| pin != &initial.provider_account_id)
             || params.resume_handle.as_ref() != Some(&initial.thread_id)
         {
             return Err(changed());

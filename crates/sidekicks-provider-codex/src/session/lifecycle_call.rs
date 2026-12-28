@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
@@ -21,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::compaction::turn::CodexCompactionWithdrawal;
 use crate::run::turn_end_waiters::CodexRecordExit;
+use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::session::calls::ask_codex_session;
 use crate::session::errors::CodexError;
 use crate::session::inbound::{CodexSessionInbound, CodexSessionInboundSender};
@@ -44,6 +46,14 @@ impl CodexChangeAdmission {
     pub(crate) fn begin(self) -> bool {
         Instant::now() < self.until && self.accepted.send(()).is_ok()
     }
+}
+
+/// Whether an idle agent can open on its confirmed login.
+pub(crate) enum CodexAgentOpening {
+    /// The session's queue still has to process a login before this unsent opening.
+    Changing(BoxFuture<'static, ()>),
+    /// The prepared conversation and the payer held through its binding write.
+    Ready(Box<ProviderSessionHandle>, CodexTurnLease),
 }
 
 /// A driver call on a session's record. When a call expects an answer, a dropped
@@ -105,7 +115,7 @@ pub(crate) enum CodexLifecycleCall {
         /// The original handle, whose route and build may have changed.
         handle: Box<ProviderSessionHandle>,
         /// The settled conversation to bind, or why it cannot be used.
-        reply: oneshot::Sender<Result<ProviderSessionHandle, CodexError>>,
+        reply: oneshot::Sender<Result<CodexAgentOpening, CodexError>>,
     },
     /// Marks the session's close intended, so a turn that ends now ends as closed, and answers the
     /// runs the record still holds.

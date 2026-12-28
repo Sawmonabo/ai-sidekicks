@@ -554,7 +554,10 @@ impl ReviewerDenials {
                 run_id: denial.run_id,
                 helper_parent,
                 independent,
-                account: binding.spawn_config.provider_account_id,
+                account_pin: binding
+                    .spawn_config
+                    .is_account_pinned
+                    .then_some(binding.spawn_config.provider_account_id),
                 resume_handle: binding.resume_handle,
                 provider_denial,
             },

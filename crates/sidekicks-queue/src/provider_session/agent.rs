@@ -2,6 +2,7 @@
 //! own leg, even when a lead has a newer leg in the same session.
 
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use rusqlite::Connection;
 use sidekicks_agent::definition::run_start_resolution::{
@@ -13,9 +14,10 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::agent_run::{
-    OpenAgentRunParams, initial_goal_warning, stored_agent_handle,
+    AgentPayerChanged, OpenAgentRunParams, initial_goal_warning, stored_agent_handle,
 };
 use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::ObservedBinding;
 use sidekicks_provider::driver::error_causes::{RecoveryOrigin, RecoveryTarget};
 use sidekicks_provider::driver::session_control::{
@@ -31,6 +33,7 @@ use sidekicks_session::run::agent::RunAgentReadError;
 use sidekicks_session::run::stored_leg::read_agent_leg;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_workflow::engine::ports::PortError;
+use sidekicks_workspace::run_setup_gates::{RunSetupContext, RunSetupGate as _};
 use sidekicks_workspace::working_folder::read_working_folder;
 
 use super::errors::ProviderSessionError;
@@ -152,7 +155,8 @@ impl ProviderSessions {
         }
     }
 
-    /// Opens a run's isolated conversation with the cursor installed before provider output.
+    /// Opens a run's isolated conversation with its cursor installed before provider output.
+    /// None means a payer changed before opening and no input has been submitted.
     pub(crate) async fn open_agent(
         &self,
         driver: &dyn ProviderDriver,
@@ -161,10 +165,14 @@ impl ProviderSessions {
         opening: &SessionProviderOpening,
         working_folder: PathBuf,
         source: AgentOpening<'_>,
-    ) -> Result<RuntimeBindingId, PortError> {
-        let (origin, expected_handle, reattach, held) = match source {
-            AgentOpening::Message(origin, hold) => (origin, None, None, Some(hold)),
-            AgentOpening::Approval(handle) => (RecoveryOrigin::RunStart, Some(handle), None, None),
+    ) -> Result<Option<RuntimeBindingId>, PortError> {
+        let (origin, expected_handle, reattach, launch) = match source {
+            AgentOpening::Turn {
+                origin,
+                expected_handle,
+                account,
+                parent,
+            } => (origin, expected_handle, None, Some((account, parent))),
             AgentOpening::Helper(leg) => (
                 RecoveryOrigin::RunStart,
                 Some(
@@ -182,15 +190,12 @@ impl ProviderSessions {
         let provider = opening.provider.clone();
         // A helper reattaches inside run_with_lead_free. Never wait again for a
         // provider switch or a session transition while holding the queue.
-        let holds = if reattach.is_none() {
-            let account = match held {
-                Some(hold) => hold,
-                None => {
-                    self.hold_start_account_free(session_id, provider.clone(), account.clone())
-                        .await?
-                }
-            };
-            Some((self.hold_start(session_id).await?, account))
+        let holds = if let Some((held, parent)) = launch {
+            if !held.covers(&provider, &account) {
+                return Ok(None);
+            }
+            let transition = self.hold_start(session_id).await?;
+            Some((transition, parent))
         } else {
             None
         };
@@ -209,10 +214,18 @@ impl ProviderSessions {
             provider.clone(),
         )
         .await?;
+        if resume
+            .as_ref()
+            .is_some_and(|leg| leg.spawn_config.provider_account_id != account)
+        {
+            if agent.binding.provider_account_id.is_none() {
+                return Ok(None);
+            }
+            return Err("the agent's pinned conversation is no longer available".into());
+        }
         if let Some(handle) = expected_handle
             && !resume.as_ref().is_some_and(|leg| {
                 leg.resume_handle.as_deref() == Some(handle)
-                    && leg.spawn_config.provider_account_id == account
                     && reattach.is_none_or(|saved| leg.id == saved.id && leg.run_id == run_id)
             })
         {
@@ -221,8 +234,29 @@ impl ProviderSessions {
         let resume = resume.and_then(stored_agent_handle);
         // The level may have changed while the account was busy. The transition
         // hold now keeps this opening stable while its process is selected.
-        if reattach.is_none() {
-            session.execution_posture = self.deps.execution_postures.resolved_posture_for(&run_id);
+        if let Some((_, parent)) = &holds {
+            let postures = &self.deps.execution_postures;
+            let current = postures
+                .resolved_posture_for(&run_id)
+                .ok_or(ProviderSessionError::NoPosture { session_id })?;
+            if parent.workflow_run_id.is_some()
+                && let Some(selected) = &session.execution_posture
+                && selected.permission_level() != current.permission_level()
+            {
+                // The account changed during setup. Recheck just the step's own grant,
+                // leaving the original checkout and every other gate intact.
+                postures
+                    .assert_run_ready(&RunSetupContext {
+                        session_id,
+                        run_id,
+                        workspace_id: parent.workspace_id,
+                        parent_run: Some(*parent),
+                        opening_words: None,
+                        execution_posture: selected.clone(),
+                    })
+                    .await?;
+            }
+            session.execution_posture = postures.resolved_posture_for(&run_id);
         }
         if session.execution_posture.is_none() {
             return Err(ProviderSessionError::NoPosture { session_id }.into());
@@ -251,7 +285,9 @@ impl ProviderSessions {
         session.on_mcp_server_status =
             (opening.function_legs_for)(&binding_id).on_mcp_server_status;
         let spawn_config = spawn_config_of(&session);
+        let admission = Arc::new(OnceLock::new());
         let params = OpenAgentRunParams {
+            admission: Arc::clone(&admission),
             run_id,
             delivery: cursors.hold_agent_delivery(&binding_id)?,
             name: agent.name.clone(),
@@ -272,8 +308,16 @@ impl ProviderSessions {
         }
         let handle = match driver.open_agent_run(params).await {
             Ok(handle) => handle,
+            Err(DriverError::Internal(error))
+                if error.is::<AgentPayerChanged>()
+                    && agent.binding.provider_account_id.is_none() =>
+            {
+                cursors.forget_binding(&binding_id);
+                return Ok(None);
+            }
             Err(error) => {
                 cursors.forget_binding(&binding_id);
+                drop(admission);
                 if reattach.is_some() {
                     return Err(error.into());
                 }
@@ -290,12 +334,13 @@ impl ProviderSessions {
         };
         if expected_handle.is_some_and(|expected| expected != handle.resume_handle) {
             cursors.forget_binding(&binding_id);
+            drop(admission);
             driver.close_agent_run(run_id).await?;
             return Err("the agent opened a different conversation".into());
         }
         // The epoch continues on the original run. Record today's composed
         // settings so a later redial cannot restore withdrawn access.
-        if let Err(unrecorded) = cursors
+        let recorded = cursors
             .record_opened_binding(CreateRuntimeBindingInput {
                 id: binding_id.clone(),
                 run_id,
@@ -306,8 +351,9 @@ impl ProviderSessions {
                 spawn_config,
                 runtime_metadata: handle.runtime_metadata,
             })
-            .await
-        {
+            .await;
+        drop(admission);
+        if let Err(unrecorded) = recorded {
             // Without the row, the run's end cannot look up the driver to close it.
             return Err(match driver.close_agent_run(run_id).await {
                 Ok(()) => unrecorded.into(),
@@ -324,6 +370,6 @@ impl ProviderSessions {
             }
             return Err(error.into());
         }
-        Ok(binding_id)
+        Ok(Some(binding_id))
     }
 }

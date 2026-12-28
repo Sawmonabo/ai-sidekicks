@@ -349,8 +349,8 @@ pub struct IdleHelperTarget {
     pub parent: RunId,
     /// Only this run may be continued.
     pub previous: RunId,
-    /// The current payer of the carrying conversation.
-    pub payer: ProviderAccountId,
+    /// The explicit pin, if any. The driver takes the current payer from the carrier.
+    pub account_pin: Option<ProviderAccountId>,
 }
 
 /// A single send bound to a provider's current conversation.

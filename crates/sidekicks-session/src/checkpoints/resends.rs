@@ -407,7 +407,6 @@ pub fn returned_draft(
             agent_message: None,
             content: resend.content.clone(),
             attachments: resend.attachments.clone(),
-            skills: None,
             skill_picks: resend.skills.clone(),
             mentions: resend.mentions.clone(),
             file_mentions: resend.file_mentions.clone(),

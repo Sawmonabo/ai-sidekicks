@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
 use sidekicks_provider::driver::error_causes::actionable_refusal;
@@ -20,6 +21,8 @@ use crate::session::transport::user_message::{ClaudeContinueWrite, reset_refusal
 
 /// A typed name, a protected word, an app command, or ordinary text.
 pub(crate) enum ClaudeCommandCheck {
+    /// The actual process must still grant each selected source, including after a hold.
+    Selected(Vec<QueuedSkillPick>, Box<Self>),
     /// No command check for this message.
     Ordinary,
     /// A reset that the app never sends.
@@ -33,6 +36,28 @@ pub(crate) enum ClaudeCommandCheck {
 }
 
 impl ClaudeCommandCheck {
+    /// Retain the source identities alongside the already expanded words.
+    pub(crate) fn with_skills(self, skills: &[QueuedSkillPick]) -> Self {
+        if skills.is_empty() {
+            self
+        } else {
+            Self::Selected(skills.to_vec(), Box::new(self))
+        }
+    }
+
+    fn check_skills(
+        live: &LiveClaudeSession,
+        skills: &[QueuedSkillPick],
+    ) -> Result<(), DriverError> {
+        let pack = lock(&live.spawn_bound_legs.skill_pack);
+        for pick in skills {
+            if !pack.grants.iter().any(|grant| &grant.source == pick) {
+                return Err(DriverError::SkillNotListed(Box::new(pick.clone())));
+            }
+        }
+        Ok(())
+    }
+
     /// A protected word matches the whole first token. Do not trim or change case.
     pub(crate) fn read(text: &str, review: bool) -> Self {
         if review {
@@ -52,6 +77,10 @@ impl ClaudeCommandCheck {
     /// Reject a reset, restricted command or missing builtin before dispatch.
     pub(crate) fn check(&self, live: &LiveClaudeSession) -> Result<(), DriverError> {
         match self {
+            Self::Selected(skills, command) => {
+                Self::check_skills(live, skills)?;
+                command.check(live)
+            }
             Self::Builtin(CLAUDE_REVIEW_SKILL_NAME) => require_review_skill(live),
             Self::Typed(name) => match live.commands.typed_refusal(name) {
                 None => Ok(()),
@@ -89,6 +118,9 @@ impl ClaudeCommandCheck {
 
     pub(super) fn allowed(&self, live: &LiveClaudeSession) -> bool {
         match self {
+            Self::Selected(skills, command) => {
+                Self::check_skills(live, skills).is_ok() && command.allowed(live)
+            }
             Self::Ordinary => true,
             Self::Reset => false,
             Self::CustomNew => live.commands.custom("new"),
@@ -157,7 +189,12 @@ impl OpeningSource<'_> {
             }
             Self::Daemon(..) | Self::Narration(..) => false,
         };
-        let command = ClaudeCommandCheck::read(&text.text, review);
+        let mut command = ClaudeCommandCheck::read(&text.text, review);
+        if let Self::Message(params, _) = self
+            && let RunOpeningItem::Message { skills, .. } = &params.opening.item
+        {
+            command = command.with_skills(skills);
+        }
         command.check_opening(live)?;
         Ok(command)
     }

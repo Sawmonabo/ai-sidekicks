@@ -1,7 +1,4 @@
-//! A Codex session the tests drive as its task would: a record on a scripted service with its
-//! routing band and waits, a recording run engine, a binding store on a real database, and each
-//! item of the session's queue handed to the test, which handles it the way the session's task
-//! does.
+//! A scripted Codex session with its frame queue, recording run engine and real binding store.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -65,7 +62,6 @@ use crate::delivery::frames::{
 use crate::delivery::rows::CodexRowRun;
 use crate::hooks::pause::CodexRunPauses;
 use crate::hooks::tools::CodexHookTools;
-use crate::lifecycle::account_move::CodexBindingMove;
 use crate::lifecycle::intake::observe_codex_session_frame;
 use crate::lifecycle::intake::routed_frames::{CodexRoutedFramesIntake, apply_codex_routed_frames};
 use crate::notification_routing::{CodexRoutedFrames, CodexSessionRouting};
@@ -548,16 +544,22 @@ impl TestCodexTask {
             // The test's task meters no spend, so the bindings move at once.
             CodexSessionInbound::AccountMoved(account_move) => {
                 let record = &mut self.record;
-                CodexBindingMove::plan(
-                    record.session_id,
-                    Some((&mut record.provider_account_id, record.binding_id.as_ref())),
-                    account_move,
-                )
-                .land(
-                    &*self.calls.runs.bindings,
-                    &self.ports.session_account_moves,
-                )
-                .await;
+                let thread = record.thread_id.clone();
+                account_move
+                    .land(
+                        record.provider_account_id.clone(),
+                        record.binding_id.clone(),
+                        Some((&*self.engine, &thread)),
+                        &*self.calls.runs.bindings,
+                        &self.ports.session_account_moves,
+                        |account, confirmed| {
+                            record.inbound.confirm_binding(confirmed);
+                            if confirmed {
+                                record.provider_account_id.clone_from(account);
+                            }
+                        },
+                    )
+                    .await;
             }
             // A let-go is kept and answered; the record stays for the test to read.
             CodexSessionInbound::Lifecycle(CodexLifecycleCall::LetGo { exit, reply }) => {

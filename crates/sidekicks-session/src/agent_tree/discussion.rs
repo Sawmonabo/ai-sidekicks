@@ -103,7 +103,7 @@ pub fn resolve_discussion(
     let Some(lead) = read_session_lead(reader, &session, bound)? else {
         return Ok(None);
     };
-    let (run_id, state, participant, helper_name) = match child_queue_agent(recipient) {
+    let (run_id, state, mut participant, helper_name) = match child_queue_agent(recipient) {
         Some(id) if lead.agent_id == id => {
             let Some(run) = QueueItemReader::new(reader).read_current_lead_run(&session)? else {
                 return Ok(None);
@@ -125,9 +125,6 @@ pub fn resolve_discussion(
             let Some(child) = resolve_child(reader, &session, recipient)? else {
                 return Ok(None);
             };
-            let Some(carrier) = read_run_provider(reader, &child.node.own_run_id)? else {
-                return Ok(None);
-            };
             (
                 child.node.own_run_id,
                 child.state,
@@ -136,13 +133,27 @@ pub fn resolve_discussion(
                     subagent_id: child.node.subagent_id,
                     parent: child.parent_run_id,
                     previous: child.node.own_run_id,
-                    payer: carrier.account,
+                    account_pin: None,
                 }),
                 child.node.name.or(child.node.role),
             )
         }
     };
     let (agent, helper) = agents.read_conversation_binding(&session, &run_id)?;
+    if let Participant::Native(target) = &mut participant {
+        let Some(carrier) = read_run_provider(reader, &run_id)? else {
+            return Ok(None);
+        };
+        target.account_pin = agent.binding.provider_account_id.clone();
+        if carrier.provider != agent.binding.provider_name
+            || target
+                .account_pin
+                .as_ref()
+                .is_some_and(|pin| *pin != carrier.account)
+        {
+            return Ok(None);
+        }
+    }
     let (sender, native) = agents.read_conversation_binding(&session, &caller)?;
     if agent.agent_id == sender.agent_id
         || helper.unwrap_or_else(|| agent_queue_handle(agent.agent_id)) != *recipient

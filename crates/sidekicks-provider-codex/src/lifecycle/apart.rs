@@ -9,7 +9,7 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::agent_run::{
-    AgentConversationStart, AgentRunDriver, AgentWorkspace, OpenAgentRunParams,
+    AgentConversationStart, AgentPayerChanged, AgentRunDriver, AgentWorkspace, OpenAgentRunParams,
     report_initial_goal, resumed_agent_handle, stored_agent_handle,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -23,7 +23,9 @@ use sidekicks_provider::driver::session_control::{
 use super::{CodexDriver, CodexDriverLink, CodexDriverParts, CodexSessions, internal};
 use crate::run::turn_end_waiters::CodexRecordExit;
 use crate::service::home::CodexConversationHome;
-use crate::session::lifecycle_call::{CodexLifecycleCall, let_go_codex_session_record};
+use crate::session::lifecycle_call::{
+    CodexAgentOpening, CodexLifecycleCall, let_go_codex_session_record,
+};
 
 impl AgentRunDriver for CodexDriver {
     fn open_agent_run(
@@ -96,6 +98,7 @@ impl CodexDriver {
         // The service reports connection and process changes through the shared driver link.
         self.parts()?;
         let binding = params.binding_id.clone();
+        let admission = Arc::clone(&params.admission);
         let session_id = params.session.session_id;
         let has_initial_goal = params.goal.is_some();
         let resolver = self.ports.spawn_contexts.require_port().map_err(internal)?;
@@ -118,11 +121,8 @@ impl CodexDriver {
                         parts.config_forks.join(session_id).await;
                         let claim = parts.slots.claim_establishing(session_id).await?;
                         if claim.live().is_none() {
-                            let handle = self
-                                .ports
-                                .run_engine
-                                .require_port()
-                                .map_err(internal)?
+                            let leg = parts
+                                .engine
                                 .read_session_leg(
                                     session_id,
                                     crate::DESCRIPTOR.provider_id(),
@@ -130,41 +130,51 @@ impl CodexDriver {
                                 )
                                 .await
                                 .map_err(DriverError::Internal)?
-                                .filter(|leg| {
-                                    leg.spawn_config.provider_account_id
-                                        == params.provider_account_id
-                                })
-                                .and_then(stored_agent_handle)
                                 .ok_or_else(unavailable)?;
+                            if leg.spawn_config.provider_account_id != params.provider_account_id {
+                                return Err(AgentPayerChanged.into());
+                            }
+                            let handle = stored_agent_handle(leg).ok_or_else(unavailable)?;
                             params.resume_handle.clone_from(&handle.resume_handle);
                             params.runtime_metadata.clone_from(&handle.runtime_metadata);
-                            let answer = self.resume_claimed(&parts, claim, params).await?;
+                            let answer = self
+                                .resume_claimed(&parts, claim, params, Some(&admission))
+                                .await?;
                             return Ok((parts, resumed_agent_handle(handle, answer)?));
                         }
                     }
-                    // The live thread accepts the new schema on turn/start.
-                    let handle = parts
-                        .change_before_turn(session_id, |admission, reply| {
-                            CodexLifecycleCall::PrepareAgent {
-                                admission,
-                                account: params.provider_account_id.clone(),
-                                selected: SelectedModel {
-                                    model: params.model.as_str().to_owned(),
-                                    larger_window: params.larger_window,
-                                    effort: params.effort.clone(),
-                                },
-                                params: UpdatePermissionLevelParams {
-                                    session_id,
-                                    execution_posture: desired.clone(),
-                                    is_provider_reported: false,
-                                    check: None,
-                                },
-                                handle: Box::new(handle.clone()),
-                                reply,
+                    // A login may need this queue to record its payer before the
+                    // new run can bind. Wait outside the actor and the session slot.
+                    loop {
+                        let prepared = parts
+                            .change_before_turn(session_id, |admission, reply| {
+                                CodexLifecycleCall::PrepareAgent {
+                                    admission,
+                                    account: params.provider_account_id.clone(),
+                                    selected: SelectedModel {
+                                        model: params.model.as_str().to_owned(),
+                                        larger_window: params.larger_window,
+                                        effort: params.effort.clone(),
+                                    },
+                                    params: UpdatePermissionLevelParams {
+                                        session_id,
+                                        execution_posture: desired.clone(),
+                                        is_provider_reported: false,
+                                        check: None,
+                                    },
+                                    handle: Box::new(handle.clone()),
+                                    reply,
+                                }
+                            })
+                            .await?;
+                        match prepared {
+                            CodexAgentOpening::Changing(landing) => landing.await,
+                            CodexAgentOpening::Ready(handle, lease) => {
+                                let _ = admission.set(Box::new(lease));
+                                return Ok((parts, *handle));
                             }
-                        })
-                        .await?;
-                    return Ok((parts, handle));
+                        }
+                    }
                 }
                 let ports = self.ports.for_agent();
                 if agent
@@ -190,7 +200,7 @@ impl CodexDriver {
                     AgentConversationStart::Create(params) => {
                         let session_id = params.session_id;
                         let handle = self
-                            .create_conversation(&parts, *params, Some(binding))
+                            .create_conversation(&parts, *params, Some((binding, &admission)))
                             .await?;
                         // A refused first attempt must leave no resumable binding. The actual
                         // goal still checks the settled thread at the moment of mutation.
@@ -204,7 +214,10 @@ impl CodexDriver {
                     }
                     AgentConversationStart::Resume(resume) => {
                         let (params, handle) = *resume;
-                        let answer = self.resume_conversation(&parts, params).await?;
+                        let claim = parts.slots.claim_establishing(session_id).await?;
+                        let answer = self
+                            .resume_claimed(&parts, claim, params, Some(&admission))
+                            .await?;
                         resumed_agent_handle(handle, answer)?
                     }
                 };

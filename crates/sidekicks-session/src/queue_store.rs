@@ -31,7 +31,6 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_provider::driver::run_control::PickedSkill;
 use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
@@ -353,11 +352,8 @@ pub struct QueueMessageBody {
     /// The message's files in staging order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachments: Option<AttachmentReferenceList>,
-    /// The skills the person picked for it, in the order picked, as its provider loads them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skills: Option<Vec<PickedSkill>>,
-    /// The same picks as the person sent them, which a Stop writes back into the draft without
-    /// asking a driver.
+    /// Store only the person's selections. The provider resolves its files on the
+    /// conversation receiving this message, and Stop can restore the original picks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_picks: Option<Vec<QueuedSkillPick>>,
     /// The question it answers.
@@ -386,7 +382,6 @@ impl QueueMessageBody {
             bridge_task: None,
             agent_message: None,
             attachments: None,
-            skills: None,
             skill_picks: None,
             answers_question_id: None,
             picked_labels: None,

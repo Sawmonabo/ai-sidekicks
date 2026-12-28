@@ -840,6 +840,7 @@ fn compose_fork_statements(
         resume_handle,
     )?];
     statements.extend(compose_relaunch_statements(&RuntimeBindingRelaunch {
+        returning_payer: None,
         live_route: Default::default(),
         predecessor_id: source.id.clone(),
         binding_id: fork.binding_id.clone(),

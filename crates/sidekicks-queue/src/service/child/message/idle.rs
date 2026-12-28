@@ -45,10 +45,6 @@ impl RunQueue {
         {
             return Err(QueueError::Canceled);
         }
-        let send = driver
-            .idle_helper(helper.clone())
-            .await
-            .ok_or(QueueError::Canceled)?;
         self.lost_folders
             .refuse_lost_folder(session_id, None)
             .await?;
@@ -73,6 +69,11 @@ impl RunQueue {
             })
             .await?;
         QueueError::check_admission(Some(&cancel))?;
+        // Select the carrier's live payer only after the admission waits.
+        let send = driver
+            .idle_helper(helper.clone())
+            .await
+            .ok_or(QueueError::Canceled)?;
         let queue = self.this.upgrade().ok_or(QueueError::Stopped)?;
         let expected = target.clone();
         let sent = send(IdleHelperMessage {
@@ -117,7 +118,7 @@ impl RunQueue {
             return Err(QueueError::Canceled);
         };
         let parent = helper.parent;
-        // Only the own run may change. Check the same payer, carrier, actor,
+        // Only the own run may change. Check the same pin, carrier, actor,
         // provider and message address against the committed session tree.
         helper.previous = run;
         expected.run_id = run;

@@ -24,6 +24,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use futures::future::join_all;
 use secrecy::SecretString;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -50,7 +51,9 @@ use crate::service::supervisor::CodexService;
 use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::service::switching::hand_back::{FirstRequestWatch, HandBackWindows, WatchedSession};
 use crate::session::errors::CodexError;
-use crate::session::inbound::{CodexAccountMove, CodexSessionInbound, CodexSessionInboundSender};
+use crate::session::inbound::{
+    CodexAccountMove, CodexMoveReport, CodexSessionInbound, CodexSessionInboundSender,
+};
 use crate::transport::connection::CodexAppServerConnection;
 
 pub(crate) mod hand_back;
@@ -80,6 +83,9 @@ type AttachedWatch = (
     oneshot::Receiver<Result<FirstRequestAfterMove, DriverError>>,
     Arc<OnceLock<CommittedMove>>,
 );
+
+// Named moves answer their caller. The login waits for all other attached queues here.
+type AttachedMoves = Vec<oneshot::Receiver<CodexBindingMoveResult>>;
 
 /// A named conversation and the receipt for its binding move at login acknowledgment.
 struct CodexNamedMove {
@@ -529,6 +535,7 @@ impl CodexSwitchingAccount {
         actor: Option<DeviceId>,
     ) -> Result<Option<u64>, CodexError> {
         let serving = source == LoginOrigin::Serving;
+        let starting_hold = (!serving).then(|| self.hold_requests());
         let _registration = if serving {
             Some(self.reserve_login(&to).await?)
         } else {
@@ -580,12 +587,12 @@ impl CodexSwitchingAccount {
                     service.restart_rate_limits(|| {
                         previous = carry(&carried, &switches, to.clone(), sign_in, credential);
                     });
-                    let (watched, pending) =
+                    let (watched, pending, attached) =
                         move_attached_sessions(&service, &to, named, actor.as_ref());
                     if let Some(previous) = previous.filter(|previous| *previous != to) {
                         windows.open(previous, to.clone(), &service, origin, watched);
                     }
-                    let _gone = unqueued.send((to, pending));
+                    let _gone = unqueued.send((to, pending, attached));
                     true
                 })),
             )
@@ -594,7 +601,7 @@ impl CodexSwitchingAccount {
         // Refresh and subsequent logins both take this same hand. Finish unqueued writes and
         // capture their actual payers before either can observe or replace this login.
         let serial = self.windows.open_serial();
-        let (to, pending) = detached
+        let (to, pending, attached) = detached
             .await
             .expect("only the callback returning the unqueued moves confirms a login");
         let legs = self.renewer.get().and_then(CodexTokenRenewer::account_legs);
@@ -622,7 +629,17 @@ impl CodexSwitchingAccount {
             let _gone = session.moved.send(result);
         }
         if serving {
+            join_all(attached).await;
             service.confirm_login_settings(connection).await;
+        } else if let Some(hold) = starting_hold
+            && !attached.is_empty()
+        {
+            // Recovery may itself be waiting on startup. Publish the connection, but keep
+            // model requests parked until the queues consume their ordered writes.
+            service.dependencies().tasks.spawn(async move {
+                join_all(attached).await;
+                drop(hold);
+            });
         }
         Ok(serial)
     }
@@ -726,14 +743,15 @@ fn move_attached_sessions(
     to: &ProviderAccountId,
     named: Vec<CodexNamedMove>,
     actor: Option<&DeviceId>,
-) -> (Vec<WatchedSession>, Vec<CodexNamedMove>) {
+) -> (Vec<WatchedSession>, Vec<CodexNamedMove>, AttachedMoves) {
     let mut unnamed = attached_by_target(service);
     let mut watched = Vec::new();
     let mut detached = Vec::new();
+    let mut attached = Vec::new();
     for mut session in named {
         let queue = unnamed.remove(&session.target);
         let committed = Arc::default();
-        if let Err(moved) = queue_watched_move(
+        if let Err(moved) = queue_move(
             service,
             queue,
             to,
@@ -742,6 +760,7 @@ fn move_attached_sessions(
                 committed: Arc::clone(&committed),
             },
             session.moved,
+            None,
         ) {
             session.moved = moved;
             detached.push(session);
@@ -756,47 +775,47 @@ fn move_attached_sessions(
     for session in unnamed.into_values() {
         let (watch, first_request) = oneshot::channel();
         let committed = Arc::default();
-        queue_attached_move(
+        let Some(landed) = queue_attached_move(
             service,
             &session,
             to,
             actor,
             Some((first_request, Arc::clone(&committed))),
-        );
+        ) else {
+            continue;
+        };
+        attached.push(landed);
         watched.push(WatchedSession {
             target: session.target,
             committed,
             watch,
         });
     }
-    (watched, detached)
+    (watched, detached, attached)
 }
 
 // The acknowledgment owns the disposition. Only a move refused here may bypass the queue.
-fn queue_watched_move(
+fn queue_move(
     service: &CodexService,
     queue: Option<CodexSessionInboundSender>,
     to: &ProviderAccountId,
     bindings: CodexMoveBindings,
     moved: oneshot::Sender<CodexBindingMoveResult>,
+    report: Option<CodexMoveReport>,
 ) -> Result<(), oneshot::Sender<CodexBindingMoveResult>> {
     let Some(queue) = queue else {
         return Err(moved);
     };
     let item = CodexSessionInbound::AccountMoved(CodexAccountMove {
         service: service.id(),
-        independent_agent: queue.target.independent_agent,
+        target: queue.target,
         provider_account_id: to.clone(),
         bindings,
-        moved: Some(moved),
-        actor: None,
-        first_request: None,
+        moved,
+        report,
     });
     queue.push(item).map_err(|refused| {
-        let CodexSessionInbound::AccountMoved(CodexAccountMove {
-            moved: Some(moved), ..
-        }) = *refused
-        else {
+        let CodexSessionInbound::AccountMoved(CodexAccountMove { moved, .. }) = *refused else {
             unreachable!("a closed queue returns the offered move")
         };
         moved
@@ -821,7 +840,7 @@ fn queue_attached_move(
     to: &ProviderAccountId,
     actor: Option<&DeviceId>,
     watch: Option<AttachedWatch>,
-) {
+) -> Option<oneshot::Receiver<CodexBindingMoveResult>> {
     let (bindings, first_request) = match watch {
         Some((first_request, committed)) => (
             CodexMoveBindings::Switch {
@@ -833,17 +852,21 @@ fn queue_attached_move(
         None => (CodexMoveBindings::Current, None),
     };
     // A queue whose task ended takes nothing more; its session is closing.
-    let _taken = session
-        .push(CodexSessionInbound::AccountMoved(CodexAccountMove {
-            service: service.id(),
-            independent_agent: session.target.independent_agent,
-            provider_account_id: to.clone(),
-            bindings,
-            moved: None,
-            actor: actor.cloned(),
-            first_request,
-        }))
-        .is_ok();
+    let (moved, landed) = oneshot::channel();
+    let report = CodexMoveReport {
+        actor: actor.cloned(),
+        first_request,
+    };
+    queue_move(
+        service,
+        Some(session.clone()),
+        to,
+        bindings,
+        moved,
+        Some(report),
+    )
+    .ok()?;
+    Some(landed)
 }
 
 fn compose_login(tokens: CodexAuthTokens) -> CodexLoginAccountParams {

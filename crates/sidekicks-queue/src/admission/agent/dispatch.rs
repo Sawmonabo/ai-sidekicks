@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use sidekicks_agent::definition::run_start_resolution::{
-    AgentResolutionError, prepare_agent_tools,
+    AgentResolutionError, check_dispatch_model, prepare_agent_tools,
 };
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
@@ -12,6 +12,7 @@ use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::callback_tool::BridgeScope;
+use sidekicks_provider::driver::contract::account::MoveTarget;
 use sidekicks_session::directory::provider_port::{OpeningSource, SessionProviderOpening};
 use sidekicks_session::driver_resolution::resolve_admitted_account;
 use sidekicks_session::queue_store::BridgeTask;
@@ -158,38 +159,74 @@ impl QueueAdmission {
 }
 
 impl AgentStart {
-    // No session lock is held while waiting for a sign-in. A newer choice can
-    // win while the old home is busy, so validate under the same hold as the binding write.
+    // Wait for only this agent's move and credentials. A failed login can hand
+    // the conversation back while the model or tool catalog is being read.
     pub(super) async fn opening_on_account(
         &self,
+        at_dispatch: bool,
     ) -> Result<(Arc<SessionProviderOpening>, StartAccountHold<'_>), PortError> {
         let binding = &self.agent.binding;
-        let mut account = self
-            .admission
-            .agent_account(self.session_id, self.agent.agent_id, binding)
-            .await?;
-        let hold = loop {
-            let guard = self
-                .admission
-                .deps
-                .provider_sessions
-                .hold_start_account_free(
-                    self.session_id,
-                    binding.provider_name.clone(),
-                    account.clone(),
-                )
-                .await?;
-            let current = self
-                .admission
-                .agent_account(self.session_id, self.agent.agent_id, binding)
-                .await?;
-            if guard.covers(&binding.provider_name, &current) {
-                break guard;
-            }
-            account = current;
+        let provider = &binding.provider_name;
+        let deps = &self.admission.deps;
+        let sessions = &deps.provider_sessions;
+        let target = MoveTarget {
+            session_id: self.session_id,
+            independent_agent: Some(self.agent.agent_id),
         };
-        if account == self.prepared.create_params.provider_account_id {
-            return Ok((Arc::clone(&self.prepared), hold));
+        let follows = binding.provider_account_id.is_none();
+        let current = || {
+            self.admission
+                .agent_account(self.session_id, self.agent.agent_id, binding)
+        };
+        loop {
+            if follows {
+                sessions.wait_for_landing(target, provider).await?;
+            }
+            let account = current().await?;
+            // Keep this credential stable without excluding other sessions' switches
+            // while the driver reads the model, tools or available permission levels.
+            let credentials = sessions
+                .hold_start_credentials(self.session_id, account.clone())
+                .await?;
+            if (follows && sessions.pending_move(target, provider).is_some())
+                || account != current().await?
+            {
+                continue;
+            }
+            let opening = async {
+                if at_dispatch {
+                    check_dispatch_model(
+                        &deps.pool,
+                        &deps.providers,
+                        self.session_id,
+                        &self.agent,
+                        &account,
+                    )
+                    .await
+                    .map_err(AgentResolutionError::into_refusal)?;
+                }
+                self.prepare_on(account.clone()).await
+            }
+            .await;
+            let hold = sessions
+                .hold_start_provider(self.session_id, provider.clone(), account, credentials)
+                .await?;
+            if !(follows && sessions.pending_move(target, provider).is_some())
+                && hold.covers(provider, &current().await?)
+            {
+                return Ok((opening?, hold));
+            }
+        }
+    }
+
+    async fn prepare_on(
+        &self,
+        account: ProviderAccountId,
+    ) -> Result<Arc<SessionProviderOpening>, PortError> {
+        if self.workflow_run_id.is_none()
+            && account == self.prepared.create_params.provider_account_id
+        {
+            return Ok(Arc::clone(&self.prepared));
         }
         let workflow = self
             .admission
@@ -198,7 +235,7 @@ impl AgentStart {
             .get(&self.run_id)
             .and_then(std::sync::Weak::upgrade);
         let prepared = if let Some(step) = workflow {
-            step.prepare_on(account).await?
+            step.refresh_on(account).await?
         } else {
             // The task already selected its model and narrowed this agent's grants. Keep
             // them and its output schema while recomposing account-specific registrations.
@@ -225,6 +262,6 @@ impl AgentStart {
                 .clone_from(&self.prepared.create_params.output_schema);
             dispatch.prepared
         };
-        Ok((prepared, hold))
+        Ok(prepared)
     }
 }

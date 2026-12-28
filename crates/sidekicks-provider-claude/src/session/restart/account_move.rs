@@ -53,10 +53,10 @@ struct ClaudeAskedAccountMove {
 }
 
 // One queued move after it reserved both the idle process and its successor.
-struct ClaudeAccountRelaunch<'a> {
+struct ClaudeAccountRelaunch {
     asked: ClaudeAskedAccountMove,
     close: ClaudeSlotClose,
-    relaunching: ClaudeRelaunchMark<'a>,
+    relaunching: ClaudeRelaunchMark,
 }
 
 type AccountLandingSender = oneshot::Sender<Result<ClaudeAccountLanding, DriverError>>;
@@ -195,10 +195,10 @@ impl ClaudeAccountWatch {
     }
 }
 
-impl ClaudeRelaunchMark<'_> {
+impl ClaudeRelaunchMark {
     // Only the relaunch that reserved the slot can pass a watch to the new stream.
     pub(super) fn carry_watch(&self, take: impl FnOnce() -> Option<ClaudeAccountWatch>) {
-        let mut table = lock(&self.restarts.table);
+        let mut table = lock(&self.table);
         if let Some(ClaudeRestartStage::Relaunching {
             settled,
             watch,
@@ -466,7 +466,7 @@ impl ClaudeSessionRestarts {
 
     // Inspect the live writer outside the restart table. Only reserve the very
     // process checked. A build restart or a newer launch has to be read again.
-    async fn next_account_move(&self, session_id: SessionId) -> Option<ClaudeAccountRelaunch<'_>> {
+    async fn next_account_move(&self, session_id: SessionId) -> Option<ClaudeAccountRelaunch> {
         loop {
             let checked = self
                 .after_settlement(session_id, |table, standing| {
@@ -503,12 +503,12 @@ impl ClaudeSessionRestarts {
     }
 
     // Validate ownership under the same lock as maintenance, token replacement and turn release.
-    fn reserve_account_move<'a>(
-        &'a self,
+    fn reserve_account_move(
+        &self,
         table: &mut ClaudeRestartTable,
         session_id: SessionId,
         standing: ClaudeSessionStanding,
-    ) -> Option<ClaudeAccountRelaunch<'a>> {
+    ) -> Option<ClaudeAccountRelaunch> {
         let mut moves = table.pending_account_moves.remove(&session_id)?;
         let mut asked = moves.next.take()?;
         let reserved = if let ClaudeSessionStanding::Live(live) = standing {
@@ -559,7 +559,7 @@ impl ClaudeSessionRestarts {
     async fn relaunch_now_on_account(
         &self,
         close: ClaudeSlotClose,
-        relaunching: &ClaudeRelaunchMark<'_>,
+        relaunching: &ClaudeRelaunchMark,
         provider_account_id: ProviderAccountId,
         leg: ClaudeLegBinding,
         asker: ClaudeAccountMoveAsker,

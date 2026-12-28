@@ -5,12 +5,17 @@ use sidekicks_contracts::agent::definition::binding::{
     INHERIT_MODEL, ProviderToken, SupportedListedBinding,
 };
 use sidekicks_contracts::agent::definition::{AgentDefinitionId, AgentId};
+use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::definition::item::WorkflowStepAgentResolutionRefusedDetails;
+use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::account::resolver::select_current_account;
 use sidekicks_provider::driver::capabilities::{DriverCapabilityFlag, model_for_binding};
+use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     LeadBindingCheckParams, ListModelsParams,
@@ -68,15 +73,15 @@ pub(super) async fn resolve_binding(
     } else {
         SessionAccountPin::FollowsCurrent
     };
-    let account = resolve_account(pool, definition_id, provider_name.clone(), pin).await?;
-    // A step can run under a different provider or in a different folder from the session lead.
-    let models = driver
-        .list_models(ListModelsParams {
-            independent_agent: None,
-            session_id: None,
-            provider_account_id: Some(account.clone()),
-        })
-        .await?;
+    let (account, models) = read_catalog(
+        pool,
+        driver.as_ref(),
+        definition_id,
+        &provider_name,
+        pin,
+        None,
+    )
+    .await?;
     let (model_id, default_window) = match requested_model {
         Some(model) => (model, None),
         None => {
@@ -94,40 +99,18 @@ pub(super) async fn resolve_binding(
     let larger_window = request
         .larger_window
         .unwrap_or_else(|| saved.and_then(|row| row.larger_window).or(default_window));
-    // A new agent must explicitly select a known larger window. A model with
-    // its own larger ID but no reported token count can only be selected by ID.
-    let larger = larger_window.is_some();
-    let Some(model) = model_for_binding(&models, model_id.as_str(), larger)
-        .filter(|row| !row.larger_window || larger || row.context_window.is_none())
-    else {
-        return Err(AgentResolutionError::Refused(
-            WorkflowStepAgentResolutionRefusedDetails::ModelUnavailable {
-                definition_id,
-                provider_name,
-                model_id: Some(model_id),
-            },
-        ));
-    };
-    let model_id = model.native_id().clone();
-    // Only a run can choose speed or session options. Check those choices against
-    // the same provider and model as the rest of this binding.
-    if let Some(Some(speed)) = &request.output_speed {
-        providers
-            .check_capability(&provider_name, DriverCapabilityFlag::OutputSpeed)
-            .map_err(DriverError::from)?;
-        let descriptor = providers
-            .descriptor(&provider_name)
-            .map_err(DriverError::from)?;
-        ProviderAxisInvalid::check_output_speed(
+    let model_id = check_model(
+        providers,
+        &models,
+        SelectedModel {
             agent_id,
-            speed.as_str(),
-            &models,
-            model_id.as_str(),
-            larger,
-            descriptor.standard_output_speed,
-        )
-        .map_err(DriverError::from)?;
-    }
+            definition_id,
+            provider_name: &provider_name,
+            model_id: &model_id,
+            larger: larger_window.is_some(),
+            speed: request.output_speed.as_ref().and_then(Option::as_ref),
+        },
+    )?;
     let options = request.options.flatten();
     if options.is_some() {
         driver.check_lead_binding(LeadBindingCheckParams {
@@ -203,19 +186,150 @@ pub(super) fn select_binding(
     Ok((provider, binding))
 }
 
+struct SelectedModel<'a> {
+    agent_id: AgentId,
+    definition_id: Option<AgentDefinitionId>,
+    provider_name: &'a ProviderId,
+    model_id: &'a ProviderToken,
+    larger: bool,
+    speed: Option<&'a ProviderToken>,
+}
+
+fn check_model(
+    providers: &ProviderRegistry,
+    models: &[ProviderModel],
+    selected: SelectedModel<'_>,
+) -> Result<ProviderToken, AgentResolutionError> {
+    let SelectedModel {
+        agent_id,
+        definition_id,
+        provider_name,
+        model_id,
+        larger,
+        speed,
+    } = selected;
+    // A new agent must explicitly select a known larger window. A model with
+    // its own larger ID but no reported token count can only be selected by ID.
+    let Some(model) = model_for_binding(models, model_id.as_str(), larger)
+        .filter(|row| !row.larger_window || larger || row.context_window.is_none())
+    else {
+        return Err(AgentResolutionError::Refused(
+            WorkflowStepAgentResolutionRefusedDetails::ModelUnavailable {
+                definition_id,
+                provider_name: provider_name.clone(),
+                model_id: Some(model_id.clone()),
+            },
+        ));
+    };
+    let model_id = model.native_id().clone();
+    // Only a run can choose speed or session options. Check those choices against
+    // the same provider and model as the rest of this binding.
+    if let Some(speed) = speed {
+        providers
+            .check_capability(provider_name, DriverCapabilityFlag::OutputSpeed)
+            .map_err(DriverError::from)?;
+        let descriptor = providers
+            .descriptor(provider_name)
+            .map_err(DriverError::from)?;
+        ProviderAxisInvalid::check_output_speed(
+            agent_id,
+            speed.as_str(),
+            models,
+            model_id.as_str(),
+            larger,
+            descriptor.standard_output_speed,
+        )
+        .map_err(DriverError::from)?;
+    }
+    Ok(model_id)
+}
+
+/// Recheck the already selected model and speed on the actual conversation at dispatch.
+/// A changed payer cannot silently substitute its default model.
+pub async fn check_dispatch_model(
+    pool: &DatabaseReadPool,
+    providers: &ProviderRegistry,
+    session_id: SessionId,
+    agent: &AgentSubscribeEntry,
+    account: &ProviderAccountId,
+) -> Result<(), AgentResolutionError> {
+    let binding = &agent.binding;
+    let definition_id = agent
+        .resolved_configuration
+        .as_ref()
+        .and_then(|saved| saved.resolved_from_definition_id);
+    let driver = providers
+        .lookup(&binding.provider_name)
+        .map_err(DriverError::from)?;
+    let (_, models) = read_catalog(
+        pool,
+        driver.as_ref(),
+        definition_id,
+        &binding.provider_name,
+        Some(account.clone()),
+        Some((session_id, agent.agent_id)),
+    )
+    .await?;
+    check_model(
+        providers,
+        &models,
+        SelectedModel {
+            agent_id: agent.agent_id,
+            definition_id,
+            provider_name: &binding.provider_name,
+            model_id: &binding.model_id,
+            larger: binding.larger_window.is_some(),
+            speed: binding.output_speed.as_ref(),
+        },
+    )?;
+    Ok(())
+}
+
+// A failed catalog read belongs to its original login too. Never publish its failure
+// or model choice after the selected account or credential has been replaced.
+async fn read_catalog(
+    pool: &DatabaseReadPool,
+    driver: &dyn ProviderDriver,
+    definition_id: Option<AgentDefinitionId>,
+    provider: &ProviderId,
+    pin: Option<ProviderAccountId>,
+    conversation: Option<(SessionId, AgentId)>,
+) -> Result<(ProviderAccountId, Vec<ProviderModel>), AgentResolutionError> {
+    let resolve = || resolve_account(pool, definition_id, provider.clone(), pin.clone());
+    let mut before = resolve().await?;
+    loop {
+        let models = driver
+            .list_models(ListModelsParams {
+                independent_agent: conversation.map(|(_, agent)| agent),
+                session_id: conversation.map(|(session, _)| session),
+                provider_account_id: Some(before.account_id.clone()),
+            })
+            .await;
+        let after = resolve().await?;
+        if before.same_payer_as(&after) {
+            return Ok((before.account_id, models?));
+        }
+        before = after;
+    }
+}
+
 // The model catalog needs a concrete account even when the conversation follows the default.
 async fn resolve_account(
     pool: &DatabaseReadPool,
     definition_id: Option<AgentDefinitionId>,
     provider: ProviderId,
     pin: Option<ProviderAccountId>,
-) -> Result<ProviderAccountId, AgentResolutionError> {
+) -> Result<RegisteredAccount, AgentResolutionError> {
     pool.read(ReadLength::Short, move |reader| {
-        let Some(account) = pin else {
-            return Ok(select_current_account(reader, &provider)?.into_required()?);
+        let snapshot = reader.unchecked_transaction()?;
+        let account = match pin {
+            Some(account) => account,
+            None => select_current_account(&snapshot, &provider)?.into_required()?,
         };
-        if query_registered_account(reader, &account)?.is_some_and(|row| row.provider == provider) {
-            Ok(account)
+        if let Some(row) =
+            query_registered_account(&snapshot, &account)?.filter(|row| row.provider == provider)
+        {
+            Ok(row)
         } else {
             Err(AgentResolutionError::Refused(
                 WorkflowStepAgentResolutionRefusedDetails::AccountUnavailable {

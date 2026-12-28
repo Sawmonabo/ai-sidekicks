@@ -761,6 +761,7 @@ impl SessionDirectoryProviderPort {
         self.deps
             .binding_cursors
             .record_relaunch(RuntimeBindingRelaunch {
+                returning_payer: None,
                 live_route,
                 predecessor_id: predecessor.id,
                 binding_id,

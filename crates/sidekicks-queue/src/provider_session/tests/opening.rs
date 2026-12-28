@@ -553,6 +553,14 @@ impl SessionAccountStarts for SigningIn {
         &self.locks
     }
 
+    fn pending_move(
+        &self,
+        _: sidekicks_provider::driver::contract::account::MoveTarget,
+        _: &ProviderId,
+    ) -> Option<tokio::sync::watch::Receiver<()>> {
+        None
+    }
+
     fn hold_account_free(
         &self,
         account: ProviderAccountId,

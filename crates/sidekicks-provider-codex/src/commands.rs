@@ -17,9 +17,11 @@ use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandListResponse,
 };
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics,
 };
@@ -147,6 +149,45 @@ pub(crate) struct CodexSkillListing {
     pub(crate) entries: Vec<ProviderCommandEntry>,
     /// Each skill with a file, by its name.
     pub(crate) skill_files: Vec<(PickedSkill, Option<String>)>,
+}
+
+/// Resolve original choices against this exact listing and pack, including the plugin ID.
+/// The provider is the only source of a path sent as input.
+pub(crate) fn picked_skills(
+    pack: &SkillPack,
+    listed: &[(PickedSkill, Option<String>)],
+    picks: &[QueuedSkillPick],
+) -> Result<Vec<PickedSkill>, DriverError> {
+    picks
+        .iter()
+        .map(|pick| {
+            let grant = pack
+                .grants
+                .iter()
+                .find(|grant| &grant.source == pick)
+                .ok_or_else(|| DriverError::SkillNotListed(Box::new(pick.clone())))?;
+            let expected_plugin = grant
+                .plugin
+                .as_ref()
+                .map(|plugin| format!("{plugin}@{}", pack.name))
+                .or_else(|| grant.installed_plugin_id.clone());
+            let expected_name = grant
+                .command
+                .strip_prefix(crate::DESCRIPTOR.skill_call_sigil)
+                .expect("the registered call form carries this provider's sigil");
+            listed
+                .iter()
+                .find(|(skill, plugin)| {
+                    skill.name.as_str() == expected_name
+                        && *plugin == expected_plugin
+                        && (plugin.is_some()
+                            || Path::new(skill.path.as_str()).parent()
+                                == Some(Path::new(pick.folder_path.as_str())))
+                })
+                .map(|(skill, _)| skill.clone())
+                .ok_or_else(|| DriverError::SkillNotListed(Box::new(pick.clone())))
+        })
+        .collect()
 }
 
 /// Holds each session's listing and composes the reply from it, for every session of one driver,
@@ -360,18 +401,15 @@ impl CodexProviderCommandCache {
         let connection = source
             .current_connection()
             .ok_or_else(|| CodexError::Driver(crate::account::switch::changed_service()))?;
-        let service = &source.service;
-        let account = &source.provider_account_id;
-        let pack = service
-            .load_skill_pack(source.session_id, account, &connection)
-            .await?;
-        let _payer = service
-            .kind()
-            .uses_app_settings()
-            .then(|| service.hold_payer(account, &connection))
-            .transpose()?;
-        let reply =
-            request_skills(&connection, source.working_directory.clone(), force_reload).await?;
+        let (pack, reply) = request_skill_listing(
+            &source.service,
+            source.session_id,
+            &source.provider_account_id,
+            &connection,
+            source.working_directory.clone(),
+            force_reload,
+        )
+        .await?;
         let listing = self.read_reply(
             source.session_id,
             &reply,
@@ -433,6 +471,28 @@ impl CodexProviderCommandCache {
         }
         Ok(reading.listing)
     }
+}
+
+/// Read the provider's files and the matching grants on one connection. Input
+/// dispatch also holds the payer until the provider has answered the write.
+pub(crate) async fn request_skill_listing(
+    service: &CodexService,
+    session_id: SessionId,
+    account: &ProviderAccountId,
+    connection: &CodexAppServerConnection,
+    folder: Option<String>,
+    force_reload: bool,
+) -> Result<(Arc<SkillPack>, Value), CodexError> {
+    let pack = service
+        .load_skill_pack(session_id, account, connection)
+        .await?;
+    let _payer = service
+        .kind()
+        .uses_app_settings()
+        .then(|| service.hold_payer(account, connection))
+        .transpose()?;
+    let reply = request_skills(connection, folder, force_reload).await?;
+    Ok((pack, reply))
 }
 
 /// Reads a `skills/list` reply, its per-folder groups joined, into its entries and each skill's

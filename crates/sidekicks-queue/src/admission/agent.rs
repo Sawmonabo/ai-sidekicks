@@ -117,10 +117,13 @@ pub(super) struct BridgeBinding {
 
 /// A reviewer override can resume only the exact conversation that requested it.
 pub(crate) enum AgentOpening<'a> {
-    /// An ordinary opening or a continuation of the last turn.
-    Message(RecoveryOrigin, StartAccountHold<'a>),
-    /// A new turn admitted for a reviewer override.
-    Approval(&'a str),
+    /// A new or resumed turn. An approval names the only allowed conversation.
+    Turn {
+        origin: RecoveryOrigin,
+        expected_handle: Option<&'a str>,
+        account: &'a StartAccountHold<'a>,
+        parent: ParentRun,
+    },
     /// Reattach this ended run's exact conversation under the queue's existing
     /// account and transition holds. Only its native helper will receive a turn.
     Helper(&'a RuntimeBinding),
@@ -462,23 +465,16 @@ impl QueueAdmission {
         } = if let Some(dispatch) = dispatch {
             dispatch
         } else {
-            let exact = approval.is_some();
-            let (agent, account) = self
+            let agent = self
                 .deps
                 .pool
                 .read(ReadLength::Short, move |reader| {
                     let agents = RunAgentReader::new(reader);
                     let agent = agents.read_agent_binding(&session_id, &run_id)?;
-                    let account = exact
-                        .then(|| agents.read_admitted_account(&session_id, &run_id))
-                        .transpose()?;
-                    Ok::<_, QueueError>((
-                        compose_agent_entry(agent, ObservedBinding::default()),
-                        account,
-                    ))
+                    Ok::<_, QueueError>(compose_agent_entry(agent, ObservedBinding::default()))
                 })
                 .await?;
-            self.prepare_dispatch(session_id, agent, account, task.as_ref(), None, None)
+            self.prepare_dispatch(session_id, agent, None, task.as_ref(), None, None)
                 .await?
         };
         let is_continue =
@@ -635,7 +631,12 @@ impl AgentStart {
                 Ok::<_, QueueError>(RunStateReader::new(reader).read_run_bound_workspace(&parent)?)
             })
             .await?;
-        let prepared = &self.prepared;
+        // A setup gate can wait on the workspace. Do not hold the provider across it.
+        let prepared = if self.workflow_run_id.is_some() {
+            self.opening_on_account(false).await?.0
+        } else {
+            Arc::clone(&self.prepared)
+        };
         let execution_posture = prepared
             .create_params
             .execution_posture
@@ -643,15 +644,16 @@ impl AgentStart {
             .expect("the agent's execution posture was resolved");
         let turn = Arc::clone(self);
         let driver = Arc::clone(&self.driver);
+        let parent_run = ParentRun {
+            posture_source: ChildPostureSource::Agent,
+            run_id: parent,
+            workspace_id,
+            workflow_run_id: self.workflow_run_id,
+        };
         let turn = RunTurnStart {
             run_id,
             workspace_id,
-            parent_run: Some(ParentRun {
-                posture_source: ChildPostureSource::Agent,
-                run_id: parent,
-                workspace_id,
-                workflow_run_id: self.workflow_run_id,
-            }),
+            parent_run: Some(parent_run),
             execution_posture,
             start_driver: Box::new(move || {
                 let turn = Arc::clone(&turn);
@@ -660,7 +662,7 @@ impl AgentStart {
                 } else {
                     RecoveryOrigin::RunStart
                 };
-                async move { turn.open(origin).await }.boxed()
+                async move { turn.open(origin, parent_run).await }.boxed()
             }),
             interrupt_driver: Box::new(move || {
                 let driver = Arc::clone(&driver);
@@ -710,9 +712,13 @@ impl AgentStart {
         )
     }
 
-    async fn open(&self, origin: RecoveryOrigin) -> Result<ExecutionPosture, PortError> {
+    async fn open(
+        &self,
+        origin: RecoveryOrigin,
+        parent: ParentRun,
+    ) -> Result<ExecutionPosture, PortError> {
         let deps = &self.admission.deps;
-        let (opening, message, prepared) = match &self.input {
+        let (expected_handle, message) = match &self.input {
             AgentInput::Message(message) => {
                 let OpeningItem::Ready(item) = DriverOpening::of(message)
                     .ok_or("the agent's opening is not a message")?
@@ -720,33 +726,37 @@ impl AgentStart {
                 else {
                     return Err("a plan hand-off must open on the lead".into());
                 };
-                let (prepared, hold) = self.opening_on_account().await?;
-                (
-                    AgentOpening::Message(origin, hold),
-                    Some((message.id, item)),
-                    prepared,
-                )
+                (None, Some((message.id, item)))
             }
-            AgentInput::Approval(approval) => (
-                AgentOpening::Approval(&approval.resume_handle),
-                None,
-                Arc::clone(&self.prepared),
-            ),
+            AgentInput::Approval(approval) => (Some(approval.resume_handle.as_str()), None),
         };
-        for grant in self.grants() {
-            grant.verify_opening(&self.agent, &prepared.create_params)?;
-        }
-        let binding_id = deps
-            .provider_sessions
-            .open_agent(
-                self.driver.as_ref(),
-                self.run_id,
-                &self.agent,
-                &prepared,
-                self.working_folder.clone(),
-                opening,
-            )
-            .await?;
+        // A workflow permission check belongs to the payer that accepts its input.
+        // Keep that selection through submission, never through a turn's completion.
+        let (binding_id, prepared, _selection) = loop {
+            let (prepared, account) = self.opening_on_account(true).await?;
+            for grant in self.grants() {
+                grant.verify_opening(&self.agent, &prepared.create_params)?;
+            }
+            let opened = deps
+                .provider_sessions
+                .open_agent(
+                    self.driver.as_ref(),
+                    self.run_id,
+                    &self.agent,
+                    &prepared,
+                    self.working_folder.clone(),
+                    AgentOpening::Turn {
+                        origin,
+                        expected_handle,
+                        account: &account,
+                        parent,
+                    },
+                )
+                .await?;
+            if let Some(id) = opened {
+                break (id, prepared, self.workflow_run_id.map(|_| account));
+            }
+        };
         self.admission
             .retain_conversation(
                 self.session_id,
@@ -766,7 +776,9 @@ impl AgentStart {
             )?;
         }
         if let AgentInput::Approval(approval) = &self.input {
-            return approval.open(self, binding_id, step_bound).await;
+            return approval
+                .open(self, binding_id, step_bound, &session.provider_account_id)
+                .await;
         }
         let (message_id, item) = message.ok_or("the agent has no opening item")?;
         let mut params = StartRunParams {

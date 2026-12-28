@@ -4,12 +4,18 @@
 
 use std::sync::LazyLock;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::provider_binding::{
+    AgentBindingChangeSource, AgentBindingSwitchFailureReason,
+};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::account::resolver::select_current_account;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::project_servers::ReportedToolServer;
 use sidekicks_provider::runtime_binding::store::reported_tool_servers::read_newest_reported_tool_servers_of_runs;
 use sidekicks_provider::runtime_binding::store::{
@@ -20,7 +26,9 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLen
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
-use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
+use sidekicks_store::events::session::read::{
+    DamagedFromSequenceReader, readable_event_sql, session_read_bound,
+};
 
 use crate::run::agent::{SessionLead, read_lead_revision, read_session_lead};
 use crate::run::ids::{SELECT_AGENT_RUN_IDS_SQL, read_agent_run_ids, read_session_run_ids};
@@ -72,6 +80,80 @@ pub async fn read_agent_leg(
         )?)
     })
     .await
+}
+
+/// A provider left behind by a lead move no longer receives that lead's account switches.
+/// On return, keep the actual payer if the most recent attempt to move onto this default
+/// failed. A later successful move supersedes the failure. Never change the history home.
+/// Fails on unreadable history or a provider with no account.
+pub async fn returning_payer(
+    pool: &DatabaseReadPool,
+    damaged: &DamagedFromSequenceReader,
+    session_id: SessionId,
+    agent: AgentId,
+    leg: &RuntimeBinding,
+) -> Result<ProviderAccountId, DriverError> {
+    static LAST_MOVE: LazyLock<String> = LazyLock::new(|| {
+        let current = serde_json::to_value(AgentBindingChangeSource::CurrentAccount)
+            .expect("a closed word serializes");
+        let unavailable = serde_json::to_value(AgentBindingSwitchFailureReason::AccountUnavailable)
+            .expect("a closed word serializes");
+        format!(
+            "SELECT json_extract(e.payload, '$.attempted.providerAccountId')
+               FROM session_events e
+              WHERE e.session_id = @session AND {} AND json_valid(e.payload)
+                AND json_extract(e.payload, '$.sessionId') = @session
+                AND json_extract(e.payload, '$.inheritedFromParent') IS NULL
+                AND json_extract(e.payload, '$.agentId') = @agent
+                AND json_extract(e.payload, '$.from.providerName') = @provider
+                AND json_extract(e.payload, '$.from.providerAccountId') IS NULL
+                AND ((e.type = '{}' AND json_extract(e.payload, '$.source') = '{}')
+                  OR (e.type = '{}' AND json_extract(e.payload, '$.reason') = '{}'
+                    AND json_extract(e.payload, '$.attempted.providerAccountId') IS NOT NULL
+                    AND json_extract(e.payload, '$.attempted.providerName') IS NULL))
+              ORDER BY e.sequence DESC LIMIT 1",
+            readable_event_sql("e"),
+            SessionEventType::AgentProviderBindingChanged.as_str(),
+            current.as_str().expect("a closed word serializes as text"),
+            SessionEventType::AgentProviderBindingChangeFailed.as_str(),
+            unavailable
+                .as_str()
+                .expect("a closed word serializes as text"),
+        )
+    });
+    let stored = leg.spawn_config.provider_account_id.clone();
+    if leg.spawn_config.is_account_pinned {
+        return Ok(stored);
+    }
+    let provider = leg.provider_name.clone();
+    let bound = session_read_bound(damaged, &session_id, None);
+    let (selection, failed) = pool
+        .read(ReadLength::Short, move |reader| {
+            let snapshot = reader.unchecked_transaction()?;
+            let selection = select_current_account(&snapshot, &provider)?;
+            let failed = snapshot
+                .prepare_cached(&LAST_MOVE)?
+                .query_row(
+                    named_params! {
+                        "@session": session_id.text().as_str(),
+                        "@read_bound": bound,
+                        "@agent": agent.text().as_str(),
+                        "@provider": provider.as_str(),
+                    },
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+            Ok::<_, RuntimeBindingStoreError>((selection, failed))
+        })
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    let current = selection.into_required()?;
+    Ok(if failed.as_deref() == Some(current.as_str()) {
+        stored
+    } else {
+        current
+    })
 }
 
 /// The lead's last resumable conversation on the provider its driver has open, or its

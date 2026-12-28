@@ -506,15 +506,15 @@ impl RunQueue {
             if let Some(turn) = request.retry_turn {
                 self.require_failed_turn(&request, provider, turn).await?;
             }
-            let (destination, content, skills) = if let Some(checked) = resolved {
+            let (destination, content) = if let Some(checked) = resolved {
                 let current = self.admission.work_target(session_id).await?;
                 checked.target.require_destination(&current)?;
                 if checked.target.launch.provider_account_id != current.launch.provider_account_id {
                     continue;
                 }
-                (current, checked.content, Some(checked.skills))
+                (current, checked.content)
             } else {
-                (target, request.content, None)
+                (target, request.content)
             };
             let undo = staged_edit.map(|_| key.clone());
             let message = QueueSendMessage {
@@ -530,7 +530,6 @@ impl RunQueue {
                     file_mentions: request.file_mentions,
                     agent_picks: request.agents,
                     attachments: request.attachments,
-                    skills,
                     skill_picks: request.skills,
                     answers_question_id: request.answers_question_id,
                     picked_labels: request.picked_labels,

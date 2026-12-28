@@ -6,10 +6,12 @@ use std::sync::LazyLock;
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::events::AgentRunRunningPayload;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::{ChildRunProvenance, WorkflowAgentOpening};
 use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::session::read::readable_event_sql;
@@ -86,8 +88,45 @@ pub fn read_agent_opening(
         .optional()
 }
 
-/// Reads the exact run, agent, payer and checkout together. A parent link alone
-/// cannot identify a grant. The runtime and accounting keep the queued payer.
+/// Reports the effective level recorded when this run entered running, including any
+/// provider fallback. It conveys no live authority. Fails if the stamp cannot be read.
+pub fn read_started_level(
+    reader: &Connection,
+    session_id: SessionId,
+    run_id: RunId,
+    read_bound: i64,
+) -> rusqlite::Result<Option<PermissionLevel>> {
+    Ok(read_stamp(reader, session_id, run_id, read_bound, None)?
+        .map(|posture| posture.permission_level()))
+}
+
+fn read_stamp(
+    reader: &Connection,
+    session_id: SessionId,
+    run_id: RunId,
+    read_bound: i64,
+    released: Option<bool>,
+) -> rusqlite::Result<Option<ExecutionPosture>> {
+    let stamp: Option<AgentRunRunningPayload> = reader
+        .prepare_cached(&READ_STAMP)?
+        .query_row(
+            named_params! {
+                "@session_id": session_id.text().as_str(),
+                "@run_id": run_id.text().as_str(),
+                "@released": released,
+                "@read_bound": read_bound,
+            },
+            |row| text_column(row, 0, |text| serde_json::from_str(&text)),
+        )
+        .optional()?;
+    Ok(stamp
+        .filter(|entry| entry.session_id == session_id && entry.run_id == run_id)
+        .and_then(|entry| entry.execution_posture))
+}
+
+/// Reads the exact run, agent and checkout together. A parent link alone cannot
+/// identify a grant. The queued payer records admission, while a runtime binding
+/// follows the provider's actual account moves.
 pub(crate) fn read_run_grant(
     reader: &Connection,
     session_id: SessionId,
@@ -107,22 +146,14 @@ pub(crate) fn read_run_grant(
         .read_run_parentage(&run_id)?
         .filter(|row| row.session_id == session_id && row.state == state)
         .ok_or_else(unavailable)?;
-    let stamp: AgentRunRunningPayload = snapshot
-        .prepare_cached(&READ_STAMP)?
-        .query_row(
-            named_params! {
-                "@session_id": session_id.text().as_str(),
-                "@run_id": run_id.text().as_str(),
-                "@released": state.is_terminal(),
-                "@read_bound": read_bound,
-            },
-            |row| text_column(row, 0, |text| serde_json::from_str(&text)),
-        )
-        .optional()?
-        .ok_or_else(unavailable)?;
-    if stamp.session_id != session_id || stamp.run_id != run_id {
-        return Err(unavailable());
-    }
+    let execution_posture = read_stamp(
+        &snapshot,
+        session_id,
+        run_id,
+        read_bound,
+        Some(state.is_terminal()),
+    )?
+    .ok_or_else(unavailable)?;
     let agents = RunAgentReader::new(&snapshot);
     let agent = agents.read_agent(&session_id, &run_id)?;
     agents.read_admitted_account(&session_id, &run_id)?;
@@ -145,6 +176,6 @@ pub(crate) fn read_run_grant(
             workspace_id,
             workflow_run_id: workflow.map(|opening| opening.step.workflow_run_id),
         }),
-        execution_posture: stamp.execution_posture.ok_or_else(unavailable)?,
+        execution_posture,
     })
 }

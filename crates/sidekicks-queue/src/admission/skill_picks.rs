@@ -4,7 +4,6 @@
 use sidekicks_contracts::run::queue::{AgentQueueItemCreateRequest, MessageText};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::{ProviderDriver, SessionLaunch};
-use sidekicks_provider::driver::run_control::PickedSkill;
 use sidekicks_provider::driver::session_control::SessionAccountPin;
 use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -15,14 +14,12 @@ use super::start::WorkTarget;
 use crate::error::QueueError;
 use crate::refusals::skill_not_listed;
 
-/// The provider's skill paths and the message expanded against that same catalog.
+/// A message checked against the provider's catalog before queue admission.
 pub(crate) struct ResolvedSkills {
-    /// Rechecked on acquiring the queue so a change can discard both results together.
+    /// Rechecked on acquiring the queue so a change can discard this result.
     pub(crate) target: WorkTarget,
     /// The original text with the selected skills applied once.
     pub(crate) content: MessageText,
-    /// The skills the driver can load.
-    pub(crate) skills: Vec<PickedSkill>,
 }
 
 impl QueueAdmission {
@@ -108,24 +105,20 @@ impl QueueAdmission {
                 let pack = source.skills(session_id, provider.clone()).await?;
                 sidekicks_agent::skill::picks::apply_picks(&pack, picks, &mut content)
                     .map_err(skill_not_listed)?;
-                match driver
+                driver
                     .resolve_skill_picks(session_id, provider_account_id, picks.to_vec())
-                    .await
-                {
-                    Ok(skills) => Ok::<_, QueueError>(skills),
-                    Err(DriverError::SkillNotListed(pick)) => Err(skill_not_listed(&pick).into()),
-                    Err(error) => Err(error.into()),
-                }
+                    .await?;
+                Ok::<_, QueueError>(())
             }
             .await;
             drop(place);
             let current = self.work_target(session_id).await?;
             expected.require_destination(&current)?;
             if held.covers(provider, &current.launch.provider_account_id) {
+                resolved?;
                 return Ok(Some(ResolvedSkills {
                     target: current,
                     content,
-                    skills: resolved?,
                 }));
             }
         }

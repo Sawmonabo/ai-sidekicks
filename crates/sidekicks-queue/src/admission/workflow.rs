@@ -21,7 +21,6 @@ use sidekicks_contracts::run::queued::{
     RunQueuedResolvedAgentPayload, WorkflowAgentOpening, WorkflowTeamMember,
 };
 use sidekicks_contracts::run::state::RunState;
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -37,6 +36,7 @@ use sidekicks_session::queue_store::{
     RecordedQueueItemState,
 };
 use sidekicks_session::run::engine::errors::RunEngineError;
+use sidekicks_session::run::read::grants::read_started_level;
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions};
 use sidekicks_session::run::stored_state_change::StoredRunStateChange;
@@ -44,7 +44,9 @@ use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::settle_all::settle_all;
+use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
+use sidekicks_store::events::session::read::session_read_bound;
 use sidekicks_workflow::engine::ports::attached::AgentStepScope;
 use sidekicks_workflow::engine::ports::tool_call::AttachedReceipt;
 use sidekicks_workflow::engine::ports::{
@@ -160,7 +162,7 @@ impl RunQueue {
                 .await?;
             let run_id = RunId::try_from(mint_uuid_v7())?;
             let message_id = QueueItemId::try_from(mint_uuid_v7())?;
-            let mut opening = WorkflowAgentOpening {
+            let opening = WorkflowAgentOpening {
                 step: request.step,
                 message_id,
                 working_folder: FilesystemPath::new(
@@ -184,7 +186,6 @@ impl RunQueue {
                     scope.tools.as_deref(),
                 )
                 .await?;
-            opening.permission_level = prepared_level(&prepared);
             if let Some(caller) = scope.caller {
                 admission.workflow_caller(session_id, caller)?;
             }
@@ -703,15 +704,6 @@ impl AgentRun {
     }
 }
 
-fn prepared_level(prepared: &SessionProviderOpening) -> PermissionLevel {
-    prepared
-        .create_params
-        .execution_posture
-        .as_ref()
-        .expect("a workflow opening always sets its execution posture")
-        .permission_level()
-}
-
 impl AgentStepRun for AgentRun {
     fn admission(&self) -> watch::Receiver<Option<AdmissionOutcome>> {
         lock(&self.admitted).clone()
@@ -724,13 +716,18 @@ impl AgentStepRun for AgentRun {
     fn started(&self) -> BoxFuture<'_, Result<AgentStepStart, PortError>> {
         Box::pin(async move {
             self.turn.signals.wait_started().await?;
-            Ok(AgentStepStart {
-                permission_level: lock(&self.turn.prepared)
-                    .as_ref()
-                    .map_or(self.turn.opening.permission_level, |prepared| {
-                        prepared_level(prepared)
-                    }),
-            })
+            let deps = &self.turn.admission.deps;
+            let session = self.turn.session_id;
+            let run = self.turn.run_id;
+            let bound = session_read_bound(&*deps.read_damaged_from_sequence, &session, None);
+            let permission_level = deps
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, PortError>(read_started_level(reader, session, run, bound)?)
+                })
+                .await?
+                .ok_or("the workflow run lost its execution posture")?;
+            Ok(AgentStepStart { permission_level })
         })
     }
 

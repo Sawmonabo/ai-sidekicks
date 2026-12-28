@@ -44,8 +44,8 @@ struct ClaudeMoveWaiting {
     landing: oneshot::Receiver<Result<ClaudeAccountLanding, DriverError>>,
 }
 
-// What a moved session hands back on a login refusal: the binding its lead runs on after the
-// move and the account it left.
+// The launch that owns this conversation's first request and the payer to restore
+// if Claude refuses it. An independent agent can open a new binding before then.
 struct ClaudeHandBack {
     establishment: Arc<ClaudeSessionEstablishment>,
     bindings: Arc<dyn RuntimeBindingWriter>,

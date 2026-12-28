@@ -32,6 +32,7 @@ use sidekicks_provider::driver::session_control::{CreateSessionParams, SessionAc
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool};
 use sidekicks_workspace::wsl::native_place;
 
+pub use super::resolver::check_dispatch_model;
 use super::resolver::{configured_bindings, resolve_binding, select_binding};
 use super::store::{AgentDefinitionStore, AgentDefinitionStoreError};
 use super::tool_catalog::find_unlisted_tools;

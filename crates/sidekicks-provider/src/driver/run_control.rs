@@ -24,7 +24,7 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::provider_choice::{RunRefusalChoice, RunUsageCreditsChoice};
-use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
+use sidekicks_contracts::run::queue::{MessageText, QueueItemId, QueuedSkillPick};
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::ClientUuid;
@@ -227,7 +227,7 @@ pub struct WaitingMessage {
     /// The message's files in staging order.
     pub attachments: Vec<ArtifactId>,
     /// The skills picked for the message, in the order picked.
-    pub skills: Vec<PickedSkill>,
+    pub skills: Vec<QueuedSkillPick>,
 }
 
 /// Params of `resume_run`: the paused or pausing run to continue from where it stopped, with the
@@ -353,8 +353,9 @@ pub struct OverrideDenialParams {
     pub helper_parent: Option<RunId>,
     /// Absent only on the session lead and its native helpers.
     pub independent: Option<ApprovalAgent>,
-    /// The original binding's account and conversation must still agree with the live process.
-    pub account: ProviderAccountId,
+    /// An explicit pin must agree with the live payer. Otherwise the original
+    /// conversation can receive the press on the account it now runs on.
+    pub account_pin: Option<ProviderAccountId>,
     /// The provider's own conversation handle, if one was recorded.
     pub resume_handle: Option<String>,
     /// The provider's own record of the block.

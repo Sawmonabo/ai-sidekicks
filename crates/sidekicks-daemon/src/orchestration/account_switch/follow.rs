@@ -16,32 +16,41 @@ use std::sync::{Arc, Weak};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::provider::account::record::readiness::ProviderReadiness;
 use sidekicks_contracts::provider::account::record::{
     ObservedHealthState, ProviderAccount, ProviderAccountId, ProviderAccountNotification,
 };
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
+use sidekicks_provider::account::readiness::derive_account_readiness;
 use sidekicks_provider::account::registry::publication::{AccountUpdate, DefaultChoice};
 use sidekicks_provider::account::sign_in::InFlightGuard;
 use sidekicks_provider::driver::CurrentProviderAccount;
+use sidekicks_provider::driver::contract::account::MoveTarget;
 use sidekicks_queue::provider_session::account_starts::SessionAccountStarts;
+use sidekicks_session::run::agent::followers::{Follower, MoveOwnership};
 use sidekicks_std::keyed_lock::read_write::KeyedReadWriteLock;
 use sidekicks_std::mutex_lock::lock;
-use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
-use super::AccountSwitch;
+use super::{AccountSwitch, SwitchPlan};
 
 /// A person's choice owns the moves until they land. An automatic follow may only act
 /// on the choice that was current when asked, and only once its owner has let go.
+#[derive(Clone)]
 pub(super) enum MoveIntent {
+    /// Recover a missed selection on daemon start.
+    Startup(Weak<DefaultChoice>),
     /// A switch held up by a reset or a sign-in.
-    Manual(Arc<DefaultChoice>),
+    Manual(Weak<DefaultChoice>),
     /// Follow after removal, even when the account now current needs repair.
-    Removal(Arc<DefaultChoice>),
+    Removal(Weak<DefaultChoice>),
     /// A successful sign-in or a health crossing, only while still signed in.
     Login(Weak<DefaultChoice>),
     /// A resume that found its account gone.
@@ -50,11 +59,18 @@ pub(super) enum MoveIntent {
 
 impl MoveIntent {
     /// The choice that must still be current after waiting for the account.
-    pub(super) fn choice(&self) -> Weak<DefaultChoice> {
+    fn choice(&self) -> &Weak<DefaultChoice> {
         match self {
-            Self::Manual(choice) | Self::Removal(choice) => Arc::downgrade(choice),
-            Self::Login(after) | Self::Resume(after) => after.clone(),
+            Self::Manual(choice)
+            | Self::Removal(choice)
+            | Self::Login(choice)
+            | Self::Resume(choice)
+            | Self::Startup(choice) => choice,
         }
+    }
+
+    pub(super) fn is_following(&self) -> bool {
+        !matches!(self, Self::Manual(_))
     }
 }
 
@@ -89,7 +105,52 @@ impl Drop for AskedFollow<'_> {
     }
 }
 
+// A press can publish the mark before the new home is free. Its wait does not
+// replace an earlier move still in a driver, whose heading matters on a switch back.
+pub(super) struct WaitingHome {
+    choice: Weak<DefaultChoice>,
+    targets: HashSet<MoveTarget>,
+    settled: watch::Sender<()>,
+}
+
 impl AccountSwitch {
+    pub(super) fn select_home(
+        &self,
+        provider: &ProviderId,
+        choice: &Arc<DefaultChoice>,
+        waiting: Option<&SwitchPlan>,
+    ) {
+        let mut held = lock(&self.held_moves);
+        held.waiting_home.remove(provider);
+        if let Some(plan) = waiting {
+            let targets = plan
+                .followers
+                .iter()
+                .filter(|candidate| candidate.ownership.is_some())
+                .map(|candidate| candidate.conversation.target)
+                .collect();
+            held.waiting_home.insert(
+                provider.clone(),
+                WaitingHome {
+                    choice: Arc::downgrade(choice),
+                    targets,
+                    settled: watch::channel(()).0,
+                },
+            );
+        }
+    }
+
+    pub(super) fn finish_home_wait(&self, provider: &ProviderId, intent: &MoveIntent) {
+        let mut held = lock(&self.held_moves);
+        if held
+            .waiting_home
+            .get(provider)
+            .is_some_and(|home| home.choice.ptr_eq(intent.choice()))
+        {
+            held.waiting_home.remove(provider);
+        }
+    }
+
     /// Moves each of `provider`'s leads that follows its current account and stands on another
     /// onto it, for `actor`, on a task of its own: once no sign-in or reset holds the current
     /// account, under the provider's lock, and only while it still holds the mark, whether or not
@@ -103,9 +164,21 @@ impl AccountSwitch {
     ) -> JoinHandle<()> {
         let switch = Arc::clone(self);
         tokio::spawn(async move {
-            switch
-                .follow_current(provider, actor, MoveIntent::Removal(choice))
+            {
+                let publication = switch.deps.accounts.publication().await;
+                if publication.is_latest(&provider, &Arc::downgrade(&choice)) {
+                    switch.select_home(&provider, &choice, None);
+                }
+            }
+            let first = switch
+                .follow_current(
+                    provider,
+                    actor,
+                    MoveIntent::Removal(Arc::downgrade(&choice)),
+                )
                 .await;
+            drop(choice);
+            first.await;
         })
     }
 
@@ -198,9 +271,10 @@ impl AccountSwitch {
                         let provider = provider.clone();
                         let actor = actor.clone();
                         tokio::spawn(async move {
-                            switch
+                            let requests = switch
                                 .follow_current(provider, actor, MoveIntent::Login(after))
                                 .await;
+                            requests.await;
                         });
                     }
                 }
@@ -216,7 +290,7 @@ impl AccountSwitch {
         provider: ProviderId,
         actor: DeviceId,
         intent: MoveIntent,
-    ) {
+    ) -> BoxFuture<'static, ()> {
         let current = self
             .deps
             .account_reader
@@ -224,24 +298,119 @@ impl AccountSwitch {
             .await;
         let to = match current {
             Ok(CurrentProviderAccount::Current(to)) => to,
-            Ok(CurrentProviderAccount::NoneRegistered) => return,
+            Ok(CurrentProviderAccount::NoneRegistered) => {
+                return futures::future::ready(()).boxed();
+            }
             Err(error) => {
                 tracing::warn!(
                     error = &*error as &(dyn Error + 'static),
                     "a provider's current account could not be read, so the sessions following it \
                      stay where they are"
                 );
-                return;
+                return futures::future::ready(()).boxed();
             }
         };
-        let first_requests = self.carry_out_once_free(provider, to, actor, intent).await;
-        first_requests.await;
+        self.carry_out_once_free(provider, to, actor, intent).await
+    }
+
+    // Only the latest choice can move followers. A change while waiting for the home may have
+    // invalidated either its mark or its login.
+    pub(super) async fn read_current_followers(
+        &self,
+        provider: ProviderId,
+        to: ProviderAccountId,
+        intent: &MoveIntent,
+        thawed: Option<(SessionId, MoveOwnership)>,
+    ) -> Option<Vec<Follower>> {
+        if !self
+            .deps
+            .accounts
+            .publication()
+            .await
+            .is_latest(&provider, intent.choice())
+        {
+            return None;
+        }
+        let account = match self.deps.accounts.read(to.clone()).await {
+            Ok(account) if account.is_default => account,
+            Ok(_) | Err(ProviderAccountRegistryError::NotFound) => return None,
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "an account made current while it was in use could not be read, so its \
+                     sessions stay where they are"
+                );
+                return None;
+            }
+        };
+        let checked = match intent {
+            MoveIntent::Startup(_) | MoveIntent::Removal(_) | MoveIntent::Resume(_) => Ok(()),
+            MoveIntent::Login(_)
+                if !matches!(
+                    derive_account_readiness(&account),
+                    ProviderReadiness::Authenticated { .. }
+                ) =>
+            {
+                return None;
+            }
+            MoveIntent::Manual(_) | MoveIntent::Login(_) => self.refuse_dead_target(&account).await,
+        };
+        match checked {
+            Ok(()) => {}
+            // The mark stays where the press put it, and no session is sent onto an account that
+            // cannot run.
+            Err(HandlerError::Refused(_)) => return None,
+            Err(error @ (HandlerError::Internal(_) | HandlerError::Canceled)) => {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "an account made current while it was in use could not be checked, so its \
+                     sessions stay where they are"
+                );
+                return None;
+            }
+        }
+        match self.read_targets(provider, to, thawed).await {
+            Ok(followers) => Some(followers),
+            Err(error) => {
+                tracing::warn!(
+                    error = &*error as &(dyn Error + 'static),
+                    "the sessions to move onto an account made current while it was in use could \
+                     not be read, so they stay where they are"
+                );
+                None
+            }
+        }
     }
 }
 
 impl SessionAccountStarts for SwitchAccountStarts {
     fn provider_locks(&self) -> &KeyedReadWriteLock<ProviderId> {
         &self.locks
+    }
+
+    fn pending_move(
+        &self,
+        target: MoveTarget,
+        provider: &ProviderId,
+    ) -> Option<tokio::sync::watch::Receiver<()>> {
+        let switch = self.switch.upgrade()?;
+        let held = lock(&switch.held_moves);
+        if let Some(home) = held.waiting_home.get(provider)
+            && home.targets.contains(&target)
+        {
+            return Some(home.settled.subscribe());
+        }
+        if let Some(wait) = held
+            .frozen
+            .get(&(target.session_id, provider.clone()))
+            .and_then(|frozen| frozen.pending_move(target))
+        {
+            return Some(wait);
+        }
+        held.targets
+            .get(&target)
+            .filter(|pending| pending.provider == *provider)
+            .map(|pending| pending.settled.subscribe())
     }
 
     fn hold_account_free(
@@ -297,9 +466,10 @@ impl SessionAccountStarts for SwitchAccountStarts {
             else {
                 return;
             };
-            switch
+            let requests = switch
                 .follow_current(provider.clone(), actor, MoveIntent::Resume(after))
                 .await;
+            requests.await;
         }));
     }
 }

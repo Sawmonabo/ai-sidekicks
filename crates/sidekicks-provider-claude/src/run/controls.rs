@@ -435,7 +435,10 @@ impl ClaudeRunControls {
         let commands: Vec<_> = params
             .messages
             .iter()
-            .map(|message| ClaudeCommandCheck::read(message.content.as_str(), false))
+            .map(|message| {
+                ClaudeCommandCheck::read(message.content.as_str(), false)
+                    .with_skills(&message.skills)
+            })
             .collect();
         let check_batch = || commands.iter().try_for_each(|command| command.check(&live));
         check_batch()?;

@@ -70,7 +70,7 @@ pub enum QueueError {
     ProviderSession(#[from] ProviderSessionError),
     /// A driver refused or failed a call.
     #[error(transparent)]
-    Driver(#[from] DriverError),
+    Driver(DriverError),
     /// The driver of a live run was not found.
     #[error(transparent)]
     RunDriver(#[from] LiveRunDriverError),
@@ -146,6 +146,18 @@ impl QueueError {
 impl From<RunRefusal> for QueueError {
     fn from(refusal: RunRefusal) -> Self {
         Self::Engine(refusal.into())
+    }
+}
+
+impl From<DriverError> for QueueError {
+    /// A selection may disappear between queue admission and the provider's first write.
+    fn from(error: DriverError) -> Self {
+        match error {
+            DriverError::SkillNotListed(pick) => {
+                Self::Refused(crate::refusals::skill_not_listed(&pick))
+            }
+            other => Self::Driver(other),
+        }
     }
 }
 

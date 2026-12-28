@@ -240,18 +240,24 @@ impl SessionMessageService {
             } else {
                 None
             };
+            // Either side of final authorization can prove this input did not
+            // start. A reservation without such evidence belongs to recovery.
+            let retry = result
+                .as_ref()
+                .err()
+                .filter(|_| request)
+                .and_then(|error| RequestNotSent::find(error))
+                .filter(|proof| proof.message_id == id)
+                .map(|proof| proof.retry);
             let result = match result {
-                Err(error) if attempt.is_some() => {
-                    // A reservation survives an unknown write. Only the provider knows
-                    // whether this particular input was refused before it could start.
-                    match RequestNotSent::find(&error).filter(|proof| proof.message_id == id) {
-                        Some(proof) if proof.retry => Ok(SessionMessageSent::Queued),
-                        Some(_) => Err(error),
-                        None => {
-                            self.states.accepted(&send.message_id);
-                            Ok(SessionMessageSent::Sent)
-                        }
-                    }
+                Err(error) if retry == Some(false) => Err(error),
+                Err(_) if retry == Some(true) => {
+                    changes = None;
+                    Ok(SessionMessageSent::Queued)
+                }
+                Err(_) if attempt.is_some() => {
+                    self.states.accepted(&send.message_id);
+                    Ok(SessionMessageSent::Sent)
                 }
                 // A failed pre-dispatch host read sent no input. Wait for the shared reader,
                 // never for the run's own failure event, which would immediately retry.

@@ -11,11 +11,13 @@ use sidekicks_approval::reviewer_denials::{
 use sidekicks_contracts::approval::{
     ApprovalDenialOverrideRequest, ApprovalDenialOverrideResponse,
 };
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::redaction::RedactedError;
+use sidekicks_provider::driver::contract::account::MoveTarget;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::ports::{GoalConversation, LeadWake};
 use sidekicks_provider::driver::run_control::{DaemonTurnBinding, DenialOverrideOutcome};
@@ -90,7 +92,7 @@ impl RunQueue {
             .map_err(|error| DenialOverrideError::Driver(DriverError::Internal(Box::new(error))))?
     }
 
-    // Reserve memory and the original payer before taking the queue hold. Existing
+    // Reserve memory and the effective payer before taking the queue hold. Existing
     // takes the provider and transition holds without waking the session lead.
     async fn reopen_for_helper(
         &self,
@@ -109,50 +111,81 @@ impl RunQueue {
             })
             .await?
             .ok_or_else(unavailable)?;
-        let leg = read_agent_leg(
-            &deps.pool,
-            &*deps.read_damaged_from_sequence,
-            session_id,
-            owner.agent_id,
-            provider,
-        )
-        .await
-        .map_err(ProviderSessionError::from)?
-        .filter(|leg| {
-            leg.resume_handle == press.params.resume_handle
-                && leg
-                    .resume_handle
-                    .as_ref()
-                    .is_some_and(|handle| !handle.is_empty())
-                && leg.spawn_config.provider_account_id == press.params.account
-        })
-        .ok_or_else(unavailable)?;
-        if !Arc::ptr_eq(&press.driver, &deps.providers.lookup(&leg.provider_name)?) {
+        if !Arc::ptr_eq(&press.driver, &deps.providers.lookup(&provider)?) {
             return Err(unavailable().into());
         }
-        let _place = if press
-            .driver
-            .starts_agent_process(owner.agent_id, press.params.account.clone(), None, None)
-            .await
-        {
-            Some(
-                admission
-                    .wait_for_start(session_id, &leg.provider_name)
-                    .await?,
-            )
-        } else {
-            None
-        };
-        let leg = Arc::new(leg);
-        self.run_with_lead_free(
+        let target = MoveTarget {
             session_id,
-            LeadWake::Existing(GoalConversation::Independent(Arc::clone(&leg))),
-            |account| async move {
-                let _account = account;
-                admission.resume_helper_owner(press, &leg).await
-            },
-        )
-        .await?
+            independent_agent: Some(owner.agent_id),
+        };
+        let follows = press.params.account_pin.is_none();
+        loop {
+            if follows {
+                deps.provider_sessions
+                    .wait_for_landing(target, &provider)
+                    .await?;
+            }
+            let leg = read_agent_leg(
+                &deps.pool,
+                &*deps.read_damaged_from_sequence,
+                session_id,
+                owner.agent_id,
+                provider.clone(),
+            )
+            .await
+            .map_err(ProviderSessionError::from)?
+            .filter(|leg| {
+                leg.resume_handle == press.params.resume_handle
+                    && leg
+                        .resume_handle
+                        .as_ref()
+                        .is_some_and(|handle| !handle.is_empty())
+                    && press
+                        .params
+                        .account_pin
+                        .as_ref()
+                        .is_none_or(|pin| *pin == leg.spawn_config.provider_account_id)
+            })
+            .ok_or_else(unavailable)?;
+            let _place = if press
+                .driver
+                .starts_agent_process(
+                    owner.agent_id,
+                    leg.spawn_config.provider_account_id.clone(),
+                    None,
+                    None,
+                )
+                .await
+            {
+                Some(admission.wait_for_start(session_id, &provider).await?)
+            } else {
+                None
+            };
+            let leg = Arc::new(leg);
+            let press = &press;
+            let admission = &admission;
+            let answer = self
+                .run_with_lead_free(
+                    session_id,
+                    LeadWake::Existing(GoalConversation::Independent(Arc::clone(&leg))),
+                    |account| async move {
+                        let _account = account;
+                        if follows
+                            && deps
+                                .provider_sessions
+                                .pending_move(target, &leg.provider_name)
+                                .is_some()
+                        {
+                            return Ok(None);
+                        }
+                        admission.resume_helper_owner(press, &leg).await
+                    },
+                )
+                .await??;
+            if let Some(answer) = answer {
+                return Ok(answer);
+            }
+        }
     }
 }
 
@@ -165,19 +198,20 @@ fn approval_error(error: QueueError) -> DriverError {
 }
 
 impl QueueAdmission {
-    // The parent stays ended. Reattach its selected conversation on the original
-    // account and let the driver's normal helper admission create the only turn.
+    // The parent stays ended. Reattach the selected conversation and let the driver's
+    // normal helper admission create the only turn. None means a preflight retry.
     async fn resume_helper_owner(
         &self,
-        mut press: ApprovalDispatch,
+        press: &ApprovalDispatch,
         leg: &RuntimeBinding,
-    ) -> Result<DenialOverrideOutcome, QueueError> {
-        let session = press.params.session_id;
+    ) -> Result<Option<DenialOverrideOutcome>, QueueError> {
+        let mut params = press.params.clone();
+        let session = params.session_id;
         let unavailable = || session_process_unavailable(session);
-        let owner = press.params.independent.as_mut().ok_or_else(unavailable)?;
+        let owner = params.independent.as_mut().ok_or_else(unavailable)?;
         let id = owner.agent_id;
         let original = owner.run_id;
-        let denied = press.params.run_id;
+        let denied = params.run_id;
         let run = leg.run_id;
         let bound = session_read_bound(&*self.deps.read_damaged_from_sequence, &session, None);
         let provider = leg.provider_name.clone();
@@ -219,7 +253,7 @@ impl QueueAdmission {
                 .binding
                 .provider_account_id
                 .as_ref()
-                .is_some_and(|account| account != &press.params.account)
+                .is_some_and(|account| account != &leg.spawn_config.provider_account_id)
             || !press.driver.needs_helper_resume(id)
         {
             return Err(unavailable().into());
@@ -235,7 +269,7 @@ impl QueueAdmission {
             .prepare_dispatch(
                 session,
                 compose_agent_entry(agent, ObservedBinding::default()),
-                Some(press.params.account.clone()),
+                Some(leg.spawn_config.provider_account_id.clone()),
                 task.as_ref(),
                 None,
                 None,
@@ -246,7 +280,7 @@ impl QueueAdmission {
             grant.verify_opening(&dispatch.agent, &dispatch.prepared.create_params)?;
         }
         owner.run_id = run;
-        owner.binding_id = sessions
+        let Some(opened) = sessions
             .open_agent(
                 press.driver.as_ref(),
                 run,
@@ -256,13 +290,17 @@ impl QueueAdmission {
                 AgentOpening::Helper(leg),
             )
             .await
-            .map_err(QueueError::AgentStart)?;
+            .map_err(QueueError::AgentStart)?
+        else {
+            return Ok(None);
+        };
+        owner.binding_id = opened;
         // A lost answer to a preflight read has no approval in flight. Only
         // the native request binds the press to this serving process.
         let bound = Arc::new(AtomicBool::new(false));
         let dispatched = Arc::clone(&bound);
-        let bind = press.params.bind_recipient;
-        press.params.bind_recipient = Arc::new(move |process| {
+        let bind = params.bind_recipient;
+        params.bind_recipient = Arc::new(move |process| {
             bind(process);
             dispatched.store(true, Ordering::Release);
         });
@@ -278,7 +316,7 @@ impl QueueAdmission {
             }
             press
                 .driver
-                .override_denial(press.params)
+                .override_denial(params)
                 .await
                 .map_err(QueueError::from)
         }
@@ -302,7 +340,7 @@ impl QueueAdmission {
         } else {
             press.driver.close_agent_run(run).await?;
         }
-        answer
+        answer.map(Some)
     }
 
     // Serialize the choice with other sends, then let the recorded run keep its place
@@ -324,7 +362,7 @@ impl QueueAdmission {
             .ok_or_else(unavailable)?;
         let hold = self.deps.session_lock.hold_checked(session_id).await?;
         let bound = session_read_bound(&*self.deps.read_damaged_from_sequence, &session_id, None);
-        let (parent, active) = self
+        let (parent, active, selected) = self
             .deps
             .pool
             .read(ReadLength::Short, move |reader| {
@@ -352,13 +390,39 @@ impl QueueAdmission {
                 } else {
                     None
                 };
-                Ok::<_, QueueError>((parent, active))
+                let selected =
+                    RunAgentReader::new(reader).read_agent_binding(&session_id, &original_run)?;
+                Ok::<_, QueueError>((parent, active, selected))
             })
             .await?;
+        if selected.agent_id != agent
+            || !Arc::ptr_eq(
+                &press.driver,
+                &self
+                    .deps
+                    .providers
+                    .lookup(&selected.binding.provider_name)?,
+            )
+            || press
+                .params
+                .account_pin
+                .as_ref()
+                .is_some_and(|pin| Some(pin) != selected.binding.provider_account_id.as_ref())
+        {
+            return Err(unavailable().into());
+        }
+        press
+            .params
+            .account_pin
+            .clone_from(&selected.binding.provider_account_id);
         let active_run = active.is_some();
         if let Some(binding) = active {
             if binding.resume_handle.as_ref() != Some(&resume_handle)
-                || binding.spawn_config.provider_account_id != press.params.account
+                || press
+                    .params
+                    .account_pin
+                    .as_ref()
+                    .is_some_and(|pin| *pin != binding.spawn_config.provider_account_id)
                 || !Arc::ptr_eq(
                     &press.driver,
                     &self.deps.providers.lookup(&binding.provider_name)?,
@@ -379,13 +443,31 @@ impl QueueAdmission {
                 .map_err(Into::into);
         }
         self.check_child_start(&hold, parent, Some(agent)).await?;
+        let leg = read_agent_leg(
+            &self.deps.pool,
+            &*self.deps.read_damaged_from_sequence,
+            session_id,
+            agent,
+            selected.binding.provider_name,
+        )
+        .await
+        .map_err(ProviderSessionError::from)?
+        .filter(|leg| {
+            leg.resume_handle.as_ref() == Some(&resume_handle)
+                && press
+                    .params
+                    .account_pin
+                    .as_ref()
+                    .is_none_or(|pin| *pin == leg.spawn_config.provider_account_id)
+        })
+        .ok_or_else(unavailable)?;
         let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
         let queued = session_agent_queued(
             session_id,
             run_id,
             agent,
             Some(parent),
-            press.params.account.clone(),
+            leg.spawn_config.provider_account_id,
             self.lead_run_config(session_id).await?,
         );
         self.deps
@@ -435,6 +517,7 @@ impl ApprovalTurn {
         turn: &AgentStart,
         binding_id: RuntimeBindingId,
         step_bound: Option<SafeInt<1>>,
+        account: &ProviderAccountId,
     ) -> Result<ExecutionPosture, PortError> {
         let session_id = turn.session_id;
         let unavailable = || session_process_unavailable(session_id);
@@ -447,7 +530,11 @@ impl ApprovalTurn {
         let agent = press.params.independent.as_mut().ok_or_else(unavailable)?;
         if !Arc::ptr_eq(&turn.driver, &press.driver)
             || agent.agent_id != turn.agent.agent_id
-            || press.params.account != turn.prepared.create_params.provider_account_id
+            || press
+                .params
+                .account_pin
+                .as_ref()
+                .is_some_and(|pin| pin != account)
         {
             return Err(unavailable().into());
         }

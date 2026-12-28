@@ -17,13 +17,12 @@ use sidekicks_provider::driver::callback_tool::BridgeGrant;
 use sidekicks_provider::driver::session_control::{
     ProviderSessionHandle, RequestedEffort, SelectedModel, permission_level_not_offered,
 };
-use sidekicks_provider::driver::session_messages::EventGrant;
 use sidekicks_provider::run::posture::{ExecutionPostureService, RunDelivery};
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::attachments::compose_codex_message_input;
+use crate::attachments::CodexMessageSource;
 use crate::delivery::memory::{CodexStartingTurn, CodexTurnOpening};
 use crate::exec_relay::session_environments::{SessionEnvironment, add_codex_session_environment};
 use crate::output_speed::{
@@ -297,6 +296,15 @@ pub(crate) async fn begin_codex_turn_start(
     record.stage_model_change(model.as_deref(), larger_window, effort.as_ref());
     let connection = match record.service.connection() {
         Ok(connection) => connection,
+        Err(_)
+            if begin
+                .peer_guard
+                .as_ref()
+                .and_then(CodexPeerGuard::watched_request)
+                .is_some() =>
+        {
+            return CodexTurnBeginAnswer::Refused(no_live_session_refusal(session_id));
+        }
         Err(error) => return CodexTurnBeginAnswer::Refused(error),
     };
     let payer = match &held_target {
@@ -392,12 +400,7 @@ pub(crate) async fn begin_codex_turn_start(
     }
     // A watched request commits its attempt, so first let the run refuse dispatch.
     let pending = match &begin.peer_guard {
-        Some(
-            guard @ CodexPeerGuard::Event {
-                grant: EventGrant::RequestWatch(_),
-                ..
-            },
-        ) => Some(guard),
+        Some(guard) if guard.watched_request().is_some() => Some(guard),
         Some(guard) => {
             if let Err(error) = guard.verify(record, begin.run_id).await {
                 dependencies.adoptions.undo(record, adoption);
@@ -633,11 +636,14 @@ pub(crate) async fn compose_run_turn(
         ),
     )
     .await?;
+    let (input, skill_pack) = CodexMessageSource::of(record)
+        .compose(connection, &record.provider_account_id, &turn.messages)
+        .await?;
     let params = CodexTurnStartParams {
         cyber_access_program,
-        skill_pack: std::sync::Arc::clone(&record.thread_settings.skill_pack),
+        skill_pack,
         thread_id: record.thread_id.clone(),
-        input: compose_codex_message_input(&turn.messages),
+        input,
         approvals_reviewer: Some(compose_codex_approvals_reviewer(record.effective_level()).into()),
         // Every turn names its mode: Codex's own plan mode in Plan, its default in Build.
         collaboration_mode: Some(

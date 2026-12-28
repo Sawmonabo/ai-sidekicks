@@ -261,7 +261,6 @@ fn clean_message(message: &mut QueueMessageBody) {
     message.followup = None;
     message.bridge_task = None;
     message.agent_message = None;
-    message.skills = None;
     message.skill_picks = None;
     message.agent_picks.clear();
 }

@@ -122,7 +122,8 @@ impl RunEngine {
                         read_binding(&snapshot, &owner.binding_id)?.ok_or_else(unavailable)?;
                     if runtime.provider_name != *provider
                         || runtime.resume_handle.as_ref() != Some(&approval.root)
-                        || runtime.spawn_config.provider_account_id != approval.account
+                        || ((id == binding.run_id || runtime.spawn_config.is_account_pinned)
+                            && runtime.spawn_config.provider_account_id != approval.account)
                     {
                         return Err(unavailable());
                     }

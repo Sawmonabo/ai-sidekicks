@@ -80,6 +80,7 @@ impl NamedLandings {
                 }
             }
             Ok(SessionAccountMoveOutcome::Replaced { landed_on }) => {
+                self.claim_move(target, false);
                 tracing::debug!(
                     %session_id,
                     landed_on = landed_on.as_str(),
@@ -103,7 +104,7 @@ impl NamedLandings {
         let Entry::Occupied(entry) = held.targets.entry(target) else {
             return false;
         };
-        if entry.get().0 != self.switch_number {
+        if entry.get().number != self.switch_number {
             return false;
         }
         entry.remove();

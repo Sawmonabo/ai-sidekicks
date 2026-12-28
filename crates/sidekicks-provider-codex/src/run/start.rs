@@ -21,8 +21,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::SessionSpawnContextResolver;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::callback_tool::BridgeGrant;
-use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::error::{DriverError, is_session_process_unavailable};
 use sidekicks_provider::driver::contract::params_and_results::{RunOpeningItem, StartRunParams};
+use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::ports::{MessageDispatch, MessageReceipt, MessageTakenListener};
 use sidekicks_provider::driver::session_control::ProviderSessionHandle;
 use sidekicks_provider::driver::session_messages::{EventGrant, RequestNotSent};
@@ -191,6 +192,19 @@ impl<T> From<T> for CodexInput<T> {
             payload,
             grants: Vec::new(),
         }
+    }
+}
+
+impl CodexPeerGuard {
+    /// Identify only a session's automatic follow-up through reopens and admission waits.
+    pub(crate) fn watched_request(&self) -> Option<QueueItemId> {
+        let Self::Event {
+            grant, message_id, ..
+        } = self
+        else {
+            return None;
+        };
+        matches!(grant, EventGrant::RequestWatch(_)).then_some(*message_id)
     }
 }
 
@@ -530,14 +544,10 @@ impl CodexRunStart {
             .readings
             .as_ref()
             .and_then(|port| port.port());
-        let watch = match &begin.peer_guard {
-            Some(CodexPeerGuard::Event {
-                grant: EventGrant::RequestWatch(_),
-                message_id,
-                ..
-            }) => Some(*message_id),
-            _ => None,
-        };
+        let watch = begin
+            .peer_guard
+            .as_ref()
+            .and_then(CodexPeerGuard::watched_request);
         let authority = watch.and_then(|_| begin.delivery.clone());
         let unsent = |error: CodexError, retry: bool| {
             let Some(message_id) = watch else {
@@ -556,20 +566,17 @@ impl CodexRunStart {
                 cause: Box::new(error),
             })))
         };
-        // If the task refused after checking the host there is no send to write.
-        // An interrupt after an accepted start can yield the same error later.
+        // A refused opening has no send. The same errors after acceptance can mask a write.
         let mut send = self
             .begin_turn(hold, inbound, begin, deadline)
             .await
             .map_err(|error| {
-                if matches!(
-                    error,
-                    CodexError::TurnWithdrawn { .. } | CodexError::SessionClosed { .. }
-                ) {
-                    unsent(error, true)
-                } else {
-                    error
-                }
+                let lost = match &error {
+                    CodexError::TurnWithdrawn { .. } | CodexError::SessionClosed { .. } => true,
+                    CodexError::Driver(cause) => is_session_process_unavailable(cause),
+                    _ => false,
+                };
+                if lost { unsent(error, true) } else { error }
             })?;
         let params = send
             .params
@@ -767,7 +774,16 @@ impl CodexRunStart {
                 begin: Box::new(begin.clone()),
                 reply,
             })
-            .await?;
+            .await
+            .map_err(|error| {
+                // Losing the task here means the caller never received a send.
+                let guard = begin.peer_guard.as_ref();
+                if guard.and_then(CodexPeerGuard::watched_request).is_none() {
+                    return error;
+                }
+                let gone = session_process_unavailable(inbound.session_id());
+                CodexError::Driver(gone.with_source(error).into())
+            })?;
             match answer {
                 CodexTurnBeginAnswer::Ready(send) => return Ok(*send),
                 CodexTurnBeginAnswer::WaitForStoppedTurns => {

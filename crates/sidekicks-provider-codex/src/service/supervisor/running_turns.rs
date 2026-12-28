@@ -479,6 +479,7 @@ impl CodexService {
         let switching = &self.dependencies.switching;
         let mut first = true;
         loop {
+            let mut blocked_queue = None;
             // Count the attempt and check admission under the same lock a hand
             // uses to count outstanding answers. Never wait with that lock held.
             let held = {
@@ -486,6 +487,15 @@ impl CodexService {
                 if first {
                     routing.rate_limits.threads.loaded(&attempt.thread_id);
                 }
+                // A failed binding write leaves only its own conversation parked. Its
+                // helpers use the same queue, and a correcting login can still proceed.
+                let held = switching.held_login().or_else(|| {
+                    let session = self.session_of_thread(&attempt.thread_id)?;
+                    let queue = routing.sender(&session, Some(&attempt.thread_id))?;
+                    let held = queue.held_binding()?;
+                    blocked_queue = Some(queue.clone());
+                    Some(held)
+                });
                 let turns = &mut routing.running_turns;
                 if first {
                     turns.mark_observed(&attempt.thread_id, &attempt.turn_id);
@@ -504,7 +514,6 @@ impl CodexService {
                 if admission.active {
                     return true;
                 }
-                let held = switching.held_login();
                 if held.is_none() && switching.check_sign_in(self).is_ok() {
                     admission.active = true;
                     if matches!(self.home().kind, CodexHomeKind::Switching) && origin.is_some() {
@@ -531,7 +540,16 @@ impl CodexService {
             tokio::select! {
                 biased;
                 () = token.cancelled() => return false,
-                _ = held.wait_for(|count| *count == 0) => {}
+                () = async {
+                    if let Some(queue) = &blocked_queue {
+                        queue.closed().await;
+                    }
+                }, if blocked_queue.is_some() => return false,
+                released = held.wait_for(|count| *count == 0) => {
+                    if released.is_err() {
+                        return false;
+                    }
+                }
             }
         }
     }

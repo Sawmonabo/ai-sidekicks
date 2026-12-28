@@ -21,7 +21,6 @@ pub fn words(text: &str) -> QueueMessageBody {
         agent_message: None,
         content: MessageText::new(text.to_owned()).expect("a test message"),
         attachments: None,
-        skills: None,
         skill_picks: None,
         mentions: Vec::new(),
         file_mentions: Vec::new(),

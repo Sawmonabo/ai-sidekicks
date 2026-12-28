@@ -51,7 +51,7 @@ use sidekicks_session::idle_sleep::openings::SessionProcessFollower;
 use sidekicks_session::run::agent::SessionLead;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
 use sidekicks_session::run::session_posture::SessionPostureSource;
-use sidekicks_session::run::stored_leg::read_agent_leg;
+use sidekicks_session::run::stored_leg::{read_agent_leg, returning_payer};
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
@@ -94,7 +94,8 @@ pub mod test_opening;
 /// open turns, their bindings, its mode, its level, its kept schedules and its place, and the read
 /// of the helpers a relaunch re-attaches. Auto memory also reads the switch, every binding of
 /// the session’s runs and the conversations it left. Writer checks include pending recovery briefs.
-pub const PROVIDER_SESSIONS_STATEMENT_CAPACITY: usize = 12 + HELPER_REATTACH_STATEMENT_CAPACITY;
+/// A returning provider also reads the latest account move.
+pub const PROVIDER_SESSIONS_STATEMENT_CAPACITY: usize = 13 + HELPER_REATTACH_STATEMENT_CAPACITY;
 
 /// A brief can open on a destination before the lead's binding changes.
 #[derive(Clone, Copy)]
@@ -382,6 +383,18 @@ impl ProviderSessions {
             // A fresh recovery is tied to its source. Other first openings follow the
             // current choice even if the message waited at a gate or across a restart.
             let account = match leg.as_ref().or_else(|| recovery.map(|claim| &claim.source)) {
+                Some(leg)
+                    if hand_over && !is_fresh && lead.binding.provider_account_id.is_none() =>
+                {
+                    returning_payer(
+                        &self.deps.pool,
+                        &*self.deps.read_damaged_from_sequence,
+                        session_id,
+                        lead.agent_id,
+                        leg,
+                    )
+                    .await?
+                }
                 Some(leg) => leg.spawn_config.provider_account_id.clone(),
                 None => self.first_account(&lead).await?,
             };
@@ -413,7 +426,8 @@ impl ProviderSessions {
             if let Some(leg) = leg {
                 // A failed binding fails this run alone. The resumed process stays open, so the
                 // next admission binds to it without resuming it again.
-                self.relaunch(session_id, leg, Relaunch::Resume, lead)
+                let changed = (account != leg.spawn_config.provider_account_id).then_some(account);
+                self.relaunch(session_id, leg, Relaunch::Resume, lead, changed)
                     .await?;
                 self.bind_run(&hold, run_id, target, expected).await?;
             } else {

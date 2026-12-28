@@ -21,8 +21,8 @@ use crate::lifecycle::account_move::{CodexMoveBindings, CommittedMove};
 use crate::service::command::catalog::CatalogCredential;
 use crate::service::supervisor::CodexService;
 use crate::service::switching::{
-    CarriedAccount, CarriedSignIn, CodexBindingMoveResult, CodexSwitchingAccount, PreparedLogin,
-    attached_by_target, carry, queue_attached_move, queue_watched_move,
+    AttachedMoves, CarriedAccount, CarriedSignIn, CodexBindingMoveResult, CodexSwitchingAccount,
+    PreparedLogin, attached_by_target, carry, queue_attached_move, queue_move,
 };
 use crate::session::errors::CodexError;
 use crate::session::inbound::CodexSessionInbound;
@@ -516,10 +516,11 @@ impl CodexSwitchingAccount {
             )
             .await;
         self.settle_handed_login(answer, is_signed_out)?;
-        // A further login must not overtake a binding that has no queue to order its writes.
-        let (refused, pending) = detached
+        // Finish all binding writes outside the transport callback but under the login hold.
+        let (refused, (landings, pending, attached)) = detached
             .await
-            .expect("only the callback returning the unqueued moves confirms a hand-back");
+            .expect("only the callback returning the moves confirms a hand-back");
+        tokio::join!(settle_hand_back(landings), join_all(attached));
         for session in pending {
             let Some(committed) = session.committed.get() else {
                 // A switch queued behind LetGo or refused by the writer changed no binding.
@@ -547,15 +548,14 @@ impl CodexSwitchingAccount {
     }
 }
 
-// Live sessions follow the confirmed service login in frame order. Return any unqueued
-// bindings to the login task, which still holds the hand.
+// Queue live moves in frame order. Only the login task waits for their acknowledgments.
 fn land_hand_back(
     carried: &Mutex<Option<CarriedAccount>>,
     service: &CodexService,
     window: HandBackWindow,
     sign_in: CarriedSignIn,
     credential: Option<Arc<CatalogCredential>>,
-) -> Vec<WatchedSession> {
+) -> (WatchedSessionMoves, Vec<WatchedSession>, AttachedMoves) {
     let HandBackWindow {
         previous,
         sessions,
@@ -578,7 +578,7 @@ fn land_hand_back(
     for session in sessions {
         let queue = attached_since.remove(&session.target);
         let (moved, landed) = oneshot::channel();
-        if queue_watched_move(
+        if queue_move(
             service,
             queue,
             &previous,
@@ -587,6 +587,7 @@ fn land_hand_back(
                 committed: Arc::clone(&session.committed),
             },
             moved,
+            None,
         )
         .is_ok()
         {
@@ -595,17 +596,14 @@ fn land_hand_back(
             detached.push(session);
         }
     }
-    for session in attached_since.into_values() {
-        queue_attached_move(service, &session, &previous, None, None);
-    }
-    service
-        .dependencies()
-        .tasks
-        .spawn(settle_hand_back(landings));
-    detached
+    let attached = attached_since
+        .into_values()
+        .filter_map(|session| queue_attached_move(service, &session, &previous, None, None))
+        .collect();
+    (landings, detached, attached)
 }
 
-// A queue that accepted a move owns its outcome, even after another hand has started.
+// A queue that accepted a move owns its outcome.
 async fn settle_hand_back(landings: WatchedSessionMoves) {
     join_all(landings.into_iter().map(|(session, landed)| async move {
         let moved = landed

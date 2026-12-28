@@ -700,7 +700,7 @@ impl DriverOpening {
             grant: message.bridge_grant().cloned().map(Box::new),
             item: OpeningItem::Ready(RunOpeningItem::Message {
                 attachments: message.attachment_ids(),
-                skills: message.skills.clone().unwrap_or_default(),
+                skills: message.skill_picks.clone().unwrap_or_default(),
                 content: message.provider_words(),
             }),
             output_speed_for_turn: message.output_speed_for_turn.clone(),

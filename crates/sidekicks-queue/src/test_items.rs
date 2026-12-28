@@ -2,7 +2,6 @@
 //! test writer.
 
 use rusqlite::params;
-use serde_json::json;
 use sidekicks_contracts::artifacts::attachment_reference::AttachmentReferenceList;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -55,10 +54,6 @@ impl Form {
                 attachments: Some(AttachmentReferenceList(vec![
                     ArtifactId::new(file).expect("a fixed artifact id"),
                 ])),
-                skills: Some(vec![
-                    serde_json::from_value(json!({ "name": "review", "path": "/skills/review" }))
-                        .expect("a resolved pick"),
-                ]),
                 skill_picks: Some(vec![QueuedSkillPick {
                     place: None,
                     name: FreeFormText::new("review".to_owned()).expect("a skill name"),

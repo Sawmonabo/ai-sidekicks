@@ -15,13 +15,13 @@ use sidekicks_contracts::provider::driver::output_speed::{
 };
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::queue::{QueueItemId, QueuedSkillPick};
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::attachments::ProviderAttachment;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer;
-use sidekicks_provider::driver::run_control::{PickedSkill, ResumeRunParams};
+use sidekicks_provider::driver::run_control::ResumeRunParams;
 use sidekicks_provider::driver::session_control::SelectedModel;
 use sidekicks_provider::port::session_message_reading_publisher::NoteReceipt;
 use sidekicks_provider::thread_frame_router::ThreadFrameRouterConfig;
@@ -64,7 +64,7 @@ pub(crate) struct CodexTurnMessage {
     /// The words.
     pub(crate) text: String,
     /// The skills picked for it, in the order picked.
-    pub(crate) skills: Vec<PickedSkill>,
+    pub(crate) skills: Vec<QueuedSkillPick>,
     /// Its files, in staging order.
     pub(crate) attachments: Vec<ProviderAttachment>,
 }

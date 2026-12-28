@@ -32,7 +32,9 @@ use sidekicks_provider::port::session_message_reading_publisher::{
 use tokio::sync::oneshot;
 
 use crate::app_server_protocol::{TURN_STEER_METHOD, TurnSteerParams, UserInput};
-use crate::attachments::compose_codex_text_input;
+use crate::attachments::{
+    CodexMessageSource, compose_codex_message_input, compose_codex_text_input,
+};
 use crate::delivery::frames::{CodexPromptHookRun, CodexTurnEnding};
 use crate::input_limit::message_too_large_refusal;
 use crate::intervention::CodexSteerAcknowledgment;
@@ -41,7 +43,7 @@ use crate::session::errors::CodexError;
 use crate::session::establishment::answer_steer::CodexAnswerTarget;
 use crate::session::establishment::continuation::receipt;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender};
-use crate::session::state::{CodexSessionRecord, CodexSteerContent};
+use crate::session::state::{CodexSessionRecord, CodexSteerContent, CodexTurnMessage};
 use crate::thread::view::read_steered_turn_id;
 use crate::transport::connection::CodexAppServerConnection;
 
@@ -64,8 +66,23 @@ const CODEX_STEER_TURN_GONE_MESSAGES: [&str; 4] = [
     "compact turn",
 ];
 
+/// Daemon input needs no catalog. A queued message retains its selections until dispatch.
+pub(crate) enum CodexSteerInput {
+    /// A daemon note or held answer with no selections.
+    Ready(Vec<UserInput>),
+    /// A queued message whose files are ready but skills still need the writing login.
+    Message(CodexTurnMessage),
+}
+
+impl From<Vec<UserInput>> for CodexInput<CodexSteerInput> {
+    fn from(input: Vec<UserInput>) -> Self {
+        CodexSteerInput::Ready(input).into()
+    }
+}
+
 /// One steer registered on its record and waiting to be written, off the session's task.
 pub(crate) struct CodexSteerSend {
+    source: CodexMessageSource,
     recipient: Box<dyn Fn(&BridgeGrant) -> bool + Send + Sync>,
     /// Recheck the held answer's original payer after the preceding send.
     pub(crate) held: Option<Arc<CodexAnswerTarget>>,
@@ -199,6 +216,7 @@ pub(crate) fn register_codex_steer_on_turn(
     .boxed();
     record.last_steer_send = Some(settled.shared());
     Ok(CodexSteerSend {
+        source: CodexMessageSource::of(record),
         recipient: Box::new(record.bridge_recipient()),
         held: None,
         connection,
@@ -222,7 +240,7 @@ pub(crate) fn register_codex_steer_on_turn(
 /// turn, an interrupt is stopping it, its session's task ended or Codex refused it for its turn,
 /// with `session.message.tooLarge` when its text passes Codex's input limit, and as `input` and the
 /// request fail.
-pub(crate) async fn steer_codex_run<Input: Into<CodexInput<Vec<UserInput>>>>(
+pub(crate) async fn steer_codex_run<Input: Into<CodexInput<CodexSteerInput>>>(
     inbound: &CodexSessionInboundSender,
     run_id: RunId,
     target: Option<crate::intervention::CodexSteerTarget>,
@@ -339,7 +357,7 @@ pub(crate) async fn steer_notes(
 /// targeted and the turn Codex acknowledged. Fails with `SteerTurnEnded` when Codex refused it for
 /// its turn, with `session.message.tooLarge` when its text passes Codex's input limit, and as
 /// `input` and the request fail.
-pub(crate) async fn send_registered_codex_steer<Input: Into<CodexInput<Vec<UserInput>>>>(
+pub(crate) async fn send_registered_codex_steer<Input: Into<CodexInput<CodexSteerInput>>>(
     inbound: &CodexSessionInboundSender,
     send: CodexSteerSend,
     input: impl Future<Output = Result<Input, DriverError>>,
@@ -534,13 +552,31 @@ impl CodexSteerSend {
 // Writes a registered steer with `input` once the steer before it was answered.
 async fn send_codex_steer(
     inbound: &CodexSessionInboundSender,
-    send: CodexSteerSend,
-    input: CodexInput<Vec<UserInput>>,
+    mut send: CodexSteerSend,
+    input: CodexInput<CodexSteerInput>,
 ) -> Result<CodexSteerAcknowledgment, CodexError> {
-    let params = send.params(input.payload);
-    if let Some(previous) = send.previous {
+    if let Some(previous) = send.previous.take() {
         previous.await;
     }
+    let (items, _skills_payer) = match input.payload {
+        CodexSteerInput::Ready(items) => (items, None),
+        CodexSteerInput::Message(message) if message.skills.is_empty() => {
+            (compose_codex_message_input(&message, &[]), None)
+        }
+        CodexSteerInput::Message(message) => {
+            let service = &send.source.service;
+            let account = service
+                .provider_account_id()
+                .ok_or_else(crate::service::command::changed_command_home)?;
+            let payer = service.hold_existing_payer(&account, &send.connection)?;
+            let (items, _) = send
+                .source
+                .compose(&send.connection, &account, &[message])
+                .await?;
+            (items, Some(payer))
+        }
+    };
+    let params = send.params(items);
     if let Some(held) = &send.held {
         let _payer = held.hold_steer(&send.connection)?;
         let pending = inbound.answer_echo.expect(

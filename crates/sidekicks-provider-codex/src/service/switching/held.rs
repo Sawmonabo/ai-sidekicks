@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use futures::future::join_all;
+use futures::FutureExt as _;
+use futures::future::{BoxFuture, join_all};
 use secrecy::SecretString;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -180,6 +181,19 @@ impl CodexSwitchingAccount {
             });
         }
         Ok(())
+    }
+
+    /// Under a turn lease, only an already changing login can have displaced our
+    /// payer. Wait outside the queue that must acknowledge it. A queued switch
+    /// may itself be waiting for the parent tool that opened this agent.
+    pub(crate) fn changing_login(&self) -> Option<BoxFuture<'static, ()>> {
+        self.changing_login.load(Ordering::Acquire).then(|| {
+            let hands = Arc::clone(&self.hands);
+            async move {
+                drop(hands.lock().await);
+            }
+            .boxed()
+        })
     }
 
     /// Waits until no switch is held on `service`, then counts a copy's turn there among its

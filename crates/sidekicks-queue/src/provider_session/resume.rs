@@ -8,6 +8,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rusqlite::Connection;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -349,7 +350,7 @@ impl ProviderSessions {
                 );
                 continue;
             }
-            return match self.relaunch(session_id, leg, relaunch, lead).await {
+            return match self.relaunch(session_id, leg, relaunch, lead, None).await {
                 Err(failed) if matches!(relaunch, Relaunch::Continue(_)) => {
                     let failure = self.answer_failed_continue(session_id, failed).await;
                     // The transition still owns the hand. A late receipt may
@@ -381,9 +382,10 @@ impl ProviderSessions {
     pub(super) async fn relaunch(
         &self,
         session_id: SessionId,
-        leg: RuntimeBinding,
+        mut leg: RuntimeBinding,
         relaunch: Relaunch<'_>,
         lead: SessionLead,
+        returning_payer: Option<ProviderAccountId>,
     ) -> Result<ResumedSession, ProviderSessionError> {
         let read = match relaunch {
             Relaunch::Restart(read) => read,
@@ -408,6 +410,9 @@ impl ProviderSessions {
             }
         };
         require_desktop_writer(session_id, self.prepare_leg(session_id, &leg, read).await?)?;
+        if let Some(account) = &returning_payer {
+            leg.spawn_config.provider_account_id.clone_from(account);
+        }
         self.check_reviewed(
             session_id,
             Some((&lead, &leg.spawn_config.provider_account_id)),
@@ -607,11 +612,8 @@ impl ProviderSessions {
                     let claims = self.take_handed_continue(&minted_id);
                     return Err(self.release_marks_after(session_id, claims, refused).await);
                 }
-                // An admission never meets this arm: with a live lead a send goes to that lead, a
-                // queued lead is made only at the last lead's end, and the run being admitted is
-                // itself named queued or starting, so the provider starts a process for it. Were one to
-                // meet it anyway, the admission's binding refuses the unopened session before any
-                // write.
+                // A queued or starting run requires a process. Its binding would
+                // reject a deferral before any write.
                 DriverResumeResult::Deferred { runs } => {
                     self.deps.binding_cursors.forget_binding(&minted_id);
                     // A deferral reached no process except where an in-place
@@ -683,6 +685,7 @@ impl ProviderSessions {
                 .deps
                 .binding_cursors
                 .record_relaunch(RuntimeBindingRelaunch {
+                    returning_payer,
                     live_route,
                     predecessor_id: leg.id.clone(),
                     binding_id,
@@ -844,7 +847,7 @@ impl ProviderSessions {
                 return Ok(driver.wake_session(session_id).await?);
             }
             let resumed = self
-                .relaunch(session_id, leg, Relaunch::Resume, lead)
+                .relaunch(session_id, leg, Relaunch::Resume, lead, None)
                 .await?;
             return Ok(if resumed.is_deferred {
                 SessionSleepState::Asleep

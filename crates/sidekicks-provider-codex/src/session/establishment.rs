@@ -11,6 +11,7 @@ use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::CallbackToolHost;
 use sidekicks_provider::driver::SessionSpawnContextResolver;
+use sidekicks_provider::driver::agent_run::AgentOpeningAdmission;
 use sidekicks_provider::driver::contract::account::MoveTarget;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{
@@ -125,9 +126,8 @@ pub(crate) struct CodexSessionEstablishmentDependencies {
     pub(crate) processes: Arc<ProviderProcessRegistry>,
 }
 
-/// A conversation established and not yet open: its record and queue, the claim that holds its
-/// frames, how its usage is based once its routing band binds it, and, for an adopted one, its
-/// turns as Codex listed them and the helpers it holds again.
+/// The conversation and its held frames awaiting registration. An adoption also
+/// keeps the provider's turns and helpers until routing binds them.
 pub(crate) struct CodexEstablishedSession {
     enrollment: tokio::sync::OwnedRwLockReadGuard<()>,
     // A canceled opening owns its subscriptions through the last routing wait.
@@ -677,13 +677,9 @@ impl CodexSessionEstablishment {
         Ok((service, composed.thread_settings, enrollment))
     }
 
-    /// Opens an established conversation on its service: its routing band binds it, its usage
-    /// based at zero for a fresh one, which leaves `prior_emitted` unread, and at `prior_emitted`
-    /// for a resumed one, since the provider's counter survives a resume, and binds again each
-    /// helper an adoption holds; the session's queue is attached, the conversation and its helpers
-    /// registered and its held frames delivered, and the claim let go; last, each turn an adoption
-    /// bound that Codex listed as over, and each restored helper's newest turn listed over, is
-    /// ended as Codex ended it.
+    /// Bind the conversation and restored helpers, then release their held frames.
+    /// A fresh conversation starts at zero. A resume keeps the provider's counter,
+    /// subtracting `prior_emitted`, and closes restored turns Codex reported over.
     pub(crate) async fn open(
         &self,
         established: CodexEstablishedSession,
@@ -858,14 +854,24 @@ impl CodexSessionEstablishment {
 }
 
 impl CodexEstablishedSession {
-    /// Takes the steer of the person's answers the adopted conversation owes its lead, which the
-    /// caller sends once the session's task runs.
+    /// Keep this payer from attachment until the queue records the agent binding.
+    pub(crate) fn hold_agent_payer(
+        &self,
+        admission: &AgentOpeningAdmission,
+    ) -> Result<(), CodexError> {
+        let service = &self.record.service;
+        let dial = service.connection()?;
+        let lease = service.hold_payer(&self.record.provider_account_id, &dial)?;
+        let _ = admission.set(Box::new(lease));
+        Ok(())
+    }
+
+    /// Take the steer to send once the adopted conversation's task runs.
     pub(crate) fn take_answer_steer(&mut self) -> Option<CodexAnswerSteer> {
         self.answer_steer.take()
     }
 
-    /// The helpers an adopted conversation holds again, each with the spend its usage is based on,
-    /// which the caller reads before the session opens.
+    /// The helpers whose prior usage the caller reads before opening.
     pub(crate) fn restored_helpers_mut(&mut self) -> &mut [CodexRestoredHelper] {
         &mut self.helpers
     }

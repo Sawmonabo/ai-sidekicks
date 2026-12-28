@@ -8,7 +8,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::callback_tool::BridgeGrant;
-use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::error::{DriverError, is_session_process_unavailable};
 use sidekicks_provider::driver::ports::PreparedMessage;
 use sidekicks_provider::driver::run_control::{DaemonTurnBindingError, DaemonTurnProcess};
 use sidekicks_provider::driver::session_messages::{EventGrant, RequestNotSent};
@@ -20,10 +20,29 @@ use super::{
 };
 use crate::inbox::deliver::ClaudeInboxDeliveryError;
 use crate::run::routes::{ClaudeBoundRun, ClaudeTurnOpener};
-use crate::session::errors::ClaudeSessionUnavailableReason;
+use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
 use crate::session::permissions::hold_claude_permission_sends;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::user_message::ClaudeUserFrame;
+
+// Only process and frame changes during preparation can return the update.
+// The inbox itself has separate evidence once the first byte can leave.
+fn receiver_changed(error: &(dyn Error + 'static)) -> bool {
+    is_session_process_unavailable(error)
+        || std::iter::successors(Some(error), |&cause| cause.source()).any(|cause| {
+            matches!(
+                cause.downcast_ref::<ClaudeSessionError>(),
+                Some(
+                    ClaudeSessionError::Unavailable {
+                        reason: ClaudeSessionUnavailableReason::NoLiveSession
+                            | ClaudeSessionUnavailableReason::ProcessExited
+                            | ClaudeSessionUnavailableReason::ExecutionPostureMismatch,
+                        ..
+                    } | ClaudeSessionError::InputUnwritable(_)
+                )
+            )
+        })
+}
 
 impl ClaudeDaemonTurnOpening {
     /// Keep admission and binding on the same process requirement, including after waits.
@@ -110,10 +129,43 @@ impl ClaudeRunStart {
         let (text, message_id, attachment_blocks) = match opening {
             opening
             @ (ClaudeDaemonTurnOpening::Provider | ClaudeDaemonTurnOpening::Peer { .. }) => {
+                let watch = match &opening {
+                    ClaudeDaemonTurnOpening::Peer {
+                        event: Some((EventGrant::RequestWatch(_), id)),
+                        ..
+                    } => Some(*id),
+                    _ => None,
+                };
+                let posture = || {
+                    if self.engine.has_reached_token_limit(run_id)
+                        || self.engine.has_reached_turn_cap(run_id)
+                        || self
+                            .streams
+                            .get(session_id)
+                            .is_some_and(|stream| stream.is_turn_ending_for_interrupt(run_id))
+                    {
+                        return None;
+                    }
+                    binding.delivery.current(run_id)
+                };
+                let before_frame = |cause: Box<dyn Error + Send + Sync>| {
+                    if let Some(message_id) = watch
+                        && receiver_changed(cause.as_ref())
+                    {
+                        return Box::new(RequestNotSent {
+                            message_id,
+                            retry: posture().is_some(),
+                            cause,
+                        }) as Box<dyn Error + Send + Sync>;
+                    }
+                    cause
+                };
                 // The binding may have opened the receiving process. Settle it before
                 // holding either the turn or permission sends. Never block the reader.
                 let receiver = if matches!(&opening, ClaudeDaemonTurnOpening::Peer { .. }) {
-                    let live = self.live_session(session_id)?;
+                    let live = self
+                        .live_session(session_id)
+                        .map_err(|error| before_frame(error.into()))?;
                     live.wait_for_relaunch().await;
                     Some(live)
                 } else {
@@ -135,7 +187,8 @@ impl ClaudeRunStart {
                     })?;
                 let _permissions = hold_claude_permission_sends(session_id).await;
                 let live = if let Some(receiver) = receiver {
-                    self.refuse_unless_live(&receiver, run_id)?;
+                    self.refuse_unless_live(&receiver, run_id)
+                        .map_err(|error| before_frame(error.into()))?;
                     receiver
                 } else {
                     self.live_session(session_id)
@@ -145,6 +198,7 @@ impl ClaudeRunStart {
                     stream
                         .prepare_speed_send(&live)
                         .await
+                        .map_err(|error| before_frame(error.into()))
                         .inspect_err(|_| self.routes.unbind_run(run_id))?;
                 }
                 let sent = self
@@ -155,6 +209,7 @@ impl ClaudeRunStart {
                         started.map_or(ClaudeTurnAuthority::Live, ClaudeTurnAuthority::Started),
                     )
                     .await
+                    .map_err(|error| before_frame(error.into()))
                     .inspect_err(|_| self.routes.unbind_run(run_id))?;
                 if let ClaudeDaemonTurnOpening::Peer {
                     inbox,
@@ -184,24 +239,14 @@ impl ClaudeRunStart {
                             return Err("The event no longer belongs to this conversation.".into());
                         }
                     }
-                    let watch = event.and_then(|(grant, id)| {
-                        matches!(grant, EventGrant::RequestWatch(_)).then_some(id)
-                    });
                     // Both the host read and the socket can outlast the original turn.
-                    let posture = || {
-                        if self.routes.lead_run_on(session_id)?.run_id != run_id
-                            || self.engine.has_reached_token_limit(run_id)
-                            || self.engine.has_reached_turn_cap(run_id)
-                            || self
-                                .streams
-                                .get(session_id)
-                                .is_some_and(|stream| stream.is_turn_ending_for_interrupt(run_id))
-                        {
+                    let active = || {
+                        if self.routes.lead_run_on(session_id)?.run_id != run_id {
                             return None;
                         }
-                        binding.delivery.current(run_id)
+                        posture()
                     };
-                    let allowed = || posture().as_ref() == Some(&sent);
+                    let allowed = || active().as_ref() == Some(&sent);
                     crate::inbox::deliver::write_frame(
                         &crate::inbox::deliver::ClaudeInboxReceiver::Hosted {
                             inbox: &inbox,
@@ -218,7 +263,7 @@ impl ClaudeRunStart {
                         {
                             return DriverError::Internal(Box::new(RequestNotSent {
                                 message_id,
-                                retry: posture().is_some(),
+                                retry: active().is_some(),
                                 cause: Box::new(error),
                             }));
                         }

@@ -47,6 +47,7 @@ use crate::session::conversation_home::read_claude_conversation_home;
 use crate::session::errors::{
     ClaudeSessionError, ClaudeSessionSlotState, ClaudeSessionUnavailableReason,
 };
+use crate::session::restart::ClaudeRelaunchMark;
 use crate::session::slots::ClaudeResumeSlot;
 use crate::session::state::{ClaudeUsageEstablishment, LiveClaudeSession};
 use crate::session::ultracode::requested_claude_ultracode;
@@ -140,6 +141,8 @@ pub(crate) struct ClaudeHeldLead {
 pub(crate) enum ClaudeResumedConversation {
     /// The conversation as kept.
     Kept,
+    /// An independent opening reserved until its run binding is recorded.
+    Agent(Arc<ClaudeRelaunchMark>),
     /// A copy just made of another conversation, which Claude Code is told is one, so it neither
     /// continues the last turn of the one it was copied from nor runs a tool call a hook deferred
     /// in it.
@@ -152,7 +155,7 @@ impl ClaudeResumedConversation {
     // The spawn's start of the conversation `resume_handle`.
     fn start(&self, resume_handle: &str) -> ClaudeConversationStart {
         match self {
-            Self::Kept | Self::Copy(_) => ClaudeConversationStart::Resume {
+            Self::Kept | Self::Agent(_) | Self::Copy(_) => ClaudeConversationStart::Resume {
                 resume_handle: resume_handle.to_owned(),
                 is_copy: matches!(self, Self::Copy(_)),
             },
@@ -166,7 +169,7 @@ impl ClaudeResumedConversation {
     // How the usage of the conversation `resume_handle` is counted from: fresh for a new one.
     fn usage_establishment(&self, resume_handle: &str) -> ClaudeUsageEstablishment {
         match self {
-            Self::Kept | Self::Copy(_) => ClaudeUsageEstablishment::Resume {
+            Self::Kept | Self::Agent(_) | Self::Copy(_) => ClaudeUsageEstablishment::Resume {
                 prior_emitted_thread_id: resume_handle.to_owned(),
             },
             Self::New(_) => ClaudeUsageEstablishment::Fresh,
@@ -349,7 +352,7 @@ impl ClaudeSessionEstablishment {
                         continue;
                     }
                     let Some(admission) = reuse? else {
-                        self.end_came_up(&live).await?;
+                        self.end_came_up(&live, &conversation, &binding_id).await?;
                         continue;
                     };
                     if admission.strong_count() == 0 {
@@ -431,7 +434,9 @@ impl ClaudeSessionEstablishment {
                 let mut start = ClaudeSessionStart {
                     resumed_binding_id: Some(binding_id.clone()),
                     restart_fence: match &conversation {
-                        ClaudeResumedConversation::Kept => None,
+                        ClaudeResumedConversation::Kept | ClaudeResumedConversation::Agent(_) => {
+                            None
+                        }
                         ClaudeResumedConversation::Copy(fence)
                         | ClaudeResumedConversation::New(fence) => Some(fence.clone()),
                     },
@@ -447,8 +452,10 @@ impl ClaudeSessionEstablishment {
                         )
                         .await?
                 };
-                if matches!(&conversation, ClaudeResumedConversation::Kept)
-                    && let Some(home) = start.legs.config_folder()
+                if matches!(
+                    &conversation,
+                    ClaudeResumedConversation::Kept | ClaudeResumedConversation::Agent(_)
+                ) && let Some(home) = start.legs.config_folder()
                 {
                     self.sources.recover_fork(
                         start.legs.guest.clone(),
@@ -623,6 +630,8 @@ impl ClaudeSessionEstablishment {
     async fn end_came_up(
         &self,
         live: &Arc<LiveClaudeSession>,
+        conversation: &ClaudeResumedConversation,
+        binding: &RuntimeBindingId,
     ) -> Result<(), ClaudeEstablishmentError> {
         let take = || self.slots.begin_close_of(live);
         let close = if self.sources.agent.is_some() {
@@ -639,9 +648,16 @@ impl ClaudeSessionEstablishment {
             take()
         };
         if let Some(close) = close {
-            close
-                .retire_for_bring_up(&self.routes, &self.sources.ports)
-                .await;
+            if let ClaudeResumedConversation::Agent(mark) = conversation {
+                self.task_services
+                    .restarts
+                    .retire_for_agent(close, mark, binding)
+                    .await;
+            } else {
+                close
+                    .retire_for_bring_up(&self.routes, &self.sources.ports)
+                    .await;
+            }
         }
         Ok(())
     }

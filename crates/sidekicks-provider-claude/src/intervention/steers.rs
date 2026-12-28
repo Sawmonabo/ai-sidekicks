@@ -94,13 +94,15 @@ impl ClaudeInterventions {
             .ok_or_else(|| no_live_run(run_id))?;
         let order = self.steer_order_for(session_id);
         let place = Arc::clone(&order).lock_owned();
-        let (place, content, attachment_blocks, review) = match payload.item {
+        let (place, content, skills, attachment_blocks, review) = match payload.item {
             RunOpeningItem::Message {
                 content,
                 attachments,
-                skills: _,
+                skills,
             } => {
-                ClaudeCommandCheck::read(content.as_str(), false).check(&live)?;
+                ClaudeCommandCheck::read(content.as_str(), false)
+                    .with_skills(&skills)
+                    .check(&live)?;
                 let (place, blocks) = futures::join!(
                     place,
                     compose_claude_attachment_blocks(
@@ -110,7 +112,7 @@ impl ClaudeInterventions {
                     )
                 );
                 let blocks = blocks.map_err(|error| DriverError::Internal(Box::new(error)))?;
-                (place, content.as_str().to_owned(), blocks, None)
+                (place, content.as_str().to_owned(), skills, blocks, None)
             }
             RunOpeningItem::Review { target } => {
                 ClaudeCommandCheck::Builtin(CLAUDE_REVIEW_SKILL_NAME).check(&live)?;
@@ -118,7 +120,7 @@ impl ClaudeInterventions {
                 let text = review_text(start, session_id, run_id, target)
                     .await?
                     .ok_or(SteerTurnEndedError { run_id })?;
-                (place, text.text, Vec::new(), Some(target))
+                (place, text.text, Vec::new(), Vec::new(), Some(target))
             }
         };
         // A held steer answers the queue before its frame goes out. Reserve
@@ -130,6 +132,7 @@ impl ClaudeInterventions {
             dispatch: prepared.dispatch,
             grant: prepared.grant,
             content,
+            skills,
             attachment_blocks,
             // A review never goes into the running turn: it opens the next one as its own.
             rank: if review.is_some() {
@@ -455,7 +458,8 @@ impl ClaudeSteerWriter {
             }
             .into());
         }
-        let command = ClaudeCommandCheck::read(&steer.content, steer.review.is_some());
+        let command = ClaudeCommandCheck::read(&steer.content, steer.review.is_some())
+            .with_skills(&steer.skills);
         command.check(live)?;
         let message_uuid = dispatch.provider_id.to_string();
         if let (SteerRank::Priority, Some(stream)) = (steer.rank, &stream) {

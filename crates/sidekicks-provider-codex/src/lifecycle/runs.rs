@@ -2,7 +2,6 @@
 //! skills a person picked for its message, and the source its session's command list is read from.
 
 use std::future::Future;
-use std::path::Path;
 use std::sync::Arc;
 
 use sidekicks_contracts::agent::definition::AgentId;
@@ -19,7 +18,7 @@ use sidekicks_provider::driver::ports::resolve_run_folder;
 use sidekicks_provider::driver::run_control::{InterruptRunRequest, PickedSkill};
 
 use super::CodexDriver;
-use crate::commands::{CodexCommandSource, CodexProviderCommandCache};
+use crate::commands::{CodexCommandSource, CodexProviderCommandCache, picked_skills};
 use crate::session::errors::CodexError;
 
 impl CodexDriver {
@@ -176,35 +175,6 @@ impl CodexDriver {
                 },
             )
             .await?;
-        picks
-            .iter()
-            .map(|pick| {
-                let grant = pack
-                    .grants
-                    .iter()
-                    .find(|grant| &grant.source == pick)
-                    .ok_or_else(|| DriverError::SkillNotListed(Box::new(pick.clone())))?;
-                let expected_plugin = grant
-                    .plugin
-                    .as_ref()
-                    .map(|plugin| format!("{plugin}@{}", pack.name))
-                    .or_else(|| grant.installed_plugin_id.clone());
-                let expected_name = grant
-                    .command
-                    .strip_prefix(crate::DESCRIPTOR.skill_call_sigil)
-                    .expect("the registered call form carries this provider's sigil");
-                listed
-                    .iter()
-                    .find(|(skill, plugin)| {
-                        skill.name.as_str() == expected_name
-                            && *plugin == expected_plugin
-                            && (plugin.is_some()
-                                || Path::new(skill.path.as_str()).parent()
-                                    == Some(Path::new(pick.folder_path.as_str())))
-                    })
-                    .map(|(skill, _)| skill.clone())
-                    .ok_or_else(|| DriverError::SkillNotListed(Box::new(pick.clone())))
-            })
-            .collect()
+        picked_skills(&pack, &listed, &picks)
     }
 }

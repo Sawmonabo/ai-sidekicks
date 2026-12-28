@@ -368,11 +368,14 @@ impl CodexAnswerSteers {
         steer: CodexAnswerSteer,
         inbound: &CodexSessionInboundSender,
     ) -> Option<ContinueReceipt> {
-        let input = compose_codex_message_input(&[CodexTurnMessage {
-            text: steer.answer_text.clone(),
-            skills: Vec::new(),
-            attachments: Vec::new(),
-        }]);
+        let input = compose_codex_message_input(
+            &CodexTurnMessage {
+                text: steer.answer_text.clone(),
+                skills: Vec::new(),
+                attachments: Vec::new(),
+            },
+            &[],
+        );
         let registered = call_codex_session(inbound, |reply| CodexSessionCall::RegisterSteer {
             run_id: steer.run_id,
             target: Some(crate::intervention::CodexSteerTarget::Turn(

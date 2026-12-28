@@ -161,6 +161,14 @@ impl WorkflowTurn {
         {
             return Ok(Arc::clone(prepared));
         }
+        self.refresh_on(account).await
+    }
+
+    // A restored login can change Reviewed eligibility even on the same account.
+    pub(in crate::admission) async fn refresh_on(
+        &self,
+        account: ProviderAccountId,
+    ) -> Result<Arc<SessionProviderOpening>, PortError> {
         let prepared = Arc::new(
             self.admission
                 .prepare_agent(

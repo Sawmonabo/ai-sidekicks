@@ -7,6 +7,8 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::command::running_set::RunningCommandSets;
+use sidekicks_provider::driver::agent_run::AgentPayerChanged;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::{
     DriverResumeResult, ProviderSessionHandle, SelectedModel, UpdatePermissionLevelParams,
@@ -24,7 +26,7 @@ use crate::session::errors::CodexError;
 use crate::session::establishment::continuation::settle_owed_codex_continuation;
 use crate::session::establishment::mcp_read::CodexCall;
 use crate::session::lifecycle_call::{
-    CodexConversationReading, CodexLifecycleCall, CodexRunningCommandReading,
+    CodexAgentOpening, CodexConversationReading, CodexLifecycleCall, CodexRunningCommandReading,
 };
 use crate::session::recovery::in_place_resume::{
     CodexInPlaceResumeCall, resume_codex_session_in_place,
@@ -82,6 +84,7 @@ impl CodexSessionIntake {
                 // Another login may already be pending. Keep the replacement owed on
                 // the original connection and let the fork verify its payer.
                 if record.provider_account_id == account
+                    && record.inbound.held_binding().is_none()
                     && record.service.is_current_connection(&connection)
                 {
                     parts.publish_login(record).await;
@@ -133,7 +136,7 @@ impl CodexSessionIntake {
                     return;
                 }
                 let prepared = self
-                    .prepare_agent(&account, &selected, params, *handle)
+                    .prepare_agent(&account, &selected, params, handle)
                     .await;
                 let _unheard = reply.send(prepared);
             }
@@ -336,24 +339,45 @@ impl CodexSessionIntake {
         account: &ProviderAccountId,
         selected: &SelectedModel,
         params: UpdatePermissionLevelParams,
-        mut handle: ProviderSessionHandle,
-    ) -> Result<ProviderSessionHandle, CodexError> {
+        mut handle: Box<ProviderSessionHandle>,
+    ) -> Result<CodexAgentOpening, CodexError> {
         let session_id = self.session_id;
         let unavailable = || CodexError::Driver(session_process_unavailable(session_id).into());
         let record = self.record.as_mut().ok_or_else(unavailable)?;
         let parts = &self.parts;
-        if parts.independent_agent != Some(record.lead_agent_id)
-            || account != &record.provider_account_id
-        {
+        if parts.independent_agent != Some(record.lead_agent_id) {
             return Err(unavailable());
         }
         if record.is_turn_in_flight(None) {
             return Err(CodexError::SessionTurnInFlight { session_id });
         }
         let service = Arc::clone(&record.service);
+        let payer = service.lease_turn();
+        if let Some(landing) = service.dependencies().switching.changing_login() {
+            return Ok(CodexAgentOpening::Changing(landing));
+        }
+        if account != &record.provider_account_id {
+            // A first-request refusal can restore the previous payer after the queue
+            // read its leg. Retry only when that payer is already visible in storage.
+            let leg = parts
+                .engine
+                .read_session_leg(
+                    session_id,
+                    crate::DESCRIPTOR.provider_id(),
+                    parts.independent_agent,
+                )
+                .await
+                .map_err(|error| CodexError::Driver(DriverError::Internal(error)))?;
+            if leg.is_some_and(|leg| {
+                leg.spawn_config.provider_account_id == record.provider_account_id
+            }) {
+                return Err(CodexError::Driver(AgentPayerChanged.into()));
+            }
+            return Err(unavailable());
+        }
         let connection = service.connection()?;
         let call = CodexCall::new(&service, account, &connection)?;
-        let _payer = call.hold()?;
+        service.check_personal_home()?;
         let version = service.version_reading().ok_or_else(unavailable)?;
         let mut task = CodexSessionTask {
             record,
@@ -373,7 +397,7 @@ impl CodexSessionIntake {
             record.daemon_tool_servers.as_ref(),
         )
         .apply(&mut handle.runtime_metadata);
-        Ok(handle)
+        Ok(CodexAgentOpening::Ready(handle, payer))
     }
 }
 

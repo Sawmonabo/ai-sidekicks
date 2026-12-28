@@ -62,7 +62,6 @@ use sidekicks_contracts::provider::account::methods::{
     ProviderAccountCurrentUpdate, ProviderAccountRegister,
 };
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::account::record::readiness::ProviderReadiness;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -70,7 +69,6 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::account::observer::ProviderAccountObserver;
-use sidekicks_provider::account::readiness::derive_account_readiness;
 use sidekicks_provider::account::registry::publication::AccountPublication;
 use sidekicks_provider::account::registry::{CurrentAccountMark, ProviderAccountRegistry};
 use sidekicks_provider::account::sign_in::{
@@ -88,7 +86,7 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use self::follow::MoveIntent;
@@ -163,8 +161,17 @@ pub(crate) struct AccountSwitch {
 #[derive(Default)]
 struct HeldMoves {
     next_switch: u64,
-    targets: HashMap<MoveTarget, (u64, ProviderAccountId)>,
-    frozen: HashMap<(SessionId, ProviderId), Arc<transfer::DeferredMove>>,
+    targets: HashMap<MoveTarget, HeldMove>,
+    waiting_home: HashMap<ProviderId, follow::WaitingHome>,
+    frozen: HashMap<(SessionId, ProviderId), transfer::FrozenTargets>,
+}
+
+struct HeldMove {
+    number: u64,
+    provider: ProviderId,
+    to: ProviderAccountId,
+    // Dropped on replacement or settlement. No waiter needs a first-request answer.
+    settled: watch::Sender<()>,
 }
 
 /// A direct choice changes only the mark. A registration already committed an account change.
@@ -220,9 +227,8 @@ struct Landing {
 }
 
 enum MoveSource {
-    Manual,
-    Follow,
-    Thaw,
+    Batch(MoveIntent),
+    Thaw { is_following: bool },
 }
 
 // What a switch moves once the mark stands on `to`.
@@ -370,24 +376,27 @@ impl AccountSwitch {
                         .map(|follower| follower.conversation.target.session_id)
                         .collect::<Vec<_>>();
                     moving.dedup();
+                    switch.select_home(&provider, &choice, guard.is_none().then_some(&plan));
                     let _unheard = answer.send(Ok((mark, moving)));
+                    let intent = MoveIntent::Manual(Arc::downgrade(&choice));
                     let first_requests = if let Some(in_flight_guard) = guard {
-                        let _choice = choice;
                         switch
-                            .carry_out(plan, actor, Some(in_flight_guard), hold, MoveSource::Manual)
+                            .carry_out(
+                                plan,
+                                actor,
+                                Some(in_flight_guard),
+                                hold,
+                                MoveSource::Batch(intent),
+                            )
                             .await
                     } else {
                         drop(plan);
                         drop(hold);
                         switch
-                            .carry_out_once_free(
-                                provider,
-                                account_id,
-                                actor,
-                                MoveIntent::Manual(choice),
-                            )
+                            .carry_out_once_free(provider, account_id, actor, intent)
                             .await
                     };
+                    drop(choice);
                     first_requests.await;
                 }
             }
@@ -415,8 +424,21 @@ impl AccountSwitch {
         let followed = join_all(self.deps.switch_legs.keys().map(|provider| async move {
             let hold = self.locks.write(provider.clone()).await;
             if let Some(plan) = self.plan_follow(provider.clone()).await? {
+                let after = self
+                    .deps
+                    .accounts
+                    .publication()
+                    .await
+                    .automatic(provider)
+                    .unwrap_or_default();
                 let first_requests = self
-                    .carry_out(plan, actor.clone(), None, hold, MoveSource::Follow)
+                    .carry_out(
+                        plan,
+                        actor.clone(),
+                        None,
+                        hold,
+                        MoveSource::Batch(MoveIntent::Startup(after)),
+                    )
                     .await;
                 // The watch settles on its own; the start goes on.
                 drop(tokio::spawn(first_requests));
@@ -524,7 +546,8 @@ impl AccountSwitch {
         let heading: HashMap<MoveTarget, ProviderAccountId> = lock(&self.held_moves)
             .targets
             .iter()
-            .map(|(target, (_switch, account))| (*target, account.clone()))
+            .filter(|(_, pending)| pending.provider == provider)
+            .map(|(target, pending)| (*target, pending.to.clone()))
             .collect();
         let followers = self
             .deps
@@ -568,6 +591,7 @@ impl AccountSwitch {
         let in_flight_guard = match self.wait_for_account(&to).await {
             Ok(guard) => guard,
             Err(error) => {
+                self.finish_home_wait(&provider, &intent);
                 tracing::warn!(
                     %error,
                     "the account is unavailable, so its sessions stay where they are"
@@ -576,8 +600,9 @@ impl AccountSwitch {
             }
         };
         let hold = self.locks.write(provider.clone()).await;
+        self.finish_home_wait(&provider, &intent);
         let Some(followers) = self
-            .read_current_followers(provider.clone(), to.clone(), &intent)
+            .read_current_followers(provider.clone(), to.clone(), &intent, None)
             .await
         else {
             drop(hold);
@@ -594,81 +619,9 @@ impl AccountSwitch {
             actor,
             Some(in_flight_guard),
             hold,
-            if matches!(intent, MoveIntent::Manual(_)) {
-                MoveSource::Manual
-            } else {
-                MoveSource::Follow
-            },
+            MoveSource::Batch(intent),
         )
         .await
-    }
-
-    // Only the latest choice can move followers. A change while waiting for the home may have
-    // invalidated either its mark or its login.
-    async fn read_current_followers(
-        &self,
-        provider: ProviderId,
-        to: ProviderAccountId,
-        intent: &MoveIntent,
-    ) -> Option<Vec<Follower>> {
-        if !self
-            .deps
-            .accounts
-            .publication()
-            .await
-            .is_latest(&provider, &intent.choice())
-        {
-            return None;
-        }
-        let account = match self.deps.accounts.read(to.clone()).await {
-            Ok(account) if account.is_default => account,
-            Ok(_) | Err(ProviderAccountRegistryError::NotFound) => return None,
-            Err(error) => {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "an account made current while it was in use could not be read, so its \
-                     sessions stay where they are"
-                );
-                return None;
-            }
-        };
-        let checked = match intent {
-            MoveIntent::Removal(_) | MoveIntent::Resume(_) => Ok(()),
-            MoveIntent::Login(_)
-                if !matches!(
-                    derive_account_readiness(&account),
-                    ProviderReadiness::Authenticated { .. }
-                ) =>
-            {
-                return None;
-            }
-            MoveIntent::Manual(_) | MoveIntent::Login(_) => self.refuse_dead_target(&account).await,
-        };
-        match checked {
-            Ok(()) => {}
-            // The mark stays where the press put it, and no session is sent onto an account that
-            // cannot run.
-            Err(HandlerError::Refused(_)) => return None,
-            Err(error @ (HandlerError::Internal(_) | HandlerError::Canceled)) => {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "an account made current while it was in use could not be checked, so its \
-                     sessions stay where they are"
-                );
-                return None;
-            }
-        }
-        match self.read_targets(provider, to, None).await {
-            Ok(followers) => Some(followers),
-            Err(error) => {
-                tracing::warn!(
-                    error = &*error as &(dyn Error + 'static),
-                    "the sessions to move onto an account made current while it was in use could \
-                     not be read, so they stay where they are"
-                );
-                None
-            }
-        }
     }
 
     // A queued move or start wakes both on release and when a sign-in cannot release.
@@ -705,8 +658,15 @@ impl AccountSwitch {
         let switch_number = held.next_switch;
         held.next_switch += 1;
         for lead in &plan.followers {
-            held.targets
-                .insert(lead.conversation.target, (switch_number, plan.to.clone()));
+            held.targets.insert(
+                lead.conversation.target,
+                HeldMove {
+                    number: switch_number,
+                    provider: plan.provider.clone(),
+                    to: plan.to.clone(),
+                    settled: watch::channel(()).0,
+                },
+            );
         }
         // Retire failures no longer eligible for a retry while the plan still owns the writer.
         // Clearing them when a whole batch ends could erase failures from a newer switch.
@@ -751,10 +711,13 @@ impl AccountSwitch {
         hold: KeyWriteHold<'_, ProviderId>,
         source: MoveSource,
     ) -> BoxFuture<'static, ()> {
-        if !matches!(source, MoveSource::Thaw) {
-            self.defer_transfers(&mut plan, &actor);
-        }
-        let is_following = matches!(source, MoveSource::Follow);
+        let (is_following, full_follow) = match source {
+            MoveSource::Batch(intent) => {
+                self.defer_transfers(&mut plan, &actor, &intent);
+                (intent.is_following(), intent.is_following())
+            }
+            MoveSource::Thaw { is_following } => (is_following, false),
+        };
         let Some(legs) = self.deps.switch_legs.get(&plan.provider) else {
             if !plan.followers.is_empty() {
                 tracing::warn!(
@@ -773,7 +736,7 @@ impl AccountSwitch {
                 .changed_default(&plan.provider, &plan.to)
                 .await;
         }
-        let switch_number = self.hold_moves(&plan, is_following);
+        let switch_number = self.hold_moves(&plan, full_follow);
         let SwitchPlan {
             provider,
             to,
@@ -843,7 +806,7 @@ impl AccountSwitch {
         let first_requests = std::mem::take(&mut *lock(&landings.watches));
         lock(&self.held_moves)
             .targets
-            .retain(|_session_id, (switch, _target)| *switch != switch_number);
+            .retain(|_, pending| pending.number != switch_number);
         finish_landings(first_requests).boxed()
     }
 }

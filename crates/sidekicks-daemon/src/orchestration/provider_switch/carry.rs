@@ -24,6 +24,7 @@ use sidekicks_queue::agent_switch::{
 use sidekicks_session::agents::hand_over::store_hand_over_brief;
 use sidekicks_session::agents::projection::{AgentRow, StoredPendingSwitch, switch_failed_after};
 use sidekicks_session::run::agent::{RunAgentReader, SessionLead};
+use sidekicks_session::run::stored_leg::read_agent_leg;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
@@ -214,8 +215,20 @@ impl ProviderSwitches {
             return Ok(settled);
         }
         let switch_id = pending.switch.switch_id.clone();
-        // A move during sign-in can put the destination conversation on another account.
-        let (_, landed_provider_account_id) = self.landing(row, &target.lead.binding).await?;
+        // Delivery has already happened. Record the actual leg even if the provider's
+        // default changed again after the destination opened.
+        let landed_provider_account_id = read_agent_leg(
+            &self.pool,
+            &*self.read_damaged_from_sequence,
+            row.session_id,
+            row.agent_id,
+            target.lead.binding.provider_name.clone(),
+        )
+        .await?
+        .map_or_else(
+            || target.account.clone(),
+            |leg| leg.spawn_config.provider_account_id,
+        );
         let changed =
             SessionEvent::AgentProviderBindingChanged(AgentProviderBindingChangedPayload {
                 scratch_lead: None,

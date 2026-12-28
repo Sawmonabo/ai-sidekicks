@@ -270,8 +270,12 @@ impl CodexFrameDelivery {
     ) -> Option<IdleHelperSend> {
         let record = &*task.record;
         let thread = expected.subagent_id.as_str();
+        let payer = record.provider_account_id.clone();
         if record.session_id != expected.session_id
-            || record.provider_account_id != expected.payer
+            || expected
+                .account_pin
+                .as_ref()
+                .is_some_and(|pin| pin != &record.provider_account_id)
             || record.needs_turn_repair()
             || task.routing.gate().is_intended_close_signaled()
             || !task.routing.is_helper_thread(thread)
@@ -288,7 +292,7 @@ impl CodexFrameDelivery {
         let root_thread_id = record.thread_id.clone();
         if !service.registered_on(&inbound, &root_thread_id)
             || !service.registered_on(&inbound, thread)
-            || !service.serves_account_on(&expected.payer, &connection)
+            || !service.serves_account_on(&payer, &connection)
         {
             return None;
         }
@@ -302,10 +306,10 @@ impl CodexFrameDelivery {
                     parent_run_id: Some(expected.parent),
                     last_turn_id,
                     posture,
-                    hook_admission: HookAdmission::capture(&service, &connection, &expected.payer)?,
+                    hook_admission: HookAdmission::capture(&service, &connection, &payer)?,
                     thread_id: expected.subagent_id.as_str().to_owned(),
                     root_thread_id,
-                    provider_account_id: expected.payer,
+                    provider_account_id: payer,
                     connection,
                 };
                 target

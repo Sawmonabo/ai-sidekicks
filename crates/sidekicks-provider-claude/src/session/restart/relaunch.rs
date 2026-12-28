@@ -10,6 +10,7 @@ use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::agent_run::AgentPayerChanged;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::error_causes::{
@@ -50,7 +51,71 @@ pub(super) enum ClaudeRelaunch {
     },
 }
 
+impl ClaudeRelaunchMark {
+    // Drain the old process before transferring an unanswered first request.
+    fn continue_watch(
+        &self,
+        stream: Option<&ClaudeSessionStream>,
+        binding: &RuntimeBindingId,
+        recorded: bool,
+    ) {
+        self.carry_watch(|| {
+            let watch = stream?.take_first_request_watch()?;
+            Some(watch.on_relaunch(binding, recorded))
+        });
+    }
+}
+
 impl ClaudeSessionRestarts {
+    /// Reserve an agent's existing conversation across reuse or replacement and the
+    /// queue's binding write. A hand-back ahead of us may have changed its payer.
+    pub(crate) async fn hold_agent_opening(
+        &self,
+        params: &ResumeSessionParams,
+    ) -> Result<ClaudeRelaunchMark, DriverError> {
+        let id = params.session_id;
+        // Independent processes do not enter the lead's crash restart window.
+        let mark = self
+            .after_settlement(id, |table, standing| {
+                let stream = match standing {
+                    ClaudeSessionStanding::Live(live) => self.live_stream(&live),
+                    _ => None,
+                };
+                self.mark_relaunching_in(
+                    table,
+                    id,
+                    stream.as_ref().map(Arc::downgrade).unwrap_or_default(),
+                )
+            })
+            .await;
+        let current = self
+            .engine
+            .read_session_leg(id, crate::DESCRIPTOR.provider_id(), Some(params.agent_id))
+            .await
+            .map_err(DriverError::Internal)?;
+        if current.is_some_and(|leg| {
+            leg.resume_handle.as_deref() == Some(params.resume_handle.as_str())
+                && leg.spawn_config.provider_account_id != params.provider_account_id
+        }) {
+            return Err(AgentPayerChanged.into());
+        }
+        Ok(mark)
+    }
+
+    /// An independent agent can change its schema before sending any input on the
+    /// new payer. Keep the original refusal owner across that process change.
+    pub(crate) async fn retire_for_agent(
+        &self,
+        close: ClaudeSlotClose,
+        mark: &ClaudeRelaunchMark,
+        binding: &RuntimeBindingId,
+    ) {
+        let live = Arc::clone(close.session());
+        let stream = self.live_stream(&live);
+        self.retire_keeping_conversation(close, &live).await;
+        mark.continue_watch(stream.as_deref(), binding, false);
+    }
+
     /// Check the still-live launch before handing over the next input or moving
     /// it to a different build. A replacement must establish its own authority.
     pub(crate) async fn check_live_writer(
@@ -185,7 +250,7 @@ impl ClaudeSessionRestarts {
         &self,
         live: &Arc<LiveClaudeSession>,
         reason: ClaudeRelaunch,
-    ) -> Result<Option<(ClaudeRelaunchMark<'_>, ClaudeResumeAnswer)>, DriverError> {
+    ) -> Result<Option<(ClaudeRelaunchMark, ClaudeResumeAnswer)>, DriverError> {
         self.check_live_writer(live).await?;
         let is_recorded = matches!(reason, ClaudeRelaunch::Build(_));
         // Installation can make the slot live before the stream and binding are registered.
@@ -235,10 +300,7 @@ impl ClaudeSessionRestarts {
             if let ClaudeRelaunch::Model { model, .. } = reason {
                 params.model = model;
             }
-            relaunching.carry_watch(|| {
-                let watch = stream.as_ref()?.take_first_request_watch()?;
-                Some(watch.on_relaunch(&params.binding_id, is_recorded))
-            });
+            relaunching.continue_watch(stream.as_deref(), &params.binding_id, is_recorded);
         }
         let answer = self
             .resume(relaunch, is_recorded, ClaudeResumedConversation::Kept)
@@ -272,7 +334,7 @@ impl ClaudeSessionRestarts {
         table: &mut ClaudeRestartTable,
         live: &Arc<LiveClaudeSession>,
         stream: Weak<ClaudeSessionStream>,
-    ) -> Option<(ClaudeRelaunchMark<'_>, ClaudeSlotClose)> {
+    ) -> Option<(ClaudeRelaunchMark, ClaudeSlotClose)> {
         let close = self.begin_own_close_in(table, live)?;
         Some((
             self.mark_relaunching_in(table, live.session_id, stream),

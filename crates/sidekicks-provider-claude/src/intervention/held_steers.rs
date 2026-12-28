@@ -5,7 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::queue::{QueueItemId, QueuedSkillPick};
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::ports::MessageDispatch;
@@ -27,6 +27,8 @@ pub(crate) struct ClaudeSteer {
     pub(crate) grant: Option<sidekicks_provider::driver::callback_tool::BridgeGrant>,
     /// The words.
     pub(crate) content: String,
+    /// Original selections for a final check against the writing process.
+    pub(crate) skills: Vec<QueuedSkillPick>,
     /// The blocks of its files, in staging order.
     pub(crate) attachment_blocks: Vec<ClaudeUserContentBlock>,
     /// Where Claude Code reads it among what it holds.

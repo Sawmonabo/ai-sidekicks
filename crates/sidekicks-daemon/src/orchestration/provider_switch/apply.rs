@@ -33,7 +33,7 @@ use sidekicks_queue::provider_session::errors::ProviderSessionError;
 use sidekicks_session::agents::projection::{AgentRow, StoredPendingSwitch, clear_pending_switch};
 use sidekicks_session::console_state::read_session_mode;
 use sidekicks_session::run::agent::{SessionLead, replace_provider_model};
-use sidekicks_session::run::stored_leg::{read_agent_leg, runtime_payer_guard};
+use sidekicks_session::run::stored_leg::{read_agent_leg, returning_payer, runtime_payer_guard};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
@@ -69,6 +69,7 @@ pub(crate) enum SwitchSettlement {
 pub(super) struct SwitchLanding {
     conversation: Option<sidekicks_contracts::agent::definition::binding::ProviderToken>,
     leg: Option<RuntimeBindingId>,
+    stored_payer: Option<ProviderAccountId>,
     payer: ProviderAccountId,
 }
 
@@ -130,6 +131,9 @@ impl ProviderSwitches {
                 .as_ref()
                 .and_then(|binding| binding.resume_handle.as_deref())
                 .map(conversation_key),
+            stored_payer: leg
+                .as_ref()
+                .map(|leg| leg.spawn_config.provider_account_id.clone()),
             leg: leg.map(|binding| binding.id),
             payer,
         })
@@ -203,7 +207,8 @@ impl ProviderSwitches {
     }
 
     /// Hold the payer through the write. On a first opening the pin or the current
-    /// account must still apply. A retained conversation supplies its own account.
+    /// account must still apply. A returning conversation keeps its original history
+    /// while the new payer is checked separately.
     pub(super) fn landing_guards(
         &self,
         row: &AgentRow,
@@ -219,9 +224,9 @@ impl ProviderSwitches {
             },
             bound,
             true,
-            landing.leg.as_ref().map(|leg| (leg, &landing.payer)),
+            landing.leg.as_ref().zip(landing.stored_payer.as_ref()),
         )];
-        if landing.leg.is_none() {
+        if landing.stored_payer.as_ref() != Some(&landing.payer) {
             guards.push(if to.provider_account_id.is_some() {
                 registered_account_guard(&landing.payer, &to.provider_name)
             } else {
@@ -326,6 +331,7 @@ impl ProviderSwitches {
         let SwitchLanding {
             leg,
             payer: landed_provider_account_id,
+            stored_payer: _,
             conversation,
         } = landing;
         let changes_provider = row.binding.provider_name != to.provider_name;
@@ -425,8 +431,8 @@ impl ProviderSwitches {
         })
     }
 
-    /// Chooses the destination's own leg before its pin or current account. Only a missing
-    /// current account is a driver refusal here.
+    /// A retained conversation on another provider can have missed a default change.
+    /// Keep a live conversation on the payer the driver actually accepted.
     pub(super) async fn landing(
         &self,
         row: &AgentRow,
@@ -441,6 +447,18 @@ impl ProviderSwitches {
         )
         .await?;
         let account = match (&leg, &to.provider_account_id) {
+            (Some(leg), None)
+                if row.ancestry.is_empty() && row.binding.provider_name != to.provider_name =>
+            {
+                returning_payer(
+                    &self.pool,
+                    &*self.read_damaged_from_sequence,
+                    row.session_id,
+                    row.agent_id,
+                    leg,
+                )
+                .await?
+            }
             (Some(leg), _) => leg.spawn_config.provider_account_id.clone(),
             (None, Some(pinned)) => pinned.clone(),
             (None, None) => self

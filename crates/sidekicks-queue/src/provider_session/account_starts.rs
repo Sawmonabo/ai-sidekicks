@@ -10,6 +10,7 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::account::sign_in::InFlightGuard;
+use sidekicks_provider::driver::contract::account::MoveTarget;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_std::keyed_lock::KeyHold;
@@ -22,6 +23,13 @@ use super::errors::ProviderSessionError;
 pub trait SessionAccountStarts: Send + Sync {
     /// The switch takes the exclusive hold from its read of the leads through driver acceptance.
     fn provider_locks(&self) -> &KeyedReadWriteLock<ProviderId>;
+
+    /// Observe a named handoff through the driver's landing or its replacement.
+    fn pending_move(
+        &self,
+        target: MoveTarget,
+        provider: &ProviderId,
+    ) -> Option<tokio::sync::watch::Receiver<()>>;
 
     /// Waits until no sign-in or home reset holds `provider_account_id`, a switch's hold on it
     /// shared, and answers a hold that keeps them off the account until it is dropped; `None`
@@ -51,6 +59,33 @@ impl StartAccountHold<'_> {
 }
 
 impl ProviderSessions {
+    /// An unsent opening may wait for its own handoff. Release every lock first,
+    /// then read the effective binding again. Never wait when servicing a live turn.
+    pub fn pending_move(
+        &self,
+        target: MoveTarget,
+        provider: &ProviderId,
+    ) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.account_starts.port()?.pending_move(target, provider)
+    }
+
+    /// Wait only for this conversation, with no queue or provider locks held.
+    pub(crate) async fn wait_for_landing(
+        &self,
+        target: MoveTarget,
+        provider: &ProviderId,
+    ) -> Result<(), ProviderSessionError> {
+        while let Some(mut pending) = self.pending_move(target, provider) {
+            tokio::select! {
+                _ = pending.changed() => {}
+                () = self.deps.stop.cancelled() => {
+                    return Err(ProviderSessionError::daemon_stopping(target.session_id));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Waits for the session to finish moving or closing, unless shutdown cancels the start.
     pub(super) async fn hold_start(
         &self,
@@ -113,6 +148,19 @@ impl ProviderSessions {
         let credentials = self
             .hold_start_credentials(session_id, account.clone())
             .await?;
+        self.hold_start_provider(session_id, provider, account, credentials)
+            .await
+    }
+
+    /// Finish a start that already holds the credentials it used to check its catalog.
+    /// The caller rechecks the selection after obtaining the provider lock.
+    pub(crate) async fn hold_start_provider(
+        &self,
+        session_id: SessionId,
+        provider: ProviderId,
+        account: ProviderAccountId,
+        credentials: Option<Arc<InFlightGuard>>,
+    ) -> Result<StartAccountHold<'_>, ProviderSessionError> {
         let guards = if let (Some(guard), Some(starts)) = (credentials, self.account_starts.port())
         {
             let read = tokio::select! {

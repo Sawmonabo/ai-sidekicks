@@ -128,13 +128,13 @@ pub(crate) struct ClaudeSessionRestarts {
     /// The daemon's ports, the queue's listeners among them.
     pub(crate) ports: Arc<DriverPorts>,
     waiting_changes: Arc<ClaudeWaitingChanges>,
-    table: Mutex<ClaudeRestartTable>,
+    table: Arc<Mutex<ClaudeRestartTable>>,
 }
 
 /// A relaunch marked as its session's stage; dropping it takes the mark out and settles whoever
 /// waits for the relaunch.
-pub(crate) struct ClaudeRelaunchMark<'restarts> {
-    restarts: &'restarts ClaudeSessionRestarts,
+pub(crate) struct ClaudeRelaunchMark {
+    table: Arc<Mutex<ClaudeRestartTable>>,
     session_id: SessionId,
     settled: ClaudeSlotSettled,
 }
@@ -172,7 +172,7 @@ impl ClaudeSessionRestarts {
                 establishment,
                 ports,
                 waiting_changes,
-                table: Mutex::new(ClaudeRestartTable::default()),
+                table: Arc::default(),
             }
         })
     }
@@ -757,10 +757,10 @@ impl Drop for ClaudeHeldStageLeft {
     }
 }
 
-impl Drop for ClaudeRelaunchMark<'_> {
+impl Drop for ClaudeRelaunchMark {
     fn drop(&mut self) {
         {
-            let mut table = lock(&self.restarts.table);
+            let mut table = lock(&self.table);
             let is_own = matches!(
                 table.restarting.get(&self.session_id),
                 Some(ClaudeRestartStage::Relaunching { settled, .. })
@@ -792,7 +792,7 @@ impl ClaudeSessionRestarts {
     }
 
     /// Marks the session relaunching until the mark drops.
-    pub(crate) fn mark_relaunching(&self, session_id: SessionId) -> ClaudeRelaunchMark<'_> {
+    pub(crate) fn mark_relaunching(&self, session_id: SessionId) -> ClaudeRelaunchMark {
         self.mark_relaunching_in(&mut lock(&self.table), session_id, Weak::new())
     }
 
@@ -802,7 +802,7 @@ impl ClaudeSessionRestarts {
         table: &mut ClaudeRestartTable,
         session_id: SessionId,
         stream: Weak<ClaudeSessionStream>,
-    ) -> ClaudeRelaunchMark<'_> {
+    ) -> ClaudeRelaunchMark {
         let settled: ClaudeSlotSettled = Arc::new(SetOnce::new());
         table.restarting.insert(
             session_id,
@@ -813,7 +813,7 @@ impl ClaudeSessionRestarts {
             },
         );
         ClaudeRelaunchMark {
-            restarts: self,
+            table: Arc::clone(&self.table),
             session_id,
             settled,
         }

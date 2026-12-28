@@ -24,7 +24,6 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use crate::lifecycle::account_move::CodexBindingMove;
 use crate::server_requests::{CodexInboundServerRequest, CodexServerRequestDecision};
 use crate::service::supervisor::CodexService;
 use crate::session::inbound::{
@@ -242,16 +241,24 @@ impl CodexSessionInboundHandler for SessionQueue {
             "moved to {}",
             account_move.provider_account_id.as_str()
         ));
-        let binding_move = {
-            let mut record_account = lock(&self.record_account);
-            CodexBindingMove::plan(
-                self.session_id,
-                Some((&mut *record_account, Some(&self.record_binding))),
-                account_move,
-            )
-        };
-        // The test's task meters no spend, so the bindings move at once.
-        async move { binding_move.land(&*self.moves, &self.recorder).await }.boxed()
+        async move {
+            let previous = lock(&self.record_account).clone();
+            account_move
+                .land(
+                    previous,
+                    Some(self.record_binding.clone()),
+                    None,
+                    &*self.moves,
+                    &self.recorder,
+                    |account, confirmed| {
+                        if confirmed {
+                            lock(&self.record_account).clone_from(account);
+                        }
+                    },
+                )
+                .await;
+        }
+        .boxed()
     }
 
     fn exported_responses(&mut self, _responses: Vec<CodexExportedResponse>) -> BoxFuture<'_, ()> {

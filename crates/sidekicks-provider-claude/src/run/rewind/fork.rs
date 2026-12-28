@@ -248,7 +248,7 @@ async fn resume_source(
     restarts: &ClaudeSessionRestarts,
     session_id: SessionId,
     relaunch: ResumeSessionParams,
-    relaunching: ClaudeRelaunchMark<'_>,
+    relaunching: ClaudeRelaunchMark,
 ) {
     let Ok(answer) = restarts
         .resume(Some(relaunch), true, ClaudeResumedConversation::Kept)

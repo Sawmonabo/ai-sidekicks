@@ -22,7 +22,9 @@ use sidekicks_session::agents::projection::read_agent_row;
 use sidekicks_session::driver_resolution::{resolve_admitted_account, resolve_session_driver};
 use sidekicks_session::run::agent::read_session_lead;
 use sidekicks_session::run::read::{read_run_provider, read_session_live_runs};
-use sidekicks_session::run::stored_leg::{read_lead_binding, read_lead_binding_on};
+use sidekicks_session::run::stored_leg::{
+    read_lead_binding, read_lead_binding_on, returning_payer,
+};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::log_service::SessionAppendRefusal;
 use sidekicks_store::events::session::ownership::writable;
@@ -70,14 +72,15 @@ struct WorkRoute {
     agent: AgentId,
     provider: ProviderId,
     committed: bool,
+    pending_provider: bool,
     pin: Option<ProviderAccountId>,
     leg: Option<RuntimeBinding>,
 }
 
 impl QueueAdmission {
     /// Read the same run route as the send. Only an unstarted lead takes a
-    /// pending move. Its destination's conversation takes precedence over the
-    /// pin and current account, just as it does when settling the move.
+    /// pending move. Once the run has opened, its actual conversation wins
+    /// even while its hand-over is waiting to commit.
     async fn work_route(&self, session_id: SessionId) -> Result<WorkRoute, QueueError> {
         let bound = session_read_bound(&*self.deps.read_damaged_from_sequence, &session_id, None);
         self.deps
@@ -104,6 +107,7 @@ impl QueueAdmission {
                 };
                 let mut binding = lead.binding.clone();
                 let mut leg = None;
+                let mut pending_provider = false;
                 if let Some(actual) = actual {
                     binding.provider_name = actual.provider;
                     // A live lead already names its newest binding. Only a
@@ -118,6 +122,7 @@ impl QueueAdmission {
                         .and_then(|row| row.pending_switch)
                 {
                     binding = target_binding(&binding, &pending.switch.pending_axes, None);
+                    pending_provider = binding.provider_name != lead.binding.provider_name;
                 }
                 let committed = lead.binding.provider_name == binding.provider_name;
                 let provider = binding.provider_name;
@@ -131,6 +136,7 @@ impl QueueAdmission {
                     provider,
                     pin: binding.provider_account_id,
                     committed,
+                    pending_provider,
                     leg,
                 })
             })
@@ -172,10 +178,27 @@ impl QueueAdmission {
         session_id: SessionId,
     ) -> Result<ProviderAccountId, QueueError> {
         let route = self.work_route(session_id).await?;
-        self.route_payer(&route).await
+        self.route_payer(session_id, &route).await
     }
 
-    async fn route_payer(&self, route: &WorkRoute) -> Result<ProviderAccountId, QueueError> {
+    async fn route_payer(
+        &self,
+        session_id: SessionId,
+        route: &WorkRoute,
+    ) -> Result<ProviderAccountId, QueueError> {
+        if route.pending_provider
+            && route.pin.is_none()
+            && let Some(leg) = &route.leg
+        {
+            return Ok(returning_payer(
+                &self.deps.pool,
+                &*self.deps.read_damaged_from_sequence,
+                session_id,
+                route.agent,
+                leg,
+            )
+            .await?);
+        }
         let bound = route
             .leg
             .as_ref()
@@ -210,7 +233,7 @@ impl QueueAdmission {
                 .require_leg_writer(session_id, target, WriterRead::Current)
                 .await?;
         }
-        let provider_account_id = self.route_payer(&route).await?;
+        let provider_account_id = self.route_payer(session_id, &route).await?;
         let account_pin = SessionAccountPin::for_binding(route.pin.as_ref());
         let conversation = route
             .leg

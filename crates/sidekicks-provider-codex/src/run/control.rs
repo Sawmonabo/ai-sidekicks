@@ -35,8 +35,8 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio_util::task::TaskTracker;
 
 use crate::DESCRIPTOR;
-use crate::app_server_protocol::{TURN_COMPLETED_METHOD, UserInput};
-use crate::attachments::{compose_codex_message_input, resolve_codex_turn_message};
+use crate::app_server_protocol::TURN_COMPLETED_METHOD;
+use crate::attachments::resolve_codex_turn_message;
 use crate::delivery::frames::CodexFrameEffects;
 use crate::hooks::pause::{CodexHookPause, CodexRunPauses};
 use crate::hooks::server::CodexHookEvent;
@@ -46,6 +46,7 @@ use crate::run::faster_model_retry::CodexFasterModelRetries;
 use crate::run::routes::CodexRunRoutes;
 use crate::run::start::record::CodexTurnRequest;
 use crate::run::start::{CODEX_TURN_START_TIMEOUT, CodexInput, CodexRunStart};
+use crate::run::steer::CodexSteerInput;
 use crate::run::steer::steer_codex_run;
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::run::turn_interrupt::interrupt_codex_turn;
@@ -524,7 +525,7 @@ impl CodexRunControl {
         &self,
         session_id: SessionId,
         message: WaitingMessage,
-    ) -> BoxFuture<'static, Result<CodexInput<Vec<UserInput>>, DriverError>> {
+    ) -> BoxFuture<'static, Result<CodexInput<CodexSteerInput>, DriverError>> {
         let attachments = Arc::clone(&self.dependencies.attachments);
         let start = Arc::clone(&self.dependencies.run_start);
         async move {
@@ -543,7 +544,7 @@ impl CodexRunControl {
             })?;
             let grants = start.reserve_input(session_id, vec![id]).await?;
             Ok(CodexInput {
-                payload: compose_codex_message_input(&[message]),
+                payload: CodexSteerInput::Message(message),
                 grants,
             })
         }

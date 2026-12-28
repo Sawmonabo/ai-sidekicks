@@ -14,12 +14,12 @@ use crate::run::control::CodexRunControl;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
+use sidekicks_contracts::run::queue::{MessageText, QueueItemId, QueuedSkillPick};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
 use sidekicks_provider::driver::run_control::{
-    ApplyInterventionParams, ApplyInterventionResponse, InterventionResultStatus, PickedSkill,
+    ApplyInterventionParams, ApplyInterventionResponse, InterventionResultStatus,
     SteerTurnEndedError, WaitingMessage,
 };
 
@@ -44,7 +44,7 @@ pub(crate) struct CodexSteerRunRequest {
     /// The message's words; blank on a message of files alone.
     pub(crate) content: MessageText,
     /// The skills picked for the message, in the order picked.
-    pub(crate) skills: Vec<PickedSkill>,
+    pub(crate) skills: Vec<QueuedSkillPick>,
     /// The message's staged files, in staging order.
     pub(crate) attachments: Vec<ArtifactId>,
     /// An additional restriction on the live turn.

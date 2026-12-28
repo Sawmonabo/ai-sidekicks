@@ -244,7 +244,8 @@ impl CodexServiceRouting {
         self.sessions.is_empty() && self.agents.is_empty()
     }
 
-    fn sender(
+    /// Resolve a helper or root to its owning conversation's queue.
+    pub(super) fn sender(
         &self,
         session_id: &SessionId,
         thread_id: Option<&str>,
