@@ -64,7 +64,7 @@ export function HostedRequest({
         {request.isDraft && <Chip label="draft" />}
         {mergeable && (
           <Status
-            label={mergeable === "mergeable" ? "can merge" : "conflicts"}
+            label={MERGEABILITY_PRESENTATION[mergeable].label}
             status={MERGEABILITY_PRESENTATION[mergeable]}
           />
         )}

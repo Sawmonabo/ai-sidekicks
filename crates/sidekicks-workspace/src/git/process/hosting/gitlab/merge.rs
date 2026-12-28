@@ -140,6 +140,38 @@ impl Policy {
             _ => None,
         };
         let mut options = MergeOptions::default();
+        let status = request.status.detailed_merge_status.as_deref();
+        if request.status.has_conflicts == Some(true) || status == Some("conflict") {
+            options.blockers.push(MergeBlocker::Conflicts);
+        }
+        if request.status.draft || status == Some("draft_status") {
+            options.blockers.push(MergeBlocker::Draft);
+        }
+        if !self.user_permissions.can_merge {
+            options.blockers.push(MergeBlocker::Access);
+        }
+        if method.is_none() {
+            options.blockers.push(MergeBlocker::MergeMethod);
+        }
+        // A pending requirement can delay a merge without preventing auto-merge.
+        let can_start = options.blockers.is_empty();
+        match status {
+            Some("mergeable" | "draft_status" | "conflict") => {}
+            Some("not_approved") => options.blockers.push(MergeBlocker::Approval),
+            Some("requested_changes") => options.blockers.push(MergeBlocker::RequestedChanges),
+            Some("ci_still_running") => options.blockers.push(MergeBlocker::PipelineRunning),
+            Some("ci_must_pass" | "security_policy_pipeline_check") => {
+                options.blockers.push(MergeBlocker::PipelineRequired);
+            }
+            Some("discussions_not_resolved") => options.blockers.push(MergeBlocker::Discussions),
+            Some("status_checks_must_pass") => options.blockers.push(MergeBlocker::Checks),
+            Some("need_rebase") => options.blockers.push(MergeBlocker::Rebase),
+            Some("merge_request_blocked") => options.blockers.push(MergeBlocker::Dependency),
+            Some("checking" | "unchecked" | "preparing" | "approvals_syncing") => {
+                options.blockers.push(MergeBlocker::Evaluating);
+            }
+            _ => options.blockers.push(MergeBlocker::Requirements),
+        }
         if self.auto_merge_enabled {
             let developer = project.permissions.as_ref().is_some_and(|permissions| {
                 [&permissions.project_access, &permissions.group_access]
@@ -157,20 +189,7 @@ impl Policy {
                 viewer.id == request.author.id || self.user_permissions.can_merge || developer;
             return options;
         }
-        let status = request.status.detailed_merge_status.as_deref();
-        let blocked = if request.status.has_conflicts == Some(true) || status == Some("conflict") {
-            Some(MergeBlocker::Conflicts)
-        } else if request.status.draft {
-            Some(MergeBlocker::Draft)
-        } else if !self.user_permissions.can_merge {
-            Some(MergeBlocker::Access)
-        } else if method.is_none() {
-            Some(MergeBlocker::MergeMethod)
-        } else {
-            None
-        };
-        if let Some(reason) = blocked {
-            options.blockers.push(reason);
+        if !can_start {
             return options;
         }
         let mut methods = Vec::new();
@@ -187,26 +206,8 @@ impl Policy {
         {
             options.auto_methods.clone_from(&methods);
         }
-        if status == Some("mergeable") {
+        if options.blockers.is_empty() {
             options.methods = methods;
-        } else {
-            let reason = match status {
-                Some("not_approved") => MergeBlocker::Approval,
-                Some("requested_changes") => MergeBlocker::RequestedChanges,
-                Some("ci_still_running") => MergeBlocker::PipelineRunning,
-                Some("ci_must_pass" | "security_policy_pipeline_check") => {
-                    MergeBlocker::PipelineRequired
-                }
-                Some("discussions_not_resolved") => MergeBlocker::Discussions,
-                Some("status_checks_must_pass") => MergeBlocker::Checks,
-                Some("need_rebase") => MergeBlocker::Rebase,
-                Some("merge_request_blocked") => MergeBlocker::Dependency,
-                Some("checking" | "unchecked" | "preparing" | "approvals_syncing") => {
-                    MergeBlocker::Evaluating
-                }
-                _ => MergeBlocker::Requirements,
-            };
-            options.blockers.push(reason);
         }
         options
     }

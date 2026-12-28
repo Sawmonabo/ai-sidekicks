@@ -40,16 +40,18 @@ export function requestStatePresentation(
 }
 
 /**
- * Total over `ChangeRequestMergeability` by construction; an unsettled answer is absent.
+ * Conflict status only. The host supplies permitted actions separately.
  */
 export const MERGEABILITY_PRESENTATION: Readonly<
-  Record<ChangeRequestMergeability, StatusPresentation>
+  Record<ChangeRequestMergeability, StatusPresentation & { readonly label: string }>
 > = {
   mergeable: {
+    label: "No conflicts",
     tone: "neutral",
     meaning: "The host reports no conflict against the base branch",
   },
   conflicting: {
+    label: "conflicts",
     tone: "attention",
     meaning: "The host reports a conflict against the base branch",
   },

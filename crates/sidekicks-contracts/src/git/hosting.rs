@@ -61,12 +61,11 @@ pub enum ChangeRequestState {
     Closed,
 }
 
-/// Whether the host can merge a change request. While the host is still working it out the member
-/// is absent: an unsettled answer is never a conflict and never an error.
+/// The host's conflict assessment against the base branch. Only `MergeOptions` grants actions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum ChangeRequestMergeability {
-    /// It can be merged.
+    /// The branches have no conflicts.
     Mergeable,
     /// It conflicts with its base.
     Conflicting,
@@ -262,7 +261,7 @@ macro_rules! change_request {
             pub state: ChangeRequestState,
             /// Whether it is a draft.
             pub is_draft: bool,
-            /// Whether the host can merge it; absent while the host works it out.
+            /// Conflict status, absent while the host works it out.
             #[serde(
                 default,
                 skip_serializing_if = "Option::is_none",

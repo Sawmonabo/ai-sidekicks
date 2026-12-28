@@ -85,7 +85,7 @@ impl Permissions {
         if !can_write {
             options.blockers.push(MergeBlocker::Access);
         }
-        if request.is_draft {
+        if request.is_draft || self.merge_state_status == "DRAFT" {
             options.blockers.push(MergeBlocker::Draft);
         }
         if self.is_merge_queue_enabled {
@@ -94,14 +94,8 @@ impl Permissions {
         if request.mergeable == "CONFLICTING" || self.merge_state_status == "DIRTY" {
             options.blockers.push(MergeBlocker::Conflicts);
         }
-        if request.is_draft
-            || self.is_merge_queue_enabled
-            || !can_write
-            || options.auto_merge
-            || request.mergeable == "CONFLICTING"
-        {
-            return options;
-        }
+        // GitHub can offer auto-merge while reviews and branch requirements are pending.
+        let can_start = !options.auto_merge && options.blockers.is_empty();
         match request.review_decision.as_deref() {
             Some("CHANGES_REQUESTED") => options.blockers.push(MergeBlocker::RequestedChanges),
             Some("REVIEW_REQUIRED") => options.blockers.push(MergeBlocker::Approval),
@@ -110,8 +104,13 @@ impl Permissions {
         match self.merge_state_status.as_str() {
             "BEHIND" => options.blockers.push(MergeBlocker::Behind),
             "BLOCKED" => options.blockers.push(MergeBlocker::BranchRules),
-            "CLEAN" | "HAS_HOOKS" | "UNSTABLE" if request.mergeable == "MERGEABLE" => {}
+            "DIRTY" | "DRAFT" => {}
+            "CLEAN" | "HAS_HOOKS" | "UNSTABLE"
+                if matches!(request.mergeable.as_str(), "MERGEABLE" | "CONFLICTING") => {}
             _ => options.blockers.push(MergeBlocker::Evaluating),
+        }
+        if !can_start {
+            return options;
         }
         let linear = self
             .base_ref
