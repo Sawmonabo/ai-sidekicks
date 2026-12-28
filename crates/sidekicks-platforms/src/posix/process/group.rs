@@ -90,10 +90,6 @@ pub(crate) fn signal_group(id: u32, signal: Signal) -> io::Result<bool> {
 
 /// Signals a group while its owner holds the leader unreaped. A reaped leader has no id,
 /// and a group already gone is no failure. Fails as [`signal_group`] does.
-#[expect(
-    clippy::unused_async,
-    reason = "defer the signal until polled and finish it before cancellation can release the leader"
-)]
 pub(crate) async fn signal_unreaped_group(id: Option<u32>, signal: Signal) -> io::Result<()> {
     let Some(id) = id else {
         return Ok(());

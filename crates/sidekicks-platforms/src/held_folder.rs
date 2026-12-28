@@ -103,7 +103,7 @@ impl HeldFolder {
     pub fn open_stored(root: &Path, path: &Path) -> io::Result<Self> {
         let relative = path
             .strip_prefix(root)
-            .map_err(|_| ErrorKind::InvalidInput)?;
+            .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
         crate::regular_file_open::check_stays_beneath(relative)?;
         #[cfg(unix)]
         let folder = crate::posix::file_system::open_stored_folder(root, relative)?;
@@ -132,7 +132,7 @@ impl HeldFolder {
                     selected.require_named_entry(&root.join(parent))?;
                     return Ok(mode);
                 }
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) if error.kind() == ErrorKind::NotADirectory => return Ok(None),
                 Err(error) => return Err(error),
                 Ok(None) => return Ok(None),
@@ -461,20 +461,23 @@ impl HeldFolder {
     /// Apply a copied directory's permissions by handle. Refuse a displaced
     /// name or a mode that would prevent the owner from reopening the copy.
     pub fn set_permissions(&self, path: &Path, permissions: Permissions) -> io::Result<()> {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
+
         self.require_named_entry(path)?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-
+        let expected = {
             // Group or other access to the original does not transfer to
             // the new owner. Verification and cleanup need read and search.
-            if permissions.mode() & 0o500 != 0o500 {
+            let mode = permissions.mode();
+            if mode & 0o500 != 0o500 {
                 return Err(ErrorKind::PermissionDenied.into());
             }
-            self.folder.set_permissions(permissions.clone())?;
-        }
+            self.folder.set_permissions(permissions)?;
+            mode
+        };
         #[cfg(target_os = "windows")]
-        {
+        let expected = {
             use windows_sys::Win32::Storage::FileSystem::{
                 FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
             };
@@ -487,13 +490,15 @@ impl HeldFolder {
                 return Err(ErrorKind::InvalidData.into());
             }
             self.require_named_entry(path)?;
-            folder.set_permissions(permissions.clone())?;
-        }
+            let readonly = permissions.readonly();
+            folder.set_permissions(permissions)?;
+            readonly
+        };
         let applied = self.folder.metadata()?.permissions();
         #[cfg(unix)]
-        let matches = applied == permissions;
+        let matches = applied.mode() == expected;
         #[cfg(windows)]
-        let matches = applied.readonly() == permissions.readonly();
+        let matches = applied.readonly() == expected;
         if !matches {
             return Err(ErrorKind::PermissionDenied.into());
         }

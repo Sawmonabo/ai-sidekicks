@@ -57,10 +57,10 @@ impl ManualStopSource {
             .into_iter()
             .find(|source| *source as u8 == tag)
             .ok_or(io::ErrorKind::InvalidData)?;
-        Ok((
-            source,
-            nonce.try_into().map_err(|_| io::ErrorKind::InvalidData)?,
-        ))
+        let nonce = nonce
+            .try_into()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Ok((source, nonce))
     }
 }
 
@@ -328,7 +328,7 @@ impl DaemonRunFolder {
     pub(crate) fn remove_file(&self, parent: &HeldFolder, path: &Path) -> io::Result<()> {
         let name = path
             .strip_prefix(&self.folder_path)
-            .map_err(|_| io::ErrorKind::InvalidInput)?;
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let Some((file, facts)) = parent.open_isolated_file(&self.folder_path, name)? else {
             return Ok(());
         };

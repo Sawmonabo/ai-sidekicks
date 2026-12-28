@@ -83,7 +83,7 @@ pub fn recreate_link(
 fn link_name<'a>(root: &Path, path: &'a Path) -> io::Result<&'a Path> {
     let relative = path
         .strip_prefix(root)
-        .map_err(|_| io::ErrorKind::InvalidInput)?;
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     check_stays_beneath(relative)?;
     check_child_name(relative.file_name().ok_or(io::ErrorKind::InvalidInput)?)?;
     Ok(relative)

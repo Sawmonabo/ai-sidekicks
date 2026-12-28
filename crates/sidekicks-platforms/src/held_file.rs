@@ -564,7 +564,7 @@ impl HeldFolder {
         self.require_named_entry(folder)?;
         let remove = || {
             let entry = crate::entry_identity(&folder.join(name))?;
-            let _target = match selected {
+            let target = match selected {
                 AtomicLeftover::File(target) if !entry.is_folder => target,
                 #[cfg(unix)]
                 AtomicLeftover::Retirement if entry.is_folder => {
@@ -596,9 +596,13 @@ impl HeldFolder {
                     && crate::file_facts_of(&file)? == facts)
             };
             #[cfg(unix)]
-            let removed = self.retire_atomic_file_while(folder, name, &file, _target, approved)?;
+            let removed = self.retire_atomic_file_while(folder, name, &file, target, approved)?;
             #[cfg(target_os = "windows")]
-            let removed = self.remove_regular_file_while(folder, name, &file, approved)?;
+            let removed = {
+                // Windows removes by handle without naming a retirement directory.
+                let _ = target;
+                self.remove_regular_file_while(folder, name, &file, approved)?
+            };
             Ok(if removed {
                 LeftoverRemoval::Removed
             } else {

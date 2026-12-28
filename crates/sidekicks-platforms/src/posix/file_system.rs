@@ -229,7 +229,7 @@ fn open_parent<'path>(
     let name = relative.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let mut folder = open_directory(root)?;
     let flags = OFlag::O_DIRECTORY | OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
-    for part in relative.parent().expect("a file has a parent").iter() {
+    for part in relative.parent().expect("a file has a parent") {
         let descriptor = match openat(&folder, part, flags, Mode::empty()) {
             Err(Errno::ENOENT) if create => {
                 match mkdirat(&folder, part, Mode::from_bits_truncate(0o777)) {

@@ -79,7 +79,7 @@ impl HiddenInput {
             loop {
                 match tcsetattr(&self.tty, SetArg::TCSANOW, saved) {
                     Ok(()) => break,
-                    Err(Errno::EINTR) => continue,
+                    Err(Errno::EINTR) => {}
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -133,10 +133,7 @@ impl Read for Input {
                     if matches!(
                         error.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue;
-                }
+                    ) => {}
                 Ok(0) => return Err(io::ErrorKind::BrokenPipe.into()),
                 Ok(count) if buffer[..count].contains(&3) => {
                     return Err(io::ErrorKind::Interrupted.into());

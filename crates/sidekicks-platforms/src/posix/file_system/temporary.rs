@@ -17,6 +17,7 @@ use crate::regular_write::STAGE_CONTENTS;
 use crate::{DirectoryIdentity, HeldFolder, HeldTemporary, RegularFileChange};
 
 impl HeldTemporary {
+    /// Apply the copy mode by handle. Refuse a change of owner or group on replacement.
     pub(crate) fn set_copy_permissions(
         &self,
         bits: u32,
@@ -40,6 +41,7 @@ fn check_owner(file: &File, user: u32, group: u32) -> io::Result<()> {
 }
 
 impl HeldFolder {
+    /// Require write and search access and verify that a replacement can keep its owner and group.
     pub(crate) fn require_copy_access(
         &self,
         folder: &Path,
@@ -155,6 +157,7 @@ impl HeldFolder {
         )
     }
 
+    /// Reopen and lock a recorded claim. Refuse an ambiguous, displaced, exposed or busy stage.
     pub(crate) fn claim_stage(
         &self,
         folder: &Path,

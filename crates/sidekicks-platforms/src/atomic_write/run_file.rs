@@ -72,7 +72,7 @@ impl RunFile {
         self.replace_while(run, contents, || Ok(true))
     }
 
-    /// As in [Self::replace], but skip a superseded record before the final rename.
+    /// As in [`Self::replace`], but skip a superseded record before the final rename.
     pub fn replace_while(
         self,
         run: &DaemonRunFolder,
@@ -82,7 +82,7 @@ impl RunFile {
         self.write_while(run, |file| file.write_all(contents), current)
     }
 
-    /// Stream a private record through the same staging and final identity checks as [Self::replace_while].
+    /// Stream a private record with the staging and identity checks of [`Self::replace_while`].
     pub fn write_while(
         self,
         run: &DaemonRunFolder,

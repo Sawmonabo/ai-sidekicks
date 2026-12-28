@@ -581,7 +581,7 @@ pub(crate) fn remove_atomic_retirement(
     if !is_empty(&stage)? {
         let payload = select_payload(&parent.folder, &stage, name, selection)?
             .ok_or(io::ErrorKind::InvalidData)?;
-        let removed = remove_payload(parent, root, name, stage, payload, selection, &|_, _| {
+        let removed = remove_payload(parent, root, name, &stage, &payload, selection, &|_, _| {
             exclusive.map_or(Ok(true), |check| check())
         })?;
         return Ok(if removed {
@@ -634,15 +634,15 @@ pub(crate) fn remove_idle_stage(
     let Some(payload) = select_payload(&parent.folder, &stage, name, selection)? else {
         return Ok(false);
     };
-    remove_payload(parent, root, name, stage, payload, selection, check)
+    remove_payload(parent, root, name, &stage, &payload, selection, check)
 }
 
 fn remove_payload(
     parent: &HeldFolder,
     root: &Path,
     name: &Path,
-    stage: File,
-    payload: Payload,
+    stage: &File,
+    payload: &Payload,
     selection: StageSelection<'_>,
     check: StageCheck<'_>,
 ) -> io::Result<bool> {
@@ -651,7 +651,7 @@ fn remove_payload(
         Err(TryLockError::WouldBlock) => return Ok(false),
         Err(TryLockError::Error(error)) => return Err(error),
     }
-    verify_private_parent(&stage)?;
+    verify_private_parent(stage)?;
     if name.to_str().is_some_and(AtomicLeftover::is_retirement) {
         let file = payload.file.as_ref().ok_or(io::ErrorKind::InvalidData)?;
         match file.try_lock_shared() {
@@ -661,12 +661,12 @@ fn remove_payload(
         }
     }
     if !check(payload.facts.identity, payload.changed_at)?
-        || sole_entry(&stage)?.as_ref() != Some(&payload.name)
+        || sole_entry(stage)?.as_ref() != Some(&payload.name)
     {
         return Ok(false);
     }
     parent.verify_record_target(root, name, None)?;
-    require_entry(&parent.folder, name, &stage)?;
+    require_entry(&parent.folder, name, stage)?;
     if let Some(file) = &payload.file {
         // Mirror copies and retirements keep their mode. A macOS clone can
         // retain its source mode until the first chmod. The private stage
@@ -682,12 +682,12 @@ fn remove_payload(
         if crate::file_facts_of(file)? != payload.facts {
             return Ok(false);
         }
-        unlink_entry(&stage, &payload.name, file, UnlinkatFlags::NoRemoveDir)?;
+        unlink_entry(stage, &payload.name, file, UnlinkatFlags::NoRemoveDir)?;
     } else {
-        payload.verify_empty(&stage, &payload.name, false)?;
-        unlinkat(&stage, &payload.name, UnlinkatFlags::NoRemoveDir)?;
+        payload.verify_empty(stage, &payload.name, false)?;
+        unlinkat(stage, &payload.name, UnlinkatFlags::NoRemoveDir)?;
     }
-    unlink_entry(&parent.folder, name, &stage, UnlinkatFlags::RemoveDir)?;
+    unlink_entry(&parent.folder, name, stage, UnlinkatFlags::RemoveDir)?;
     Ok(true)
 }
 
