@@ -481,7 +481,7 @@ impl McpMutationReceipts {
     }
 
     /// Updates only this committed answer while the caller holds its key. Fails on a lost receipt.
-    pub(super) async fn record_reload_failure(
+    pub(super) async fn update_committed_answer(
         &self,
         intent: &McpIntentReceipt,
         response: &Value,

@@ -59,7 +59,7 @@ use crate::mutation::service::command::{McpCommand, McpCommandSettler};
 use crate::mutation::service::removal_sign_out::McpRemovalSignOut;
 use crate::mutation::settle::{
     McpIntentSettler, McpIntentSettlers, McpLandedCommit, McpPendingSettle, apply_settlement,
-    commit_refusal, observe_settlement, rebuilt_binding, store_unavailable,
+    commit_refusal, observe_settlement, rebuilt_binding, saved_value, store_unavailable,
 };
 use crate::mutation::write_refusal::mcp_refusal_of_write;
 use crate::status::notices::McpNoticeBoard;
@@ -376,6 +376,18 @@ impl McpMutationService {
 }
 
 impl McpMutationParts {
+    // The original receipt already protects the durable change from retries. While the key is
+    // still held, save the live outcome too. A lost update must never invite a second write.
+    async fn record_live_answer(&self, intent: &McpIntentReceipt, response: Value) {
+        let saved = saved_value(&McpSavedAnswer::Served { response });
+        if let Err(error) = self.receipts.update_committed_answer(intent, &saved).await {
+            tracing::error!(
+                error = &error as &(dyn Error + 'static),
+                "could not save the live outcome of a committed server change"
+            );
+        }
+    }
+
     // The fixed facts of `binding`'s provider as the registry holds them; `None` where it holds
     // none.
     fn descriptor(&self, binding: &McpServerBindingRef) -> Option<&'static ProviderDescriptor> {

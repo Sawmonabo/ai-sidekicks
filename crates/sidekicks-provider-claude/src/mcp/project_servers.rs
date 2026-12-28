@@ -9,6 +9,9 @@ use futures::FutureExt as _;
 use futures::future::{BoxFuture, join_all};
 use serde_json::{Map, Value};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::mcp::server::requests::{
+    McpLiveApplicationOutcome, McpLiveApplicationResult,
+};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
 use sidekicks_contracts::place::{DistroName, WslPlace};
 use sidekicks_contracts::session::id::SessionId;
@@ -220,59 +223,101 @@ impl ClaudeProjectServers {
 
     // Carries `binding`'s run switch to each live session: off in each that runs it, on in each
     // whose own list, the project's in the person's config or a chat's, does not hold it off.
-    async fn switch_live_sessions_for_runs(&self, binding: McpServerBindingRef, enabled: bool) {
+    async fn switch_live_sessions_for_runs(
+        &self,
+        binding: McpServerBindingRef,
+        enabled: bool,
+    ) -> Vec<McpLiveApplicationResult> {
         // A name past the bound of every reported name runs in no session.
         let Ok(server_name) = McpServerName::new(claude_reported_server_name(&binding)) else {
-            return;
+            return Vec::new();
         };
         let live_sessions = self.live_sessions();
-        join_all(live_sessions.iter().map(|live| async {
-            let current = live.mcp_binding(&server_name);
-            if current
-                .as_ref()
-                .is_some_and(|(current, _)| *current != binding)
-            {
-                return;
-            }
-            if live.launch_held.uses_launch_switches() {
-                // Claude Code hides a launch exclusion from its status report.
+        join_all(
+            live_sessions
+                .iter()
+                .map(|live| self.switch_session_for_runs(live, &binding, &server_name, enabled)),
+        )
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    // Report only sessions using this exact binding. A launch exclusion can hide its row.
+    async fn switch_session_for_runs(
+        &self,
+        live: &LiveClaudeSession,
+        binding: &McpServerBindingRef,
+        name: &McpServerName,
+        enabled: bool,
+    ) -> Option<McpLiveApplicationResult> {
+        let sink = live.spawn_bound_legs.on_mcp_server_status.as_ref()?;
+        let binding_id = sink.binding_id()?;
+        let current = live.mcp_binding(name);
+        let launch_only = live.launch_held.uses_launch_switches();
+        match &current {
+            Some((source, on)) if source != binding || *on == enabled => return None,
+            Some(_) => {}
+            None if live.launch_held.withheld(binding) => {
                 if !enabled {
-                    live.block_mcp_server(server_name.clone()).await;
+                    return None;
                 }
-                live.launch_held.require_relaunch_before_next_turn();
-                return;
             }
-            let Some((_, is_enabled)) = current else {
-                if enabled
-                    && live
-                        .launch_held
-                        .withheld_users()
-                        .iter()
-                        .any(|name| name == server_name.as_str())
-                {
+            None => {
+                // Before a report, keep the launch safeguard without claiming a match.
+                if launch_only {
+                    defer_run_switch(live, binding, name, enabled).await;
+                }
+                return None;
+            }
+        }
+        let result = |failure: Option<RefusalCode>| McpLiveApplicationResult {
+            session_id: live.session_id,
+            binding_id: binding_id.clone(),
+            outcome: if failure.is_some() {
+                McpLiveApplicationOutcome::Failed
+            } else {
+                McpLiveApplicationOutcome::Applied
+            },
+            error_code: failure.map(|code| code.as_str().to_owned()),
+            detail: None,
+        };
+        if enabled {
+            match self.is_held_off_by_session(live, name).await {
+                Some(true) => return None,
+                Some(false) => {}
+                None => {
                     live.launch_held.require_relaunch_before_next_turn();
+                    return Some(result(Some(RefusalCode::McpServerConfigUnreadable)));
                 }
-                return;
-            };
-            if is_enabled == enabled
-                || (enabled && self.is_held_off_by_session(live, &server_name).await)
-            {
-                return;
             }
-            if let Err(error) = switch_live_process(live, &server_name, enabled).await {
-                if !enabled {
-                    live.block_mcp_server(server_name.clone()).await;
+            if sink.binding_id().as_ref() != Some(&binding_id) || live.mcp_binding(name) != current
+            {
+                return None;
+            }
+        }
+        if !launch_only && current.is_some() {
+            match switch_live_process(live, name, enabled).await {
+                Ok(())
+                    if sink.binding_id().as_ref() == Some(&binding_id)
+                        && live
+                            .mcp_binding(name)
+                            .is_some_and(|(source, on)| &source == binding && on == enabled) =>
+                {
+                    return Some(result(None));
                 }
-                live.launch_held.require_relaunch_before_next_turn();
-                record_unheard_claude_failure(
+                Ok(()) => {}
+                Err(error) => record_unheard_claude_failure(
                     DriverDiagnosticKind::ProcessReportFailed,
                     live.session_id,
                     "the tool server's switch for runs",
                     &error,
-                );
+                ),
             }
-        }))
-        .await;
+        }
+        defer_run_switch(live, binding, name, enabled).await;
+        Some(result(Some(RefusalCode::ProviderUnavailable)))
     }
 
     // Whether `live`'s own list holds `server_name` off: its project's in the person's config, a
@@ -282,13 +327,11 @@ impl ClaudeProjectServers {
         &self,
         live: &LiveClaudeSession,
         server_name: &McpServerName,
-    ) -> bool {
-        let Some(sink) = &live.spawn_bound_legs.on_mcp_server_status else {
-            return false;
-        };
+    ) -> Option<bool> {
+        let sink = live.spawn_bound_legs.on_mcp_server_status.as_ref()?;
         match sink.read_switch_offs().await {
-            SessionSwitchOffs::Chat(switch_offs) => switch_offs.contains(server_name),
-            SessionSwitchOffs::Unread => true,
+            SessionSwitchOffs::Chat(switch_offs) => Some(switch_offs.contains(server_name)),
+            SessionSwitchOffs::Unread => None,
             SessionSwitchOffs::Project => {
                 let working_folder = sidekicks_platforms::wsl::host_path(
                     live.spawn_bound_legs
@@ -302,7 +345,7 @@ impl ClaudeProjectServers {
                     .await
                     .map(|config| config.switches.disabled);
                 match read {
-                    Ok(names) => names.iter().any(|name| name == server_name.as_str()),
+                    Ok(names) => Some(names.iter().any(|name| name == server_name.as_str())),
                     Err(error) => {
                         record_unheard_claude_failure(
                             DriverDiagnosticKind::ToolServerConfigUnread,
@@ -310,7 +353,7 @@ impl ClaudeProjectServers {
                             "the project's switch-offs for the tool server's switch for runs",
                             &error,
                         );
-                        true
+                        None
                     }
                 }
             }
@@ -455,8 +498,30 @@ impl ProjectMcpServers for ClaudeProjectServers {
         claude_reported_server_name(binding)
     }
 
-    fn switch_for_runs(&self, binding: McpServerBindingRef, enabled: bool) -> BoxFuture<'_, ()> {
+    fn switch_for_runs(
+        &self,
+        binding: McpServerBindingRef,
+        enabled: bool,
+    ) -> BoxFuture<'_, Vec<McpLiveApplicationResult>> {
         self.switch_live_sessions_for_runs(binding, enabled).boxed()
+    }
+}
+
+// Block calls until the replacement process starts. Never block a different declaration
+// that took this name during the provider read.
+async fn defer_run_switch(
+    live: &LiveClaudeSession,
+    binding: &McpServerBindingRef,
+    name: &McpServerName,
+    enabled: bool,
+) {
+    live.launch_held.require_relaunch_before_next_turn();
+    if !enabled
+        && live
+            .mcp_binding(name)
+            .is_none_or(|(source, _)| &source == binding)
+    {
+        live.block_mcp_server(name.clone()).await;
     }
 }
 

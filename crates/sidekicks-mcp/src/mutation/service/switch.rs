@@ -12,7 +12,7 @@ use sidekicks_contracts::mcp::server::inventory::{
     McpAnsweredInventoryEntry, McpOverrideOrigin, McpServerInventoryEntry,
 };
 use sidekicks_contracts::mcp::server::requests::{
-    McpServerEnabledUpdateRequest, McpServerMutationResponse,
+    McpLiveApplicationOutcome, McpServerEnabledUpdateRequest, McpServerMutationResponse,
 };
 use sidekicks_contracts::mcp::server::{McpApplicationGrade, McpServerBindingRef};
 use sidekicks_contracts::place::PlacedPath;
@@ -149,16 +149,27 @@ impl McpMutationService {
         };
         if let Some(daemon_switch) = daemon_switch {
             let is_for_runs = matches!(daemon_switch, McpDaemonSwitch::Binding);
-            let answer = self
+            let mut answer = self
                 .parts
                 .commit_daemon_switch(&intent, &binding, wanted, daemon_switch)
                 .await?;
-            // Where the provider's sessions load the person's servers themselves, the switch for
-            // runs also reaches each of its live sessions.
+            // Keep the durable grade if even one affected session needs a new process.
             if is_for_runs && let Some(project_servers) = driver.project_mcp_servers() {
-                project_servers.switch_for_runs(binding, wanted).await;
+                let results = project_servers.switch_for_runs(binding, wanted).await;
+                if !results.is_empty() {
+                    if results
+                        .iter()
+                        .all(|leg| leg.outcome == McpLiveApplicationOutcome::Applied)
+                    {
+                        answer.applied = McpApplicationGrade::LiveReconcile;
+                    }
+                    answer.live_results = Some(results);
+                    self.parts
+                        .record_live_answer(&intent, response_value(&answer))
+                        .await;
+                }
             }
-            return response_of(answer);
+            return Ok(answer);
         }
         let before = observe_before(driver, &binding).await?;
         intent.before_digest = before_digest(
@@ -290,7 +301,7 @@ impl McpMutationParts {
         binding: &McpServerBindingRef,
         wanted: bool,
         daemon_switch: McpDaemonSwitch,
-    ) -> Result<Value, DomainError> {
+    ) -> Result<McpServerMutationResponse, DomainError> {
         let mut server = self
             .read_row(binding, None, ROW_UNREAD_BEFORE_WRITE_WORDS)
             .await?;
@@ -304,18 +315,18 @@ impl McpMutationParts {
                 project_switch_statements(&intent.binding, *project_id, wanted)
             }
         };
-        let response = response_value(&McpServerMutationResponse {
+        let response = McpServerMutationResponse {
             server,
             applied: McpApplicationGrade::NextRun,
             live_results: None,
             reload_failure: None,
-        });
+        };
         self.receipts
             .begin(intent)
             .await
             .map_err(store_unavailable)?;
         let saved = saved_value(&McpSavedAnswer::Served {
-            response: response.clone(),
+            response: response_value(&response),
         });
         self.receipts
             .commit(&intent.idempotency_key, &saved, rows)

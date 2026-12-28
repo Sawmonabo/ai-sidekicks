@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::mcp::server::requests::McpLiveApplicationResult;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::ComposedText;
@@ -112,8 +113,11 @@ pub trait ProjectMcpServers: Send + Sync {
     fn reported_server_name(&self, binding: &McpServerBindingRef) -> String;
 
     /// Carries `binding`'s `On for runs` switch, already kept by the daemon, to every live session
-    /// of the provider, each at its next turn: off in each, on only in each whose own list does
-    /// not hold the server off. A session the switch does not reach is recorded and keeps what it
-    /// had until its next start, which takes the switch.
-    fn switch_for_runs(&self, binding: McpServerBindingRef, enabled: bool) -> BoxFuture<'_, ()>;
+    /// using that binding. Reports each affected leg, including those needing a new process.
+    /// A session's own switch can still keep the server off.
+    fn switch_for_runs(
+        &self,
+        binding: McpServerBindingRef,
+        enabled: bool,
+    ) -> BoxFuture<'_, Vec<McpLiveApplicationResult>>;
 }

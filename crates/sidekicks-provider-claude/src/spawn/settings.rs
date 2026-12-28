@@ -316,7 +316,7 @@ impl ClaudeSpawnSettings {
         });
         ClaudeLaunchHeldRules {
             uses_launch_switches: false,
-            withheld_users: Vec::new(),
+            withheld_bindings: Vec::new(),
             blocks_writes_outside,
             deny,
             sandbox,

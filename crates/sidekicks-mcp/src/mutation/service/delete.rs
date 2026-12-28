@@ -1,6 +1,5 @@
 //! Removing a server, its rules and its last sign-in.
 
-use std::error::Error;
 use std::path::PathBuf;
 
 use futures::future::BoxFuture;
@@ -25,8 +24,7 @@ use crate::inventory_service::failure_reason_text;
 use crate::mutation::preflight::{McpMutationCheck, check_mutation};
 use crate::mutation::receipts::{McpIntentReceipt, McpMutationReceipts};
 use crate::mutation::reconciler::McpIntentSettlement;
-use crate::mutation::saved_answer::McpSavedAnswer;
-use crate::mutation::settle::{observe_entry, rebuilt_binding, saved_value, store_unavailable};
+use crate::mutation::settle::{observe_entry, rebuilt_binding, store_unavailable};
 
 /// A recorded rule and a working folder whose file contained it before the removal.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -170,15 +168,7 @@ impl McpMutationParts {
         };
         answer.reload_failure = failure_reason_text(&reason);
         let response = response_value(&answer);
-        let saved = saved_value(&McpSavedAnswer::Served {
-            response: response.clone(),
-        });
-        if let Err(error) = self.receipts.record_reload_failure(intent, &saved).await {
-            tracing::error!(
-                error = &error as &(dyn Error + 'static),
-                "could not save the live refresh warning on a committed server removal"
-            );
-        }
+        self.record_live_answer(intent, response.clone()).await;
         response
     }
 

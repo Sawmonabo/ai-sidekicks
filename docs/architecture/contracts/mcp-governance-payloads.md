@@ -331,7 +331,7 @@ interface McpLiveApplicationResult {
   sessionId: SessionId;
   bindingId: string; // the Plan-003 runtime-binding leg key
   outcome: "applied" | "failed";
-  errorCode?: string; // mcp.* code for a failed leg (e.g. a server the provider failed to reload)
+  errorCode?: string; // e.g. provider.unavailable or mcp.server.configUnreadable on a failed leg
   detail?: string; // sanitized — never config values or unsanitized paths
 }
 
@@ -467,7 +467,10 @@ interface McpLiveApplicationResult {
 // (`disabledMcpServers` in the person's `~/.claude.json`), refused `provider.unavailable` where it
 // did not land; elsewhere a `connector` or `managed` switch is the daemon's own for that one
 // project, kept under the project at that root so it follows the project's folder, and a root no
-// attached project is at is refused `project.notFound`
+// attached project is at is refused `project.notFound`. On for runs commits as nextRun.
+// Each affected live leg reports whether it confirmed the switch. A leg waiting for relaunch
+// counts as failed. Only a nonempty set of all applied results upgrades the grade to liveReconcile.
+// An exact retry reads the saved grade and results without sending another toggle.
 //   mcp.toolOverride.update   McpServerBindingRef & {clientIdempotencyKey: string, override:
 // McpToolOverride} → {server: McpServerInventoryEntry, applied: McpToolOverrideApplication,
 // reloadFailure?: string}
@@ -564,9 +567,10 @@ interface McpLiveApplicationResult {
 // or `managed` one the daemon's own switch for its projectRoot, neither writing provider
 // configuration. A Claude Code `user` or `plugin` binding's switch with no projectRoot is the
 // daemon's own too, `On for runs`: off keeps the server out of every Claude Code session the app
-// starts, mirrored into each process's account home at its start and sent to each live session
-// as its `mcp_toggle`, with no row in a session's list. On the three writable scopes,
-// upsertServer, removeServer and setEnabled write the provider's own configuration, each provider
+// starts. A live process can take `mcp_toggle` only for its own declaration and only where
+// the write stays in its isolated account home. A shared home requires a new process with
+// launch exclusions. On the three writable scopes, upsertServer, removeServer and the remaining
+// setEnabled operations write the provider's own configuration, each provider
 // through its own mechanism:
 // Claude Code adds with `claude mcp add-json <name> - --scope <scope>` and the entry on
 // stdin. An update uses a guarded edit of the entry (`mcpServers` in `~/.claude.json`

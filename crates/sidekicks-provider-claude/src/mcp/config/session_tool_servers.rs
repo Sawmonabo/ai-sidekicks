@@ -106,8 +106,8 @@ pub(crate) struct ClaudeSessionToolServers {
     pub(crate) local_server_names: Vec<String>,
     /// The project-file servers the person rejected at this root.
     pub(crate) disabled_mcpjson_server_names: Vec<String>,
-    /// User declarations withheld before Claude Code could report a winner at this root.
-    pub(crate) withheld_users: Vec<String>,
+    /// App switches that removed the declaration or excluded it at launch.
+    pub(crate) withheld_bindings: Vec<McpServerBindingRef>,
     /// Names withheld by the chat or its project, including when written to the account.
     pub(crate) exclusions: Vec<String>,
     /// The process settings must carry the switches when its config cannot hold them.
@@ -232,8 +232,8 @@ pub(crate) async fn read_claude_session_tool_servers(
     {
         read.take_declarations(*config, personal, &bindings, &mut off);
     }
-    for binding in off {
-        let name = claude_reported_server_name(&binding);
+    for binding in &off {
+        let name = claude_reported_server_name(binding);
         if !server_names.contains(&name) {
             server_names.push(name);
         }
@@ -262,6 +262,9 @@ pub(crate) async fn read_claude_session_tool_servers(
         }
     } else {
         read.use_launch_exclusions = true;
+    }
+    if read.use_launch_exclusions {
+        read.withheld_bindings.extend(off);
     }
     read.bindings = bindings;
     read.exclusions = server_names;
@@ -298,7 +301,7 @@ impl ClaudeSessionToolServers {
                     && !bindings.contains_key(server_name)
                     && user.remove(server_name.as_str()).is_some()
                 {
-                    self.withheld_users.push(server_name.as_str().to_owned());
+                    self.withheld_bindings.push(binding.clone());
                     filtered = true;
                     return false;
                 }

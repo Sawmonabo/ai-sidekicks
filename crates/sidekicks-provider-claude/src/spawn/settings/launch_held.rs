@@ -5,6 +5,7 @@
 use std::sync::Mutex;
 
 use sidekicks_contracts::approval::{ApprovalCategory, RememberedScope};
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::session::controls::events::SessionWaitingChange;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -22,8 +23,8 @@ use crate::session::transport::control::{ClaudePermissionsDocument, ClaudeSandbo
 pub(crate) struct ClaudeLaunchHeldRules {
     /// The process's switches can be changed only by a new launch.
     pub(crate) uses_launch_switches: bool,
-    /// App-off user entries removed before launching to leave same-name declarations alone.
-    pub(crate) withheld_users: Vec<String>,
+    /// App switches that removed or excluded these declarations at launch.
+    pub(crate) withheld_bindings: Vec<McpServerBindingRef>,
     // Whether its start's send holds the file tools to the working directories.
     pub(super) blocks_writes_outside: bool,
     // The deny rules given at launch.
@@ -113,9 +114,9 @@ impl ClaudeLaunchHeld {
         self.rules.uses_launch_switches
     }
 
-    /// User declarations left off the command line for this process.
-    pub(crate) fn withheld_users(&self) -> &[String] {
-        &self.rules.withheld_users
+    /// Whether the app withheld this binding before the process could report it.
+    pub(crate) fn withheld(&self, binding: &McpServerBindingRef) -> bool {
+        self.rules.withheld_bindings.contains(binding)
     }
 
     /// A launch deny rule outlasts its revocation. The file tools also keep

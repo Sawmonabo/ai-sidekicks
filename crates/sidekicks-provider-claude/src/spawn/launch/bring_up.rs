@@ -316,7 +316,7 @@ pub(crate) async fn bring_up_claude_process(
     }
     launch_held_rules.uses_launch_switches = uses_launch_switches;
     if let Some(read) = &mut persons_servers {
-        launch_held_rules.withheld_users = std::mem::take(&mut read.withheld_users);
+        launch_held_rules.withheld_bindings = std::mem::take(&mut read.withheld_bindings);
     }
     let tool_servers = match &persons_servers {
         _ if has_managed_mcp_file => ClaudeToolServerSources::Managed,
