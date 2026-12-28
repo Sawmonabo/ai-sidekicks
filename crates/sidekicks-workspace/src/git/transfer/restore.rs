@@ -12,8 +12,7 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_platforms::{
-    ConditionalWrite, DirectoryIdentity, EntryIdentity, FileFacts, HeldFolder, file_facts_of,
-    file_mode_of,
+    ConditionalWrite, DirectoryIdentity, FileFacts, HeldFolder, file_facts_of, file_mode_of,
 };
 use sidekicks_std::file::atomic_write::write_and_flush_while;
 use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot};
@@ -52,7 +51,7 @@ struct Receipt {
     index: Option<(FileFacts, Sha256Hex)>,
     creating: Option<StagedFolder>,
     chat: Option<chat::Repository>,
-    installing_index: Option<(EntryIdentity, Sha256Hex)>,
+    installing_index: Option<(copy::FileIdentity, Sha256Hex)>,
 }
 
 struct InstallationFiles {
@@ -511,11 +510,13 @@ impl InstallationFiles {
         let path = record.join(INDEX_FILE_NAME);
         self.payload.check()?;
         let current = link_facts(&record, INDEX_FILE_NAME)?;
-        if let Some((id, digest)) = self.receipt.installing_index.take() {
+        if let Some((identity, digest)) = self.receipt.installing_index.take() {
             if let Some(facts) = current {
                 let (file, opened) = files::open(&record, Path::new(INDEX_FILE_NAME))?
                     .ok_or(TransferError::Conflict)?;
-                if facts != opened || facts.identity != id || files::digest(file, facts)? != digest
+                if facts != opened
+                    || !identity.matches(&file, opened)?
+                    || files::digest(file, facts)? != digest
                 {
                     return Err(TransferError::Conflict);
                 }
@@ -583,7 +584,7 @@ impl InstallationFiles {
         let mode = held
             .creation_mode(0o600)?
             .ok_or(TransferError::Unsupported)?;
-        let saved = copy::Destination {
+        let (saved, identity) = copy::Destination {
             staging,
             folder: &held,
             path: &path,
@@ -592,7 +593,7 @@ impl InstallationFiles {
         .publish(
             &self.payload,
             copy::Source::Index(name.into(), facts),
-            |output| {
+            |output, identity| {
                 let digest = copy_with_sha256(
                     &mut files::CheckedReader(&mut source, &self.payload.cancel),
                     output,
@@ -602,15 +603,16 @@ impl InstallationFiles {
                 if file_facts_of(&source)? != facts {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
-                self.receipt.installing_index =
-                    Some((file_facts_of(output)?.identity, files::hex(&digest)));
+                self.receipt.installing_index = Some((identity, files::hex(&digest)));
                 self.receipt
                     .write(&self.receipt_path, &self.payload)
                     .map_err(io::Error::other)
             },
             || self.payload.check(),
         )?;
-        if link_facts(record, INDEX_FILE_NAME)? != Some(saved) {
+        let (file, facts) =
+            files::open(record, Path::new(INDEX_FILE_NAME))?.ok_or(TransferError::Conflict)?;
+        if facts != saved || !identity.matches(&file, facts)? {
             return Err(TransferError::Conflict);
         }
         let (_, digest) = self
@@ -681,7 +683,7 @@ impl InstallationFiles {
             Some((_, _, object)) => copy::Source::Blob((**object).clone()),
             None => copy::Source::Body(digest.clone()),
         };
-        let saved = copy::Destination {
+        let (saved, identity) = copy::Destination {
             staging,
             folder: &held,
             path: &path,
@@ -690,7 +692,7 @@ impl InstallationFiles {
         .publish(
             &self.payload,
             source,
-            |output| {
+            |output, identity| {
                 let actual = if let Some((_, bytes, _)) = blob {
                     let mut input = files::CheckedReader(*bytes, &self.payload.cancel);
                     copy_with_sha256(&mut input, output, |_| {})?
@@ -712,8 +714,7 @@ impl InstallationFiles {
                     .receipt_path
                     .parent()
                     .ok_or(io::ErrorKind::InvalidInput)?;
-                self.journal
-                    .file(local, &entry.path, file_facts_of(output)?.identity, mode)
+                self.journal.file(local, &entry.path, identity, mode)
             },
             || {
                 self.payload.check()?;
@@ -722,12 +723,14 @@ impl InstallationFiles {
                     .require_identity(&self.target, self.receipt.root)
             },
         )?;
-        self.receipt.files.insert(entry.path.clone(), saved);
         let (file, facts) = files::open(&self.target, relative)?.ok_or(TransferError::Conflict)?;
-        if saved != facts || files::digest_cancelable(file, facts, &self.payload.cancel)? != *digest
+        if saved != facts
+            || !identity.matches(&file, facts)?
+            || files::digest_cancelable(file, facts, &self.payload.cancel)? != *digest
         {
             return Err(TransferError::Conflict);
         }
+        self.receipt.files.insert(entry.path.clone(), saved);
         Ok(())
     }
 

@@ -36,10 +36,23 @@ struct Pending {
     parent: DirectoryIdentity,
     name: String,
     directory: Option<DirectoryIdentity>,
-    file: EntryIdentity,
-    created: Option<SystemTime>,
+    file: FileIdentity,
     initial_mode: u32,
     final_mode: u32,
+}
+
+/// The original staged file across a rename. Its number alone may have
+/// been reused by the time the receiving process reopens the destination.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct FileIdentity {
+    entry: EntryIdentity,
+    created: SystemTime,
+}
+
+impl FileIdentity {
+    pub(super) fn matches(self, file: &File, facts: FileFacts) -> io::Result<bool> {
+        Ok(facts.identity == self.entry && creation_time(file)? == Some(self.created))
+    }
 }
 
 fn creation_time(file: &File) -> io::Result<Option<SystemTime>> {
@@ -62,9 +75,9 @@ impl Destination<'_> {
         self,
         payload: &WorkspacePayload,
         source: Source,
-        fill: impl FnOnce(&mut &File) -> io::Result<()>,
+        fill: impl FnOnce(&mut &File, FileIdentity) -> io::Result<()>,
         check: impl FnOnce() -> io::Result<()>,
-    ) -> Result<FileFacts, TransferError> {
+    ) -> Result<(FileFacts, FileIdentity), TransferError> {
         payload.check()?;
         let local = payload.path().parent().ok_or(TransferError::Invalid)?;
         let marker = local.join(MARKER);
@@ -78,6 +91,11 @@ impl Destination<'_> {
             .require_retirement_access(self.path.parent().ok_or(TransferError::Invalid)?)?;
         let mut copy = HeldTemporary::create_private_copy(&parent, self.staging)?;
         let (entry, directory) = copy.copy_entry()?;
+        // Refuse while the locked empty reservation still has automatic cleanup.
+        // After the first write even cancellation needs restart-safe evidence.
+        if directory.is_some_and(DirectoryIdentity::is_ambiguous) {
+            return Err(TransferError::Unsupported);
+        }
         let pending = Pending {
             source,
             parent: identity,
@@ -87,16 +105,13 @@ impl Destination<'_> {
                 .ok_or(TransferError::Invalid)?
                 .to_owned(),
             directory,
-            file: file_facts_of(copy.file())?.identity,
-            created: creation_time(copy.file())?,
+            file: FileIdentity {
+                entry: file_facts_of(copy.file())?.identity,
+                created: creation_time(copy.file())?.ok_or(TransferError::Unsupported)?,
+            },
             initial_mode: file_mode_of(copy.file())?,
             final_mode: self.mode,
         };
-        // Refuse while the locked empty reservation still has automatic cleanup.
-        // After the first write even cancellation needs restart-safe evidence.
-        if pending.created.is_none() || directory.is_some_and(DirectoryIdentity::is_ambiguous) {
-            return Err(TransferError::Unsupported);
-        }
         parent.require_identity(self.staging, pending.parent)?;
         parent.flush(self.staging)?;
         let proof = write_record(
@@ -106,7 +121,7 @@ impl Destination<'_> {
             &pending,
             ConditionalWrite::Create(0o600),
         )?;
-        fill(&mut copy.begin_copy()?)?;
+        fill(&mut copy.begin_copy()?, pending.file)?;
         payload.check()?;
         copy.finish_copy(self.mode, None)?;
         let saved = copy.move_copy_while(&parent, self.folder, self.path, || {
@@ -117,7 +132,7 @@ impl Destination<'_> {
         })?;
         payload.check()?;
         journal::remove_local(&CopyRoot::open(local)?, &marker, proof)?;
-        Ok(saved)
+        Ok((saved, pending.file))
     }
 }
 
@@ -193,14 +208,15 @@ impl Pending {
             return parent.flush(staging);
         };
         if self.parent.is_ambiguous()
-            || entry.identity != self.directory.map_or(self.file, |stage| stage.identity)
+            || entry.identity
+                != self
+                    .directory
+                    .map_or(self.file.entry, |stage| stage.identity)
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
         parent.retire_copy_while(staging, name, self.directory, |file, facts| {
-            if facts.identity != self.file
-                || self.created.is_none()
-                || creation_time(file)? != self.created
+            if !self.file.matches(file, facts)?
                 || ![self.initial_mode, self.final_mode].contains(&file_mode_of(file)?)
             {
                 return Err(io::ErrorKind::InvalidData.into());

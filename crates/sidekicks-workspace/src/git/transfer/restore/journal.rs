@@ -9,13 +9,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::release_manifest::Sha256Hex;
-use sidekicks_platforms::{
-    EntryIdentity, FileFacts, HeldFolder, create_new_file, file_facts_of, file_mode_of,
-};
+use sidekicks_platforms::{FileFacts, HeldFolder, create_new_file, file_facts_of, file_mode_of};
 use sidekicks_std::file::clone_or_copy::CopyRoot;
 
 use super::{
     Content, GIT_OUTPUT_MAX_BYTES, InstallationFiles, Inventory, TransferError, WorkspacePayload,
+    copy::FileIdentity,
     files,
     stage::{self, StagedFolder},
 };
@@ -74,7 +73,7 @@ pub(super) fn preflight(
 
 #[derive(Serialize, Deserialize)]
 enum Publication {
-    File(FilesystemPath, EntryIdentity, u32),
+    File(FilesystemPath, FileIdentity, u32),
     Folder(PathBuf, StagedFolder),
 }
 
@@ -138,7 +137,7 @@ impl Journal {
         &mut self,
         local: &Path,
         path: &FilesystemPath,
-        identity: EntryIdentity,
+        identity: FileIdentity,
         mode: u32,
     ) -> io::Result<()> {
         self.append(local, &Publication::File(path.clone(), identity, mode))
@@ -215,12 +214,12 @@ impl InstallationFiles {
                         self.receipt.directories.insert(path, stage.identity);
                     }
                 }
-                Publication::File(path, id, mode) => {
+                Publication::File(path, identity, mode) => {
                     let Some((file, current)) = files::open(&self.target, files::relative(&path)?)?
                     else {
                         continue;
                     };
-                    if current.identity != id
+                    if !identity.matches(&file, current)?
                         || file_mode_of(&file)? != mode
                         || self
                             .receipt
