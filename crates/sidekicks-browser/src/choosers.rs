@@ -325,7 +325,13 @@ async fn file_input(
         .await?;
     let accept = input["node"]["attributes"]
         .as_array()
-        .and_then(|attrs| attrs.chunks_exact(2).find(|pair| pair[0] == "accept"))
+        .and_then(|attrs| {
+            attrs
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .find(|pair| pair[0] == "accept")
+        })
         .and_then(|pair| pair[1].as_str())
         .and_then(|s| NonEmptyText::new(s.to_owned()));
     let choice = tokio::select! {

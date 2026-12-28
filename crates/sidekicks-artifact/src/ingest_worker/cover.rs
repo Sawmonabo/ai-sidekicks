@@ -36,6 +36,8 @@ pub(super) enum CoverError {
     Gif(#[from] gif::EncodingError),
     #[error("the WebP animation could not be written")]
     Webp,
+    #[error("the WebP animation could not be written")]
+    WebpLength(#[source] std::num::TryFromIntError),
     #[error("the animation timing is invalid")]
     Timing(#[from] std::num::TryFromIntError),
     #[error("the selection could not be read")]
@@ -160,7 +162,7 @@ fn gif_frame(mut image: RgbaImage) -> Result<gif::Frame<'static>, CoverError> {
     frame.dispose = gif::DisposalMethod::Background;
     let palette = frame.palette.as_mut().ok_or(CoverError::Format)?;
     let (black, color) = (0_u8..=u8::MAX)
-        .zip(palette.chunks_exact_mut(3))
+        .zip(palette.as_chunks_mut::<3>().0)
         .filter(|(index, _)| Some(*index) != frame.transparent)
         .min_by_key(|(_, color)| color.iter().copied().map(u16::from).sum::<u16>())
         .ok_or(CoverError::Format)?;

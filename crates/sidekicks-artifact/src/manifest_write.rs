@@ -94,7 +94,7 @@ static MANIFEST_BY_PUBLISH_KEY_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// The metadata member that records the media type beside the producer's own.
+/// The metadata member that records the media type beside the producer's own.
 pub(crate) const MEDIA_TYPE_MEMBER: &str = "mediaType";
 
 /// A stored workspace path that is empty, which no write stores.

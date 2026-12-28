@@ -148,11 +148,11 @@ impl TemporaryUploads {
             } else if matches!(destination, TemporaryName::NamedChild) {
                 let selected = folder.create_private_child(child.as_os_str())?;
                 (
-                    Spool::temporary(selected.clone(), leaf)?,
+                    Spool::temporary(selected.clone(), &leaf)?,
                     Directory::Child(selected),
                 )
             } else {
-                (Spool::temporary(folder, leaf)?, Directory::Batch)
+                (Spool::temporary(folder, &leaf)?, Directory::Batch)
             };
             let entry = open_file_identity(&writer)?;
             Ok::<_, io::Error>((spool, writer, directory, entry))
@@ -277,7 +277,7 @@ impl TemporaryUploads {
                     ingest_stream_invalid(id, IngestStreamInvalidReason::SequenceBroken).into(),
                 );
             }
-            _ => {}
+            State::Writing(..) | State::Dropped => {}
         }
         let State::Writing(progress, directory) =
             std::mem::replace(&mut file.state, State::Dropped)
@@ -328,7 +328,7 @@ impl TemporaryUploads {
         let file = self.files.get(self.completed.get(&id)?)?;
         match &file.state {
             State::Complete(done, selected) if *done == id => Some(selected.clone()),
-            _ => None,
+            State::Writing(..) | State::Dropped | State::Complete(..) => None,
         }
     }
 }
@@ -378,7 +378,7 @@ impl ArtifactPipeline {
         Ok(SelectedAttachment {
             hash: self.payloads.object_hash(&file.path)?,
             size: file.size_bytes.get(),
-            name: file.file_name.as_str().to_owned(),
+            name: file.file_name.into_string(),
             source: Source::Stored(Arc::clone(&self.payloads)),
         })
     }

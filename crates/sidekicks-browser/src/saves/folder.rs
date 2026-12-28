@@ -19,8 +19,11 @@ use crate::pages::Refusal;
 /// Scope of a live page. A download may keep its own copy after the target closes.
 #[derive(Clone)]
 pub(crate) struct Area {
+    /// Staging root shared by the current browser generation.
     pub(crate) staging: Staging,
+    /// Owning session, absent for a sign-in page.
     pub(crate) session: Option<SessionId>,
+    /// Owner of the staging folder when the page has no session.
     pub(crate) page: PreviewPageId,
     pub(super) ended: CancellationToken,
 }
@@ -49,6 +52,7 @@ impl Area {
 
 /// A directory with an unguessable name. Until committed it belongs to the operation.
 pub(crate) struct Scratch {
+    /// Private directory for this operation's files.
     pub(crate) path: PathBuf,
     held: Option<HeldFolder>,
 }

@@ -223,9 +223,10 @@ impl AttachmentResolver for ArtifactAttachmentResolver {
 }
 
 fn attachment_error(error: ArtifactError) -> AttachmentReadError {
-    match error {
-        ArtifactError::Read(DatabaseReadError::Closed) => AttachmentReadError::StoreClosed,
-        other => AttachmentReadError::Failed(Box::new(other)),
+    if matches!(error, ArtifactError::Read(DatabaseReadError::Closed)) {
+        AttachmentReadError::StoreClosed
+    } else {
+        AttachmentReadError::Failed(Box::new(error))
     }
 }
 

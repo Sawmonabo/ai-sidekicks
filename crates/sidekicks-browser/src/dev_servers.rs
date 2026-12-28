@@ -21,7 +21,7 @@ use sidekicks_platforms::{Spawner, wsl};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_workspace::working_folder::{
-    SessionWorkingFolder, WorkingFolderReadError, read_working_folder,
+    SessionWorkingFolder, WorkingFolderReadError, WorkingFolderRepository, read_working_folder,
 };
 use sidekicks_workspace::wsl::distribution_place;
 use tokio::sync::{Notify, watch};
@@ -313,7 +313,7 @@ impl Discovery {
         let mut folders = Vec::new();
         if let Some(project) = folder
             .repository
-            .filter(|repository| repository.is_project())
+            .filter(WorkingFolderRepository::is_project)
         {
             folders.push(project.repository_root);
             folders.extend(project.checkout_root);

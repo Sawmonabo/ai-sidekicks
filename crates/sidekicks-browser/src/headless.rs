@@ -240,7 +240,7 @@ impl Browsers {
                     if let Some(next) = next {
                         tokio::time::sleep_until(next).await;
                     } else {
-                        std::future::pending().await
+                        std::future::pending::<()>().await;
                     }
                 } => {}
             }

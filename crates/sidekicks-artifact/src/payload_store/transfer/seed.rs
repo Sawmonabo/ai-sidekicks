@@ -24,7 +24,9 @@ use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::history::HISTORY_BYTES;
 use tokio_util::sync::CancellationToken;
 
-use super::{Attachment, ContentHash, PayloadStore, changed, hash, staged, too_large};
+use super::{
+    Attachment, ContentHash, PayloadStore, changed, hash, invalid_field, staged, too_large,
+};
 use crate::manifest_write::MEDIA_TYPE_MEMBER;
 use crate::payload_store::copy_checked;
 use crate::plans::service::PLAN_MEDIA_TYPE;
@@ -36,7 +38,7 @@ pub(super) struct Selected {
     pub(super) receipt: AdmittedSeed,
     file: File,
     folder: StoredTree,
-    _hold: Hold,
+    hold: Hold,
 }
 
 /// Only the daemon's original hand-off publication has this precise shape.
@@ -109,7 +111,7 @@ fn hold(session: SessionId) -> Result<Hold, TransferError> {
 }
 
 pub(super) fn transcript_hash(seed: &AdmittedSeed) -> Result<ContentHash, TransferError> {
-    ContentHash::from_stored(format!("sha256:{}", seed.digest.as_str())).map_err(|_| changed())
+    ContentHash::from_stored(format!("sha256:{}", seed.digest.as_str())).map_err(invalid_field)
 }
 
 // Only the original receiver can consult a live hand-off. Later owners have
@@ -227,7 +229,7 @@ impl PayloadStore {
             receipt,
             file,
             folder,
-            _hold: hold,
+            hold,
         }))
     }
 }
@@ -244,14 +246,21 @@ pub(super) fn check_plan(
         .find(|row| row.manifest.id == seed.artifact)
         .ok_or_else(changed)?;
     let size = row.manifest.size.get();
-    if size > HISTORY_BYTES as u64 {
+    let Ok(length) = usize::try_from(size) else {
+        return Err(too_large());
+    };
+    if length > HISTORY_BYTES {
         return Err(too_large());
     }
     let hash = hash(row)?;
     let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(size as usize)
-        .map_err(|_| too_large())?;
+    if let Err(error) = bytes.try_reserve_exact(length) {
+        tracing::debug!(
+            error = &error as &(dyn std::error::Error + 'static),
+            "Could not reserve memory for the transferred plan"
+        );
+        return Err(too_large());
+    }
     copy_checked(open(&hash, size)?, &hash, size, &mut bytes, || {
         cancel.is_cancelled()
     })?;
@@ -289,7 +298,7 @@ impl Selected {
         let original = sidekicks_platforms::file_facts_of(&self.file)?;
         // Checkpoint inheritance takes the parent lock again. Do not keep a
         // reader queued ahead of a purge while waiting for that second hold.
-        drop((self._hold, self.file));
+        drop((self.hold, self.file));
         Ok(TranscriptCopy::new(
             data,
             self.receipt,

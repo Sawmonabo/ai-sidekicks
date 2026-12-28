@@ -86,7 +86,7 @@ impl Answer {
         let set = SafeInt::new(u64::try_from(count)?).ok_or(Refusal::FilePath)?;
         question.check()?;
         if count == 0 {
-            reply.send(None).map_err(|_| Refusal::NoPage)?;
+            reply.send(None).map_err(|_unsent| Refusal::NoPage)?;
             return Ok(Response { set });
         }
         let folder = question.mode == Mode::SelectFolder;
@@ -151,8 +151,8 @@ impl Answer {
             Ok::<_, sidekicks_workflow::engine::ports::PortError>(selection)
         })
         .await??;
-        reply.send(Some(ready)).map_err(|_| Refusal::NoPage)?;
-        delivered.await.map_err(|_| Refusal::NoPage)?;
+        reply.send(Some(ready)).map_err(|_unsent| Refusal::NoPage)?;
+        delivered.await.map_err(|_closed| Refusal::NoPage)?;
         Ok(Response { set })
     }
 }

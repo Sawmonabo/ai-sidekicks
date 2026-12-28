@@ -55,7 +55,7 @@ impl Uploads {
         self.paths.push(
             path.into_os_string()
                 .into_string()
-                .map_err(|_| "The upload path is not UTF-8.")?,
+                .map_err(|_path| "The upload path is not UTF-8.")?,
         );
         Ok(())
     }

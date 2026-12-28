@@ -77,7 +77,7 @@ impl VerifiedChunks {
 
 impl ContentHash {
     /// Verify the file and remember its chunks from that same pass, including a short tail.
-    /// Blocks and fails as for [Self::verified].
+    /// Blocks and fails as for [`Self::verified`].
     pub fn verified_chunks(
         &self,
         file: File,

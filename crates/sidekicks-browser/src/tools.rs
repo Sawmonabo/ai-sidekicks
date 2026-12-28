@@ -226,11 +226,12 @@ impl ToolSelection {
     /// Wake a pending approval on a relevant change. Unrelated tab updates
     /// and title or zoom changes leave the original selection valid.
     pub async fn until_changed(mut self) {
-        async fn changed<T>(held: &mut Option<watch::Receiver<T>>) {
-            if let Some(held) = held {
-                let _ = held.changed().await;
-            } else {
-                std::future::pending().await
+        async fn changed<T>(
+            held: &mut Option<watch::Receiver<T>>,
+        ) -> std::result::Result<(), watch::error::RecvError> {
+            match held {
+                Some(held) => held.changed().await,
+                None => std::future::pending().await,
             }
         }
         while self.is_current() {
@@ -241,10 +242,11 @@ impl ToolSelection {
                     if let Some(document) = self.document.as_mut() {
                         document.changed().await;
                     } else {
-                        std::future::pending().await
+                        std::future::pending::<()>().await;
                     }
                 } => break,
-                () = changed(&mut self.registration) => break,
+                // A new registration and a closed registration both end approval.
+                _ = changed(&mut self.registration) => break,
             }
         }
     }
@@ -257,7 +259,10 @@ pub(crate) struct Expired;
 
 // The native relay carries an admission error as the page link error's source.
 fn expired(error: &(dyn std::error::Error + 'static)) -> bool {
-    error.is::<Expired>() || error.source().is_some_and(|source| source.is::<Expired>())
+    error.is::<Expired>()
+        || error
+            .source()
+            .is_some_and(<dyn std::error::Error>::is::<Expired>)
 }
 
 /// The approved caller and page checked at each independent dispatch.
@@ -306,7 +311,7 @@ impl<'a> Admission<'a> {
             let mut document = document.clone();
             tokio::select! {
                 result = waiting => result,
-                _ = document.changed() => None,
+                () = document.changed() => None,
             }
         } else {
             waiting.await
@@ -700,7 +705,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 output.result(events.invoke(page, name, &input, admission).await?);
             }
             _ if matches!(offered, Offered::Page) => {
-                output.result(events.invoke(page, name, &args, admission).await?)
+                output.result(events.invoke(page, name, &args, admission).await?);
             }
             "browser_console_messages" => {
                 output

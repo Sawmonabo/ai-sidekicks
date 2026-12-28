@@ -800,7 +800,7 @@ impl<L: PageLink + 'static> Browser<L> {
             let visits = entry.origins.visits(complete);
             match &entry.source {
                 SignInSource::Background(source) => {
-                    self.inner.browsers.visit(source, &visits).await?
+                    self.inner.browsers.visit(source, &visits).await?;
                 }
                 SignInSource::Desktop { partition, .. } => {
                     let desktop = Profile::Desktop;
@@ -834,7 +834,7 @@ impl<L: PageLink + 'static> Browser<L> {
             }
         }
         Ok(PreviewPageCloseResponse {
-            closed: Default::default(),
+            closed: BoolLiteral::default(),
         })
     }
 

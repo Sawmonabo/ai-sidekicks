@@ -4,6 +4,7 @@
 //! uploads have yet to write. A release only lowers those totals, so one landing during an
 //! admission only makes it more careful.
 
+use std::cmp::Ordering as Comparison;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -57,6 +58,7 @@ impl Drop for CaptureWrite {
 
 /// The admission ledger over every open upload a client sent.
 pub struct UploadAdmission {
+    /// Private folder used for both spool creation and free-space checks.
     pub(crate) spool: StoredTree,
     /// Includes the last reader and abandoned cleanup after cancellation.
     pub(crate) spool_work: TaskTracker,
@@ -93,6 +95,7 @@ impl UploadAdmission {
     }
 
     /// Include the daemon's durable transfer reservations at every admission, even after restart.
+    #[must_use]
     pub fn with_transfer_reservations(mut self, reads: Arc<DatabaseReadPool>) -> Self {
         self.transfers = Some(reads);
         self
@@ -115,12 +118,10 @@ impl UploadAdmission {
         receipt: impl Future<Output = Result<T, WriteError>>,
     ) -> Result<(), ArtifactError> {
         let bytes = delta.unsigned_abs();
-        let _hold = if delta < 0 {
-            Some(self.reserve_transfer(bytes).await?)
-        } else if delta > 0 {
-            Some(self.ledger.acquire(()).await)
-        } else {
-            None
+        let _hold = match delta.cmp(&0) {
+            Comparison::Less => Some(self.reserve_transfer(bytes).await?),
+            Comparison::Greater => Some(self.ledger.acquire(()).await),
+            Comparison::Equal => None,
         };
         let result = receipt.await;
         if (delta > 0 && result.is_ok()) || (delta < 0 && result.is_err()) {

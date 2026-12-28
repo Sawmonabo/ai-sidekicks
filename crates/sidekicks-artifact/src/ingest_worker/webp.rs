@@ -76,7 +76,7 @@ pub(super) fn write_animation(
             .get(FILE_HEADER.len()..)
             .filter(|chunk| chunk.starts_with(b"VP8L"))
             .ok_or(CoverError::Webp)?;
-        let length = u32::try_from(16 + chunk.len()).map_err(|_| CoverError::Webp)?;
+        let length = u32::try_from(16 + chunk.len()).map_err(CoverError::WebpLength)?;
         output.write_all(b"ANMF")?;
         output.write_all(&length.to_le_bytes())?;
         output.write_all(&(area.x / 2).to_le_bytes()[..3])?;
@@ -103,7 +103,8 @@ pub(super) async fn finish_animation(
     if !prefix.starts_with(FILE_HEADER) {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let length = u32::try_from(size - 8).map_err(|_| io::ErrorKind::InvalidData)?;
+    let length = u32::try_from(size - 8)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     prefix[4..8].copy_from_slice(&length.to_le_bytes());
     file.seek(io::SeekFrom::Start(4)).await?;
     file.write_all(&prefix[4..8]).await?;

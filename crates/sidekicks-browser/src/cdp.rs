@@ -27,7 +27,7 @@ pub(crate) use children::SignInTarget;
 
 /// A browser operation can fail at either host, in transit or in the page itself.
 pub type Result<T> = std::result::Result<T, sidekicks_workflow::engine::ports::PortError>;
-/// Chromium bounds a single DevTools message to this many bytes.
+/// Chromium bounds a single `DevTools` message to this many bytes.
 pub(crate) const PIPE_MESSAGE_LIMIT: usize = 100 * 1024 * 1024;
 /// Upper bound for a debugger operation and its completion event.
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);

@@ -121,7 +121,7 @@ impl<L: PageLink + 'static> Browser<L> {
                     self.inner
                         .pages
                         .visit(VisitSource::Accounting, &visits)
-                        .await?
+                        .await?;
                 }
             }
             document.snapshots.persisted(&visits);

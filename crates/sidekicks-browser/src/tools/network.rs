@@ -1,6 +1,7 @@
 //! A session's routes and network emulation apply to its own current and future tabs.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
@@ -107,7 +108,7 @@ impl Route {
         }
         let mut line = format!("{}. {}", index + 1, self.pattern);
         if !details.is_empty() {
-            line.push_str(&format!(" ({})", details.join(", ")));
+            write!(line, " ({})", details.join(", "))?;
         }
         Ok(line)
     }

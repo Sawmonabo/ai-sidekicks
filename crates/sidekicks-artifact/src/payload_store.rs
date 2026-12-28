@@ -78,8 +78,8 @@ pub struct ContentHash(String);
 #[error("the stored text is not a sha256 content hash")]
 pub struct NotAContentHash;
 
-// A disk task must keep the key even if its async caller is canceled. Keying by the
-// complete path also excludes other holders of this same store.
+/// A disk task keeps the key even if its async caller is canceled. Keying by the
+/// complete path also excludes other holders of this same store.
 pub(crate) static OBJECTS: LazyLock<KeyedLock<PathBuf>> = LazyLock::new(KeyedLock::new);
 
 /// The content-addressed payload store under one folder.
@@ -246,7 +246,13 @@ impl PayloadStore {
         size: SafeInt<0>,
     ) -> Result<String, ArtifactError> {
         let bytes = self.read_bytes(content_hash, size.get(), None).await?;
-        String::from_utf8(bytes).map_err(|_| changed_payload().into())
+        String::from_utf8(bytes).map_err(|error| {
+            tracing::debug!(
+                error = &error.utf8_error() as &(dyn Error + 'static),
+                "The stored text payload is not UTF-8"
+            );
+            changed_payload().into()
+        })
     }
 
     /// Read only the requested window. Check the digest whenever the entire object is read.

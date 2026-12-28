@@ -81,7 +81,7 @@ fn native_path_name(relative: &Path) -> Option<ComposedText> {
     managed_name(PathRules::NATIVE.posix_form(&name))
 }
 
-// Validate both files and folder-only reports, including those received from a distribution.
+/// Validate both files and folder-only reports, including those received from a distribution.
 pub(crate) fn managed_name(path: String) -> Option<ComposedText> {
     if path.contains('\0')
         || path.split('/').any(|part| {

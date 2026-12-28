@@ -24,8 +24,11 @@ use crate::tools::actions;
 /// A release belongs to its own press, even where the platform raises a menu on down.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pair {
+    /// A mouse press paired with release of the same button.
     Button(PreviewMouseButton),
+    /// A press of the dedicated context menu key.
     ContextMenu,
+    /// An F10 release paired with a Shift+F10 press.
     F10,
 }
 
@@ -111,13 +114,12 @@ pub(super) async fn send(
         .await?;
     if let Some(trigger) = trigger
         && !worlds.is_empty()
+        && let Err(error) = menu::read(page, id, &device, trigger, worlds).await
     {
-        if let Err(error) = menu::read(page, id, &device, trigger, worlds).await {
-            tracing::debug!(
-                error = error.as_ref(),
-                "The page changed while reading its menu"
-            );
-        }
+        tracing::debug!(
+            error = error.as_ref(),
+            "The page changed while reading its menu"
+        );
     }
     Ok(PreviewScreencastInputSendResponse { message_id })
 }
@@ -170,7 +172,7 @@ fn trigger(input: &Input) -> (Option<Trigger>, Option<Pair>) {
                 _ => return (None, None),
             }
         }
-        _ => return (None, None),
+        Input::Mouse { .. } | Input::Wheel { .. } | Input::Touch { .. } => return (None, None),
     };
     if pressed == (phase == Phase::Press) {
         (Some(Trigger { point, pair }), None)

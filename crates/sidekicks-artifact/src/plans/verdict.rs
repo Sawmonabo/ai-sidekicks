@@ -331,48 +331,48 @@ impl PlanVerdicts {
         caller_statements: Vec<WriteStatement>,
     ) -> (SessionEventDraft, SessionEventLinkage) {
         let plan_id = *hold.key();
-        let (state, fresh_session_id, event) = match verdict {
+        let resolved_at = WireInstant::now();
+        let settle = |state, destination: Option<&SessionId>| {
+            settle_verdict_statement(
+                session_id,
+                &plan_id,
+                state,
+                destination,
+                &device_id,
+                &resolved_at,
+            )
+        };
+        let (statement, event) = match verdict {
             PlanSettleVerdict::Keep => (
-                PlanState::Open,
-                None,
+                settle(PlanState::Open, None),
                 SessionEvent::PlanKept(PlanKeptPayload {
                     plan_id,
                     session_id,
-                    device_id: device_id.clone(),
+                    device_id,
                 }),
             ),
             PlanSettleVerdict::Build => (
-                PlanState::Accepted,
-                None,
+                settle(PlanState::Accepted, None),
                 SessionEvent::PlanAccepted(PlanAcceptedPayload {
                     plan_id,
                     session_id,
-                    device_id: device_id.clone(),
+                    device_id,
                 }),
             ),
             PlanSettleVerdict::HandOff { fresh_session_id } => (
-                PlanState::HandedOff,
-                Some(fresh_session_id),
+                settle(PlanState::HandedOff, Some(&fresh_session_id)),
                 SessionEvent::PlanHandedOff(PlanHandedOffPayload {
                     plan_id,
                     session_id,
                     fresh_session_id,
-                    device_id: device_id.clone(),
+                    device_id,
                 }),
             ),
         };
         let event = SessionEventDraft::of_session(session_id, &event)
             .expect("a plan verdict's payload names only checked ids");
-        let resolved_at = WireInstant::now();
         let mut transactional_prelude = Vec::with_capacity(1 + caller_statements.len());
-        transactional_prelude.push(settle_verdict_statement(
-            session_id,
-            &plan_id,
-            state,
-            fresh_session_id.as_ref(),
-            &device_id,
-            &resolved_at,
-        ));
+        transactional_prelude.push(statement);
         transactional_prelude.extend(caller_statements);
         (
             event,

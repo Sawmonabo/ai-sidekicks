@@ -72,7 +72,7 @@ impl UploadAdmission {
 
 impl Spool {
     /// A chooser or peer transfer already owns this private directory and its cleanup.
-    pub(crate) fn temporary(folder: StoredTree, name: PathBuf) -> io::Result<(Arc<Self>, File)> {
+    pub(crate) fn temporary(folder: StoredTree, name: &Path) -> io::Result<(Arc<Self>, File)> {
         Self::create_named(folder, name, None)
     }
 
@@ -81,19 +81,17 @@ impl Spool {
     /// copy. The operation owns cleanup, including after an interrupted handoff.
     pub(crate) fn prepare_transfer(
         folder: &StoredTree,
-        name: PathBuf,
+        name: &Path,
         hash: &ContentHash,
         size: u64,
         input: File,
         canceled: impl Fn() -> bool,
     ) -> io::Result<Self> {
-        let path = folder.path().join(&name);
-        let claim = OBJECTS
-            .try_acquire(path.clone())
-            .map_err(|_| io::ErrorKind::AlreadyExists)?;
+        let path = folder.path().join(name);
+        let claim = Self::claim(&path)?;
         let parent = folder.held()?;
         let mut file = parent
-            .open_log_file(folder.path(), &name, true)?
+            .open_log_file(folder.path(), name, true)?
             .ok_or(io::ErrorKind::NotFound)?;
         let length = file.metadata()?.len();
         if length > size {
@@ -102,14 +100,14 @@ impl Spool {
         if length < size || !hash.matches_file(file.try_clone()?, size, &canceled)? {
             // Never repair an I/O failure, cancellation, or a displaced name.
             folder.verify()?;
-            parent.verify_log_file(folder.path(), &name, &file)?;
+            parent.verify_log_file(folder.path(), name, &file)?;
             file.rewind()?;
             copy_checked(input, hash, size, &mut file, &canceled)?;
         }
         file.sync_all()?;
-        parent.verify_log_file(folder.path(), &name, &file)?;
+        parent.verify_log_file(folder.path(), name, &file)?;
         let (original, facts) = parent
-            .open_isolated_file(folder.path(), &name)?
+            .open_isolated_file(folder.path(), name)?
             .ok_or(io::ErrorKind::NotFound)?;
         if open_file_identity(&file)? != facts.identity {
             return Err(changed_payload());
@@ -130,25 +128,30 @@ impl Spool {
     pub(crate) fn create(write: SpoolWrite) -> io::Result<(Arc<Self>, File)> {
         Self::create_named(
             write.folder,
-            PathBuf::from(mint_uuid_v7().to_string()),
+            Path::new(&mint_uuid_v7().to_string()),
             Some(write.work),
         )
     }
 
+    // Spool creation never waits for a prior owner of the same name.
+    fn claim(path: &Path) -> io::Result<KeyHold<'static, PathBuf>> {
+        OBJECTS
+            .try_acquire(path.to_owned())
+            .map_err(|_wait| io::Error::from(io::ErrorKind::AlreadyExists))
+    }
+
     fn create_named(
         folder: StoredTree,
-        name: PathBuf,
+        name: &Path,
         work: Option<TaskTrackerToken>,
     ) -> io::Result<(Arc<Self>, File)> {
-        let path = folder.path().join(&name);
-        let claim = OBJECTS
-            .try_acquire(path.clone())
-            .map_err(|_| io::ErrorKind::AlreadyExists)?;
+        let path = folder.path().join(name);
+        let claim = Self::claim(&path)?;
         let parent = folder.held()?;
-        let stage = HeldTemporary::create_private(parent, folder.path(), || name.clone())
+        let stage = HeldTemporary::create_private(parent, folder.path(), || name.to_owned())
             .map_err(io::Error::other)?;
         let (original, facts) = parent
-            .open_isolated_file(folder.path(), &name)?
+            .open_isolated_file(folder.path(), name)?
             .ok_or(io::ErrorKind::NotFound)?;
         if open_file_identity(stage.file())? != facts.identity || facts.size != 0 {
             return Err(changed_payload());
@@ -316,9 +319,7 @@ impl crate::payload_store::PayloadStore {
         let parent = path.parent().ok_or_else(invalid_path)?;
         let folder =
             RemovalRoot::open(parent.parent().ok_or_else(invalid_path)?)?.select(parent)?;
-        let claim = OBJECTS
-            .try_acquire(path.clone())
-            .map_err(|_wait| io::Error::from(io::ErrorKind::AlreadyExists))?;
+        let claim = Spool::claim(&path)?;
         let (original, facts) = folder
             .held()?
             .open_isolated_file(

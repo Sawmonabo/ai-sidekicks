@@ -108,8 +108,8 @@ impl StagedAttachmentStore {
             spool = result.spool;
             content_hash = result.content_hash;
             size_bytes = result.size_bytes.get();
-        } else if mime_type == "application/pdf" {
-            if let Some(page) = pipeline
+        } else if mime_type == "application/pdf"
+            && let Some(page) = pipeline
                 .worker
                 .first_page(
                     pipeline
@@ -119,13 +119,12 @@ impl StagedAttachmentStore {
                     Arc::clone(&pipeline.admission),
                 )
                 .await
-            {
-                page_count = SafeInt::new(u64::from(page.page_count));
-                natural_size = Some(page.size);
-                content_hash = page.content_hash;
-                size_bytes = page.size_bytes.get();
-                spool = page.spool;
-            }
+        {
+            page_count = SafeInt::new(u64::from(page.page_count));
+            natural_size = Some(page.size);
+            content_hash = page.content_hash;
+            size_bytes = page.size_bytes.get();
+            spool = page.spool;
         }
         let mut reader = spool.reader(size_bytes).await?;
         if mime_type == "application/pdf" && page_count.is_none() {

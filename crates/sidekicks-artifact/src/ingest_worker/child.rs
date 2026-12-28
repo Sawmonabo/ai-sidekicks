@@ -355,14 +355,15 @@ impl IngestWorker {
 }
 
 fn cover_failure(error: IngestChildError) -> ArtifactError {
-    match error {
-        IngestChildError::Spool(failure) => failure,
-        cause => DomainError::new(
+    if let IngestChildError::Spool(failure) = error {
+        failure
+    } else {
+        DomainError::new(
             "Couldn't cover the picture",
             RefusalCode::SessionAttachmentRefused,
         )
-        .with_source(cause)
-        .into(),
+        .with_source(error)
+        .into()
     }
 }
 

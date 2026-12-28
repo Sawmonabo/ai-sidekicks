@@ -85,9 +85,13 @@ pub(crate) struct IngestedCopy {
 pub(crate) enum Spooled {
     /// Every byte of the source, with what was counted as it was written.
     Whole {
+        /// Digest of the complete source as copied.
         content_hash: ContentHash,
+        /// Prefix used to identify the media type.
         leading_bytes: Vec<u8>,
+        /// Whether the entire source is valid UTF-8.
         is_utf8: bool,
+        /// Number of bytes copied to the spool.
         size_bytes: u64,
     },
     /// The source failed to read.

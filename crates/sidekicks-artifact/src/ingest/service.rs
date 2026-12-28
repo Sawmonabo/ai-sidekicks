@@ -150,7 +150,7 @@ enum IngestStream {
     /// Taking chunks.
     Open(Box<OpenStream>),
     /// Completed, held to answer a resent completion.
-    Completed(CompletedStream),
+    Completed(Box<CompletedStream>),
 }
 
 /// The streams of every session, their start keys, and the completed ones oldest first.
@@ -537,12 +537,12 @@ impl ArtifactIngestService {
             // Dropping the open stream gives its place and reservation back.
             registry.streams.insert(
                 ingest_id.clone(),
-                IngestStream::Completed(CompletedStream {
+                IngestStream::Completed(Box::new(CompletedStream {
                     start_key: stream.start_key,
                     opened_at: stream.opened_at,
                     response: response.clone(),
                     committed_content_hash: content_hash,
-                }),
+                })),
             );
             hold_completed(&mut registry, ingest_id);
         }

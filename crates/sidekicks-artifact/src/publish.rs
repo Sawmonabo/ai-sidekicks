@@ -315,7 +315,7 @@ impl ArtifactPublishService {
 }
 
 /// A producer may supply a more specific type for its own text or binary data. The signature
-/// alone routes a file to PDFium, even when a workflow step calls it something else.
+/// alone routes a file to `PDFium`, even when a workflow step calls it something else.
 pub(crate) fn produced_media_type(
     format: Option<file_format::FileFormat>,
     declared: String,

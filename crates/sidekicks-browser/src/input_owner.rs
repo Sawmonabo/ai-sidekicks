@@ -176,8 +176,7 @@ impl Action<'_> {
     pub(crate) fn pending(self) -> Vec<oneshot::Receiver<PathBuf>> {
         lock(&self.0.active)
             .take()
-            .map(|inputs| inputs.started)
-            .unwrap_or_default()
+            .map_or_default(|inputs| inputs.started)
     }
 }
 

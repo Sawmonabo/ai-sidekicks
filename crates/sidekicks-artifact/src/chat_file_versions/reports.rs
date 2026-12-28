@@ -181,7 +181,10 @@ impl ChatFileVersions {
                         | RefusalCode::SessionHistoryDamaged
                 ),
                 ChatFileVersionError::Artifact(ArtifactError::WithCleanup(_)) => false,
-                _ => true,
+                ChatFileVersionError::Artifact(_)
+                | ChatFileVersionError::CallAlreadyOpen { .. }
+                | ChatFileVersionError::FolderUsage(_)
+                | ChatFileVersionError::Several(_) => true,
             },
         )
         .await

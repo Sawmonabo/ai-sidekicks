@@ -2,6 +2,7 @@
 //! The receiver selects every payload by validated digest, never by a sender's path.
 
 use std::collections::{HashMap, HashSet};
+use std::error::Error;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -55,8 +56,17 @@ fn changed() -> TransferError {
     TransferError::Refused("A session attachment changed or is unavailable")
 }
 
+// Keep the validation cause local. The refusal must never include the transferred value.
+fn invalid_field(error: impl Error + 'static) -> TransferError {
+    tracing::debug!(
+        error = &error as &(dyn Error + 'static),
+        "An attachment field failed transfer validation"
+    );
+    changed()
+}
+
 fn hash(item: &Attachment) -> Result<ContentHash, TransferError> {
-    ContentHash::from_stored(item.manifest.digest.as_str().to_owned()).map_err(|_| changed())
+    ContentHash::from_stored(item.manifest.digest.as_str().to_owned()).map_err(invalid_field)
 }
 
 fn staged(root: &StoredTree, hash: &ContentHash) -> io::Result<File> {
@@ -138,7 +148,7 @@ fn relative_version(
         ChatEntry::Root
     } else {
         let entry = rest.strip_prefix('/').ok_or_else(changed)?;
-        ChatEntry::Relative(FilesystemPath::new(entry.to_owned()).map_err(|_| changed())?)
+        ChatEntry::Relative(FilesystemPath::new(entry.to_owned()).map_err(invalid_field)?)
     }))
 }
 
@@ -303,7 +313,7 @@ fn existing(
                 ]),
                 expected_row_count: Some(1),
             });
-            preserve_shared_version(statements, row.manifest.id, mount, path, version);
+            preserve_shared_version(statements, row.manifest.id, mount, &path, version);
         }
     }
     Ok(true)
@@ -316,7 +326,7 @@ fn preserve_shared_version(
     statements: &mut Vec<WriteStatement>,
     original: ArtifactId,
     mount: String,
-    path: FilesystemPath,
+    path: &FilesystemPath,
     version: i64,
 ) {
     let entry = mint_artifact_id().to_string();
@@ -414,7 +424,7 @@ impl TransferAttachments for PayloadStore {
                 ]),
                 expected_row_count: Some(1),
             });
-            let id = ArtifactId::new(&ids.map(original)).map_err(|_| changed())?;
+            let id = ArtifactId::new(&ids.map(original)).map_err(invalid_field)?;
             append(&mut statements, row, id, hash, ids, None)?;
         }
         let transcript = seed
@@ -561,13 +571,13 @@ impl TransferAttachments for PayloadStore {
                 root.verify()?;
                 let hold = OBJECTS
                     .try_acquire(self.object_path_of(&hash))
-                    .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+                    .map_err(|_wait| io::Error::from(io::ErrorKind::WouldBlock))?;
                 let canceled = || cancel.is_cancelled();
                 if let Some(stored) = self.open(&hash, Some(size)).none_if_missing()? {
                     self.confirm_object(&hash, stored, size, canceled)?;
                 } else {
                     let name = PathBuf::from(format!("prepared-{}", hash.hex()));
-                    let spool = Spool::prepare_transfer(root, name, &hash, size, input, canceled)?;
+                    let spool = Spool::prepare_transfer(root, &name, &hash, size, input, canceled)?;
                     if activate {
                         self.move_into_store(&spool, &hash, size)?;
                     }
@@ -578,9 +588,8 @@ impl TransferAttachments for PayloadStore {
                 verified.insert(hash.clone(), payload);
             }
             let workspace = match (&row.workspace_path, &destination) {
-                (None, _) => None,
+                (None, _) | (Some(ChatEntry::Root), Some(_)) => None,
                 (Some(_), None) => return Err(changed()),
-                (Some(ChatEntry::Root), Some(_)) => None,
                 (Some(ChatEntry::Relative(path)), Some(mount)) => Some(ChatFolderPath {
                     repo_mount_id: *mount,
                     path: managed_name(path.as_str().to_owned()).ok_or_else(changed)?,
@@ -588,7 +597,7 @@ impl TransferAttachments for PayloadStore {
             };
             let original = row.manifest.id;
             let id = if ids.destination != ids.source {
-                ArtifactId::new(&ids.map(original)).map_err(|_| changed())?
+                ArtifactId::new(&ids.map(original)).map_err(invalid_field)?
             } else if row.workspace_path.is_some()
                 && !files.required.contains(&original)
                 && !files.published.contains(&original)
@@ -644,17 +653,17 @@ fn append(
         .preview_of
         .map(|(parent, count)| ArtifactId::new(&ids.map(parent)).map(|parent| (parent, count)))
         .transpose()
-        .map_err(|_| changed())?;
+        .map_err(invalid_field)?;
     let run_id = manifest
         .run_id
         .map(|run| RunId::new(&ids.map(run)))
         .transpose()
-        .map_err(|_| changed())?;
+        .map_err(invalid_field)?;
     let plan_id = row
         .plan
         .map(|id| PlanId::new(&ids.map(id)))
         .transpose()
-        .map_err(|_| changed())?;
+        .map_err(invalid_field)?;
     append_manifest_rows(
         statements,
         PublishedManifest {

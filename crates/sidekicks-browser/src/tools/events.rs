@@ -431,7 +431,7 @@ impl Events {
     pub(crate) fn observe(&self, session: &str, method: &str, params: Value) -> Result<bool> {
         match method {
             "Page.screencastFrame" if self.session == session => {
-                self.cast.frame(&params, self.snapshots.view_generation())?
+                self.cast.frame(&params, self.snapshots.view_generation())?;
             }
             "WebMCP.toolsAdded" | "WebMCP.toolsRemoved" => {
                 let mut changed = false;
@@ -477,7 +477,7 @@ impl Events {
                 drop(self.drag.send(params));
             }
             "Page.javascriptDialogOpening" => {
-                *lock(&self.dialog) = Some(Registration::open(session, params))
+                *lock(&self.dialog) = Some(Registration::open(session, params));
             }
             "Page.javascriptDialogClosed" => {
                 lock(&self.dialog).take_if(|entry| {
@@ -487,7 +487,7 @@ impl Events {
             }
             // Native picker requests intercepted by Chromium have no file input to answer.
             "Page.fileChooserOpened" if params["backendNodeId"].is_u64() => {
-                *lock(&self.chooser) = Some(Registration::open(session, params))
+                *lock(&self.chooser) = Some(Registration::open(session, params));
             }
             "Page.frameStartedLoading" | "Page.frameStoppedLoading"
                 if self.session == session
@@ -803,6 +803,7 @@ impl Events {
         }
     }
 
+    /// Describe the pending dialog or file chooser and the tool that can answer it.
     pub(crate) fn modal(&self) -> Option<String> {
         if let Some(dialog) = lock(&self.dialog).as_ref() {
             let held = dialog.borrow();

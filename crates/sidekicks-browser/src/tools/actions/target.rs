@@ -210,7 +210,7 @@ fn center(quad: [Point; 4], viewport: Viewport) -> Option<Point> {
 }
 
 impl Element<'_> {
-    fn utility_call(&self, function: &str, args: Value) -> Value {
+    fn utility_call(&self, function: &str, args: &Value) -> Value {
         json!({
             "objectId":self.reference.utility,
             "functionDeclaration":function,
@@ -219,7 +219,7 @@ impl Element<'_> {
         })
     }
 
-    async fn utility(&self, page: &Page, function: &str, args: Value) -> Result<Value> {
+    async fn utility(&self, page: &Page, function: &str, args: &Value) -> Result<Value> {
         let reply = page
             .commands(Some(self.admission))
             .call(
@@ -258,7 +258,7 @@ impl Element<'_> {
 
     async fn viewport(&self, page: &Page) -> Result<Viewport> {
         Ok(serde_json::from_value(
-            self.utility(page, VIEWPORT, Value::Null).await?,
+            self.utility(page, VIEWPORT, &Value::Null).await?,
         )?)
     }
 
@@ -289,7 +289,7 @@ impl Element<'_> {
         let id = mint_uuid_v7().to_string();
         let setup = self.utility_call(
             INTERCEPT,
-            json!({"id":id, "kind":kind, "point":point.json()}),
+            &json!({"id":id, "kind":kind, "point":point.json()}),
         );
         let stop = json!({
             "objectId":self.reference.utility, "functionDeclaration":STOP,
@@ -341,7 +341,7 @@ impl Element<'_> {
         };
         for (owner, transform) in owners.iter().zip(parents) {
             if owner
-                .utility(page, HIT, transform.local(point).json())
+                .utility(page, HIT, &transform.local(point).json())
                 .await?
                 != true
             {
@@ -362,7 +362,7 @@ impl Element<'_> {
                 Some(guard)
             }
             Action::Drag | Action::Edit | Action::Inspect => {
-                if self.utility(page, HIT, local.json()).await? != true {
+                if self.utility(page, HIT, &local.json()).await? != true {
                     return Ok(None);
                 }
                 None
@@ -410,7 +410,7 @@ impl Element<'_> {
                     .utility(
                         page,
                         READY,
-                        json!({"enabled":enabled,"alignment":alignment}),
+                        &json!({"enabled":enabled,"alignment":alignment}),
                     )
                     .await?
                     != true

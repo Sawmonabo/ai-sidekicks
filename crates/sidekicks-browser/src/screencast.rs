@@ -15,6 +15,7 @@ use sidekicks_contracts::preview::screencast::{
     PreviewScreencastSubscribeRequest,
 };
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::BoolLiteral;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::cdp::{Page, Result};
@@ -189,7 +190,7 @@ impl<L: PageLink + 'static> Browser<L> {
                         .edit(page, &call.message_id, &call.edit, &watching, &cancel)
                         .await?;
                     return Ok(PreviewMenuEditResponse {
-                        applied: Default::default(),
+                        applied: BoolLiteral::default(),
                     });
                 }
                 self.inner

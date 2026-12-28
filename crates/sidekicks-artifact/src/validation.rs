@@ -64,7 +64,7 @@ macro_rules! marks_member {
     };
 }
 
-// The structured annotation part stored beside the frozen image.
+/// The structured annotation part stored beside the frozen image.
 pub(crate) const MARKS_MEMBER: &str = marks_member!();
 
 /// Only the in-process ingest of a user's file can supply marks. Other manifests may keep
@@ -308,8 +308,8 @@ pub(crate) fn keep_leading_bytes(leading_bytes: &mut Vec<u8>, chunk: &[u8]) {
     leading_bytes.extend_from_slice(&chunk[..room.min(chunk.len())]);
 }
 
-// The media type recorded for a payload whose leading bytes name `format`, or none: that format's,
-// else the declared text type or plain text for UTF-8 bytes, else an unknown binary.
+/// Use the detected format, falling back to declared or plain text for UTF-8 bytes
+/// and to an unknown binary type for other bytes.
 pub(crate) fn media_type_of(
     format: Option<FileFormat>,
     is_utf8: bool,

@@ -273,100 +273,241 @@ pub(super) async fn find(page: &crate::cdp::Commands<'_>, args: &Value) -> Resul
 }
 
 const SHIFT: u8 = 8;
+const KEY_EVENT: &str = "Input.dispatchKeyEvent";
+
+fn resolve_key(key: &str) -> &str {
+    match key {
+        "ControlOrMeta" if sidekicks_platforms::browser_uses_editing_commands() => "Meta",
+        "ControlOrMeta" => "Control",
+        "\n" | "\r" => "Enter",
+        _ => key,
+    }
+}
 
 fn modifier(key: &str) -> u8 {
-    match key {
+    match resolve_key(key) {
         "Alt" => 1,
         "Control" => 2,
-        "ControlOrMeta" => {
-            if sidekicks_platforms::browser_uses_editing_commands() {
-                4
-            } else {
-                2
-            }
-        }
         "Meta" => 4,
         "Shift" => SHIFT,
         _ => 0,
     }
 }
 
-/// Prefer an exact physical key when a device provides one, then match the key label.
+/// Prefer a device's physical code, then a named key or a label on the main keyboard.
 pub(crate) fn layout_key(physical: &str, key: &str) -> Option<(&'static str, &'static Value)> {
     let layout = LAYOUT.as_object().expect("a keyboard map");
+    let key = resolve_key(key);
     layout
-        .iter()
-        .find(|(code, _)| code.as_str() == physical)
+        .get_key_value(physical)
+        .or_else(|| layout.get_key_value(key))
         .or_else(|| {
-            layout.iter().find(|(code, item)| {
-                code.as_str() == key || item["key"] == key || item["shiftKey"] == key
+            layout.iter().find(|(_, item)| {
+                (item["key"] == key || item["shiftKey"] == key)
+                    && (key.len() != 1 || item.get("location").is_none())
             })
         })
         .map(|(code, item)| (code.as_str(), item))
 }
 
+struct Key {
+    code: &'static str,
+    label: &'static str,
+    text: &'static str,
+    virtual_code: &'static Value,
+    location: u64,
+}
+
+impl Key {
+    fn lookup(name: &str, modifiers: u8) -> Option<Self> {
+        let (code, item) = layout_key("", name)?;
+        // A literal already names the intended character. Only a physical key
+        // such as Digit1 changes its label when Shift is held.
+        let shifted = item["shiftKey"] == name || (code == name && modifiers & SHIFT != 0);
+        let label = shifted
+            .then(|| item["shiftKey"].as_str())
+            .flatten()
+            .or_else(|| item["key"].as_str())?;
+        let text = match modifiers {
+            0 | SHIFT if label.chars().count() == 1 => label,
+            0 | SHIFT => item["text"].as_str().unwrap_or_default(),
+            _ => "",
+        };
+        let virtual_code = shifted
+            .then(|| item.get("shiftKeyCode"))
+            .flatten()
+            .or_else(|| item.get("keyCodeWithoutLocation"))
+            .unwrap_or(&item["keyCode"]);
+        Some(Self {
+            code,
+            label,
+            text,
+            virtual_code,
+            location: item["location"].as_u64().unwrap_or_default(),
+        })
+    }
+
+    fn events(&self, held: u8, chord: &str) -> (Value, Value) {
+        let release = json!({
+            "type":"keyUp", "modifiers":held, "key":self.label, "code":self.code,
+            "windowsVirtualKeyCode":self.virtual_code, "location":self.location,
+            "isKeypad":self.location == 3
+        });
+        let mut press = release.clone();
+        press["type"] = if self.text.is_empty() {
+            "rawKeyDown"
+        } else {
+            "keyDown"
+        }
+        .into();
+        press["modifiers"] = (held | modifier(self.label)).into();
+        press["text"] = self.text.into();
+        press["unmodifiedText"] = self.text.into();
+        if sidekicks_platforms::browser_uses_editing_commands()
+            && let Some(commands) = EDITING.get(chord)
+        {
+            press["commands"] = if commands.is_array() {
+                commands.clone()
+            } else {
+                json!([commands])
+            };
+        }
+        (press, release)
+    }
+}
+
+// Keep the common single key inline. A chord owes a release for every accepted
+// press, including the one whose debugger reply we may still be waiting for.
+#[derive(Default)]
+struct PressedKeys {
+    current: Option<Cleanup>,
+    earlier: Vec<Cleanup>,
+    retrying: bool,
+}
+
+impl PressedKeys {
+    async fn press(
+        &mut self,
+        page: &Page,
+        key: &Key,
+        held: u8,
+        chord: &str,
+        admission: &Admission<'_>,
+    ) -> Result<()> {
+        let (press, release) = key.events(held, chord);
+        page.connection
+            .call_checked(
+                Some(&page.session),
+                KEY_EVENT,
+                press,
+                Some(admission),
+                || {
+                    let guard = Cleanup::new(page, page.session.clone(), KEY_EVENT, release);
+                    if let Some(previous) = self.current.replace(guard) {
+                        self.earlier.push(previous);
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn drain(
+        current: &mut Option<Cleanup>,
+        earlier: &mut Vec<Cleanup>,
+        retrying: &mut bool,
+        mut result: Result<()>,
+    ) -> Result<()> {
+        while let Some(guard) = current.as_mut() {
+            if let Some(params) = guard.parameters.clone()
+                && let Err(error) = guard.end(params, None, || Ok(())).await
+            {
+                if result.is_ok() {
+                    result = Err(error);
+                } else {
+                    tracing::debug!(error = error.as_ref(), "Another key release failed");
+                }
+                // Acceptance clears the parameters even if the reply fails. Only an
+                // unsubmitted release gets a final attempt, including across cancellation.
+                if guard.parameters.is_some() && !*retrying {
+                    *retrying = true;
+                    continue;
+                }
+            }
+            // Never let Cleanup spawn a separate retry behind the next modifier.
+            guard.parameters = None;
+            *retrying = false;
+            *current = earlier.pop();
+        }
+        result
+    }
+}
+
+impl Drop for PressedKeys {
+    fn drop(&mut self) {
+        if self.earlier.is_empty()
+            && self
+                .current
+                .as_ref()
+                .is_none_or(|guard| guard.parameters.is_none())
+        {
+            return;
+        }
+        // A single task preserves reverse order even when canceled mid-chord.
+        let mut current = self.current.take();
+        let mut earlier = std::mem::take(&mut self.earlier);
+        let mut retrying = self.retrying;
+        tokio::spawn(async move {
+            if let Err(error) = Self::drain(&mut current, &mut earlier, &mut retrying, Ok(())).await
+            {
+                tracing::debug!(error = error.as_ref(), "Could not release a canceled key");
+            }
+        });
+    }
+}
+
 async fn key(page: &Page, chord: &str, admission: &Admission<'_>) -> Result<()> {
-    let (prefix, key) = chord
-        .rsplit_once('+')
-        .filter(|(_, key)| !key.is_empty())
-        .unwrap_or(("", chord));
-    let modifiers = prefix
-        .split('+')
-        .fold(0, |bits, part| bits | modifier(part));
-    let entry = layout_key("", key);
-    let Some((code, item)) = entry else {
-        if key.chars().count() != 1 {
-            return Err(format!("Unknown key '{key}'.").into());
+    let mut held = 0;
+    let mut prefix = Vec::new();
+    let mut name = chord;
+    // A plus at the start of a token is the literal key, as in Control++.
+    while let Some((part, rest)) = name.split_once('+').filter(|(part, _)| !part.is_empty()) {
+        let key = Key::lookup(part, held).ok_or_else(|| format!("Unknown key '{part}'."))?;
+        let mask = modifier(key.label);
+        if mask == 0 || held & mask != 0 {
+            return Err(format!("Invalid modifier '{part}'.").into());
+        }
+        prefix.push((key, held));
+        held |= mask;
+        name = rest;
+    }
+    let Some(key) = Key::lookup(name, held) else {
+        if name.chars().count() != 1 {
+            return Err(format!("Unknown key '{name}'.").into());
         }
         page.commands(Some(admission))
-            .send("Input.insertText", json!({"text":key}))
+            .send("Input.insertText", json!({"text":name}))
             .await?;
         return Ok(());
     };
-    let character = if modifiers & SHIFT != 0 {
-        item["shiftKey"].as_str()
-    } else {
-        None
+    let mut pressed = PressedKeys::default();
+    let result = async {
+        for (part, before) in prefix {
+            pressed
+                .press(page, &part, before, part.code, admission)
+                .await?;
+        }
+        pressed.press(page, &key, held, chord, admission).await
     }
-    .or_else(|| item["key"].as_str())
-    .unwrap_or(key);
-    let text = if matches!(modifiers, 0 | SHIFT) {
-        item["text"]
-            .as_str()
-            .unwrap_or(if character.chars().count() == 1 {
-                character
-            } else {
-                ""
-            })
-    } else {
-        ""
-    };
-    let mut params = json!({"type":if text.is_empty(){"rawKeyDown"}else{"keyDown"},"modifiers":modifiers,
-        "code":code,"key":character,"text":text,"windowsVirtualKeyCode":item["keyCode"],"location":item["location"].as_u64().unwrap_or(0)});
-    if sidekicks_platforms::browser_uses_editing_commands()
-        && let Some(commands) = EDITING.get(chord)
-    {
-        params["commands"] = if commands.is_array() {
-            commands.clone()
-        } else {
-            json!([commands])
-        };
-    }
-    let press = params.clone();
-    params["type"] = "keyUp".into();
-    params["text"] = "".into();
-    params["commands"] = json!([]);
-    let (release, _) = Cleanup::with_release(
-        page,
-        &page.session,
-        "Input.dispatchKeyEvent",
-        press,
-        params,
-        admission,
+    .await;
+    PressedKeys::drain(
+        &mut pressed.current,
+        &mut pressed.earlier,
+        &mut pressed.retrying,
+        result,
     )
-    .await?;
-    release.finish().await?;
-    Ok(())
+    .await
 }
 
 async fn field_value(page: &Page, args: &Value, admission: &Admission<'_>) -> Result<String> {
@@ -425,7 +566,7 @@ pub(super) async fn wait(
                 commands.wait_for_text(text, gone),
             ))
             .await?
-            .map_err(|_| format!("Timeout {}ms exceeded.", timeout.as_millis()))??;
+            .map_err(|_elapsed| format!("Timeout {}ms exceeded.", timeout.as_millis()))??;
         let (matched, state) = if visible {
             (text, "visible")
         } else {
@@ -537,7 +678,7 @@ pub(super) async fn perform(
                     .call(page, "function(){ this.focus(); }", Value::Null)
                     .await?;
                 for character in text.chars() {
-                    key(page, &character.to_string(), admission).await?;
+                    key(page, character.encode_utf8(&mut [0; 4]), admission).await?;
                 }
                 "pressSequentially"
             } else {
