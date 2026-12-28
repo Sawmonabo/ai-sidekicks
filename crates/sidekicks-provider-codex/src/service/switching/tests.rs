@@ -15,9 +15,13 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::app_server_protocol::{ACCOUNT_LOGIN_START_METHOD, MODEL_LIST_METHOD};
+use crate::app_server_protocol::{
+    ACCOUNT_LOGIN_START_METHOD, MODEL_LIST_METHOD, THREAD_SETTINGS_UPDATED_METHOD,
+};
+use crate::config_read::OPENAI_PROVIDER_ID;
 use crate::hooks::server::CodexHook;
 use crate::hooks::tools::CodexHookTools;
+use crate::permission_level::compose_codex_level_settings;
 use crate::run::routes::CodexRunBinding;
 use crate::run::start::CODEX_TURN_START_TIMEOUT;
 use crate::run::start::record::CodexTurnRequest;
@@ -559,6 +563,25 @@ impl TurnFixture {
         let start = self.start_a_turn().await;
         let script = &mut self.session.scripted.script;
         let task = &mut self.session.task;
+        // The session attached without a thread/start reply. Codex also reports the
+        // thread's model provider in its settings, which scopes the catalog read.
+        let settings = &task.record.thread_settings;
+        let level = compose_codex_level_settings(settings.level, &settings.profile_folders);
+        script.send(&json!({
+            "jsonrpc": "2.0",
+            "method": THREAD_SETTINGS_UPDATED_METHOD,
+            "params": {
+                "threadId": TEST_THREAD,
+                "threadSettings": {
+                    "model": settings.model,
+                    "modelProvider": OPENAI_PROVIDER_ID,
+                    "effort": null,
+                    "activePermissionProfile": {"id": level.permissions},
+                    "approvalPolicy": level.approval_policy,
+                    "approvalsReviewer": level.approvals_reviewer,
+                },
+            },
+        }));
         let responder = async {
             let catalog = script.next_sent().await;
             assert_eq!(catalog["method"], MODEL_LIST_METHOD, "{catalog}");
@@ -569,6 +592,7 @@ impl TurnFixture {
             script.send(&turn_started(turn_id));
         };
         tokio::time::timeout(Duration::from_secs(10), async {
+            task.handle_next().await;
             let (started, ()) = tokio::join!(task.drive(start), responder);
             started.expect("the turn starts");
             while task.record.active_turn_run(turn_id).is_none() {

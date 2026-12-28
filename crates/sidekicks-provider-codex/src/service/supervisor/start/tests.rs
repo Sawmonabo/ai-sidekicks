@@ -215,6 +215,10 @@ async fn only_managed_launches_carry_the_person_s_privacy_choices_last() {
             std::fs::create_dir(directory).expect("the account folder is made");
             bind_test_account(&service);
         }
+        service
+            .select_personal_home(None)
+            .await
+            .expect("the launch selects the person's settings folder");
         let executable = dependencies
             .program
             .resolve(service.home())

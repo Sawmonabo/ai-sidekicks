@@ -22,7 +22,7 @@ use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use sidekicks_std::mutex_lock::lock;
 
 use super::adoption::{
-    ADOPTED_THREAD, AdoptionScript, CONTINUATION_TURN, ROOT_TURN, adopt, cut_turn_end,
+    ADOPTED_THREAD, AdoptionScript, CONTINUATION_TURN, ROOT_TURN, RouteScript, adopt, cut_turn_end,
     cut_turn_listed, lead_run, page_turn, turn_ends,
 };
 use crate::run::steer::register_codex_steer;
@@ -42,7 +42,12 @@ async fn a_held_leads_running_continuation_ends_without_ending_the_run() {
     let service = start_scripted_joined_service(Some(test_provider_account_id()));
     let mut session = TestCodexSession::start_on(service).await;
     let folder = tempfile::tempdir().expect("the test makes a folder");
-    let run_id = Box::pin(open_held_running_continuation(&mut session, folder.path())).await;
+    let run_id = Box::pin(open_held_running_continuation(
+        &mut session,
+        folder.path(),
+        RouteScript::Unregistered,
+    ))
+    .await;
 
     let ended = turn_completed(ADOPTED_THREAD, CONTINUATION_TURN, "completed");
     session.task.handle(queued(&ended)).await;
@@ -71,7 +76,12 @@ async fn an_unechoed_answer_steer_ends_the_lead_and_gives_its_answers_back() {
     let service = start_scripted_joined_service(Some(test_provider_account_id()));
     let mut session = TestCodexSession::start_on(service).await;
     let folder = tempfile::tempdir().expect("the test makes a folder");
-    let run_id = Box::pin(open_held_running_continuation(&mut session, folder.path())).await;
+    let run_id = Box::pin(open_held_running_continuation(
+        &mut session,
+        folder.path(),
+        RouteScript::Verified,
+    ))
+    .await;
     let message_id = new_message_id();
     session.task.record.answer_steer_by_turn_id.insert(
         CONTINUATION_TURN.to_owned(),
@@ -135,15 +145,22 @@ fn queued(frame: &Value) -> CodexSessionInbound {
 // which answers still running with the continuation marked held, then opens it, its record and
 // routing becoming the test task's, so a frame handed to the task reaches the adopted conversation.
 // Answers the lead's run.
-async fn open_held_running_continuation(session: &mut TestCodexSession, folder: &Path) -> RunId {
+async fn open_held_running_continuation(
+    session: &mut TestCodexSession,
+    folder: &Path,
+    route: RouteScript,
+) -> RunId {
     let run_id = new_run_id();
     let adoption = adopt(
         session,
         vec![lead_run(run_id, RunState::WaitingForApproval)],
-        AdoptionScript::loaded_active(
-            json!([cut_turn_listed()]),
-            page_turn(CONTINUATION_TURN, "inProgress", ROOT_TURN),
-        ),
+        AdoptionScript {
+            route,
+            ..AdoptionScript::loaded_active(
+                json!([cut_turn_listed()]),
+                page_turn(CONTINUATION_TURN, "inProgress", ROOT_TURN),
+            )
+        },
     )
     .await;
     assert_eq!(adoption.answer_of(run_id), ProviderTurnAnswer::StillRunning);

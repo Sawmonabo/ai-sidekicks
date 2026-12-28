@@ -35,19 +35,22 @@ async fn the_switch_off_retires_once_a_held_conversation_lets_go() {
     let loaded = scripted.next_request("thread/loaded/list").await;
     let is_retired_before_the_read = retiring.is_finished();
     scripted.script.answer(&loaded, &json!({"data": []}));
+    // Retirement checks again after taking the terminal switch lock.
+    let recheck = scripted.next_request("thread/loaded/list").await;
+    scripted.script.answer(&recheck, &json!({"data": []}));
     retiring.await.expect("the retirement ends");
 
     assert!(!is_retired_before_the_read);
     assert!(!scripted.service.is_serving());
 }
 
-// Fails when the switch-off's failed wait leaves the folder with no service, which strands its
-// sessions on one nothing reaches, or puts it back over the service the folder took meanwhile.
+// A failed wait keeps the service available for a later stop without accepting new messages
+// on it or displacing a service the folder took meanwhile.
 #[rstest]
 #[case::the_slot_left_empty(false)]
 #[case::the_slot_filled_meanwhile(true)]
 #[tokio::test]
-async fn a_failed_switch_off_wait_puts_the_service_back_only_into_an_empty_slot(
+async fn a_failed_switch_off_wait_keeps_the_service_without_reclaiming_its_slot(
     #[case] is_slot_filled: bool,
 ) {
     let mut scripted = start_scripted_terminal_service();
@@ -71,15 +74,27 @@ async fn a_failed_switch_off_wait_puts_the_service_back_only_into_an_empty_slot(
         "error": {"code": -32603, "message": "the read failed"}}));
     retiring.await.expect("the retirement ends");
     let registered = registry.services();
+    let lasting = registry.lasting_services();
     registry
         .shutdown(DaemonStopIntent::Stop, daemon_stop_deadline())
         .await;
 
-    let expected = filling.unwrap_or_else(|| Arc::clone(&scripted.service));
-    assert!(
-        registered.len() == 1 && Arc::ptr_eq(&registered[0], &expected),
-        "the folder's service is not the one expected"
+    assert_eq!(
+        lasting
+            .iter()
+            .filter(|service| Arc::ptr_eq(service, &scripted.service))
+            .count(),
+        1,
+        "the retiring service must remain registered exactly once"
     );
+    if let Some(expected) = filling {
+        assert!(
+            registered.len() == 1 && Arc::ptr_eq(&registered[0], &expected),
+            "the folder's service is not the one expected"
+        );
+    } else {
+        assert!(registered.is_empty(), "the switch is off");
+    }
 }
 
 // Holds `THREAD` on the scripted service for a session, answering the first list read with one

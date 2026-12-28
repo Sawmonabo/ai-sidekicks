@@ -470,8 +470,7 @@ pub(crate) fn start_scripted_codex_service_whose_start_waits() -> ScriptedCodexS
     )
 }
 
-/// Starts the terminal service on the person's own folder with terminal reach on, its connection
-/// scripted by the test. Must be called within a runtime.
+/// Starts a scripted terminal service on the person's own folder within a runtime.
 #[cfg(test)]
 pub(crate) fn start_scripted_terminal_service() -> ScriptedCodexService {
     start_scripted_codex_service_on(
@@ -551,36 +550,39 @@ fn start_scripted_codex_service_in(
     program: Arc<dyn CodexProgramResolver>,
     events: Arc<dyn CodexServiceEvents>,
 ) -> ScriptedCodexService {
-    let dependencies = test_codex_service_dependencies(
+    let mut dependencies = test_codex_service_dependencies(
         folder.path(),
         program,
         events,
         Arc::new(UnrecordedChildren),
     );
     let socket: PathBuf = folder.path().join("codex.sock");
-    // The switching service is found on its own home, as the registry names it.
-    let codex_home = match home_kind {
-        CodexHomeKind::Switching => switching_home(&dependencies.data_folder),
-        CodexHomeKind::Account(_)
-        | CodexHomeKind::ApiKeyAccount(_)
-        | CodexHomeKind::PersonalFolder
-        | CodexHomeKind::CapabilityRead
-        | CodexHomeKind::McpSignIn
-        | CodexHomeKind::RemovedAccount
-        | CodexHomeKind::TokenStatusRead => folder.path().join("home"),
+    let codex_home = if home_kind == CodexHomeKind::Switching {
+        switching_home(&dependencies.data_folder)
+    } else {
+        folder.path().join("home")
     };
-    let (service, script) = script_codex_service(
-        CodexServiceHome {
-            codex_home,
-            kind: home_kind,
-        },
-        CodexServiceSocket {
-            path: socket.clone(),
-            home_socket: socket,
-        },
-        kind,
-        dependencies,
-    );
+    if home_kind == CodexHomeKind::PersonalFolder {
+        std::fs::create_dir(&codex_home).expect("the scripted personal folder is made");
+    }
+    // The OneHome registry sends both account and personal reads to this service.
+    if matches!(
+        home_kind,
+        CodexHomeKind::Account(_) | CodexHomeKind::PersonalFolder
+    ) {
+        Arc::get_mut(&mut dependencies)
+            .expect("the scripted service has not shared its dependencies")
+            .personal_home = PersonalHome::Selected(codex_home.clone());
+    }
+    let home = CodexServiceHome {
+        codex_home,
+        kind: home_kind,
+    };
+    let socket = CodexServiceSocket {
+        path: socket.clone(),
+        home_socket: socket,
+    };
+    let (service, script) = script_codex_service(home, socket, kind, dependencies);
     ScriptedCodexService {
         dependencies: Arc::clone(&service.dependencies),
         service,

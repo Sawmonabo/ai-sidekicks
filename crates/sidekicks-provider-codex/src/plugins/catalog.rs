@@ -183,7 +183,6 @@ mod tests {
     #[tokio::test]
     async fn catalog_reads_only_the_requested_row_and_releases_the_index_when_idle() {
         let mut scripted = start_scripted_terminal_service();
-        std::fs::create_dir_all(&scripted.service.home().codex_home).expect("terminal home");
         let mut driver = CodexDriver::new(&codex_test_driver_services());
         driver.registry = CodexServiceRegistry::holding(&scripted);
         let plugins = (0..314)
