@@ -290,6 +290,12 @@ impl TransferIds {
         Ok(())
     }
 
+    pub(super) fn copied_run(&self, run: RunId) -> Option<RunId> {
+        self.mapped
+            .get(&run.to_string())
+            .and_then(|id| RunId::new(id).ok())
+    }
+
     fn copying(&self) -> bool {
         self.source != self.destination
     }
@@ -446,6 +452,9 @@ impl SessionForks {
             .await?;
         let mut files = source.files;
         let mut capture = source.capture;
+        if self.files.windows.has_failed_capture(plan.session_id) {
+            capture.history.note_unrecorded_command();
+        }
         files.push(root.path().join("history"));
         check_cancel(cancel)?;
         let (working_files, workspace) = self

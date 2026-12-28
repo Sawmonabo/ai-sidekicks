@@ -4,9 +4,11 @@
 //! order they ran.
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
-use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OptionalExtension as _, named_params};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
@@ -19,11 +21,50 @@ use sidekicks_store::database::statement::{
 use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, safe_int_column, text_column,
 };
+use sidekicks_store::events::session::read::readable_event_sql;
 use sidekicks_workspace::git::turn_snapshot::diagnostics::CaptureStep;
 
 use super::{Checkpoint, CommandWindowId, ReachedBindings};
 use crate::checkpoints::schema::UncapturedTurnCause;
 use crate::run::turn_capture::LastRunSettled;
+
+pub(crate) mod transferred;
+
+static OPENING_WORDS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT json_extract(event.payload, '$.firstWords')
+         FROM session_checkpoints AS point
+         JOIN session_events AS event
+           ON event.session_id = point.session_id AND event.sequence = point.message_sequence
+         WHERE point.run_id = @run AND point.turn_number <= @turn AND event.type = '{}'
+           AND {} AND point.position = (SELECT min(position) FROM session_checkpoints
+                WHERE run_id = point.run_id AND turn_number = point.turn_number)
+         ORDER BY point.turn_number DESC LIMIT 1",
+        SessionEventType::UserMessageSent.as_str(),
+        readable_event_sql("event")
+    )
+});
+
+/// Read the nearest opening in the same readable prefix as the preview.
+pub(super) fn opening_words(
+    reader: &Connection,
+    run_id: RunId,
+    turn_number: SafeInt<1>,
+    bound: i64,
+) -> rusqlite::Result<String> {
+    Ok(reader
+        .prepare_cached(&OPENING_WORDS)?
+        .query_row(
+            named_params! {
+                "@run": run_id.text().as_str(),
+                "@turn": i64::from(turn_number),
+                "@read_bound": bound,
+            },
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| format!("Turn {}", i64::from(turn_number))))
+}
 
 // The turn end's row, under its checkpoint chosen in the write: the turn's latest, its start's or a
 // later steer's, where its edits and commands are kept, since no steer lands after the end. Only a

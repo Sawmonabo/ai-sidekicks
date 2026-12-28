@@ -56,6 +56,7 @@ use crate::agent_tree::{agent_queue_handle, child_queue_agent};
 use crate::agents::hand_over::copy_hand_over_brief;
 use crate::checkpoints::fork::ForkPoint;
 use crate::checkpoints::store::kept::fork_checkpoints;
+use crate::checkpoints::store::uncovered::transferred::WorkReader;
 use crate::checkpoints::store::{Checkpoint, insert_checkpoint_statement};
 use crate::create::transfer::{
     AttachmentSelection, TransferAttachments, TransferError, TransferIds,
@@ -125,6 +126,10 @@ struct CopiedRun {
 }
 
 impl CopiedRuns {
+    pub(in crate::create) fn contains(&self, run: RunId) -> bool {
+        self.0.contains_key(&run)
+    }
+
     pub(in crate::create) fn has_live(&self) -> bool {
         self.0.values().any(|run| !run.state.is_terminal())
     }
@@ -296,12 +301,11 @@ fn read_history(
     }
     let lead_run = prefix
         .ids
-        .mapped
-        .get(&selected.to_string())
-        .and_then(|id| RunId::new(id).ok())
-        .filter(|run| prefix.runs.0.contains_key(run))
+        .copied_run(selected)
+        .filter(|run| prefix.runs.contains(*run))
         .ok_or_else(|| refused("The message has no lead run"))?;
     let mut points = Vec::new();
+    let mut work = WorkReader::new(reader)?;
     for stored in fork_checkpoints(reader, damaged, parent)? {
         let mut point = stored.checkpoint;
         // An application of a cloud result stays with the checkout it changed.
@@ -311,11 +315,11 @@ fn read_history(
         let Some(sequence) = prefix.sequences.get(&i64::from(point.message_sequence)) else {
             continue;
         };
-        let Some(id) = prefix.ids.mapped.get(&point.run_id.to_string()) else {
+        let Some(run) = prefix.ids.copied_run(point.run_id) else {
             continue;
         };
         let original = point.clone();
-        point.run_id = RunId::new(id).expect("a minted run id");
+        point.run_id = run;
         point.session_id = fork;
         point.message_sequence = *sequence;
         point.checkpoint_id = SnapshotId::new(prefix.ids.map(point.checkpoint_id.as_str()))
@@ -327,6 +331,9 @@ fn read_history(
         prefix
             .statements
             .push(insert_checkpoint_statement(&point, opening));
+        let mut report = work.inherited(&original)?;
+        report.remap(|run| prefix.ids.copied_run(run));
+        prefix.statements.extend(report.statement(&point));
         points.push(ForkPoint {
             original,
             copy: point,

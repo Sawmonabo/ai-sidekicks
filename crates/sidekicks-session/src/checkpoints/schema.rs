@@ -149,6 +149,8 @@ CREATE TABLE session_checkpoints (
   turn_opening_id   TEXT,
   epoch             INTEGER NOT NULL CHECK(epoch >= 0),     -- the run's execution epoch
   position          INTEGER NOT NULL CHECK(position >= 0),  -- the prompt's run position
+  -- Display-only Undo evidence from computers whose files and capture refs are not here.
+  transferred_work  TEXT CHECK(transferred_work IS NULL OR json_valid(transferred_work)),
   created_at        TEXT NOT NULL,
   UNIQUE (session_id, message_sequence)
 ) STRICT;

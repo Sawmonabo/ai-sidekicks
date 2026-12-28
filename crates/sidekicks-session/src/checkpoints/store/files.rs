@@ -4,31 +4,27 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-use rusqlite::{Connection, OptionalExtension as _, named_params};
-use sidekicks_contracts::event::registry::SessionEventType;
+use rusqlite::{Connection, OptionalExtension as _};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{
     SessionRestoreAlsoChanged, SessionRestoreUncoveredWork, SnapshotId,
 };
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::cloud::store::{
     ACTIVE_BRING_BACKS, PENDING_BRING_BACKS, can_undo_bring_back,
 };
 use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
-use sidekicks_store::events::session::read::readable_event_sql;
 use sidekicks_workspace::git::worktree::creation::fork::ForkWorktree;
 use sidekicks_workspace::trust_envelope::is_contained_at;
 use sidekicks_workspace::working_folder::{SessionWorkingFolder, read_working_folder};
 
 use super::predecessor::Predecessor;
 use super::shadows::{Shadow, ShadowId, VolumeFolder, read_shadow, volume_folders};
-use super::uncovered::{UncoveredWork, uncovered_work};
+use super::uncovered::{UncoveredWork, opening_words, transferred, uncovered_work};
 use super::{
     Checkpoint, CheckpointBoundary, CheckpointVersion, CheckpointWrite, ReachedBindings,
     StoredCheckpointVersion, failed_edits,
@@ -42,41 +38,6 @@ use crate::checkpoints::schema::{
 };
 use crate::run::checkout::RunCheckout;
 use crate::run::turn_capture::LastRunSettled;
-
-static OPENING_WORDS: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT json_extract(event.payload, '$.firstWords')
-         FROM session_checkpoints AS point
-         JOIN session_events AS event
-           ON event.session_id = point.session_id AND event.sequence = point.message_sequence
-         WHERE point.run_id = @run AND point.turn_number <= @turn AND event.type = '{}'
-           AND {} AND point.position = (SELECT min(position) FROM session_checkpoints
-                WHERE run_id = point.run_id AND turn_number = point.turn_number)
-         ORDER BY point.turn_number DESC LIMIT 1",
-        SessionEventType::UserMessageSent.as_str(),
-        readable_event_sql("event")
-    )
-});
-
-fn opening_words(
-    reader: &Connection,
-    run_id: RunId,
-    turn_number: SafeInt<1>,
-    bound: i64,
-) -> rusqlite::Result<String> {
-    Ok(reader
-        .prepare_cached(&OPENING_WORDS)?
-        .query_row(
-            named_params! {
-                "@run": run_id.text().as_str(),
-                "@turn": i64::from(turn_number),
-                "@read_bound": bound,
-            },
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .unwrap_or_else(|| format!("Turn {}", i64::from(turn_number))))
-}
 
 const WINDOWS: &str = concat!(
     "SELECT commands.ignored_folders, commands.covered IS NOT 1
@@ -481,7 +442,8 @@ pub(in crate::checkpoints) fn capture_status(
             .exists(bindings.params().as_slice())?
         && !reader
             .prepare_cached(&super::FAILED_EDITS_SQL)?
-            .exists(bindings.params().as_slice())?;
+            .exists(bindings.params().as_slice())?
+        && !transferred::has_missing(reader, &bindings, point)?;
     Ok((open, complete))
 }
 
@@ -735,7 +697,7 @@ pub(in crate::checkpoints) fn read_file_plan(
     let mut ignored = BTreeSet::new();
     let mut uncovered = Vec::new();
     let mut unfinished = Vec::new();
-    let mut incomplete_anchor = false;
+    let mut incomplete_anchor = steers && transferred::has_missing(&snapshot, &bindings, point)?;
     if purpose.is_some() {
         for entry in snapshot
             .prepare_cached(WINDOWS)?
@@ -752,6 +714,14 @@ pub(in crate::checkpoints) fn read_file_plan(
         }
     }
     if let Some(FileRead::Preview(settled, bound, windows)) = purpose {
+        uncovered = transferred::preview(&snapshot, &bindings, point, bound)?;
+        commands_ran_after_point |= uncovered.iter().any(|item| {
+            matches!(
+                item,
+                SessionRestoreUncoveredWork::Command { .. }
+                    | SessionRestoreUncoveredWork::UnrecordedCommand {}
+            )
+        });
         for work in uncovered_work(&snapshot, settled, session_id, point, &later)? {
             uncovered.push(match work {
                 UncoveredWork::Command(command)

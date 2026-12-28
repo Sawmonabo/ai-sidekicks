@@ -220,7 +220,13 @@ impl CheckpointFiles {
         response.ignored_folders = plan.ignored_folders;
         response.also_changed_by = plan.also_changed_by;
         response.uncovered_work = plan.uncovered;
-        if !point.is_helper() && self.windows.has_failed_capture(point.session_id) {
+        if !point.is_helper()
+            && self.windows.has_failed_capture(point.session_id)
+            && !response
+                .uncovered_work
+                .iter()
+                .any(|item| matches!(item, SessionRestoreUncoveredWork::UnrecordedCommand {}))
+        {
             response
                 .uncovered_work
                 .push(SessionRestoreUncoveredWork::UnrecordedCommand {});

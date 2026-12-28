@@ -58,6 +58,7 @@ use super::{
 };
 use crate::agent_tree::projection::AgentTreeProjection;
 use crate::checkpoints::store::kept::{fork_checkpoints, read_provider_message_id};
+use crate::checkpoints::store::uncovered::transferred::{TransferredWork, WorkReader};
 use crate::checkpoints::store::{Checkpoint, insert_checkpoint_statement};
 use crate::create::fork::ForkError;
 use crate::create::fork::history::{
@@ -77,7 +78,15 @@ pub(super) struct Inventory {
     pub(super) has_messages: bool,
     pub(super) parent: Option<sidekicks_contracts::session::events::SessionCreatedParent>,
     count: usize,
-    anchors: Vec<(Checkpoint, Option<QueueItemId>)>,
+    anchors: Vec<(Checkpoint, Option<QueueItemId>, TransferredWork)>,
+}
+
+impl Inventory {
+    pub(super) fn note_unrecorded_command(&mut self) {
+        if let Some((_, _, work)) = self.anchors.last_mut() {
+            work.unrecorded_command();
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -183,12 +192,17 @@ pub(super) fn capture(
         )
     })?;
     check_cancel(cancel)?;
+    let mut work = WorkReader::new(reader)?;
     let anchors = fork_checkpoints(reader, damaged, session)
         .map_err(ForkError::from)?
         .into_iter()
         .filter(|point| !point.checkpoint.is_bring_back())
-        .map(|point| (point.checkpoint, point.turn_opening_id))
-        .collect();
+        .map(|point| {
+            check_cancel(cancel)?;
+            let report = work.capture(&point.checkpoint)?;
+            Ok((point.checkpoint, point.turn_opening_id, report))
+        })
+        .collect::<Result<Vec<_>, TransferError>>()?;
     Ok((
         lead,
         Inventory {
@@ -622,7 +636,8 @@ pub(super) fn restore(
     if run.is_some_and(|run| !carried.contains(&run)) || run.is_some() != native.is_some() {
         return Err(changed());
     }
-    for (mut point, opening) in capture.history.anchors {
+    let mut work = WorkReader::new(reader)?;
+    for (mut point, opening, mut report) in capture.history.anchors {
         check_cancel(cancel)?;
         if point.session_id != plan.session_id || point.is_bring_back() {
             return Err(changed());
@@ -630,18 +645,26 @@ pub(super) fn restore(
         let sequence = sequences
             .get(&i64::from(point.message_sequence))
             .ok_or_else(changed)?;
-        if head.is_some_and(|head| i64::from(*sequence) <= head) {
-            continue;
-        }
         point.session_id = session;
         point.message_sequence = *sequence;
         point.run_id = RunId::new(&ids.map(point.run_id)).map_err(|_| changed())?;
+        if !runs.contains(point.run_id) {
+            return Err(changed());
+        }
         point.checkpoint_id =
             SnapshotId::new(ids.map(point.checkpoint_id.as_str())).ok_or_else(changed)?;
-        let opening = opening
-            .map(|item| QueueItemId::new(&ids.map(item)).map_err(|_| changed()))
-            .transpose()?;
-        statements.push(insert_checkpoint_statement(&point, opening));
+        if copy {
+            report.remap(|run| ids.copied_run(run));
+        }
+        if head.is_some_and(|head| i64::from(*sequence) <= head) {
+            report = work.reconcile(&point, report)?;
+        } else {
+            let opening = opening
+                .map(|item| QueueItemId::new(&ids.map(item)).map_err(|_| changed()))
+                .transpose()?;
+            statements.push(insert_checkpoint_statement(&point, opening));
+        }
+        statements.extend(report.statement(&point));
     }
     capture.state.attachments(&mut files.required);
     statements.extend(capture.state.restore(&mut ids)?);
