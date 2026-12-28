@@ -205,13 +205,14 @@ pub(crate) fn quiet_thread_config_from_read(
 
 /// Read the tool configuration before choosing a model. The same payer must still
 /// own the subsequent thread start, and Codex must confirm a read-only sandbox.
-pub(crate) async fn start_quiet_thread(
+pub(crate) async fn start_quiet_thread<T>(
     requests: CodexRequests<'_>,
     service: &CodexService,
     folder: &Path,
     session_model: Option<&str>,
     pass: Option<&Pass>,
-) -> Result<(String, Box<serde_json::value::RawValue>, TitleModel), CodexError> {
+    register: impl FnOnce(&str) -> T,
+) -> Result<(String, Box<serde_json::value::RawValue>, TitleModel, T), CodexError> {
     let mut config = compose_quiet_thread_config(requests, folder).await?;
     let choice = if matches!(pass, Some(Pass::Title)) {
         choose_title_model(Some(requests), session_model).await
@@ -261,6 +262,8 @@ pub(crate) async fn start_quiet_thread(
             cause: None,
         });
     }
+    // Codex can report a warm-up even if its sandbox or model fails admission.
+    let registration = register(&thread_id);
     claim.mark_own(thread_id.clone());
     if read_thread_sandbox_type(&reply).as_deref() != Some(READ_ONLY_SANDBOX_TYPE) {
         return Err(CodexError::Transport {
@@ -268,7 +271,7 @@ pub(crate) async fn start_quiet_thread(
             cause: None,
         });
     }
-    Ok((thread_id, reply, choice))
+    Ok((thread_id, reply, choice, registration))
 }
 
 /// A single text turn under the temporary thread's lockdown.

@@ -611,7 +611,7 @@ impl RequestHeldListener for HeldRequestRepricing {
                     let row = sessionless_usage_turn_statement(
                         &row_id,
                         &request.provider_account_id,
-                        None,
+                        request.credential_generation,
                         &request.occurred_at,
                         &daemon_started_at,
                         &request.spend,

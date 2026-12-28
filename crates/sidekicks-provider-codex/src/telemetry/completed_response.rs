@@ -6,11 +6,12 @@ use sidekicks_contracts::event::usage::{UsageSighting, UsageSightingSource};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
+use sidekicks_provider::driver::contract::account::WindowTurnSpend;
 use sidekicks_provider::pricing::receiver::records::{
     RecordRefusal, find_attribute, is_text, read_count, read_text,
 };
 use sidekicks_provider::usage_delta_accountant::{
-    MeteredUsageDelta, UsageAxisCounts, meter_from_zero,
+    MeteredUsageDelta, UsageAxisCounts, compose_window_turn_spend, meter_from_zero,
 };
 
 use crate::DESCRIPTOR;
@@ -62,6 +63,16 @@ pub(crate) struct CodexCompletedResponse {
 }
 
 impl CodexCompletedResponse {
+    /// The model and tier of this individual request, whether the window is still open or not.
+    pub(crate) fn window_spend(&self) -> WindowTurnSpend {
+        compose_window_turn_spend(
+            DESCRIPTOR.provider_id(),
+            Some(self.model_id.clone()),
+            self.service_tier.clone(),
+            self.counts,
+        )
+    }
+
     /// The response metered as one request with no key, from a zero base, its input normalized as
     /// a session's usage rows are.
     pub(crate) fn meter(&self) -> MeteredUsageDelta {

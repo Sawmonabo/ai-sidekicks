@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::error::Error;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -30,7 +30,7 @@ use crate::pricing::{
 };
 use crate::service::supervisor::CodexAccountTimeline;
 use crate::telemetry::completed_response::CodexCompletedResponse;
-use crate::telemetry::copy_threads::CodexCopyThreads;
+use crate::telemetry::copy_threads::{CodexCopyThreads, WindowReading};
 use crate::telemetry::exported_response::{CodexExportedResponse, CodexOffStreamPlacement};
 use crate::telemetry::placement::join::CodexJoinTargets;
 use crate::telemetry::placement::{KEPT_RESPONSES, refuse_response};
@@ -162,9 +162,6 @@ impl CodexLaunchCharge {
         let mut unknown = Vec::new();
         for mut response in responses {
             let copies = self.copies();
-            if copies.collect_window(&response) {
-                continue;
-            }
             if let Some(copy) = copies.copy_of(&response.conversation_id) {
                 response
                     .provider_account_id
@@ -210,8 +207,39 @@ impl CodexLaunchCharge {
             known.push((session, exported));
         }
         self.file(known);
-        self.spend
-            .charge(unknown, self.region().as_ref(), self.accounts(), true);
+        if !unknown.is_empty() {
+            self.spend
+                .charge(unknown, self.region(), self.accounts(), true);
+        }
+    }
+
+    /// A private window pays for each request at the model and tier on its receipt.
+    /// Even a named response must not also acquire a whole-turn charge.
+    pub(super) fn charge_window(&self, readings: impl IntoIterator<Item = WindowReading>) {
+        let charges = readings
+            .into_iter()
+            .map(|reading| {
+                let response = reading.response;
+                let request = SessionlessRequest {
+                    provider: DESCRIPTOR.provider_id(),
+                    provider_account_id: response
+                        .provider_account_id
+                        .clone()
+                        .expect("the window registered its payer before dispatch"),
+                    credential_generation: Some(reading.generation),
+                    occurred_at: reading
+                        .sent_at
+                        .unwrap_or_else(|| observed_instant(response.observed_at_ms)),
+                    spend: response.window_spend(),
+                    billing_turn: None,
+                    billing_uses_plan: None,
+                    total_tokens: None,
+                    sighting: None,
+                };
+                CodexSessionlessCharge { request, response }
+            })
+            .collect();
+        self.spend.submit(charges);
     }
 
     /// Only evidence from the original launch can identify an unnamed worker.
@@ -234,8 +262,10 @@ impl CodexLaunchCharge {
 
     /// Memory or another worker with no billing turn contributes only to lifetime spend.
     pub(crate) fn charge_worker(&self, responses: Vec<CodexCompletedResponse>) {
-        self.spend
-            .charge(responses, self.region().as_ref(), self.accounts(), false);
+        if !responses.is_empty() {
+            self.spend
+                .charge(responses, self.region(), self.accounts(), false);
+        }
     }
 
     /// The queue is closed. The handover still belongs to this session.
@@ -243,12 +273,13 @@ impl CodexLaunchCharge {
         self.file(exported.into_iter().map(|row| (session, row)).collect());
     }
 
-    fn region(&self) -> Option<CodexRegionWord> {
-        self.launch
-            .region
-            .get()
-            .cloned()
-            .unwrap_or_else(unknown_host_region)
+    fn region(&self) -> Option<&CodexRegionWord> {
+        // A confirmed absence differs from a launch whose region has not been read.
+        static UNKNOWN: LazyLock<Option<CodexRegionWord>> = LazyLock::new(unknown_host_region);
+        match self.launch.region.get() {
+            Some(region) => region.as_ref(),
+            None => UNKNOWN.as_ref(),
+        }
     }
 
     pub(super) fn file(&self, rows: Vec<(SessionId, CodexExportedResponse)>) {
@@ -284,7 +315,7 @@ impl CodexLaunchCharge {
         let billing = CodexBilling {
             accounts: self.accounts(),
             turns: self.spend.turn_costs.get(),
-            region: CodexRegion::Known(self.region()),
+            region: CodexRegion::Known(self.region().cloned()),
         };
         let mut pricing = CodexRecorderPricing::new(Arc::clone(&self.spend.live));
         pricing
@@ -359,6 +390,7 @@ impl CodexSessionlessSpend {
                 provider: DESCRIPTOR.provider_id(),
                 billing_uses_plan: accounts.uses_plan(&provider_account_id),
                 provider_account_id,
+                credential_generation: None,
                 occurred_at: observed_instant(response.observed_at_ms),
                 spend,
                 sighting: response.export_sighting(),
@@ -373,6 +405,10 @@ impl CodexSessionlessSpend {
             };
             charges.push(CodexSessionlessCharge { request, response });
         }
+        self.submit(charges);
+    }
+
+    fn submit(self: &Arc<Self>, charges: Vec<CodexSessionlessCharge>) {
         if charges.is_empty() {
             return;
         }

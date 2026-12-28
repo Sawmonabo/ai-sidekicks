@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::account::record::{CredentialGeneration, ProviderAccountId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::is_within_length;
 use sidekicks_provider::driver::ports::DriverPorts;
@@ -31,6 +31,7 @@ use crate::DESCRIPTOR;
 use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::side_questions::copy_turn::SessionUsageFiling;
 use crate::telemetry::completed_response::CodexCompletedResponse;
+use crate::telemetry::copy_threads::WindowExports;
 use crate::telemetry::drain::{CodexExportDrain, CodexExportItem};
 use crate::telemetry::placement::join::CodexSessionTurn;
 use crate::telemetry::placement::{CodexLaunchPlacement, refuse_response};
@@ -454,21 +455,20 @@ impl CodexExports {
         }
     }
 
-    /// Collects a guest window turn's responses if this service exports them. A transient
+    /// Collects a private window turn's responses for its original account. A transient
     /// service reports usage only through its turn frames.
     pub(crate) fn window_thread(
         &self,
         service_id: CodexServiceId,
         thread_id: &str,
+        payer: &ProviderAccountId,
+        generation: CredentialGeneration,
         overflow: &CancellationToken,
-    ) -> CodexExecResponses {
-        let responses = CodexExecResponses::default();
-        if let Some(charge) = self.launch_charge(service_id) {
-            charge
-                .copies()
-                .register_window(thread_id, &responses, overflow);
-        }
-        responses
+    ) -> Option<WindowExports> {
+        let charge = self.launch_charge(service_id)?;
+        Some(WindowExports::register(
+            charge, thread_id, payer, generation, overflow,
+        ))
     }
 
     /// Registers the copy on `thread_id` of `service_id`'s newest launch, a clone of `filing`

@@ -351,15 +351,20 @@ impl ObserverShared {
         let dispatch = Arc::clone(&reservation);
         let purpose = purpose.clone();
         let shared = Arc::downgrade(self);
-        let receipt = WindowTurnReceipt::until(reservation.scope.clone(), deadline, move || {
-            let observer = shared.upgrade()?;
-            let now = observer.wall_clock.now();
-            (dispatch.valid_at(ladder::timestamp(now))
-                && observer.account_is_idle(&id)
-                && purpose.is_current(&observer.settings.borrow())
-                && claim.strong_count() != 0)
-                .then_some(now)
-        });
+        let receipt = WindowTurnReceipt::until(
+            reservation.scope.clone(),
+            account.credential_generation,
+            deadline,
+            move || {
+                let observer = shared.upgrade()?;
+                let now = ladder::timestamp(observer.wall_clock.now());
+                (dispatch.valid_at(now)
+                    && observer.account_is_idle(&id)
+                    && purpose.is_current(&observer.settings.borrow())
+                    && claim.strong_count() != 0)
+                    .then_some(now)
+            },
+        );
         Ok(Some((receipt, reservation)))
     }
 
@@ -549,18 +554,16 @@ impl ObserverShared {
             None => return Ok(()),
         };
         let provider_account_id = &account.account_id;
-        let sent_at = ladder::wire_instant(
-            receipt
-                .sent_at()
-                .expect("the driver started the confirmed turn"),
-        );
+        let sent_at = receipt
+            .sent_at()
+            .expect("the driver started the confirmed turn");
         let statements: Vec<WriteStatement> = spends
             .iter()
             .map(|spend| {
                 sessionless_usage_turn_statement(
                     &mint_sessionless_turn_id(),
                     provider_account_id,
-                    Some(account.credential_generation),
+                    Some(receipt.credential_generation()),
                     &sent_at,
                     &self.daemon_started_at,
                     spend,

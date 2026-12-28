@@ -3,8 +3,9 @@
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::SystemTime;
 
+use sidekicks_contracts::provider::account::record::CredentialGeneration;
+use sidekicks_contracts::wire::instant::WireInstant;
 use tokio::time::Instant;
 
 use super::{WindowScope, WindowTurnAnswer};
@@ -15,12 +16,13 @@ pub struct WindowTurnReceipt(Arc<WindowTurnState>);
 
 struct WindowTurnState {
     scope: WindowScope,
+    credential_generation: CredentialGeneration,
     deadline: Instant,
-    admission: Box<dyn Fn() -> Option<SystemTime> + Send + Sync>,
+    admission: Box<dyn Fn() -> Option<jiff::Timestamp> + Send + Sync>,
     withdrawn: AtomicBool,
     unavailable: AtomicBool,
     token_refused: AtomicBool,
-    sent_at: OnceLock<Option<SystemTime>>,
+    sent_at: OnceLock<Option<jiff::Timestamp>>,
     answer: OnceLock<WindowTurnAnswer>,
 }
 
@@ -29,11 +31,13 @@ impl WindowTurnReceipt {
     /// at dispatch, when the account can still withdraw consent by returning no time.
     pub fn until(
         scope: WindowScope,
+        credential_generation: CredentialGeneration,
         deadline: Instant,
-        admission: impl Fn() -> Option<SystemTime> + Send + Sync + 'static,
+        admission: impl Fn() -> Option<jiff::Timestamp> + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(WindowTurnState {
             scope,
+            credential_generation,
             deadline,
             admission: Box::new(admission),
             withdrawn: AtomicBool::new(false),
@@ -47,6 +51,11 @@ impl WindowTurnReceipt {
     /// The meter this turn must reach on the original account.
     pub fn scope(&self) -> &WindowScope {
         &self.0.scope
+    }
+
+    /// The sign-in that paid for this attempt, including any requests reported late.
+    pub fn credential_generation(&self) -> CredentialGeneration {
+        self.0.credential_generation
     }
 
     /// A catalog can withdraw a particular model without invalidating an
@@ -72,7 +81,7 @@ impl WindowTurnReceipt {
         self.admitted_time().is_none()
     }
 
-    fn admitted_time(&self) -> Option<SystemTime> {
+    fn admitted_time(&self) -> Option<jiff::Timestamp> {
         if self.was_withdrawn() {
             return None;
         }
@@ -104,8 +113,9 @@ impl WindowTurnReceipt {
     }
 
     /// When the paid start was attempted, before any cleanup or settlement.
-    pub(crate) fn sent_at(&self) -> Option<SystemTime> {
-        self.0.sent_at.get().copied().flatten()
+    pub fn sent_at(&self) -> Option<WireInstant> {
+        let at = self.0.sent_at.get().copied().flatten()?;
+        Some(WireInstant::from_timestamp(at).expect("the clock reads after year 0000"))
     }
 
     /// Seal an unsent receipt before releasing the durable attempt. A detached

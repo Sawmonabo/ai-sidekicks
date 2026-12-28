@@ -729,12 +729,13 @@ async fn start_pass_thread(
     {
         return Ok(TitleThread::Named(given));
     }
-    let (thread_id, reply, title_model) = start_quiet_thread(
+    let (thread_id, reply, title_model, ()) = start_quiet_thread(
         requests,
         &request.service,
         request.folder.path(),
         request.session_model.as_deref(),
         Some(&request.purpose),
+        |_| (),
     )
     .await?;
     // Codex resolves the model from the conversation's config, so its start names what it runs.

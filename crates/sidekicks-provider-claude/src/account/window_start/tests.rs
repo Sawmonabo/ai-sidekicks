@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
+use sidekicks_contracts::provider::account::record::CredentialGeneration;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::real_path;
@@ -110,8 +111,9 @@ async fn the_smallest_turn_runs_its_one_command_line_on_the_account_s_store_and_
 
     let receipt = WindowTurnReceipt::until(
         WindowScope::Account,
+        CredentialGeneration::new(1).expect("the initial generation"),
         tokio::time::Instant::now() + std::time::Duration::from_mins(1),
-        || Some(std::time::SystemTime::now()),
+        || Some(jiff::Timestamp::now()),
     );
     legs.start_window(
         test_provider_account_id(),

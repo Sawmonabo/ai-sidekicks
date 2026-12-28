@@ -97,22 +97,7 @@ impl CodexExports {
             }
         };
         let arrived_at_ms = read_unix_time_ms();
-        let mut responses = read_service_responses(resource_logs, &read.charge);
-        if !responses.is_empty() {
-            let copies = read.charge.copies();
-            responses.retain_mut(|response| {
-                if copies.collect_window(response) {
-                    return false;
-                }
-                // A registered copy has its own payer even when the launch changed accounts.
-                if response.provider_account_id.is_none()
-                    && let Some(copy) = copies.copy_of(&response.conversation_id)
-                {
-                    response.provider_account_id = Some(copy.filing.provider_account_id);
-                }
-                true
-            });
-        }
+        let responses = read_service_responses(resource_logs, &read.charge);
         let Some(_service) = read.service.upgrade() else {
             tracker.export_arrived(|_stops| {});
             read.charge.charge(responses);
@@ -230,7 +215,28 @@ fn read_service_responses(
     for response in &mut responses {
         response.provider_account_id = charge.account_at(response.observed_at_ms);
     }
-    responses
+    if responses.is_empty() {
+        return responses;
+    }
+    // Resolve private windows once for live and ended launches, before any handoff.
+    // A late window response is never a candidate for a session or an anonymous worker.
+    let mut late = Vec::new();
+    let copies = charge.copies();
+    let others = responses
+        .into_iter()
+        .filter_map(|response| {
+            let mut response = copies.collect_window(response, &mut late)?;
+            if response.provider_account_id.is_none()
+                && let Some(copy) = copies.copy_of(&response.conversation_id)
+            {
+                response.provider_account_id = Some(copy.filing.provider_account_id);
+            }
+            Some(response)
+        })
+        .collect();
+    drop(copies);
+    charge.charge_window(late);
+    others
 }
 
 // Refuses each completed response `resource_logs` states, naming its thread and `reason`, with no

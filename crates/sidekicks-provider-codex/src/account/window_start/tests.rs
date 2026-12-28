@@ -5,7 +5,7 @@ use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
 use rstest::rstest;
 use serde_json::json;
-use sidekicks_contracts::provider::account::record::ProviderAuthMode;
+use sidekicks_contracts::provider::account::record::{CredentialGeneration, ProviderAuthMode};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_platforms::{
@@ -189,8 +189,9 @@ async fn one_exec_runs_in_the_account_s_home_and_its_counts_are_the_spend(
     };
     let receipt = WindowTurnReceipt::until(
         WindowScope::Account,
+        CredentialGeneration::new(1).expect("the initial generation"),
         tokio::time::Instant::now() + std::time::Duration::from_mins(1),
-        || Some(std::time::SystemTime::now()),
+        || Some(jiff::Timestamp::now()),
     );
     let (answer, ()) = tokio::join!(
         legs.start_window(

@@ -12,7 +12,7 @@ use sidekicks_contracts::event::usage::{UsageBillingTurn, UsageSighting};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::account::record::{CredentialGeneration, ProviderAccountId};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
@@ -336,7 +336,9 @@ pub struct SessionlessRequest {
     pub provider: ProviderId,
     /// The account it ran on.
     pub provider_account_id: ProviderAccountId,
-    /// When the provider observed it.
+    /// The generation held at dispatch, when the request identifies one.
+    pub credential_generation: Option<CredentialGeneration>,
+    /// When the request was dispatched or, without a dispatch receipt, observed.
     pub occurred_at: WireInstant,
     /// What it spent, at its model and tier.
     pub spend: WindowTurnSpend,

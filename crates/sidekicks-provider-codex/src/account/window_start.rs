@@ -16,7 +16,7 @@ use sidekicks_provider::account::command::preferred_guest;
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
-    ProviderWindowTurnLegs, WindowScope, WindowTurnAnswer, WindowTurnReceipt, WindowTurnSpend,
+    ProviderWindowTurnLegs, WindowScope, WindowTurnAnswer, WindowTurnReceipt,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::port::usage_sink::ProviderQuotaWindow;
@@ -77,7 +77,10 @@ impl Drop for WindowUsage<'_> {
         let exported = self.export.as_ref().map_or_default(CodexExecExport::take);
         if !exported.is_empty() {
             self.receipt.confirm(WindowTurnAnswer::Spent(
-                exported.iter().map(exported_spend).collect(),
+                exported
+                    .iter()
+                    .map(CodexCompletedResponse::window_spend)
+                    .collect(),
             ));
         } else if let Some(end) = self.output.turn() {
             self.receipt.confirm(printed_spend(&end, self.model));
@@ -322,15 +325,6 @@ impl ProviderWindowTurnLegs for CodexAccountLegs {
             .map(|result| result.map(|()| Vec::new()))
             .boxed()
     }
-}
-
-fn exported_spend(response: &CodexCompletedResponse) -> WindowTurnSpend {
-    compose_window_turn_spend(
-        DESCRIPTOR.provider_id(),
-        Some(response.model_id.clone()),
-        response.service_tier.clone(),
-        response.counts,
-    )
 }
 
 #[cfg(test)]

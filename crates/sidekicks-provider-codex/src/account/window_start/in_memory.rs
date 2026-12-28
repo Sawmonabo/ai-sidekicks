@@ -13,11 +13,10 @@ use sidekicks_provider::driver::contract::account::{WindowTurnAnswer, WindowTurn
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::usage_delta_accountant::compose_window_turn_spend;
 use sidekicks_provider::wsl::GuestHome;
-use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{CODEX_WINDOW_TURN_LINE, WindowModel, exported_spend, select_model};
+use super::{CODEX_WINDOW_TURN_LINE, WindowModel, select_model};
 use crate::DESCRIPTOR;
 use crate::account::CodexAccountLegs;
 use crate::app_server_protocol::{TURN_START_METHOD, TURN_STARTED_METHOD};
@@ -122,12 +121,21 @@ async fn run_turn(
         })
         .collect();
     let selected_model = select_model(service.dependencies(), candidates).await?;
-    let (thread_id, reply, choice) = start_quiet_thread(
+    let (thread_id, reply, choice, exports) = start_quiet_thread(
         requests,
         service,
         folder.path(),
         Some(&selected_model.id),
         None,
+        |thread_id| {
+            service.dependencies().exports.window_thread(
+                service.id(),
+                thread_id,
+                account,
+                receipt.credential_generation(),
+                &usage_overflow,
+            )
+        },
     )
     .await?;
     if read_started_model(&reply)?.as_str() != selected_model.id
@@ -144,11 +152,6 @@ async fn run_turn(
     if start_guards.iter().any(|guard| guard.is_cancelled()) {
         return Ok(());
     }
-    let exports =
-        service
-            .dependencies()
-            .exports
-            .window_thread(service.id(), &thread_id, &usage_overflow);
     let turn = compose_quiet_turn(
         thread_id.clone(),
         CODEX_WINDOW_TURN_LINE.to_owned(),
@@ -298,21 +301,24 @@ async fn run_turn(
     }
     // Both sources have already matched the exact private thread. Pair one
     // occurrence per export even when the full wire sighting key would overflow.
-    let exported = std::mem::take(&mut *lock(&exports));
-    for response in exported {
-        let matched = sightings
-            .get_mut(&sighting_counts(&response.counts))
-            .and_then(Vec::pop);
-        let request = exported_spend(&response);
-        if let Some(index) = matched {
-            spend[index] = request;
-        } else if spend.len() < CODEX_EXPORT_HAND_OFF_DEPTH {
-            spend.push(request);
-        } else {
-            usage_overflow.cancel();
+    let was_queued = queued.load(Ordering::Relaxed);
+    if was_queued && let Some(exports) = exports {
+        let sent_at = receipt
+            .sent_at()
+            .expect("a queued turn has passed admission");
+        for (response, matched) in exports.settle(sightings, sent_at) {
+            let request = response.window_spend();
+            if let Some(index) = matched {
+                spend[index] = request;
+            } else if spend.len() < CODEX_EXPORT_HAND_OFF_DEPTH {
+                spend.push(request);
+            } else {
+                usage_overflow.cancel();
+            }
         }
     }
-    let spent = !spend.is_empty();
+    // A warm-up alone cannot confirm that a paid turn was dispatched.
+    let spent = was_queued && !spend.is_empty();
     if spent {
         receipt.confirm(WindowTurnAnswer::Spent(spend));
     }
