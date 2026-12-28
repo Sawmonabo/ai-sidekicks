@@ -762,12 +762,12 @@ impl SessionProcessFollower for SessionIdleSleep {
         }
     }
 
-    fn release_scratch<'a>(
+    fn release_idle_process<'a>(
         &'a self,
         hold: &'a KeyHold<'_, SessionId>,
         close: BoxFuture<'a, Result<(), DriverError>>,
     ) -> BoxFuture<'a, bool> {
-        self.stop_scratch(*hold.key(), close).boxed()
+        self.release_idle(*hold.key(), close).boxed()
     }
 
     fn forget_closed(&self, session_id: SessionId) {

@@ -215,6 +215,19 @@ pub(crate) struct CodexAskHandOff {
 }
 
 impl CodexAskHandOff {
+    /// A native release cannot retire the cards an answer still needs.
+    pub(crate) fn has_requests(&self, session: SessionId) -> bool {
+        let state = lock(&self.state);
+        state
+            .held_approvals
+            .get(&session)
+            .is_some_and(|asks| !asks.is_empty())
+            || state
+                .pending_questions
+                .get(&session)
+                .is_some_and(|asks| !asks.is_empty())
+    }
+
     /// The hand-off over `dependencies`.
     pub(crate) fn new(dependencies: CodexAskHandOffDependencies) -> Self {
         Self {

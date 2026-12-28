@@ -141,6 +141,24 @@ impl CodexSessionIntake {
                 self.routing.gate().signal_intended_close();
                 let _unheard = reply.send(read_held_runs(record));
             }
+            CodexLifecycleCall::ReleaseIdle { reply } => {
+                if record.is_move_held()
+                    || !read_held_runs(record).is_empty()
+                    || parts.holds_session(self.session_id)
+                {
+                    let _unheard = reply.send(None);
+                    return;
+                }
+                let service = Arc::clone(&record.service);
+                let threads = service
+                    .threads_of(&self.session_id)
+                    .into_iter()
+                    .filter(|id| service.registered_on(&record.inbound, id))
+                    .collect();
+                self.let_go(crate::run::turn_end_waiters::CodexRecordExit::Transfer)
+                    .await;
+                let _unheard = reply.send(Some((service, threads)));
+            }
             CodexLifecycleCall::LetGo { exit, reply } => {
                 self.let_go(exit).await;
                 let _unheard = reply.send(());

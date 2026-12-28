@@ -21,6 +21,7 @@ use sidekicks_session::create::scratch::ScratchChange;
 use sidekicks_session::driver_resolution::read_session_provider;
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_std::keyed_lock::KeyHold;
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
 
@@ -101,7 +102,12 @@ impl ProviderSessions {
         }
         self.refuse_stopping(session_id)?;
         let driver = self.deps.providers.lookup(from)?;
-        self.release_process(session_id, driver.as_ref()).await?;
+        self.release_process(
+            session_id,
+            driver.as_ref(),
+            SessionCloseCause::ProviderMoved,
+        )
+        .await?;
         Ok(())
     }
 
@@ -129,7 +135,12 @@ impl ProviderSessions {
         let driver = self.deps.providers.lookup(&change.provider)?;
         let close = async move {
             if opened.is_some() {
-                self.release_process(session_id, driver.as_ref()).await?;
+                self.release_process(
+                    session_id,
+                    driver.as_ref(),
+                    SessionCloseCause::ProviderMoved,
+                )
+                .await?;
             }
             Ok(())
         }
@@ -137,7 +148,45 @@ impl ProviderSessions {
         Ok(self
             .deps
             .process_follower
-            .release_scratch(hold, close)
+            .release_idle_process(hold, close)
+            .await)
+    }
+
+    /// Release only this session's idle process. The caller already froze admission
+    /// under the transition. A failed release leaves active work and its routes alone.
+    pub async fn release_for_transfer(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        provider: &ProviderId,
+    ) -> Result<bool, ProviderSessionError> {
+        let session_id = *hold.key();
+        self.refuse_stopping(session_id)?;
+        let has_unclosed_fork = lock(&self.unclosed_forks).contains_key(&session_id);
+        if self
+            .opened_provider(session_id)
+            .as_ref()
+            .is_some_and(|current| current != provider)
+            || has_unclosed_fork
+            || self.continues.is_pending(session_id)
+            || self
+                .conversation_writer(session_id, WriterRead::Current)
+                .await?
+                != ConversationWriter::Available
+        {
+            return Ok(false);
+        }
+        let driver = self.deps.providers.lookup(provider)?;
+        let close = async move {
+            self.release_process(session_id, driver.as_ref(), SessionCloseCause::Transfer)
+                .await?;
+            self.continues.forget(session_id);
+            Ok(())
+        }
+        .boxed();
+        Ok(self
+            .deps
+            .process_follower
+            .release_idle_process(hold, close)
             .await)
     }
 
@@ -145,12 +194,10 @@ impl ProviderSessions {
         &self,
         session_id: SessionId,
         driver: &dyn ProviderDriver,
+        cause: SessionCloseCause,
     ) -> Result<(), DriverError> {
         driver
-            .close_session(CloseSessionParams {
-                session_id,
-                cause: SessionCloseCause::ProviderMoved,
-            })
+            .close_session(CloseSessionParams { session_id, cause })
             .await?;
         self.lock_opened().remove(&session_id);
         self.deps

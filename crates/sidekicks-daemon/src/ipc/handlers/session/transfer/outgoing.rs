@@ -420,10 +420,9 @@ impl SessionTransfers {
         }
         self.frozen(op).await?;
         if !self
-            .idle_sleep
-            .release_for_transfer(&transition)
-            .await
-            .map_err(internal)?
+            .provider_sessions
+            .release_for_transfer(&transition, &op.plan.provider)
+            .await?
         {
             return Err(refuse("Finish current work before moving the session"));
         }

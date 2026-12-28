@@ -25,9 +25,9 @@ pub trait SessionProcessFollower: Send + Sync {
     /// once nothing holds it.
     fn follow_awake(&self, session_id: SessionId);
 
-    /// Under the caller's transition lock, close the former scratch process only if
+    /// Under the caller's transition lock, release the exact process only if
     /// no work depends on it. A concurrent wake waits for the replacement opening.
-    fn release_scratch<'a>(
+    fn release_idle_process<'a>(
         &'a self,
         hold: &'a KeyHold<'_, SessionId>,
         close: BoxFuture<'a, Result<(), DriverError>>,

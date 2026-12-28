@@ -112,7 +112,10 @@ pub(crate) async fn let_go_codex_session(
         .service
         .registered_on(&record.inbound, &record.thread_id);
     if registered
-        && exit != CodexRecordExit::ResumeRefused
+        && matches!(
+            exit,
+            CodexRecordExit::SessionClosed | CodexRecordExit::SessionContinues
+        )
         && let Ok(connection) = record.service.connection()
     {
         close_codex_running_commands(&connection, &record.thread_id).await;

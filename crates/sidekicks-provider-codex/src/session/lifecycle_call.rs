@@ -27,6 +27,9 @@ use crate::session::inbound::{CodexSessionInbound, CodexSessionInboundSender};
 use crate::session::side_questions::CodexSideQuestionStart;
 use crate::transport::connection::CodexAppServerConnection;
 
+/// The service and the exact threads relinquished by one idle record.
+pub(crate) type ReleasedThreads = (Arc<crate::service::supervisor::CodexService>, Vec<String>);
+
 /// A queued change can expire up to the instant the actor accepts it. Once accepted,
 /// the caller keeps the session and turn holds until the actor answers.
 pub(crate) struct CodexChangeAdmission {
@@ -109,6 +112,11 @@ pub(crate) enum CodexLifecycleCall {
     BeginClose {
         /// Where the runs go, each once.
         reply: oneshot::Sender<Vec<RunId>>,
+    },
+    /// Check work and detach the idle record at the same position in the frame queue.
+    ReleaseIdle {
+        /// Conversations to wait for, or no release while the record is busy.
+        reply: oneshot::Sender<Option<ReleasedThreads>>,
     },
     /// Lets the record go: its routes and waits first, then its conversation.
     LetGo {

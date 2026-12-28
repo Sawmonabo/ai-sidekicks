@@ -75,7 +75,7 @@ enum StopReason<'a> {
     Idle,
     External(RuntimeBindingId),
     Terminal(&'a RuntimeBinding),
-    Scratch(BoxFuture<'a, Result<(), DriverError>>),
+    Release(BoxFuture<'a, Result<(), DriverError>>),
 }
 
 impl SessionIdleSleep {
@@ -255,35 +255,6 @@ impl SessionIdleSleep {
         }
     }
 
-    /// Release an idle lead before taking a native snapshot under the session transition.
-    /// A live command, unresolved request, writer change or unsafe stop prevents capture.
-    pub async fn release_for_transfer(
-        &self,
-        hold: &KeyHold<'_, SessionId>,
-    ) -> Result<bool, IdleSleepError> {
-        let session = *hold.key();
-        let (driver, binding) = self.session_driver(session).await?;
-        let Some(binding) = binding else {
-            return Ok(driver.session_process_state(&session) == SessionProcessState::Down);
-        };
-        let reason = StopReason::Terminal(&binding);
-        let Some(was_asleep) = self.begin_stopping(session, &reason) else {
-            return Ok(false);
-        };
-        let stopped = self.stop_unless_held(session, reason).await;
-        let released = matches!(stopped, Ok(StopOutcome::Asleep))
-            && !self.is_triggered_while_stopping(session);
-        self.settle_handoff(
-            session,
-            if was_asleep {
-                Ok(StopOutcome::Asleep)
-            } else {
-                stopped
-            },
-        );
-        Ok(released)
-    }
-
     /// Release only the exact lead the person saw, then reserve its conversation
     /// through PTY exit. The caller retains the account and transition through startup.
     /// A queued wake must run through normal admission after this transfer.
@@ -359,19 +330,20 @@ impl SessionIdleSleep {
         answer
     }
 
-    // A changed definition cannot inherit process settings from a sleeping provider.
-    // Keep the conversation at rest until normal admission opens it with its new snapshot.
-    pub(super) async fn stop_scratch(
+    // Scratch changes and transfers leave the conversation at rest. Only normal
+    // admission can reopen it, using the latest stored binding and settings.
+    pub(super) async fn release_idle(
         &self,
         session_id: SessionId,
         close: BoxFuture<'_, Result<(), DriverError>>,
     ) -> bool {
-        let reason = StopReason::Scratch(close);
+        let reason = StopReason::Release(close);
         let Some(was_asleep) = self.begin_stopping(session_id, &reason) else {
             return false;
         };
         let stopped = self.stop_unless_held(session_id, reason).await;
-        let released = matches!(stopped, Ok(StopOutcome::Asleep));
+        let released = matches!(stopped, Ok(StopOutcome::Asleep))
+            && !self.is_triggered_while_stopping(session_id);
         self.settle_handoff(
             session_id,
             if was_asleep && !released {
@@ -445,7 +417,7 @@ impl SessionIdleSleep {
     // Return the previous phase so that a refused handoff never wakes an idle process.
     fn begin_stopping(&self, session_id: SessionId, reason: &StopReason<'_>) -> Option<bool> {
         let mut sessions = lock(&self.sessions);
-        let entry = if matches!(reason, StopReason::Terminal(_) | StopReason::Scratch(_)) {
+        let entry = if matches!(reason, StopReason::Terminal(_) | StopReason::Release(_)) {
             sessions
                 .entry(session_id)
                 .or_insert_with(SessionSleep::unknown)
@@ -458,7 +430,7 @@ impl SessionIdleSleep {
                 (SleepPhase::Awake { .. }, StopReason::External(_))
                 | (
                     SleepPhase::Awake { .. } | SleepPhase::Asleep,
-                    StopReason::Terminal(_) | StopReason::Scratch(_),
+                    StopReason::Terminal(_) | StopReason::Release(_),
                 ) => true,
                 (
                     SleepPhase::Awake {
@@ -482,7 +454,7 @@ impl SessionIdleSleep {
     ) -> Result<StopOutcome, IdleSleepError> {
         let (driver, leg) = self.session_driver(session_id).await?;
         let expected = match &reason {
-            StopReason::Idle | StopReason::Scratch(_) => None,
+            StopReason::Idle | StopReason::Release(_) => None,
             StopReason::External(id) => Some((
                 leg.filter(|leg| &leg.id == id),
                 ConversationWriter::External,
@@ -511,20 +483,20 @@ impl SessionIdleSleep {
         let holds = self.read_holds(driver.as_ref(), session_id).await?;
         // Stored before the stop, so the daemon's next start finds what wakes the session; a
         // session whose fires were not stored stays awake, so the next check stores them again.
-        // A resting scratch chat can still have a scheduled wake in storage. A cold
+        // A sleeping conversation can still have a scheduled wake in storage. A cold
         // provider has no schedule reading with which to replace it.
-        let are_schedules_stored = (matches!(reason, StopReason::Scratch(_))
+        let are_schedules_stored = (matches!(reason, StopReason::Release(_))
             && driver.session_process_state(&session_id) == SessionProcessState::Down)
             || self.keep_schedules(session_id, &holds.schedules).await;
         let held = match reason {
             StopReason::Idle | StopReason::Terminal(_) => holds.is_held,
-            StopReason::Scratch(_) => holds.is_held || holds.has_runs,
+            StopReason::Release(_) => holds.is_held || holds.has_runs,
             StopReason::External(_) => holds.prevents_release,
         };
         if !are_schedules_stored || held || self.is_triggered_while_stopping(session_id) {
             return Ok(StopOutcome::Held);
         }
-        if let StopReason::Scratch(close) = reason {
+        if let StopReason::Release(close) = reason {
             if matches!(
                 driver.session_process_state(&session_id),
                 SessionProcessState::Restarting | SessionProcessState::StoppedAfterCrashLoop

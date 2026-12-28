@@ -651,6 +651,41 @@ impl ClaudeDriver {
         )
     }
 
+    /// Drain only an idle process, without the ordinary close's background-task
+    /// cleanup. Discard the saved relaunch even when the session was already asleep.
+    pub(crate) async fn release_for_transfer(
+        &self,
+        session_id: SessionId,
+    ) -> Result<(), DriverError> {
+        use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
+        let Some(parts) = self.composed_parts() else {
+            return Ok(());
+        };
+        let holds = self.idle_sleep_holds(session_id);
+        if holds.open_requests != 0 || holds.is_side_question_running {
+            return Err(DriverError::SessionTurnInFlight { session_id });
+        }
+        if self.session_process_state(session_id) != SessionProcessState::Down
+            && self.sleep_session(session_id).await? != SessionSleepState::Asleep
+        {
+            return Err(DriverError::SessionTurnInFlight { session_id });
+        }
+        if self.session_process_state(session_id) != SessionProcessState::Down {
+            return Err(DriverError::SessionTurnInFlight { session_id });
+        }
+        parts
+            .establishment
+            .task_services
+            .idle_sleep
+            .forget_session(session_id);
+        parts.restarts.forget_session(session_id);
+        parts
+            .establishment
+            .inspector_reads
+            .forget_session(session_id);
+        Ok(())
+    }
+
     /// Stops the session's process for the idle sleep: its input closes, so Claude Code finishes
     /// writing its conversation, and the answer comes once it exited, the binding, conversation,
     /// account, settings and inbox kept. A session with no process the driver started here, such

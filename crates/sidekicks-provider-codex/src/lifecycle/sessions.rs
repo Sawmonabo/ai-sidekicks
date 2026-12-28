@@ -26,7 +26,7 @@ use sidekicks_provider::driver::run_control::{FindTakenMessagesParams, TakenMess
 use sidekicks_provider::driver::session_control::{
     CloseSessionParams, CreateSessionParams, DriverResumeResult, MoveSessionToForkParams,
     MoveSessionToForkResult, ProviderBuildTarget, ProviderSessionHandle, PurgeSessionParams,
-    ResumeSessionParams, ResumedBinding, ResumedRequests, ResumedRunHalt,
+    ResumeSessionParams, ResumedBinding, ResumedRequests, ResumedRunHalt, SessionCloseCause,
 };
 use sidekicks_provider::record_readers::filter_non_empty;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
@@ -67,6 +67,22 @@ struct CodexToolCallMeta {
 struct CodexTurnMeta {
     thread_id: String,
     turn_id: String,
+}
+
+impl CodexDriverParts {
+    /// Work attached to the session can outlive its current lead record.
+    pub(super) fn holds_session(&self, id: SessionId) -> bool {
+        self.side_questions.holds_session(id)
+            || self.release.holds_session(id)
+            || self.hand_off.has_requests(id)
+    }
+
+    fn forget_closed_record(&self, session_id: SessionId) {
+        self.adoptions.forget_session(session_id);
+        self.stopped_helpers.forget_session(session_id);
+        self.call_checks.forget_session(session_id);
+        self.views.forget_thread_paths(session_id);
+    }
 }
 
 impl CodexDriver {
@@ -278,16 +294,44 @@ impl CodexDriver {
         let Some(parts) = self.parts.get() else {
             return Ok(());
         };
+        if params.cause == SessionCloseCause::Transfer {
+            return self.release_for_transfer(parts, params.session_id).await;
+        }
         self.close_conversation(parts, params.session_id).await;
         Ok(())
     }
 
-    /// Retires one inbound queue, its commands, requests, routes and native helpers.
-    pub(super) async fn close_conversation(
+    // Claim exactly one session. Never interrupt turns, stop a service or run close hooks.
+    async fn release_for_transfer(
         &self,
-        parts: &Arc<CodexDriverParts>,
+        parts: &CodexDriverParts,
         session_id: SessionId,
-    ) {
+    ) -> Result<(), DriverError> {
+        let claim = parts.slots.claim_establishing(session_id).await?;
+        if parts.holds_session(session_id) {
+            return Err(DriverError::SessionTurnInFlight { session_id });
+        }
+        if let Some(inbound) = claim.live() {
+            let (service, threads) =
+                call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::ReleaseIdle { reply })
+                    .await?
+                    .ok_or(DriverError::SessionTurnInFlight { session_id })?;
+            // Unsubscribe can return before the provider releases its file. Capture
+            // still has to acquire each native writer lock after this bounded wait.
+            let deadline = Instant::now() + crate::service::supervisor::CODEX_UNLOAD_TIMEOUT;
+            for thread in threads {
+                if !service.await_unloaded(&thread, deadline).await {
+                    break;
+                }
+            }
+        }
+        claim.close();
+        self.forget_session_readings(parts, session_id);
+        parts.forget_closed_record(session_id);
+        Ok(())
+    }
+
+    fn forget_session_readings(&self, parts: &CodexDriverParts, session_id: SessionId) {
         parts.provider_commands.forget_session(session_id);
         if parts.independent_agent.is_none() {
             for service in self.registry.services() {
@@ -297,6 +341,15 @@ impl CodexDriver {
         parts.hand_off.forget_session(session_id);
         parts.peer_delivery.forget_session(session_id);
         parts.recovery.forget_session_marks(session_id);
+    }
+
+    /// Retires one inbound queue, its commands, requests, routes and native helpers.
+    pub(super) async fn close_conversation(
+        &self,
+        parts: &Arc<CodexDriverParts>,
+        session_id: SessionId,
+    ) {
+        self.forget_session_readings(parts, session_id);
         // Before the claim, which refuses run control while it holds the slot; a transition in
         // flight runs no turn. The side questions' copies are let go beside the session's own
         // interrupts, so a wedged service holds neither behind the other.
@@ -351,11 +404,8 @@ impl CodexDriver {
             .forget_session(&session_id, parts.independent_agent)
             .await;
         claim.close();
-        parts.adoptions.forget_session(session_id);
-        parts.stopped_helpers.forget_session(session_id);
-        parts.call_checks.forget_session(session_id);
         // Clean up all state keyed solely by session while the close still owns it.
-        parts.views.forget_thread_paths(session_id);
+        parts.forget_closed_record(session_id);
         let cleanup = if parts.independent_agent.is_none() {
             let cleanup = self.forget_relayed_commands(session_id);
             if let Err(error) = crate::session::helper_roles::remove_codex_helper_roles(

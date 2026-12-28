@@ -210,7 +210,7 @@ impl SessionProcessFollower for RecordedProcessFollowing {
         lock(&self.followed).push(session_id);
     }
 
-    fn release_scratch<'a>(
+    fn release_idle_process<'a>(
         &'a self,
         _hold: &'a KeyHold<'_, SessionId>,
         close: BoxFuture<'a, Result<(), DriverError>>,

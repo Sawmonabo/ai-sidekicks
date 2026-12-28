@@ -29,7 +29,6 @@ use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_session::create::fork::SessionForks;
 use sidekicks_session::create::transfer::TransferError;
 use sidekicks_session::directory::list_feed::SessionListFeed;
-use sidekicks_session::idle_sleep::SessionIdleSleep;
 use sidekicks_shell::table::ShellTable;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::data_folder::removal::RemovalRoot;
@@ -81,8 +80,6 @@ pub(crate) struct TransferStart {
     pub(crate) accounts: Arc<ProviderAccountRegistry>,
     /// Keep a terminal with its original owner.
     pub(crate) shells: Arc<ShellTable>,
-    /// Release a safely idle provider without interrupting active work.
-    pub(crate) idle_sleep: Arc<SessionIdleSleep>,
     /// Reconsider eligible watches after a change of ownership.
     pub(crate) watch_wake: Arc<Notify>,
 }
@@ -102,7 +99,6 @@ pub(crate) struct SessionTransfers {
     provider_sessions: Arc<ProviderSessions>,
     accounts: Arc<ProviderAccountRegistry>,
     shells: Arc<ShellTable>,
-    idle_sleep: Arc<SessionIdleSleep>,
     watch_wake: Arc<Notify>,
     previews: Mutex<BTreeMap<SessionTransferId, preview::Offer>>,
     acceptance: Arc<KeyedLock<SessionTransferId>>,
@@ -132,7 +128,6 @@ pub(crate) fn register(
         provider_sessions: start.provider_sessions,
         accounts: start.accounts,
         shells: start.shells,
-        idle_sleep: start.idle_sleep,
         watch_wake: start.watch_wake,
         previews: Mutex::default(),
         acceptance: Arc::new(KeyedLock::new()),

@@ -153,6 +153,14 @@ pub(crate) struct ContinueHands {
 }
 
 impl ContinueHands {
+    /// A transfer must wait for both the provider receipt and any release still owed.
+    pub(super) fn is_pending(&self, session_id: SessionId) -> bool {
+        lock(&self.handed)
+            .values()
+            .any(|held| held.session_id == session_id)
+            || lock(&self.backlog).contains_key(&session_id)
+    }
+
     /// Closing a session ends any remaining wait for a provider receipt.
     pub(super) fn forget(&self, session_id: SessionId) {
         lock(&self.handed).retain(|_, held| held.session_id != session_id);

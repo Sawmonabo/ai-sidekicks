@@ -67,6 +67,8 @@ pub(crate) enum CodexRecordExit {
     SessionClosed,
     /// The session goes on: the record was replaced, let go, or its service is gone.
     SessionContinues,
+    /// The idle record yields its native files without stopping any command.
+    Transfer,
     /// Recovery failed. No close was requested for the commands still running.
     ResumeRefused,
 }
@@ -127,7 +129,9 @@ impl CodexTurnEndWaiters {
         for (_, answer) in self.waiters.drain(..) {
             let _unheard = answer.send(match exit {
                 CodexRecordExit::SessionClosed => Err(CodexError::SessionClosed { session_id }),
-                CodexRecordExit::SessionContinues | CodexRecordExit::ResumeRefused => Ok(false),
+                CodexRecordExit::SessionContinues
+                | CodexRecordExit::Transfer
+                | CodexRecordExit::ResumeRefused => Ok(false),
             });
         }
     }

@@ -219,6 +219,14 @@ impl CodexConversationRelease {
         }
     }
 
+    /// A previous thread can still have running commands while the current lead is idle.
+    pub(crate) fn holds_session(&self, session: SessionId) -> bool {
+        self.lock()
+            .held
+            .values()
+            .any(|held| held.sender.session_id() == session)
+    }
+
     /// Answers once no conversation on the service `service_id` is held here.
     pub(crate) async fn when_none_held_on(&self, service_id: CodexServiceId) {
         loop {

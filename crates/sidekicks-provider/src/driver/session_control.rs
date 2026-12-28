@@ -365,6 +365,9 @@ pub enum SessionCloseCause {
     /// back to this one: the provider's background work still running for it is stopped, and its
     /// conversation is kept for a switch back.
     ProviderMoved,
+    /// Release only an idle process for a native snapshot. No active work may be
+    /// interrupted, and the next opening must consult the current binding.
+    Transfer,
 }
 
 /// Asks a driver to close one session.

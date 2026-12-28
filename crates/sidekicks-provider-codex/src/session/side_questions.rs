@@ -192,10 +192,8 @@ impl CodexSideQuestions {
         }
     }
 
-    /// Start a read-only copy. The caller waits for its answer off the session task,
-    /// which reads the frames. Closing the session or stopping the driver preempts
-    /// the fork or stops a started turn and closes the answer without a reply.
-    /// Release the copy on any fork, profile, environment or turn error.
+    /// Start a read-only copy, released on error, close or shutdown.
+    /// The caller waits off the session task so it can continue delivering frames.
     pub(crate) async fn ask(
         &self,
         record: &CodexSessionRecord,
@@ -367,10 +365,14 @@ impl CodexSideQuestions {
         }
     }
 
-    /// Lets go of every copy `session_id`'s side questions still hold, once its conversation
-    /// closed: a live session's turn stopped and the copy let go off its service, a resting one's
-    /// turn stopped on its own task, and one still forking or starting its turn let go by its ask,
-    /// its turn stopped once started.
+    /// Check both copies still starting and those already on a live session.
+    pub(crate) fn holds_session(&self, session: SessionId) -> bool {
+        let stops = lock(&self.copy_stops);
+        stops.copies.values().any(|copy| copy.session_id == session)
+            || self.lock().values().any(|copy| copy.session_id == session)
+    }
+
+    /// Stop every copy a closing session still holds, including a fork in progress.
     pub(crate) async fn forget_session(&self, session_id: SessionId) {
         for copy in lock(&self.copy_stops).copies.values() {
             if copy.session_id == session_id {
@@ -385,11 +387,7 @@ impl CodexSideQuestions {
         futures::future::join_all(let_go).await;
     }
 
-    /// Stops every copy, as the driver shuts down, and every copy asked for after it, since their
-    /// services may outlive the daemon, and nothing is delivered: a live one whose turn started
-    /// has it stopped and is let go before this answers; a resting one's turn is stopped by its
-    /// own task; one still forking or starting its turn is let go by its ask, which stops the turn
-    /// once started while its service still has a connection, and logs the turn it cannot stop.
+    /// Stop all copies at shutdown, including forks in progress, before the services retire.
     pub(crate) async fn stop_every_copy(&self) {
         {
             let mut copy_stops = lock(&self.copy_stops);

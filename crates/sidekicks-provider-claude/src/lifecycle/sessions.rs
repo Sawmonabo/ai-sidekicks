@@ -327,11 +327,15 @@ impl ClaudeDriver {
     /// bindings held are let go. Its held tool-server calls still open then end as the close ends
     /// them, unless the daemon stops; last its command channel is removed. Under `DaemonStop` its
     /// runs and its review are left as they stand, for the stop's own settle.
+    /// A transfer only drains the idle process and discards its saved launch.
     pub(crate) async fn close_session(
         &self,
         params: CloseSessionParams,
     ) -> Result<(), DriverError> {
         let session_id = params.session_id;
+        if params.cause == SessionCloseCause::Transfer {
+            return self.release_for_transfer(session_id).await;
+        }
         let Some(parts) = self.composed_parts() else {
             // No process ran here, but the log may hold calls from before a restart of the daemon.
             self.settle_held_calls_at_rest(
@@ -830,7 +834,9 @@ impl ClaudeSessionClose {
 fn stops_background_tasks(cause: SessionCloseCause) -> bool {
     match cause {
         SessionCloseCause::Person | SessionCloseCause::ProviderMoved => true,
-        SessionCloseCause::UnrecordedOpening | SessionCloseCause::DaemonStop => false,
+        SessionCloseCause::UnrecordedOpening
+        | SessionCloseCause::DaemonStop
+        | SessionCloseCause::Transfer => false,
     }
 }
 
