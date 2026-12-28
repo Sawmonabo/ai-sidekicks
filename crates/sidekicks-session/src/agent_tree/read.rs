@@ -31,10 +31,15 @@ use crate::agent_tree::read::ancestry::AncestryWalk;
 use crate::agent_tree::read::head::{HEAD_LOG_STATEMENT_CAPACITY, HeadLog, run_ids_json};
 use crate::agent_tree::read::invocation::Invocations;
 use crate::agent_tree::store::{AgentTreeNode, read_node, read_session_nodes};
-use crate::run::agent::{RUN_AGENT_STATEMENT_CAPACITY, RunAgentReadError, RunAgentReader};
+use crate::run::agent::{
+    RUN_AGENT_STATEMENT_CAPACITY, RunAgentReadError, RunAgentReader, read_session_lead,
+};
 use crate::run::read::RunStateReader;
 
-use super::{agent_queue_handle, can_steer_native, latest_child_runs, pending_bridge_opening_sql};
+use super::{
+    HelperConversation, agent_queue_handle, can_steer_native, latest_child_runs,
+    pending_bridge_opening_sql,
+};
 
 mod ancestry;
 pub mod delegation;
@@ -273,6 +278,11 @@ pub fn read_agent_tree(
     } else {
         latest_child_runs(reader, *session_id, read_bound)?
     };
+    let lead = if tree.nodes.is_empty() {
+        None
+    } else {
+        read_session_lead(reader, session_id, read_bound)?.map(|lead| lead.agent_id)
+    };
     let head_runs: Vec<RunId> = drafts.iter().map(|draft| draft.head_run).collect();
     let token_counts = read_token_counts(reader, session_id, read_bound, &head_runs)?;
     let ended_runs: Vec<RunId> = drafts
@@ -345,17 +355,25 @@ pub fn read_agent_tree(
         } else {
             None
         };
+        let stop_trigger = end.and_then(|end| end.stop_trigger);
+        let can_steer = match draft.subject {
+            LinkSubject::Run { .. } => standalone
+                .get(&run_agent.agent_id)
+                .is_some_and(|run| run.can_steer),
+            // Once a helper ends, its next message needs a conversation to carry it.
+            LinkSubject::Node { state, .. } => {
+                can_steer_native(state, stop_trigger)
+                    && (!state.is_terminal()
+                        || HelperConversation::resolve(run_agent.agent_id, lead, |agent| {
+                            Ok(standalone.get(&agent).copied())
+                        })?
+                        .is_some())
+            }
+        };
         let head = ChildRunHead {
-            stop_trigger: end.and_then(|end| end.stop_trigger),
+            stop_trigger,
             provider_name: run_agent.binding.provider_name,
-            can_steer: match draft.subject {
-                LinkSubject::Run { .. } => standalone
-                    .get(&run_agent.agent_id)
-                    .is_some_and(|run| run.can_steer),
-                LinkSubject::Node { state, .. } => {
-                    can_steer_native(state, end.and_then(|end| end.stop_trigger))
-                }
-            },
+            can_steer,
             agent_name,
             nickname,
             ask,

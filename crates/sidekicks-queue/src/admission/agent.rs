@@ -37,7 +37,7 @@ use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_session::agent_tree::lookup::helper_owner;
 use sidekicks_session::agent_tree::store::AgentTreeNode;
 use sidekicks_session::agent_tree::{
-    ChildRunScope, agent_queue_handle, latest_child_run, live_child_runs,
+    ChildRunScope, HelperConversation, agent_queue_handle, latest_child_run, live_child_runs,
 };
 use sidekicks_session::agents::entry::compose_agent_entry;
 use sidekicks_session::directory::provider_port::SessionProviderOpening;
@@ -265,29 +265,23 @@ impl QueueAdmission {
                 else {
                     return Ok::<_, QueueError>(None);
                 };
-                if read_session_lead(reader, &session_id, bound)?
-                    .is_some_and(|lead| lead.agent_id == agent_id)
-                {
-                    return Ok(Some(None));
-                }
-                Ok(latest_child_run(reader, session_id, agent_id, bound)?
-                    .filter(|run| run.can_steer)
-                    .map(|run| {
-                        Some(HelperParent::Agent {
-                            agent_id,
-                            run_id: run.run_id,
-                            state: run.state,
-                            can_continue: run.provenance == ChildRunProvenance::BridgeRun,
-                        })
-                    }))
+                let lead = read_session_lead(reader, &session_id, bound)?.map(|lead| lead.agent_id);
+                Ok(HelperConversation::resolve(agent_id, lead, |agent| {
+                    latest_child_run(reader, session_id, agent, bound)
+                })?)
             })
             .await?;
         match owner {
-            Some(Some(parent)) => Ok(Some((
-                parent,
+            Some(HelperConversation::Agent { agent_id, run }) => Ok(Some((
+                HelperParent::Agent {
+                    agent_id,
+                    run_id: run.run_id,
+                    state: run.state,
+                    can_continue: run.provenance == ChildRunProvenance::BridgeRun,
+                },
                 self.deps.providers.lookup(&node.provider_name)?,
             ))),
-            Some(None) => {
+            Some(HelperConversation::Lead) => {
                 let (provider, account, driver) = self.admit_session_account(session_id).await?;
                 Ok((provider == node.provider_name)
                     .then_some((HelperParent::Lead(account), driver)))

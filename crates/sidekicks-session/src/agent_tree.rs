@@ -218,6 +218,39 @@ fn standalone_child_run(row: &Row<'_>) -> rusqlite::Result<StandaloneChildRun> {
     })
 }
 
+/// The conversation that can carry a follow-up to a native helper.
+pub enum HelperConversation {
+    /// The session can carry its lead's helpers across a transfer.
+    Lead,
+    /// A standalone agent needs its own local conversation.
+    Agent {
+        /// The agent whose queue receives the follow-up.
+        agent_id: AgentId,
+        /// The current turn of that queue.
+        run: StandaloneChildRun,
+    },
+}
+
+impl HelperConversation {
+    /// Resolve the helper's owning agent against the session lead and current standalone turns.
+    /// Returns none for a missing or imported turn. Fails if its lookup fails.
+    pub fn resolve(
+        owner: AgentId,
+        lead: Option<AgentId>,
+        latest: impl FnOnce(AgentId) -> rusqlite::Result<Option<StandaloneChildRun>>,
+    ) -> rusqlite::Result<Option<Self>> {
+        if lead == Some(owner) {
+            return Ok(Some(Self::Lead));
+        }
+        Ok(latest(owner)?
+            .filter(|run| run.can_steer)
+            .map(|run| Self::Agent {
+                agent_id: owner,
+                run,
+            }))
+    }
+}
+
 /// A stop at a limit can be continued. A provider stop for good takes the helper out of service.
 pub fn can_steer_native(state: RunState, trigger: Option<StopTrigger>) -> bool {
     state != RunState::Stopped || trigger == Some(StopTrigger::TokenLimit)

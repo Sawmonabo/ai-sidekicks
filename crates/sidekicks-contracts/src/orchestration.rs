@@ -541,9 +541,9 @@ methods! {
             params: AgentRunCreateRequest,
             result: AgentRunCreateResponse,
             refusals: [
-                SessionNotFound, AgentNotFound, AgentRunNotFound, AgentDefinitionNotFound,
-                AgentDefinitionUnreadable, AgentDefinitionResolutionRefused, AgentProviderAxisInvalid,
-                ProviderAccountNotRegistered, ProviderUnavailable,
+                SessionNotFound, AgentNotFound, AgentRunNotFound, AgentChildRunControlRefused,
+                AgentDefinitionNotFound, AgentDefinitionUnreadable, AgentDefinitionResolutionRefused,
+                AgentProviderAxisInvalid, ProviderAccountNotRegistered, ProviderUnavailable,
             ],
         },
         /// Reads the session's whole agent tree.
