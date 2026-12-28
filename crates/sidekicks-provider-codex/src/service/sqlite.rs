@@ -15,7 +15,7 @@ use sidekicks_std::file::run_on_blocking_thread;
 use super::home::{CodexHomeKind, CodexServiceKind};
 use super::process::CodexProcessLaunch;
 use super::supervisor::CodexService;
-use crate::config_read::{read_codex_config, read_codex_requirements};
+use crate::config_read::read_codex_config;
 use crate::lifecycle::internal;
 use crate::transport::connection::CodexAppServerConnection;
 
@@ -82,7 +82,8 @@ impl Launch {
     }
 }
 
-/// Only the effective environment of a newly launched account process.
+/// The effective environment and provider-side working directory at launch.
+#[derive(Clone)]
 pub(super) struct Inputs {
     cwd: PathBuf,
     override_path: Option<String>,
@@ -126,14 +127,15 @@ impl Inputs {
         service: &CodexService,
         connection: &CodexAppServerConnection,
     ) -> Option<Launch> {
+        if service.home().kind == CodexHomeKind::CapabilityRead {
+            service.remember_preview(self);
+            return None;
+        }
         if service.kind() != CodexServiceKind::Account {
             return None;
         }
         let selected = async {
-            let home = match configured_home(service, connection).await? {
-                Some(path) => path,
-                None => self.environment_home(service).map_err(internal)?,
-            };
+            let home = self.configured_home(service, connection).await?;
             run_on_blocking_thread(move || Launch::read(home))
                 .await
                 .map_err(internal)
@@ -148,6 +150,41 @@ impl Inputs {
                 None
             }
         }
+    }
+
+    // Startup includes trusted project layers from the process directory.
+    // config/read already applies exact managed settings to that same snapshot.
+    async fn configured_home(
+        &self,
+        service: &CodexService,
+        connection: &CodexAppServerConnection,
+    ) -> Result<PathBuf, DriverError> {
+        #[derive(Deserialize)]
+        struct Config {
+            sqlite_home: Option<String>,
+        }
+        if self.cwd.to_str().is_none() {
+            return Err(internal(invalid()));
+        }
+        let config = read_codex_config::<Config>(connection, Some(&self.cwd), false)
+            .await?
+            .config;
+        let Some(path) = config.sqlite_home else {
+            return self.environment_home(service).map_err(internal);
+        };
+        let guest = service.dependencies().guest.as_ref();
+        let rules = if guest.is_some() {
+            PathRules::Posix
+        } else {
+            PathRules::NATIVE
+        };
+        if !rules.is_absolute(&path) {
+            return Err(internal(invalid()));
+        }
+        Ok(match guest {
+            Some(guest) => guest.host_path(Path::new(&path)),
+            None => PathBuf::from(path),
+        })
     }
 }
 
@@ -172,11 +209,12 @@ pub(crate) async fn check_preview(
     connection: &CodexAppServerConnection,
     expected: &Path,
 ) -> Result<(), DriverError> {
+    let inputs = service
+        .preview_inputs()
+        .ok_or_else(|| internal(invalid()))?;
     if service.home().kind != CodexHomeKind::CapabilityRead
         || service.home().codex_home != expected
-        || configured_home(service, connection)
-            .await?
-            .is_some_and(|path| path != expected)
+        || inputs.configured_home(service, connection).await? != expected
     {
         return Err(internal(invalid()));
     }
@@ -188,58 +226,6 @@ pub(crate) async fn check_preview(
         return Err(internal(invalid()));
     }
     Ok(())
-}
-
-async fn configured_home(
-    service: &CodexService,
-    connection: &CodexAppServerConnection,
-) -> Result<Option<PathBuf>, DriverError> {
-    #[derive(Deserialize)]
-    struct Config {
-        #[serde(alias = "sqliteHome")]
-        sqlite_home: Option<String>,
-    }
-    let managed = read_codex_requirements::<Config>(connection)
-        .await?
-        .and_then(|config| config.sqlite_home);
-    let configured = read_codex_config::<Config>(connection, None, false)
-        .await?
-        .config
-        .sqlite_home;
-    let guest = service.dependencies().guest.as_ref();
-    let Some(selected) = managed.or(configured) else {
-        return Ok(None);
-    };
-    let path = if selected.starts_with("file:") {
-        let uri = url::Url::parse(&selected).map_err(internal)?;
-        if uri.query().is_some() || uri.fragment().is_some() {
-            return Err(internal(invalid()));
-        }
-        if guest.is_some() && uri.host_str().is_none() {
-            PathBuf::from(
-                percent_encoding::percent_decode_str(uri.path())
-                    .decode_utf8()
-                    .map_err(internal)?
-                    .as_ref(),
-            )
-        } else {
-            uri.to_file_path().map_err(|()| internal(invalid()))?
-        }
-    } else {
-        PathBuf::from(selected)
-    };
-    let rules = if guest.is_some() {
-        PathRules::Posix
-    } else {
-        PathRules::NATIVE
-    };
-    if !path.to_str().is_some_and(|text| rules.is_absolute(text)) {
-        return Err(internal(invalid()));
-    }
-    Ok(Some(match guest {
-        Some(guest) => guest.host_path(&path),
-        None => path,
-    }))
 }
 
 // Closing another handle can release SQLite's process-wide locks.

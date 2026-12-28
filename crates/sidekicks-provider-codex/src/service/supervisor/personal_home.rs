@@ -27,6 +27,7 @@ pub(super) struct PersonalSettings {
     files: Option<Arc<FileGeneration>>,
     restrictions: LaunchRestrictions,
     sqlite: Option<crate::service::sqlite::Launch>,
+    preview: Option<crate::service::sqlite::Inputs>,
     destination: Option<sidekicks_platforms::DirectoryIdentity>,
     launch: Option<u64>,
     login: LoginPrivacy,
@@ -156,6 +157,16 @@ impl CodexService {
     /// Database selection of the serving process, fixed across redials.
     pub(crate) fn sqlite_launch(&self) -> Option<crate::service::sqlite::Launch> {
         lock(&self.launch_personal_home).sqlite.clone()
+    }
+
+    /// Keep the temporary process's inputs without adding a request to capability reads.
+    pub(in crate::service) fn remember_preview(&self, inputs: crate::service::sqlite::Inputs) {
+        lock(&self.launch_personal_home).preview = Some(inputs);
+    }
+
+    /// A transfer preview checks the same launch before staging any history.
+    pub(in crate::service) fn preview_inputs(&self) -> Option<crate::service::sqlite::Inputs> {
+        lock(&self.launch_personal_home).preview.clone()
     }
 
     /// The guest login and managed directory selected together for this launch.
