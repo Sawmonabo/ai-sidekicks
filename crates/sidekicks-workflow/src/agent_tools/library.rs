@@ -5,6 +5,7 @@ use std::future::{Ready, ready};
 
 use rusqlite::OptionalExtension as _;
 use serde_json::{Value, json};
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -14,13 +15,14 @@ use sidekicks_contracts::workflow::definition::builder::WorkflowEnabledUpdateReq
 use sidekicks_contracts::workflow::definition::document::{WorkflowDefinitionId, WorkflowDocument};
 use sidekicks_contracts::workflow::definition::methods::{
     WorkflowCommand, WorkflowCreateOrigin, WorkflowDefinitionCreateRequest,
-    WorkflowDefinitionListRequest, WorkflowDefinitionUpdateRequest,
+    WorkflowDefinitionListRequest, WorkflowDefinitionUpdateRequest, WorkflowScheduleRefusalReason,
 };
 use sidekicks_contracts::workflow::definition::versions::WorkflowVersionDiffReadRequest;
 use sidekicks_contracts::workflow::kind::WorkflowParamSpec;
 use sidekicks_contracts::workflow::run::control::{
-    WorkflowRunCancelRequest, WorkflowRunResumeRequest,
+    WorkflowRunCancelRequest, WorkflowRunResumeRequest, WorkflowRunResumeStatus,
 };
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_policy::workflow_start::WorkflowAction;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -33,12 +35,45 @@ use super::inputs::{
 };
 use super::runs::{date, page};
 use crate::definitions::errors::DefinitionRefusal;
-use crate::definitions::library::{DocumentVersion, WorkflowLibrary};
+use crate::definitions::library::{DocumentVersion, WorkflowLibrary, WorkflowLibraryError};
 use crate::definitions::store::{
     WorkflowDefinitionStoreError, WorkflowSaveAuthor, mint_definition_id,
 };
 use crate::definitions::versions::history::WorkflowVersions;
 use crate::packages::locks::CodeLocks;
+
+// Keep the domain refusal intact until the caller is known. Only a tool needs
+// instructions for another tool or the scheduler's parser diagnostics.
+enum EditError {
+    Request(HandlerError),
+    Save(WorkflowDefinitionStoreError),
+    Schedule(WorkflowScheduleRefusalReason, String),
+}
+
+impl From<EditError> for Error {
+    fn from(error: EditError) -> Self {
+        match error {
+            EditError::Request(error) => error.into(),
+            EditError::Save(error) => save_error(error),
+            EditError::Schedule(_, guidance) => Self::Refused(guidance),
+        }
+    }
+}
+
+impl From<EditError> for HandlerError {
+    fn from(error: EditError) -> Self {
+        match error {
+            EditError::Request(error) => error,
+            EditError::Save(error) => error.into(),
+            EditError::Schedule(reason, _) => DomainError::new(
+                "The schedule change could not be applied.",
+                RefusalCode::WorkflowTriggerUnarmable,
+            )
+            .with_detail(json!({ "reason": reason }))
+            .into(),
+        }
+    }
+}
 
 impl WorkflowTools {
     /// Lists every available node kind, including the handles and parameter contract.
@@ -294,14 +329,15 @@ impl WorkflowTools {
         input: WorkflowScheduleSetToolInput,
     ) -> Result<String, Error> {
         let selected = self
-            .select_for_edit(
+            .agent_edit(
+                caller,
                 input.definition_id,
                 Some(input.expected_version_number),
-                Some(caller),
             )
             .await?;
         self.apply_schedule(&caller.author(), input, selected.document)
             .await
+            .map_err(Error::from)
     }
 
     async fn require_author(
@@ -321,12 +357,23 @@ impl WorkflowTools {
 
     // Schedule changes only edit timing. The switch and the schedule save must act on
     // exactly the document whose credential references the agent's posture allowed.
+    async fn agent_edit(
+        &self,
+        caller: &WorkflowCaller,
+        definition_id: WorkflowDefinitionId,
+        expected: Option<SafeInt<1>>,
+    ) -> Result<DocumentVersion, Error> {
+        let selected = self.select_for_edit(definition_id, expected).await?;
+        self.require_author(caller, definition_id, &selected.document)
+            .await?;
+        Ok(selected)
+    }
+
     async fn select_for_edit(
         &self,
         definition_id: WorkflowDefinitionId,
         expected: Option<SafeInt<1>>,
-        caller: Option<&WorkflowCaller>,
-    ) -> Result<DocumentVersion, Error> {
+    ) -> Result<DocumentVersion, EditError> {
         let selected = self
             .engine
             .reloader
@@ -335,11 +382,11 @@ impl WorkflowTools {
                 WorkflowLibrary::new(connection).document_version(definition_id, None)
             })
             .await
-            .map_err(HandlerError::from)?;
+            .map_err(|error| EditError::Request(error.into()))?;
         if let Some(expected_version_number) = expected
             && selected.number != expected_version_number
         {
-            return Err(save_error(
+            return Err(EditError::Save(
                 DefinitionRefusal::VersionStale {
                     definition_id,
                     expected_version_number,
@@ -347,10 +394,6 @@ impl WorkflowTools {
                 }
                 .into(),
             ));
-        }
-        if let Some(caller) = caller {
-            self.require_author(caller, definition_id, &selected.document)
-                .await?;
         }
         Ok(selected)
     }
@@ -360,13 +403,14 @@ impl WorkflowTools {
         author: &WorkflowSaveAuthor,
         mut input: WorkflowScheduleSetToolInput,
         mut document: WorkflowDocument,
-    ) -> Result<String, Error> {
+    ) -> Result<String, EditError> {
         let definition_id = input.definition_id;
         let name = document.name.as_str().to_owned();
         if document.trigger.kind.0.as_str() != "trigger.schedule" {
-            return Err(Error::Refused(format!(
-                "Not saved: {name} has no schedule trigger. Add one with workflow_update."
-            )));
+            return Err(EditError::Schedule(
+                WorkflowScheduleRefusalReason::MissingTrigger,
+                format!("Not saved: {name} has no schedule trigger. Add one with workflow_update."),
+            ));
         }
         if author.is_user() {
             input.time_zone = document
@@ -380,8 +424,12 @@ impl WorkflowTools {
                 .and_then(NonEmptyText::new);
         }
         let params = schedule_params(document.trigger.params, &input)?;
-        crate::triggers::validate_schedule(&params)
-            .map_err(|reason| Error::Refused(format!("Not saved: {reason}")))?;
+        crate::triggers::validate_schedule(&params).map_err(|reason| {
+            EditError::Schedule(
+                WorkflowScheduleRefusalReason::InvalidSchedule,
+                format!("Not saved: {reason}"),
+            )
+        })?;
         let off = input.expression.as_str() == "off";
         document.trigger.params = params;
         document.pin_data = None;
@@ -398,7 +446,7 @@ impl WorkflowTools {
             .definitions
             .update(&request, author)
             .await
-            .map_err(save_error)?;
+            .map_err(EditError::Save)?;
         self.triggers
             .enable(
                 WorkflowEnabledUpdateRequest {
@@ -410,12 +458,17 @@ impl WorkflowTools {
             )
             .await
             .map_err(|error| match error {
-                HandlerError::Refused(error) => Error::Refused(format!(
-                    "Saved version {}, but the schedule change could not be applied. {}",
-                    saved.version_number.get(),
-                    error.message,
-                )),
-                other @ (HandlerError::Internal(_) | HandlerError::Canceled) => other.into(),
+                HandlerError::Refused(error) => EditError::Schedule(
+                    WorkflowScheduleRefusalReason::SavedButNotApplied,
+                    format!(
+                        "Saved version {}, but the schedule change could not be applied. {}",
+                        saved.version_number.get(),
+                        error.message,
+                    ),
+                ),
+                other @ (HandlerError::Internal(_) | HandlerError::Canceled) => {
+                    EditError::Request(other)
+                }
             })?;
         let status = if off {
             format!("{name} no longer runs on a schedule")
@@ -426,7 +479,7 @@ impl WorkflowTools {
                 .reloader
                 .pool
                 .read(ReadLength::Short, move |connection| {
-                    Ok::<_, Error>(
+                    Ok::<_, WorkflowLibraryError>(
                         connection
                             .query_row(
                                 "SELECT next_fire_at FROM workflow_triggers
@@ -438,7 +491,8 @@ impl WorkflowTools {
                             .optional()?,
                     )
                 })
-                .await?;
+                .await
+                .map_err(|error| EditError::Request(error.into()))?;
             let mut status = if let Some(description) =
                 crate::triggers::schedule::describe(&request.document.trigger.params, None)
             {
@@ -476,8 +530,9 @@ impl WorkflowTools {
         input: WorkflowEnableToolInput,
     ) -> Result<String, Error> {
         let definition_id = input.definition_id;
+        let selected = self.agent_edit(caller, definition_id, None).await?;
         let (name, count) = self
-            .switch(definition_id, input.enabled, Some(caller))
+            .switch(definition_id, selected, input.enabled, Some(caller))
             .await?;
         Ok(if input.enabled {
             format!("Enabled {name} · {count} trigger on.")
@@ -489,10 +544,10 @@ impl WorkflowTools {
     async fn switch(
         &self,
         definition_id: WorkflowDefinitionId,
+        selected: DocumentVersion,
         enabled: bool,
         caller: Option<&WorkflowCaller>,
-    ) -> Result<(String, u64), Error> {
-        let selected = self.select_for_edit(definition_id, None, caller).await?;
+    ) -> Result<(String, u64), HandlerError> {
         let name = selected.document.name;
         let answer = self
             .triggers
@@ -513,13 +568,14 @@ impl WorkflowTools {
         &self,
         device_id: DeviceId,
         command: WorkflowCommand,
-    ) -> Result<String, Error> {
+    ) -> Result<String, HandlerError> {
         match command {
             WorkflowCommand::Enabled {
                 definition_id,
                 enabled,
             } => {
-                let (name, _) = self.switch(definition_id, enabled, None).await?;
+                let selected = self.select_for_edit(definition_id, None).await?;
+                let (name, _) = self.switch(definition_id, selected, enabled, None).await?;
                 Ok(if enabled {
                     format!("Enabled {name}")
                 } else {
@@ -532,7 +588,7 @@ impl WorkflowTools {
                 expression,
             } => {
                 let selected = self
-                    .select_for_edit(definition_id, Some(expected_version_number), None)
+                    .select_for_edit(definition_id, Some(expected_version_number))
                     .await?;
                 self.apply_schedule(
                     &WorkflowSaveAuthor::user(device_id),
@@ -545,9 +601,11 @@ impl WorkflowTools {
                     selected.document,
                 )
                 .await
+                .map_err(HandlerError::from)
             }
             WorkflowCommand::Cancel { workflow_run_id } => {
-                self.engine
+                let canceled = self
+                    .engine
                     .cancel(
                         WorkflowRunCancelRequest {
                             workflow_run_id,
@@ -556,10 +614,15 @@ impl WorkflowTools {
                         None,
                     )
                     .await?;
-                Ok(format!("Canceled {workflow_run_id}"))
+                Ok(if canceled.already_canceled {
+                    "The workflow run was already canceled".to_owned()
+                } else {
+                    "Canceled the workflow run".to_owned()
+                })
             }
             WorkflowCommand::Resume { workflow_run_id } => {
-                self.engine
+                let resumed = self
+                    .engine
                     .resume(
                         WorkflowRunResumeRequest {
                             workflow_run_id,
@@ -568,7 +631,12 @@ impl WorkflowTools {
                         None,
                     )
                     .await?;
-                Ok(format!("Resumed {workflow_run_id}"))
+                Ok(match resumed.status {
+                    WorkflowRunResumeStatus::Running => "Resumed the workflow run".to_owned(),
+                    WorkflowRunResumeStatus::Waiting => {
+                        "The workflow run is waiting again".to_owned()
+                    }
+                })
             }
         }
     }
@@ -624,7 +692,7 @@ fn save_error(error: WorkflowDefinitionStoreError) -> Error {
 fn schedule_params(
     current: JsonRecord,
     input: &WorkflowScheduleSetToolInput,
-) -> Result<JsonRecord, Error> {
+) -> Result<JsonRecord, EditError> {
     let mut options = current.into_map();
     for key in ["cron", "every", "unit"] {
         options.remove(key);
@@ -636,7 +704,12 @@ fn schedule_params(
     let mode = if expression == "off" {
         "off"
     } else if let Some(interval) = expression.strip_prefix("every ") {
-        let invalid = || Error::Refused("Not saved: use an interval such as every 2h.".into());
+        let invalid = || {
+            EditError::Schedule(
+                WorkflowScheduleRefusalReason::InvalidInterval,
+                "Not saved: use an interval such as every 2h.".into(),
+            )
+        };
         let (value, unit) = [("m", "minutes"), ("h", "hours"), ("d", "days")]
             .into_iter()
             .find_map(|(suffix, unit)| interval.strip_suffix(suffix).map(|number| (number, unit)))
@@ -649,7 +722,8 @@ fn schedule_params(
         "every"
     } else {
         if input.time_zone.is_none() {
-            return Err(Error::Refused(
+            return Err(EditError::Schedule(
+                WorkflowScheduleRefusalReason::MissingTimeZone,
                 "Not saved: a cron expression needs time_zone.".into(),
             ));
         }

@@ -12,11 +12,16 @@ import type {
   WorkflowCommand,
   WorkflowDefinitionListCursor,
   WorkflowDefinitionSummary,
+  WorkflowScheduleRefusalReason,
 } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type { WorkflowRunStartRequest } from "@ai-sidekicks/contracts/workflow/run/control";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 
+import { knownRefusalCause } from "#renderer/lib/code-words.js";
+import { readFrozenRecord } from "#renderer/lib/frozen-record.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+import { commandFailedRefusal } from "#renderer/registries/commands/refusal.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 
 import { workflowRunsRoute } from "#renderer/routing/readers.js";
@@ -28,7 +33,7 @@ import {
 } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { CommandOutcome, ComposerCommandLine } from "../../types.js";
-import { commandUnavailable } from "../console/recognizer.js";
+import { commandUnavailable, CONSOLE_COMMAND_REFUSAL_ORIGIN } from "../console/recognizer.js";
 import {
   readWorkflowDefinitions,
   type ReadWorkflowDefinitionPage,
@@ -126,7 +131,15 @@ export async function startWorkflowFromLine(
       sessionId,
       command,
     });
-    return reply.status === "served" ? APPLIED : reply;
+    if (reply.status === "served") return APPLIED;
+    return {
+      status: "refused",
+      refusal: commandFailedRefusal(
+        CONSOLE_COMMAND_REFUSAL_ORIGIN,
+        { title: controlAction(command) },
+        controlCause(reply.refusal),
+      ),
+    };
   }
   async function results(workflowRunId: WorkflowRunId | undefined): Promise<CommandOutcome> {
     if (target === undefined) return unavailable();
@@ -185,6 +198,42 @@ export async function startWorkflowFromLine(
           : { kind: "workflows", tab: "runs", definitionId },
       );
       return APPLIED;
+  }
+}
+
+const SCHEDULE_CAUSES: Readonly<Record<WorkflowScheduleRefusalReason, string>> = {
+  missingTrigger: "Add a schedule trigger in the builder",
+  invalidInterval: "Use an interval such as every 2h",
+  missingTimeZone: "Set the time zone in the builder",
+  invalidSchedule: "Check the interval or enter six cron fields with seconds first",
+  savedButNotApplied: "Version saved · Check the trigger in the builder",
+};
+
+function controlAction(command: WorkflowCommand): string {
+  switch (command.kind) {
+    case "enabled":
+      return command.enabled ? "enable workflow" : "disable workflow";
+    case "schedule":
+      return "change schedule";
+    case "cancel":
+      return "cancel run";
+    case "resume":
+      return "resume run";
+  }
+}
+
+function controlCause({ code, reason }: ExtendedRefusal): string | undefined {
+  switch (code) {
+    case "session.notFound":
+      return "Session not found";
+    case "workflow.trigger.unarmable":
+      return readFrozenRecord(SCHEDULE_CAUSES, reason ?? "") ?? "Check the trigger in the builder";
+    case "workflow.version.stale":
+      return "The workflow changed · Review the latest version";
+    case "workflow.definition.refused":
+      return "Check the workflow in the builder";
+    default:
+      return knownRefusalCause(code, reason);
   }
 }
 

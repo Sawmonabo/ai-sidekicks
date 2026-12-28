@@ -45,18 +45,18 @@ use crate::workflow::run::id::WorkflowRunId;
 use crate::workflow::run::status::WorkflowRunStatus;
 use crate::workflow::run::trigger::WorkflowMissedFire;
 
-/// A control the person pressed from a session, with its outcome recorded there.
+/// A control pressed from a session. Only an accepted command posts a notice.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct WorkflowCommandExecuteRequest {
-    /// The session to receive the outcome.
+    /// The session to receive the confirmation.
     pub session_id: SessionId,
     /// The action and its resolved target.
     pub command: WorkflowCommand,
 }
 
-/// A workflow control whose result is a single notice in the conversation.
+/// A workflow control whose refusal returns to the initiating composer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "kind",
@@ -91,6 +91,22 @@ pub enum WorkflowCommand {
         /// The run.
         workflow_run_id: WorkflowRunId,
     },
+}
+
+/// The reason a schedule command could not apply its trigger change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkflowScheduleRefusalReason {
+    /// The selected workflow uses a different trigger.
+    MissingTrigger,
+    /// The interval does not have a whole count and a supported unit.
+    InvalidInterval,
+    /// The cron expression has no time zone.
+    MissingTimeZone,
+    /// The scheduler could not calculate a fire time.
+    InvalidSchedule,
+    /// The new version was saved but the trigger change was refused.
+    SavedButNotApplied,
 }
 
 // workflow.definition.create
@@ -725,12 +741,23 @@ methods! {
             result: WorkflowDefinitionCreateResponse,
             refusals: [WorkflowDefinitionRefused, WorkflowDefinitionImportSchemaUnknown],
         },
-        /// Runs a workflow control and records its result in the calling session.
+        /// Posts a confirmation on success. Refusals return directly to the composer.
         WorkflowCommandExecute = mutation "workflow.command.execute" {
             mutating: true,
             params: WorkflowCommandExecuteRequest,
             result: EmptyPayload,
-            refusals: [SessionNotFound],
+            refusals: [
+                SessionNotFound,
+                WorkflowDefinitionNotFound,
+                WorkflowVersionNotFound,
+                WorkflowVersionStale,
+                WorkflowDefinitionRefused,
+                WorkflowTriggerUnarmable,
+                WorkflowRunNotFound,
+                WorkflowRunNotCancelable,
+                WorkflowRunResumeNotParked,
+                WorkflowRunResumeAwaitsAnswer,
+            ],
         },
         /// Sets whether the triggers are armed.
         WorkflowEnabledUpdate = mutation "workflow.enabled.update" {
@@ -835,6 +862,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<WorkflowCommandExecuteRequest>(),
         Definition::read::<WorkflowCommand>(),
+        Definition::read::<WorkflowScheduleRefusalReason>(),
         Definition::read::<WorkflowCreateOrigin>(),
         Definition::read::<WorkflowDefinitionCreateRequest>(),
         Definition::read::<WorkflowDefinitionCreateResponse>(),

@@ -32,7 +32,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventLinkage,
 };
-use sidekicks_workflow::agent_tools::callback::{WorkflowToolError, WorkflowTools};
+use sidekicks_workflow::agent_tools::callback::WorkflowTools;
 use sidekicks_workflow::engine::SessionForWorkflow;
 use sidekicks_workflow::runs::deletion::WorkflowRunDeletion;
 use sidekicks_workflow::runs::store::WorkflowFixSession;
@@ -132,19 +132,10 @@ pub(crate) fn register_workflow_methods(
                 if !present {
                     return Err(session_not_found(&session_id).into());
                 }
-                let result = match commands.session_command(device, request.command).await {
-                    Ok(message)
-                    | Err(
-                        WorkflowToolError::Refused(message) | WorkflowToolError::Denied(message),
-                    ) => message,
-                    Err(WorkflowToolError::Fault(error)) => {
-                        return Err(HandlerError::Internal(error));
-                    }
-                };
+                let result = commands.session_command(device, request.command).await?;
                 let notice = SessionNotice::WorkflowCommand {
                     session_id,
-                    message: NonEmptyText::new(result)
-                        .expect("each command has a result or a reason"),
+                    message: NonEmptyText::new(result).expect("each command confirms the change"),
                 };
                 let draft = SessionEventDraft::of_session(
                     session_id,

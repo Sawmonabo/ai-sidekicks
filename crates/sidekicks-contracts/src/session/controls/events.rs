@@ -278,11 +278,11 @@ pub enum SessionNotice {
         /// The requested limit.
         cap_bytes: SafeInt<1>,
     },
-    /// A workflow control in the composer settled or was refused.
+    /// A workflow control in the composer succeeded.
     WorkflowCommand {
         /// The session.
         session_id: SessionId,
-        /// The result, including a refusal in the service's words.
+        /// The confirmation of the change.
         message: NonEmptyText,
     },
     /// The conversation was reopened to take new definitions.
