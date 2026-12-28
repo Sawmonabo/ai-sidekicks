@@ -144,6 +144,9 @@ pub trait McpServerStatusSink: Send + Sync {
         None
     }
 
+    /// Called before loading native declarations that remain fixed until process restart.
+    fn begin_native_launch(&self) {}
+
     /// The declarations the provider resolves in this project before account overlays.
     fn resolved_server_bindings(&self) -> HashMap<McpServerName, McpServerBindingRef> {
         HashMap::new()

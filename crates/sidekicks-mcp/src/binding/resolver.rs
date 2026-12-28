@@ -64,6 +64,24 @@ pub struct McpAttributionTable {
     fills: Notify,
 }
 
+/// Native connections last for a process. A declaration removed since it started
+/// stays retired even if its first successful status arrives after the removal.
+#[derive(Debug)]
+pub struct McpNativeLaunch {
+    provider: ProviderId,
+    root: Option<PlacedPath>,
+    retired: Mutex<HashMap<McpBindingKey, McpBindingLifetime>>,
+}
+
+impl McpNativeLaunch {
+    /// The first lifetime retired during this launch, if any.
+    pub fn retired_lifetime(&self, binding: &McpServerBindingRef) -> Option<McpBindingLifetime> {
+        lock(&self.retired)
+            .get(&McpBindingKey::of(binding))
+            .cloned()
+    }
+}
+
 /// How a provider's first fill of the table ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpFirstFill {
@@ -89,6 +107,7 @@ struct McpWaitingLegs(Mutex<Vec<Weak<dyn McpUnresolvedReports>>>);
 struct McpAttributionRoots {
     /// Only live legs and workflow calls need an identity across successive reads.
     lifetimes: HashMap<McpBindingKey, Arc<()>>,
+    native_launches: Vec<Weak<McpNativeLaunch>>,
     /// What the provider loads at each root by its own config, as its last inventory read said.
     provider_loaded:
         HashMap<ProviderId, HashMap<PlacedPath, HashMap<McpServerName, McpServerBindingRef>>>,
@@ -199,6 +218,26 @@ pub(crate) fn detached_root_path(root: &DetachedProjectRoot) -> Result<PlacedPat
 }
 
 impl McpAttributionTable {
+    /// Track removals from before the driver reads its launch configuration.
+    /// The leg owns the record, so a relaunch starts with no retired declarations.
+    pub fn watch_native_launch(
+        &self,
+        provider: ProviderId,
+        root: Option<PlacedPath>,
+    ) -> Arc<McpNativeLaunch> {
+        let launch = Arc::new(McpNativeLaunch {
+            provider,
+            root,
+            retired: Mutex::default(),
+        });
+        let mut roots = lock(&self.roots);
+        roots
+            .native_launches
+            .retain(|entry| entry.strong_count() != 0);
+        roots.native_launches.push(Arc::downgrade(&launch));
+        launch
+    }
+
     /// Captures the declaration before reading the settings or opening its connection.
     pub(crate) fn binding_lifetime(&self, binding: &McpServerBindingRef) -> McpBindingLifetime {
         let mut roots = lock(&self.roots);
@@ -216,9 +255,23 @@ impl McpAttributionTable {
 
     /// Retires pending calls before the removal releases the approval writer.
     pub(crate) fn retire_binding(&self, binding: &McpServerBindingRef) {
-        lock(&self.roots)
-            .lifetimes
-            .remove(&McpBindingKey::of(binding));
+        let mut roots = lock(&self.roots);
+        let key = McpBindingKey::of(binding);
+        // An unread declaration may not have an owner yet. Either way the
+        // process must see a retired lifetime, never its replacement's.
+        let lifetime = McpBindingLifetime::new(&roots.lifetimes.remove(&key).unwrap_or_default());
+        let root = crate::binding::declared_root(binding);
+        roots.native_launches.retain(|entry| {
+            let Some(launch) = entry.upgrade() else {
+                return false;
+            };
+            if launch.provider == key.provider && (root.is_none() || launch.root == root) {
+                lock(&launch.retired)
+                    .entry(key.clone())
+                    .or_insert_with(|| lifetime.clone());
+            }
+            true
+        });
     }
 
     /// The stamp of a read about to start, later than every stamp handed out before it.

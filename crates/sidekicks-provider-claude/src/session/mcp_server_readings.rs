@@ -382,6 +382,14 @@ impl LiveClaudeSession {
         binding: &McpServerBindingRef,
         enabled: bool,
     ) -> McpRunSwitch {
+        if self
+            .spawn_bound_legs
+            .on_mcp_server_status
+            .as_ref()
+            .is_some_and(|sink| !sink.permits_binding(binding))
+        {
+            return McpRunSwitch::Unaffected;
+        }
         let readings = lock(&self.mcp_server_readings);
         if readings.is_ended {
             return McpRunSwitch::Unaffected;

@@ -271,6 +271,9 @@ pub(crate) async fn bring_up_claude_process(
     let mut declaration_files = None;
     let loads_external = has_managed_mcp_file
         || ClaudeAgentTools::of(legs).is_none_or(|tools| tools.loads_servers());
+    if loads_external && let Some(sink) = &legs.on_mcp_server_status {
+        sink.begin_native_launch();
+    }
     if let Some(sources) = spawn.config_sources.filter(|_| loads_external) {
         let homes = list_claude_session_config_homes(
             sources,

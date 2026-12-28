@@ -168,15 +168,18 @@ impl LiveClaudeSession {
             }
             sink.replace_reported_bindings(bindings.clone());
             // A status refresh keeps the same process and its original native connections.
-            for (name, lifetime) in &readings.lifetimes {
-                if bindings
-                    .get(name)
-                    .is_some_and(|binding| Some(binding) == readings.bindings.get(name))
+            for (name, binding) in &bindings {
+                if readings.bindings.get(name) == Some(binding)
+                    && let Some(lifetime) = readings.lifetimes.get(name)
                 {
                     lifetimes.insert(name.clone(), lifetime.clone());
-                    if !lifetime.is_current() {
-                        blocked.insert(name.clone());
-                    }
+                }
+                if !sink.permits_binding(binding)
+                    || lifetimes
+                        .get(name)
+                        .is_some_and(|lifetime| !lifetime.is_current())
+                {
+                    blocked.insert(name.clone());
                 }
             }
             // Until report_mcp_servers publishes this answer, the previous statuses

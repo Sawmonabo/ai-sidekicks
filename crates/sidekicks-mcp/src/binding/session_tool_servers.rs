@@ -19,7 +19,8 @@ use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_workspace::project::records::AttachedProjectRoot;
 
 use crate::binding::resolver::{
-    McpAttributionTable, McpBindingRow, McpFirstFill, attached_root_path, resolve_declared_rows,
+    McpAttributionTable, McpBindingRow, McpFirstFill, McpNativeLaunch, attached_root_path,
+    resolve_declared_rows,
 };
 use crate::binding::store::{McpBindingKey, McpBindingStore, McpBindingStoreError};
 use crate::inventory_service::{McpInventoryError, McpInventoryService};
@@ -187,15 +188,27 @@ impl McpSessionToolServers {
         &self,
         provider: &ProviderId,
         bindings: HashMap<McpServerName, McpServerBindingRef>,
+        launch: Option<&McpNativeLaunch>,
     ) -> Result<McpToolSettings, McpSessionToolServersError> {
-        let lifetimes = bindings
+        let lifetimes: HashMap<_, _> = bindings
             .iter()
-            .map(|(name, binding)| (name.clone(), self.table.binding_lifetime(binding)))
+            .map(|(name, binding)| {
+                // Capture first. A concurrent removal either invalidates this
+                // token or has already recorded the original on the launch.
+                let current = self.table.binding_lifetime(binding);
+                let lifetime = launch
+                    .and_then(|launch| launch.retired_lifetime(binding))
+                    .unwrap_or(current);
+                (name.clone(), lifetime)
+            })
             .collect();
         let stored = self.store.read_provider_bindings(provider).await?;
         let overrides = bindings
             .into_iter()
             .filter_map(|(name, binding)| {
+                if !lifetimes.get(&name)?.is_current() {
+                    return None;
+                }
                 let row = stored.bindings.get(&McpBindingKey::of(&binding))?;
                 (!row.tool_overrides.is_empty()).then(|| (name, row.tool_overrides.clone()))
             })

@@ -21,6 +21,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
+use sidekicks_mcp::binding::resolver::{McpAttributionTable, McpNativeLaunch};
 use sidekicks_mcp::binding::session_tool_servers::McpSessionToolServers;
 use sidekicks_mcp::status::McpServerStatusTracker;
 use sidekicks_mcp::status::normalizer::{McpSessionAttribution, open_mcp_leg_status_producer};
@@ -60,6 +61,8 @@ struct ReportedToolServerKeeper {
     store: Arc<RuntimeBindingStore>,
     pool: Arc<DatabaseReadPool>,
     tool_servers: Arc<McpSessionToolServers>,
+    table: Arc<McpAttributionTable>,
+    native: OnceLock<Arc<McpNativeLaunch>>,
     provider: ProviderId,
     root: Option<AttachedProjectRoot>,
     binding_id: RuntimeBindingId,
@@ -108,6 +111,7 @@ impl SessionDirectoryProviderPort {
         let pool = Arc::clone(&self.deps.pool);
         let root = root.cloned();
         let composer = Arc::clone(&self.deps.mcp_tool_servers);
+        let table = Arc::clone(&self.deps.mcp_attribution);
         Ok(Arc::new(move |binding_id| ResumeFunctionLegs {
             on_mcp_server_status: Some(Arc::new(ReportedToolServerKeeper {
                 producer: open_mcp_leg_status_producer(
@@ -121,6 +125,8 @@ impl SessionDirectoryProviderPort {
                 store: Arc::clone(&store),
                 pool: Arc::clone(&pool),
                 tool_servers: Arc::clone(&composer),
+                table: Arc::clone(&table),
+                native: OnceLock::new(),
                 provider: provider.clone(),
                 root: root.clone(),
                 binding_id: binding_id.clone(),
@@ -188,6 +194,17 @@ impl McpServerStatusSink for ReportedToolServerKeeper {
 
     fn permits_binding(&self, binding: &McpServerBindingRef) -> bool {
         self.producer.permits_binding(binding)
+            && self
+                .native
+                .get()
+                .is_none_or(|launch| launch.retired_lifetime(binding).is_none())
+    }
+
+    fn begin_native_launch(&self) {
+        self.native.get_or_init(|| {
+            self.table
+                .watch_native_launch(self.provider.clone(), self.project_root())
+        });
     }
 
     fn project_root(&self) -> Option<PlacedPath> {
@@ -223,9 +240,10 @@ impl McpServerStatusSink for ReportedToolServerKeeper {
         bindings: HashMap<McpServerName, McpServerBindingRef>,
     ) -> BoxFuture<'static, Result<McpToolSettings, String>> {
         let (tool_servers, provider) = (Arc::clone(&self.tool_servers), self.provider.clone());
+        let launch = self.native.get().cloned();
         async move {
             tool_servers
-                .read_tool_overrides(&provider, bindings)
+                .read_tool_overrides(&provider, bindings, launch.as_deref())
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -269,13 +287,13 @@ impl McpServerStatusSink for ReportedToolServerKeeper {
         kept.send_replace(servers);
     }
 
-    // A project session's are its provider's own; a chat's, by the session's shape, its own kept
-    // record. A read that fails is logged, and the process then starts with what its home holds,
-    // so no server comes back on by itself.
     fn hold_session_switch(&self) -> BoxFuture<'_, Option<KeyHold<'_, SessionId>>> {
         async { Some(self.tool_servers.hold_switch(self.session_id).await) }.boxed()
     }
 
+    // A project session's are its provider's own; a chat's, by the session's shape, its own kept
+    // record. A read that fails is logged, and the process then starts with what its home holds,
+    // so no server comes back on by itself.
     fn read_switch_offs(&self) -> BoxFuture<'static, SessionSwitchOffs> {
         let (pool, session_id) = (Arc::clone(&self.pool), self.session_id);
         async move {
