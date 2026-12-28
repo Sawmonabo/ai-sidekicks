@@ -240,9 +240,7 @@ impl WorktreeService {
             .deps
             .reads
             .read(ReadLength::Short, move |reader| {
-                let linked = links::sessions(reader, &request)?
-                    .into_iter()
-                    .any(|id| id != session);
+                let linked = links::shared(reader, session, &request)?;
                 let pending = reader.prepare(PENDING_USE)?.exists(rusqlite::params![
                     tree.text().as_str(),
                     session.text().as_str()

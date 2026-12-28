@@ -310,7 +310,7 @@ impl SessionForks {
                     })
                     .transpose()?;
                 let folder = read_working_folder(&snapshot, &session).map_err(ForkError::from)?;
-                let state = SessionStateCapture::read(&snapshot, session)?;
+                let state = SessionStateCapture::read(&snapshot, session, &*damaged)?;
                 let (mut lead, mut history, mut ids) =
                     history::capture(&snapshot, &*damaged, &selected, &staged, owners.as_ref())?;
                 if lead.agent_id != leg.lead.agent_id || (native.is_none() && history.has_messages)
@@ -392,6 +392,7 @@ impl SessionForks {
         let session = plan.session_id;
         let path = root.join("session");
         let plan = plan.clone();
+        let damaged = Arc::clone(&self.read_damaged_from_sequence);
         let check = self
             .creation
             .reads
@@ -404,7 +405,7 @@ impl SessionForks {
                     |row| row.get(0),
                 )?;
                 if head != Some(i64::from(plan.revision))
-                    || capture.state != SessionStateCapture::read(&snapshot, session)?
+                    || capture.state != SessionStateCapture::read(&snapshot, session, &*damaged)?
                     || capture.plan != plan
                 {
                     return Err(changed());

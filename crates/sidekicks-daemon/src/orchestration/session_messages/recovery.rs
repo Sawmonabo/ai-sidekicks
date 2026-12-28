@@ -12,7 +12,9 @@ use sidekicks_contracts::session::messaging::{
 };
 use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::run_control::FindTakenMessagesParams;
-use sidekicks_provider::driver::session_messages::{SessionMessageReceipt, TerminalTurn};
+use sidekicks_provider::driver::session_messages::{
+    EventGrant, SessionMessageReceipt, TerminalTurn,
+};
 use sidekicks_provider::port::session_message_reading_publisher::{
     SessionMessageReading, SessionMessageReadingPublisher,
 };
@@ -474,7 +476,15 @@ impl SessionMessageService {
         let driver = self.directory.providers.lookup(&entry.provider)?;
         // A first prompt may have had no conversation yet. Its own
         // checkpoint must then identify it before we can trust a match.
-        if context.selected_conversation.is_none() && opening.is_none() {
+        // A watched request belongs to the receiving session across account homes. An
+        // exact native echo can still confirm it, but a miss cannot prove non-delivery.
+        if context.selected_conversation.is_none()
+            && opening.is_none()
+            && !matches!(
+                context.source,
+                MessageSource::Event(EventGrant::RequestWatch(_))
+            )
+        {
             return Ok(SessionMessageReceipt::Unconfirmed);
         }
         let found = driver

@@ -154,6 +154,7 @@ pub(crate) async fn register_method_inputs(
         builder,
         git.clone(),
         Arc::clone(&reads),
+        Arc::clone(&database.read_damaged_from_sequence),
         Arc::clone(&repo.snapshots),
         data_folder.to_path_buf(),
     )?;

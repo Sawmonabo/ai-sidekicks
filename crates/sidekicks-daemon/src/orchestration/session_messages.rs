@@ -269,6 +269,7 @@ impl SessionMessageReadingPublisher for SessionMessageService {
     ) -> futures::future::BoxFuture<'_, Result<bool, DriverError>> {
         Box::pin(async move {
             let session_id = handoff.session_id;
+            let message_id = handoff.message_id;
             let allowed = self
                 .verify_destination(handoff)
                 .await
@@ -282,7 +283,7 @@ impl SessionMessageReadingPublisher for SessionMessageService {
             {
                 return Err(DriverError::SessionTurnInFlight { session_id });
             }
-            Ok(allowed && !self.stop.is_cancelled())
+            Ok(allowed && !self.stop.is_cancelled() && self.states.authorize_event(message_id))
         })
     }
 

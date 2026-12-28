@@ -46,12 +46,15 @@ impl Position {
         let mut initial = Self::default();
         initial.advance(detail);
         initial.automated_wake_used = false;
-        if watch == RequestWatch::FollowUp {
-            initial.grant = Some(
-                QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id"),
-            );
-        }
+        initial.resume(watch);
         initial
+    }
+
+    /// Resume delivery under a new grant without forgetting accepted changes or wake limits.
+    pub fn resume(&mut self, watch: RequestWatch) {
+        self.grant = (watch == RequestWatch::FollowUp).then(|| {
+            QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id")
+        });
     }
 
     /// Advance a candidate copy. Commit it with the notification or queue entry, never before.
@@ -80,9 +83,9 @@ impl Position {
         }
         if self.head.as_ref() != Some(&detail.head_commit_id) {
             self.head = Some(detail.head_commit_id.clone());
-            self.failures.clear();
             self.conflict = false;
         }
+        // Check IDs are stable across reads, including a force push back to an old head.
         for check in &detail.checks {
             if check.status == ChangeRequestCheckStatus::Failure
                 && self.failures.insert(check.check_id.clone())

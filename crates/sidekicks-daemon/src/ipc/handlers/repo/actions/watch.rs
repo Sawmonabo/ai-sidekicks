@@ -22,11 +22,10 @@ use sidekicks_store::database::schema::session_directory::session_exists_stateme
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_store::events::session::followers::SessionEventFollowers;
 use sidekicks_store::events::session::ownership::writable_statement;
-use sidekicks_workspace::git::actions::{ActionError, Checkout};
+use sidekicks_workspace::git::actions::Checkout;
 use sidekicks_workspace::git::links::watch::Updates;
 use sidekicks_workspace::git::links::{self, LinkError, PortableLink};
 use sidekicks_workspace::git::process::hosting::HostingError;
-use sidekicks_workspace::working_folder::WorkingFolderReadError;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
@@ -96,22 +95,23 @@ async fn observe(
     record: &PortableLink,
     fresh: bool,
 ) -> Result<Option<Observation>, HandlerError> {
-    let checkout = match Checkout::open(
+    // Checkout transitions and an unavailable guest are not evidence that the hosting
+    // viewer lost access. Leave the grant intact for the worker's next attempt.
+    let checkout = Checkout::open(
         actions.git.clone().running_guests_only(),
         Arc::clone(&actions.reads),
         session,
     )
     .await
-    {
-        Ok(checkout) => checkout,
-        Err(ActionError::Unavailable | ActionError::Folder(WorkingFolderReadError::Refused(_))) => {
-            return Ok(None);
-        }
-        Err(error) => return Err(read_failure(error)),
-    };
+    .map_err(read_failure)?;
     let observed = actions
         .requests
-        .observe(&checkout, &record.link.request, fresh)
+        .observe(
+            &checkout,
+            &record.link.request,
+            record.viewer.as_ref(),
+            fresh,
+        )
         .await;
     match &observed.detail {
         Ok(detail) if !matches_request(record, detail) => Ok(None),
@@ -170,7 +170,7 @@ impl Worker {
     async fn run(&self) {
         let mut leases = Watches::new();
         while !self.stop.is_cancelled() {
-            self.messages.withdraw_stale_requests().await;
+            let retry_queue = self.messages.withdraw_stale_requests().await;
             let retry = match self.refresh(&mut leases).await {
                 Ok(retry) => retry,
                 Err(error) => {
@@ -184,7 +184,11 @@ impl Worker {
             let deadline = if retry {
                 Some(Instant::now() + LOCAL_RETRY)
             } else {
-                leases.values().map(|lease| lease.refresh_at).min()
+                leases
+                    .values()
+                    .map(|lease| lease.refresh_at)
+                    .chain(retry_queue.then(|| Instant::now() + LOCAL_RETRY))
+                    .min()
             };
             let changes = stream::FuturesUnordered::new();
             for lease in leases.values() {
@@ -194,8 +198,8 @@ impl Worker {
             }
             tokio::select! {
                 () = self.stop.cancelled() => return,
-                () = self.actions.watch_wake.notified() => {},
-                _ = changes.into_future(), if deadline.is_some() && !retry => {},
+                () = self.actions.watch_wake.notified() => self.actions.requests.links_reset(),
+                _ = changes.into_future(), if !leases.is_empty() && !retry => {},
                 () = async { if let Some(at) = deadline { sleep_until(at).await; } },
                     if deadline.is_some() => {},
             }
@@ -211,7 +215,7 @@ impl Worker {
         let mut next = Watches::with_capacity(demand.len());
         let mut due = Vec::new();
         for (session, record) in demand {
-            if record.link.paused && !record.cleanup_pending() {
+            if record.link.paused && record.watch_grant().is_none() && !record.cleanup_pending() {
                 continue;
             }
             let key = (session, record.link.request.clone());
@@ -252,7 +256,7 @@ impl Worker {
     async fn read(
         &self,
         session: SessionId,
-        previous: PortableLink,
+        mut previous: PortableLink,
     ) -> Result<Option<(SessionId, Lease)>, HandlerError> {
         let Some(observation) = self
             .stop
@@ -305,6 +309,17 @@ impl Worker {
                     }
                     return Ok(None);
                 }
+                // A provider sign-out suspends only paid delivery. Retain the cursor and
+                // hosting grant so restoring access needs no second opt-in.
+                if previous.watch_grant().is_some()
+                    && let Some(available) =
+                        self.messages.request_account_available(session).await?
+                    && previous.link.paused == available
+                {
+                    updated.link.paused = !available;
+                    self.persist(session, &previous, &updated, None).await?;
+                    previous = updated.clone();
+                }
                 if updated.link.watch != RequestWatch::Off && !updated.link.paused {
                     let updates = updated.position.advance(&detail);
                     if let Err(error) = self.deliver(session, &previous, &updated, updates).await {
@@ -354,7 +369,7 @@ impl Worker {
         let request = &updated.link.request;
         let summary = summary(request, &changes);
         if let Some(label) = summary.as_ref()
-            && updated.active_grant().is_some()
+            && updated.watch_grant().is_some()
             && !changes.notify_only
             && label.as_str().len() + request.url.0.as_str().len() <= 2048
         {
@@ -416,7 +431,9 @@ impl Worker {
                 .requests
                 .link_changed(session, &updated.link.request);
         }
-        if previous.position.grant != updated.position.grant {
+        if previous.position.grant != updated.position.grant
+            || previous.link.paused != updated.link.paused
+        {
             self.actions.watch_wake.notify_one();
         }
         Ok(())
@@ -444,7 +461,7 @@ fn summary(request: &ChangeRequestIdentity, changes: &Updates) -> Option<NonEmpt
         GitHostKind::Github => '#',
         GitHostKind::Gitlab => '!',
     };
-    let repo = request.repository()?.rsplit('/').next()?;
+    let repo = request.repository()?;
     NonEmptyText::new(format!(
         "{repo} {prefix}{} · {}",
         request.number.get(),

@@ -149,9 +149,11 @@ impl Actions {
             }
             Target(ChangeRequestTarget::Number { number }) => (number, None),
         };
+        let damage = Arc::clone(&self.damage);
         self.reads
             .read(ReadLength::Short, move |reader| {
-                let mut groups = links::matching_sessions(reader, number, exact.as_ref())?;
+                let mut groups =
+                    links::matching_sessions(reader, number, exact.as_ref(), damage.as_ref())?;
                 for group in &mut groups {
                     let mut available = Vec::new();
                     for session in group.session_ids.drain(..) {
@@ -240,12 +242,13 @@ impl Actions {
     }
 
     async fn records(&self, session: SessionId) -> Result<Vec<PortableLink>, HandlerError> {
+        let damage = Arc::clone(&self.damage);
         self.reads
             .read(ReadLength::Short, move |reader| {
                 if read_session_state(reader, &session)?.is_none() {
                     return Ok::<_, LinkError>(None);
                 }
-                links::portable(reader, session).map(Some)
+                links::portable(reader, session, damage.as_ref()).map(Some)
             })
             .await
             .map_err(read_failure)?
@@ -312,7 +315,7 @@ impl Actions {
             .unwrap_or_else(|| PortableLink::new(request.clone()));
         let observed = self
             .requests
-            .observe(&checkout, &request, false)
+            .observe(&checkout, &request, previous.viewer.as_ref(), false)
             .await
             .detail
             .map_err(refusal)?;
@@ -364,7 +367,7 @@ impl Actions {
                     let checkout = self.checkout(session).await?;
                     let detail = self
                         .requests
-                        .observe(&checkout, &request, true)
+                        .observe(&checkout, &request, previous.viewer.as_ref(), true)
                         .await
                         .detail
                         .map_err(refusal)?;
@@ -378,7 +381,16 @@ impl Actions {
                             "Account changed · Review the cleanup preference first",
                         ));
                     }
-                    updated.position = links::watch::Position::start(&detail, value);
+                    if previous.link.paused
+                        && previous.link.watch == value
+                        && previous.viewer.as_ref() == Some(&detail.review_context.viewer_id)
+                    {
+                        if previous.watch_grant().is_none() {
+                            updated.position.resume(value);
+                        }
+                    } else {
+                        updated.position = links::watch::Position::start(&detail, value);
+                    }
                     updated.viewer = Some(detail.review_context.viewer_id);
                 }
                 updated.link.watch = value;
@@ -393,7 +405,7 @@ impl Actions {
                     let checkout = self.checkout(session).await?;
                     let detail = self
                         .requests
-                        .observe(&checkout, &request, true)
+                        .observe(&checkout, &request, previous.viewer.as_ref(), true)
                         .await
                         .detail
                         .map_err(refusal)?;
@@ -401,7 +413,6 @@ impl Actions {
                         return Err(unavailable("Request closed without merging"));
                     }
                     if previous.link.watch != RequestWatch::Off
-                        && !previous.link.paused
                         && previous.viewer.as_ref() != Some(&detail.review_context.viewer_id)
                     {
                         return Err(unavailable("Account changed · Check the watch first"));
@@ -441,6 +452,7 @@ impl Actions {
             &self.git,
             checkout.folder(),
             &self.reads,
+            self.damage.as_ref(),
             session,
             &request,
             true,

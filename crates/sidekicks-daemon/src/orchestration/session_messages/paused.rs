@@ -335,6 +335,12 @@ impl SessionMessageService {
             context,
             matches!(delivery.kind, SessionMessageKind::Message { .. }),
         ) else {
+            if matches!(delivery.kind, SessionMessageKind::RequestUpdate { .. }) {
+                // A lead switch can briefly leave no hosted entry. Nothing was sent.
+                return Err(SessionSendError::RequestRefresh(
+                    sidekicks_ipc::registry::HandlerError::Canceled,
+                ));
+            }
             if let Some(changed) = task_changed {
                 self.wait_for_writer(target, false, Some(changed))?;
                 return Ok(SessionMessageSent::Queued);
@@ -634,7 +640,8 @@ impl SessionMessageService {
         let count = match (&send.content, send.state) {
             (Some(SessionMessageKind::Message { .. }), SessionMessageState::Sent) => {
                 // A provider giving back a send already counted it on its first handoff.
-                !matches!(progress, Progress::Continued(held) if held.send.state == SessionMessageState::Sent)
+                !matches!(progress, Progress::Continued(held)
+                    if held.send.state == SessionMessageState::Sent)
             }
             (
                 Some(

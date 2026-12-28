@@ -125,6 +125,7 @@ struct Opening {
 
 struct OpenSend {
     context: SendContext,
+    event_authorized: bool,
     terminal: Option<Box<TerminalOrigin>>,
     message: bool,
     run_id: Option<RunId>,
@@ -281,6 +282,7 @@ impl SendStates {
             delivery.message_id.to_string(),
             OpenSend {
                 context,
+                event_authorized: false,
                 terminal: terminal.map(|caller| Box::new(caller.into())),
                 message: matches!(&delivery.kind, SessionMessageKind::Message { .. }),
                 run_id: None,
@@ -354,6 +356,27 @@ impl SendStates {
                     entry.state,
                     Some(SessionMessageState::Sent | SessionMessageState::Held)
                 )
+        })
+    }
+
+    /// Both drivers check this event after reopening and before their first input write.
+    pub(super) fn authorize_event(&self, id: QueueItemId) -> bool {
+        let mut open = self.lock();
+        let Some(entry) = open.get_mut(&id.to_string()) else {
+            return false;
+        };
+        if !matches!(entry.context.source, MessageSource::Event(_)) {
+            return false;
+        }
+        entry.event_authorized = true;
+        true
+    }
+
+    /// Uncertainty or recovery keeps the durable attempt. Only a live attempt that
+    /// never passed the driver's last check can be released for another try.
+    pub(super) fn event_unattempted(&self, message_id: &str) -> bool {
+        self.lock().get(message_id).is_some_and(|entry| {
+            matches!(entry.context.source, MessageSource::Event(_)) && !entry.event_authorized
         })
     }
 
@@ -523,6 +546,7 @@ impl SendStates {
             send.message_id.clone(),
             OpenSend {
                 context,
+                event_authorized: true,
                 terminal: None,
                 message: matches!(send.content, Some(SessionMessageKind::Message { .. })),
                 run_id,
@@ -541,6 +565,7 @@ impl SendStates {
             row.binding.route.message_id.to_string(),
             OpenSend {
                 context,
+                event_authorized: true,
                 terminal: None,
                 message: true,
                 run_id: None,

@@ -18,6 +18,7 @@ use sidekicks_provider::port::session_message_reading_publisher::EventHandoff;
 use sidekicks_session::messaging::paused_queue::{MessageSource, event_queue_full};
 use sidekicks_session::messaging::webhooks::Subscription;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_workflow::engine::ports::PortError;
 use sidekicks_workflow::triggers::{
     SessionHookDelivery, SessionHookOutcome, SessionHooks, WebhookDeliveryId, WebhookDigest,
@@ -132,7 +133,7 @@ impl SessionMessageService {
         }
         self.enqueue_event(
             session,
-            destination,
+            (Some(destination.target.conversation), destination.guards),
             message_id,
             EventGrant::Webhook(grant.id),
             grant.source.into_string(),
@@ -146,7 +147,7 @@ impl SessionMessageService {
     pub(super) async fn enqueue_event(
         &self,
         session: SessionId,
-        destination: Destination,
+        (conversation, guards): (Option<SessionId>, Vec<WriteStatement>),
         message_id: QueueItemId,
         grant: EventGrant,
         sender_name: String,
@@ -165,7 +166,7 @@ impl SessionMessageService {
             target_session_id: session,
             sender_name: delivery.sender_name.clone(),
             target_name: session.to_string(),
-            selected_conversation: Some(destination.target.conversation),
+            selected_conversation: conversation,
             is_terminal_target: false,
             terminal_receiver: None,
             run_id: None,
@@ -175,7 +176,7 @@ impl SessionMessageService {
             composer_attachments: Vec::new(),
         };
         let send = payload_of(delivery, &context, SessionMessageState::Queued, None);
-        self.write_move(send, &context, None, Progress::Initial(&destination.guards))
+        self.write_move(send, &context, None, Progress::Initial(&guards))
             .await?;
         self.schedule_delivery(session);
         Ok(())

@@ -48,16 +48,38 @@ struct Key {
     depth: ChangeRequestReadDepth,
 }
 
+// The viewer query itself consumes the host's budget, before an account key is known.
+#[derive(PartialEq, Eq, Hash)]
+struct Endpoint {
+    place: Option<Place>,
+    hostname: String,
+}
+
+impl Endpoint {
+    fn new(checkout: &Checkout, repository: &str) -> Self {
+        Self {
+            place: checkout.folder().0.cloned(),
+            hostname: repository
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase(),
+        }
+    }
+}
+
 /// Readers live only as long as their subscriptions or explicit watches.
 pub(super) struct Readers {
     readers: Mutex<HashMap<Key, Weak<Reader>>>,
-    links: broadcast::Sender<(SessionId, ChangeRequestIdentity)>,
+    cooldowns: Mutex<HashMap<Endpoint, Instant>>,
+    links: broadcast::Sender<LinkUpdate>,
 }
 
 impl Default for Readers {
     fn default() -> Self {
         Self {
             readers: Mutex::default(),
+            cooldowns: Mutex::default(),
             links: broadcast::channel(32).0,
         }
     }
@@ -77,6 +99,7 @@ pub(super) struct Observation {
 
 /// One account and request in one execution environment.
 pub(super) struct Reader {
+    key: Key,
     latest: AsyncMutex<Latest>,
     changed: watch::Sender<u64>,
 }
@@ -92,14 +115,17 @@ struct Latest {
     access_lost: bool,
 }
 
+type LinkUpdate = Option<(SessionId, ChangeRequestIdentity)>;
+
 struct Subscription {
     actions: Arc<Actions>,
     request: GitChangeRequestSubscribeRequest,
     reader: Option<Arc<Reader>>,
     initial: Option<Checkout>,
     seen: u64,
+    redisplay: bool,
     wake: Arc<Notify>,
-    links: broadcast::Receiver<(SessionId, ChangeRequestIdentity)>,
+    links: broadcast::Receiver<LinkUpdate>,
     _events: FollowerAttachment,
 }
 
@@ -125,6 +151,7 @@ pub(super) fn register(
                     reader: None,
                     initial: None,
                     seen: 0,
+                    redisplay: false,
                     wake,
                     _events: events,
                 };
@@ -144,7 +171,12 @@ pub(super) fn register(
 impl Readers {
     /// Re-emit the current frame so subscribers can reread local choices without polling a host.
     pub(super) fn link_changed(&self, session: SessionId, request: &ChangeRequestIdentity) {
-        let _ = self.links.send((session, request.clone()));
+        let _ = self.links.send(Some((session, request.clone())));
+    }
+
+    /// A transfer can replace the entire relationship set, including implicit openings.
+    pub(super) fn links_reset(&self) {
+        let _ = self.links.send(None);
     }
 
     /// Refresh the checkout and its affected direct readers. A hosted review has an exact
@@ -174,17 +206,14 @@ impl Readers {
         checkout: &Checkout,
         request: Option<&ChangeRequestIdentity>,
         depth: ChangeRequestReadDepth,
-        source: &Result<(GitHosting<'_>, HostHandle), HostingError>,
+        account: Option<(String, HostHandle)>,
     ) -> Arc<Reader> {
         let (place, root) = checkout.folder();
         let key = Key {
             place: place.cloned(),
-            root: (request.is_none() || source.is_err()).then(|| root.to_owned()),
+            root: (request.is_none() || account.is_none()).then(|| root.to_owned()),
             request: request.cloned(),
-            account: source
-                .as_ref()
-                .ok()
-                .map(|(host, viewer)| (host.repository().to_owned(), viewer.clone())),
+            account,
             depth,
         };
         let mut readers = lock(&self.readers);
@@ -193,6 +222,7 @@ impl Readers {
         }
         readers.retain(|_, reader| reader.strong_count() > 0);
         let reader = Arc::new(Reader {
+            key: key.clone(),
             latest: AsyncMutex::new(Latest {
                 frame: empty(depth, None),
                 cache: SummaryCache::default(),
@@ -209,27 +239,118 @@ impl Readers {
         reader
     }
 
+    fn check_budget(&self, endpoint: &Endpoint) -> Result<(), HostingError> {
+        let now = Instant::now();
+        let mut deadlines = lock(&self.cooldowns);
+        deadlines.retain(|_, until| *until > now);
+        if let Some(until) = deadlines.get(endpoint) {
+            return Err(HostingError::Limited {
+                wait: until.saturating_duration_since(now),
+                message: "Waiting to refresh the request".into(),
+            });
+        }
+        Ok(())
+    }
+
+    // Use a previous account only to report a transient failure on its own cached frame.
+    // A successful read must first identify its viewer, even after a previous denial.
+    async fn load(
+        &self,
+        checkout: &Checkout,
+        request: Option<&ChangeRequestIdentity>,
+        depth: ChangeRequestReadDepth,
+        selection: Option<(&Actions, SessionId)>,
+        previous: Option<(&str, &HostHandle)>,
+        refresh: bool,
+    ) -> (Arc<Reader>, Option<HostingError>) {
+        let mut endpoint = None;
+        let mut repository = None;
+        let source: Result<(GitHosting<'_>, HostHandle), HostingError> = async {
+            let host = if let Some(request) = request {
+                let repo = request.repository().ok_or(HostingError::Refused)?;
+                repository = Some(repo.to_owned());
+                self.check_budget(endpoint.insert(Endpoint::new(checkout, repo)))?;
+                if let Some((actions, session)) = selection {
+                    links::selected_host(
+                        &actions.git,
+                        checkout.folder(),
+                        &actions.reads,
+                        actions.damage.as_ref(),
+                        session,
+                        request,
+                        false,
+                    )
+                    .await?
+                } else {
+                    checkout.request_host(request).await?
+                }
+            } else {
+                let host = checkout.hosting().await?;
+                repository = Some(host.repository().to_owned());
+                endpoint = Some(Endpoint::new(checkout, host.repository()));
+                host
+            };
+            if let Some(endpoint) = &endpoint {
+                self.check_budget(endpoint)?;
+            }
+            let viewer = host.viewer().await?;
+            Ok((host, viewer))
+        }
+        .await;
+        let account = match &source {
+            Ok((host, viewer)) => Some((host.repository().to_owned(), viewer.clone())),
+            Err(error) if error.is_retryable() || matches!(error, HostingError::Limited { .. }) => {
+                previous.and_then(|(prior, viewer)| {
+                    repository
+                        .filter(|repo| repo == prior)
+                        .map(|repo| (repo, viewer.clone()))
+                })
+            }
+            Err(_) => None,
+        };
+        let reader = self.for_checkout(checkout, request, depth, account);
+        let mut latest = reader.latest.lock().await;
+        // Another read may have run while this one resolved its viewer.
+        let source = match (endpoint.as_ref(), source) {
+            (Some(endpoint), Ok(verified)) => self.check_budget(endpoint).map(|()| verified),
+            (_, result) => result,
+        };
+        let checking_viewer = source.is_err();
+        let failure = latest.refresh(&reader, source, request, refresh).await;
+        if let Some(endpoint) = endpoint
+            && let Some(error) = &failure
+            && (matches!(error, HostingError::Limited { .. })
+                || checking_viewer && error.is_retryable())
+        {
+            let mut deadlines = lock(&self.cooldowns);
+            deadlines
+                .entry(endpoint)
+                .and_modify(|at| *at = (*at).max(latest.refresh_at))
+                .or_insert(latest.refresh_at);
+        }
+        drop(latest);
+        (reader, failure)
+    }
+
     /// A watch keeps this reader alive until the next refresh. Never deliver from a stale frame.
     pub(super) async fn observe(
         &self,
         checkout: &Checkout,
         request: &ChangeRequestIdentity,
+        previous: Option<&HostHandle>,
         fresh: bool,
     ) -> Observation {
-        let source = async {
-            let host = checkout.request_host(request).await?;
-            let viewer = host.viewer().await?;
-            Ok((host, viewer))
-        }
-        .await;
-        let reader = self.for_checkout(
-            checkout,
-            Some(request),
-            ChangeRequestReadDepth::Full,
-            &source,
-        );
-        let mut latest = reader.latest.lock().await;
-        let failure = latest.refresh(&reader, source, Some(request), fresh).await;
+        let (reader, failure) = self
+            .load(
+                checkout,
+                Some(request),
+                ChangeRequestReadDepth::Full,
+                None,
+                request.repository().zip(previous),
+                fresh,
+            )
+            .await;
+        let latest = reader.latest.lock().await;
         let changes = reader.changed.subscribe();
         let refresh_at = latest.refresh_at;
         let detail = match failure {
@@ -277,27 +398,6 @@ impl Subscription {
         }
     }
 
-    async fn source<'a>(
-        &'a self,
-        checkout: &'a Checkout,
-    ) -> Result<(GitHosting<'a>, HostHandle), HostingError> {
-        let host = if let Some(request) = self.request.request.as_ref() {
-            links::selected_host(
-                &self.actions.git,
-                checkout.folder(),
-                &self.actions.reads,
-                self.request.session_id,
-                request,
-                false,
-            )
-            .await?
-        } else {
-            checkout.hosting().await?
-        };
-        let viewer = host.viewer().await?;
-        Ok((host, viewer))
-    }
-
     async fn bind(&mut self, checkout: &Checkout, refresh: bool) {
         let request = self.request.request.as_ref();
         let depth = if request.is_some() {
@@ -305,16 +405,28 @@ impl Subscription {
         } else {
             self.request.depth
         };
-        let source = self.source(checkout).await;
-        let reader = self
+        let previous = self.reader.as_ref().and_then(|reader| {
+            let (place, root) = checkout.folder();
+            let key = &reader.key;
+            if key.place.as_ref() != place || key.root.as_deref().is_some_and(|path| path != root) {
+                return None;
+            }
+            key.account
+                .as_ref()
+                .map(|(repo, viewer)| (repo.as_str(), viewer))
+        });
+        let (reader, _) = self
             .actions
             .requests
-            .for_checkout(checkout, request, depth, &source);
-        {
-            let mut latest = reader.latest.lock().await;
-            // Read failures are sent in the frame, with the next attempt owned here.
-            let _failure = latest.refresh(&reader, source, request, refresh).await;
-        }
+            .load(
+                checkout,
+                request,
+                depth,
+                Some((&self.actions, self.request.session_id)),
+                previous,
+                refresh,
+            )
+            .await;
         if self
             .reader
             .as_ref()
@@ -327,20 +439,17 @@ impl Subscription {
 
     // A lagged subscriber rereads all local choices. Otherwise only the current session or
     // another session linked to this exact request can change what the pane shows.
-    fn link_update(
-        &mut self,
-        update: Result<(SessionId, ChangeRequestIdentity), broadcast::error::RecvError>,
-    ) {
-        if let Ok((session, request)) = update
+    fn link_update(&mut self, update: Result<LinkUpdate, broadcast::error::RecvError>) {
+        if let Ok(Some((session, request))) = update
             && session != self.request.session_id
             && self.request.request.as_ref() != Some(&request)
         {
             return;
         }
-        self.seen = 0;
+        self.redisplay = true;
     }
 
-    async fn emission(&self, frame: ChangeRequestFrame) -> ChangeRequestFrame {
+    async fn emission(&self, frame: ChangeRequestFrame, fresh: bool) -> ChangeRequestFrame {
         let ChangeRequestFrame::Full {
             requests,
             host_kind,
@@ -350,7 +459,8 @@ impl Subscription {
         else {
             return frame;
         };
-        if let Some(selected) = &self.request.request
+        if fresh
+            && let Some(selected) = &self.request.request
             && last_read_failed_at.is_none()
             && let Some(detail) = requests.first()
             && detail.state != ChangeRequestState::Open
@@ -413,11 +523,13 @@ impl Feed for Subscription {
                     let limited = latest
                         .limited_until
                         .is_some_and(|until| until > Instant::now());
-                    if latest.revision != self.seen && (limited || !invalidated) {
+                    let fresh = latest.revision != self.seen;
+                    if (fresh || self.redisplay) && (limited || !invalidated) {
+                        self.redisplay = false;
                         self.seen = latest.revision;
                         let frame = latest.frame.clone();
                         drop(latest);
-                        return Ok(Some(self.emission(frame).await));
+                        return Ok(Some(self.emission(frame, fresh).await));
                     }
                     let due = latest.refresh_at;
                     drop(latest);
@@ -435,7 +547,8 @@ impl Feed for Subscription {
                         }
                     }
                 } else {
-                    if self.seen == 0 {
+                    if self.seen == 0 || self.redisplay {
+                        self.redisplay = false;
                         self.seen = 1;
                         return Ok(Some(empty(self.request.depth, Some(WireInstant::now()))));
                     }
@@ -483,7 +596,7 @@ impl Latest {
             } => last_read_failed_at.is_some(),
         };
         if self.limited_until.is_some_and(|until| until > now)
-            || ((!refresh || failed) && !invalidated && now < self.refresh_at)
+            || ((failed || (!refresh && source.is_ok())) && !invalidated && now < self.refresh_at)
         {
             return None;
         }

@@ -43,6 +43,7 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_workspace::git::diff::DiffError;
 use sidekicks_workspace::git::diff::branch::{BranchPair, History, local_branches, read_branch};
 use sidekicks_workspace::git::diff::catalog::FileStream;
@@ -87,6 +88,7 @@ const WORKING_FOLDER_FAILURE: &str = "Couldn't load working folder";
 pub(crate) struct Review {
     git: GitRunner,
     reads: Arc<DatabaseReadPool>,
+    damage: Arc<DamagedFromSequenceReader>,
     snapshots: Arc<TurnSnapshotService>,
     data_folder: PathBuf,
     gap_key: tokio::sync::OnceCell<Arc<Seed>>,
@@ -143,12 +145,14 @@ pub(crate) fn register_git_diff(
     builder: &mut MethodRegistryBuilder,
     git: GitRunner,
     reads: Arc<DatabaseReadPool>,
+    damage: Arc<DamagedFromSequenceReader>,
     snapshots: Arc<TurnSnapshotService>,
     data_folder: PathBuf,
 ) -> Result<Arc<Review>, RegistrationError> {
     let service = Arc::new(Review {
         git,
         reads,
+        damage,
         snapshots,
         data_folder,
         gap_key: tokio::sync::OnceCell::new(),
@@ -527,6 +531,7 @@ impl Review {
                     &self.git,
                     (place, root),
                     &self.reads,
+                    self.damage.as_ref(),
                     session_id,
                     &request,
                     false,

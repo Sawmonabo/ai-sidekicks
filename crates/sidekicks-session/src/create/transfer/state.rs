@@ -18,6 +18,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::database::stored_column::{closed_word, safe_int_column, text_column};
+use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_workspace::git::links::{self, PortableLink};
 
 use super::{TransferError, TransferIds, changed};
@@ -64,7 +65,11 @@ struct Relation {
 }
 
 impl SessionStateCapture {
-    pub(super) fn read(reader: &Connection, session: SessionId) -> Result<Self, TransferError> {
+    pub(super) fn read(
+        reader: &Connection,
+        session: SessionId,
+        damage: &DamagedFromSequenceReader,
+    ) -> Result<Self, TransferError> {
         let id = session.to_string();
         let pending = "SELECT 1 FROM session_review_submissions
                         WHERE session_id=? AND publication IS NOT NULL";
@@ -129,7 +134,7 @@ impl SessionStateCapture {
             staged,
             related,
             notes: portable_notes(reader, &session)?,
-            requests: links::portable(reader, session)?,
+            requests: links::portable(reader, session, damage)?,
         })
     }
 

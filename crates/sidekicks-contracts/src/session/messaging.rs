@@ -82,8 +82,8 @@ pub enum SessionMessageKind {
         request: ChangeRequestIdentity,
         /// The watcher's bounded summary of changes.
         body: FreeFormText<2048>,
-        /// Binds this event to its original viewer and receiving conversation without exposing
-        /// account identifiers on the transcript.
+        /// Binds this event to the hosting viewer, watch and receiving session. Unsent work
+        /// follows that session's account choice without exposing account IDs in the transcript.
         binding: Sha256Hex,
     },
     /// A turn's answer, which starts no further exchange.

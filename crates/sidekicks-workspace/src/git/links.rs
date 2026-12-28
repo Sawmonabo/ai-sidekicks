@@ -32,6 +32,8 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::stored_column::{StoredJsonFault, text_column};
 use sidekicks_store::events::session::ownership::writable_sql;
+use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
+use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 
 use super::process::GitRunner;
 use super::process::hosting::{GitHosting, HostingError};
@@ -92,8 +94,9 @@ static HISTORICAL_REQUESTS: LazyLock<String> = LazyLock::new(|| {
              'hostKind',json_extract(payload,'$.hostKind'))
            WHEN '{notice}' THEN json_extract(payload,'$.request')
            WHEN '{tool}' THEN json_extract(payload,'$.content.request')
-         END FROM {SESSION_EVENTS_TABLE}
-         WHERE session_id=?1 AND type IN ('{settled}','{notice}','{tool}') AND json_valid(payload)
+         END FROM {SESSION_EVENTS_TABLE} AS event
+         WHERE session_id=?1 AND sequence < ?3 AND {readable}
+           AND type IN ('{settled}','{notice}','{tool}') AND json_valid(payload)
            AND ((type='{settled}' AND json_extract(payload,'$.cause')='reviewPosted'
                  AND json_extract(payload,'$.requestNumber')=?2
                  AND json_extract(payload,'$.requestUrl') IS NOT NULL)
@@ -102,6 +105,7 @@ static HISTORICAL_REQUESTS: LazyLock<String> = LazyLock::new(|| {
              OR (type='{tool}' AND json_extract(payload,'$.senderOrigin')='requestWatch'
                  AND json_extract(payload,'$.content.kind')='requestUpdate'
                  AND json_extract(payload,'$.content.request.number')=?2))",
+        readable = outside_skipped_ranges_sql("event"),
         settled = SessionEventType::GitSettled.as_str(),
         notice = SessionEventType::SessionNoticePosted.as_str(),
         tool = SessionEventType::SessionToolUpdated.as_str(),
@@ -160,11 +164,11 @@ impl PortableLink {
         }
     }
 
-    /// Only a currently consented link can authorize an automatic follow-up.
-    pub fn active_grant(&self) -> Option<QueueItemId> {
+    /// A missing model sign-in suspends this grant. A revoked watch or lost hosting
+    /// identity clears it, withdrawing its queued items even before Review reopens.
+    pub fn watch_grant(&self) -> Option<QueueItemId> {
         if self.linked
             && self.link.watch == RequestWatch::FollowUp
-            && !self.link.paused
             && !self.link.merged
             && self.viewer.is_some()
         {
@@ -226,18 +230,20 @@ pub async fn selected_host<'a>(
     git: &'a GitRunner,
     (place, root): (Option<&'a Place>, &'a Path),
     reads: &DatabaseReadPool,
+    damage: &DamagedFromSequenceReader,
     session: SessionId,
     request: &ChangeRequestIdentity,
     write: bool,
 ) -> Result<GitHosting<'a>, HostingError> {
     let selected = request.clone();
+    let bound = session_read_bound(damage, &session, None);
     let stored = reads
         .read(ReadLength::Short, move |reader| {
             let mut statement = reader.prepare_cached(&BY_SESSION)?;
             let mut rows = statement.query([session.text().as_str()])?;
             let mut authorized = false;
             while let Some(row) = rows.next()? {
-                if let Some(record) = projected(row)?
+                if let Some(record) = projected(row, bound)?
                     && record.link.request == selected
                 {
                     if row.get::<_, bool>(2)? {
@@ -251,7 +257,8 @@ pub async fn selected_host<'a>(
                 let mut history = reader.prepare_cached(&HISTORICAL_REQUESTS)?;
                 let mut records = history.query(rusqlite::params![
                     session.text().as_str(),
-                    selected.number.get()
+                    selected.number.get(),
+                    bound
                 ])?;
                 while let Some(row) = records.next()? {
                     let recorded: ChangeRequestIdentity = stored(row, 0)?;
@@ -278,26 +285,35 @@ pub async fn selected_host<'a>(
 }
 
 /// Read the complete state from the same snapshot as the session's other portable records.
-pub fn portable(reader: &Connection, session: SessionId) -> Result<Vec<PortableLink>, LinkError> {
+pub fn portable(
+    reader: &Connection,
+    session: SessionId,
+    damage: &DamagedFromSequenceReader,
+) -> Result<Vec<PortableLink>, LinkError> {
+    let bound = session_read_bound(damage, &session, None);
     let mut statement = reader.prepare_cached(&BY_SESSION)?;
     let mut rows = statement.query([session.text().as_str()])?;
     let mut links = BTreeMap::new();
     while let Some(row) = rows.next()? {
-        if let Some(link) = projected(row)? {
+        if let Some(link) = projected(row, bound)? {
             links.insert(link.link.request.url.0.as_str().to_owned(), link);
         }
     }
     Ok(links.into_values().collect())
 }
 
-/// Read the sessions for one canonical request, using the opening and relationship indexes.
-pub fn sessions(
+/// Retirement must also keep a worktree when damage leaves another owner's use uncertain.
+/// Only this conservative check and its transactional counterpart can block deletion.
+pub(crate) fn shared(
     reader: &Connection,
+    session: SessionId,
     request: &ChangeRequestIdentity,
-) -> Result<Vec<SessionId>, LinkError> {
-    Ok(matching_sessions(reader, request.number, Some(request))?
-        .pop()
-        .map_or_else(Vec::new, |group| group.session_ids))
+) -> rusqlite::Result<bool> {
+    reader.prepare(&OTHER_SESSION)?.exists(rusqlite::params![
+        request.number.get(),
+        request.url.0.as_str(),
+        session.text().as_str()
+    ])
 }
 
 /// Refuse retirement if another session linked the same request after the idle check.
@@ -321,6 +337,7 @@ pub fn matching_sessions(
     reader: &Connection,
     number: ChangeRequestNumber,
     exact: Option<&ChangeRequestIdentity>,
+    damage: &DamagedFromSequenceReader,
 ) -> Result<Vec<ChangeRequestSessions>, LinkError> {
     let mut statement = reader.prepare_cached(if exact.is_some() {
         &BY_REQUEST
@@ -335,10 +352,10 @@ pub fn matching_sessions(
     };
     let mut groups = BTreeMap::new();
     while let Some(row) = rows.next()? {
-        if let Some(link) = projected(row)?
+        let session = text_column(row, 0, |text| SessionId::new(&text))?;
+        if let Some(link) = projected(row, session_read_bound(damage, &session, None))?
             && exact.is_none_or(|request| request == &link.link.request)
         {
-            let session = text_column(row, 0, |text| SessionId::new(&text))?;
             let request = link.link.request;
             let (_, sessions) = groups
                 .entry(request.url.0.as_str().to_owned())
@@ -383,7 +400,7 @@ pub fn current_watch(
         return Ok(None);
     };
     let record: PortableLink = stored(row, 1)?;
-    Ok((rows.next()?.is_none() && record.active_grant() == Some(grant)).then_some(record))
+    Ok((rows.next()?.is_none() && record.watch_grant() == Some(grant)).then_some(record))
 }
 
 /// Insert the implicit starting state when a person first changes a link.
@@ -440,8 +457,10 @@ pub fn restore(
         if record.link.request.repository().is_none()
             || !seen.insert(record.link.request.clone())
             || record.link.merged != record.merged_head.is_some()
-            || record.position.grant.is_some()
-                != (record.link.watch == RequestWatch::FollowUp && !record.link.paused)
+            || record.position.grant.is_some() && record.link.watch != RequestWatch::FollowUp
+            || record.link.watch == RequestWatch::FollowUp
+                && !record.link.paused
+                && record.position.grant.is_none()
             || (record.link.watch != RequestWatch::Off
                 && (!record.linked || record.link.merged || record.viewer.is_none()))
         {
@@ -467,19 +486,23 @@ pub fn restore(
 // later. Both halves use the owning index and read in the same SQLite snapshot.
 fn projection(events: &str, choices: &str) -> String {
     format!(
-        "SELECT session_id, payload, 0 AS explicit FROM {SESSION_EVENTS_TABLE}
-         WHERE type='{}' AND json_valid(payload)
+        "SELECT session_id, payload, 0 AS explicit, sequence FROM {SESSION_EVENTS_TABLE} AS event
+         WHERE type='{}' AND {} AND json_valid(payload)
            AND json_extract(payload, '$.cause')='pullRequestOpened' AND {events}
          UNION ALL
-         SELECT session_id, record, 1 FROM session_request_links WHERE {choices}
+         SELECT session_id, record, 1, NULL FROM session_request_links WHERE {choices}
          ORDER BY explicit",
         SessionEventType::GitSettled.as_str(),
+        outside_skipped_ranges_sql("event")
     )
 }
 
-fn projected(row: &Row<'_>) -> rusqlite::Result<Option<PortableLink>> {
+fn projected(row: &Row<'_>, bound: i64) -> rusqlite::Result<Option<PortableLink>> {
     if row.get::<_, bool>(2)? {
         return stored(row, 1).map(Some);
+    }
+    if row.get::<_, i64>(3)? >= bound {
+        return Ok(None);
     }
     let GitSettledPayload::PullRequestOpened {
         host_kind,

@@ -2,11 +2,15 @@
 
 use std::error::Error;
 
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::redaction::RedactedError;
-use sidekicks_provider::driver::contract::error::is_session_turn_in_flight;
+use sidekicks_provider::driver::contract::error::{
+    DriverError, is_session_process_unavailable, is_session_turn_in_flight,
+};
 use sidekicks_provider::driver::session_messages::{
     EventGrant, SessionMessageDelivery, SessionMessageKind, SessionMessageReceipt,
     SessionMessageSender, SessionMessageSent, SessionMessageTarget,
@@ -202,7 +206,10 @@ impl SessionMessageService {
                 .sender_allowed(&context, &send, delivery.message_id)
                 .await
             {
-                Err(SessionSendError::RequestRefresh(_)) => break,
+                Err(SessionSendError::RequestRefresh(_)) => {
+                    self.defer_request(target);
+                    break;
+                }
                 result => result?,
             };
             if !allowed {
@@ -227,7 +234,11 @@ impl SessionMessageService {
             let result = match result {
                 // A failed pre-dispatch host read sent no input. Wait for the shared reader,
                 // never for the run's own failure event, which would immediately retry.
-                Err(SessionSendError::Driver(error)) if request && refresh_failed(&error) => {
+                Err(error)
+                    if request
+                        && self.states.event_unattempted(&send.message_id)
+                        && (self.stop.is_cancelled() || before_input(&error)) =>
+                {
                     changes = None;
                     Ok(SessionMessageSent::Queued)
                 }
@@ -247,6 +258,8 @@ impl SessionMessageService {
                         .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
                     if let Some(changes) = changes {
                         self.wait_for_writer(target, true, Some(changes))?;
+                    } else if request {
+                        self.defer_request(target);
                     }
                     break;
                 }
@@ -298,11 +311,37 @@ impl SessionMessageService {
     }
 }
 
-fn refresh_failed(error: &(dyn Error + 'static)) -> bool {
+// Retry only failures which prove no input reached the provider. A lost reply stays
+// with the existing receipt observer, even after the person switches accounts.
+fn before_input(error: &SessionSendError) -> bool {
+    if matches!(error, SessionSendError::RequestRefresh(_)) {
+        return true;
+    }
+    let SessionSendError::Driver(error) = error else {
+        return false;
+    };
+    if is_session_process_unavailable(error) {
+        return true;
+    }
+    let error: &(dyn Error + 'static) = error;
     std::iter::successors(Some(error), |&cause| cause.source()).any(|cause| {
-        matches!(
+        if matches!(
             cause.downcast_ref::<SessionSendError>(),
             Some(SessionSendError::RequestRefresh(_))
-        )
+        ) {
+            return true;
+        }
+        let refusal = match cause.downcast_ref::<DriverError>() {
+            Some(DriverError::Refused(refusal)) => Some(refusal.as_ref()),
+            _ => cause.downcast_ref::<DomainError>(),
+        };
+        refusal.is_some_and(|refusal| {
+            matches!(
+                refusal.code,
+                RefusalCode::ProviderAccountNotAuthenticated
+                    | RefusalCode::ProviderAccountNotRegistered
+                    | RefusalCode::SessionChangeRefused
+            )
+        })
     })
 }
