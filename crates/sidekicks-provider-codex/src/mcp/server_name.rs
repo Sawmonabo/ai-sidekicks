@@ -2,7 +2,7 @@
 
 use sidekicks_provider::tool_server_name::{DAEMON_TOOL_SERVER_NAMES, McpServerNameRule};
 
-/// The provider-owned catalog of connected ChatGPT apps.
+/// The provider-owned catalog of connected `ChatGPT` apps.
 pub(crate) const APPS_SERVER: &str = "codex_apps";
 
 /// Codex's tool-server name rule; a Codex session carries every one of the daemon's servers.

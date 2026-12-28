@@ -42,10 +42,7 @@ impl CodexDriver {
         let admission = (connection.files.is_some() || service.provider_account_id().is_some())
             .then(|| HookAdmission::capture(&service, &connection, account))
             .transpose()?;
-        let guards = admission
-            .as_ref()
-            .map(|login| login.guards())
-            .unwrap_or_default();
+        let guards = admission.as_deref().map_or_default(HookAdmission::guards);
         let sources = HookSources::selected(&service, &connection).await?;
         let source = list_session_hooks_on(
             &connection,
@@ -77,22 +74,20 @@ impl CodexDriver {
         session: &InspectedSession,
         live: Option<&CodexConversationView>,
     ) -> Result<Arc<CodexService>, DriverError> {
-        match live {
-            Some(view) => Ok(Arc::clone(&view.service)),
-            None => {
-                let service = self
-                    .registry
-                    .session_service(
-                        session.session_id,
-                        &session.provider_account_id,
-                        CodexConversationHome::of_inspected(session)?,
-                    )
-                    .await?;
-                service
-                    .ensure_started(service.dependencies().startup_timeout)
-                    .await?;
-                Ok(service)
-            }
+        if let Some(view) = live {
+            return Ok(Arc::clone(&view.service));
         }
+        let service = self
+            .registry
+            .session_service(
+                session.session_id,
+                &session.provider_account_id,
+                CodexConversationHome::of_inspected(session)?,
+            )
+            .await?;
+        service
+            .ensure_started(service.dependencies().startup_timeout)
+            .await?;
+        Ok(service)
     }
 }

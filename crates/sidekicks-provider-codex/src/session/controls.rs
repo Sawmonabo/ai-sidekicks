@@ -42,7 +42,7 @@ use crate::session::fork::fork_onto_settings;
 use crate::session::inbound::CodexSessionInboundSender;
 use crate::session::slots::CodexSessionSlots;
 use crate::session::starting_level::read_allowed_levels;
-use crate::session::state::CodexSessionRecord;
+use crate::session::state::{CodexSessionRecord, LevelFallback};
 use crate::thread::settings::{CodexThreadSettingsUpdateParams, compose_codex_level_config};
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 
@@ -172,7 +172,8 @@ pub(crate) async fn update_codex_turn_defaults(
 impl CodexSessionRecord {
     /// The level Codex reports for this conversation, including a managed profile fallback.
     pub(crate) fn effective_level(&self) -> PermissionLevel {
-        self.fallback_level.unwrap_or(self.thread_settings.level)
+        self.fallback_level
+            .map_or(self.thread_settings.level, |fallback| fallback.level)
     }
 
     /// A temporary downgrade can outlive the process that made it. The installed
@@ -208,8 +209,10 @@ impl CodexSessionRecord {
         if let Some(requested) = requested {
             self.execution_posture = requested;
         }
-        self.fallback_level = Some(PermissionLevel::Ask);
-        self.is_fallback_level_owed = true;
+        self.fallback_level = Some(LevelFallback {
+            level: PermissionLevel::Ask,
+            needs_follow: true,
+        });
         Ok(())
     }
 
@@ -230,7 +233,7 @@ impl CodexSessionRecord {
     pub(super) fn leaves_full_access(&self, next: PermissionLevel) -> bool {
         next != PermissionLevel::Yolo
             && (self.thread_settings.level == PermissionLevel::Yolo
-                || self.fallback_level == Some(PermissionLevel::Yolo))
+                || self.effective_level() == PermissionLevel::Yolo)
     }
 
     /// Move Plan or Build on the checked model. Skip a send only while a
@@ -303,7 +306,7 @@ impl CodexSessionRecord {
             .verify_report(
                 self.service.process_identity(),
                 self.fallback_level
-                    .map(|level| (Some(level), self.session_mode)),
+                    .map(|fallback| (Some(fallback.level), self.session_mode)),
                 (Some(self.effective_level()), self.session_mode),
             )
             .map_err(CodexError::Driver)
@@ -365,11 +368,12 @@ pub(crate) async fn prepare_codex_agent(
     parts: &CodexDriverParts,
     call: CodexCall<'_>,
     selected: &SelectedModel,
-    mut params: UpdatePermissionLevelParams,
+    requested: ExecutionPosture,
 ) -> Result<CodexRoutedFrames, CodexError> {
     let record = &mut *task.record;
     let settings = &record.thread_settings;
-    let requested = params.execution_posture.clone();
+    let mut posture = &requested;
+    let manual;
     let mut level = requested.permission_level();
     let running = record.running_posture();
     let changes_model = settings.model != selected.model;
@@ -394,7 +398,7 @@ pub(crate) async fn prepare_codex_agent(
         )
         .await?;
         if !allowed.contains(&level) {
-            let manual = compose_execution_posture(PermissionLevel::Ask, None);
+            manual = compose_execution_posture(PermissionLevel::Ask, None);
             if !allowed.contains(&PermissionLevel::Ask)
                 || !RunDelivery::is_manual_fallback(&requested, &manual)
             {
@@ -402,7 +406,7 @@ pub(crate) async fn prepare_codex_agent(
                     permission_level_not_offered(level).into(),
                 ));
             }
-            params.execution_posture = manual;
+            posture = &manual;
             level = PermissionLevel::Ask;
         }
     }
@@ -422,7 +426,13 @@ pub(crate) async fn prepare_codex_agent(
         task.record.is_config_fork_owed = false;
         routed
     } else {
-        if running != params.execution_posture || settings.level != level {
+        if &running != posture || settings.level != level {
+            let params = UpdatePermissionLevelParams {
+                session_id: record.session_id,
+                execution_posture: posture.clone(),
+                is_provider_reported: false,
+                check: None,
+            };
             move_codex_level_in_place(record, &parts.config_forks, &params).await?;
         }
         CodexRoutedFrames::default()
@@ -591,7 +601,6 @@ pub(crate) async fn move_codex_permission_level(
         record.accept_selection(selected);
         record.thread_settings.level = level;
         record.fallback_level = None;
-        record.is_fallback_level_owed = false;
         record.execution_posture = params.execution_posture.clone();
         parts.config_forks.owe(record);
     }
@@ -648,7 +657,6 @@ async fn move_codex_level_in_place(
     // another level.
     record.thread_settings.level = level;
     record.fallback_level = None;
-    record.is_fallback_level_owed = false;
     record.execution_posture = params.execution_posture.clone();
     if config_changed {
         // Keep the checked handle stable until the model's guarded write settles.

@@ -23,6 +23,7 @@ use sidekicks_provider::port::raw_provider_messages::{
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
+use sidekicks_store::database::stored_column::StoredJsonFault;
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -704,9 +705,22 @@ pub(crate) fn read_codex_object<Shape: DeserializeOwned>(json: &str) -> Option<S
 /// `CodexError::Transport`.
 pub(crate) fn unreadable_reply(method: &str) -> CodexError {
     CodexError::Transport {
-        detail: format!("Codex's \"{method}\" reply could not be read."),
+        detail: unreadable_reply_detail(method),
         cause: None,
     }
+}
+
+/// Keep a decoding failure's category and location without quoting private reply contents.
+pub(crate) fn unreadable_json_reply(method: &str, error: serde_json::Error) -> CodexError {
+    CodexError::transport_failure(
+        unreadable_reply_detail(method),
+        StoredJsonFault::from(error),
+    )
+}
+
+/// The public failure description for a reply that could not be read.
+pub(crate) fn unreadable_reply_detail(method: &str) -> String {
+    format!("Codex's \"{method}\" reply could not be read.")
 }
 
 /// The cursors one paged read was handed, so a page naming any of them again, which would page

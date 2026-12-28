@@ -806,7 +806,7 @@ impl CodexPeerDelivery {
                     SessionMessageTarget::Caller { conversation, .. } => {
                         Some(CodexSteerTarget::Caller(conversation))
                     }
-                    _ => None,
+                    SessionMessageTarget::Hosted(_) | SessionMessageTarget::Terminal(_) => None,
                 },
                 client_idempotency_key: message.message_id,
             })

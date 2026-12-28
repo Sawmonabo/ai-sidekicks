@@ -79,7 +79,9 @@ impl TerminalSessionQueries for CodexDriver {
                 .await
                 .map_err(|error| match error {
                     CodexTerminalExchangeError::Codex(error) => DriverError::from(error),
-                    other => DriverError::Internal(Box::new(other)),
+                    other @ CodexTerminalExchangeError::GivenUp { .. } => {
+                        DriverError::Internal(Box::new(other))
+                    }
                 })?;
             let disconnected = primary.disconnected();
             let (events, frames) = CodexDetachedFrames::new();

@@ -17,7 +17,7 @@ use crate::config_read::read_codex_config;
 use crate::lifecycle::CodexDriverParts;
 use crate::permission_level::compose_codex_profile_name;
 use crate::session::errors::CodexError;
-use crate::session::state::CodexSessionRecord;
+use crate::session::state::{CodexSessionRecord, LevelFallback};
 use crate::thread::permission_profiles::{
     CodexReportedSettings, CodexSettingsPosture, CodexThreadPermissionProfiles,
 };
@@ -143,8 +143,10 @@ impl CodexSessionRecord {
             ),
         };
         self.permission_profiles = profiles;
-        self.fallback_level = level;
-        self.is_fallback_level_owed = level.is_some();
+        self.fallback_level = level.map(|level| LevelFallback {
+            level,
+            needs_follow: true,
+        });
     }
 }
 
@@ -156,7 +158,10 @@ pub(crate) fn follow_owed_fallback_level(
     parts: &CodexDriverParts,
     record: &mut CodexSessionRecord,
 ) {
-    if !std::mem::take(&mut record.is_fallback_level_owed) {
+    let Some(fallback) = record.fallback_level.as_mut() else {
+        return;
+    };
+    if !std::mem::take(&mut fallback.needs_follow) {
         return;
     }
     let session_id = record.session_id;

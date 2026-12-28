@@ -85,10 +85,11 @@ pub(super) struct Destination {
     previous: Option<FileSnapshot>,
 }
 
-fn changed(path: &Path) -> CodexRulesError {
+fn changed(path: &Path, failure: Option<std::str::Utf8Error>) -> CodexRulesError {
     CodexRulesError::RevokeRefused {
         path: path.to_owned(),
         reason: "The project rule file changed.".to_owned(),
+        failure,
     }
 }
 
@@ -121,7 +122,7 @@ impl Destination {
             .as_ref()
             .map(|file| std::str::from_utf8(&file.bytes))
             .transpose()
-            .map_err(|_| changed(&self.path))
+            .map_err(|error| changed(&self.path, Some(error)))
     }
 
     pub(super) async fn write(
@@ -140,7 +141,7 @@ impl Destination {
         let hold = hold.clone();
         let writing = tokio::task::spawn_blocking(move || {
             let path = hold.file();
-            let folder = path.parent().ok_or_else(|| changed(path))?;
+            let folder = path.parent().ok_or_else(|| changed(path, None))?;
             let current = self.previous.as_ref();
             let parent = &self.directory.parent;
             let target = current.map_or(ConditionalWrite::Create(CODEX_RULE_FILE_MODE), |file| {
@@ -162,7 +163,7 @@ impl Destination {
                 },
             )
             .map_err(CodexRulesError::Write)?
-            .ok_or_else(|| changed(path))?;
+            .ok_or_else(|| changed(path, None))?;
             Ok::<_, CodexRulesError>((
                 hold,
                 Grant {
@@ -216,7 +217,7 @@ impl Grant {
             let path = hold.file();
             let directory = &grant.destination.directory;
             let parent = &directory.parent;
-            let folder = path.parent().ok_or_else(|| changed(path))?;
+            let folder = path.parent().ok_or_else(|| changed(path, None))?;
             let current = || grant.written.matches_isolated(parent, path);
             let ready = || path == grant.destination.path && directory.verify(folder).is_ok();
             if let Some(file) = &grant.destination.previous {
@@ -229,9 +230,9 @@ impl Grant {
                     ready,
                 )
                 .map_err(CodexRulesError::Write)?
-                .ok_or_else(|| changed(path))?;
+                .ok_or_else(|| changed(path, None))?;
             } else {
-                let name = path.file_name().ok_or_else(|| changed(path))?;
+                let name = path.file_name().ok_or_else(|| changed(path, None))?;
                 let error = |failure| CodexRulesError::Delete {
                     path: path.to_owned(),
                     failure,
@@ -242,7 +243,7 @@ impl Grant {
                     })
                     .map_err(error)?
                 {
-                    return Err(changed(path));
+                    return Err(changed(path, None));
                 }
                 parent.flush(folder).map_err(error)?;
             }

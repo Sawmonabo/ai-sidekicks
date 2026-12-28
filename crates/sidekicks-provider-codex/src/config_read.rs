@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -27,7 +28,8 @@ use crate::thread::settings::memories::{
     CODEX_MEMORIES_FEATURE_KEY,
 };
 use crate::transport::connection::{
-    CodexAppServerConnection, CodexPageCursors, CodexRequests, read_codex_object, unreadable_reply,
+    CodexAppServerConnection, CodexPageCursors, CodexRequests, read_codex_object,
+    unreadable_json_reply, unreadable_reply,
 };
 
 pub(crate) mod permission_profiles;
@@ -193,7 +195,7 @@ impl CodexEndpointConfig {
 
     /// A custom endpoint must explicitly use the managed login and forward programs.
     /// A provider's own bearer credentials take precedence over the account.
-    /// The built-in OpenAI provider allows only catalog URL overrides.
+    /// The built-in `OpenAI` provider allows only catalog URL overrides.
     pub(crate) fn supports_cyber_access_programs(&self, provider: &str) -> bool {
         provider == OPENAI_PROVIDER_ID
             || self.model_providers.get(provider).is_some_and(|entry| {
@@ -422,6 +424,11 @@ pub(crate) fn unreadable_config_reply() -> CodexError {
     unreadable_reply(CONFIG_READ_METHOD)
 }
 
+/// A malformed configuration reply, retaining the fault without the rejected values.
+pub(crate) fn malformed_config_reply(error: serde_json::Error) -> CodexError {
+    unreadable_json_reply(CONFIG_READ_METHOD, error)
+}
+
 /// A parsed Codex input. The original handle protects a conditional update of an
 /// account copy and is dropped immediately for a personal read.
 pub(crate) struct CodexConfigFile {
@@ -488,17 +495,24 @@ fn parse_config(
     snapshot: FileSnapshot,
 ) -> Result<CodexConfigFile, CodexConfigFileError> {
     let text = std::str::from_utf8(&snapshot.bytes)
-        .map_err(|_| read_failure(path, io::ErrorKind::InvalidData.into()))?;
-    // Even a parser's summary can quote a key or value from a credential table.
-    let table = toml::from_str(text).map_err(|failure| CodexConfigFileError::Unparsable {
+        .map_err(|error| read_failure(path, io::Error::new(io::ErrorKind::InvalidData, error)))?;
+    let table = toml::from_str(text).map_err(|failure| invalid_toml(path, text, failure.span()))?;
+    Ok(CodexConfigFile { table, snapshot })
+}
+
+/// Keep the location of the fault. Even a parser's summary can quote a credential.
+pub(crate) fn invalid_toml(
+    path: &Path,
+    text: &str,
+    span: Option<Range<usize>>,
+) -> CodexConfigFileError {
+    CodexConfigFileError::Unparsable {
         path: path.to_path_buf(),
-        line: failure
-            .span()
+        line: span
             .and_then(|span| text.get(..span.start))
             .map(|before| before.matches('\n').count() + 1),
         message: "invalid TOML".to_owned(),
-    })?;
-    Ok(CodexConfigFile { table, snapshot })
+    }
 }
 
 /// The processing region of the Codex service `connection` reaches, read from its settings for

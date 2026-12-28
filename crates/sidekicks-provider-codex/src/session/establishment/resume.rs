@@ -193,7 +193,22 @@ impl CodexSessionEstablishment {
                     {
                         Some(refusal)
                     }
-                    error => {
+                    CodexError::Transport { .. }
+                    | CodexError::RequestTooLarge { .. }
+                    | CodexError::Unanswered { .. }
+                    | CodexError::ProviderRequest { .. }
+                    | CodexError::RewindBoundaryUnsupported { .. }
+                    | CodexError::SessionClosed { .. }
+                    | CodexError::SessionAlreadyLive { .. }
+                    | CodexError::SessionTurnInFlight { .. }
+                    | CodexError::TurnWithdrawn { .. }
+                    | CodexError::MemoryModeNotSet(_)
+                    | CodexError::MemoryModeNotMovedBack { .. }
+                    | CodexError::PortFailed { .. }
+                    | CodexError::Driver(_)
+                    | CodexError::ConfigUnreadable(_)
+                    | CodexError::AnswerSubstituted
+                    | CodexError::DriverConfig { .. } => {
                         let target = task
                             .record
                             .thread_settings

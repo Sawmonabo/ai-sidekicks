@@ -224,10 +224,10 @@ impl CodexSessionEstablishment {
             };
             Ok(ResumeReply {
                 realtime_model,
-                needs_hook_fork,
                 reply,
                 fallback,
                 hooks,
+                needs_hook_fork,
             })
         }
         .await;

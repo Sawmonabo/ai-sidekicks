@@ -57,8 +57,7 @@ pub use settings::serve_rule_files;
 
 /// The folder a project keeps its Codex settings in.
 pub(crate) const CODEX_PROJECT_SETTINGS_FOLDER: &str = ".codex";
-// In that folder and in every other folder Codex reads settings from, the folder of rule files and
-// the extension Codex reads.
+/// The folder of rule files in each Codex settings layer.
 pub(crate) const CODEX_RULES_FOLDER: &str = "rules";
 const CODEX_RULE_FILE_EXTENSION: &str = "rules";
 
@@ -82,7 +81,7 @@ pub(crate) enum CodexRulesError {
     UnkeptKind(&'static str),
     /// A command rule names no word, which Codex refuses.
     #[error("a command rule names no word")]
-    EmptyPattern,
+    EmptyPattern(#[source] Option<shlex::QuoteError>),
     /// The project's `.codex` folder is the Codex home, whose rule files are the person's own and
     /// which Codex never reads as a project's.
     #[error("the project's .codex folder is the Codex home, which holds the person's own rules")]
@@ -155,6 +154,9 @@ pub(crate) enum CodexRulesError {
         path: PathBuf,
         /// Why, in Codex's own words where Codex would refuse the file.
         reason: String,
+        /// A changed project file may no longer contain valid text.
+        #[source]
+        failure: Option<std::str::Utf8Error>,
     },
     /// Codex's own read of its settings failed or answered what the driver cannot read; a refusal
     /// carries Codex's own words, such as a permission profile it does not resolve.
@@ -372,6 +374,7 @@ async fn remove_codex_project_rule(
                     return Err(CodexRulesError::RevokeRefused {
                         path: file.path.clone(),
                         reason: "The rule file changed.".to_owned(),
+                        failure: None,
                     });
                 }
                 retried = true;
@@ -452,6 +455,7 @@ async fn read_files_making_rule(
             return Err(CodexRulesError::RevokeRefused {
                 path: file.path,
                 reason: "The rule's location could not be determined.".to_owned(),
+                failure: None,
             });
         };
         let mut spans = Vec::new();

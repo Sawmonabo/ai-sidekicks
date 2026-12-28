@@ -190,10 +190,7 @@ impl Preferences {
         let Some(entry) = config.get("agents") else {
             return Ok(BTreeMap::new());
         };
-        Ok(paths
-            .agents(entry)?
-            .map(|agents| agents.roles)
-            .unwrap_or_default())
+        Ok(paths.agents(entry)?.map_or_default(|agents| agents.roles))
     }
 
     // Codex applies feature names in sorted order, so the last present

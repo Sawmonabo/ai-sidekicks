@@ -49,8 +49,7 @@ pub(crate) async fn bind_codex_opening(
     if opened.resume_handle == record.thread_id
         && LiveRoutePatch::read(&opened.runtime_metadata)
             .cloned()
-            .map(LiveRoutePatch::set)
-            .unwrap_or_default()
+            .map_or_default(LiveRoutePatch::set)
             == route
     {
         return Ok(());

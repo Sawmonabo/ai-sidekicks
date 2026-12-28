@@ -89,14 +89,19 @@ pub(crate) struct CodexRecorderPricing {
 /// Billing authority held by the original launch. No current session or service
 /// lookup is needed once the region and the payer are known.
 pub(crate) struct CodexBilling<'a> {
+    /// The original launch's payer history, including any account switches.
     pub(crate) accounts: &'a CodexAccountTimeline,
+    /// The sequencer that reconciles recorded rows with delayed turn costs, when active.
     pub(crate) turns: Option<&'a TurnCosts>,
+    /// Where to obtain the processing region for this batch.
     pub(crate) region: CodexRegion<'a>,
 }
 
 /// Read the service only after excluding hosted searches on a plan.
 pub(crate) enum CodexRegion<'a> {
+    /// Resolve the effective region on the live service in the request's folder.
     Service(&'a CodexService, &'a Path),
+    /// Use the original launch's reading even if another service now owns the session.
     Known(Option<RegionWord>),
 }
 

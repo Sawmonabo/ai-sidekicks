@@ -17,6 +17,7 @@ use crate::session::state::CodexSessionRecord;
 use crate::transport::connection::CodexAppServerConnection;
 
 /// The first resume attaches a new actor. An in-place resume may already own its root.
+#[derive(Clone, Copy)]
 pub(crate) enum Opening<'a> {
     /// Claim the conversation and every loaded helper at once.
     Adopt(&'a [String]),
@@ -141,7 +142,7 @@ impl Reservation {
             });
         }
         pending.registered.push(thread.clone());
-        pending.subscribing.insert(thread.clone());
+        pending.subscribing.insert(thread);
         Ok(())
     }
 

@@ -11,7 +11,7 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
+use sidekicks_contracts::provider::driver::capabilities::{ExecutionPosture, ProviderModel};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::ComposedText;
@@ -490,7 +490,7 @@ impl CodexThreadSettings {
             }
             read_default_model(&DESCRIPTOR.provider_id(), &catalog)
                 .ok()
-                .map(|row| row.native_id())
+                .map(ProviderModel::native_id)
         });
         let speed = match model {
             Some(model) => choose_speed(&catalog, model.as_str(), speed.map(str::to_owned)),
@@ -550,7 +550,7 @@ impl CodexThreadSettings {
         } else {
             None
         };
-        self.model = model_id.as_str().to_owned();
+        model_id.as_str().clone_into(&mut self.model);
         self.model_context_window = larger_window.map(SafeInt::get);
         ResolvedModel {
             model_id,

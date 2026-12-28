@@ -155,26 +155,9 @@ impl LaunchSettings {
             }
             Err(failure) => Err(failure),
         };
-        reading
+        Ok(reading
             .unwrap_or_else(|failure| Err(CodexConfigFileError::Read { path, failure }))
-            .or_else(|error| {
-                tracing::warn!(
-                    error = &error as &dyn std::error::Error,
-                    "the personal Codex settings could not be read, disabling reporting"
-                );
-                Ok(Self {
-                    restrictions: LaunchRestrictions {
-                        no_analytics: true,
-                        no_feedback: true,
-                        no_plugins: managed,
-                    },
-                    preferences: Preferences::default(),
-                    default_home,
-                    hook_choices: BTreeMap::new(),
-                    plugins: None,
-                    destination: None,
-                })
-            })
+            .unwrap_or_else(|error| unreadable_settings(&error, managed, default_home)))
     }
 
     /// Reuse the same interpretation after staging the atomic file. Recheck
@@ -217,9 +200,7 @@ impl LaunchSettings {
         user_home: Option<&Path>,
     ) -> Result<Self, CodexConfigFileError> {
         let path = personal.join(CODEX_CONFIG_FILE_NAME);
-        let config = read_config_on_worker(&path)?
-            .map(|file| file.table)
-            .unwrap_or_default();
+        let config = read_config_on_worker(&path)?.map_or_default(|file| file.table);
         let mut restrictions = LaunchRestrictions {
             no_analytics: disabled(&config, &path, "analytics"),
             no_feedback: disabled(&config, &path, "feedback"),
@@ -243,17 +224,7 @@ impl LaunchSettings {
             BTreeMap::new()
         };
         let plugins = if managed {
-            match accounts::shared_settings(personal, config) {
-                Ok(settings) => Some(settings),
-                Err(error) => {
-                    tracing::warn!(
-                        error = &error as &dyn std::error::Error,
-                        "the personal Codex plugins could not be selected"
-                    );
-                    restrictions.no_plugins = true;
-                    None
-                }
-            }
+            selected_plugins(personal, config, &mut restrictions)
         } else {
             None
         };
@@ -265,6 +236,45 @@ impl LaunchSettings {
             plugins,
             destination: None,
         })
+    }
+}
+
+// Unreadable settings cannot grant reporting consent or enable managed plugins.
+fn unreadable_settings(
+    error: &CodexConfigFileError,
+    managed: bool,
+    default_home: bool,
+) -> LaunchSettings {
+    tracing::warn!(
+        error = error as &dyn std::error::Error,
+        "the personal Codex settings could not be read, disabling reporting"
+    );
+    LaunchSettings {
+        restrictions: LaunchRestrictions {
+            no_analytics: true,
+            no_feedback: true,
+            no_plugins: managed,
+        },
+        default_home,
+        ..LaunchSettings::default()
+    }
+}
+
+fn selected_plugins(
+    personal: &Path,
+    config: toml::Table,
+    restrictions: &mut LaunchRestrictions,
+) -> Option<Value> {
+    match accounts::shared_settings(personal, config) {
+        Ok(settings) => Some(settings),
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "the personal Codex plugins could not be selected"
+            );
+            restrictions.no_plugins = true;
+            None
+        }
     }
 }
 

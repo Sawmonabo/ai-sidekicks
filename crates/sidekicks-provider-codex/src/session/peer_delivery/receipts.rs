@@ -264,7 +264,14 @@ impl CodexPeerMessages {
                     .map_or(CODEX_TURN_FAILED_UNNAMED_NOTICE, |detail| detail.as_str())
                     .to_owned(),
             }),
-            _ => {}
+            RunStateEntry::Starting
+            | RunStateEntry::Running { .. }
+            | RunStateEntry::WaitingForApproval
+            | RunStateEntry::WaitingForInput
+            | RunStateEntry::Pausing
+            | RunStateEntry::Paused
+            | RunStateEntry::Interrupted { .. }
+            | RunStateEntry::Stopped { .. } => {}
         }
     }
 

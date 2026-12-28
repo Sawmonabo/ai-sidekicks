@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_platforms::{
     ChildTreeOutputError, PathRules, Spawner, read_bounded_to_end, read_child_exit,
     read_stderr_left_at_exit, read_stdout_left_at_exit,
@@ -834,10 +835,17 @@ pub(crate) async fn resolve_command_home(
     Ok(home)
 }
 
+const HOME_UNAVAILABLE: &str = "The selected Codex account or folder is no longer available.";
+
+/// Keep the sign-in failure that prevented the command from taking the home.
+pub(crate) fn command_home_failure(error: DomainError) -> CodexError {
+    CodexError::transport_failure(HOME_UNAVAILABLE, error)
+}
+
 /// An earlier selection or sign-in prevents use of the account's home.
 pub(crate) fn changed_command_home() -> CodexError {
     CodexError::Transport {
-        detail: "The selected Codex account or folder is no longer available.".to_owned(),
+        detail: HOME_UNAVAILABLE.to_owned(),
         cause: None,
     }
 }

@@ -80,7 +80,7 @@ impl Drop for WindowUsage<'_> {
                 exported.iter().map(exported_spend).collect(),
             ));
         } else if let Some(end) = self.output.turn() {
-            self.receipt.confirm(printed_spend(end, self.model));
+            self.receipt.confirm(printed_spend(&end, self.model));
         }
     }
 }
@@ -241,12 +241,13 @@ async fn start_codex_window(
     Ok(())
 }
 
-fn printed_spend(printed: ExecTurnEnd, model: &str) -> WindowTurnAnswer {
+fn printed_spend(printed: &ExecTurnEnd, model: &str) -> WindowTurnAnswer {
     match printed {
         // No event states the tier, so the turn is at the standard one.
         ExecTurnEnd::Completed { counts, .. } => {
             let model_id = FreeFormText::new(model.to_owned()).ok();
-            let spend = compose_window_turn_spend(DESCRIPTOR.provider_id(), model_id, None, counts);
+            let spend =
+                compose_window_turn_spend(DESCRIPTOR.provider_id(), model_id, None, *counts);
             WindowTurnAnswer::Spent(vec![spend])
         }
         ExecTurnEnd::Failed => WindowTurnAnswer::Refused,

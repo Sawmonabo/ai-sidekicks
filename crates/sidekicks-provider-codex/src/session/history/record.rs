@@ -87,9 +87,9 @@ pub(crate) async fn read_codex_record_after(
     // from a listing that raced an earlier cut whose reply was lost.
     if let Some(helper) = &params.subagent_id
         && (helper.as_str() != thread_id
-            || !request_thread_reading(connection, thread_id, CODEX_REQUEST_TIMEOUT)
+            || request_thread_reading(connection, thread_id, CODEX_REQUEST_TIMEOUT)
                 .await?
-                .is_some_and(|thread| thread.id.as_deref() == Some(thread_id)))
+                .is_none_or(|thread| thread.id.as_deref() != Some(thread_id)))
     {
         return Err(incomplete());
     }

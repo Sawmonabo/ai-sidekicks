@@ -1,10 +1,12 @@
 //! A missing terminal echo gets one history read per conversation or service change.
 //! Keep only the route and the original client id while waiting for evidence.
 
+use std::error::Error;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use tokio_util::task::TaskTracker;
 
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::session_messages::{SessionMessageReceipt, TerminalTurn};
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReading;
 
@@ -41,7 +43,11 @@ impl TerminalReceipt {
                 watch.remember(turn_record);
             }
             SessionMessageReceipt::Unconfirmed => {}
-            _ => return first,
+            SessionMessageReceipt::Delivered { .. }
+            | SessionMessageReceipt::OpeningUnconfirmed { .. }
+            | SessionMessageReceipt::Absent
+            | SessionMessageReceipt::Awaiting(_)
+            | SessionMessageReceipt::Observing => return first,
         }
         self.service.dependencies().tasks.spawn(async move {
             loop {
@@ -75,23 +81,28 @@ impl TerminalReceipt {
                 }
                 let receipt = watch.inspect().await;
                 match &receipt {
-                    SessionMessageReceipt::Unconfirmed => continue,
+                    SessionMessageReceipt::Unconfirmed => {}
                     SessionMessageReceipt::OpeningUnconfirmed { turn_record } if watch.prompt => {
                         if watch.observed.is_none() {
                             watch.remember(turn_record);
                             watch.publish(receipt, None, &watch.service.dependencies().tasks);
                         }
                     }
-                    _ => {
+                    SessionMessageReceipt::Delivered { .. }
+                    | SessionMessageReceipt::OpeningUnconfirmed { .. }
+                    | SessionMessageReceipt::Absent
+                    | SessionMessageReceipt::Awaiting(_)
+                    | SessionMessageReceipt::Observing => {
                         watch.publish(receipt, None, &watch.service.dependencies().tasks);
                         return;
                     }
                 }
             }
         });
-        match first {
-            SessionMessageReceipt::Unconfirmed => SessionMessageReceipt::Observing,
-            first => first,
+        if matches!(first, SessionMessageReceipt::Unconfirmed) {
+            SessionMessageReceipt::Observing
+        } else {
+            first
         }
     }
 
@@ -116,7 +127,11 @@ impl TerminalReceipt {
         }
         .await;
         result.unwrap_or_else(|error| {
-            tracing::warn!(%error, thread_id = %self.thread, "could not verify a terminal message");
+            tracing::warn!(
+                error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                thread_id = %self.thread,
+                "could not verify a terminal message"
+            );
             SessionMessageReceipt::Unconfirmed
         })
     }
@@ -130,12 +145,14 @@ impl TerminalReceipt {
         let Some(reading) = receipt.reading(self.message.clone(), self.prompt) else {
             return;
         };
-        let turn = match &reading {
-            SessionMessageReading::Delivered {
-                turn_record: Some(record),
-                ..
-            } => serde_json::from_str::<TerminalTurn>(record).ok(),
-            _ => None,
+        let turn = if let SessionMessageReading::Delivered {
+            turn_record: Some(record),
+            ..
+        } = &reading
+        {
+            serde_json::from_str::<TerminalTurn>(record).ok()
+        } else {
+            None
         };
         publish_terminal_reading(&self.readings, reading);
         if let Some(turn) = turn {

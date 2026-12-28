@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -180,17 +180,16 @@ impl super::CodexDriverParts {
                     .await
             };
             tokio::pin!(attempt);
-            let (inbound, moved) = match timeout_at(until, &mut attempt).await {
-                Ok(result) => result?,
-                Err(_) => {
-                    // Close before checking. An acceptance racing the timeout either
-                    // left its receipt here or failed before touching the record.
-                    receipt.close();
-                    if receipt.try_recv().is_err() {
-                        return Err(busy().into());
-                    }
-                    attempt.await?
+            let (inbound, moved) = if let Ok(result) = timeout_at(until, &mut attempt).await {
+                result?
+            } else {
+                // Close before checking. An acceptance racing the timeout either
+                // left its receipt here or failed before touching the record.
+                receipt.close();
+                if receipt.try_recv().is_err() {
+                    return Err(busy().into());
                 }
+                attempt.await?
             };
             if !matches!(moved, Err(CodexError::SessionTurnInFlight { .. }))
                 || Instant::now() >= until
@@ -597,7 +596,7 @@ impl CodexDriver {
             let allowed = read_allowed_levels(
                 &connection,
                 folder.as_deref(),
-                params.model.as_ref().map(|id| id.as_str()),
+                params.model.as_ref().map(FreeFormText::as_str),
                 thread.as_deref(),
             )
             .await?;
@@ -728,11 +727,7 @@ impl CodexDriver {
         let Ok(_payer) = service.hold_payer(account, &connection) else {
             return Ok(known);
         };
-        let proxy = writer
-            .source
-            .proxy
-            .as_ref()
-            .and_then(|proxy| proxy.upgrade());
+        let proxy = writer.source.proxy.as_ref().and_then(Weak::upgrade);
         let registration = proxy.as_ref().and_then(|proxy| proxy.binding_id());
         let current = || {
             current_parts().is_some_and(|now| Arc::ptr_eq(&parts, &now))

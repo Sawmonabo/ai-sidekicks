@@ -13,6 +13,7 @@ use sha2::{Digest as _, Sha256};
 use sidekicks_platforms::PathRules;
 use sidekicks_platforms::wsl::process_path;
 use sidekicks_provider::driver::plugin::inventory::child;
+use sidekicks_store::database::stored_column::StoredJsonFault;
 use url::Url;
 
 use super::{PackageServers, PluginFileReadError, legacy_servers, read_json_file};
@@ -125,7 +126,12 @@ pub(super) async fn read_agent_format_servers(
     let mut servers = Map::new();
     for (name, server) in file.mcp_servers {
         match AgentFormatServer::deserialize(&server)
-            .map_err(|_| "the server declaration is invalid".to_owned())
+            .map_err(|error| {
+                format!(
+                    "the server declaration is invalid: {}",
+                    StoredJsonFault::from(error)
+                )
+            })
             .and_then(|server| folders.compose_entry(server))
         {
             Ok(entry) => {
@@ -173,7 +179,7 @@ fn apply_environment(
             return;
         };
         match variable.get("source").filter(|source| !source.is_null()) {
-            Some(value) if value == "remote" => continue,
+            Some(value) if value == "remote" => {}
             Some(value) if value != "local" => return,
             _ => inherited.push((name, variable)),
         }

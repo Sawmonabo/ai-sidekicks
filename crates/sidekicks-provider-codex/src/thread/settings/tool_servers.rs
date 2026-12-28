@@ -340,17 +340,17 @@ impl CodexDaemonToolServers {
     /// Fails before any mutation on a changed route or an incomplete registration.
     pub(crate) fn front(
         &self,
-        servers: Vec<FrontedServer>,
+        servers: &[FrontedServer],
         retained: bool,
     ) -> Result<Arc<[FrontedToolServer]>, CodexError> {
         let mut external = lock(&self.external.0);
         let entries = if retained {
             external.as_ref().cloned().ok_or_else(changed_route)?
         } else {
-            self.route.front(servers.clone()).into()
+            self.route.front(servers.to_vec()).into()
         };
         if entries.len() != servers.len()
-            || entries.iter().zip(&servers).any(|(registration, server)| {
+            || entries.iter().zip(servers).any(|(registration, server)| {
                 registration.entry.server_name != server.provider_name.as_str()
                     || !registration
                         .connection

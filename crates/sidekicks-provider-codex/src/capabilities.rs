@@ -548,7 +548,7 @@ impl CodexModelCatalogReader {
                 }
                 Some(Value::Array(_) | Value::Null) | None => {}
                 Some(_) => {
-                    self.report_unreadable_member(diagnostics, "additionalSpeedTiers", id, place)
+                    self.report_unreadable_member(diagnostics, "additionalSpeedTiers", id, place);
                 }
             }
         } else if !levels

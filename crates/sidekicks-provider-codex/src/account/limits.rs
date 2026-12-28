@@ -16,6 +16,7 @@ use sidekicks_provider::driver::contract::account::{
     ObservedAccountIdentity, ProviderAccountFigures, ProviderObservation,
 };
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
+use sidekicks_provider::port::usage_sink::QuotaCoverage;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::account::auth_file::{CodexAuthFile, read_codex_auth_file};
@@ -97,7 +98,7 @@ pub(super) async fn observe_codex_limits(
                     .and_then(|file| file.last_refresh)
                     .and_then(WireInstant::from_timestamp),
                 windows: read.windows,
-                coverage: Default::default(),
+                coverage: QuotaCoverage::default(),
             }),
             Some(read.reset_credits.map(|summary| summary.available_count)),
             None,

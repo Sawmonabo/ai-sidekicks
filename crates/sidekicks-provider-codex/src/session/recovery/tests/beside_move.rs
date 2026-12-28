@@ -26,7 +26,7 @@ use crate::service::supervisor::test_service::{
     start_scripted_account_service_in, write_codex_service_script,
 };
 use crate::service::supervisor::{CodexService, CodexServiceId};
-use crate::session::calls::CodexSessionReading;
+use crate::session::calls::{CodexSessionReading, RequestedThread};
 use crate::session::establishment::CodexInPlaceOutcome;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInbound};
 use crate::session::recovery::build_move::CodexServiceRestart;
@@ -249,14 +249,16 @@ async fn run_a_busy_session(
                     service: Arc::clone(&reading.service),
                     connection: reading.service.connection(),
                     thread_id: BUSY_THREAD.to_owned(),
-                    last_turn_id: None,
+                    requested: RequestedThread {
+                        last_turn_id: None,
+                        loaded: true,
+                        helper_turn_in_flight: false,
+                    },
                     settled_selection: None,
                     needs_repair: false,
                     is_turn_in_flight,
                     is_move_held: is_turn_in_flight,
-                    is_helper_turn_in_flight: false,
                     live_turn_runs: Vec::new(),
-                    is_thread_loaded: true,
                     execution_posture: reading.posture.clone(),
                     provider_account_id: test_provider_account_id(),
                 });

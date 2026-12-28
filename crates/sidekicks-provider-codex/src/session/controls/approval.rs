@@ -222,13 +222,14 @@ async fn send_approval(
     let connection = reading.connection?;
     let service = reading.service;
     let call = CodexCall::new(&service, &reading.provider_account_id, &connection)?;
+    let detail = "This approval does not belong to the open conversation.";
     let changed = || CodexError::Transport {
-        detail: "This approval does not belong to the open conversation.".to_owned(),
+        detail: detail.to_owned(),
         cause: None,
     };
     // A loaded helper is already registered on this actor's root. Before
     // reattaching a resting helper, prove that same ancestry with Codex.
-    if !reading.is_thread_loaded {
+    if !reading.requested.loaded {
         let payer = call.hold()?;
         let mut seen = HashSet::new();
         let mut parent = None;
@@ -256,7 +257,7 @@ async fn send_approval(
             Ok::<_, CodexError>(())
         })
         .await
-        .map_err(|_| changed())??;
+        .map_err(|error| CodexError::transport_failure(detail, error))??;
         call.check()?;
         drop(payer);
         let parent = parent.ok_or_else(changed)?;
@@ -281,14 +282,14 @@ async fn send_approval(
     let running = if thread_id == reading.thread_id {
         reading.is_turn_in_flight
     } else {
-        reading.is_helper_turn_in_flight
+        reading.requested.helper_turn_in_flight
     };
     hook_admission.verify(&service)?;
     let conversation = IdleConversation {
         session_id: inbound.session_id(),
         inbound: inbound.clone(),
         parent_run_id: params.helper_parent,
-        last_turn_id: reading.last_turn_id,
+        last_turn_id: reading.requested.last_turn_id,
         posture: reading.execution_posture,
         hook_admission,
         thread_id,

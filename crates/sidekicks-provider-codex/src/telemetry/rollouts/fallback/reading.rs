@@ -37,8 +37,7 @@ pub(super) async fn read_followed(
     let read_charge = charge.clone();
     let read = tokio::task::spawn_blocking(move || {
         read_on(
-            &read_path,
-            offset,
+            (&read_path, offset),
             file,
             since_ms,
             target.as_ref(),
@@ -100,8 +99,7 @@ pub(super) async fn read_followed(
 // only once every line before it was handed over or, where no session took it, charged through
 // `charge`. Answers the file, and the offset the next read starts at or the failure. Blocking.
 fn read_on(
-    path: &Path,
-    offset: u64,
+    (path, offset): (&Path, u64),
     mut file: CodexRolloutFile,
     since_ms: u64,
     target: Option<&CodexRolloutTarget>,

@@ -17,7 +17,7 @@ use sidekicks_provider::driver::mcp_server::status::{
     McpBindingLifetime, McpServerRoute, McpServerStatusEmission, McpServerStatusProducer,
     McpServerStatusSink, McpToolOverrides, McpToolSettings,
 };
-use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
+use sidekicks_provider::driver::mcp_server::write::{ENTRY_SWITCH_MEMBER, McpServerEntry};
 use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::port::tool_server_route::FrontedServer;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
@@ -30,6 +30,7 @@ use super::config::server_entry::{
     STARTUP_TIMEOUT_MS_MEMBER, STARTUP_TIMEOUT_SEC_MEMBER, TOOL_INPUT_SCHEMA_MAX_BYTES_MEMBER,
     TOOL_TIMEOUT_SEC_MEMBER, TOOLS_MEMBER, URL_MEMBER,
 };
+use super::identity::ToolIdentities;
 use super::inspection::{ListedServer, Listing};
 use super::resources::{PluginOwner, confirm_plugin, effective_reach};
 use super::sandbox_wrap::CodexSandboxWrap;
@@ -148,7 +149,7 @@ pub(crate) struct CodexProxy {
     /// Reconnects waiting for a new conversation.
     pub(super) reconnecting: Mutex<HashSet<McpServerName>>,
     /// Open items and the hook names observed for this configuration only.
-    pub(super) identities: Mutex<super::identity::ToolIdentities>,
+    pub(super) identities: Mutex<ToolIdentities>,
 }
 
 impl CodexProxy {
@@ -334,7 +335,7 @@ impl CodexProxy {
         bindings.clear();
         self.retain_tool_settings(&bindings);
         lock(&self.listed).clear();
-        *lock(&self.identities) = Default::default();
+        *lock(&self.identities) = ToolIdentities::default();
         drop(bindings);
         self.report_bindings();
     }
@@ -686,8 +687,7 @@ impl RoutingPolicy {
             let mut entry = loaded
                 .entry(name)
                 .filter(|_| loaded.can_reuse(binding))
-                .map(|entry| entry.members().clone())
-                .unwrap_or_default();
+                .map_or_default(|entry| entry.members().clone());
             entry.extend(overlay.clone());
             let proxy = proxy.ok_or_else(changed_route)?;
             let source = proxy.source.get().ok_or_else(changed_route)?;
@@ -752,9 +752,10 @@ impl RoutingPolicy {
             routes.push((wire, entry));
         }
         let entries = opened
-            .map(|opened| opened.front(candidates, retained))
+            .map(|opened| opened.front(&candidates, retained))
             .transpose()?
             .unwrap_or_default();
+        drop(candidates);
         for ((wire, mut entry), registration) in routes.into_iter().zip(entries.iter()) {
             let route = &registration.entry;
             if let Some(original) = names.get(&wire) {
@@ -825,7 +826,7 @@ impl RoutingPolicy {
                 .entry(name.as_str())
                 .filter(|_| loaded.can_reuse(binding));
             if entry.get(ENTRY_SWITCH_MEMBER) != Some(&Value::Bool(true))
-                || !hook_tool_enabled(entry, base.map(|entry| entry.members()), tool)
+                || !hook_tool_enabled(entry, base.map(McpServerEntry::members), tool)
             {
                 return None;
             }
@@ -846,14 +847,13 @@ impl RoutingPolicy {
                     .ok_or_else(changed_route);
             }
             let mut bindings = lock(&proxy.bindings);
-            *lock(&proxy.identities) = Default::default();
+            *lock(&proxy.identities) = ToolIdentities::default();
             lock(&proxy.listed).clear();
             *lock(&proxy.tool_settings) = self.tools;
             proxy.retain_tool_settings(&selected);
             *bindings = selected;
-            *lock(&proxy.external) = opened
-                .map(|opened| Arc::downgrade(&opened.external))
-                .unwrap_or_default();
+            *lock(&proxy.external) =
+                opened.map_or_default(|opened| Arc::downgrade(&opened.external));
             *lock(&proxy.names) = names;
         }
         Ok(rows)

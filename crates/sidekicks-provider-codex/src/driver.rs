@@ -504,7 +504,7 @@ impl ProviderDriver for CodexDriver {
     }
 
     fn mcp_live_leg(&self, leg: McpLegRequest) -> Option<McpLiveLeg> {
-        self.read_server_leg(leg)
+        self.read_server_leg(&leg)
     }
 
     fn reconnect_mcp_server(

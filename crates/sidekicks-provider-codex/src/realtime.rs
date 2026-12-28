@@ -14,7 +14,9 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::error_causes::provider_failure_refusal;
+use sidekicks_provider::driver::error_causes::{
+    provider_failure_refusal, session_process_unavailable,
+};
 use sidekicks_provider::voice::call::{Call, CallRequest, End};
 use sidekicks_provider::voice::{VoiceCallLeg, VoiceProvider};
 use sidekicks_std::mutex_lock::lock;
@@ -124,7 +126,7 @@ impl VoiceCallLeg for CodexDriver {
             let _offer = view
                 .service
                 .hold_payer(&account, &connection)
-                .map_err(|_| no_live_session_refusal(request.session))?;
+                .map_err(|error| session_process_unavailable(request.session).with_source(error))?;
             if view.service.is_coming_back()
                 || view.service.dependencies().switching.held_login().is_some()
             {
@@ -150,7 +152,7 @@ impl VoiceCallLeg for CodexDriver {
                     login.verified_generation(&view.service, &account, None),
                 )
                 .await
-                .map_err(|_| timeout())??
+                .map_err(elapsed)??
             } else {
                 accounts
                     .read_credential_generation(account.clone())
@@ -327,7 +329,7 @@ impl VoiceCallLeg for CodexDriver {
             };
             let result = tokio::time::timeout(CODEX_REQUEST_TIMEOUT, started)
                 .await
-                .unwrap_or_else(|_| Err(timeout()));
+                .unwrap_or_else(|error| Err(elapsed(error)));
             pending.active.take();
             let accepted = pending.accepted;
             if result.is_err() {
@@ -456,7 +458,7 @@ impl Active {
         if self.closed.is_cancelled() {
             Ok(())
         } else {
-            Err(timeout())
+            Err(timeout().into())
         }
     }
 
@@ -504,7 +506,7 @@ impl Active {
     async fn wait_for_close(&self) -> Result<(), DriverError> {
         tokio::time::timeout(CODEX_REQUEST_TIMEOUT, self.closed.cancelled())
             .await
-            .map_err(|_| timeout())
+            .map_err(elapsed)
     }
 
     async fn send_stop(&self) -> Result<(), CodexError> {
@@ -576,12 +578,15 @@ fn start_failed(message: impl Into<String>) -> DriverError {
     DomainError::new(message, RefusalCode::VoiceCallStartFailed).into()
 }
 
-fn timeout() -> DriverError {
+fn elapsed(error: tokio::time::error::Elapsed) -> DriverError {
+    timeout().with_source(error).into()
+}
+
+fn timeout() -> DomainError {
     DomainError::new(
         "The voice service did not answer in time.",
         RefusalCode::ProviderTimeout,
     )
-    .into()
 }
 
 fn refusal(error: CodexError, code: RefusalCode) -> DriverError {

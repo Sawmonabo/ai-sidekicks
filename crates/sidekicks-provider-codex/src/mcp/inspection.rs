@@ -35,6 +35,7 @@ use crate::thread::settings::MCP_SERVERS_KEY;
 mod observations;
 
 pub(crate) use observations::CodexMcpObservations;
+pub(super) use observations::ObservationSource;
 
 const LIST: &[&str] = &["list", "--json"];
 

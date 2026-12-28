@@ -165,6 +165,7 @@ struct CodexThreadMembers {
     config: Map<String, Value>,
 }
 
+#[derive(Clone, Copy)]
 enum ThreadOpening<'a> {
     Start {
         model: Option<&'a str>,
@@ -484,7 +485,7 @@ impl CodexThreadSettings {
         if self.changes_mode_settings(selected) {
             self.applied_effort = None;
         }
-        let window = selected.larger_window.map(|size| size.get());
+        let window = selected.larger_window.map(SafeInt::get);
         if selected.model != self.model || window != self.model_context_window {
             self.model.clone_from(&selected.model);
             self.model_context_window = window;

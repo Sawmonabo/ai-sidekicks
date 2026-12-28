@@ -187,12 +187,12 @@ impl CodexSideQuestions {
         }
         // A stop before the copy's turn is asked for drops the connection, which ends the copy.
         let forked = stop
-            .run_until_cancelled(fork_resting_copy(
+            .run_until_cancelled(std::pin::pin!(fork_resting_copy(
                 establishment,
                 resume,
                 is_project_untrusted_for(params.purpose),
                 Some(&stop),
-            ))
+            )))
             .await;
         let (service, mut copy) = match forked {
             Some(Ok(forked)) => forked,
@@ -295,7 +295,7 @@ pub(crate) async fn fork_resting_copy(
     is_project_untrusted: bool,
     stop: Option<&CancellationToken>,
 ) -> Result<(Arc<CodexService>, CodexRestingCopy), CodexError> {
-    let (service, mut settings, _enrollment) =
+    let (service, mut settings, enrollment) =
         establishment.compose_resting_conversation(resume).await?;
     settings.level = PermissionLevel::Readonly;
     let lease = service
@@ -366,7 +366,7 @@ pub(crate) async fn fork_resting_copy(
             environment,
             payment,
             _lease: lease,
-            _enrollment,
+            _enrollment: enrollment,
         },
     ))
 }

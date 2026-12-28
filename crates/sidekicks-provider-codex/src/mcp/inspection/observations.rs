@@ -2,7 +2,7 @@
 //! recent answers and never the declarations, command arguments or addresses that produced them.
 
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use lru::LruCache;
@@ -16,6 +16,7 @@ use crate::mcp::apps::AppsReading;
 use crate::mcp::policy::Report;
 use crate::service::home::CodexServiceHome;
 use crate::session::errors::CodexError;
+use crate::transport::connection::CodexAppServerConnection;
 
 const MAX_AGE: Duration = Duration::from_secs(30);
 
@@ -29,16 +30,29 @@ pub(crate) struct CodexMcpObservations {
 
 type Location = (CodexServiceHome, Option<PlacedPath>);
 
-/// Completed and in-progress observations share a slot until the configuration changes.
+/// Policy follows a folder across transient services. Apps belong to one live login.
+#[derive(Clone, Copy)]
+pub(in crate::mcp) enum ObservationSource<'a> {
+    /// The working root, if the report is for a project.
+    Policy(Option<&'a PlacedPath>),
+    /// The payer held on this connection, including on the switching home.
+    Apps(&'a ProviderAccountId, &'a Arc<CodexAppServerConnection>),
+}
+
+/// A slot can be shared while its configuration and login remain current.
 pub(in crate::mcp) struct Recent<T> {
     entries: Mutex<LruCache<Location, Arc<Observation<T>>>>,
     // One native read at a time, even across concurrent requests for different accounts.
     turn: tokio::sync::Mutex<()>,
 }
 
+type Reading<T> = Result<(Instant, Arc<T>), Arc<CodexError>>;
+
 struct Observation<T> {
     configuration: blake3::Hash,
-    result: OnceCell<Result<(Instant, Arc<T>), Arc<CodexError>>>,
+    app_account: Option<ProviderAccountId>,
+    connection: Weak<CodexAppServerConnection>,
+    result: OnceCell<Reading<T>>,
 }
 
 impl Default for CodexMcpObservations {
@@ -70,19 +84,29 @@ impl<T> Recent<T> {
 
     /// A refresh joins a pending read and accepts only a result completed since it began.
     /// Failure reaches every waiter and leaves no cached answer for the next attempt.
-    pub(in crate::mcp) async fn read(
+    pub(in crate::mcp) async fn read<F: Future<Output = Result<T, CodexError>>>(
         &self,
         home: &CodexServiceHome,
-        root: Option<&PlacedPath>,
+        source: ObservationSource<'_>,
         configuration: blake3::Hash,
         refreshed_since: Option<Instant>,
-        read: impl Future<Output = Result<T, CodexError>>,
+        read: impl FnOnce() -> F,
     ) -> Result<Arc<T>, CodexError> {
+        // A reconnect can overtake config/read. Keep the old socket's result out of
+        // the replacement's reads without keeping the socket alive.
+        let (root, app_account, connection) = match source {
+            ObservationSource::Policy(root) => (root, None, Weak::new()),
+            ObservationSource::Apps(account, connection) => {
+                (None, Some(account), Arc::downgrade(connection))
+            }
+        };
         let key = (home.clone(), root.cloned());
         let slot = {
             let mut entries = lock(&self.entries);
             if let Some(slot) = entries.get(&key)
                 && slot.configuration == configuration
+                && slot.app_account.as_ref() == app_account
+                && slot.connection.ptr_eq(&connection)
                 && slot.result.get().is_none_or(|result| {
                     result.as_ref().is_ok_and(|(at, _)| {
                         at.elapsed() < MAX_AGE && refreshed_since.is_none_or(|start| *at >= start)
@@ -93,6 +117,8 @@ impl<T> Recent<T> {
             } else {
                 let slot = Arc::new(Observation {
                     configuration,
+                    app_account: app_account.cloned(),
+                    connection,
                     result: OnceCell::new(),
                 });
                 entries.put(key.clone(), Arc::clone(&slot));
@@ -103,7 +129,9 @@ impl<T> Recent<T> {
             .result
             .get_or_init(|| async {
                 let _turn = self.turn.lock().await;
-                read.await
+                // Only the initializer needs a native read, once its turn begins.
+                read()
+                    .await
                     .map(|value| (Instant::now(), Arc::new(value)))
                     .map_err(Arc::new)
             })
@@ -130,7 +158,12 @@ impl<T> Recent<T> {
         let mut entries = lock(&self.entries);
         let removed: Vec<_> = entries
             .iter()
-            .filter(|((home, _), _)| home.provider_account_id() == Some(account))
+            .filter(|((home, _), slot)| {
+                slot.app_account
+                    .as_ref()
+                    .or_else(|| home.provider_account_id())
+                    == Some(account)
+            })
             .map(|(location, _)| location.clone())
             .collect();
         for location in removed {

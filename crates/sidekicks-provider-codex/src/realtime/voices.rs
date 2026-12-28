@@ -35,23 +35,20 @@ pub(super) async fn selected_name(
     account: &ProviderAccountId,
     conversation: Option<(SessionId, String)>,
 ) -> Option<NonEmptyText> {
-    let (service, connection, registration) = match conversation {
-        Some((session, thread)) => {
-            let view = driver.sessions.views.conversation(session)?;
-            if view.provider_account_id != *account || view.thread_id != thread {
-                return None;
-            }
-            (
-                view.service,
-                view.connection.upgrade()?,
-                Some(view.registration),
-            )
+    let (service, connection, registration) = if let Some((session, thread)) = conversation {
+        let view = driver.sessions.views.conversation(session)?;
+        if view.provider_account_id != *account || view.thread_id != thread {
+            return None;
         }
-        None => {
-            let service = driver.registry.live_account_service(account).await.ok()??;
-            let connection = service.connection().ok()?;
-            (service, connection, None)
-        }
+        (
+            view.service,
+            view.connection.upgrade()?,
+            Some(view.registration),
+        )
+    } else {
+        let service = driver.registry.live_account_service(account).await.ok()??;
+        let connection = service.connection().ok()?;
+        (service, connection, None)
     };
     let login = CatalogLogin::capture(&service, &connection).ok()?;
     let deadline = Instant::now() + CODEX_ACCOUNT_READ_TIMEOUT;

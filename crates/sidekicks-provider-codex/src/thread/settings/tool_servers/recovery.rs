@@ -147,7 +147,5 @@ pub(crate) fn live_route(
         daemon_only: DaemonTable::installed(servers),
         collaboration: lock(&proxy.collaboration).clone(),
     };
-    serde_json::to_value(listener)
-        .map(LiveRoutePatch::set)
-        .unwrap_or_default()
+    serde_json::to_value(listener).map_or_default(LiveRoutePatch::set)
 }

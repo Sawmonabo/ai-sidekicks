@@ -137,12 +137,12 @@ fn slot(record: &Value, pointer: &str) -> Option<Encoding> {
     let payload = &record["payload"];
     let path: Vec<_> = pointer.strip_prefix('/')?.splitn(10, '/').collect();
     match (record["type"].as_str()?, path.as_slice()) {
-        ("response_item", ["metadata", rest @ ..]) => original(rest),
         ("response_item", ["payload", rest @ ..]) => response(payload, rest),
-        ("compacted", ["payload", "replacement_history_metadata", _, rest @ ..]) => original(rest),
-        (
+        ("response_item", ["metadata", rest @ ..])
+        | (
             "compacted",
-            [
+            ["payload", "replacement_history_metadata", _, rest @ ..]
+            | [
                 "payload",
                 "guardian_history",
                 _,

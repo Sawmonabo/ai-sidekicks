@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::command::running_set::RunningCommandSets;
@@ -11,7 +12,7 @@ use sidekicks_provider::driver::agent_run::AgentPayerChanged;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::{
-    DriverResumeResult, ProviderSessionHandle, SelectedModel, UpdatePermissionLevelParams,
+    DriverResumeResult, ProviderSessionHandle, SelectedModel,
 };
 use sidekicks_provider::port::running_command_publisher::RunningCommandStart;
 use sidekicks_provider::spawned_version::to_binding_version_carriers;
@@ -125,7 +126,7 @@ impl CodexSessionIntake {
                 admission,
                 account,
                 selected,
-                params,
+                posture,
                 handle,
                 reply,
             } => {
@@ -136,7 +137,7 @@ impl CodexSessionIntake {
                     return;
                 }
                 let prepared = self
-                    .prepare_agent(&account, &selected, params, handle)
+                    .prepare_agent(&account, &selected, posture, handle)
                     .await;
                 let _unheard = reply.send(prepared);
             }
@@ -338,7 +339,7 @@ impl CodexSessionIntake {
         &mut self,
         account: &ProviderAccountId,
         selected: &SelectedModel,
-        params: UpdatePermissionLevelParams,
+        posture: ExecutionPosture,
         mut handle: Box<ProviderSessionHandle>,
     ) -> Result<CodexAgentOpening, CodexError> {
         let session_id = self.session_id;
@@ -385,7 +386,7 @@ impl CodexSessionIntake {
             waiters: &mut self.waiters,
             context_readings: &self.context_readings,
         };
-        let routed = prepare_codex_agent(&mut task, parts, call, selected, params).await?;
+        let routed = prepare_codex_agent(&mut task, parts, call, selected, posture).await?;
         self.apply(routed).await;
         call.check()?;
         let record = self.record.as_ref().ok_or_else(unavailable)?;

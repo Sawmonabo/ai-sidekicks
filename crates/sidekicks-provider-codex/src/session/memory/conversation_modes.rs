@@ -249,26 +249,25 @@ impl CodexDriver {
                 .registry
                 .session_service(session_id, &conversation.provider_account_id, home)
                 .await?;
-            let index = match homes
+            let index = if let Some(index) = homes
                 .iter()
                 .position(|group| Arc::ptr_eq(&group.home.service, &service))
             {
-                Some(index) => index,
-                None => {
-                    service
-                        .ensure_started(service.dependencies().startup_timeout)
-                        .await?;
-                    homes.push(Conversations {
-                        home: Arc::new(MemoryHome::hold(
-                            service,
-                            session_id,
-                            &conversation.provider_account_id,
-                            None,
-                        )?),
-                        threads: Vec::new(),
-                    });
-                    homes.len() - 1
-                }
+                index
+            } else {
+                service
+                    .ensure_started(service.dependencies().startup_timeout)
+                    .await?;
+                homes.push(Conversations {
+                    home: Arc::new(MemoryHome::hold(
+                        service,
+                        session_id,
+                        &conversation.provider_account_id,
+                        None,
+                    )?),
+                    threads: Vec::new(),
+                });
+                homes.len() - 1
             };
             homes[index]
                 .threads

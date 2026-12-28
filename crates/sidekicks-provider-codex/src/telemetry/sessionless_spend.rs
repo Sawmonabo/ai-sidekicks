@@ -211,7 +211,7 @@ impl CodexLaunchCharge {
         }
         self.file(known);
         self.spend
-            .charge(unknown, self.region(), self.accounts(), true);
+            .charge(unknown, self.region().as_ref(), self.accounts(), true);
     }
 
     /// Only evidence from the original launch can identify an unnamed worker.
@@ -235,7 +235,7 @@ impl CodexLaunchCharge {
     /// Memory or another worker with no billing turn contributes only to lifetime spend.
     pub(crate) fn charge_worker(&self, responses: Vec<CodexCompletedResponse>) {
         self.spend
-            .charge(responses, self.region(), self.accounts(), false);
+            .charge(responses, self.region().as_ref(), self.accounts(), false);
     }
 
     /// The queue is closed. The handover still belongs to this session.
@@ -334,7 +334,7 @@ impl CodexSessionlessSpend {
     fn charge(
         self: &Arc<Self>,
         responses: Vec<CodexCompletedResponse>,
-        processing_region: Option<CodexRegionWord>,
+        processing_region: Option<&CodexRegionWord>,
         accounts: &CodexAccountTimeline,
         can_identify_turn: bool,
     ) {
@@ -354,7 +354,7 @@ impl CodexSessionlessSpend {
                 refuse_response(&response, "a count is past the wire's range");
                 continue;
             };
-            spend.processing_region.clone_from(&processing_region);
+            spend.processing_region = processing_region.cloned();
             let request = SessionlessRequest {
                 provider: DESCRIPTOR.provider_id(),
                 billing_uses_plan: accounts.uses_plan(&provider_account_id),

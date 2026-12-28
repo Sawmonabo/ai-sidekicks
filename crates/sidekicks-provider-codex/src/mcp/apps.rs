@@ -24,6 +24,7 @@ use super::config::server_entry::{
     CODEX_TOOL_APPROVAL_MODE, DEFAULT_TOOLS_APPROVAL_MODE_MEMBER, TOOL_APPROVAL_MODE_MEMBER,
     TOOLS_MEMBER,
 };
+use super::inspection::ObservationSource;
 use super::server_name::APPS_SERVER;
 use super::session_table::{APPS_KEY, CodexLoadedServers};
 use super::status_list::list_codex_mcp_server_status_pages;
@@ -115,23 +116,22 @@ async fn read_live_apps(
         return Ok(None);
     }
     let config = read_codex_config::<Value>(&connection, None, true).await?;
-    let mut key = blake3::Hasher::new();
-    key.update(config_version(&config).as_bytes());
-    key.update(account.as_str().as_bytes());
     let result = registry
         .mcp_observations
         .apps
         .read(
             service.home(),
-            None,
-            key.finalize(),
+            ObservationSource::Apps(account, &connection),
+            config_version(&config),
             refreshed_since,
-            account_apps(
-                &connection,
-                account,
-                refreshed_since.is_some(),
-                &config.config,
-            ),
+            || {
+                account_apps(
+                    &connection,
+                    account,
+                    refreshed_since.is_some(),
+                    &config.config,
+                )
+            },
         )
         .await?;
     let registered = live().await.map_err(CodexError::Driver)?;

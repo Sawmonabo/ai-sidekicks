@@ -190,7 +190,7 @@ impl CodexDriverParts {
             let Some(first) = leads.first() else {
                 if loaded {
                     tokio::select! {
-                        _ = service.when_shut_down() => break,
+                        () = service.when_shut_down() => break,
                         _ = watch.changed() => continue,
                     }
                 }
@@ -215,8 +215,8 @@ impl CodexDriverParts {
                 });
                 let Some(read) = pending.as_ref().filter(|_| !leads.is_empty()) else {
                     tokio::select! {
-                        _ = service.when_shut_down() => break,
-                        _ = sleep_until(at + interval) => continue,
+                        () = service.when_shut_down() => break,
+                        () = sleep_until(at + interval) => continue,
                         _ = watch.changed() => continue,
                     }
                 };
@@ -229,7 +229,7 @@ impl CodexDriverParts {
                     Ok(None) => {
                         // Non-subscription and unverified logins wait for a new admission.
                         tokio::select! {
-                            _ = service.when_shut_down() => break,
+                            () = service.when_shut_down() => break,
                             _ = watch.changed() => continue,
                         }
                     }
@@ -250,7 +250,7 @@ impl CodexDriverParts {
             {
                 waiting.clear();
                 continue;
-            };
+            }
             for lead in leads {
                 if !self.views.open_turn_ids(lead.session).is_empty() {
                     waiting.insert(lead.session);

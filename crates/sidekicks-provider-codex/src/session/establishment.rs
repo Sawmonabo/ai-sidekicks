@@ -314,7 +314,9 @@ impl CodexSessionRecord {
         self.note_running_profile(fallback);
         if stale {
             self.is_config_fork_owed = true;
-            self.is_fallback_level_owed = false;
+            if let Some(level) = &mut self.fallback_level {
+                level.needs_follow = false;
+            }
         }
     }
 }

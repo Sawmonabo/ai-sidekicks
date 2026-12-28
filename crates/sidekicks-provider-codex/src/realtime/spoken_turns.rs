@@ -31,7 +31,7 @@ pub(crate) fn contains_handoff(text: &str) -> bool {
             Value::String(text) => marked(text),
             Value::Array(items) => items.iter().any(has_marker),
             Value::Object(fields) => fields.values().any(has_marker),
-            _ => false,
+            Value::Null | Value::Bool(_) | Value::Number(_) => false,
         }
     }
     marked(text)

@@ -129,6 +129,7 @@ impl CodexLaunchRollouts {
         lock(&self.parents).following = true;
     }
 
+    /// Keep the first matching rollout path for this launch and thread.
     pub(crate) fn remember_file(&self, thread: String, path: PathBuf) {
         if !is_rollout_of(&path, &thread) {
             return;
@@ -150,6 +151,7 @@ impl CodexLaunchRollouts {
         );
     }
 
+    /// Wake the drain to read a known parent now and again after the export interval.
     pub(crate) fn follow_parent(&self, thread: &str) {
         let mut reads = lock(&self.parents);
         if let Some(file) = reads.files.iter_mut().find(|file| file.thread == thread) {
@@ -260,7 +262,7 @@ impl CodexLaunchRollouts {
         }
         if !found
             && matches!(origin, AnonymousOrigin::Shared)
-            && !selected.is_some_and(|turn| turn.memory == Some(true))
+            && selected.is_none_or(|turn| turn.memory != Some(true))
         {
             return false;
         }
@@ -340,15 +342,11 @@ impl CodexRolloutFallback {
                 });
             let since = lock(&self.rollouts.times).registered_at_ms;
             loop {
-                let unknown = followed.file.thread().is_none();
-                if !unknown
-                    && !followed
-                        .file
-                        .thread()
-                        .is_some_and(|owner| owner.thread_id == thread)
-                {
+                let owner = followed.file.thread();
+                if owner.is_some_and(|owner| owner.thread_id != thread) {
                     break;
                 }
+                let unknown = owner.is_none();
                 let target = CodexRolloutTarget {
                     session_id,
                     placed: None,

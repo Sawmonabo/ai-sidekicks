@@ -291,12 +291,12 @@ pub(super) fn capture(
             if catalog.is_none() {
                 catalog = Some(prefixes(home)?);
             }
-            current = catalog
+            let parent = catalog
                 .as_ref()
                 .and_then(|map| map.get(&cut.thread_id))
                 .and_then(Option::as_ref)
-                .ok_or_else(invalid)?
-                .clone();
+                .ok_or_else(invalid)?;
+            current.clone_from(parent);
             end = Some(cut);
         }
         let (mut header, mut meta) = primary.ok_or_else(invalid)?;
@@ -810,9 +810,7 @@ fn rollout_path(id: Uuid, branch: Option<Uuid>, archived: bool) -> io::Result<Pa
         .map_err(io::Error::other)?
         .to_zoned(jiff::tz::TimeZone::UTC);
     let stamp = time.strftime("%Y-%m-%dT%H-%M-%S");
-    let suffix = branch
-        .map(|rollout| format!("_{rollout}"))
-        .unwrap_or_default();
+    let suffix = branch.map_or_default(|rollout| format!("_{rollout}"));
     let folder = if archived {
         PathBuf::from("archived_sessions")
     } else {

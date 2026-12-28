@@ -287,7 +287,10 @@ pub(crate) async fn read_codex_mcp_config(
                 McpServerBindingRef::User { .. } | McpServerBindingRef::Managed { .. } => {
                     personal.as_ref().unwrap_or(&loaded)
                 }
-                _ => &loaded,
+                McpServerBindingRef::Project { .. }
+                | McpServerBindingRef::Local { .. }
+                | McpServerBindingRef::Plugin { .. }
+                | McpServerBindingRef::Connector { .. } => &loaded,
             };
             if let Some(entry) = owner.selected_entry(binding) {
                 let effective = loaded.selected_entry(binding);

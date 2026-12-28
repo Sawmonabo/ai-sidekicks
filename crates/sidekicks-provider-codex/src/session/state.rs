@@ -142,6 +142,15 @@ pub(crate) struct CodexUnechoedSteers {
     pub(crate) next_place: usize,
 }
 
+/// A fallback stays visible even after the daemon has taken its notification.
+#[derive(Clone, Copy)]
+pub(crate) struct LevelFallback {
+    /// The permission level actually running on the conversation.
+    pub(crate) level: PermissionLevel,
+    /// The daemon still needs to follow this change after the view is published.
+    pub(super) needs_follow: bool,
+}
+
 /// Everything the driver keeps for one live Codex session. The session's task holds it and every
 /// change to it is made there, in the order the session's frames and calls arrive.
 pub(crate) struct CodexSessionRecord {
@@ -195,9 +204,7 @@ pub(crate) struct CodexSessionRecord {
     pub(crate) permission_profiles: CodexThreadPermissionProfiles,
     /// The level Codex runs the conversation at where it fell back from the profile the session's
     /// level asked for, until the daemon stores it as the session's level or the level moves.
-    pub(crate) fallback_level: Option<PermissionLevel>,
-    /// Whether `fallback_level` still waits to be handed to the daemon's follow.
-    pub(crate) is_fallback_level_owed: bool,
+    pub(crate) fallback_level: Option<LevelFallback>,
     /// Build or Plan as the person last set it, sent again after every resume and move.
     pub(crate) session_mode: SessionMode,
     /// The output-speed level the carriers last asked for.
@@ -363,7 +370,6 @@ impl CodexSessionRecord {
                 &established.thread_settings,
             ),
             fallback_level: None,
-            is_fallback_level_owed: false,
             excluded_plugin_count: established
                 .thread_settings
                 .skill_pack
@@ -379,7 +385,7 @@ impl CodexSessionRecord {
             execution_posture: established.execution_posture,
             session_mode: established.session_mode,
             output_speed_request: established.output_speed_request,
-            daybreak: Default::default(),
+            daybreak: crate::daybreak::Daybreak::default(),
             declared_output_speed: established.declared_output_speed,
             thread_paths: established.thread_paths,
             unsettled_output_speed_runs: HashMap::new(),

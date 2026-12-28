@@ -2,9 +2,11 @@
 //! remembers of them, the seat that keeps a command of one running, and, as an agent's message
 //! reaches one, whether its terminal can still be reached and the exchange itself.
 
+use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageReceipt, SessionMessageSent,
@@ -197,20 +199,19 @@ impl CodexServiceRegistry {
         let registry = Arc::clone(self);
         tasks.spawn(async move {
             let sent = async {
-                let dispatch = match dispatch {
-                    Some(original) => original,
-                    None => {
-                        tokio::select! {
-                            biased;
-                            () = reach.cancelled() => return Ok(given_up(&thread_id)),
-                            result = tokio::time::timeout(window_left, service.when_up()) => {
-                                if result.is_err() {
-                                    return Ok(given_up(&thread_id));
-                                }
+                let dispatch = if let Some(original) = dispatch {
+                    original
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = reach.cancelled() => return Ok(given_up(&thread_id)),
+                        result = tokio::time::timeout(window_left, service.when_up()) => {
+                            if result.is_err() {
+                                return Ok(given_up(&thread_id));
                             }
                         }
-                        service.terminal_dispatch()?
                     }
+                    service.terminal_dispatch()?
                 };
                 if reach.is_cancelled() {
                     return Ok(given_up(&thread_id));
@@ -237,7 +238,7 @@ impl CodexServiceRegistry {
                 Err(error) => {
                     tracing::warn!(
                         thread_id,
-                        error = &error as &(dyn std::error::Error + 'static),
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
                         "a held message to a terminal session did not go in"
                     );
                     SessionMessageReading::NotDelivered { message_id }
@@ -443,7 +444,7 @@ async fn await_turn_end_again(
                     Err(error) => {
                         tracing::debug!(
                             thread_id,
-                            error = &error as &(dyn std::error::Error + 'static),
+                            error = &RedactedError::new(&error) as &(dyn Error + 'static),
                             "a terminal session's turn end is read again"
                         );
                         if !holds_open_connection(&service) {
@@ -531,7 +532,7 @@ async fn await_turn_end_again(
                         Err(error) => {
                             tracing::debug!(
                                 thread_id,
-                                error = &error as &(dyn std::error::Error + 'static),
+                                error = &RedactedError::new(&error) as &(dyn Error + 'static),
                                 "a terminal session's turn end is tried again"
                             );
                             TurnEndRetry::OwnRead {
@@ -644,9 +645,7 @@ async fn read_on_home_service(
 ) -> Result<Option<CodexTerminalTurnEnd>, CodexError> {
     match reread_turn_end(service, thread_id, turn_id).await {
         Err(error) => match error.provider_refusal_words() {
-            Some(words) => Ok(Some(CodexTerminalTurnEnd::Failed {
-                notice: words.to_owned(),
-            })),
+            Some(words) => Ok(Some(CodexTerminalTurnEnd::provider_failure(words))),
             None => Err(error),
         },
         read => read,

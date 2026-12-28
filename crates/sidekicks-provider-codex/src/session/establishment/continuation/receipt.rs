@@ -12,7 +12,9 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::ports::ContinueGivenBackListener;
-use sidekicks_provider::driver::session_control::held_run_continue::HeldRunContinue;
+use sidekicks_provider::driver::session_control::held_run_continue::{
+    ContinueDispatch, HeldRunContinue,
+};
 use sidekicks_provider::driver::session_control::{DriverResumeResult, ProviderTurnAnswer};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
@@ -61,7 +63,7 @@ impl Continuations {
             || held
                 .dispatch
                 .as_ref()
-                .is_some_and(|dispatch| dispatch.is_queued())
+                .is_some_and(ContinueDispatch::is_queued)
             || !self.runs.iter().any(|taken| {
                 taken.run_id == held.lead_run_id && taken.turn == ProviderTurnAnswer::Gone
             })

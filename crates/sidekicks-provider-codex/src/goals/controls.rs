@@ -36,7 +36,7 @@ use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 use crate::session::slots::no_live_session_refusal;
 use crate::transport::connection::{
     CODEX_REQUEST_TIMEOUT, CodexAnswerHook, CodexAppServerConnection, CodexRequests,
-    read_codex_object, unreadable_reply,
+    read_codex_object, unreadable_reply, unreadable_reply_detail,
 };
 
 /// Codex distinguishes an omitted budget (keep) from a null edit budget (use current policy).
@@ -439,7 +439,9 @@ fn read_result(goal: Option<HeldGoal>) -> Result<DriverGoalResult, CodexError> {
         || "No goal set".to_owned(),
         |goal| format!("{} · {}", goal.status_label(), goal.objective.as_str()),
     );
-    let output = FreeFormText::new(text).map_err(|_| unreadable_reply(THREAD_GOAL_GET_METHOD))?;
+    let output = FreeFormText::new(text).map_err(|error| {
+        CodexError::transport_failure(unreadable_reply_detail(THREAD_GOAL_GET_METHOD), error)
+    })?;
     Ok(DriverGoalResult::Read { output })
 }
 
@@ -656,13 +658,14 @@ impl CodexSessionGoals {
 /// while explaining the verified recovery on the caller's refusal.
 pub(super) fn restored_error(error: CodexError, paused: Option<&'static str>) -> CodexError {
     let failure = DriverError::from(error);
-    let code = match &failure {
-        DriverError::Unanswered(error) => error.refusal.code,
-        DriverError::Refused(error) => error.code,
-        _ => RefusalCode::ProviderUnavailable,
+    let (code, unanswered) = if let DriverError::Unanswered(error) = &failure {
+        (error.refusal.code, true)
+    } else if let DriverError::Refused(error) = &failure {
+        (error.code, false)
+    } else {
+        (RefusalCode::ProviderUnavailable, false)
     };
     let recovery = paused.unwrap_or("Previous goal restored · Usage may have reset");
-    let unanswered = matches!(failure, DriverError::Unanswered(_));
     let refusal = actionable_refusal(&crate::DESCRIPTOR.provider_id(), recovery, code, failure);
     CodexError::Driver(if unanswered {
         RequestUnanswered { refusal }.into()

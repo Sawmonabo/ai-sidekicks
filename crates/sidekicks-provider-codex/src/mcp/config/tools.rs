@@ -144,20 +144,21 @@ impl McpNativeToolSettings for CodexToolSettings {
             .flatten()
         {
             if let Some(mode) = tool.get(TOOL_APPROVAL_MODE_MEMBER) {
-                set_approval(&mut members, name, mode.clone())?;
+                set_approval(&mut members, name, mode.clone()).ok_or_else(invalid_settings)?;
             }
         }
-        apply_tool_overrides(&mut members, overrides)?;
+        apply_tool_overrides(&mut members, overrides).ok_or_else(invalid_settings)?;
         Ok(McpServerEntry::from_members(members))
     }
 }
 
 /// Applies the same edits to a write or a session's effective entry. A tool outside an
 /// allowlist can be enabled explicitly. No edit creates a restrictive allowlist from scratch.
+/// A malformed list or approval table gives no usable entry.
 fn apply_tool_overrides(
     members: &mut Map<String, Value>,
     overrides: &[McpToolOverride],
-) -> Result<(), McpServerWriteRefusal> {
+) -> Option<()> {
     for setting in overrides {
         let name = setting.tool_name.as_str();
         if let Some(enabled) = setting.enabled {
@@ -171,10 +172,7 @@ fn apply_tool_overrides(
                     }
                     members.insert(key.to_owned(), json!([]));
                 }
-                let list = members
-                    .get_mut(key)
-                    .and_then(Value::as_array_mut)
-                    .ok_or_else(invalid_settings)?;
+                let list = members.get_mut(key)?.as_array_mut()?;
                 if wanted {
                     if !list.iter().any(|item| item.as_str() == Some(name)) {
                         list.push(Value::String(name.to_owned()));
@@ -188,26 +186,20 @@ fn apply_tool_overrides(
             set_approval(members, name, json!(mode))?;
         }
     }
-    Ok(())
+    Some(())
 }
 
-fn set_approval(
-    members: &mut Map<String, Value>,
-    name: &str,
-    mode: Value,
-) -> Result<(), McpServerWriteRefusal> {
+fn set_approval(members: &mut Map<String, Value>, name: &str, mode: Value) -> Option<()> {
     let tools = members
         .entry(TOOLS_MEMBER)
         .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(invalid_settings)?;
+        .as_object_mut()?;
     let settings = tools
         .entry(name)
         .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(invalid_settings)?;
+        .as_object_mut()?;
     settings.insert(TOOL_APPROVAL_MODE_MEMBER.to_owned(), mode);
-    Ok(())
+    Some(())
 }
 
 const INVALID_TOOL_SETTINGS: &str = "Codex could not read the server's tool settings.";
@@ -236,7 +228,7 @@ pub(crate) fn apply_session_overrides(
             }
         }
     }
-    apply_tool_overrides(members, overrides).map_err(|_| {
+    apply_tool_overrides(members, overrides).ok_or_else(|| {
         crate::session::errors::CodexError::Transport {
             detail: INVALID_TOOL_SETTINGS.to_owned(),
             cause: None,

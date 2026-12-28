@@ -44,11 +44,11 @@ pub(crate) struct CodexSessionServerSwitch {
 
 impl CodexDriver {
     /// A fork may report on a new registration without a corresponding runtime binding.
-    pub(crate) fn read_server_leg(&self, leg: McpLegRequest) -> Option<McpLiveLeg> {
+    pub(crate) fn read_server_leg(&self, leg: &McpLegRequest) -> Option<McpLiveLeg> {
         self.sessions
             .views
-            .server_leg(&leg)
-            .or_else(|| self.agents.find_map(|parts| parts.views.server_leg(&leg)))
+            .server_leg(leg)
+            .or_else(|| self.agents.find_map(|parts| parts.views.server_leg(leg)))
     }
 
     /// Resolve the leg again just before delivery. The record also checks its producer.

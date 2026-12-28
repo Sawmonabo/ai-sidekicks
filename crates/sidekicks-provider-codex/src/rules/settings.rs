@@ -35,7 +35,7 @@ use super::listing::{
     revoke_listed_rule,
 };
 use super::loading::CodexRuleFolder;
-use super::login::{GuestFolders, RuleLogin, guest_personal_home};
+use super::login::{GuestFolders, RuleLogin, guest_edit, guest_personal_home};
 use super::protected_paths::{list_home_rows, push_once};
 use super::{CodexProjectRuleFiles, CodexRulesError};
 use crate::DESCRIPTOR;
@@ -420,13 +420,18 @@ impl ReadFolderAction {
 pub(crate) enum ProjectEdit {
     /// Write the grant into all attached folders.
     Grant {
+        /// Guest paths of the attached projects.
         project_folders: Vec<PathBuf>,
+        /// The approval to remember in each project.
         rule: ProviderAskRule,
     },
     /// Remove only the requested rule from folders enabled by Codex.
     Revoke {
+        /// Active layers from a single Codex settings read.
         rule_folders: Vec<CodexRuleFolder>,
+        /// The project whose rule is being removed.
         project_folder: PathBuf,
+        /// The exact rule to remove.
         rule: ProviderAskRule,
     },
 }
@@ -467,7 +472,7 @@ impl ProjectEdit {
             codex_home: PathBuf::from(home.linux_path),
             edit: self,
         };
-        RuleLogin::guest_edit(login.iter(), async {
+        guest_edit(login.iter(), async {
             running_guest(service.dependencies(), guest, request)
                 .await
                 .map_err(DriverError::from)
@@ -519,7 +524,7 @@ impl ProviderRules for CodexDriver {
                 ProviderStandingRuleRevokeOutcome::AlreadyAbsent
             } else if let Some(guest) = &sources.guest {
                 let request = Request::Revoke(files, id);
-                RuleLogin::guest_edit(
+                guest_edit(
                     read.logins(),
                     RuleFileRequest::send(
                         &sources.spawner,
@@ -640,13 +645,17 @@ impl Files {
     ) -> Result<ProviderStandingRuleRevokeOutcome, RuleRefusal> {
         revoke_listed_rule(&self.sources(), &self.folders, id, checker)
             .await
-            .map_err(|error| match error {
-                CodexRulesError::RuleInUneditedFile { .. } => RuleRefusal::Uneditable,
-                CodexRulesError::RevokeRefused { reason, .. } => RuleRefusal::EditRejected(reason),
-                _ => RuleRefusal::Refused(read_provider_words(&error.to_string()).map_or_else(
+            .map_err(|error| {
+                if matches!(error, CodexRulesError::RuleInUneditedFile { .. }) {
+                    return RuleRefusal::Uneditable;
+                }
+                if let CodexRulesError::RevokeRefused { reason, .. } = error {
+                    return RuleRefusal::EditRejected(reason);
+                }
+                RuleRefusal::Refused(read_provider_words(&error.to_string()).map_or_else(
                     || "Codex could not revoke this rule.".into(),
                     |text| text.as_str().to_owned(),
-                )),
+                ))
             })
     }
 }

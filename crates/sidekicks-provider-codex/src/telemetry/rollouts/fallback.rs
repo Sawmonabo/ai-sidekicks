@@ -609,7 +609,7 @@ impl CodexRolloutFallback {
                     };
                     session
                 }
-                _ => continue,
+                CodexRolloutPlacement::Unplaced { .. } | CodexRolloutPlacement::Passed => continue,
             };
             let Some(name) = path
                 .file_name()

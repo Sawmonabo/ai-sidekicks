@@ -19,7 +19,9 @@ impl CodexDriver {
         let session = params.session_id;
         let (calls, cause) = match params.settle {
             HeldCallsSettle::Undo { calls } => (calls, ToolCallEndCause::Stopped),
-            settle => {
+            settle @ (HeldCallsSettle::Closed
+            | HeldCallsSettle::Restarted
+            | HeldCallsSettle::Stopped) => {
                 let calls = self
                     .ports
                     .held_tool_calls

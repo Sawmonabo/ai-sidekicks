@@ -22,6 +22,7 @@ use sidekicks_provider::driver::mcp_server::resources::{
     McpResourceReadSource, McpResourceSource, McpServerLaunch, McpServerReach, McpToolTimeout,
     not_a_session_server, read_listed_mcp_resource, read_mcp_resource_content,
 };
+use sidekicks_store::database::stored_column::StoredJsonFault;
 
 use super::config::plugins::{CodexPluginServer, prepare_plugin_data};
 use super::config::server_entry::{
@@ -455,17 +456,19 @@ pub(super) fn effective_reach(
     environment: &[(String, String)],
     guest: Option<&sidekicks_provider::wsl::GuestHome>,
 ) -> Result<McpServerReach, DriverError> {
-    let unavailable = || DriverError::from(not_a_session_server(binding.server_name()));
+    let unavailable = || not_a_session_server(binding.server_name());
     if needs_provider(entry) {
-        return Err(unavailable());
+        return Err(unavailable().into());
     }
+    // The parser's message can quote an argument, environment value or header.
+    let malformed = |error| unavailable().with_source(StoredJsonFault::from(error));
     let values = |key: &str| -> Result<BTreeMap<String, String>, DriverError> {
         Ok(entry
             .get(key)
             .filter(|value| !value.is_null())
             .map(BTreeMap::deserialize)
             .transpose()
-            .map_err(|_| unavailable())?
+            .map_err(malformed)?
             .unwrap_or_default())
     };
     let distribution = guest.map(|guest| guest.place.clone());
@@ -479,7 +482,7 @@ pub(super) fn effective_reach(
     let tool_timeout = McpToolTimeout::Active(match entry.get(TOOL_TIMEOUT_SEC_MEMBER) {
         None | Some(Value::Null) => Duration::from_secs(CODEX_DEFAULT_TOOL_TIMEOUT_SECONDS),
         Some(seconds) => Duration::try_from_secs_f64(seconds.as_f64().ok_or_else(unavailable)?)
-            .map_err(|_invalid| unavailable())?,
+            .map_err(|error| unavailable().with_source(error))?,
     });
     let rules = if distribution.is_some() {
         PathRules::Posix
@@ -498,7 +501,7 @@ pub(super) fn effective_reach(
             .filter(|value| !value.is_null())
             .map(Vec::deserialize)
             .transpose()
-            .map_err(|_| unavailable())?
+            .map_err(malformed)?
             .unwrap_or_default();
         let folder = entry.get(CWD_MEMBER).and_then(Value::as_str).map_or_else(
             || working_folder.to_owned(),

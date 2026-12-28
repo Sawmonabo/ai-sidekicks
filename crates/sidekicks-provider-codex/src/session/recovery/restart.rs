@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::{DriverResumeResult, ResumeSessionParams};
 use tokio::sync::oneshot;
 
@@ -133,10 +134,14 @@ impl CodexServiceRecovery {
                 start?;
                 return Err(no_live_session_refusal(session_id));
             }
-            return replied.await.map(Some).map_err(|_| {
-                start
-                    .err()
-                    .unwrap_or_else(|| no_live_session_refusal(session_id))
+            return replied.await.map(Some).map_err(|error| {
+                start.err().unwrap_or_else(|| {
+                    CodexError::Driver(
+                        session_process_unavailable(session_id)
+                            .with_source(error)
+                            .into(),
+                    )
+                })
             });
         }
         start?;

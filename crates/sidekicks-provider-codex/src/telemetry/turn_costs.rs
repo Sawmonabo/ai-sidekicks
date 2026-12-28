@@ -116,7 +116,8 @@ impl TurnCosts {
             candidates: HashMap::new(),
         };
         tasks.spawn(async move {
-            stop.run_until_cancelled(worker.run(read)).await;
+            stop.run_until_cancelled(std::pin::pin!(worker.run(read)))
+                .await;
         });
         Self(send)
     }

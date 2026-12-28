@@ -100,6 +100,7 @@ fn changed(hold: &CodexRuleFileHold) -> CodexRulesError {
     CodexRulesError::RevokeRefused {
         path: hold.file().to_path_buf(),
         reason: "The rule file changed.".to_owned(),
+        failure: None,
     }
 }
 
@@ -195,6 +196,7 @@ async fn check_edited_files(
             return Err(CodexRulesError::RevokeRefused {
                 path: file.path.clone(),
                 reason,
+                failure: None,
             });
         }
     }

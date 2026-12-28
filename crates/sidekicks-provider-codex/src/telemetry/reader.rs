@@ -42,7 +42,10 @@ impl CodexExports {
         let charge = match &launch {
             CodexLaunchLookup::Read(read, _) => Some(&read.charge),
             CodexLaunchLookup::Ended(charge) => Some(charge),
-            _ => None,
+            CodexLaunchLookup::OtherTag(_)
+            | CodexLaunchLookup::Exec(..)
+            | CodexLaunchLookup::ExecOtherTag(_)
+            | CodexLaunchLookup::Gone => None,
         };
         if let (Some(charge), Some(costs)) = (charge, self.turn_costs.get()) {
             costs.receive(resource_logs, charge.accounts());

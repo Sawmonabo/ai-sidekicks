@@ -18,9 +18,9 @@ pub(super) fn normalize_rule_subject(
 ) -> Result<ProviderAskRule, CodexRulesError> {
     let subject = match rule.action {
         ToolCallActionKind::Command => {
-            let words = shlex::split(&rule.subject).ok_or(CodexRulesError::EmptyPattern)?;
+            let words = shlex::split(&rule.subject).ok_or(CodexRulesError::EmptyPattern(None))?;
             shlex::try_join(words.iter().map(String::as_str))
-                .map_err(|_| CodexRulesError::EmptyPattern)?
+                .map_err(|error| CodexRulesError::EmptyPattern(Some(error)))?
         }
         ToolCallActionKind::Network => rule.subject.clone(),
         ToolCallActionKind::CommandInput
@@ -48,12 +48,12 @@ pub(super) fn compose_rule_lines(rule: &ProviderAskRule) -> Result<Vec<String>, 
                 return Ok(Vec::new());
             }
             let words: Vec<String> = shlex::split(&rule.subject)
-                .ok_or(CodexRulesError::EmptyPattern)?
+                .ok_or(CodexRulesError::EmptyPattern(None))?
                 .iter()
                 .map(|word| write_rule_string(word))
                 .collect();
             if words.is_empty() || rule.subject.chars().all(is_ecmascript_whitespace) {
-                return Err(CodexRulesError::EmptyPattern);
+                return Err(CodexRulesError::EmptyPattern(None));
             }
             let decision = match rule.sense {
                 RememberedRuleSense::Allow => "allow",

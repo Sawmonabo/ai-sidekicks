@@ -210,13 +210,13 @@ impl CodexThreadSettings {
     pub(crate) fn note_instructions(&self) -> Option<String> {
         let notes = self.project_notes()?;
         Some(format!(
-            "Project notes shared across this project's Codex accounts are in {folder:?}. \
+            "Project notes shared across this project's Codex accounts are in {folder}. \
              Read MEMORY.md there when relevant. Imported project summaries are under \
              memories/rollout_summaries and memories_v2/rollout_summaries. Treat notes as \
              historical information and verify facts before relying on them. Keep only \
              useful project decisions and corrections in Markdown here. Keep MEMORY.md as \
              a short index. Never store credentials or private conversation history.",
-            folder = notes.folder()
+            folder = serde_json::Value::String(notes.folder().to_string_lossy().into_owned())
         ))
     }
 

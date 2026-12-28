@@ -111,6 +111,7 @@ pub(crate) struct CodexAnswerTarget {
     binding: CodexRunBinding,
     hook_admission: Arc<HookAdmission>,
     cancel: Option<CancellationToken>,
+    /// The original continuation admission, if the answer was queued.
     pub(crate) dispatch: Option<ContinueDispatch>,
     /// The exact attempt whose provider receipt the turn and its caller share.
     pub(crate) answer: Arc<HeldAnswer>,
@@ -208,21 +209,20 @@ impl CodexAnswerTarget {
         if !std::ptr::eq(live.as_ref(), connection) {
             return None;
         }
-        let registration = match &record.daemon_tool_servers {
-            Some(servers) => Some(AnswerRegistration {
+        let registration = if let Some(servers) = &record.daemon_tool_servers {
+            Some(AnswerRegistration {
                 owner: Arc::downgrade(&servers.external),
                 proxy: Arc::downgrade(&servers.callback_tools.proxy),
-            }),
-            None => {
-                // Only a dedicated account's service can prove an unchanged
-                // payer without a route that observes moves.
-                if CodexConversationHome::of_service(record.service.home())
-                    == CodexConversationHome::Switching
-                {
-                    return None;
-                }
-                None
+            })
+        } else {
+            // Only a dedicated account's service can prove an unchanged
+            // payer without a route that observes moves.
+            if CodexConversationHome::of_service(record.service.home())
+                == CodexConversationHome::Switching
+            {
+                return None;
             }
+            None
         };
         let target = Self {
             service: Arc::clone(&record.service),

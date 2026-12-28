@@ -208,17 +208,15 @@ impl CodexDriver {
                 CodexConversationHome::checked(&params.runtime_metadata)?,
             )
             .await?;
-        match parts.recovery.restart_for_person(&service, &params).await? {
-            Some(result) => Ok(result),
-            None => {
-                // A restart that lost its original receiver cannot replace a new owner.
-                let claim = parts.slots.claim_establishing(params.session_id).await?;
-                if claim.live().is_some() {
-                    return Err(no_live_session_refusal(params.session_id).into());
-                }
-                Box::pin(self.resume_claimed(parts, claim, params)).await
-            }
+        if let Some(result) = parts.recovery.restart_for_person(&service, &params).await? {
+            return Ok(result);
         }
+        // A restart that lost its original receiver cannot replace a new owner.
+        let claim = parts.slots.claim_establishing(params.session_id).await?;
+        if claim.live().is_some() {
+            return Err(no_live_session_refusal(params.session_id).into());
+        }
+        Box::pin(self.resume_claimed(parts, claim, params)).await
     }
 
     /// Moves the live session onto a fork of its conversation after a recorded boundary. Fails
@@ -561,7 +559,7 @@ impl CodexDriver {
                 }
                 tokio::select! {
                     _ = view.changed() => return,
-                    _ = notified => {}
+                    () = notified => {}
                     () = retired.cancelled() => return,
                 }
             }

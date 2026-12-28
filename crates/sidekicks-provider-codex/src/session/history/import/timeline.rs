@@ -21,7 +21,9 @@ use crate::delivery::rows::{CodexRowRun, item_type};
 use crate::realtime::delegation;
 use crate::session::errors::{CODEX_INVALID_REQUEST_CODE, CodexError};
 use crate::session::history::{CODEX_TURNS_PAGE_LIMIT, PageCursor, read_page};
-use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors, unreadable_reply};
+use crate::transport::connection::{
+    CodexAppServerConnection, CodexPageCursors, unreadable_json_reply, unreadable_reply,
+};
 use crate::turn_evidence::recorded_codex_turn_end;
 
 #[derive(Deserialize)]
@@ -156,7 +158,7 @@ pub(super) async fn read(
         }
         for raw in page.data.into_iter().rev() {
             let Positioned { position, entry } = serde_json::from_str(raw.get())
-                .map_err(|_| unreadable_reply(THREAD_TIMELINE_LIST_METHOD))?;
+                .map_err(|error| unreadable_json_reply(THREAD_TIMELINE_LIST_METHOD, error))?;
             if newest.is_some_and(|prior| position > prior) {
                 return Err(unreadable_reply(THREAD_TIMELINE_LIST_METHOD));
             }
@@ -258,7 +260,7 @@ async fn persisted(
             Err(error) => return Err(error),
         };
         let page: Page = serde_json::from_str(reply.get())
-            .map_err(|_| unreadable_reply(THREAD_REALTIME_LIST_METHOD))?;
+            .map_err(|error| unreadable_json_reply(THREAD_REALTIME_LIST_METHOD, error))?;
         if snapshot_end.is_none() && page.coverage == "unsupported" {
             return Ok(history);
         }
@@ -401,7 +403,11 @@ impl Voice {
                         voice_transcript: Transcript { role, text },
                     },
             } => Some((role, text)),
-            _ => None,
+            Content::RealtimeSessionStarted
+            | Content::RealtimeSessionClosed
+            | Content::TurnInputAccepted { .. }
+            | Content::SessionInputSaved { .. }
+            | Content::Other => None,
         }
     }
 

@@ -21,8 +21,11 @@ use crate::service::supervisor::start::compose_codex_native_launch;
 
 /// A missing, unsupported or unavailable command gives no verdict.
 pub(crate) enum Verdict {
+    /// Codex loaded the supplied rule text.
     Accepted,
+    /// Codex rejected the file and supplied a reason.
     Refused(String),
+    /// The command could not provide a usable verdict.
     Unavailable,
 }
 
@@ -32,14 +35,20 @@ pub(crate) enum Verdict {
 pub(crate) enum RuleChecker {
     /// The daemon's native installation search.
     Native {
+        /// Launches the local rule check.
         spawner: Spawner,
+        /// Resolves the selected Codex installation.
         search: Arc<ProviderCommandSearch>,
+        /// Supplies the local installation environment.
         login: LoginEnvironment,
+        /// Data folder for the launch and temporary rule file.
         data: PathBuf,
     },
     /// A request already executing in the selected distribution.
     Guest {
+        /// Launches the check inside the distribution.
         spawner: Spawner,
+        /// The distribution's Codex command override, if configured.
         command: Option<String>,
     },
     /// Deterministic response in the existing filesystem fixtures.

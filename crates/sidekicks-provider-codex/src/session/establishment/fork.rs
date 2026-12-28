@@ -16,7 +16,7 @@ use crate::app_server_protocol::{
     ThreadSetNameParams,
 };
 use crate::config_read::{
-    FeatureRequirements, read_codex_config, read_codex_requirements, unreadable_config_reply,
+    FeatureRequirements, malformed_config_reply, read_codex_config, read_codex_requirements,
 };
 use crate::lifecycle::naming::quiet_thread_config_from_read;
 use crate::service::home::CodexConversationHome;
@@ -81,7 +81,7 @@ impl CodexSessionEstablishment {
         if params.auto_memory != Some(false) {
             let memory: CodexMemorySwitchConfig =
                 serde_json::from_value(Value::Object(read.config))
-                    .map_err(|_| unreadable_config_reply())?;
+                    .map_err(malformed_config_reply)?;
             let requirements = read_codex_requirements::<FeatureRequirements>(&connection)
                 .await?
                 .unwrap_or_default();

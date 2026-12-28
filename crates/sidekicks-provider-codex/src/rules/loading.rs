@@ -290,7 +290,10 @@ pub(crate) fn list_rule_files(folder: &Path, limit: usize) -> std::io::Result<Ve
 
 fn read_rule_file(dir: &Directory, path: &Path) -> io::Result<Option<String>> {
     FileSnapshot::read_isolated(&dir.parent, path, CONTENT_LIMIT)?
-        .map(|file| String::from_utf8(file.bytes).map_err(|_| io::ErrorKind::InvalidData.into()))
+        .map(|file| {
+            String::from_utf8(file.bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.utf8_error()))
+        })
         .transpose()
 }
 

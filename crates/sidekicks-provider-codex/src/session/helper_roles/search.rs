@@ -7,6 +7,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::session_control::SubagentPolicy;
 use sidekicks_provider::port::agent_tree_lookup::AgentTreeLookup;
 use sidekicks_std::mutex_lock::lock;
 
@@ -38,9 +39,11 @@ use crate::transport::connection::{
 const STANDALONE: &str = "standalone_web_search";
 const REFUSAL: &str = "This Sidekick’s tool list excludes web search. Codex can’t enforce that limit for this Sidekick alone. Choose another Sidekick or turn off web search in Codex.";
 
+const SEARCH_UNAVAILABLE: &str = "Codex couldn’t confirm this Sidekick’s search settings.";
+
 fn unavailable() -> CodexError {
     CodexError::Transport {
-        detail: "Codex couldn’t confirm this Sidekick’s search settings.".to_owned(),
+        detail: SEARCH_UNAVAILABLE.to_owned(),
         cause: None,
     }
 }
@@ -160,7 +163,7 @@ impl SearchGuard {
                     .ok_or_else(unavailable)?
                     .helper_by_subagent_id(session, DESCRIPTOR.provider_id(), id.clone())
                     .await
-                    .map_err(|_| unavailable())?;
+                    .map_err(|error| CodexError::transport_failure(SEARCH_UNAVAILABLE, error))?;
                 saved.as_ref().and_then(|node| node.role.as_deref())
             }
             RecordedRole::Lookup(..) => None,
@@ -202,7 +205,7 @@ impl SearchGuard {
         let roles: HashSet<String> = settings
             .effective_helper_policy()
             .into_iter()
-            .flat_map(|policy| policy.definitions())
+            .flat_map(SubagentPolicy::definitions)
             .filter(|role| {
                 CodexToolAccess::for_helper(role)
                     .is_some_and(|access| access.denies(CODEX_WEB_SEARCH_TOOL))
@@ -261,9 +264,11 @@ impl CodexProxy {
     }
 }
 
-/// The names Codex serializes for PreToolUse, after namespace flattening.
+/// The names Codex serializes for `PreToolUse`, after namespace flattening.
 pub(crate) enum SearchCall {
+    /// Start a helper under a selected or implicit role.
     Spawn,
+    /// Message or resume an existing helper.
     Message,
 }
 
@@ -333,7 +338,7 @@ impl SearchCheck {
             }
             let id = helper_target(&service, lookup, input, name.to_owned())
                 .await
-                .map_err(|_| unavailable())?
+                .map_err(|error| CodexError::transport_failure(SEARCH_UNAVAILABLE, error))?
                 .ok_or_else(unavailable)?;
             let helper = read_helper(&connection, &id).await?;
             if !self

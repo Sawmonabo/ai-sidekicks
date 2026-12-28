@@ -260,8 +260,8 @@ pub(super) async fn start_codex_sign_in(
     // bound, measured from the original start, never from a later cancel.
     let expires = Instant::now()
         + match arm {
-            ProviderSignInArm::Browser => Duration::from_secs(10 * 60),
-            ProviderSignInArm::DeviceCode => Duration::from_secs(15 * 60),
+            ProviderSignInArm::Browser => Duration::from_mins(10),
+            ProviderSignInArm::DeviceCode => Duration::from_mins(15),
         };
     let (login_id, shown) = match started {
         Ok(Opening::Identified { id, shown }) => (id, shown),
@@ -705,7 +705,10 @@ impl From<CodexAccountSignInError> for DriverError {
                 error,
             )
             .into(),
-            _ => Self::Internal(Box::new(error)),
+            CodexAccountSignInError::UnverifiedLogin
+            | CodexAccountSignInError::TakesNoCode
+            | CodexAccountSignInError::StatusUnreadable
+            | CodexAccountSignInError::NoFinishedSignIn => Self::Internal(Box::new(error)),
         }
     }
 }

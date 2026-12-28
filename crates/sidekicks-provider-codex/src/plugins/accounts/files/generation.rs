@@ -83,7 +83,7 @@ pub(crate) static DISK: LazyLock<KeyedReadWriteLock<PathBuf>> =
 pub(crate) async fn disk_access<T>(access: impl Future<Output = T>) -> io::Result<T> {
     timeout(sidekicks_std::file::bounded_read::FILE_READ_CEILING, access)
         .await
-        .map_err(|_| io::ErrorKind::TimedOut.into())
+        .map_err(|elapsed| io::Error::new(io::ErrorKind::TimedOut, elapsed))
 }
 
 static HOMES: LazyLock<KeyHandles<PathBuf, RwLock<Published>>> = LazyLock::new(KeyHandles::new);
@@ -120,7 +120,7 @@ impl FileGeneration {
     ) -> Result<RwLockWriteGuard<'_, Published>, CodexError> {
         let mut write = timeout(CODEX_REQUEST_TIMEOUT, self.home.lock_ref().write())
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|elapsed| CodexError::transport_failure(NOT_READY, elapsed))?;
         let active = write.live.upgrade();
         if active
             .as_ref()
@@ -143,7 +143,7 @@ impl FileGeneration {
     ) -> Result<(Arc<HookSelection>, CancellationToken), CodexError> {
         let read = timeout(CODEX_REQUEST_TIMEOUT, self.home.lock_ref().read())
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|elapsed| CodexError::transport_failure(NOT_READY, elapsed))?;
         if !read.ready || self.lease.get().is_none() {
             return Err(unavailable());
         }
@@ -159,7 +159,7 @@ impl FileGeneration {
         let files = launch.upgrade().ok_or_else(unavailable)?;
         let read = timeout_at(deadline, files.home.key_lock().read_owned())
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|elapsed| CodexError::transport_failure(NOT_READY, elapsed))?;
         if !read.ready || files.lease.get().is_none() {
             return Err(unavailable());
         }
@@ -171,9 +171,11 @@ impl FileGeneration {
     }
 }
 
+const NOT_READY: &str = "Codex's personal instructions, rules and hooks aren't ready.";
+
 fn unavailable() -> CodexError {
     CodexError::Transport {
-        detail: "Codex's personal instructions, rules and hooks aren't ready.".to_owned(),
+        detail: NOT_READY.to_owned(),
         cause: None,
     }
 }

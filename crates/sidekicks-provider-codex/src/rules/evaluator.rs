@@ -45,7 +45,14 @@ pub(super) async fn rule_calls(text: &str) -> Result<Option<Vec<RuleCall>>, Code
                     }
                 }
                 // Do not treat a function definition as an invocation.
-                _ => {}
+                Stmt::Break
+                | Stmt::Continue
+                | Stmt::Pass
+                | Stmt::Return(_)
+                | Stmt::Assign(_)
+                | Stmt::AssignModify(..)
+                | Stmt::Def(_)
+                | Stmt::Load(_) => {}
             }
         }
         Some(calls)
@@ -91,17 +98,17 @@ fn argument<'a>(args: &'a [AstArgument], name: &str, position: usize) -> Option<
     args.iter()
         .enumerate()
         .find_map(|(index, arg)| match &arg.node {
-            Argument::Named(key, value) if key.node == name => Some(value),
-            Argument::Positional(value) if index == position => Some(value),
-            _ => None,
+            Argument::Named(key, value) => (key.node == name).then_some(value),
+            Argument::Positional(value) => (index == position).then_some(value),
+            Argument::Args(_) | Argument::KwArgs(_) => None,
         })
 }
 
 fn literal(expr: &AstExpr) -> Option<&str> {
-    match &expr.node {
-        Expr::Literal(AstLiteral::String(text)) => Some(&text.node),
-        _ => None,
-    }
+    let Expr::Literal(AstLiteral::String(text)) = &expr.node else {
+        return None;
+    };
+    Some(&text.node)
 }
 
 fn literal_grant(

@@ -23,6 +23,7 @@ use sidekicks_provider::driver::import::{
 };
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_provider::wsl::GuestHome;
+use sidekicks_store::database::stored_column::StoredJsonFault;
 use sidekicks_workspace::wsl::{distribution_place, placed_path};
 
 use super::record::{RecordedItems, is_helper_move_note, recorded_codex_item, recorded_prompt};
@@ -201,7 +202,14 @@ async fn list_personal_threads(
                     Ok(thread) => thread,
                     Err(error) => {
                         let file: ConversationFile =
-                            serde_json::from_str(raw.get()).map_err(|_| internal(error))?;
+                            serde_json::from_str(raw.get()).map_err(|failure| {
+                                let cause = StoredJsonFault::from(failure);
+                                tracing::debug!(
+                                    error = &cause as &(dyn std::error::Error + 'static),
+                                    "the Codex conversation file path could not be read"
+                                );
+                                internal(StoredJsonFault::from(error))
+                            })?;
                         listing.unreadable.push(host_path(file.path));
                         continue;
                     }

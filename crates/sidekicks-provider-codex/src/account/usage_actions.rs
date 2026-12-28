@@ -1,4 +1,4 @@
-//! Earned resets and workspace requests belong to one ChatGPT sign-in. A default-account change
+//! Earned resets and workspace requests belong to one `ChatGPT` sign-in. A default-account change
 //! cannot replace the selected home, including on retry.
 
 use std::sync::Arc;
@@ -12,6 +12,7 @@ use sidekicks_contracts::provider::account::methods::{
     ProviderWorkspaceEmailKind, ProviderWorkspaceEmailOutcome,
 };
 use sidekicks_contracts::provider::account::record::ProviderAuthMode;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::usage_actions::ProviderUsageActionLegs;
@@ -32,6 +33,7 @@ use crate::auth_status::{
 use crate::service::command::catalog::CatalogLogin;
 use crate::service::home::{CodexHomeKind, CodexServiceHome};
 use crate::service::registry::account_home_read::HeldServiceOnHome;
+use crate::session::errors::CodexError;
 use crate::transport::connection::{
     CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, CodexRequests, read_codex_object,
 };
@@ -118,7 +120,7 @@ impl ProviderUsageActionLegs for CodexAccountLegs {
                                 &SendAddCreditsNudgeEmailParams { credit_type },
                             )
                             .await
-                            .map_err(|_| unavailable())?;
+                            .map_err(|error| request_failed(&error))?;
                         let email =
                             read_codex_object::<Email>(reply.get()).ok_or_else(unavailable)?;
                         Ok(match email.status {
@@ -310,7 +312,7 @@ impl UsageHome {
                         },
                     )
                     .await
-                    .map_err(|_| unavailable())?;
+                    .map_err(|error| request_failed(&error))?;
                 Ok(read_codex_object::<Redemption>(reply.get())
                     .ok_or_else(unavailable)?
                     .outcome)
@@ -329,6 +331,17 @@ async fn workspace(folders: &ProviderAccountFolders) -> Result<String, DriverErr
         .ok_or_else(unavailable)
 }
 
+const UNCONFIRMED: &str = "Codex could not confirm the selected usage action.";
+
 fn unavailable() -> DriverError {
-    DriverError::Internal("Codex could not confirm the selected usage action.".into())
+    DriverError::Internal(UNCONFIRMED.into())
+}
+
+// A provider refusal can contain account details. Keep the sanitized cause
+// behind the same public failure as an unconfirmed receipt.
+fn request_failed(error: &CodexError) -> DriverError {
+    DriverError::Internal(Box::new(CodexError::transport_failure(
+        UNCONFIRMED,
+        RedactedError::new(error),
+    )))
 }

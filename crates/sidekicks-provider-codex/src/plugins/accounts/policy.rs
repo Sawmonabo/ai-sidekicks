@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sidekicks_provider::driver::plugin::transferable_plugin_source;
 
-use super::{CodexError, invalid_plugin_input};
+use super::{CodexError, invalid_plugin_input, invalid_plugin_json};
 
 #[serde_with::skip_serializing_none]
 #[derive(Deserialize, Serialize)]
@@ -98,8 +98,7 @@ struct Hook {
 /// Refuse an unsafe selection as a unit. Treating missing markets as removals
 /// would also drop the corresponding plugin choices and approvals.
 pub(super) fn select(settings: Value) -> Result<Value, CodexError> {
-    let mut selected: Selection =
-        serde_json::from_value(settings).map_err(|_| invalid_plugin_input())?;
+    let mut selected: Selection = serde_json::from_value(settings).map_err(invalid_plugin_json)?;
     // Codex disables exactly the server with a retired EMA overlay. Dropping
     // the credentials without the disable would give it a different login.
     if let Some(plugins) = &mut selected.plugins {
@@ -121,7 +120,7 @@ pub(super) fn select(settings: Value) -> Result<Value, CodexError> {
     {
         return Err(invalid_plugin_input());
     }
-    serde_json::to_value(selected).map_err(|_| invalid_plugin_input())
+    serde_json::to_value(selected).map_err(invalid_plugin_json)
 }
 
 /// Top-level app policy overrides plugin defaults, even with plugins disabled.

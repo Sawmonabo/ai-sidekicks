@@ -220,7 +220,7 @@ impl CodexExportDrain {
             if launch.strong_count() == 0 {
                 charge.charge(vec![response]);
                 continue;
-            };
+            }
             // A copy's thread is filed where the copy's spend is.
             let copy = charge.copies().copy_of(&response.conversation_id);
             let response = Box::new(response);

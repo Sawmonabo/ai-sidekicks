@@ -126,39 +126,6 @@ impl RuleLogin {
         credential.verify(&service)
     }
 
-    // Credentials never cross the WSL channel. Retain the active payers and
-    // withdraw the request on the host even while it waits for a stream.
-    pub(super) async fn guest_edit<'a, T>(
-        logins: impl IntoIterator<Item = &'a Self>,
-        send: impl Future<Output = Result<T, DriverError>>,
-    ) -> Result<T, DriverError> {
-        let mut leases = Vec::new();
-        let mut guards = Vec::new();
-        for login in logins {
-            let Some(credential) = &login.credential else {
-                continue;
-            };
-            if let Some((live, token)) = &login.admission {
-                let service = live.upgrade().ok_or_else(changed_command_home)?;
-                leases.push(service.lease_turn());
-                guards.push(token);
-                guards.extend(credential.guards(true));
-            } else {
-                guards.extend(credential.credential_guards());
-            }
-            login.check_account()?;
-        }
-        if guards.is_empty() {
-            return send.await;
-        }
-        let withdrawn = guards.iter().map(|token| Box::pin(token.cancelled()));
-        tokio::select! {
-            biased;
-            _ = futures::future::select_all(withdrawn) => Err(changed_command_home().into()),
-            result = send => result,
-        }
-    }
-
     pub(super) fn for_listing(&mut self, service: &CodexService, selected: &PersonalFolder) {
         self.root = selected
             .original()
@@ -199,7 +166,9 @@ impl RuleLogin {
         match &self.root {
             Root::Launch if UpdateSource::profile_location(&self.selected)? == folder => Ok(()),
             Root::Present(root, _) if root == folder => self.verify_root(),
-            _ => Err(io::ErrorKind::PermissionDenied.into()),
+            Root::Launch | Root::Missing | Root::Present(..) => {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
         }
     }
 
@@ -232,6 +201,39 @@ impl RuleLogin {
             path: self.selected.clone(),
             failure,
         })
+    }
+}
+
+// Credentials never cross the WSL channel. Retain the active payers and
+// withdraw the request on the host even while it waits for a stream.
+pub(super) async fn guest_edit<'a, T>(
+    logins: impl IntoIterator<Item = &'a RuleLogin>,
+    send: impl Future<Output = Result<T, DriverError>>,
+) -> Result<T, DriverError> {
+    let mut leases = Vec::new();
+    let mut guards = Vec::new();
+    for login in logins {
+        let Some(credential) = &login.credential else {
+            continue;
+        };
+        if let Some((live, token)) = &login.admission {
+            let service = live.upgrade().ok_or_else(changed_command_home)?;
+            leases.push(service.lease_turn());
+            guards.push(token);
+            guards.extend(credential.guards(true));
+        } else {
+            guards.extend(credential.credential_guards());
+        }
+        login.check_account()?;
+    }
+    if guards.is_empty() {
+        return send.await;
+    }
+    let withdrawn = guards.iter().map(|token| Box::pin(token.cancelled()));
+    tokio::select! {
+        biased;
+        _ = futures::future::select_all(withdrawn) => Err(changed_command_home().into()),
+        result = send => result,
     }
 }
 

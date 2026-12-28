@@ -340,10 +340,10 @@ async fn program_access(
         // Require both the launch flag and the thread's effective feature under policy.
         if is_key
             && (!read.config.key_programs_enabled()
-                || !read
+                || read
                     .origins
                     .get(&format!("features.{KEY_FEATURE}"))
-                    .is_some_and(|origin| origin.name.kind == "sessionFlags")
+                    .is_none_or(|origin| origin.name.kind != "sessionFlags")
                 || read_feature_switch(connection, thread.map(str::to_owned), KEY_FEATURE).await?
                     != Some(true))
         {

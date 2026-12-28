@@ -30,7 +30,7 @@ pub(crate) mod search;
 /// V1 applies this role for an unnamed non-fork, but omits it from thread metadata.
 pub(crate) const DEFAULT_ROLE: &str = "default";
 
-/// The V1 decoder defaults a missing fork flag to false and trims agent_type.
+/// The V1 decoder defaults a missing fork flag to false and trims `agent_type`.
 /// A malformed value never proves an implicit role.
 pub(crate) fn implicit_v1_default(
     input: &crate::hooks::server::CodexHookInput,

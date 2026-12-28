@@ -643,7 +643,7 @@ impl CodexSessionGoals {
             }
             let routes = Arc::clone(&self.run_routes);
             let end = move |_answer: Option<&serde_json::value::RawValue>| {
-                routes.end_goal_replace(session_id)
+                routes.end_goal_replace(session_id);
             };
             if let Some(goal) = previous {
                 let (params, pause_reason) =
@@ -709,21 +709,22 @@ impl CodexSessionGoals {
     {
         self.config_forks.join(session_id).await;
         let inbound = self.slots.require_live(session_id)?;
-        self.run_start
-            .send_apart_from_turn_starts(session_id, async {
-                wait_for_codex_turns(
-                    &inbound,
-                    CodexTurnWait::StoppedTurns,
-                    Some(&CodexTurnEndDeadline::for_request()),
-                )
-                .await?;
-                let reading = call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
-                    thread_id: None,
-                    reply,
-                })
-                .await?;
-                request(inbound.clone(), reading).await
+        let send = async {
+            wait_for_codex_turns(
+                &inbound,
+                CodexTurnWait::StoppedTurns,
+                Some(&CodexTurnEndDeadline::for_request()),
+            )
+            .await?;
+            let reading = call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
+                thread_id: None,
+                reply,
             })
+            .await?;
+            request(inbound.clone(), reading).await
+        };
+        self.run_start
+            .send_apart_from_turn_starts(session_id, std::pin::pin!(send))
             .await
     }
 }

@@ -2,7 +2,6 @@
 //! The platform waits for the advertised address of a newly started service. The process serving
 //! it is held for the daemon's caller check while the socket lives.
 
-use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -122,7 +121,10 @@ impl CodexServiceSocketSender {
     /// with `CodexError::Transport` when the close could not be sent.
     pub(crate) async fn close(mut self) -> Result<(), CodexError> {
         self.sink.close().await.map_err(|error| {
-            transport_failure("the Codex service's WebSocket could not be closed", error)
+            CodexError::transport_failure(
+                "the Codex service's WebSocket could not be closed",
+                error,
+            )
         })
     }
 }
@@ -164,14 +166,14 @@ pub(crate) async fn dial_service(
                 } else {
                     "the Codex service's socket could not be reached"
                 };
-                transport_failure(what, error)
+                CodexError::transport_failure(what, error)
             })?;
             let (stream, hold) = dependencies
                 .provider_services
                 .hold_serving(crate::DESCRIPTOR.provider_id(), connection, target)
                 .await
                 .map_err(|error| {
-                    transport_failure(
+                    CodexError::transport_failure(
                         "the process serving the Codex service's socket could not be held",
                         error,
                     )
@@ -193,7 +195,9 @@ pub(crate) async fn dial_service(
             })?,
         )
         .await
-        .map_err(|error| transport_failure("the Codex service could not be reached", error))?;
+        .map_err(|error| {
+            CodexError::transport_failure("the Codex service could not be reached", error)
+        })?;
         Ok::<_, CodexError>((Box::new(stream) as Box<dyn ServiceStream>, id, None))
     };
     let canceled = || CodexError::Transport {
@@ -206,7 +210,7 @@ pub(crate) async fn dial_service(
             tokio::time::timeout_at(deadline, connect)
                 .await
                 .map_err(|error| {
-                    transport_failure("the Codex service could not be reached", error)
+                    CodexError::transport_failure("the Codex service could not be reached", error)
                 })??;
         // The original connection can retire in the same poll that verifies
         // the peer. Check again before writing and before handing it back.
@@ -216,7 +220,10 @@ pub(crate) async fn dial_service(
         let socket = tokio::time::timeout_at(deadline, upgrade(stream, id, hold))
             .await
             .map_err(|error| {
-                transport_failure("the Codex service did not answer", UpgradeTimeout(error))
+                CodexError::transport_failure(
+                    "the Codex service did not answer",
+                    UpgradeTimeout(error),
+                )
             })??;
         if cancel.is_cancelled() {
             return Err(canceled());
@@ -267,7 +274,10 @@ where
         tokio_tungstenite::client_async_with_config(CODEX_SOCKET_ADDRESS, stream, Some(config))
             .await
             .map_err(|error| {
-                transport_failure("the Codex service refused the WebSocket upgrade", error)
+                CodexError::transport_failure(
+                    "the Codex service refused the WebSocket upgrade",
+                    error,
+                )
             })?;
     let sent_message_byte_limit = response
         .headers()
@@ -301,7 +311,7 @@ where
     sink.feed(Message::Text(text.into()))
         .await
         .map_err(|error| {
-            transport_failure(
+            CodexError::transport_failure(
                 "the Codex service's WebSocket did not take a message",
                 error,
             )
@@ -332,7 +342,7 @@ where
             });
         };
         let message = frame.map_err(|error| {
-            transport_failure("the Codex service's WebSocket could not be read", error)
+            CodexError::transport_failure("the Codex service's WebSocket could not be read", error)
         })?;
         match message {
             Message::Text(text) => return Ok(CodexSocketEvent::Message(Bytes::from(text))),
@@ -347,14 +357,6 @@ where
             }
             Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
         }
-    }
-}
-
-// A failure of the socket as the transport error the connection raises, keeping its cause.
-fn transport_failure(what: &str, error: impl Into<Box<dyn Error + Send + Sync>>) -> CodexError {
-    CodexError::Transport {
-        detail: what.to_owned(),
-        cause: Some(error.into()),
     }
 }
 

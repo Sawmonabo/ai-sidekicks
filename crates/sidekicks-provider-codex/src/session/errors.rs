@@ -283,6 +283,17 @@ pub(crate) fn answer_delivery_failure(
 }
 
 impl CodexError {
+    /// Keep the transport failure behind its public description.
+    pub(crate) fn transport_failure(
+        detail: impl Into<String>,
+        error: impl Into<Box<dyn Error + Send + Sync>>,
+    ) -> Self {
+        Self::Transport {
+            detail: detail.into(),
+            cause: Some(error.into()),
+        }
+    }
+
     /// A daemon turn's admission or binding that failed: its refusal as the refusal a client
     /// reads, and any other failure the binding port's.
     pub(crate) fn from_daemon_turn_binding(error: DaemonTurnBindingError) -> Self {

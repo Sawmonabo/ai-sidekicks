@@ -22,7 +22,7 @@ use sidekicks_provider::driver::error_causes::ProviderFailureWords;
 
 use super::CodexAccountLegs;
 use crate::service::command::{
-    CodexCommandError, CommandHome, changed_command_home, run_codex_command,
+    CodexCommandError, CommandHome, command_home_failure, run_codex_command,
 };
 use crate::service::home::resolve_codex_account_folders;
 use crate::service::registry::home_exec_switches;
@@ -205,7 +205,7 @@ impl CodexAccountLegs {
         let _hold = homes
             .hold_after_sign_in(account)
             .await
-            .map_err(|_| changed_command_home())?;
+            .map_err(command_home_failure)?;
         let (folders, kind) =
             resolve_codex_account_folders(&self.dependencies.provider_accounts, account).await?;
         let mut home = CommandHome::selected(folders, kind, admission);

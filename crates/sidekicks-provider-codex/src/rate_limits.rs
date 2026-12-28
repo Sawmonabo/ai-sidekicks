@@ -587,13 +587,16 @@ impl CodexRateLimitFiling {
                 return Err(superseded());
             }
             let login = Arc::downgrade(&credential);
-            receipt
+            if receipt
                 .set(WholeRead {
                     credential,
                     sent: ticket,
                     orders,
                 })
-                .map_err(|_| superseded())?;
+                .is_err()
+            {
+                return Err(superseded());
+            }
             filed.for_login(account.clone(), login);
         }
         Ok(read)

@@ -353,7 +353,7 @@ impl CodexConversationRelease {
                 {
                     Ok(_payer) => close_codex_running_commands(&connection, thread_id).await,
                     Err(error) => {
-                        CodexTeardownStep::BackgroundTerminalTerminate.report_failed(error)
+                        CodexTeardownStep::BackgroundTerminalTerminate.report_failed(error);
                     }
                 }
             }

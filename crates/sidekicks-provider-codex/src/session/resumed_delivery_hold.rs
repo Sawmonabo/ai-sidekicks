@@ -191,13 +191,12 @@ impl CodexResumedDeliveryHold {
             .ok_or(CodexResumedDeliveryHoldFailure::BindingChanged)?;
         // While handling this call the actor cannot service its ordinary timer.
         let target = self.halt_turn(record, routes, halt, &connection);
-        match tokio::time::timeout_at(deadline, target).await {
-            Ok(result) => Ok((connection, result?)),
-            Err(_) => {
-                let failure = CodexResumedDeliveryHoldFailure::DeadlineExpired;
-                self.fail(failure);
-                Err(failure.into())
-            }
+        if let Ok(result) = tokio::time::timeout_at(deadline, target).await {
+            Ok((connection, result?))
+        } else {
+            let failure = CodexResumedDeliveryHoldFailure::DeadlineExpired;
+            self.fail(failure);
+            Err(failure.into())
         }
     }
 

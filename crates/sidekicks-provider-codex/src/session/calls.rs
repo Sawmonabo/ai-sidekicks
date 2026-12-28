@@ -67,6 +67,16 @@ pub(crate) struct CodexSessionCallDependencies {
     pub(crate) runs: CodexRunCallDependencies,
 }
 
+/// The exact thread requested by an approval, which can be a resting helper.
+pub(super) struct RequestedThread {
+    /// The most recent turn observed before checking the approval.
+    pub(super) last_turn_id: Option<String>,
+    /// The helper has a live run or a turn waiting to be attributed.
+    pub(super) helper_turn_in_flight: bool,
+    /// Whether the requested conversation is loaded on this service.
+    pub(super) loaded: bool,
+}
+
 /// What a goal's turn, a rewind, `Allow once`, a helper's reopen and a message's delivery read of
 /// a session: the service and connection its conversation is on, the conversation, the state of
 /// its turns, and the posture and account a turn the daemon starts on it runs at.
@@ -81,8 +91,8 @@ pub(crate) struct CodexSessionReading {
     pub(crate) connection: Result<Arc<CodexAppServerConnection>, CodexError>,
     /// The session's conversation.
     pub(crate) thread_id: String,
-    /// Last observed turn on the requested thread. An approval must not follow a newer turn.
-    pub(crate) last_turn_id: Option<String>,
+    /// Thread-specific state observed on the same queue as the session.
+    pub(super) requested: RequestedThread,
     /// Which settled turn and selection an outstanding catalog read still applies to.
     pub(crate) settled_selection: Option<SettledTurnSelection>,
     /// A goal cannot start on this conversation until its pending settings are repaired.
@@ -91,13 +101,8 @@ pub(crate) struct CodexSessionReading {
     pub(crate) is_turn_in_flight: bool,
     /// A service move must also wait for background work on this record.
     pub(crate) is_move_held: bool,
-    /// The named helper has an active run or a turn waiting to be attributed to one.
-    pub(crate) is_helper_turn_in_flight: bool,
     /// The runs whose turns are live, one entry per live turn.
     pub(crate) live_turn_runs: Vec<RunId>,
-    /// Whether the service holds the conversation the reading was asked about loaded: the
-    /// session's own or one of its helpers'.
-    pub(crate) is_thread_loaded: bool,
     /// The session's level and roots as they stand now.
     pub(crate) execution_posture: ExecutionPosture,
     /// The account the session's process was admitted against.
@@ -671,36 +676,38 @@ fn read_codex_session(task: &CodexSessionTask<'_>, thread_id: Option<&str>) -> C
         service: Arc::clone(&record.service),
         connection: record.service.connection(),
         thread_id: record.thread_id.clone(),
-        last_turn_id: match thread_id {
-            Some(thread) if thread != record.thread_id => record
-                .delivery
-                .resting_helper_by_thread_id
-                .get(thread)
-                .and_then(|helper| helper.hook_turn_id.clone()),
-            _ => record.settled_turn_ids.back().cloned(),
+        requested: RequestedThread {
+            last_turn_id: match thread_id {
+                Some(thread) if thread != record.thread_id => record
+                    .delivery
+                    .resting_helper_by_thread_id
+                    .get(thread)
+                    .and_then(|helper| helper.hook_turn_id.clone()),
+                _ => record.settled_turn_ids.back().cloned(),
+            },
+            helper_turn_in_flight: thread_id.is_some_and(|thread| {
+                record.delivery.child_run_by_thread_id.contains_key(thread)
+                    || record.delivery.waiting_helper_thread_ids.contains(thread)
+            }),
+            // A resting helper may have been unloaded since its run ended, so it is resumed first.
+            loaded: thread_id.is_none_or(|thread_id| {
+                thread_id == record.thread_id
+                    || (task.routing.is_helper_thread(thread_id)
+                        && !record
+                            .delivery
+                            .resting_helper_by_thread_id
+                            .contains_key(thread_id))
+            }),
         },
         settled_selection: record.settled_selection(),
         needs_repair: record.needs_turn_repair(),
         is_turn_in_flight: record.is_turn_in_flight(None),
         is_move_held: record.is_move_held(),
-        is_helper_turn_in_flight: thread_id.is_some_and(|thread| {
-            record.delivery.child_run_by_thread_id.contains_key(thread)
-                || record.delivery.waiting_helper_thread_ids.contains(thread)
-        }),
         live_turn_runs: record
             .active_turns
             .iter()
             .map(|(_, run_id)| *run_id)
             .collect(),
-        // A resting helper may have been unloaded since its run ended, so it is resumed first.
-        is_thread_loaded: thread_id.is_none_or(|thread_id| {
-            thread_id == record.thread_id
-                || (task.routing.is_helper_thread(thread_id)
-                    && !record
-                        .delivery
-                        .resting_helper_by_thread_id
-                        .contains_key(thread_id))
-        }),
         execution_posture: record.running_posture(),
         provider_account_id: record.provider_account_id.clone(),
     }

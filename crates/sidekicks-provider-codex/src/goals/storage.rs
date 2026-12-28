@@ -24,7 +24,8 @@ fn invalid() -> io::Error {
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Goal {
-    goal_id: String,
+    #[serde(rename = "goal_id")]
+    id: String,
     /// Native short objective or service-local long objective reference.
     pub(crate) objective: String,
     status: String,
@@ -37,17 +38,17 @@ pub(crate) struct Goal {
 
 impl Goal {
     /// Select one materialized goal, refusing malformed or oversized columns.
-    pub(crate) fn read(db: &Connection, id: &str) -> io::Result<Option<Self>> {
+    pub(crate) fn read(db: &Connection, thread_id: &str) -> io::Result<Option<Self>> {
         db.query_row(
             "SELECT CASE WHEN length(CAST(goal_id AS BLOB)) <= 512 THEN goal_id END,
              CASE WHEN length(CAST(objective AS BLOB)) <= ? THEN objective END,
              CASE WHEN length(CAST(status AS BLOB)) <= 32 THEN status END,
              token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms
              FROM thread_goals WHERE thread_id = ?",
-            params![files::OBJECTIVE_LIMIT * 4, id],
+            params![files::OBJECTIVE_LIMIT * 4, thread_id],
             |row| {
                 Ok(Self {
-                    goal_id: row.get(0)?,
+                    id: row.get(0)?,
                     objective: row.get(1)?,
                     status: row.get(2)?,
                     token_budget: row.get(3)?,
@@ -63,12 +64,12 @@ impl Goal {
     }
 
     /// Project a stored goal into the form returned by the native read endpoint.
-    pub(crate) fn projected(&self, id: &str) -> io::Result<HeldGoal> {
+    pub(crate) fn projected(&self, thread_id: &str) -> io::Result<HeldGoal> {
         for timestamp in [self.created_at_ms, self.updated_at_ms] {
             jiff::Timestamp::from_millisecond(timestamp).map_err(io::Error::other)?;
         }
-        if self.goal_id.is_empty()
-            || self.goal_id.len() > 512
+        if self.id.is_empty()
+            || self.id.len() > 512
             || self.objective.trim().is_empty()
             || self.objective.chars().count() > files::OBJECTIVE_LIMIT
         {
@@ -82,27 +83,27 @@ impl Goal {
         };
         HeldGoal::read(
             &json!({
-                "threadId": id, "objective": self.objective, "status": status,
+                "threadId": thread_id, "objective": self.objective, "status": status,
                 "tokenBudget": self.token_budget, "tokensUsed": self.tokens_used,
                 "timeUsedSeconds": self.time_used_seconds,
                 "createdAt": self.created_at_ms.div_euclid(1000),
                 "updatedAt": self.updated_at_ms.div_euclid(1000),
             }),
-            id,
+            thread_id,
         )
         .ok_or_else(invalid)
     }
 
     /// Insert a new snapshot with a deferral in the caller's native transaction.
-    pub(crate) fn insert(&self, db: &Connection, id: &str) -> io::Result<()> {
-        self.projected(id)?;
+    pub(crate) fn insert(&self, db: &Connection, thread_id: &str) -> io::Result<()> {
+        self.projected(thread_id)?;
         db.execute(
             "INSERT INTO thread_goals (thread_id, goal_id, objective, status, token_budget,
              tokens_used, time_used_seconds, created_at_ms, updated_at_ms)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
-                id,
-                self.goal_id,
+                thread_id,
+                self.id,
                 self.objective,
                 self.status,
                 self.token_budget,
@@ -115,7 +116,7 @@ impl Goal {
         .map_err(io::Error::other)?;
         db.execute(
             "INSERT INTO thread_goal_continuation_deferrals (thread_id) VALUES (?)",
-            [id],
+            [thread_id],
         )
         .map_err(io::Error::other)?;
         Ok(())

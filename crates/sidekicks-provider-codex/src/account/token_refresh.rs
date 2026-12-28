@@ -25,7 +25,7 @@ use crate::account::auth_file::{
     CodexAuthTokens, is_same_token, read_codex_auth_tokens, serialize_secret,
 };
 use crate::auth_status::renew_codex_sign_in;
-use crate::service::command::changed_command_home;
+use crate::service::command::command_home_failure;
 use crate::service::home::{CodexHomeKind, CodexServiceHome, resolve_codex_account_folders};
 use crate::session::errors::CodexError;
 
@@ -277,7 +277,7 @@ impl CodexTokenRenewer {
             home_lock
                 .wait_out_sign_in(&provider_account_id)
                 .await
-                .map_err(|_| changed_command_home())?;
+                .map_err(command_home_failure)?;
             let renewing = Arc::clone(&legs);
             let marks = Arc::clone(home_lock);
             let renewer = self.clone();

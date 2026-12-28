@@ -105,8 +105,11 @@ pub(crate) enum CodexRolloutCharge {
     },
     /// A review forwarded by Codex to its parent's file, including incomplete usage.
     Guardian {
+        /// Codex's response ID for this review.
         response_id: String,
+        /// Usage attributed to the review itself.
         counts: UsageAxisCounts,
+        /// Incomplete counts cannot establish a duplicate of a whole export.
         incomplete: bool,
     },
     /// One billed hosted web search, under the search item's own id.

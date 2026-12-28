@@ -265,7 +265,8 @@ impl CodexProcessLaunch {
                 () = cancelled_by(admission) => (),
             }
         };
-        wsl::launch_checked(
+        // Keep the guest handshake out of every command, executor and service future.
+        Box::pin(wsl::launch_checked(
             source,
             guest,
             self.into_guest(),
@@ -273,7 +274,7 @@ impl CodexProcessLaunch {
             selection,
             before_dispatch,
             cancelled,
-        )
+        ))
         .await
     }
 

@@ -9,6 +9,8 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
+use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::contract::error::read_provider_words;
 use sidekicks_provider::driver::session_messages::SessionMessageDelivery;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -230,6 +232,16 @@ pub(crate) async fn read_settled_turn_end(
 }
 
 impl CodexTerminalTurnEnd {
+    /// Share only the provider's scrubbed explanation with the sending session.
+    pub(super) fn provider_failure(words: &str) -> Self {
+        Self::Failed {
+            notice: read_provider_words(words).map_or_else(
+                || CODEX_TURN_FAILED_UNNAMED_NOTICE.to_owned(),
+                FreeFormText::into_string,
+            ),
+        }
+    }
+
     // The end of the turn `turn`, as a `turn/completed` frame or `thread/turns/list` writes it,
     // which wrote `reply` last: failed where its error carries a notice, where it failed with none,
     // and where it is interrupted with no end time, which only the service's stop leaves; else
@@ -243,15 +255,16 @@ impl CodexTerminalTurnEnd {
             return Self::Answered { reply };
         };
         let state = read_codex_listed_turn(turn);
-        let notice = read_codex_object::<EndedTurn>(turn.get())
-            .and_then(|ended| ended.error)
-            .and_then(|error| error.get("message")?.as_str().map(str::to_owned))
+        let error = read_codex_object::<EndedTurn>(turn.get()).and_then(|ended| ended.error);
+        let notice = error
+            .as_ref()
+            .and_then(|error| error.get("message")?.as_str())
             .filter(|notice| !notice.trim().is_empty());
         let failed = |notice: &str| Self::Failed {
             notice: notice.to_owned(),
         };
         match (notice, state.status) {
-            (Some(notice), _) => Self::Failed { notice },
+            (Some(notice), _) => Self::provider_failure(notice),
             (None, Some(CodexTurnStatus::Failed)) => failed(CODEX_TURN_FAILED_UNNAMED_NOTICE),
             (None, Some(CodexTurnStatus::Interrupted)) if !state.has_completed_at => {
                 failed(CODEX_TURN_CUT_OFF_NOTICE)
@@ -317,7 +330,11 @@ async fn write_message(
                     &[admission, &overflow],
                 )
                 .await?;
-            let turn = read_turn_id(&reply, TURN_START_METHOD).map_err(|_| {
+            let turn = read_turn_id(&reply, TURN_START_METHOD).map_err(|error| {
+                tracing::debug!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "the terminal turn start could not be confirmed"
+                );
                 crate::session::establishment::continuation::receipt::unconfirmed(TURN_START_METHOD)
             })?;
             Ok(TerminalWrite::Started(turn))

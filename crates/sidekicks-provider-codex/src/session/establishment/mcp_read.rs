@@ -18,7 +18,7 @@ use sidekicks_provider::driver::mcp_server::write::{McpServerEntry, McpServerObs
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 use sidekicks_std::mutex_lock::lock;
 
-use crate::config_read::{CodexConfigLayerSource, read_codex_config, unreadable_config_reply};
+use crate::config_read::{CodexConfigLayerSource, malformed_config_reply, read_codex_config};
 use crate::hooks::collaboration::CollaborationTools;
 use crate::mcp::proxy::RoutingPolicy;
 use crate::mcp::sandbox_wrap::compose_codex_sandbox_wrap;
@@ -110,9 +110,10 @@ pub(crate) async fn read_codex_loaded_servers(
         // A remote install can exist without a local plugin key. Leave unconfirmed plugins
         // off for this call while allowing ordinary work on the verified configuration.
         let mut catalog = crate::plugins::InstalledCatalog::new(connection);
-        match catalog.servers(&[worktree]).await {
-            Ok(catalog) => loaded.note_plugins(catalog),
-            Err(_) => tracing::warn!("Codex could not list installed plugins"),
+        if let Ok(catalog) = catalog.servers(&[worktree]).await {
+            loaded.note_plugins(catalog);
+        } else {
+            tracing::warn!("Codex could not list installed plugins");
         }
     }
     if purpose != CodexServerRead::Session && !loaded.has_connector_approvals() && !needs_home_text
@@ -133,7 +134,7 @@ fn take_developer_instructions(config: &mut Value) -> Result<Option<String>, Cod
     let Some(text) = config.get_mut(DEVELOPER_INSTRUCTIONS) else {
         return Ok(None);
     };
-    serde_json::from_value(text.take()).map_err(|_| unreadable_config_reply())
+    serde_json::from_value(text.take()).map_err(malformed_config_reply)
 }
 
 /// The service, payer and primary connection for one conversation request.
@@ -294,7 +295,9 @@ pub(in crate::session) async fn compose_codex_call_table(
                 ..
             } => declared.as_ref() == place && Path::new(scope_ref.as_str()) == repository_root,
             McpServerBindingRef::Connector { scope_ref, .. } => scope_ref == account,
-            _ => true,
+            McpServerBindingRef::User { .. }
+            | McpServerBindingRef::Plugin { .. }
+            | McpServerBindingRef::Managed { .. } => true,
         };
         if !applies
             || binding.provider() != &provider

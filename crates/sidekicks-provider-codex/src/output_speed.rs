@@ -35,7 +35,7 @@ use crate::transport::connection::{CodexAppServerConnection, CodexRequests, read
 
 /// Flex is independent of both acceleration switches.
 pub(crate) const FLEX: &str = "flex";
-/// UltraFast has its own switch.
+/// `UltraFast` has its own switch.
 pub(crate) const ULTRAFAST: &str = "ultrafast";
 
 /// The tier one run settled at, for the run engine to compare with the level it asked for.
@@ -277,7 +277,7 @@ pub(crate) async fn apply_review_speed(
             speed.sent.as_deref(),
         )
         .await?;
-        record.output_speed_request = speed.requested.clone();
+        record.output_speed_request.clone_from(&speed.requested);
     }
     Ok(speed)
 }

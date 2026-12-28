@@ -17,13 +17,21 @@ const ENDED_TURNS_KEPT: usize = 64;
 /// Where a turn began. Its payer and binding can change before its rollout is read.
 #[derive(Clone)]
 pub(crate) struct CodexSessionTurn {
+    /// The session that received the turn start.
     pub(crate) session_id: SessionId,
+    /// The Codex conversation in which the turn ID has meaning.
     pub(crate) thread_id: String,
+    /// The provider turn used to join late usage records.
     pub(crate) turn_id: String,
+    /// The run binding or the session binding observed at the start, if available.
     pub(crate) binding_id: Option<RuntimeBindingId>,
+    /// The account attached to the session when the turn started.
     pub(crate) account: ProviderAccountId,
+    /// When the start was observed, in Unix milliseconds.
     pub(crate) started_at_ms: u64,
+    /// When the turn ended or the next one began, in Unix milliseconds.
     pub(crate) ended_at_ms: Option<u64>,
+    /// Whether automatic memory was enabled, if the thread settings established it.
     pub(crate) memory: Option<bool>,
 }
 
@@ -38,6 +46,7 @@ pub(crate) struct CodexJoinTargets {
 }
 
 impl CodexJoinTargets {
+    /// Register a new turn once and close any predecessor on this thread.
     pub(crate) fn turn_started(&mut self, turn: CodexSessionTurn) {
         if self.exact(&turn.thread_id, &turn.turn_id).is_some() {
             return;
@@ -55,6 +64,7 @@ impl CodexJoinTargets {
         }
     }
 
+    /// Close only the matching live session, thread and turn. Return whether it closed.
     pub(crate) fn turn_ended(
         &mut self,
         session_id: SessionId,
@@ -74,6 +84,7 @@ impl CodexJoinTargets {
         false
     }
 
+    /// Visit live turns, the last ended turn per session and the retained earlier turns.
     pub(crate) fn turns(&self) -> impl Iterator<Item = &CodexSessionTurn> {
         self.live
             .values()
@@ -103,6 +114,7 @@ impl CodexJoinTargets {
         }
     }
 
+    /// Keep the latest internal worker classification reported for this thread.
     pub(crate) fn worker(&mut self, thread: &str, worker: CodexInternalThread) {
         self.workers.retain(|(id, _)| id != thread);
         remember(
@@ -112,6 +124,7 @@ impl CodexJoinTargets {
         );
     }
 
+    /// Look up retained worker evidence after the thread or its service has ended.
     pub(crate) fn source(&self, thread: &str) -> Option<CodexInternalThread> {
         self.workers
             .iter()

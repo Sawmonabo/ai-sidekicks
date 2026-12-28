@@ -151,7 +151,7 @@ impl CodexSessionView {
                 .daemon_tool_servers
                 .as_ref()
                 .and_then(|servers| servers.peer_tools()),
-            tools: Default::default(),
+            tools: tokio::sync::watch::Sender::default(),
             thread_id: record.thread_id.clone(),
             provider_account_id: record.provider_account_id.clone(),
             working_directory: record.thread_settings.working_directory.clone(),
@@ -233,8 +233,7 @@ impl CodexSessionViews {
         let connection = record
             .service
             .connection()
-            .map(|dial| Arc::downgrade(&dial))
-            .unwrap_or_default();
+            .map_or_default(|dial| Arc::downgrade(&dial));
         let mut views = self.lock();
         if views
             .get(&record.session_id)
@@ -465,9 +464,9 @@ impl CodexSessionViews {
 // The level `record`'s conversation fell back to, reported in the mode the session runs.
 fn compose_reported_level(record: &CodexSessionRecord) -> Option<ProviderReportedLevel> {
     let process = record.service.process_identity()?;
-    record.fallback_level.map(|level| ProviderReportedLevel {
+    record.fallback_level.map(|fallback| ProviderReportedLevel {
         process,
-        level: Some(level),
+        level: Some(fallback.level),
         session_mode: record.session_mode,
     })
 }

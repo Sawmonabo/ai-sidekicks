@@ -131,6 +131,7 @@ pub(super) async fn revoke_listed_rule(
                 return Err(CodexRulesError::RevokeRefused {
                     path: listed.file,
                     reason: "The rule file changed.".to_owned(),
+                    failure: None,
                 });
             }
             None => return Ok(ProviderStandingRuleRevokeOutcome::AlreadyAbsent),
@@ -168,6 +169,7 @@ impl RuleListing<'_> {
                 return Err(CodexRulesError::RevokeRefused {
                     path: file.path.clone(),
                     reason: "The rule file changed between reads.".to_owned(),
+                    failure: None,
                 });
             }
             return Ok(());
@@ -181,17 +183,16 @@ impl RuleListing<'_> {
             ),
             None => None,
         };
-        let (calls, notice) = match verdict {
-            Some(Verdict::Refused(reason)) => (Vec::new(), Some(reason)),
-            _ => {
-                let mut notice = matches!(verdict, Some(Verdict::Unavailable))
-                    .then(|| "Codex rule check unavailable".to_owned());
-                let calls = rule_calls(&source).await?.unwrap_or_else(|| {
-                    notice.get_or_insert_with(|| "Rule locations unavailable".to_owned());
-                    Vec::new()
-                });
-                (calls, notice)
-            }
+        let (calls, notice) = if let Some(Verdict::Refused(reason)) = verdict {
+            (Vec::new(), Some(reason))
+        } else {
+            let mut notice = matches!(verdict, Some(Verdict::Unavailable))
+                .then(|| "Codex rule check unavailable".to_owned());
+            let calls = rule_calls(&source).await?.unwrap_or_else(|| {
+                notice.get_or_insert_with(|| "Rule locations unavailable".to_owned());
+                Vec::new()
+            });
+            (calls, notice)
         };
         if let Some(reason) = notice {
             self.ignored.push(file_notice(&file.path, place, &reason)?);

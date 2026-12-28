@@ -499,10 +499,10 @@ impl Source {
 
     fn check_slot(&self, slot: usize) -> io::Result<()> {
         if let Some((path, file)) = self.files.get(&slot) {
-            let folder = if !RULE_SLOTS.contains(&slot) {
-                &self.home
-            } else {
+            let folder = if RULE_SLOTS.contains(&slot) {
                 &self.rules
+            } else {
+                &self.home
             };
             if !file.matches_isolated(folder.as_ref().ok_or_else(changed)?, path)? {
                 return Err(changed());
@@ -677,17 +677,17 @@ fn publish(
         .and_then(|slot| source.files.get(&slot))
         .map(|(_, file)| std::str::from_utf8(&file.bytes).map(legacy::masked))
         .transpose()
-        .map_err(|_| changed())?;
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let mut changes = Vec::new();
     let mut remaining = CONTENT_LIMIT;
     let mut dirty = receipt.copies.publishing.is_some();
     // Inspect every destination before changing any. Never take over an
     // account file merely because its name or even its bytes happen to match.
     for slot in slots {
-        let (folder, directory) = if !RULE_SLOTS.contains(&slot) {
-            (Some(parent), home)
-        } else {
+        let (folder, directory) = if RULE_SLOTS.contains(&slot) {
             (rule_parent.as_ref(), rules.as_path())
+        } else {
+            (Some(parent), home)
         };
         let path = directory.join(name(slot));
         let original = if let Some(folder) = folder {
@@ -752,10 +752,10 @@ fn publish(
             // selection, even if the rule or hook file never lands.
             receipt.copies.instruction_home = Some(instruction_home.clone());
         }
-        let folder = if !RULE_SLOTS.contains(&slot) {
-            parent
-        } else {
+        let folder = if RULE_SLOTS.contains(&slot) {
             rule_parent.as_ref().ok_or_else(changed)?
+        } else {
+            parent
         };
         change.apply(folder, &mut receipt, || {
             source.check_slot(slot)?;

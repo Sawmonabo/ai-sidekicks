@@ -312,11 +312,7 @@ async fn answer_in_one_shot(
     // Fall back to a complete printed record only if no export reached the daemon.
     let folder = folder.folder();
     let exported = export.as_ref().map_or_default(CodexExecExport::take);
-    if !exported.is_empty() {
-        for response in exported {
-            filing.file(response.meter(), service, folder.path()).await;
-        }
-    } else {
+    if exported.is_empty() {
         match turn {
             // No event states the tier, so the row is at the standard one; zero counts meter
             // nothing.
@@ -328,6 +324,10 @@ async fn answer_in_one_shot(
             }
             // A failed turn and one that printed no end state no counts.
             Some(ExecTurnEnd::Failed) | None => {}
+        }
+    } else {
+        for response in exported {
+            filing.file(response.meter(), service, folder.path()).await;
         }
     }
     if cancel.is_cancelled() {

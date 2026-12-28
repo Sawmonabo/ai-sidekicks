@@ -18,6 +18,7 @@ use sidekicks_provider::installation::UpdateSource;
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::file::atomic_write::write_and_flush_while;
 use sidekicks_std::file::bounded_read::read_within_ceiling;
+use sidekicks_store::database::stored_column::StoredJsonFault;
 use tokio_util::sync::CancellationToken;
 use toml_edit::{DocumentMut, Item, Table, TableLike, ser::ValueSerializer};
 
@@ -27,9 +28,9 @@ use crate::app_server_protocol::{
     PLUGIN_RECONCILE_METHOD,
 };
 use crate::config_read::{
-    CODEX_CONFIG_FILE_NAME, CodexConfigLayerSource, FeatureRequirements, read_account_config,
-    read_codex_config, read_codex_config_file, read_codex_requirements, read_feature_switches,
-    replace_user_settings, unreadable_config_reply,
+    CODEX_CONFIG_FILE_NAME, CodexConfigLayerSource, FeatureRequirements, invalid_toml,
+    read_account_config, read_codex_config, read_codex_config_file, read_codex_requirements,
+    read_feature_switches, replace_user_settings, unreadable_config_reply,
 };
 use crate::privacy::LaunchSettings;
 use crate::service::home::CodexHomeKind;
@@ -44,6 +45,9 @@ mod policy;
 mod preferences;
 
 pub(crate) use preferences::Preferences;
+
+const INVALID_PLUGIN_INPUT: &str = "Couldn't read Codex's plugin settings.";
+const PREPARE_FAILURE: &str = "Couldn't prepare this account's Codex settings.";
 
 /// Only a local account copy may follow personal choices.
 pub(crate) fn managed(service: &CodexService, personal: &Path) -> bool {
@@ -111,8 +115,7 @@ async fn config(home: &Path) -> Result<Value, CodexError> {
     let settings = read_codex_config_file(&home.join(CODEX_CONFIG_FILE_NAME))
         .await
         .map_err(CodexError::ConfigUnreadable)?
-        .map(|file| file.table)
-        .unwrap_or_default();
+        .map_or_default(|file| file.table);
     plugin_config(settings)
 }
 
@@ -121,10 +124,7 @@ fn plugin_config(settings: toml::Table) -> Result<Value, CodexError> {
         .into_iter()
         .filter(|(key, _)| matches!(key.as_str(), "plugins" | "marketplaces" | "hooks"))
         .collect();
-    serde_json::to_value(settings).map_err(|error| CodexError::Transport {
-        detail: "Couldn't read Codex's plugin settings.".to_owned(),
-        cause: Some(Box::new(error)),
-    })
+    serde_json::to_value(settings).map_err(invalid_plugin_json)
 }
 
 /// Avoids starting account services where the terminal has no plugins to install.
@@ -166,15 +166,20 @@ pub(crate) fn shared_settings(home: &Path, config: toml::Table) -> Result<Value,
     let mut shared = json!({});
     follow(&mut shared, &settings);
     let root = home.join(MARKETPLACES);
-    UpdateSource::require_native_path(&root).map_err(|_| invalid_plugin_input())?;
+    UpdateSource::require_native_path(&root)
+        .map_err(|error| CodexError::transport_failure(INVALID_PLUGIN_INPUT, error))?;
     policy::select(pinned_settings(&root, shared))
 }
 
 fn invalid_plugin_input() -> CodexError {
     CodexError::Transport {
-        detail: "Couldn't read Codex's plugin settings.".to_owned(),
+        detail: INVALID_PLUGIN_INPUT.to_owned(),
         cause: None,
     }
+}
+
+fn invalid_plugin_json(error: serde_json::Error) -> CodexError {
+    CodexError::transport_failure(INVALID_PLUGIN_INPUT, StoredJsonFault::from(error))
 }
 
 fn pinned_settings(root: &Path, mut settings: Value) -> Value {
@@ -205,7 +210,7 @@ pub(crate) async fn revision(home: &Path) -> Result<Option<u64>, CodexError> {
         UpdateSource::require_native_path,
     )
     .await
-    .map_err(|_| invalid_plugin_input())?;
+    .map_err(|error| CodexError::transport_failure(INVALID_PLUGIN_INPUT, error))?;
     let settings = config(home).await?;
     let settings = read_within_ceiling(&home.join(MARKETPLACES), move |root| {
         UpdateSource::require_native_path(root)?;
@@ -467,7 +472,7 @@ pub(crate) async fn prepare_on_disk(
     };
     // A parser error can include the person's configuration.
     let invalid = || CodexError::Transport {
-        detail: "Couldn't prepare this account's Codex settings.".to_owned(),
+        detail: PREPARE_FAILURE.to_owned(),
         cause: None,
     };
     let selected: toml::Table = settings
@@ -477,18 +482,21 @@ pub(crate) async fn prepare_on_disk(
                 || input.preferences.includes_section(name)
         })
         .collect();
-    let before = serde_json::to_value(selected).map_err(|_| invalid())?;
+    let before = serde_json::to_value(selected).map_err(|error| {
+        CodexError::transport_failure(PREPARE_FAILURE, StoredJsonFault::from(error))
+    })?;
     let (edits, _) = changes(&before, input, !input.restrictions.no_plugins);
     if edits.is_empty() {
         return Ok(hooks);
     }
     let text = match &original {
-        Some(file) => std::str::from_utf8(&file.bytes).map_err(|_| invalid())?,
+        Some(file) => std::str::from_utf8(&file.bytes)
+            .map_err(|error| CodexError::transport_failure(PREPARE_FAILURE, error))?,
         None => "",
     };
-    let mut document = text
-        .parse::<DocumentMut>()
-        .map_err(|_invalid_toml| invalid())?;
+    let mut document = text.parse::<DocumentMut>().map_err(|error| {
+        CodexError::transport_failure(PREPARE_FAILURE, invalid_toml(&path, text, error.span()))
+    })?;
     for (path, value) in edits {
         let mut table: &mut dyn TableLike = document.as_table_mut();
         let mut name = path.as_str();
@@ -506,9 +514,15 @@ pub(crate) async fn prepare_on_disk(
         if value.is_null() {
             table.remove(name);
         } else {
-            let value = value
-                .serialize(ValueSerializer::new())
-                .map_err(|_| invalid())?;
+            let value = value.serialize(ValueSerializer::new()).map_err(|error| {
+                // A custom serializer message can contain settings from this account.
+                let safe = if matches!(error, toml_edit::ser::Error::Custom(_)) {
+                    toml_edit::ser::Error::Custom("invalid TOML value".to_owned())
+                } else {
+                    error
+                };
+                CodexError::transport_failure(PREPARE_FAILURE, safe)
+            })?;
             table.insert(name, Item::Value(value));
         }
     }
@@ -576,9 +590,7 @@ async fn update(
     let plugins = settings.plugins.as_ref().filter(|_| with_plugins);
     if (!settings.preferences.is_selected() && plugins.is_none())
         || (!settings.preferences.has_values()
-            && !plugins
-                .and_then(Value::as_object)
-                .is_some_and(|rows| !rows.is_empty())
+            && plugins.and_then(Value::as_object).is_none_or(Map::is_empty)
             && service.dependencies().guest.is_none()
             && !has_native_config(service).await?)
     {

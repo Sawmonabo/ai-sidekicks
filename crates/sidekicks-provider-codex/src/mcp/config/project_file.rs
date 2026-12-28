@@ -619,7 +619,7 @@ fn table_ranges(table: &Table, path: &mut Vec<String>, ranges: &mut Vec<Statemen
             range,
         });
     }
-    for (key, item) in table.iter() {
+    for (key, item) in table {
         path.push(key.to_owned());
         entry_ranges(item, path, ranges);
         path.pop();

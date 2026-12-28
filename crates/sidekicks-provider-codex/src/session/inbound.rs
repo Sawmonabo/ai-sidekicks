@@ -162,7 +162,10 @@ pub(crate) struct CodexMoveReport {
 /// Why the session may reopen this helper on its own queue.
 pub(crate) enum CodexHelperReopen {
     /// The session's persisted helper tree names this thread.
-    Restored { role: Option<String> },
+    Restored {
+        /// The helper role retained in the persisted tree, if recorded.
+        role: Option<String>,
+    },
     /// The approval read the native ancestry on this exact conversation and dial.
     Approval {
         /// The native parent on the verified path to this session.

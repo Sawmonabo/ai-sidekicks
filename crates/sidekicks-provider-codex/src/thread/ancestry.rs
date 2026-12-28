@@ -90,6 +90,7 @@ pub(crate) enum CodexInternalThread {
 }
 
 impl CodexInternalThread {
+    /// Recognize a provider-owned thread and retain the guardian’s parent when present.
     pub(crate) fn read(source: Option<&str>, parent: Option<&str>) -> Option<Self> {
         match source? {
             "memory_consolidation" => Some(Self::Memory),
@@ -244,7 +245,9 @@ pub(crate) async fn read_thread_list_page(
     let params = ThreadListParams {
         ancestor_thread_id: match listing {
             ThreadListing::Descendants(id, _) => Some(id.to_owned()),
-            _ => None,
+            ThreadListing::Archived(_)
+            | ThreadListing::Helpers
+            | ThreadListing::Interactive { .. } => None,
         },
         archived,
         attached_to_thread_id: None,

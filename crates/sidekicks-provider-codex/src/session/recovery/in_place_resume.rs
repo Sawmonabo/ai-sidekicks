@@ -296,7 +296,9 @@ pub(crate) async fn resume_codex_session_in_place(
             // A named resume must include the helpers this same dial reopened too.
             let mut answers = match &mut resumed.outcome.result {
                 DriverResumeResult::Resumed { runs, .. } if !runs.is_empty() => Some(runs),
-                _ => None,
+                DriverResumeResult::Resumed { .. }
+                | DriverResumeResult::Failed { .. }
+                | DriverResumeResult::Deferred { .. } => None,
             };
             for helper in list_bound_codex_helpers(task) {
                 routed.extend(

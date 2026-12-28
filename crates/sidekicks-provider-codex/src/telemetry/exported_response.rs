@@ -73,7 +73,9 @@ pub(crate) enum CodexOffStreamPlacement {
     },
     /// A turn identified on its own thread, or the parent named by a Guardian record.
     OnTurn {
+        /// The turn to file against, which can be the review's parent.
         turn_id: String,
+        /// The runtime binding observed for that filing turn, when known.
         binding_id: Option<RuntimeBindingId>,
         /// Codex confirmed that no rollout can supply this unstreamed thread's own turn.
         is_fileless: bool,

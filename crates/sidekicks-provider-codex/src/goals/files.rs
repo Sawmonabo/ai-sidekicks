@@ -155,7 +155,7 @@ pub(super) async fn prepare<'a>(
             },
         )
         .await?;
-    if !read_codex_object::<Created>(created.get()).is_some_and(|reply| reply.path == file.folder) {
+    if read_codex_object::<Created>(created.get()).is_none_or(|reply| reply.path != file.folder) {
         return Err(unreadable_reply(FS_CREATE_UNIQUE_DIRECTORY_METHOD));
     }
     if let Err(error) = file.write(objective).await {

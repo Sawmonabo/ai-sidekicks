@@ -53,6 +53,7 @@ struct ThreadSettingsUpdatedParams {
     thread_settings: Option<CodexReportedSettings>,
 }
 
+/// The permission profile and approval rules reported for the same conversation.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CodexReportedSettings {

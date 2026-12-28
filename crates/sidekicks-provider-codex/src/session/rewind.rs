@@ -8,6 +8,7 @@ use std::sync::Arc;
 use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_provider::driver::native_helpers::{HelperHistory, HelperRewind, HelperRewindResult};
 use sidekicks_provider::driver::rewind::{
@@ -450,7 +451,7 @@ pub(crate) async fn revert_helper(
     for parent in target
         .ancestors
         .iter()
-        .map(|parent| parent.as_str())
+        .map(SubagentId::as_str)
         .chain(std::iter::once(target.root.as_str()))
     {
         let Some(thread) =

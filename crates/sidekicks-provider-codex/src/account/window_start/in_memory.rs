@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{WindowTurnAnswer, WindowTurnReceipt};
@@ -116,7 +117,7 @@ async fn run_turn(
                     .effort_levels
                     .as_ref()
                     .and_then(|levels| levels.first())
-                    .map(|level| level.as_str()),
+                    .map(FreeFormText::as_str),
             )
         })
         .collect();

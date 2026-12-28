@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
 use sidekicks_provider::driver::context_window::CompactionSetting;
@@ -111,7 +112,7 @@ pub(crate) enum CodexLifecycleCall {
         /// A model and window can require a new compaction point on the same fork.
         selected: SelectedModel,
         /// The permission level and roots requested by this run.
-        params: UpdatePermissionLevelParams,
+        posture: ExecutionPosture,
         /// The original handle, whose route and build may have changed.
         handle: Box<ProviderSessionHandle>,
         /// The settled conversation to bind, or why it cannot be used.

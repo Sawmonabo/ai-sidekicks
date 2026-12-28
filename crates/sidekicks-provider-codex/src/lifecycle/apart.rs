@@ -17,7 +17,7 @@ use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::{
     CreateSessionParams, ProviderSessionHandle, SelectedModel, SessionGoalAction,
-    SessionGoalParams, SessionGoalTarget, UpdatePermissionLevelParams,
+    SessionGoalParams, SessionGoalTarget,
 };
 
 use super::{CodexDriver, CodexDriverLink, CodexDriverParts, CodexSessions, internal};
@@ -153,12 +153,7 @@ impl CodexDriver {
                                         larger_window: params.larger_window,
                                         effort: params.effort.clone(),
                                     },
-                                    params: UpdatePermissionLevelParams {
-                                        session_id,
-                                        execution_posture: desired.clone(),
-                                        is_provider_reported: false,
-                                        check: None,
-                                    },
+                                    posture: desired.clone(),
                                     handle: Box::new(handle.clone()),
                                     reply,
                                 }

@@ -51,10 +51,10 @@ async fn a_start_codex_runs_under_another_profile_holds_the_level_that_profile_g
 
     let created = tokio::spawn(async move {
         establishment.create(&params).await.map(|(_, established)| {
-            (
-                established.record.fallback_level,
-                established.record.is_fallback_level_owed,
-            )
+            established
+                .record
+                .fallback_level
+                .map(|fallback| (fallback.level, fallback.needs_follow))
         })
     });
     let script = &mut session.scripted.script;
@@ -89,7 +89,7 @@ async fn a_start_codex_runs_under_another_profile_holds_the_level_that_profile_g
             .await
             .expect("the create's task ends")
             .expect("the start keeps its conversation"),
-        (Some(PermissionLevel::Sandboxed), true)
+        Some((PermissionLevel::Sandboxed, true))
     );
 }
 

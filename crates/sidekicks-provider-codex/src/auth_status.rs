@@ -135,7 +135,7 @@ pub(crate) async fn read_codex_account(
     Ok(account)
 }
 
-/// Read the account and whether the default provider requires OpenAI authentication.
+/// Read the account and whether the default provider requires `OpenAI` authentication.
 /// Fails as the request does. A missing or malformed requirement stays unknown.
 pub(crate) async fn read_codex_account_state<'a>(
     connection: impl Into<CodexRequests<'a>>,

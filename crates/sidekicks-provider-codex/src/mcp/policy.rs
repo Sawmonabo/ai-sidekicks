@@ -30,7 +30,9 @@ use tokio::time::Instant;
 use super::config::plugins::CodexPluginServer;
 use super::config::server_entry::CodexServerTransport;
 use super::config::{CodexMcpConfigReading, PolicyLocation, server_name_at};
-use super::inspection::{ListedServer, Listing, identity, supplemental, unreported_identity};
+use super::inspection::{
+    ListedServer, Listing, ObservationSource, identity, supplemental, unreported_identity,
+};
 use super::resources::{PluginOwner, confirm_plugin};
 use crate::config_read::CODEX_CONFIG_FILE_NAME;
 use crate::service::home::CodexConversationHome;
@@ -68,7 +70,10 @@ fn sign_in_location(binding: &McpServerBindingRef, root: Option<&PlacedPath>) ->
         McpServerBindingRef::Local { .. } | McpServerBindingRef::Project { .. } => {
             server_name_at(binding, root).is_some()
         }
-        _ => root.is_none(),
+        McpServerBindingRef::User { .. }
+        | McpServerBindingRef::Plugin { .. }
+        | McpServerBindingRef::Connector { .. }
+        | McpServerBindingRef::Managed { .. } => root.is_none(),
     }
 }
 
@@ -300,9 +305,10 @@ async fn check_plugins(
         };
         // Missing evidence is reported as unreadable to this caller. Do not withdraw
         // unrelated bindings on the same account or report this as a denied grant.
-        match allowed {
-            Ok(allowed) => launch.checks.push((account.cloned(), allowed)),
-            Err(_) => tracing::warn!("Codex could not verify the selected plugin server"),
+        if let Ok(allowed) = allowed {
+            launch.checks.push((account.cloned(), allowed));
+        } else {
+            tracing::warn!("Codex could not verify the selected plugin server");
         }
     }
 }
@@ -352,10 +358,10 @@ async fn report_home(
             .policy
             .read(
                 service.home(),
-                root,
+                ObservationSource::Policy(root),
                 version.finalize(),
                 refreshed_since,
-                Report::read(service, &location.folder, &declarations),
+                || Report::read(service, &location.folder, &declarations),
             )
             .await;
         match result {
