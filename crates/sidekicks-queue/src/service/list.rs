@@ -16,11 +16,14 @@ use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_session::agents::projection::read_agent_row;
 use sidekicks_session::draft_store::draft_of_messages;
 use sidekicks_session::queue_store::summary::read_queue_item_summaries;
-use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord, RecordedQueueItemState};
+use sidekicks_session::queue_store::{
+    QueueItemReader, QueueItemRecord, RecordedQueueItemState, current_failed_lead_statement,
+};
 use sidekicks_session::run::agent::read_session_lead;
 use sidekicks_session::run::read::{RunStateReader, read_run_failure_cause, read_run_provider};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
+use sidekicks_store::database::statement::run_statement;
 use sidekicks_store::events::session::read::session_read_bound;
 
 use super::RunQueue;
@@ -159,11 +162,25 @@ impl RunQueue {
                 if run.session_id != session_id
                     || read_damaged(&session_id).is_some()
                     || run.version != i64::from(turn.expected_run_version)
-                    || QueueItemReader::new(&snapshot)
-                        .read_current_lead_run(&session_id)?
-                        .is_none_or(|lead| lead.run_id != run_id)
                 {
                     return Ok(None);
+                }
+                let Some(current) =
+                    QueueItemReader::new(&snapshot).read_current_lead_run(&session_id)?
+                else {
+                    return Ok(None);
+                };
+                // A withdrawn automatic opening can still be the current run. Only the
+                // enqueue guard can establish that it left this failed turn untouched.
+                if current.run_id != run_id {
+                    let guard = current_failed_lead_statement(&session_id, turn);
+                    if run.state != RunState::Failed
+                        || current.state != RunState::Stopped
+                        || current.run_id < run_id
+                        || run_statement(&snapshot, &guard)?.row_count != 1
+                    {
+                        return Ok(None);
+                    }
                 }
                 let bound = session_read_bound(&*read_damaged, &session_id, None);
                 let failure = match run.state {

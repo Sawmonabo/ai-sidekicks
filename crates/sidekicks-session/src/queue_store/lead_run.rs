@@ -66,15 +66,43 @@ static CURRENT_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// No lead run of the session of the `runs` row is newer and counts as current.
-pub(crate) static NO_NEWER_CURRENT_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
+pub(crate) static NO_NEWER_CURRENT_LEAD_RUN_SQL: LazyLock<String> =
+    LazyLock::new(|| no_newer_lead_run_sql(&compose_current_lead_run_predicate("newer")));
+
+fn no_newer_lead_run_sql(counts: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM runs AS newer
       WHERE newer.session_id = runs.session_id AND {}
-        AND newer.run_id > runs.run_id AND {})",
+        AND newer.run_id > runs.run_id AND {counts})",
         compose_lead_run_predicate("newer"),
-        compose_current_lead_run_predicate("newer")
     )
-});
+}
+
+// Canceling the app's sole opening before dispatch leaves the original turn retryable.
+// The stopped run remains current for all other purposes, including retiring the automatic wait.
+fn no_successor_to_failed_turn_sql() -> String {
+    no_newer_lead_run_sql(&format!(
+        "{} AND NOT EXISTS (
+            SELECT 1 FROM session_events stopped
+            JOIN queue_items item ON item.target_run_id = stopped.run_id
+                AND item.session_id = stopped.session_id
+            WHERE {} AND newer.state = '{}' AND stopped.session_id = newer.session_id
+                AND stopped.run_id = newer.run_id AND stopped.run_version = newer.run_version
+                AND stopped.type = '{}' AND json_extract(stopped.payload, '$.trigger') = 'messagesRemoved'
+                AND json_extract(stopped.payload, '$.previousState') IN ('{}', '{}')
+                AND item.state = '{}' AND item.device_id IS NULL AND item.child_handle IS NULL
+                AND json_extract(item.payload, '$.quota') = runs.run_id
+                AND NOT EXISTS (SELECT 1 FROM queue_items other
+                    WHERE other.target_run_id = newer.run_id AND other.id <> item.id))",
+        compose_current_lead_run_predicate("newer"),
+        compose_current_lead_run_predicate("runs"),
+        <&'static str>::from(RunState::Stopped),
+        SessionEventType::AgentRunStopped.as_str(),
+        <&'static str>::from(RunState::Queued),
+        <&'static str>::from(RunState::Starting),
+        <&'static str>::from(QueueItemState::Canceled),
+    ))
+}
 
 // Matches the lead run bound at the one `?` while a newer lead run of its session counts as
 // current.
@@ -168,7 +196,7 @@ pub fn current_failed_lead_statement(
                         WHERE runtime_bindings.run_id = runs.run_id ORDER BY id DESC LIMIT 1))",
             <&'static str>::from(RunState::Failed),
             compose_lead_run_predicate("runs"),
-            *NO_NEWER_CURRENT_LEAD_RUN_SQL,
+            no_successor_to_failed_turn_sql(),
             *LIVE_LEAD_RUNS_SQL,
             SessionEventType::AgentRunFailed.as_str(),
             queued_run_agent_sql("queued"),

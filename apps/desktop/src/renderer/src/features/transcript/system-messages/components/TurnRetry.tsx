@@ -10,12 +10,11 @@ import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.j
 import { readTurnInput } from "#renderer/services/daemon/session/turn-input.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
-import type { SessionStoreState } from "#renderer/store/session/state.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { WorkspaceLimitActions } from "../../components/WorkspaceLimitActions.js";
 import type { WaitingRowsChannel } from "../../queue/waiting-rows.js";
 import type { SystemMessageContent } from "../content.js";
+import { useRetryableTurn } from "../hooks/useRetryableTurn.js";
 
 /** Only the most recent failed lead can be sent again. The service checks it inside the write. */
 export function TurnRetry({
@@ -35,27 +34,8 @@ export function TurnRetry({
   const queue = useSyncExternalStore(waiting.subscribe, waiting.retryQueue);
   const [failure, setFailure] = useState<string>();
   const [accepted, setAccepted] = useState(false);
-  const current = (state: SessionStoreState): boolean => {
-    const runs = state.partitions.run;
-    const held = runs[runId];
-    return (
-      state.initialized &&
-      !state.isReplaying &&
-      !state.degradedCause &&
-      held?.state === "failed" &&
-      !held.runFacts?.isRewound &&
-      held.body?.["parentRunId"] === undefined &&
-      !Object.values(runs).some(
-        (run) =>
-          run.id > runId &&
-          run.body?.["parentRunId"] === undefined &&
-          run.body?.["agentId"] !== undefined &&
-          !(run.state === "failed" && run.body["previousState"] === "starting"),
-      )
-    );
-  };
-  const canRetry = useSessionStore(session, current);
-  if (!canRetry || !queue || accepted) return null;
+  const current = useRetryableTurn(session, retry, queue !== undefined && !accepted);
+  if (!current || !queue) return null;
   const busy = locked || queue.pendingItemIds.has(runId);
   const send = (speed?: string): void => {
     setFailure(undefined);
@@ -63,7 +43,7 @@ export function TurnRetry({
       .actOnItem(runId, async () => {
         const input = await readTurnInput(bridge, session, turn);
         if (lock.current) return;
-        if (!input || !current(session.snapshot()) || waiting.retryQueue() === undefined) {
+        if (!input || !current() || waiting.retryQueue() === undefined) {
           setFailure("This turn can no longer be retried.");
           return;
         }
