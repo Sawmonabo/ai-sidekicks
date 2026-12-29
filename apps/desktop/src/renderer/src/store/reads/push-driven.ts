@@ -27,9 +27,12 @@
 import type { Unsubscribe } from "#shared/preload-api.js";
 
 import { Emitter } from "#renderer/lib/emitter.js";
-import { type Clock } from "#renderer/lib/clock.js";
 import { type ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
-import { RefreshScheduler, type RefreshReason } from "#renderer/lib/reads/refresh/scheduler.js";
+import {
+  RefreshScheduler,
+  type RefreshReason,
+  type RefreshSchedulerOptions,
+} from "#renderer/lib/reads/refresh/scheduler.js";
 import { ReadRetries, type RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import { type ReadRound } from "#renderer/lib/reads/scope.js";
 import { SUBSCRIBE_FAILED } from "#renderer/lib/reads/failure-codes.js";
@@ -51,8 +54,10 @@ export type PushDrivenReadState<TValue> =
     };
 
 /** Options for a `PushDrivenRead`. */
-export interface PushDrivenReadOptions<TValue> {
-  readonly clock: Clock;
+export interface PushDrivenReadOptions<TValue> extends Pick<
+  RefreshSchedulerOptions,
+  "clock" | "immediateInitialSubscribe"
+> {
   /**
    * Performs the read. Rejections become the `failed` arm, never a silent empty.
    *
@@ -193,6 +198,8 @@ export class PushDrivenRead<TValue> {
   #createScheduler(): RefreshScheduler {
     const scheduler = new RefreshScheduler({
       clock: this.#options.clock,
+      immediateInitialSubscribe:
+        this.#readsBeforePause === 0 && this.#options.immediateInitialSubscribe === true,
       perform: (reasons, round) => this.#performRead(reasons, round),
       // A conversion failure can reach this handler after the read has been abandoned.
       onError: (error) => {

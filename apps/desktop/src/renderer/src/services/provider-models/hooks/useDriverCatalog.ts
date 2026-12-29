@@ -42,13 +42,19 @@ export function useDriverCatalog(
   const listing = useWindowTriggeredRead(bridge.transportReconnect, bridge, key, () =>
     accounts.state.kind === "not-loaded"
       ? undefined
-      : createDriverCatalogRead(bridge, clock, sessionId === undefined ? {} : { sessionId }),
+      : createDriverCatalogRead(
+          bridge,
+          clock,
+          sessionId === undefined ? {} : { sessionId },
+          scope.immediateInitialSubscribe,
+        ),
   );
   return { accounts, registry, identities, listing };
 }
 
 interface CatalogScope {
   readonly enabled?: boolean;
+  readonly immediateInitialSubscribe?: boolean;
   readonly sessionId?: SessionId;
   readonly binding?: AgentProviderBinding | undefined;
   /** A session snapshot or lead settlement may have moved the payer without changing a pin. */

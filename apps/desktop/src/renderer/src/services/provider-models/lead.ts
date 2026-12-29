@@ -13,9 +13,11 @@ export function createLeadRead(
   bridge: PlatformBridge,
   clock: Clock,
   request: ProviderLeadReadRequest,
+  immediateInitialSubscribe = false,
 ): PushDrivenRead<ProviderLeadReadResponse> {
   return new PushDrivenRead({
     clock,
+    immediateInitialSubscribe,
     origin: "provider-lead",
     shouldRetryFailedReads: true,
     read: async (signal) =>

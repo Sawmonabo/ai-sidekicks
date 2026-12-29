@@ -27,12 +27,14 @@ export function createDriverCatalogRead(
   bridge: PlatformBridge,
   clock: Clock,
   scope: ProviderModelListRequest,
+  immediateInitialSubscribe = false,
 ): PushDrivenRead<DriverCatalogReading> {
   // An automatic refresh can return the same partial refusal in a fresh object.
   // Keep its identity for announcements until the person asks to try again.
   let failures = new Map<ProviderId, ProviderReadFailure>();
   return new PushDrivenRead<DriverCatalogReading>({
     clock,
+    immediateInitialSubscribe,
     origin: DRIVER_CATALOG_ORIGIN,
     read: async (signal, reasons) => {
       const modelsReply = await callDaemon(bridge, "provider.model.list", scope, { signal });

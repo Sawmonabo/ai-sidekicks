@@ -189,6 +189,7 @@ export class OpenSessionEntry {
     });
     this.refreshScheduler = new RefreshScheduler({
       clock,
+      immediateInitialSubscribe: true,
       perform: async (reasons) => {
         await this.#performRead(options, sessionId, reasons);
       },

@@ -1,8 +1,8 @@
 // Coalesces "read again" requests into one serialized read. There is no interval polling.
 //
-// A read fires at `min(lastEvent + debounce, firstEvent + maxWait)`, so a stream cannot starve the
-// trailing debounce. The scheduler takes a `Clock` instead of reading `Date.now`, so tests drive
-// it on frozen time. `store/session/apply/queue.ts` is the write-side counterpart. Each fire
+// A refresh fires at `min(lastEvent + debounce, firstEvent + maxWait)`, so a stream cannot starve
+// the trailing debounce. A first subscription can skip that delay. Tests drive the scheduler's
+// `Clock` on frozen time. `store/session/apply/queue.ts` is the write-side counterpart. Each fire
 // opens a round on the scheduler's own read line; `lib/reads/scope.ts` defines rounds.
 
 import { type Clock, type ScheduledHandle } from "../../clock.js";
@@ -40,6 +40,8 @@ export type RefreshPerformer = (
 export interface RefreshSchedulerOptions {
   readonly clock: Clock;
   readonly perform: RefreshPerformer;
+  /** Start the first subscribed read on the next clock turn, coalescing requests until then. */
+  readonly immediateInitialSubscribe?: boolean;
   readonly debounceMs?: number;
   readonly maxWaitMs?: number;
   /** Called when `perform` rejects. Absent means the rejection is re-thrown. */
@@ -58,6 +60,7 @@ export class RefreshScheduler {
    */
   readonly #readScope = new ReadScope();
   readonly #perform: RefreshPerformer;
+  readonly #immediateInitialSubscribe: boolean;
   readonly #debounceMs: number;
   readonly #maxWaitMs: number;
   readonly #onError: ((error: unknown) => void) | undefined;
@@ -74,6 +77,7 @@ export class RefreshScheduler {
   public constructor(options: RefreshSchedulerOptions) {
     this.#clock = options.clock;
     this.#perform = options.perform;
+    this.#immediateInitialSubscribe = options.immediateInitialSubscribe ?? false;
     this.#debounceMs = options.debounceMs ?? REFRESH_DEBOUNCE_MS;
     this.#maxWaitMs = options.maxWaitMs ?? REFRESH_MAX_WAIT_MS;
     this.#onError = options.onError;
@@ -135,7 +139,11 @@ export class RefreshScheduler {
       return;
     }
     const now = this.#clock.now();
-    const debounceDeadline = now + this.#debounceMs;
+    const initialSubscribe =
+      this.#immediateInitialSubscribe &&
+      this.#performCount === 0 &&
+      this.#pendingReasons.includes("subscribe");
+    const debounceDeadline = initialSubscribe ? now : now + this.#debounceMs;
     // `request` is the only writer of the stamp, so the fallback is not a second way to start a
     // window. An overdue deadline gives a non-positive delay, floored at zero below: the queued
     // repair runs as soon as the in-flight read completes.

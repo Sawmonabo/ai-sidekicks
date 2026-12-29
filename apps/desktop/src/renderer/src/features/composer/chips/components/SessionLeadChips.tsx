@@ -82,8 +82,11 @@ export function SessionLeadProvider(
     return change !== undefined && change.agentId === lead?.agentId;
   });
   const sessionRevision = [placement, switched?.sequence] as const;
+  // The first snapshot replaces the provisional revision. Give it time to cancel those reads.
+  const immediateInitialSubscribe = placement > 0;
   const { accounts, identities, listing } = useDriverCatalog(bridge, clock, {
     enabled: binding !== undefined,
+    immediateInitialSubscribe,
     sessionId,
     binding,
     sessionRevision,
@@ -107,7 +110,7 @@ export function SessionLeadProvider(
     () =>
       provider === undefined || accounts.state.kind === "not-loaded" || unavailable
         ? undefined
-        : createLeadRead(bridge, clock, { sessionId, provider }),
+        : createLeadRead(bridge, clock, { sessionId, provider }, immediateInitialSubscribe),
   );
   // A provider or another window can move the controls while this one stays open.
   const settingsRead = settings.read;

@@ -184,6 +184,7 @@ export class ProviderAccountRead {
     };
     const scheduler = new RefreshScheduler({
       clock,
+      immediateInitialSubscribe: true,
       perform: async (reasons, round) => {
         if (closed) return;
         if (streamRefused) {
