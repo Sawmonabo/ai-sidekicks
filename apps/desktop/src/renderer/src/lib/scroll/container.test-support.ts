@@ -87,8 +87,7 @@ export function createCountingScrollContainer(
   return Object.assign(element, {
     scrollListenerCount: (): number => scrollListeners.size,
     moveTo: (offset: number, inputAtMs?: number): void => {
-      // A reader's scroll follows their own input; a wheel that turns no line stands in for it.
-      const wheel = new WheelEvent("wheel", { deltaY: 0 });
+      const wheel = new WheelEvent("wheel", { deltaY: offset - scrollOffsetPx });
       const event = new Event("scroll");
       if (inputAtMs !== undefined) {
         Object.defineProperty(wheel, "timeStamp", { value: inputAtMs });
