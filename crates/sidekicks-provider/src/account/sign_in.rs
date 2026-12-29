@@ -316,13 +316,15 @@ impl ProviderSignInBroker {
 
     /// Writes `code` to the input of attempt `attempt_id` while it waits for one, and to nothing
     /// else; an attempt not waiting, ended or unknown answers `notFound` and nothing is written.
-    /// Fails with the driver's error where the flow no longer takes input.
+    /// An incomplete code answers `mismatched` without consuming the prompt. A failed write
+    /// returns the driver's error.
     pub async fn submit_code(
         &self,
         attempt_id: &AttemptId,
         code: FreeFormText<PROVIDER_SIGN_IN_CODE_MAX_LEN>,
     ) -> Result<SignInCodeSubmitStatus, ProviderSignInError> {
-        let input = {
+        let destination;
+        let write = {
             let mut live = lock(&self.attempt.attempts);
             match live
                 .attempts
@@ -333,8 +335,12 @@ impl ProviderSignInBroker {
                     input,
                     is_waiting_for_code,
                 }) if *is_waiting_for_code => {
+                    destination = Arc::clone(input);
+                    let Some(write) = destination.prepare_code(code) else {
+                        return Ok(SignInCodeSubmitStatus::Mismatched);
+                    };
                     *is_waiting_for_code = false;
-                    Arc::clone(input)
+                    write
                 }
                 Some(
                     AttemptStage::Starting { .. }
@@ -344,7 +350,7 @@ impl ProviderSignInBroker {
                 | None => return Ok(SignInCodeSubmitStatus::NotFound),
             }
         };
-        input.write_code(code).await?;
+        write.await?;
         Ok(SignInCodeSubmitStatus::Submitted)
     }
 

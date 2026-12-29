@@ -1,0 +1,59 @@
+.meridian-settings-sign-in__panel {
+  --meridian-refusal-inline-margin-block-start: 0px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--meridian-space-2);
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-inline-size: 0;
+  max-inline-size: 36rem;
+  padding: var(--meridian-space-3);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+  background: var(--meridian-ground);
+}
+
+.meridian-settings-sign-in__primary {
+  min-block-size: var(--meridian-settings-action-height, var(--meridian-space-6));
+  font-size: var(--meridian-text-sm);
+  font-weight: 500;
+}
+
+/* Keep both fields aligned. Where the field would shrink to a sliver, put its
+   action on the next line and give the field the whole width. */
+.meridian-settings-sign-in__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-1) var(--meridian-space-2);
+  min-inline-size: 0;
+}
+
+.meridian-settings-sign-in__row > input {
+  box-sizing: border-box;
+  flex: 1 1 14rem;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  min-block-size: var(--meridian-settings-action-height, var(--meridian-space-6));
+}
+
+.meridian-settings-sign-in__row > input[readonly],
+.meridian-settings-sign-in__row > button {
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-settings-sign-in__row > button {
+  justify-content: center;
+  inline-size: min(100%, 9rem);
+  min-block-size: var(--meridian-settings-action-height, var(--meridian-space-6));
+}
+
+.meridian-settings-sign-in__row > label,
+.meridian-settings-sign-in__row > span {
+  flex-basis: 100%;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-settings-sign-in__row > span {
+  order: 1;
+}

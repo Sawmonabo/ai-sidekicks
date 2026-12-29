@@ -69,6 +69,7 @@ describe("classifyNavigation", () => {
     for (const protocol of WEB_ADDRESS_SCHEMES) {
       expect(classifyNavigation(`${protocol}//example.test/docs`, RENDERER_ORIGINS)).toEqual({
         kind: "external",
+        href: `${protocol}//example.test/docs`,
       });
     }
   });
@@ -86,6 +87,7 @@ describe("classifyNavigation", () => {
   it("classifies a web address carrying a user name as external", () => {
     expect(classifyNavigation("https://app@example.test/docs", RENDERER_ORIGINS)).toEqual({
       kind: "external",
+      href: "https://app@example.test/docs",
     });
   });
 
@@ -103,14 +105,14 @@ describe("openExternalUrl", () => {
   });
 
   it("opens a web address", async () => {
-    await openExternalUrl("https://example.test/docs");
+    await openExternalUrl("https://example.test/docs", {});
 
     expect(shellMock.openedUrls).toEqual(["https://example.test/docs"]);
   });
 
-  // The re-check is the point: this is the single place a URL reaches `shell.openExternal`.
+  // Every browser handoff must recheck the address.
   it("rejects and opens nothing for a target that is not a web address", async () => {
-    await expect(openExternalUrl("file:///etc/passwd")).rejects.toThrow(
+    await expect(openExternalUrl("file:///etc/passwd", {})).rejects.toThrow(
       "navigation target is outside every allowed scheme",
     );
     expect(shellMock.openedUrls).toEqual([]);

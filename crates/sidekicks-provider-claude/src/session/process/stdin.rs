@@ -20,14 +20,13 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use super::compose_line;
-use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::ClaudeControlGuard;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::session::transport::inbound::{ClaudeInboundAnswer, ClaudeInboundRequestId};
 use crate::session::transport::user_message::{
     ClaudeContinueWrite, ClaudeUserWrite, ClaudeWriteAttempt, ClaudeWriteDelivery,
 };
+use crate::session::transport::{CLAUDE_REQUEST_DEADLINE, compose_line};
 
 // A line's place: waiting in the queue, being written, or given up by its caller before the
 // writer took it, which the writer then skips.

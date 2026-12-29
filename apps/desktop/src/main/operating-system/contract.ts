@@ -143,6 +143,8 @@ export interface MainOperatingSystem
   ) => LoginAgent;
   /** Open the system's login consent pane. */
   readonly openLoginItems?: () => Promise<void>;
+  /** Hand a canonical web address to the browser where Electron cannot report launch failures. */
+  readonly openWebAddress?: (href: string) => Promise<void>;
   /** Whether this installation presents a token to the daemon. */
   readonly isTokenPresented: (isPackaged: boolean) => boolean;
   /** Set the app identity before the first window or notification. */

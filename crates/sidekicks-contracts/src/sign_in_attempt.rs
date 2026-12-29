@@ -31,8 +31,8 @@ pub enum SignInAttemptCancelStatus {
     NotFound,
 }
 
-/// How a code submit ended. `mismatched` is a code whose `state` part names another attempt, so
-/// nothing is redeemed; `notFound` covers an attempt that is not waiting for a code.
+/// How a code submit ended. An incomplete paste or a state from another attempt answers
+/// `mismatched`. An attempt that is not waiting for a code answers `notFound`.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, VariantArray,
 )]
@@ -40,7 +40,7 @@ pub enum SignInAttemptCancelStatus {
 pub enum SignInCodeSubmitStatus {
     /// The code was handed to the waiting sign-in.
     Submitted,
-    /// The code belongs to another sign-in; nothing was redeemed.
+    /// The paste was incomplete or belonged to another sign-in. Nothing was redeemed.
     Mismatched,
     /// No attempt was waiting for a code.
     NotFound,

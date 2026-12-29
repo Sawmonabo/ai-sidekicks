@@ -75,7 +75,6 @@ async fn a_device_code_sign_in_runs_the_arm_it_is_given_and_ends_only_on_its_own
         handle.user_code.as_ref().map(FreeFormText::as_str),
         Some("ABCD-1234")
     );
-    assert!(!handle.is_browser_opened_by_provider);
     let mut completion = handle.completion;
     assert!(
         tokio::time::timeout(Duration::from_millis(300), &mut completion)

@@ -383,10 +383,7 @@ pub struct ProviderSignInHandle {
     pub user_code: Option<FreeFormText<PROVIDER_SIGN_IN_USER_CODE_MAX_LEN>>,
     /// Where the provider bounds the attempt, in the future and within its ceiling, else `None`.
     pub expires_at: Option<WireInstant>,
-    /// Whether the provider opened the address in a browser itself, so the client opens none.
-    pub is_browser_opened_by_provider: bool,
-    /// One item each time the flow waits for a pasted code, read from its prompt and carrying
-    /// none of the prompt's text; empty on a flow that never asks.
+    /// One item each time the flow waits for a pasted code. Empty for a direct browser return.
     pub code_prompts: BoxStream<'static, ()>,
     /// The flow's input and its cancel.
     pub input: Box<dyn ProviderSignInInput>,
@@ -397,12 +394,15 @@ pub struct ProviderSignInHandle {
 /// The input of one running sign-in flow: the sink for the code its sign-in page shows, and its
 /// cancel.
 pub trait ProviderSignInInput: Send + Sync {
-    /// Writes `code` to this flow's own input and nowhere else; the code is never logged. Fails
-    /// with the driver's error where the flow no longer takes input.
-    fn write_code(
+    /// Check the paste before the broker consumes its prompt. Return no write for an incomplete
+    /// code or a flow that never takes one. The returned future writes only to the waiting
+    /// provider, outside the broker lock. No code reaches a log.
+    fn prepare_code(
         &self,
-        code: FreeFormText<PROVIDER_SIGN_IN_CODE_MAX_LEN>,
-    ) -> BoxFuture<'_, Result<(), DriverError>>;
+        _code: FreeFormText<PROVIDER_SIGN_IN_CODE_MAX_LEN>,
+    ) -> Option<BoxFuture<'_, Result<(), DriverError>>> {
+        None
+    }
 
     /// Ends this flow through the provider's own cancel, freeing its sign-in slot; the flow's
     /// completion then answers canceled. Answers `NotFound` for a flow that had already ended on

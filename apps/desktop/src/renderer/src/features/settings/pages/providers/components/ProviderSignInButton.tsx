@@ -8,6 +8,10 @@ import { failedActWords, refusedActWords } from "#renderer/lib/code-words.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { SIGN_IN_START_LIMIT } from "../sign-in/tracker.js";
 
+/** The primary action moves from starting sign-in to opening the browser. */
+export const SIGN_IN_PRIMARY_CLASS =
+  "meridian-settings-sign-in__primary meridian-action-button meridian-action-button--compact meridian-accent-fill";
+
 /** The same control starts a new account or renews one the provider signed in before. */
 export function ProviderSignInButton(props: {
   readonly control: SettingsControl | undefined;
@@ -26,7 +30,11 @@ export function ProviderSignInButton(props: {
     >
       <button
         type="button"
-        className="meridian-settings-page__action meridian-settings-page__action--primary meridian-action-button"
+        className={
+          props.isSigningIn || props.canRestart
+            ? "meridian-settings-page__action meridian-action-button"
+            : SIGN_IN_PRIMARY_CLASS
+        }
         disabled={pending}
         {...(!pending && control ? settingsControlAnchor(control) : {})}
         onClick={props.onPress}

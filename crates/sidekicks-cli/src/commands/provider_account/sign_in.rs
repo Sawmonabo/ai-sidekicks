@@ -7,7 +7,6 @@ use anyhow::Context as _;
 use futures::StreamExt as _;
 use sidekicks_client::error::ClientError;
 use sidekicks_client::transport::subscription::Subscription;
-use sidekicks_contracts::account::sign_in::ACCOUNT_SIGN_IN_CODE_MISMATCHED;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::provider::account::methods::{
     ProviderAccountSignIn, ProviderAccountSignInAttemptCancel, ProviderAccountSignInCodeSubmit,
@@ -134,7 +133,7 @@ async fn follow(
         )?;
     }
     prompt.flush()?;
-    if local_browser && !challenge.is_browser_opened_by_provider && challenge.user_code.is_none() {
+    if local_browser && challenge.user_code.is_none() {
         let address = challenge.verification_uri.clone();
         if let Err(error) =
             tokio::task::spawn_blocking(move || open_address(address.as_str())).await?
@@ -199,7 +198,7 @@ pub(super) async fn code(
     let (line, exit) = match result.status {
         SignInCodeSubmitStatus::Submitted => ("Code submitted", ExitCode::Success),
         SignInCodeSubmitStatus::Mismatched => {
-            (ACCOUNT_SIGN_IN_CODE_MISMATCHED, ExitCode::DataError)
+            ("Paste the full code from this sign-in", ExitCode::DataError)
         }
         SignInCodeSubmitStatus::NotFound => ("No sign-in waiting for this code", ExitCode::NoInput),
     };

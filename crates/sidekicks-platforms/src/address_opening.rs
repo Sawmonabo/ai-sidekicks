@@ -39,36 +39,25 @@ pub(crate) fn no_handler_error() -> io::Error {
     )
 }
 
-/// Whether a browser opened from this process, in `environment`, shows where its person is. No in
-/// an SSH login (`SSH_CONNECTION`, `SSH_CLIENT` or `SSH_TTY` set) on every system; on macOS, when
-/// the process's security session has no graphics access or was made over the network; on Linux,
-/// when none of `DISPLAY`, `WAYLAND_DISPLAY` and `MIR_SOCKET` is set and not empty, or, inside a
-/// WSL distribution, whatever the display, when its interop with Windows is off; on Windows, when
-/// the process's window station has no visible display, as a service's has none. It reads
-/// `environment`, never the process's own, and may read a file or make a system call, so it runs
-/// off an async runtime's threads.
-pub fn can_open_browser(environment: &[(String, String)]) -> bool {
-    !is_ssh_login(environment) && can_reach_display(environment)
-}
-
-/// Checks this terminal's own environment and display before starting a browser sign-in.
-/// Like [`can_open_browser`], this can block on the system's answer.
+/// Checks this terminal's desktop before a sign-in. Never open a browser from an SSH
+/// session, even when display forwarding or Windows interop is available. The system check
+/// can block, so callers run it off an async runtime's threads.
 pub fn can_open_browser_here() -> bool {
-    let names = SSH_LOGIN_VARIABLES.into_iter();
+    if SSH_LOGIN_VARIABLES
+        .into_iter()
+        .any(|name| std::env::var_os(name).is_some())
+    {
+        return false;
+    }
     #[cfg(target_os = "linux")]
-    let names = names.chain(crate::linux::address_opening::DISPLAY_VARIABLES);
-    let environment = names
+    let display = crate::linux::address_opening::DISPLAY_VARIABLES
+        .into_iter()
         .filter_map(|name| {
             std::env::var_os(name)
                 .map(|value| (name.to_owned(), value.to_string_lossy().into_owned()))
         })
         .collect::<Vec<_>>();
-    can_open_browser(&environment)
-}
-
-// Whether `environment` is an SSH login's, by any of its variables set.
-fn is_ssh_login(environment: &[(String, String)]) -> bool {
-    environment
-        .iter()
-        .any(|(name, _)| SSH_LOGIN_VARIABLES.contains(&name.as_str()))
+    #[cfg(not(target_os = "linux"))]
+    let display = [];
+    can_reach_display(&display)
 }

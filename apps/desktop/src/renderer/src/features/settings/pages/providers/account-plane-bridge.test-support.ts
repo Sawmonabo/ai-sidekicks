@@ -23,7 +23,6 @@ export const PROVIDER_SIGN_IN_ATTEMPT: ProviderAccountSignInResponse = {
   verificationUri: "https://provider.example.test/device",
   userCode: "WXYZ-1234",
   expiresAt: "2026-01-01T08:15:00.000Z",
-  isBrowserOpenedByProvider: false,
 };
 
 /** What one case wants the three account-plane verbs to answer with. */

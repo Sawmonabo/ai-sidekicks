@@ -1,13 +1,13 @@
+use sidekicks_contracts::provider::account::sign_in::ProviderSignInArm;
 use sidekicks_contracts::sign_in_attempt::SignInAttemptCancelStatus;
 use sidekicks_platforms::StopRefusingChild;
-use sidekicks_provider::child_ending::ChildEnding;
 use sidekicks_provider::driver::contract::account::{ProviderSignInEnd, ProviderSignInInput as _};
 use tokio::io::{AsyncReadExt as _, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::account::sign_in::process::{Output, SignInChild};
 use crate::account::sign_in::{
-    ClaudeSignInInput, ERROR_LINE_CAP, Flow, INPUT_CAPACITY, OutputScan, PROMPT_CAPACITY,
+    CONTROL_LINE_CAP, ClaudeSignInInput, ERROR_LINE_CAP, Flow, INPUT_CAPACITY, PROMPT_CAPACITY,
     STOP_GRACE, prompt_channel,
 };
 
@@ -32,16 +32,14 @@ async fn a_cancel_ends_the_flow_where_its_stop_fails() {
     let flow = Flow {
         child: SignInChild::Native(Box::new(child)),
         input: Some(Box::new(input)),
-        output: Box::new(output),
+        output: BufReader::new(Box::new(output) as Output).take(CONTROL_LINE_CAP),
         errors: BufReader::new(Box::new(errors) as Output).take(ERROR_LINE_CAP),
-        ending: ChildEnding::new(STOP_GRACE),
-        scan: OutputScan::default(),
         prompts,
         inputs: received,
         end,
     };
     // The task ends with the test's runtime.
-    let _running = tokio::spawn(flow.run());
+    let _running = tokio::spawn(flow.run(ProviderSignInArm::Browser));
 
     let input = ClaudeSignInInput { inputs };
     // Skip the refused stop's grace, then give the OS real time to report the killed

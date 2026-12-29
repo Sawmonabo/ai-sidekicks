@@ -30,6 +30,7 @@ import { ConsoleThemeReport } from "./appearance/console-theme-report.js";
 import { KeptAppearance } from "./appearance/kept-record.js";
 import { APPEARANCE_FILE_NAME, AppearanceRecordFile } from "./appearance/record-file.js";
 import { installMicrophonePermission } from "./windows/microphone.js";
+import { openExternalUrl } from "./windows/navigation.js";
 import { readAppFacts } from "./bridge/app-facts.js";
 import { answerFilePathAsk } from "./bridge/daemon.js";
 import { FilePathRefs } from "./bridge/file-path/refs.js";
@@ -415,7 +416,10 @@ function startApplication(
       const clipboardCopies = createClipboardCopies(operatingSystem);
       const previewPages = new PreviewPages({
         menuTriggers: PREVIEW_MENU_TRIGGER_SETS[operatingSystem.platform],
-        copyLink: (text, sender) => clipboardCopies.copyToClipboard({ content: { text } }, sender),
+        links: {
+          copy: (text, sender) => clipboardCopies.copyToClipboard({ content: { text } }, sender),
+          open: (address) => openExternalUrl(address, operatingSystem),
+        },
         keyboard: KEYBOARD_INPUT_RULES[operatingSystem.platform],
         link: daemonLink,
         windows: openWindows,

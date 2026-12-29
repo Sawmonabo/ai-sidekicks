@@ -267,6 +267,7 @@ export async function bridgeOverLink(
   const { FilePathRefs } = await import("./file-path/refs.js");
   const { PASTED_IMAGES_FOLDER_NAME, PastedImages } = await import("./native/file-intake.js");
   const { selectMainOperatingSystem } = await import("../operating-system/selection.js");
+  const { shell } = await import("electron");
   const { AppDiagnosticRelay } = await import("../services/app-diagnostic/relay.js");
 
   const log = { write: vi.fn() };
@@ -301,8 +302,8 @@ export async function bridgeOverLink(
     log,
     appDiagnosticRelay: new AppDiagnosticRelay({ link, log, now: () => new Date() }),
     windowContext,
-    // The host's own module, as the handlers write to this machine's disk.
-    operatingSystem,
+    // Use the host's disk behavior and record all browser requests in the Electron mock.
+    operatingSystem: { ...operatingSystem, openWebAddress: shell.openExternal },
   });
   return createPreloadApi([
     ...appFactsSwitches({

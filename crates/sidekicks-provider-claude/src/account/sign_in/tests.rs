@@ -35,22 +35,32 @@ const OWN_BROWSER: &str = "/opt/own/browser";
 /// How long a test waits on the stand-in.
 const WAIT: Duration = Duration::from_secs(10);
 
-// A stand-in for `claude auth login`: records its environment and process id, writes the
-// opener and the address wrapped in a terminal link, then the prompt with no line end, takes
-// a line, refuses it first where `refuses_first`, records the code it took and signs in.
-fn login_stand_in(folder: &Path, address: &str, refuses_first: bool) -> String {
-    let refusal = if refuses_first {
-        "printf 'Invalid code. Please make sure the full code was copied.\\n' >&2\nread -r code\n"
-    } else {
-        ""
-    };
+// The provider keeps the control stream open until the caller reads the callback reply.
+fn login_stand_in(folder: &Path, address: &str) -> String {
+    let authenticate = serde_json::json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": "sign-in-authenticate",
+            "response": { "manualUrl": address, "automaticUrl": "https://claude.ai/automatic" }
+        }
+    });
+    let callback = serde_json::json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": "sign-in-callback", "response": {} }
+    });
     format!(
-        "#!/bin/sh\nenv > '{folder}/environment'\necho $$ > '{folder}/pid'\n\
-             printf 'Opening browser to sign in\\n'\n\
-             printf \"If the browser didn't open, visit:\\n\\033]8;;%s\\007%s\\033]8;;\\007\\n\" \
-             '{address}' '{address}'\n\
-             printf 'Paste code here if prompted > '\nread -r code\n{refusal}\
-             printf '%s\\n' \"$code\" > '{folder}/code'\nprintf 'Login successful.\\n'\n",
+        r#"#!/bin/sh
+env > '{folder}/environment'
+echo $$ > '{folder}/pid'
+IFS= read -r request || exit 1
+case "$request" in *claude_authenticate*) ;; *) exit 1 ;; esac
+printf '%s\n' '{authenticate}'
+IFS= read -r request || exit 1
+printf '%s\n' "$request" > '{folder}/callback'
+printf '%s\n' '{callback}'
+while IFS= read -r ignored; do :; done
+"#,
         folder = folder.display(),
     )
 }
@@ -111,16 +121,16 @@ fn code() -> FreeFormText<PROVIDER_SIGN_IN_CODE_MAX_LEN> {
     FreeFormText::new(PASTED_CODE.to_owned()).expect("a code is free-form text")
 }
 
-// The flow reads a prompt with no line ending, prompts again on refusal, and leaves the
+// An incomplete paste leaves the same prompt and callback available. The flow keeps the
 // person's credentials and browser opener out of the device-code process.
 #[tokio::test]
-async fn device_sign_in_prompts_again_without_exposing_credentials() {
+async fn device_sign_in_accepts_a_corrected_paste_without_exposing_credentials() {
     let root = tempfile::tempdir().expect("a scratch folder is made");
     let record = root.path().join("record");
     tokio::fs::create_dir_all(&record)
         .await
         .expect("the record folder is made");
-    let legs = legs_running(root.path(), login_stand_in(&record, SIGN_IN_ADDRESS, true)).await;
+    let legs = legs_running(root.path(), login_stand_in(&record, SIGN_IN_ADDRESS)).await;
     let recorded = RecordedEvents::default();
     let _recording = recorded.record_until_dropped();
 
@@ -134,27 +144,34 @@ async fn device_sign_in_prompts_again_without_exposing_credentials() {
         .await
         .expect("the sign-in starts");
     assert_eq!(handle.verification_uri.as_str(), SIGN_IN_ADDRESS);
-    assert!(!handle.is_browser_opened_by_provider);
-    for wait in ["first", "second"] {
-        tokio::time::timeout(WAIT, handle.code_prompts.next())
-            .await
-            .unwrap_or_else(|_elapsed| panic!("the {wait} prompt arrives"))
-            .expect("the flow waits for a code");
-        handle
-            .input
-            .write_code(code())
-            .await
-            .expect("the code is written");
-    }
+    tokio::time::timeout(WAIT, handle.code_prompts.next())
+        .await
+        .expect("the prompt arrives")
+        .expect("the flow waits for a code");
+    let partial = FreeFormText::new("incomplete".to_owned()).expect("the paste is text");
+    assert!(handle.input.prepare_code(partial).is_none());
+    handle
+        .input
+        .prepare_code(code())
+        .expect("the paste is complete")
+        .await
+        .expect("the code is written");
     let end = tokio::time::timeout(WAIT, handle.completion)
         .await
         .expect("the flow ends");
 
     assert_eq!(end, ProviderSignInEnd::Finished);
-    let taken = tokio::fs::read_to_string(record.join("code"))
+    let taken = tokio::fs::read(record.join("callback"))
         .await
-        .expect("the stand-in took a code");
-    assert_eq!(taken.trim_end(), PASTED_CODE);
+        .expect("the callback was sent");
+    let frame: serde_json::Value = serde_json::from_slice(&taken).expect("the callback reads");
+    let request = &frame["request"];
+    assert_eq!(request["subtype"], "claude_oauth_callback");
+    let (code, state) = PASTED_CODE
+        .split_once('#')
+        .expect("the paste has both fields");
+    assert_eq!(request["authorizationCode"], code);
+    assert_eq!(request["state"], state);
     let environment = tokio::fs::read_to_string(record.join("environment"))
         .await
         .expect("the stand-in recorded its environment");
@@ -183,7 +200,7 @@ async fn device_sign_in_prompts_again_without_exposing_credentials() {
         recorded
             .texts()
             .iter()
-            .all(|text| !text.contains(PASTED_CODE)),
+            .all(|text| !text.contains(code) && !text.contains(state)),
         "the code reached a log line"
     );
 }
@@ -197,7 +214,7 @@ async fn a_sign_in_address_on_another_host_refuses_and_stops_the_child() {
         .expect("the record folder is made");
     let legs = legs_running(
         elsewhere.path(),
-        login_stand_in(&record, "https://claude.com.example.test/oauth", false),
+        login_stand_in(&record, "https://claude.com.example.test/oauth"),
     )
     .await;
     let error = legs

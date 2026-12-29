@@ -145,11 +145,11 @@ impl HostCli {
 
 #[cfg(target_os = "linux")]
 async fn host_program() -> io::Result<PathBuf> {
-    use crate::linux::address_opening::can_reach_display;
+    use crate::linux::address_opening::windows_interop_enabled;
     use crate::run_folder::RUN_FOLDER_NAME;
 
     if std::env::var_os("WSL_DISTRO_NAME").is_none()
-        || !tokio::task::spawn_blocking(|| can_reach_display(&[])).await?
+        || !tokio::task::spawn_blocking(windows_interop_enabled).await?
     {
         return Err(io::Error::other(InteropDisabled));
     }

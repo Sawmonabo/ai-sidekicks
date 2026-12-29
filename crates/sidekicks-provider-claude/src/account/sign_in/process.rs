@@ -8,11 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use process_wrap::tokio::ChildWrapper;
-use sidekicks_contracts::provider::account::sign_in::ProviderSignInArm;
 use sidekicks_platforms::wsl::CALL_DEADLINE;
 use sidekicks_platforms::{
-    ChildEnd, ChildExit, NO_BROWSER_OPENER, can_open_browser, is_native_spawn_refusal,
-    wrap_child_command,
+    ChildEnd, ChildExit, NO_BROWSER_OPENER, is_native_spawn_refusal, wrap_child_command,
 };
 use sidekicks_provider::child_ending::{ChildEnding, ChildEnds};
 use sidekicks_provider::driver::HelperModeServices;
@@ -22,6 +20,7 @@ use sidekicks_provider::wsl::{self, GuestCommand};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::task::AbortOnDropHandle;
 
+use crate::account::sign_in::STOP_GRACE;
 use crate::account::{ClaudeAccountCommand, ClaudeProbeFolders};
 use crate::spawn::command::compose_claude_command;
 
@@ -31,7 +30,7 @@ const BROWSER_VARIABLE: &str = "BROWSER";
 /// A pipe whose owner may be a local process or the distribution server.
 pub(super) type Output = Box<dyn AsyncRead + Send + Unpin>;
 
-/// The command's standard input for pasted codes.
+/// The command's standard input for private sign-in controls.
 pub(super) type Input = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// A child held until its exit, including when its address is refused.
@@ -45,24 +44,22 @@ pub(super) enum SignInChild {
     },
 }
 
-/// The streams and browser decision of a started sign-in.
+/// The streams of a started sign-in.
 pub(super) struct SignInProcess {
     pub(super) child: SignInChild,
     pub(super) input: Input,
     pub(super) output: Output,
     pub(super) errors: Output,
-    pub(super) is_browser_opened_by_provider: bool,
 }
 
 impl SignInProcess {
-    /// Runs the provider directly in its own environment. A distribution always leaves opening
-    /// the verification address to the client on Windows.
+    /// Only the initiating client opens the verification address. Keep its browser environment
+    /// out of this private control process, including when the provider runs in a distribution.
     pub(super) async fn start(
         sources: &HelperModeServices,
         executable: &ResolvedProviderExecutable,
         arguments: Vec<String>,
         working_folder: &Path,
-        arm: ProviderSignInArm,
         selection: ClaudeProbeFolders,
         start: &mut ProviderSignInStart,
     ) -> io::Result<Self> {
@@ -99,7 +96,6 @@ impl SignInProcess {
                 input: Box::new(child.input),
                 output: Box::new(child.output),
                 errors: Box::new(child.error),
-                is_browser_opened_by_provider: false,
             });
         }
         let mut command = compose_claude_command(
@@ -109,21 +105,16 @@ impl SignInProcess {
             working_folder,
         );
         command
+            .env(BROWSER_VARIABLE, NO_BROWSER_OPENER)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let base = sources.base_environment.snapshot();
         let daemon_pid = std::process::id();
         let (_guard, check) = selection.native_check(start.cancellation.child_token());
         let (receipt, dispatch) = start.native_dispatch();
-        // The browser check reads files and makes a system call, so it runs on the spawner.
         let result = sources
             .spawner
             .run(move || {
-                let opens = arm == ProviderSignInArm::Browser && can_open_browser(&base);
-                if !opens {
-                    command.env(BROWSER_VARIABLE, NO_BROWSER_OPENER);
-                }
                 let mut refused = false;
                 let child = wrap_child_command(command, daemon_pid).spawn_with(|native| {
                     check()?;
@@ -134,12 +125,12 @@ impl SignInProcess {
                         refused = is_native_spawn_refusal(error);
                     })
                 });
-                (child, opens, refused)
+                (child, refused)
             })
             .await;
         // Check the handoff even when the spawner's own reply was lost.
         drop(receipt);
-        let (child, is_browser_opened_by_provider, refused) = result?;
+        let (child, refused) = result?;
         if refused {
             start.native_spawn_refused();
         }
@@ -159,7 +150,6 @@ impl SignInProcess {
                     .expect("the sign-in's errors are piped"),
             ),
             child: SignInChild::Native(child),
-            is_browser_opened_by_provider,
         })
     }
 }
@@ -190,19 +180,38 @@ pub(super) async fn settle_login(command: ClaudeAccountCommand) -> io::Result<()
 }
 
 impl SignInChild {
-    /// Whether the command exited successfully. The flow also drains both pipes while waiting.
-    pub(super) async fn wait(&mut self) -> io::Result<bool> {
+    /// Wait for the writer to exit. The control reply alone names the login outcome.
+    pub(super) async fn wait(&mut self) -> io::Result<()> {
         match self {
-            Self::Native(child) => child.wait().await.map(|status| status.success()),
-            Self::Guest { exit, .. } => {
-                let status = exit.await.map_err(io::Error::other)??;
-                Ok(status.signal_number.is_none() && status.exit_code == 0)
+            Self::Native(child) => child.wait().await.map(drop),
+            Self::Guest { exit, .. } => exit.await.map_err(io::Error::other)?.map(drop),
+        }
+    }
+
+    /// A completed control stream normally exits on EOF. A cancellation requests stop
+    /// immediately. Even a failed stop arms escalation until the writer has actually exited.
+    pub(super) async fn stop(&mut self, completed: bool) -> io::Result<()> {
+        if completed && let Ok(status) = tokio::time::timeout(STOP_GRACE, self.wait()).await {
+            return status;
+        }
+        let mut ending = ChildEnding::new(STOP_GRACE);
+        if let Err(error) = self.ask(&mut ending, ChildEnd::Stop) {
+            tracing::debug!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "Claude Code's sign-in could not be asked to stop"
+            );
+        }
+        tokio::select! {
+            status = self.wait() => status,
+            () = ending.kill_due() => {
+                self.ask(&mut ending, ChildEnd::Kill)?;
+                tokio::time::timeout(STOP_GRACE, self.wait()).await?
             }
         }
     }
 
     /// Requests the end once. The owner of the process handles escalation.
-    pub(super) fn ask(&mut self, ending: &mut ChildEnding, end: ChildEnd) -> io::Result<()> {
+    fn ask(&mut self, ending: &mut ChildEnding, end: ChildEnd) -> io::Result<()> {
         match self {
             Self::Native(child) => ending.ask(&mut **child, end),
             Self::Guest { ends, .. } => {

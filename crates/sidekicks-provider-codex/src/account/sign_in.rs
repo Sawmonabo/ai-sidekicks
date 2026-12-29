@@ -20,8 +20,8 @@ use sidekicks_contracts::provider::account::record::{
     PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAccountId, ProviderAuthMode,
 };
 use sidekicks_contracts::provider::account::sign_in::{
-    PROVIDER_SIGN_IN_CODE_MAX_LEN, PROVIDER_SIGN_IN_USER_CODE_MAX_LEN,
-    PROVIDER_SIGN_IN_VERIFICATION_URI_MAX_LEN, ProviderSignInArm,
+    PROVIDER_SIGN_IN_USER_CODE_MAX_LEN, PROVIDER_SIGN_IN_VERIFICATION_URI_MAX_LEN,
+    ProviderSignInArm,
 };
 use sidekicks_contracts::sign_in_attempt::SignInAttemptCancelStatus;
 use sidekicks_contracts::web_address::HttpsAddress;
@@ -75,9 +75,6 @@ enum CodexAccountSignInError {
     /// Codex may have saved credentials without a usable challenge and completion.
     #[error("the Codex sign-in could not be verified")]
     UnverifiedLogin,
-    /// The sign-in takes no pasted code: its page finishes it with Codex itself.
-    #[error("Codex's sign-in takes no pasted code")]
-    TakesNoCode,
     /// Codex's account read answered in a shape this build cannot read.
     #[error("Codex's account read answered in a shape that could not be read")]
     StatusUnreadable,
@@ -313,7 +310,6 @@ pub(super) async fn start_codex_sign_in(
         user_code: shown.user_code,
         // Codex's reply names no bound: its own wait ends the login with its completion.
         expires_at: None,
-        is_browser_opened_by_provider: false,
         code_prompts: Box::pin(futures::stream::empty()),
         input: Box::new(CodexSignInInput { inputs }),
         completion: async move {
@@ -671,13 +667,6 @@ fn read_login_id(message: &str) -> Option<String> {
 }
 
 impl ProviderSignInInput for CodexSignInInput {
-    fn write_code(
-        &self,
-        _code: FreeFormText<PROVIDER_SIGN_IN_CODE_MAX_LEN>,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
-        async { Err(CodexAccountSignInError::TakesNoCode.into()) }.boxed()
-    }
-
     fn cancel(&self) -> BoxFuture<'_, Result<SignInAttemptCancelStatus, DriverError>> {
         async move {
             let (answer, answered) = oneshot::channel();
@@ -706,7 +695,6 @@ impl From<CodexAccountSignInError> for DriverError {
             )
             .into(),
             CodexAccountSignInError::UnverifiedLogin
-            | CodexAccountSignInError::TakesNoCode
             | CodexAccountSignInError::StatusUnreadable
             | CodexAccountSignInError::NoFinishedSignIn => Self::Internal(Box::new(error)),
         }

@@ -108,6 +108,7 @@ export interface BridgeHandlerServices {
     MainOperatingSystem,
     | "microphoneSettings"
     | "openLoginItems"
+    | "openWebAddress"
     | "installedEditors"
     | "flushesFolderAfterRename"
     | "unobtrusiveWindows"
@@ -160,10 +161,7 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
       if (address?.protocol !== "https:" || address.origin !== state.relayOrigin) {
         throw new Error("Refused to open a sign-in page outside the relay.");
       }
-      // A browser failure can repeat the authorization URL in main's bridge log.
-      return openExternalUrl(state.authorizationUrl).catch(() => {
-        throw new Error("The browser could not open the sign-in page.");
-      });
+      return openExternalUrl(state.authorizationUrl, operatingSystem);
     } finally {
       clearTimeout(deadline);
       close();
@@ -389,7 +387,7 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
       if (typeof url !== "string") {
         throw new TypeError("An outside address is a string.");
       }
-      return openExternalUrl(url, operatingSystem);
+      return openExternalUrl(url, operatingSystem, true);
     },
     [BRIDGE_CHANNELS.openInEditor]: async (event, request) => {
       const { ref, line: requestedLine } = parseEditorOpenRequest(request);

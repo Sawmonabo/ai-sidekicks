@@ -109,7 +109,6 @@ describe("the generated web address checks", () => {
       const response = {
         attemptId: "attempt",
         verificationUri: `${padding}${text}`,
-        isBrowserOpenedByProvider: false,
       };
       expect(validateProviderAccountSignInResponse(response)).toBe(https !== null);
     },

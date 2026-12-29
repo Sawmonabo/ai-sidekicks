@@ -529,19 +529,17 @@ interface ProviderAccountUsageListResponse {
 // request names only the account, or the provider for a new one, the daemon authors the invocation
 // itself, and no client-supplied string is ever executed.
 //
-// SHAPE MIRRORS THE PROVIDER'S OWN, deliberately: the pinned Codex login-start returns either an
-// authorization URL or a device code with its verification URL, and the pinned Claude flow prints a
-// URL and accepts a pasted code. THE REQUEST NAMES THE ARM, `browser` or `deviceCode`, and the
-// sign-in runs it. Naming none, a sign-in started at the machine runs the browser arm and one
-// started from another device runs device code, the arm that needs no callback; another device
-// naming `browser` is refused `provider.account.signInUnsupported`, because the browser arm calls
-// back to this machine (Codex's `127.0.0.1:1455`), which that device cannot reach. A client that
-// knows no browser reaches its person names `deviceCode`. A Codex sign-in runs
-// `account/login/start {type: "chatgpt"}` on the browser arm and `{type: "chatgptDeviceCode"}` on
-// device code. A Claude Code sign-in on device code opens no browser here and ends at its `Paste
-// code here if prompted` prompt (https://code.claude.com/docs/en/authentication), which the broker
-// reports as `signInCodeRequested` and the person answers with
-// `provider.account.signInCode.submit`. A sign-in on an account registered with a pasted key or
+// The initiating client opens the provider's address once and keeps it available for copying.
+// The request can name `browser` or `deviceCode`. A local start defaults to `browser`. A start
+// from another device defaults to `deviceCode` and cannot request `browser` because the callback
+// runs on this machine. A client without a reachable browser also requests `deviceCode`.
+// Codex returns the authorization URL from `account/login/start {type: "chatgpt"}` or the
+// verification URL and code from `{type: "chatgptDeviceCode"}`.
+// Claude Code's `claude_authenticate` returns the URLs for one exchange. A local browser opens
+// `automaticUrl` and Claude Code receives the callback. A device-code sign-in or a response
+// without an automatic URL uses `manualUrl`. The broker reports `signInCodeRequested` only for
+// this manual flow. The person answers with `provider.account.signInCode.submit`.
+// A sign-in on an account registered with a pasted key or
 // token is refused `provider.account.signInUnsupported` on either arm: pasting a new one replaces
 // it. A start the provider itself refuses, such as Codex's device code on a server that has not
 // turned it on, is refused `provider.unavailable` with the provider's words as
@@ -580,7 +578,6 @@ interface ProviderAccountSignInResponse {
   verificationUri: string; // where the person completes the flow — the provider's own URL, verbatim
   userCode?: string; // present on a device-code arm; the person types it at `verificationUri`
   expiresAt?: string; // RFC 3339 UTC, where the provider bounds the attempt; null/absent = the provider published no bound. A whitelisted field (Spec-025 §Brokered interactive sign-in), admitted under the same parse-and-validate rule as the others: parsed to an RFC 3339 instant, required to be in the future and within the provider's documented attempt ceiling, and OMITTED rather than surfaced where it fails either test. It is a bound on an attempt, not provider state — it carries no OAuth, PKCE, or credential field.
-  isBrowserOpenedByProvider: boolean; // true where the provider opened the address in a browser itself (Claude Code's browser arm): the client opens nothing, and still draws `Open the sign-in page` with the address
 }
 
 // The provider can finish just before Stop. While the broker is saving that result, it
@@ -598,17 +595,18 @@ type ProviderAccountSignInAttemptCancelResponse =
   | { status: "completed"; outcome: "succeeded" | "failed" | "expired" | "canceled" }
   | { status: "notFound" };
 
-// The code a Claude Code sign-in page shows when the browser cannot reach Claude Code's local
-// callback, sent after `signInCodeRequested`. It is written to that sign-in process's input and
+// The code and state from Claude Code's manual page, sent after `signInCodeRequested`.
+// The driver writes them to the sign-in process as a `claude_oauth_callback` request and
 // nowhere else. It is a one-time authorization code bound to that flow's own PKCE verifier in the
 // provider's process, not credential material (I-023-10), and it is never logged, stored, evented or
-// echoed. `notFound` answers an attempt that is not waiting for a code.
+// echoed. An incomplete paste answers `mismatched` and leaves the same prompt open.
+// `notFound` answers an attempt that is not waiting for a code.
 interface ProviderAccountSignInCodeSubmitRequest {
   attemptId: string;
   code: string;
 }
 interface ProviderAccountSignInCodeSubmitResponse {
-  status: "submitted" | "notFound";
+  status: "submitted" | "mismatched" | "notFound";
 }
 
 // Read-shaped live tail of registry changes for this machine (Plan-005 streaming primitive, the
@@ -640,8 +638,7 @@ type ProviderAccountNotification =
   // `Code expired · Sign in again`. An attempt a newer start replaced settles `failed` with no
   // `failureReason`; the person's own `Cancel` settles `canceled`.
   // The fifth field the broker may emit (Spec-025 §Brokered interactive sign-in): the provider is
-  // waiting for the code its sign-in page shows. A typed state the broker reads from Claude Code's
-  // paste prompt, never the prompt's text; the sign-in card then shows
+  // waiting for the code its manual sign-in page shows. The sign-in card then shows
   // `Paste the code the sign-in page shows` with `Finish sign-in`.
   | { kind: "signInCodeRequested"; attemptId: string }
   | {

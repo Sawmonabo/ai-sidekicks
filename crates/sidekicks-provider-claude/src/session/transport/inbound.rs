@@ -413,6 +413,52 @@ pub(crate) struct ClaudeControlFrameReader {
     once_reported: OnceReportedDiagnostics,
 }
 
+impl ClaudeControlResponse {
+    /// Decodes a routed control response without recording diagnostics. A missing id leaves the
+    /// answer unassignable, while a malformed outcome still belongs to its request.
+    pub(super) fn read(frame: &str) -> Option<Self> {
+        let (body, request_id) = read_object::<ControlResponseFrame>(frame)
+            .and_then(|frame| frame.response)
+            .and_then(|mut body| body.request_id.take().map(|request_id| (body, request_id)))?;
+        // An error of the wrong type must not disappear from a contradictory success.
+        let error = body
+            .error
+            .map(|raw| serde_json::from_str::<String>(raw.get()));
+        let outcome = match (body.subtype.as_deref(), error) {
+            (Some("error"), Some(Ok(error))) => ClaudeControlOutcome::Refused {
+                error: read_provider_words(&error)
+                    .map_or_default(|words| words.as_str().to_owned()),
+                error_code: body
+                    .error_code
+                    .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+                    .filter(|code| {
+                        !code.is_empty() && bound_diagnostic_token(code) == code.as_str()
+                    }),
+            },
+            (Some("success"), None) if body.error_code.is_none() => {
+                ClaudeControlOutcome::Success(ClaudeControlAnswer {
+                    response: body.response,
+                    permission_reports: None,
+                    pending_user_dialog_requests: body.pending_user_dialog_requests.map(
+                        |pending| {
+                            pending
+                                .0
+                                .into_iter()
+                                .filter_map(|entry| entry.request_id)
+                                .collect()
+                        },
+                    ),
+                })
+            }
+            _ => ClaudeControlOutcome::Malformed,
+        };
+        Some(Self {
+            request_id,
+            outcome,
+        })
+    }
+}
+
 impl ClaudeControlFrameReader {
     /// A reader for the process running `provider_session_id` on `account`, its diagnostics naming
     /// the account as it is at each one; empty for a short read that names no account.
@@ -556,56 +602,18 @@ impl ClaudeControlFrameReader {
 
     /// Reads a `control_response` frame's text; `None`, recorded, when it names no request id.
     pub(crate) fn read_response(&mut self, frame: &str) -> Option<ClaudeControlResponse> {
-        let Some((body, request_id)) = read_object::<ControlResponseFrame>(frame)
-            .and_then(|frame| frame.response)
-            .and_then(|mut body| body.request_id.take().map(|request_id| (body, request_id)))
-        else {
+        let Some(answer) = ClaudeControlResponse::read(frame) else {
             self.report_malformed("control_response");
             return None;
         };
-        // An error of the wrong type must not disappear from a contradictory success.
-        let error = body
-            .error
-            .map(|raw| serde_json::from_str::<String>(raw.get()));
-        let outcome = match (body.subtype.as_deref(), error) {
-            (Some("error"), Some(Ok(error))) => ClaudeControlOutcome::Refused {
-                error: read_provider_words(&error)
-                    .map_or_default(|words| words.as_str().to_owned()),
-                error_code: body
-                    .error_code
-                    .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
-                    .filter(|code| {
-                        !code.is_empty() && bound_diagnostic_token(code) == code.as_str()
-                    }),
-            },
-            (Some("success"), None) if body.error_code.is_none() => {
-                ClaudeControlOutcome::Success(ClaudeControlAnswer {
-                    response: body.response,
-                    permission_reports: None,
-                    pending_user_dialog_requests: body.pending_user_dialog_requests.map(
-                        |pending| {
-                            pending
-                                .0
-                                .into_iter()
-                                .filter_map(|entry| entry.request_id)
-                                .collect()
-                        },
-                    ),
-                })
-            }
-            _ => {
-                emit_driver_diagnostic(&self.record(
-                    DriverDiagnosticKind::ControlFrameMalformed,
-                    "control_response".to_owned(),
-                    "a control response did not identify a valid outcome",
-                ));
-                ClaudeControlOutcome::Malformed
-            }
-        };
-        Some(ClaudeControlResponse {
-            request_id,
-            outcome,
-        })
+        if matches!(answer.outcome, ClaudeControlOutcome::Malformed) {
+            emit_driver_diagnostic(&self.record(
+                DriverDiagnosticKind::ControlFrameMalformed,
+                "control_response".to_owned(),
+                "a control response did not identify a valid outcome",
+            ));
+        }
+        Some(answer)
     }
 
     /// Records an answer for an id this process never issued, which says the process is broken.

@@ -276,7 +276,6 @@ function answerSignIn(
     verificationUri: "https://provider.example.test/device",
     userCode: "WXYZ-1234",
     expiresAt: new Date(settledAtMilliseconds + SIGN_IN_CODE_LIFETIME_MS).toISOString(),
-    isBrowserOpenedByProvider: false,
   };
 }
 

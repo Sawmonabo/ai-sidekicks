@@ -30,11 +30,11 @@ import { createPreviewView, showSignInWindow } from "#main/windows/factory.js";
 import type { MainDaemonClient } from "../daemon/client/process.js";
 import { observeDock } from "./dock.js";
 import { PageDebugger } from "./debugger.js";
-import { type CopyLink, installPageMenu } from "./menu.js";
+import { type PageLinks, installPageMenu } from "./menu.js";
 
 interface PageOptions {
   readonly menuTriggers: PreviewMenuTriggerSet;
-  readonly copyLink: CopyLink;
+  readonly links: PageLinks;
   readonly keyboard: KeyboardInputRules;
   readonly pageId: PreviewPageId;
   readonly sessionId: SessionId | undefined;
@@ -214,7 +214,7 @@ export class HostedPage {
     });
     installPageMenu(
       contents,
-      options.copyLink,
+      options.links,
       (params) => {
         const result = this.debugger.triggers.menu(params);
         if (result) {

@@ -676,8 +676,8 @@ pub enum ProviderAccountNotification {
         /// The account.
         account_id: ProviderAccountId,
     },
-    /// A brokered sign-in waits for the code its sign-in page shows, read from the provider's
-    /// prompt and never its text; `provider.account.signInCode.submit` answers it.
+    /// A brokered sign-in waits for the code on the provider's page.
+    /// `provider.account.signInCode.submit` answers this request.
     SignInCodeRequested {
         /// The attempt.
         attempt_id: FreeFormText<PROVIDER_SIGN_IN_ATTEMPT_ID_MAX_LEN>,

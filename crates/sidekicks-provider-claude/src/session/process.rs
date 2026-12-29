@@ -54,13 +54,13 @@ use crate::mcp::config::ClaudeProjectToolServers;
 use crate::run::routes::ClaudeRunRoutes;
 use crate::session::control_requests::ClaudeControlRequests;
 use crate::session::errors::{ClaudeSessionError, ClaudeUnansweredCause};
-use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::{ClaudeControlGuard, ClaudeProcessChannel};
 use crate::session::transport::control::{ClaudeControlRequest, ClaudeControlSubtype};
 use crate::session::transport::inbound::{
     ClaudeControlAnswer, ClaudeInboundAnswer, ClaudeInboundRequestEvent, ClaudeInboundRequestId,
 };
 use crate::session::transport::user_message::{ClaudeUserFrame, ClaudeWriteAttempt};
+use crate::session::transport::{CLAUDE_REQUEST_DEADLINE, compose_control_request, compose_line};
 use crate::spawn::arguments::{CLAUDE_MCP_CONFIG_FLAG, CLAUDE_SETTINGS_FLAG};
 use crate::spawn::command::compose_claude_command;
 use crate::spawn::environment::CLAUDE_OAUTH_TOKEN_DESCRIPTOR_VARIABLE;
@@ -216,14 +216,6 @@ pub(crate) struct ClaudeCodeProcess {
     document_environment: BTreeMap<Cow<'static, str>, String>,
     // The process's place in the export register while it exports for a session.
     _export: Option<ClaudeExportRegistration>,
-}
-
-#[derive(Serialize)]
-struct ControlRequestLine<'line> {
-    #[serde(rename = "type")]
-    frame_type: &'static str,
-    request_id: &'line str,
-    request: &'line ClaudeControlRequest,
 }
 
 #[derive(Serialize)]
@@ -702,11 +694,7 @@ impl ClaudeCodeProcess {
         answer_by: Option<Instant>,
     ) -> Result<ClaudeControlAnswer, ClaudeSessionError> {
         let pending = self.requests.open(request.subtype())?;
-        let line = compose_line(&ControlRequestLine {
-            frame_type: "control_request",
-            request_id: &pending.request_id(),
-            request: &request,
-        });
+        let line = compose_control_request(&pending.request_id(), &request);
         let guard = current.map(|check| LineGuard::request(check, &request));
         let remaining = || {
             answer_by.map_or(deadline, |end| {
@@ -781,14 +769,6 @@ fn compose_withdrawal_line(request_id: &str) -> Vec<u8> {
         frame_type: "control_cancel_request",
         request_id,
     })
-}
-
-// One input line: the frame's JSON and its newline.
-fn compose_line(frame: &impl Serialize) -> Vec<u8> {
-    let mut line = serde_json::to_vec(frame)
-        .expect("an input frame holds only strings, numbers and JSON, which always serialize");
-    line.push(b'\n');
-    line
 }
 
 // Ends once `initialize` has waited its deadline outside the start-up hooks: the clock runs only

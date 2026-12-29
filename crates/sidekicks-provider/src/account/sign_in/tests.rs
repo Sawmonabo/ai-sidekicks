@@ -139,9 +139,14 @@ impl ScriptedFlow {
 }
 
 impl ProviderSignInInput for ScriptedInput {
-    fn write_code(&self, code: Code) -> BoxFuture<'_, Result<(), DriverError>> {
-        lock(&self.written).push(code.into_string());
-        async { Ok(()) }.boxed()
+    fn prepare_code(&self, code: Code) -> Option<BoxFuture<'_, Result<(), DriverError>>> {
+        Some(
+            async move {
+                lock(&self.written).push(code.into_string());
+                Ok(())
+            }
+            .boxed(),
+        )
     }
 
     fn cancel(&self) -> BoxFuture<'_, Result<SignInAttemptCancelStatus, DriverError>> {
@@ -215,7 +220,6 @@ impl ProviderSignInLegs for ScriptedLegs {
                 .expect("an https address"),
             user_code: None,
             expires_at: None,
-            is_browser_opened_by_provider: false,
             code_prompts: code_prompts.boxed(),
             input: Box::new(ScriptedInput {
                 end: end_sender,

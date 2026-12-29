@@ -78,6 +78,7 @@ export interface OpenWindowsOptions {
     | "unobtrusiveWindows"
     | "configureWindowRendering"
     | "configureDocumentShortcuts"
+    | "openWebAddress"
     | "keepsRunningWithNoWindow"
   >;
 }

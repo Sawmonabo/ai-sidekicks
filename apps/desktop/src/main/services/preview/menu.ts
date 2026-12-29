@@ -4,15 +4,18 @@ import {
   type MenuItemConstructorOptions,
   type WebContents,
 } from "electron";
-import { openExternalUrl } from "#main/windows/navigation.js";
+import { classifyNavigation } from "#main/windows/navigation.js";
 
-/** Link copies stay with their originating preview while the platform write is queued. */
-export type CopyLink = (text: string, sender: WebContents) => Promise<void>;
+/** Main's local link actions. A queued copy stays with its originating preview. */
+export interface PageLinks {
+  readonly copy: (text: string, sender: WebContents) => Promise<void>;
+  readonly open: (address: string) => Promise<void>;
+}
 
 /** Only a local press may show the menu or invoke OS actions. */
 export function installPageMenu(
   contents: WebContents,
-  copyLink: CopyLink,
+  links: PageLinks,
   isRelayed: (params: ContextMenuParams) => boolean,
   onFailure: (message: string) => void,
   navigate: ((kind: "back" | "forward" | "reload") => void) | undefined,
@@ -80,17 +83,17 @@ export function installPageMenu(
       items.push({
         label: "Copy link",
         click: () => {
-          void copyLink(linkURL, contents).catch(() => {
+          void links.copy(linkURL, contents).catch(() => {
             onFailure("Couldn’t copy the link.");
           });
         },
       });
     const address = linkURL || contents.getURL();
-    if (["http:", "https:"].includes(URL.parse(address)?.protocol ?? ""))
+    if (classifyNavigation(address, []).kind === "external")
       items.push({
         label: "Open in the default browser",
         click: () => {
-          void openExternalUrl(address).catch(() => {
+          void links.open(address).catch(() => {
             onFailure("Couldn’t open the address in the default browser.");
           });
         },

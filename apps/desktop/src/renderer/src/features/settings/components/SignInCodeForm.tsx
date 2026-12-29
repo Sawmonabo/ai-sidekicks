@@ -13,6 +13,8 @@ export function SignInCodeForm<AttemptId extends string>(props: {
   /** The prompt's owner, or the prompt itself when an attempt can ask more than once. */
   readonly scope: object;
   readonly disabled?: boolean | undefined;
+  /** Keep the prompt above the field in a compact row with its submit button. */
+  readonly rowClassName?: string;
   readonly submit: (request: {
     attemptId: AttemptId;
     code: string;
@@ -23,6 +25,7 @@ export function SignInCodeForm<AttemptId extends string>(props: {
 }): ReactNode {
   const { scope, attemptId, submit } = props;
   const failureId = useId();
+  const fieldId = useId();
   const field = useRef<HTMLInputElement>(null);
   const latch = useGenerationLatch();
   const { value, publish } = useSubjectScopedState<Submission>(scope, attemptId, () => "waiting");
@@ -63,14 +66,16 @@ export function SignInCodeForm<AttemptId extends string>(props: {
   };
 
   return (
-    <form className="meridian-accounts__resupply" onSubmit={send}>
+    <form className={props.rowClassName ?? "meridian-accounts__resupply"} onSubmit={send}>
+      {props.rowClassName && <label htmlFor={fieldId}>{CODE_PROMPT}</label>}
       <input
+        id={fieldId}
         ref={field}
         type="password"
-        aria-label={CODE_PROMPT}
+        aria-label={props.rowClassName ? undefined : CODE_PROMPT}
         aria-invalid={value === "mismatched"}
         aria-describedby={hasFailed ? failureId : undefined}
-        placeholder={CODE_PROMPT}
+        placeholder={props.rowClassName ? undefined : CODE_PROMPT}
         size={CODE_PROMPT.length}
         className="meridian-form__input"
         autoComplete="off"

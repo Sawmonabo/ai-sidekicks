@@ -187,7 +187,6 @@ impl Reservation {
             verification_uri,
             user_code,
             expires_at,
-            is_browser_opened_by_provider,
             code_prompts,
             input,
             completion,
@@ -228,7 +227,6 @@ impl Reservation {
             verification_uri,
             user_code,
             expires_at,
-            is_browser_opened_by_provider,
         };
         let unheard = !opening.deliver(response, &stopping).await;
         if (is_cancel_asked || unheard)

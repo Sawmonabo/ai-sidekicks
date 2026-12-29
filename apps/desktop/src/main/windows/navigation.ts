@@ -22,11 +22,7 @@
 // would have built from the page's request. Only a blank document: the renderer draws into it, and
 // a second copy of the console document would be a second renderer with stores of its own.
 //
-// External `http(s)` targets go to the OS browser through a main-owned `shell.openExternal`
-// call behind a scheme allowlist. Everything else (`file:`, `javascript:`, `data:`, `blob:`, a
-// custom scheme another app registered) is refused with no side effect, because
-// `shell.openExternal` hands a string to the OS handler registry and an unfiltered call is a
-// local-code-execution primitive.
+// Only validated web targets go to the OS browser. Other schemes could run a local program.
 //
 // `classifyNavigation` is pure and touches no Electron API, so every arm is unit-testable.
 
@@ -58,11 +54,10 @@ export interface InWindowOrigin {
 /** What a window may do with a navigation target. */
 export type NavigationVerdict =
   | { readonly kind: "in-window" }
-  | { readonly kind: "external" }
+  | { readonly kind: "external"; readonly href: string }
   | { readonly kind: "refused"; readonly reason: string };
 
 const IN_WINDOW: NavigationVerdict = { kind: "in-window" };
-const EXTERNAL: NavigationVerdict = { kind: "external" };
 
 /**
  * Classifies one navigation target against the origins a window may navigate within.
@@ -91,7 +86,11 @@ export function classifyNavigation(
   }
 
   if (webAddressFault(parsedUrl) === null) {
-    return EXTERNAL;
+    // The URL parser repairs missing slashes, backslashes and embedded newlines.
+    if (!/^[a-z]+:\/\/[^/]/iu.test(targetUrl) || /[\s\p{Cc}"\\]/u.test(targetUrl)) {
+      return { kind: "refused", reason: "unparsable navigation target" };
+    }
+    return { kind: "external", href: parsedUrl.href };
   }
 
   return { kind: "refused", reason: "navigation target is outside every allowed scheme" };
@@ -100,33 +99,42 @@ export function classifyNavigation(
 /**
  * Opens a web address, or the exact privacy pane main offers a bridge caller. Deferred by one
  * turn because `setWindowOpenHandler` runs inside Chromium's window-open path, and Electron's
- * security guidance opens externally from a deferred callback. The target is re-classified
- * here because this is the single place a URL reaches `shell.openExternal`; a guard that
- * depends on the caller classifying first is not a guard. The rejection names the class, not
- * the target.
+ * security guidance opens externally from a deferred callback. Recheck even when the caller
+ * already classified the address. Only the bridge may supply the privacy pane.
  */
 export async function openExternalUrl(
   targetUrl: string,
-  operatingSystem?: Pick<MainOperatingSystem, "microphoneSettings">,
+  operatingSystem: Pick<MainOperatingSystem, "openWebAddress" | "microphoneSettings">,
+  allowMicrophoneSettings = false,
 ): Promise<void> {
   // With no in-window origins the verdict is `external` or `refused`.
   const verdict = classifyNavigation(targetUrl, []);
-  if (verdict.kind === "refused" && targetUrl !== operatingSystem?.microphoneSettings) {
+  const isPrivacyPane = allowMicrophoneSettings && targetUrl === operatingSystem.microphoneSettings;
+  if (verdict.kind === "refused" && !isPrivacyPane) {
     throw new Error(`Refused to open an outside address: ${verdict.reason}.`);
   }
   await new Promise<void>((resolve) => {
     setImmediate(resolve);
   });
-  await shell.openExternal(targetUrl);
+  try {
+    if (isPrivacyPane) await shell.openExternal(targetUrl);
+    else if (verdict.kind === "external") {
+      if (operatingSystem.openWebAddress) await operatingSystem.openWebAddress(verdict.href);
+      else await shell.openExternal(verdict.href);
+    }
+  } catch {
+    // A native error can contain the full command, including a one-time sign-in address.
+    throw new Error("The operating system could not open the address.");
+  }
 }
 
 /**
  * Opens a link the window itself asked for, from a seam with no caller to hand a failure to:
  * the refusal or the OS failure goes to main's log, and that log is the record.
  */
-function openExternalFromWindow(targetUrl: string, log: NavigationLog): void {
-  openExternalUrl(targetUrl).catch((error: unknown) => {
-    log.write({
+function openExternalFromWindow(targetUrl: string, policy: NavigationPolicy): void {
+  openExternalUrl(targetUrl, policy.operatingSystem).catch((error: unknown) => {
+    policy.log.write({
       level: "error",
       source: LOG_SOURCE,
       message: `an outside address was not opened: ${describeFailure(error)}`,
@@ -170,7 +178,7 @@ function decideNavigation(
   event: Electron.Event,
   targetUrl: string,
   seam: string,
-  log: NavigationLog,
+  policy: NavigationPolicy,
 ): void {
   const verdict = classifyNavigation(targetUrl, inWindowOrigins());
   if (verdict.kind === "in-window") {
@@ -181,10 +189,10 @@ function decideNavigation(
   event.preventDefault();
 
   if (verdict.kind === "external") {
-    openExternalFromWindow(targetUrl, log);
+    openExternalFromWindow(targetUrl, policy);
     return;
   }
-  log.write({
+  policy.log.write({
     level: "warning",
     source: LOG_SOURCE,
     message: `refused a ${seam}: ${verdict.reason}`,
@@ -204,22 +212,25 @@ export type ChildWindowOpener = (
 /** The document a child window starts on: blank, written into by the renderer that opened it. */
 const BLANK_DOCUMENT_URL = "about:blank";
 
+interface NavigationPolicy {
+  readonly openChildWindow: ChildWindowOpener;
+  readonly log: NavigationLog;
+  readonly operatingSystem: Pick<MainOperatingSystem, "openWebAddress">;
+}
+
 /**
  * Installs the navigation policy on one window's document. Called from the locked window
  * factory, so the locked `webPreferences` block and this policy are installed together or not at
  * all.
  */
-export function installNavigationPolicy(
-  webContents: WebContents,
-  openChildWindow: ChildWindowOpener,
-  log: NavigationLog,
-): void {
+export function installNavigationPolicy(webContents: WebContents, policy: NavigationPolicy): void {
+  const { openChildWindow, log } = policy;
   webContents.on("will-navigate", (event: Electron.Event, targetUrl: string) => {
-    decideNavigation(event, targetUrl, "navigation", log);
+    decideNavigation(event, targetUrl, "navigation", policy);
   });
 
   webContents.on("will-redirect", (event: Electron.Event, targetUrl: string) => {
-    decideNavigation(event, targetUrl, "redirect", log);
+    decideNavigation(event, targetUrl, "redirect", policy);
   });
 
   webContents.setWindowOpenHandler(({ url, frameName, features }) => {
@@ -238,7 +249,7 @@ export function installNavigationPolicy(
     }
     const verdict = classifyNavigation(url, inWindowOrigins());
     if (verdict.kind === "external") {
-      openExternalFromWindow(url, log);
+      openExternalFromWindow(url, policy);
     } else if (verdict.kind === "refused") {
       log.write({
         level: "warning",

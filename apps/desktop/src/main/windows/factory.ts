@@ -63,7 +63,11 @@ export interface SharedWindowOptions {
   /** The title bar each window is built with, and how a test build keeps it out of the way. */
   readonly operatingSystem: Pick<
     MainOperatingSystem,
-    "titleBar" | "unobtrusiveWindows" | "configureWindowRendering" | "configureDocumentShortcuts"
+    | "titleBar"
+    | "unobtrusiveWindows"
+    | "configureWindowRendering"
+    | "configureDocumentShortcuts"
+    | "openWebAddress"
   >;
 }
 
@@ -171,7 +175,7 @@ function constructLockedWindow(options: LockedWindowOptions): RendererWindow {
   attachWindowView(baseWindow, view);
 
   const webContents = view.webContents;
-  installNavigationPolicy(webContents, options.openChildWindow, options.log);
+  installNavigationPolicy(webContents, options);
   pairCloses(baseWindow, webContents);
   webContents.on("page-title-updated", (_event, title: string) => {
     baseWindow.setTitle(title);

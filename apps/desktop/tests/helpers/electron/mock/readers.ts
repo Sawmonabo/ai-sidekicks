@@ -47,6 +47,7 @@ export async function testWindowFrame(): Promise<
   WindowFrame & { readonly log: RecordingWindowLog }
 > {
   const { LINUX_MAIN_OPERATING_SYSTEM } = await import("#main/operating-system/linux.js");
+  const { shell } = await import("electron");
   return {
     bounds: { x: 0, y: 25, width: 1200, height: 800 },
     reveal: { isMaximized: false, isFullScreen: false },
@@ -57,7 +58,7 @@ export async function testWindowFrame(): Promise<
       drain: vi.fn<MainDiagnosticLog["drain"]>(() => Promise.resolve()),
       lastWriteFailure: null,
     },
-    operatingSystem: LINUX_MAIN_OPERATING_SYSTEM,
+    operatingSystem: { ...LINUX_MAIN_OPERATING_SYSTEM, openWebAddress: shell.openExternal },
   };
 }
 

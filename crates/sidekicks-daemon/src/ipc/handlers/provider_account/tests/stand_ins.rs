@@ -8,13 +8,10 @@ use futures::StreamExt as _;
 use futures::future::BoxFuture;
 use secrecy::SecretString;
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
-use sidekicks_contracts::provider::account::sign_in::{
-    PROVIDER_SIGN_IN_CODE_MAX_LEN, ProviderSignInArm,
-};
+use sidekicks_contracts::provider::account::sign_in::ProviderSignInArm;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::sign_in_attempt::SignInAttemptCancelStatus;
 use sidekicks_contracts::web_address::HttpsAddress;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
@@ -77,7 +74,6 @@ impl ProviderSignInLegs for EndlessSignIn {
                     .expect("an https address"),
                 user_code: None,
                 expires_at: None,
-                is_browser_opened_by_provider: false,
                 code_prompts: futures::stream::pending().boxed(),
                 input: Box::new(EndlessSignIn),
                 completion: futures::future::pending().boxed(),
@@ -96,13 +92,6 @@ impl ProviderSignInLegs for EndlessSignIn {
 }
 
 impl ProviderSignInInput for EndlessSignIn {
-    fn write_code(
-        &self,
-        _code: FreeFormText<PROVIDER_SIGN_IN_CODE_MAX_LEN>,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
-        unreachable!("no code is pasted")
-    }
-
     fn cancel(&self) -> BoxFuture<'_, Result<SignInAttemptCancelStatus, DriverError>> {
         unreachable!("no sign-in is canceled")
     }
