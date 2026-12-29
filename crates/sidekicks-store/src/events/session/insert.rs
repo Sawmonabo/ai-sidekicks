@@ -5,7 +5,7 @@
 //! typed event names, is written to its own columns, and so is the workflow run whose own event it
 //! is, so no write or read parses the payload for either. A piece of a run's reply or reasoning is
 //! stamped with the row it joins: the newest earlier piece of the same run, type, provider message
-//! and block, unless its run's turn end or rollback ended that row since, decided here once so
+//! and block, unless that row has since closed, decided here once so
 //! every read sees the same rows; a stored part of a tool completion's patched files joins its
 //! completion's row the same way, keyed by the completion's own id, and carries its place in the
 //! file list. A tool completion's row is stamped with the call it completes, so the call's patch
@@ -24,13 +24,14 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 
+use crate::database::schema::SESSION_EVENTS_RUN_INDEX;
 use crate::database::schema::recovery::ProjectionCursorState;
 use crate::database::statement::DATABASE_NOW_SQL;
 use crate::events::content::append::stored_index;
 use crate::events::content::codec::{BodyEncoder, StoredBody};
 use crate::events::session::appender::UnsequencedEventEnvelope;
 use crate::events::session::ownership::{READ_ONLY, writable};
-use crate::transcript::rejoin::ROW_ENDING_EVENT_TYPES_SQL;
+use crate::transcript::rejoin::row_ending_sql;
 
 /// The instant the daemon's clock counts from: the first read of [`monotonic_ns_now`], which the
 /// daemon's start makes, so zero is the start.
@@ -67,7 +68,7 @@ pub const TOOL_CALL_ID_PAYLOAD_KEY: &str = "toolCallId";
 // The row a new piece joins, as its first piece's sequence: the run's newest piece of its type
 // under its key, unless an event ending the run's rows came after it, so a row takes pieces until
 // exactly the events that end it. The newest piece is one search of the key's covering index, and
-// the end check one search of the run-and-type index per ending type, with no sort.
+// the end check seeks by run and type, with no sort.
 static JOINED_ROW_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT coalesce(newest.joins_sequence, newest.sequence)
@@ -77,10 +78,10 @@ static JOINED_ROW_SQL: LazyLock<String> = LazyLock::new(|| {
               ORDER BY piece.sequence DESC
               LIMIT 1) AS newest
       WHERE NOT EXISTS (
-        SELECT 1 FROM session_events AS ended
-         WHERE ended.session_id = @session_id AND ended.type IN ({row_ends})
+        SELECT 1 FROM session_events AS ended INDEXED BY {SESSION_EVENTS_RUN_INDEX}
+         WHERE ended.session_id = @session_id AND {row_ends}
            AND ended.run_id = @run_id AND ended.sequence > newest.sequence)",
-        row_ends = *ROW_ENDING_EVENT_TYPES_SQL,
+        row_ends = row_ending_sql("ended"),
     )
 });
 
@@ -383,33 +384,72 @@ mod tests {
         assert_eq!((rows, cursors), (1, 0));
     }
 
-    // Killed by a piece after its run's turn end or rollback joining the row that event closed, by
-    // that row still listed as taking pieces, by the run's end closing a row, by a read that does
-    // not join a row's pieces into its body, and by a piece of another run joining under the same
-    // key.
+    #[derive(Clone, Copy, Debug)]
+    enum ReplyRun {
+        Lead,
+        Helper,
+        NumberedHelper,
+    }
+
+    // A provider helper with no numbered turn must finish its last reply at completion.
+    // An open turn still accepts late pieces after its run ends. The read and the next write
+    // must agree on which rows are open, even when another run uses the same key.
     #[rstest]
     #[case::a_rollback(
+        ReplyRun::Lead,
         "agent.run.rolledBack",
         json!({ "runVersion": 2, "targetPosition": 0 }),
         true
     )]
     #[case::a_turn_end(
+        ReplyRun::Lead,
         "agent.turn.completed",
         json!({ "runVersion": 1, "turnNumber": 1 }),
         true
     )]
     #[case::a_run_end(
+        ReplyRun::Lead,
+        "agent.run.completed",
+        json!({ "runVersion": 2, "previousState": "running", "newState": "completed" }),
+        false
+    )]
+    #[case::a_helper_end_without_a_turn(
+        ReplyRun::Helper,
+        "agent.run.completed",
+        json!({ "runVersion": 2, "previousState": "running", "newState": "completed" }),
+        true
+    )]
+    #[case::a_helper_end_before_its_turn_end(
+        ReplyRun::NumberedHelper,
         "agent.run.completed",
         json!({ "runVersion": 2, "previousState": "running", "newState": "completed" }),
         false
     )]
     fn an_event_ending_a_row_ends_the_rejoin_of_its_key(
+        #[case] run: ReplyRun,
         #[case] ending_type: &str,
         #[case] mut ending_payload: Value,
         #[case] is_row_ending: bool,
     ) {
         let log = SessionTestLog::new(schema_parts());
         let other_run = RunId::try_from(mint_uuid_v7()).expect("a run id");
+        if matches!(run, ReplyRun::Helper | ReplyRun::NumberedHelper) {
+            log.run_queued(log.run_id, Some(other_run));
+        }
+        if matches!(run, ReplyRun::NumberedHelper) {
+            log.write(
+                json!({
+                    "type": "agent.turn.started",
+                    "payload": {
+                        "sessionId": log.session_id,
+                        "runId": log.run_id,
+                        "runVersion": 1,
+                        "turnNumber": 1,
+                    },
+                }),
+                None,
+            );
+        }
         let (anchor, _) = log.reply("m1", Some((0, 1)), "Before ");
         let (joined, _) = log.reply("m1", Some((0, 1)), "the end.");
         let (other, _) = log.piece(

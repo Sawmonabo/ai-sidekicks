@@ -298,7 +298,7 @@ impl SessionEventRecord {
                             run_id,
                             &observed_at,
                         )?;
-                        let ended_rows = rows.forget_ended(&event, run_id);
+                        let ended_rows = rows.forget_ended(&event, run_id, stored);
                         changes.push(SessionStreamChange {
                             cursor,
                             event,

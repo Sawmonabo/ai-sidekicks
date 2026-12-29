@@ -2,8 +2,8 @@
 //! for every row still taking pieces, its id, where its next piece starts and, for a reply drawn as
 //! markdown, its block cut past its last frozen start, and for every child run the stream met, its
 //! running event count and why it failed. A stream that first meets a row or a child partway seeds
-//! it with one indexed read; a row is let go, with the starts its cut left unsent, at its run's
-//! turn end or rollback, and a child at its end. A large piece's text is loaded only for a row
+//! it with one indexed read. The event closing a row sends its remaining block starts, and a
+//! child is let go at its end. A large piece's text is loaded only for a row
 //! whose cut reads it. Only a reply's or reasoning's pieces are placed: a tool completion goes out
 //! whole.
 
@@ -35,7 +35,7 @@ use sidekicks_store::events::content::codec::{
     StoredBodyColumns, stored_body_columns_sql, stored_body_encoding_sql, stored_body_length_sql,
 };
 use sidekicks_store::events::session::read::{payload_damage_of, readable_event_sql};
-use sidekicks_store::transcript::rejoin::is_row_ending_event_type;
+use sidekicks_store::transcript::rejoin::row_ending_sql;
 
 use crate::run::read::{FailureCauseRead, RunStateReader, read_run_failure_cause};
 use crate::run::transitions::is_run_terminal_event_type;
@@ -51,12 +51,14 @@ static PAGE_PIECES_SQL: LazyLock<String> = LazyLock::new(|| {
         "SELECT event.sequence, event.joins_sequence,
             event.join_key IS NOT NULL AND event.type IN ('{reply}', '{reasoning}'),
             event.content_payload IS NOT NULL,
-            CASE WHEN {length} <= @inline_max THEN event.content_payload END, {encoding}, {length}
+            CASE WHEN {length} <= @inline_max THEN event.content_payload END, {encoding}, {length},
+            {ends_rows}
        FROM session_events AS event
       WHERE event.session_id = @session_id
         AND event.sequence IN (SELECT value FROM json_each(@sequences))",
         reply = SessionEventType::AgentMessageSent.as_str(),
         reasoning = SessionEventType::AgentThinkingUpdated.as_str(),
+        ends_rows = row_ending_sql("event"),
         length = stored_body_length_sql("event"),
         encoding = stored_body_encoding_sql("event"),
     )
@@ -116,6 +118,8 @@ pub struct StreamedPiece {
     joins_sequence: Option<i64>,
     /// Whether the event is a piece of a run's reply or reasoning, the only events placed in a row.
     is_piece: bool,
+    /// Whether this event closes its run's open rows.
+    ends_rows: bool,
     /// Its body's UTF-8 length and its text when it can travel inline; `None` with no body.
     body: Option<(u64, Option<String>)>,
 }
@@ -191,6 +195,7 @@ pub fn read_streamed_pieces(
                 StreamedPiece {
                     joins_sequence: row.get(1)?,
                     is_piece: row.get(2)?,
+                    ends_rows: row.get(7)?,
                     body,
                 },
             );
@@ -468,18 +473,18 @@ impl TranscriptStreamState {
         }))
     }
 
-    /// Lets go of what `event`, filed under `run_id`, ends: the run's open rows at a turn's end or
-    /// its rollback, and the run itself at its end. Every open row ends here, including reasoning
-    /// and rows with no markdown cut.
+    /// Close the rows that `event` ends according to its stored facts, including reasoning and
+    /// rows with no markdown cut. Release the child tally when the run ends.
     pub fn forget_ended(
         &mut self,
         event: &EventEnvelope,
         run_id: RunId,
+        stored: Option<&StreamedPiece>,
     ) -> Option<BoundedVec<SessionStreamEndedRow, 1, { usize::MAX }>> {
         let event_type = event.event_type.0.as_str();
         let is_run_end = is_run_terminal_event_type(event_type);
         let mut ended_rows = Vec::new();
-        if is_row_ending_event_type(event_type) {
+        if stored.is_some_and(|piece| piece.ends_rows) {
             let ended: Vec<i64> = self
                 .open_rows
                 .iter()

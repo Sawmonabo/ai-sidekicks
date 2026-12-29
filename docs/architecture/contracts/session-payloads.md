@@ -155,7 +155,8 @@ type SessionStreamFrame =
       // agent.run.rolledBack supersedes held rows above the lowest cut at their epoch or later.
       // Child runs carry their summary as of this event. Pieces name the first event and UTF-8
       // byte offset, text (size above the inline cap) and block starts or cut failure.
-      // endedRows finishes blocks at turn end or rollback. Tool completions arrive whole once.
+      // endedRows finishes blocks at turn end or rollback. For provider helpers without a
+      // numbered turn, the final run event finishes them. Tool completions arrive whole once.
       // Read patches separately through transcript.patch.list.
       changes: Array<{
         cursor: EventCursor;

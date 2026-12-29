@@ -4,8 +4,7 @@
 //! and joins each row's later pieces into its body through the head it read. A row whose first
 //! piece lies in a range the session skipped stands at its first readable piece. A body's size is
 //! the sum of the lengths its pieces' payloads state, so a large one is never loaded to size it. A
-//! row stops taking pieces at its run's turn end or rollback, one set of events for the join and
-//! the end alike.
+//! row stops taking pieces at the same boundary for writes, reads and the live stream.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -16,13 +15,17 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::event::declared_variants::CONTENT_LENGTH_PAYLOAD_KEY;
 use sidekicks_contracts::event::envelope::EventEnvelope;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::content::{
     StoredRowBody, TranscriptRowContent, transcript_row_content_of,
 };
-use sidekicks_contracts::transcript::turn_attribution::TURN_END_EVENT_TYPES;
+use sidekicks_contracts::transcript::turn_attribution::{
+    TURN_END_EVENT_TYPES, TURN_STARTED_EVENT_TYPE,
+};
 use sidekicks_contracts::wire::integer::SafeInt;
 
+use crate::database::schema::{RUN_FINAL_EVENT_TYPES_SQL, SESSION_EVENTS_RUN_INDEX};
 use crate::database::sql_list::sql_list_of;
 use crate::events::content::codec::{
     DecodedStretch, StoredBodyColumns, StoredBodyPlace, stored_body_columns_sql,
@@ -34,23 +37,36 @@ use crate::events::session::read::{
 use crate::events::session::skipped_ranges::outside_skipped_ranges_sql;
 use crate::transcript::whole_patch::{OMITTED_PATCHES_PAYLOAD_KEY, PATCH_OUTPUT_PAYLOAD_KEY};
 
-// The event types after which no later piece joins a run's row, so its row has ended: a turn's
-// end and the run's rollback. The run's own end is not one: a run the daemon ends keeps taking its
-// open turn's last text until the provider ends that turn.
-static ROW_ENDING_EVENT_TYPES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
-    TURN_END_EVENT_TYPES
-        .into_iter()
-        .chain([SessionEventType::AgentRunRolledBack.as_str()])
-        .collect()
-});
-
-/// The event types that end a run's rows, as a SQL list of quoted words.
-pub(crate) static ROW_ENDING_EVENT_TYPES_SQL: LazyLock<String> =
-    LazyLock::new(|| sql_list_of(ROW_ENDING_EVENT_TYPES.iter().copied()));
-
-/// Whether an event of `event_type` ends its run's rows, as `ROW_ENDING_EVENT_TYPES_SQL` lists.
-pub fn is_row_ending_event_type(event_type: &str) -> bool {
-    ROW_ENDING_EVENT_TYPES.contains(&event_type)
+/// A turn keeps taking late text until its own end or a rollback, even after the daemon ends
+/// the run. A provider helper without a numbered turn has only its final run event to close
+/// its rows. Keep the type list indexable and probe the run's history only on a final event.
+pub fn row_ending_sql(event_alias: &str) -> String {
+    let ordinary = sql_list_of(
+        TURN_END_EVENT_TYPES
+            .into_iter()
+            .chain([SessionEventType::AgentRunRolledBack.as_str()]),
+    );
+    format!(
+        "({event_alias}.type IN ({ordinary}, {final_types}) AND CASE
+           WHEN {event_alias}.type NOT IN ({final_types}) THEN 1
+           WHEN EXISTS (
+             SELECT 1 FROM session_events AS started INDEXED BY {SESSION_EVENTS_RUN_INDEX}
+              WHERE started.session_id = {event_alias}.session_id
+                AND started.type = '{TURN_STARTED_EVENT_TYPE}'
+                AND started.run_id = {event_alias}.run_id
+                AND started.sequence < {event_alias}.sequence) THEN 0
+           ELSE EXISTS (
+             SELECT 1 FROM session_events AS queued INDEXED BY {SESSION_EVENTS_RUN_INDEX}
+              WHERE queued.session_id = {event_alias}.session_id AND queued.type = '{queued}'
+                AND queued.run_id = {event_alias}.run_id
+                AND queued.sequence < {event_alias}.sequence
+                AND json_valid(queued.payload)
+                AND json_extract(queued.payload, '$.reachedBy') = '{helper}')
+         END)",
+        final_types = *RUN_FINAL_EVENT_TYPES_SQL,
+        queued = SessionEventType::AgentRunQueued.as_str(),
+        helper = <&'static str>::from(ChildRunProvenance::ProviderSubagent),
+    )
 }
 
 /// Whether the event aliased `event_alias` is a stored part of a patch-bearing completion, which
@@ -201,8 +217,7 @@ static ROW_MEMBERS_SQL: LazyLock<String> = LazyLock::new(|| {
 
 // The rows of a run, each given as its sequence and its last piece's, that nothing has ended
 // through the head: no event ending its run's rows after its last piece, the same events that
-// close the join a later piece takes. Each probe is one search of an index, so a long row costs no
-// more than a short one.
+// close the join a later piece takes. Seek by run and type regardless of the row's length.
 static UNENDED_ROWS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT row.sequence
@@ -211,12 +226,12 @@ static UNENDED_ROWS_SQL: LazyLock<String> = LazyLock::new(|| {
          ON row.session_id = @session_id AND row.sequence = json_extract(given.value, '$[0]')
       WHERE row.run_id IS NOT NULL
         AND NOT EXISTS (
-          SELECT 1 FROM session_events AS ended
-           WHERE ended.session_id = @session_id AND ended.type IN ({row_ends})
+          SELECT 1 FROM session_events AS ended INDEXED BY {SESSION_EVENTS_RUN_INDEX}
+           WHERE ended.session_id = @session_id AND {row_ends}
              AND ended.run_id = row.run_id
              AND ended.sequence > json_extract(given.value, '$[1]') AND ended.sequence <= @head
              AND {readable_ended})",
-        row_ends = *ROW_ENDING_EVENT_TYPES_SQL,
+        row_ends = row_ending_sql("ended"),
         readable_ended = readable_event_sql("ended"),
     )
 });
@@ -395,7 +410,7 @@ where
     }
 
     /// Which of `rows`, each a row's sequence and its last piece's through `head`, still take
-    /// pieces: a row of a run that no turn end or rollback of its run has followed.
+    /// pieces according to [`row_ending_sql`].
     pub fn unended_rows(&self, rows: &[(i64, i64)], head: i64) -> rusqlite::Result<HashSet<i64>> {
         if rows.is_empty() {
             return Ok(HashSet::new());
