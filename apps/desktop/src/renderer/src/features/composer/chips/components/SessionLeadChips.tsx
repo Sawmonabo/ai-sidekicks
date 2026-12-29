@@ -74,19 +74,23 @@ export function SessionLeadProvider(
   // A first-request refusal can move the payer back without changing the binding. A snapshot
   // can skip the refusal entirely. In both cases the service must resolve the session again.
   const standing = useSessionStore(props.sessionStore, selectStandingEvents);
-  const placement = useSessionStore(props.sessionStore, (state) => state.windowPlacementCount);
+  // Keep the binding and account streams live while the first snapshot settles. A failed
+  // snapshot still lets the controls open, and a later recovery resolves the payer again.
+  const placement = useSessionStore(props.sessionStore, (state) =>
+    state.windowPlacementCount === 0 && state.readFailureCount === 0
+      ? undefined
+      : state.windowPlacementCount,
+  );
   const switched = standing.findLast((event) => {
     const change =
       payloadOf(event, AGENT_PROVIDER_BINDING_CHANGED_EVENT) ??
       payloadOf(event, AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT);
     return change !== undefined && change.agentId === lead?.agentId;
   });
-  const sessionRevision = [placement, switched?.sequence] as const;
-  // The first snapshot replaces the provisional revision. Give it time to cancel those reads.
-  const immediateInitialSubscribe = placement > 0;
+  const sessionRevision =
+    placement === undefined ? null : ([placement, switched?.sequence] as const);
   const { accounts, identities, listing } = useDriverCatalog(bridge, clock, {
     enabled: binding !== undefined,
-    immediateInitialSubscribe,
     sessionId,
     binding,
     sessionRevision,
@@ -108,9 +112,12 @@ export function SessionLeadProvider(
       binding?.largerWindow,
     ]),
     () =>
-      provider === undefined || accounts.state.kind === "not-loaded" || unavailable
+      sessionRevision === null ||
+      provider === undefined ||
+      accounts.state.kind === "not-loaded" ||
+      unavailable
         ? undefined
-        : createLeadRead(bridge, clock, { sessionId, provider }, immediateInitialSubscribe),
+        : createLeadRead(bridge, clock, { sessionId, provider }),
   );
   // A provider or another window can move the controls while this one stays open.
   const settingsRead = settings.read;

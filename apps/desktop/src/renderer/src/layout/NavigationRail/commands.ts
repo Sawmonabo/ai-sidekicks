@@ -120,7 +120,8 @@ export function buildNavigationCommands(
     id: RAIL_NAVIGATION_DETAILS[destination].commandId,
     title: RAIL_NAVIGATION_DETAILS[destination].title,
     group: CONSOLE_COMMAND_GROUP,
-    description: `Opens the ${destination === "settings" ? "Settings" : RAIL_ENTRY_TEMPLATES[destination].label} screen.`,
+    description: `Opens the ${RAIL_ENTRY_TEMPLATES[destination].label} screen.`,
+    actPhrase: `opens ${RAIL_ENTRY_TEMPLATES[destination].label}`,
     keywords: RAIL_NAVIGATION_DETAILS[destination].keywords,
     run: () => {
       warmDestination(screenRegistry, destination);

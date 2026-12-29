@@ -40,23 +40,19 @@ export function useDriverCatalog(
   ]);
   // A failed registry read still allows the service to resolve the catalog's own accounts.
   const listing = useWindowTriggeredRead(bridge.transportReconnect, bridge, key, () =>
-    accounts.state.kind === "not-loaded"
+    sessionRevision === null || accounts.state.kind === "not-loaded"
       ? undefined
-      : createDriverCatalogRead(
-          bridge,
-          clock,
-          sessionId === undefined ? {} : { sessionId },
-          scope.immediateInitialSubscribe,
-        ),
+      : createDriverCatalogRead(bridge, clock, sessionId === undefined ? {} : { sessionId }),
   );
   return { accounts, registry, identities, listing };
 }
 
 interface CatalogScope {
   readonly enabled?: boolean;
-  readonly immediateInitialSubscribe?: boolean;
   readonly sessionId?: SessionId;
   readonly binding?: AgentProviderBinding | undefined;
-  /** A session snapshot or lead settlement may have moved the payer without changing a pin. */
-  readonly sessionRevision?: readonly [placement: number, switchSequence: number | undefined];
+  /** Null until the first session read settles. A later snapshot or switch can change the payer. */
+  readonly sessionRevision?:
+    | readonly [placement: number, switchSequence: number | undefined]
+    | null;
 }

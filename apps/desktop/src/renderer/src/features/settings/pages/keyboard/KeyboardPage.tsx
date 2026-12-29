@@ -101,6 +101,7 @@ export function KeyboardPage(): ReactNode {
       }
     } finally {
       attempt.settle(() => setSaving(false));
+      attempt.release();
     }
   }
 
