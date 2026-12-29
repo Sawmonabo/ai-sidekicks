@@ -71,6 +71,7 @@ export function ProviderCommands({
   const isCurrent = () => providers?.state.status === "served" && providers.isCurrent?.() !== false;
   const bridge = usePlatformBridge();
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [rulesOpen, setRulesOpen] = useState(false);
   const { name, provider, places } = section;
   const controls = sectionControls(section);
   const route = useContext(SettingsRouteContext);
@@ -236,8 +237,10 @@ export function ProviderCommands({
             />
           ))}
         </ProviderDisclosure>
-        <ProviderDisclosure control={controls.rules}>
-          <ProviderRules key={ruleSources} section={section} />
+        <ProviderDisclosure control={controls.rules} onOpenChange={setRulesOpen}>
+          <ReadVisibilityContext.Provider value={visible && rulesOpen}>
+            <ProviderRules key={ruleSources} section={section} />
+          </ReadVisibilityContext.Provider>
         </ProviderDisclosure>
         <ProviderImport provider={provider} />
       </div>

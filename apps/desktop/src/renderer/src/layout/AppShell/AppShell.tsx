@@ -7,7 +7,7 @@
 
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import type { BellReading } from "#renderer/store/attention/bell.js";
-import { useId, useLayoutEffect, useRef, useSyncExternalStore } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
 import { MachineFolderDialog } from "./MachineFolderDialog.js";
 import { WindowToasts } from "./WindowToasts.js";
@@ -74,9 +74,9 @@ export interface AppShellProps {
 /** The window's chrome around the routed screen. */
 export function AppShell(props: AppShellProps): React.JSX.Element {
   const { context, screenRegistry, palette, lastSettingsPage } = props;
-  const { frameStore } = context;
+  const { bridge, frameStore, uiStateStore } = context;
   const { reading } = useAttention();
-  const { machines } = context.bridge;
+  const { machines } = bridge;
   const bell = machines?.bell;
   const notices = useSyncExternalStore<BellReading>(
     bell?.subscribe ?? subscribeToNothing,
@@ -93,8 +93,14 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   const isWindowFocused = useWindowStore(frameStore, (state) => state.isWindowFocused);
   const covered = props.isUnderBootCover || palette.open || isModalDialogOpen;
   const isForeground = props.isActiveWindow && isWindowFocused && !covered;
-  useMarkAttentionSeen(context.bridge, frameStore, route, reading, isForeground && !isBehindList);
-  const sessionsTrackWidth = useSessionsTrackWidth(context.uiStateStore);
+  useMarkAttentionSeen(bridge, frameStore, route, reading, isForeground && !isBehindList);
+  const sessionsTrackWidth = useSessionsTrackWidth(uiStateStore);
+  // The list follows its own selection. A committed width can rewrap headings
+  // and shift row positions, while a screen-only change leaves them alone.
+  const sessionList = useMemo(
+    () => <SessionList bridge={bridge} frameStore={frameStore} uiStateStore={uiStateStore} />,
+    [bridge, frameStore, uiStateStore, sessionsTrackWidth.widthPx],
+  );
   const sessionsListId = useId();
   const notificationsListId = useId();
   const railChords = useRailChords(props.readBoundChord);
@@ -250,7 +256,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
       sessionsTrack={
         sessionsTrackList === "sessions" || isSessionDetail ? (
           <section id={sessionsListId} aria-label="Sessions">
-            {props.isUnderBootCover ? null : <SessionList {...context} />}
+            {props.isUnderBootCover ? null : sessionList}
           </section>
         ) : sessionsTrackList === "notifications" ? (
           <NotificationsList
@@ -281,7 +287,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
         <>
           <MachineFolderDialog />
           <SessionTransferDialog />
-          <SessionSearch bridge={context.bridge} frameStore={frameStore} />
+          <SessionSearch bridge={bridge} frameStore={frameStore} />
           <CommandPalette
             {...palette}
             frameStore={frameStore}

@@ -13,6 +13,7 @@ import { UnsentText } from "#renderer/components/UnsentText/UnsentText.js";
 import { Dialog } from "@base-ui/react/dialog";
 import { OverlayDialogPopup } from "#renderer/components/OverlayPopups/OverlayDialogPopup.js";
 import type { SwitchQuestion } from "./hooks/useMachineSwitch.js";
+import { useMemo } from "react";
 import { createPortal, flushSync } from "react-dom";
 
 import { WindowHoverLabel } from "#renderer/components/HoverLabel/WindowHoverLabel.js";
@@ -53,6 +54,7 @@ import { CommandPalette } from "#renderer/layout/CommandPalette/CommandPalette.j
 import { describePaletteScope } from "#renderer/layout/CommandPalette/describe-scope.js";
 import { isViewRoute } from "#renderer/store/window/layout/views.js";
 import {
+  type SessionViewActions,
   SessionViewsContext,
   useSessionViews,
 } from "#renderer/store/window/hooks/useSessionViews.js";
@@ -252,7 +254,38 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
 
   const clock = useClock();
   const { updateReading } = appStores;
-  const isActiveWindow = windows.list()[0]?.store === frameStore;
+  // The snapshot changes when any window's views move. A floating view can
+  // also become visible when a drag ends without changing the window list.
+  const windowList = windows.list();
+  const isActiveWindow = windowList[0]?.store === frameStore;
+  const viewActions = useMemo<SessionViewActions>(
+    () => ({
+      ...actions,
+      isFrameFolded,
+      isCommandTarget: detachedPane
+        ? isActiveWindow
+        : windows.commandWindow()?.store === frameStore,
+      canCloseView: layout.views.length > 1,
+      isOnScreen: (id) => windows.showing(id) !== undefined,
+      canOpenInNewWindow: (id) =>
+        !bridge.web && windows.showing(id)?.store.getState().layout.views.length !== 1,
+      openBeside: (id, cursor, move) => windows.openBeside(frameStore, id, cursor, move),
+      openInNewWindow: (id) => windows.openInNewWindow(id),
+      closeView: () => windows.closeView(frameStore),
+    }),
+    [
+      actions,
+      isFrameFolded,
+      detachedPane,
+      isActiveWindow,
+      windows,
+      windowList,
+      windows.drag?.floating,
+      frameStore,
+      layout.views.length,
+      bridge.web,
+    ],
+  );
 
   // No session opens before the service has answered, since opening one reads it.
   const sessionStore = useActiveSessionStore(
@@ -279,22 +312,7 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
 
   const drag = useViewDrag(windows, screenContext, ownerWindow);
   return (
-    <SessionViewsContext
-      value={{
-        ...actions,
-        isFrameFolded,
-        isCommandTarget: detachedPane
-          ? isActiveWindow
-          : windows.commandWindow()?.store === frameStore,
-        canCloseView: layout.views.length > 1,
-        isOnScreen: (id) => windows.showing(id) !== undefined,
-        canOpenInNewWindow: (id) =>
-          !bridge.web && windows.showing(id)?.store.getState().layout.views.length !== 1,
-        openBeside: (id, cursor, move) => windows.openBeside(frameStore, id, cursor, move),
-        openInNewWindow: (id) => windows.openInNewWindow(id),
-        closeView: () => windows.closeView(frameStore),
-      }}
-    >
+    <SessionViewsContext value={viewActions}>
       {hasServiceAnswered ? <WindowTitle {...props} /> : null}
       <PreviewKeyContext value={previewContext}>
         <BoundChordContext value={readBoundChord}>
