@@ -24,8 +24,8 @@ use sidekicks_platforms::real_path;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
-use sidekicks_store::database::schema::SchemaParts;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
+use sidekicks_store::database::schema::{SchemaPart, SchemaParts};
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
 use tempfile::TempDir;
@@ -111,6 +111,12 @@ impl ExecutionRootFixture {
     /// The fixture over a database made from `schema`, which holds at least the worktree tables,
     /// whose every git call goes through `git`, its repository made with the test's own git.
     pub async fn with(schema: SchemaParts, git: GitRunner) -> Self {
+        // The gate checks for a started lead even in workspace and workflow tests.
+        // A caller supplying the session schema keeps its full runs part.
+        let schema = schema.with_part(SchemaPart::new(
+            "runs",
+            "CREATE TABLE runs (run_id TEXT NOT NULL PRIMARY KEY, parent_run_id TEXT) STRICT;",
+        ));
         let database = TestDatabase::new(schema);
         let log = open_log(&database, None).await;
         let scratch = tempfile::tempdir().expect("a scratch folder");
@@ -444,8 +450,7 @@ pub struct StoredWorkspace {
 }
 
 /// Reads a run in the session crate's `runs` table as an agent's run for [`RUNNING_AGENT_ID`],
-/// and any other as a workflow run, as the session crate's lookup tells them apart; only a test
-/// whose schema holds `runs` re-attaches through it.
+/// and any other as a workflow run, as the session crate's lookup tells them apart.
 struct RunsTableHolders {
     reads: Arc<DatabaseReadPool>,
 }
