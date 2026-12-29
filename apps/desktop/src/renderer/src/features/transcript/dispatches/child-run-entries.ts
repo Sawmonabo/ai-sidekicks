@@ -87,10 +87,13 @@ export class ChildRunIndex {
     (entry) => entry,
   );
 
-  /** Fold one row in, after every row admitted before it. */
-  public admit(row: ProjectedTranscriptRow): void {
+  /** Fold one row in and identify a child anchored here, if any. */
+  public admit(row: ProjectedTranscriptRow): string | undefined {
     this.#admitChildRunSummary(row);
     this.#admitHandoff(row);
+    if (this.#childRunEntries.positionOf(row.id) !== undefined) return row.childRunSummary?.runId;
+    const position = this.#handoffEntries.positionOf(row.id);
+    return position === undefined ? undefined : this.#handoffEntries.at(position)?.childRunId;
   }
 
   /**

@@ -1,7 +1,5 @@
-// One row the row renderer draws, behind the memo that keeps a frame from redrawing it. The
-// viewport's row memo cannot hold, since its `renderRow` callback closes over a window that is new
-// on every admitted event; the boundary is drawn lower, so React compares the props the row
-// renderer is handed and bails out of the card when none moved.
+// A text continuation gives only the growing row a fresh viewport renderer. Structural changes
+// can still reach every mounted row, so this memo keeps each unchanged card in place.
 
 import { memo } from "react";
 

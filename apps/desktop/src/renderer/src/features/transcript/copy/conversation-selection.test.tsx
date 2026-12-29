@@ -18,6 +18,7 @@ import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.
 import { FixtureBridgeProvider } from "#test/helpers/app/frame-fixtures.js";
 import { EMPTY_SESSION_SCENARIO } from "#fixtures/scenarios/empty-session.js";
 import { SessionStore } from "#renderer/store/session/store.js";
+import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { WINDOWED_ROW_INDEX_ATTRIBUTE } from "#renderer/lib/windowed-row-markers.js";
 import { sampleRunRow, sampleUserMessageRow } from "#test/helpers/transcript/event-row-samples.js";
 import { PreparedBodiesContext } from "../rows/prepared-bodies.js";
@@ -187,7 +188,11 @@ describe("a selection across the conversation", () => {
       id: "ran",
       type: "agent.toolCall.completed",
       actor: "Claude",
-      payload: { toolName: "bash", contentLength: "first line\n  second line".length },
+      payload: {
+        toolName: "bash",
+        toolWord: "Command",
+        contentLength: "first line\n  second line".length,
+      },
       content: { status: "available", body: "first line\n  second line" },
     });
     const { container } = render(
@@ -215,7 +220,7 @@ describe("a selection across the conversation", () => {
       </FixtureBridgeProvider>,
     );
     expect(await copyOfDrawnRows(container)).toStrictEqual({
-      text: ["line one\n\nline two", "bash\nfirst line\n  second line"].join("\n\n"),
+      text: ["line one\n\nline two", "Command\nfirst line\n  second line"].join("\n\n"),
     });
   });
 
@@ -225,43 +230,54 @@ describe("a selection across the conversation", () => {
       id: "request",
       type: "agent.toolCall.invoked",
       actor: "Claude",
-      payload: { toolName: "bash", contentLength: LARGE_OUTPUT_BYTES },
+      payload: { toolName: "bash", toolWord: "Command", contentLength: LARGE_OUTPUT_BYTES },
       content: { status: "large", contentLength: LARGE_OUTPUT_BYTES },
     });
-    const ran = {
+    const store = new SessionStore({ sessionId: opening.sessionId });
+    store.initialize({ shape: "project", cursor: opening.sequence - 1, entities: [] });
+    store.apply({
       ...opening,
-      toolResult: { id: "result", arguments: opening.content, payload: undefined, failed: false },
-    };
+      kind: opening.type,
+      occurredAt: opening.timestamp,
+      payload: { ...opening.payload },
+    });
+    // Opening a large input updates its own event, independently of the result.
+    function PairedTool(): React.JSX.Element {
+      const input = useSessionStore(store, (state) => state.transcript[0]?.content);
+      return (
+        <ToolRow
+          row={{
+            ...opening,
+            toolResult: { id: "result", arguments: input, payload: undefined, failed: false },
+          }}
+          density="expanded"
+          footnotes={new FootnoteRegistry()}
+          onDensityToggle={() => undefined}
+        />
+      );
+    }
     const reads: string[] = [];
-    const fullBodyReads = new FullBodyReads(
-      new SessionStore({ sessionId: ran.sessionId }),
-      async ({ source }) => {
-        if (source.kind !== "stored") return expect.fail("the selection reads a stored tool call");
-        const { rowId } = source;
-        reads.push(rowId);
-        return {
-          status: "served",
-          value: {
-            status: "available",
-            offset: 0,
-            nextOffset: null,
-            body: rowId === "request" ? "complete input" : output,
-          },
-        };
-      },
-    );
+    const fullBodyReads = new FullBodyReads(store, async ({ source }) => {
+      if (source.kind !== "stored") return expect.fail("the selection reads a stored tool call");
+      const { rowId } = source;
+      reads.push(rowId);
+      return {
+        status: "served",
+        value: {
+          status: "available",
+          offset: 0,
+          nextOffset: null,
+          body: rowId === "request" ? "complete input" : output,
+        },
+      };
+    });
     const fixture = createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO });
     const copiedOutput = vi.spyOn(fixture.bridge.native, "copyToClipboard");
     const { container } = render(
       <FixtureBridgeProvider fixture={fixture}>
         <FullBodyReadsContext value={fullBodyReads}>
           <div {...{ [WINDOWED_ROW_INDEX_ATTRIBUTE]: "0" }}>
-            <ToolRow
-              row={ran}
-              density="expanded"
-              footnotes={new FootnoteRegistry()}
-              onDensityToggle={() => undefined}
-            />
+            <PairedTool />
           </div>
         </FullBodyReadsContext>
       </FixtureBridgeProvider>,
@@ -269,7 +285,7 @@ describe("a selection across the conversation", () => {
     const row = container.firstElementChild ?? expect.fail("the call is drawn");
     const heading = document
       .createTreeWalker(row, NodeFilter.SHOW_TEXT, (node) =>
-        node.textContent === "bash" ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP,
+        node.textContent === "Command" ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP,
       )
       .nextNode();
     expect(row.textContent).toContain("Show full output");
@@ -280,13 +296,13 @@ describe("a selection across the conversation", () => {
       characterOffsetWithin(row, heading ?? expect.fail("the heading is drawn"), 2),
       {
         ...END_ROWS_ONLY,
-        rowText: () => ({ flavor: "text", text: `Claude\nbash\n${output}` }),
+        rowText: () => ({ flavor: "text", text: `Claude\nCommand\n${output}` }),
         rowBodyText: () => output,
       },
     );
-    expect(copied).toStrictEqual({ text: `sh\n${output}` });
+    expect(copied).toStrictEqual({ text: `mmand\n${output}` });
     expect(reads).toEqual([]);
-    fireEvent.click(within(container).getByText(/^Input \(/));
+    fireEvent.click(within(container).getByRole("button", { name: /^Show full input \(/ }));
     expect(await within(container).findByText("complete input")).toBeDefined();
     await act(async () => {
       fireEvent.click(within(container).getByRole("button", { name: "Copy output" }));

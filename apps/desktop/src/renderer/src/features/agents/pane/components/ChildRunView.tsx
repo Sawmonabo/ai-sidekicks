@@ -261,6 +261,7 @@ export function ChildRunView(props: {
       ) : conversation === undefined || !hasDocument ? null : (
         childConversation.renderer()?.({
           ...conversation,
+          hasLaterChildPage: page.hasUnreadEntries,
           messageAnchorCursor: isFollowing ? undefined : (page.entries[0]?.cursor ?? liveStart),
           readChildPage: (afterCursor) => {
             setFollowing(false);

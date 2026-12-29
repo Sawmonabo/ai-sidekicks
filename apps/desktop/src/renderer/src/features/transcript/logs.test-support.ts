@@ -101,6 +101,7 @@ export function toolRowEventAt(index: number): ProjectedSessionEvent {
     payload: {
       sessionId: SESSION_ID,
       toolName: `tool_${String(index)}`,
+      toolWord: `tool_${String(index)}`,
       toolCallId: `call-${String(index)}`,
       [CONTENT_LENGTH_PAYLOAD_KEY]: TOOL_ROW_BODY_LENGTH,
     },

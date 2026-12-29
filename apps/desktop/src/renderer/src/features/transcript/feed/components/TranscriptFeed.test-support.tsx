@@ -124,6 +124,12 @@ export function CallFoldingRowBody(props: TranscriptRowProps): React.JSX.Element
   );
 }
 
+/** A windowed feed compares its drawn band on two frames before revealing the log. */
+export function settleFirstDraw(fixture: FixtureBridge): void {
+  act(() => fixture.scenarioEngine.runFrame());
+  act(() => fixture.scenarioEngine.runFrame());
+}
+
 /** The feed's scroll container, refusing rather than answering null. */
 export function scrollContainerOf(feed: HTMLElement): HTMLElement {
   const scrollContainer = feed.querySelector(".meridian-transcript-viewport__scroll-container");

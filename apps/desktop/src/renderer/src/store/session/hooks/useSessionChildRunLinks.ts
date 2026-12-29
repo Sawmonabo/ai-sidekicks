@@ -1,6 +1,6 @@
 // A lease on the session's shared child-run links read for as long as the caller is mounted.
 
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { sessionChildRunLinks, type SessionChildRunLinksRead } from "../child-run-links.js";
@@ -15,17 +15,14 @@ export function useSessionChildRunLinks(
   sessionStore: SessionStore,
   build: () => SessionChildRunLinksRead,
 ): SessionChildRunLinksRead | undefined {
-  const [read, setRead] = useState<SessionChildRunLinksRead | undefined>(undefined);
+  const [held, setHeld] = useState<{ store: SessionStore; read: SessionChildRunLinksRead }>();
   // The newest builder, so an inline one does not take the lease again on every render.
   const buildRef = useLatestRef(build);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const lease = sessionChildRunLinks.acquire(sessionStore, () => buildRef.current());
     lease.read.start();
-    setRead(lease.read);
-    return () => {
-      lease.release();
-      setRead(undefined);
-    };
+    setHeld({ store: sessionStore, read: lease.read });
+    return lease.release;
   }, [sessionStore, buildRef]);
-  return read;
+  return held?.store === sessionStore ? held.read : undefined;
 }

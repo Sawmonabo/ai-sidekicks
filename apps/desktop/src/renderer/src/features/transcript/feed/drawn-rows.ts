@@ -8,7 +8,8 @@
 import { type TranscriptRowRenderer } from "../rows/renderer.js";
 import { type SystemMessageReading } from "../system-messages/classifier.js";
 import { type ViewportRow } from "../viewport/snapshot.js";
-import { holdsSameObjects } from "../window/row-positions.js";
+import { FilteredMap } from "../window/map-views.js";
+import { holdsSameObjects, positionOfRow } from "../window/row-positions.js";
 import { type TranscriptWindowModel } from "../window/transcript-window.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 
@@ -88,6 +89,28 @@ export function isDrawnRow(
   drawsBody: TranscriptRowRenderer["drawsBody"],
 ): boolean {
   return systemMessageByRowId.has(row.id) || drawsBody(row);
+}
+
+/** Keep the fold's membership, including rows it keeps only in its lookup, over the fresh text. */
+export function withContinuedText(
+  drawn: TranscriptWindowModel,
+  base: TranscriptWindowModel,
+  latest: TranscriptWindowModel,
+  row: ProjectedTranscriptRow | undefined,
+): TranscriptWindowModel {
+  if (row === undefined) return drawn;
+  if (drawn === base && base.viewportRows === latest.viewportRows) return latest;
+  const before = drawn.rowsByKey.get(row.id);
+  if (before === undefined && drawn.childRunEntryByRowId === latest.childRunEntryByRowId)
+    return drawn;
+  const position = before === undefined ? -1 : positionOfRow(drawn.rows, before);
+  return {
+    ...drawn,
+    childRunEntryByRowId: latest.childRunEntryByRowId,
+    handoffEntryByRowId: latest.handoffEntryByRowId,
+    rows: position < 0 ? drawn.rows : drawn.rows.with(position, row),
+    rowsByKey: new FilteredMap(latest.rowsByKey, (key) => drawn.rowsByKey.has(key)),
+  };
 }
 
 /**

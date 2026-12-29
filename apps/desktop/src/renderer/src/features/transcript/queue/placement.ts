@@ -125,7 +125,7 @@ export class SentMessagePlacement {
       last.retriedItemFrom === retriedItemFrom &&
       last.isTailLive === isTailLive
     ) {
-      const growth = transcriptGrowthOf(last.events, events);
+      const growth = transcriptGrowthOf(last.events, events, queue.child?.childRunId);
       let placed: PlacedLog | undefined;
       if (growth?.kind === "continuation") {
         const held = last.placed.events;

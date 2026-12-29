@@ -19,7 +19,17 @@ import type {
 } from "#renderer/store/session/entities/vocabulary.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import { withoutResidualEscapes } from "./ansi/escape-sequences.js";
-import { hasToolBody } from "./kind.js";
+import { classifyTranscriptRow, hasToolBody } from "./kind.js";
+
+/** Ordinary tool calls start with their activity and result. Session tools have their
+ * own disclosure rules, and a patch is already a readable presentation of the change. */
+export function isCompactToolCall(row: ProjectedTranscriptRow): boolean {
+  return (
+    classifyTranscriptRow(row)?.kind === "tool-call" &&
+    !isSessionTool(row) &&
+    !patchesOf(row)?.length
+  );
+}
 
 /** Read the provider's display fields. A completion may supply a query or a server learned later. */
 export function toolRowHeadingOf(row: ProjectedTranscriptRow, isChanging = false): ToolRowHeading {
@@ -38,7 +48,7 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow, isChanging = false
     action?.kind === "search" && row.editedAction !== undefined
       ? [action.subject, row.editedAction].filter(Boolean).join(" · ")
       : (row.editedAction ?? (action?.kind === "tool" ? undefined : action?.subject));
-  const patches = result?.omittedPatches ?? input.omittedPatches ?? row.omittedPatches;
+  const patches = patchesOf(row);
   const toolCallId = result?.toolCallId ?? input.toolCallId;
   // A command's full output may supply the body while the completion still owns the patches.
   const bodyId = row.toolResult?.id ?? row.id;
@@ -152,10 +162,11 @@ export function reviewerWords(block: ReviewerBlock): string {
 export function toolRowHeadingText(
   heading: ToolRowHeading,
   counts?: PatchProjection["counts"],
+  subject: string = heading.argument,
 ): string {
   return [
     toolDisplayName(heading),
-    heading.argument,
+    subject,
     heading.cell,
     counts ? `+${formatCount(counts.insertions)} −${formatCount(counts.deletions)}` : undefined,
     heading.failed ? "Failed" : undefined,
@@ -171,6 +182,14 @@ export function holdsToolInput(row: ProjectedTranscriptRow): boolean {
     row.type === TOOL_CALL_OPENING_EVENT_TYPE &&
     !row.toolResult &&
     (row.content?.status === "available" || row.content?.status === "large")
+  );
+}
+
+function patchesOf(row: ProjectedTranscriptRow) {
+  return (
+    row.toolResult?.payload?.omittedPatches ??
+    (projectedPayload(row) as unknown as ToolActivityPayload).omittedPatches ??
+    row.omittedPatches
   );
 }
 

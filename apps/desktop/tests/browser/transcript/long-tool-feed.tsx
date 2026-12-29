@@ -19,6 +19,11 @@ import { toolOutputEventAt } from "./colored-output-event.js";
 
 import { installMeridianTokens } from "#renderer/app/token-installation.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
+import { runEntitiesOf } from "../../helpers/transcript/run-facts.js";
+import { visibleTranscriptViewport } from "../../helpers/transcript/visible-viewport.js";
+import { TranscriptFoldState } from "#renderer/features/transcript/feed/fold-state.js";
+import { fixtureMessageContext } from "#renderer/features/transcript/system-messages/kinds.test-support.js";
+import { deriveTranscriptWindow } from "#renderer/features/transcript/window/transcript-window.js";
 import { TranscriptFeed } from "#renderer/features/transcript/feed/components/TranscriptFeed.js";
 import { transcriptOpeningPageLimit } from "#renderer/features/transcript/history/page-limit.js";
 import {
@@ -31,7 +36,6 @@ import {
   transcriptFixtureStampAt,
   transcriptFixtureStreamCursor,
 } from "#renderer/features/transcript/logs.test-support.js";
-import { TranscriptRowProjector } from "#renderer/features/transcript/projection/rows.js";
 import { prepareTranscriptRow } from "#renderer/features/transcript/rows/preparation.js";
 import {
   TranscriptRow,
@@ -78,6 +82,17 @@ const EVENTS_PER_RUN = CALLS_PER_RUN + 2;
 const GESTURE_PAUSE_MS = 200;
 /** The frames the list holds still for once a gesture's scroll has been heard and drawn. */
 const GESTURE_STILL_FRAME_COUNT = 3;
+
+/** A session revisited with its calls already open, so even the first paint includes their output. */
+export function withOpenedCalls(store: SessionStore): SessionStore {
+  const events = store.snapshot().transcript;
+  const model = deriveTranscriptWindow(events, runEntitiesOf(events), fixtureMessageContext);
+  const folds = new TranscriptFoldState(store.heldValues);
+  const initial = folds.read(model, true);
+  folds.commit(model, initial);
+  for (const id of initial.foldedCallRowIds) folds.toggleCall(id);
+  return store;
+}
 
 /** The log position a drawn tool row names, read from its tool name. */
 export function positionOfRow(row: Element): number | undefined {
@@ -150,7 +165,14 @@ export async function mountPagedHistory(
     { cursor: transcriptFixtureStreamCursor(openingFirstIndex - 1), hasMore: true },
     (index) => events[index] ?? expect.fail(`the log holds event ${String(index)}`),
   );
-  const rows = new TranscriptRowProjector().project(events).rows;
+  // The reader previously opened the activity groups. Keep a visible call to track as each
+  // older page joins, including groups outside the opening page.
+  const model = deriveTranscriptWindow(events, runEntitiesOf(events), fixtureMessageContext);
+  new TranscriptFoldState(sessionStore.heldValues).setGroups(
+    model.runGroupByHeaderKey.keys(),
+    false,
+  );
+  const { rows } = model;
   const history = scriptedTranscriptLog(eventCount, (index) =>
     readRowOf(rows[index] ?? expect.fail(`the log holds row ${String(index)}`)),
   );
@@ -214,18 +236,17 @@ export async function mountTranscriptFeed(
       </LiveAnnouncerProvider>
     </Wrapper>,
   );
-  // The viewport stays hidden while it is preparing its first rows and their fonts.
-  const viewport =
-    container.querySelector(".meridian-transcript-viewport") ??
-    expect.fail("the feed draws its viewport");
-  await expect
-    .poll(() => getComputedStyle(viewport).visibility, { timeout: 5_000 })
-    .toBe("visible");
+  return { scroller: await visibleTranscriptScroller(container), copied };
+}
+
+/** Wait for the first painted window, including the layout check after the fonts have loaded. */
+export async function visibleTranscriptScroller(container: HTMLElement): Promise<HTMLElement> {
+  const viewport = await visibleTranscriptViewport(container);
   await settleFrames();
-  const scroller =
+  return (
     viewport.querySelector<HTMLElement>(".meridian-transcript-viewport__scroll-container") ??
-    expect.fail("the feed draws its scroller");
-  return { scroller, copied };
+    expect.fail("the feed draws its scroller")
+  );
 }
 
 /** The history log's event at `index`: a run's start, one of its tool calls, or its end. */
@@ -263,6 +284,7 @@ function toolRunEventAt(index: number): ProjectedSessionEvent {
       ...result.payload,
       runId,
       toolName: `tool_${String(callIndex)}`,
+      toolWord: `tool_${String(callIndex)}`,
     },
   };
 }

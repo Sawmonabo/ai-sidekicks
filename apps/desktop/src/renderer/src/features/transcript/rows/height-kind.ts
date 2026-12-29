@@ -23,6 +23,7 @@ export const ROW_HEIGHT_KINDS = [
   "thinking",
   "workflow",
   "tool-call-collapsed",
+  "tool-call-summary",
   "tool-call-expanded",
   "tool-call-output-opened",
   "system-message",
@@ -82,6 +83,9 @@ export const ROW_HEIGHT_SEED_REM: Readonly<Record<RowHeightKind, number>> = {
     scaleStep(SPACE_SCALE_REM, "space-2") +
     2 * scaleStep(SPACE_SCALE_REM, "space-3"),
   "tool-call-collapsed": TOOL_LINE_REM + TRANSCRIPT_ROW_GAP_REM,
+  // A compact heading with one line of status or result below it.
+  "tool-call-summary":
+    2 * TOOL_LINE_REM + scaleStep(SPACE_SCALE_REM, "space-1") + TRANSCRIPT_ROW_GAP_REM,
   "tool-call-expanded": OPEN_CALL_SEED_REM,
   // The table holds it to no less than its cut, whatever the scales make of this.
   "tool-call-output-opened": OPEN_CALL_SEED_REM,

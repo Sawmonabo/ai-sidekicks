@@ -1,8 +1,11 @@
-// One header per unbroken stretch of tool calls in a run. Messages, thinking and other visible
+// One header per unbroken stretch of reasoning and tool calls in a run. Messages and other visible
 // work stand outside it. A notification joins the calls before it, and a row with no body takes
 // no space. Only the newest stretch of a live run names a call in progress.
 
-import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
+import {
+  RUN_POSITION_EVENT_TYPES,
+  TOOL_CALL_OPENING_EVENT_TYPE,
+} from "@ai-sidekicks/contracts/transcript/row";
 import { transcriptToolCallIdOf } from "@ai-sidekicks/contracts/transcript/turn-attribution";
 import {
   isTranscriptRunEnded,
@@ -14,7 +17,7 @@ import {
   type ProjectedTranscriptRow,
 } from "#renderer/store/session/entities/vocabulary.js";
 import { sessionToolReading } from "../rows/session-tool.js";
-import { toolRowHeadingOf } from "../rows/tool-heading.js";
+import { isCompactToolCall, toolRowHeadingOf } from "../rows/tool-heading.js";
 import { toolDisplayName, type ToolLabel } from "#renderer/lib/tool-labels.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import { classifyTranscriptRow } from "../rows/kind.js";
@@ -22,6 +25,8 @@ import { SystemMessageClassifier } from "../system-messages/classifier.js";
 import { SEND_FAILED_ROW_TYPE } from "../system-messages/content.js";
 import type { SystemMessageContext } from "../system-messages/kinds.js";
 import { PublishedKeyedList } from "../window/published-keyed-list.js";
+import type { DispatchScope } from "../dispatches/launches.js";
+import type { RunState } from "@ai-sidekicks/contracts/run/state";
 
 /** The session store's run entities by run id, whose facts each run group reads. */
 export type RunEntitiesByRunId = Readonly<Record<string, StoredEntity>>;
@@ -58,6 +63,8 @@ export interface PreviousRunGroups {
 
 /** One stretch of one run's rows, folded. */
 export interface RunGroup extends CallCounts {
+  /** The latest states of this stretch's verified launches, including released calls. */
+  readonly childStates: readonly RunState[];
   /**
    * The group's own key, which its header row is keyed by and every member row's identity hangs
    * from: minted from its run and the row its stretch began at, and kept while the stretch grows,
@@ -110,6 +117,8 @@ export class RunGroupIndex {
   #cardCount = 0;
   /** The group the newest card joined, or `undefined` when that card stood outside every group. */
   #lastCardGroup: GroupAccumulator | undefined;
+  readonly #compactCalls = new Set<string>();
+  #publishedCompactCalls: ReadonlySet<string> | undefined;
   readonly #liveRunIds = new Set<string>();
   #publishedLiveRunIds: ReadonlySet<string> | undefined;
   /** The window derived before this log, whose stretches a notification may stay in. */
@@ -117,18 +126,25 @@ export class RunGroupIndex {
   /** The group of this log that took the first row of each earlier stretch, by its earlier key. */
   readonly #groupByPreviousKey = new Map<string, GroupAccumulator>();
   #runEntities: RunEntitiesByRunId;
+  readonly #roots: DispatchScope["roots"] | undefined;
 
   /** `runEntities` are the session store's run entities, whose facts each run's groups read. */
-  public constructor(runEntities: RunEntitiesByRunId) {
+  public constructor(runEntities: RunEntitiesByRunId, roots?: DispatchScope["roots"]) {
     this.#runEntities = runEntities;
+    this.#roots = roots;
   }
 
   /**
    * Fold one row in, in log order, and answer the key of the group it joined, or `undefined` for
    * a row that stands outside every group. `isNotification` is whether the row is a system message.
    */
-  public admit(row: ProjectedTranscriptRow, isNotification: boolean): string | undefined {
+  public admit(
+    row: ProjectedTranscriptRow,
+    isNotification: boolean,
+    isDispatch = false,
+  ): string | undefined {
     const rowKind = classifyTranscriptRow(row)?.kind;
+    if (rowKind === "tool-call") this.#readCallDensity(row);
     if (rowKind === "plan" || rowKind === "user-message" || row.type === SEND_FAILED_ROW_TYPE) {
       // A person's message is never a run's own row, even one stamped with the run it steers, and
       // neither is the line a failed send leaves where the message stood.
@@ -137,7 +153,14 @@ export class RunGroupIndex {
     }
     const run = row.kind === "general" ? undefined : this.#runOf(row.runId);
     if (row.isChildBody) return undefined;
-    if (isNotification) {
+    // A creation or handoff with no verified launch has its own place. A linked launch
+    // belongs to the caller's activity. Its later start and result draw nothing more.
+    const isLaunch = isDispatch && row.dispatchChildRunId !== undefined;
+    if (isDispatch && !isLaunch) {
+      this.#countOutsideCard();
+      return undefined;
+    }
+    if (isNotification && !isLaunch) {
       const group = this.#notificationGroupOf(row);
       if (group === undefined || (run !== undefined && group.run !== run)) {
         return undefined;
@@ -146,20 +169,20 @@ export class RunGroupIndex {
       this.#join(group, row, false, true);
       return group.key;
     }
-    if (row.dispatchChildRunId !== undefined) {
-      if (!row.hasToolOpening) this.#countOutsideCard();
+    if (
+      !isLaunch &&
+      (row.dispatchChildRunId !== undefined ||
+        row.childRunSummary !== undefined ||
+        row.type === "agent.subagent.started")
+    ) {
       return undefined;
     }
-    if (
-      (rowKind !== undefined && rowKind !== "tool-call") ||
-      row.sessionTool?.waiting !== undefined ||
-      row.childRunSummary !== undefined ||
-      row.type === "agent.subagent.started"
-    ) {
+    const hasCall = isLaunch || rowKind === "tool-call";
+    const hasCard = hasCall || rowKind === "thinking";
+    if ((rowKind !== undefined && !hasCard) || row.sessionTool?.waiting !== undefined) {
       this.#countOutsideCard();
       return undefined;
     }
-    const hasCard = rowKind === "tool-call";
     if (run === undefined) {
       if (hasCard) {
         this.#countOutsideCard();
@@ -167,18 +190,24 @@ export class RunGroupIndex {
       return undefined;
     }
     let group = run.newestGroup;
-    if (group === undefined || (hasCard && this.#isBroken(group))) {
+    if (
+      group === undefined ||
+      (hasCard && this.#isBroken(group, row)) ||
+      (group.headerRowId !== undefined &&
+        RUN_POSITION_EVENT_TYPES.some((type) => type === row.type))
+    ) {
       group = this.#openGroup(run, row);
     }
     // An opening with no call id can only be running until the run's next tool event.
     if (
-      (hasCard || row.hasToolOpening || row.hasSessionOpening) &&
+      (hasCall || row.hasToolOpening || row.hasSessionOpening) &&
       group.unpairedRowId !== undefined
     ) {
       group.pending.delete(group.unpairedRowId);
       group.unpairedRowId = undefined;
     }
-    if (hasCard) {
+    if (rowKind === "thinking") group.thinkingCount += 1;
+    if (hasCall) {
       const call = callSummaryOf(row);
       countCall(group, call, 1);
       if (call.running !== undefined) {
@@ -194,6 +223,7 @@ export class RunGroupIndex {
 
   /** Update the opening's own stretch when a later event settles or renames its call. */
   public updateCall(before: ProjectedTranscriptRow, after: ProjectedTranscriptRow): void {
+    this.#readCallDensity(after);
     const position = this.#memberships.positionOf(before.id);
     if (position === undefined) return;
     const group = this.#memberships.at(position)!.group;
@@ -202,10 +232,11 @@ export class RunGroupIndex {
     if (
       previous.key === next.key &&
       previous.failed === next.failed &&
+      previous.decision === next.decision &&
       previous.running === next.running
     )
       return;
-    if (previous.key !== next.key) {
+    if (previous.key !== next.key || previous.decision !== next.decision) {
       countCall(group, previous, -1);
       countCall(group, next, 1);
     } else {
@@ -297,9 +328,7 @@ export class RunGroupIndex {
             : undefined;
         if (side !== undefined) {
           side.count -= 1;
-          if (classifyTranscriptRow(row)?.kind === "tool-call") {
-            countCall(side, callSummaryOf(row), -1);
-          }
+          countReleasedActivity(side, row, -1);
         }
       }
       let isReplaced = false;
@@ -376,6 +405,25 @@ export class RunGroupIndex {
     return this.#publishedLiveRunIds;
   }
 
+  /** The stretch at the last visible card, even if its run has since finished. */
+  public tailGroupKey(): string | undefined {
+    return this.#lastCardGroup?.key;
+  }
+
+  /** Provider calls with a compact default. A result can supply a patch on an earlier opening. */
+  public compactCallRowIds(): ReadonlySet<string> {
+    this.#publishedCompactCalls ??= new Set(this.#compactCalls);
+    return this.#publishedCompactCalls;
+  }
+
+  #readCallDensity(row: ProjectedTranscriptRow): void {
+    const compact = isCompactToolCall(row);
+    if (compact === this.#compactCalls.has(row.id)) return;
+    if (compact) this.#compactCalls.add(row.id);
+    else this.#compactCalls.delete(row.id);
+    this.#publishedCompactCalls = undefined;
+  }
+
   #runOf(runId: string): RunAccumulator {
     let run = this.#runsByRunId.get(runId);
     if (run === undefined) {
@@ -389,8 +437,13 @@ export class RunGroupIndex {
 
   // Whether a card from outside the group was drawn after the group's newest card. A group with no
   // card yet has no calls for anything to land between.
-  #isBroken(group: GroupAccumulator): boolean {
-    return group.lastCardCount !== undefined && group.lastCardCount < this.#cardCount;
+  #isBroken(group: GroupAccumulator, row: ProjectedTranscriptRow): boolean {
+    return (
+      group.lastCardCount !== undefined &&
+      (group.lastCardCount < this.#cardCount ||
+        group.actor !== row.actor ||
+        (row.kind !== "general" && group.epoch !== row.epoch))
+    );
   }
 
   // A stretch's key is its run and first row; where a group already holds that key, the first free
@@ -438,6 +491,10 @@ export class RunGroupIndex {
 
   #openGroup(run: RunAccumulator, row: ProjectedTranscriptRow): GroupAccumulator {
     const group: GroupAccumulator = {
+      roots: this.#roots,
+      dispatchIds: new Set(),
+      blockedCount: 0,
+      declinedCount: 0,
       key: this.#mintKey(run.runId, row.id),
       run,
       firstRowId: row.id,
@@ -445,11 +502,14 @@ export class RunGroupIndex {
       cardRowIds: [],
       drawnRowPositions: [],
       toolCounts: new Map(),
+      thinkingCount: 0,
       failedCount: 0,
       pending: new Map(),
       unpairedRowId: undefined,
       headerRowId: undefined,
       lastCardCount: undefined,
+      actor: undefined,
+      epoch: undefined,
       releasedEarlier: undefined,
       releasedLater: undefined,
     };
@@ -486,6 +546,8 @@ export class RunGroupIndex {
       }
       this.#cardCount += 1;
       group.lastCardCount = this.#cardCount;
+      group.actor = row.actor;
+      group.epoch = row.kind === "general" ? undefined : row.epoch;
       this.#lastCardGroup = group;
     }
     this.#touchedGroups.add(group);
@@ -544,6 +606,7 @@ interface RunAccumulator {
 
 /** A run group under construction. Mutable only inside the fold. */
 interface GroupAccumulator extends MutableCallCounts {
+  readonly roots: DispatchScope["roots"] | undefined;
   /** Minted at the group's first row; `adoptKeys` may replace it before the group is published. */
   key: string;
   readonly run: RunAccumulator;
@@ -562,6 +625,8 @@ interface GroupAccumulator extends MutableCallCounts {
   headerRowId: string | undefined;
   /** The card count at the group's newest card, or `undefined` before its first. */
   lastCardCount: number | undefined;
+  actor: string | undefined;
+  epoch: number | undefined;
   /** The drawn rows let go before the rows the log holds; see `RunGroup.releasedEarlier`. */
   releasedEarlier: ReleasedRunEntries | undefined;
   /** The drawn rows let go after the rows the log holds; see `RunGroup.releasedLater`. */
@@ -581,8 +646,20 @@ function sealDrawnRunGroup(group: GroupAccumulator): readonly RunGroup[] {
     return [];
   }
   const run = group.run;
+  const childStates: RunState[] = [];
+  for (const stretch of [group.releasedEarlier, group, group.releasedLater]) {
+    if (!stretch) continue;
+    for (const id of stretch.dispatchIds) {
+      const state = group.roots?.get(id)?.state;
+      if (state !== undefined) childStates.push(state);
+    }
+  }
   return [
     {
+      childStates,
+      dispatchIds: new Set(group.dispatchIds),
+      blockedCount: group.blockedCount,
+      declinedCount: group.declinedCount,
       key: group.key,
       runId: run.runId,
       headerRowId,
@@ -590,6 +667,7 @@ function sealDrawnRunGroup(group: GroupAccumulator): readonly RunGroup[] {
       rowIds: group.rowIds.slice(),
       drawnRowPositions: group.drawnRowPositions.slice(),
       toolCounts: new Map(group.toolCounts),
+      thinkingCount: group.thinkingCount,
       failedCount: group.failedCount,
       running: runningCallOf(group),
       releasedEarlier: group.releasedEarlier,
@@ -629,16 +707,26 @@ function letGoReaderOf(
 
 /** Counts travel with an edge of a long run even after the store releases its calls. */
 interface CallCounts {
+  readonly dispatchIds: ReadonlySet<string>;
+  readonly blockedCount: number;
+  readonly declinedCount: number;
+  readonly thinkingCount: number;
   readonly toolCounts: ReadonlyMap<string, ToolCount>;
   readonly failedCount: number;
 }
 
 interface MutableCallCounts {
+  readonly dispatchIds: Set<string>;
+  blockedCount: number;
+  declinedCount: number;
+  thinkingCount: number;
   readonly toolCounts: Map<string, ToolCount>;
   failedCount: number;
 }
 
 interface CallSummary {
+  readonly dispatchId?: string;
+  readonly decision?: NonNullable<ProjectedTranscriptRow["toolDecision"]>["kind"] | undefined;
   readonly key: string;
   readonly label: ToolLabel;
   readonly failed: boolean;
@@ -646,6 +734,8 @@ interface CallSummary {
 }
 
 function callSummaryOf(row: ProjectedTranscriptRow): CallSummary {
+  if (row.dispatchChildRunId !== undefined)
+    return { ...DISPATCH_SUMMARY, dispatchId: row.dispatchChildRunId };
   const session = row.sessionTool && sessionToolReading(row);
   const { word, server, family, failed, argument } = session
     ? {
@@ -668,16 +758,35 @@ function callSummaryOf(row: ProjectedTranscriptRow): CallSummary {
   return {
     key: structuralKey([word, server ?? "", family ?? ""]),
     label,
+    decision:
+      row.toolDecision?.kind === "blocked" &&
+      row.toolDecision.blocks.every((block) => block.allowed || block.superseded)
+        ? undefined
+        : row.toolDecision?.kind,
     failed: failed && row.toolDecision === undefined,
     running: pending ? argument || toolDisplayName(label) : undefined,
   };
 }
+
+// Count only the launch. Live state and descendant counts belong to the dispatch tree.
+const DISPATCH_SUMMARY: CallSummary = {
+  key: "dispatch",
+  label: { word: "Sidekick", family: "session", server: undefined },
+  failed: false,
+  running: undefined,
+};
 
 function countCall(counts: MutableCallCounts, call: CallSummary, change: 1 | -1): void {
   const count = (counts.toolCounts.get(call.key)?.count ?? 0) + change;
   if (count > 0) counts.toolCounts.set(call.key, { ...call.label, count });
   else counts.toolCounts.delete(call.key);
   if (call.failed) counts.failedCount += change;
+  if (call.decision === "blocked") counts.blockedCount += change;
+  if (call.decision === "declined") counts.declinedCount += change;
+  if (call.dispatchId !== undefined) {
+    if (change > 0) counts.dispatchIds.add(call.dispatchId);
+    else counts.dispatchIds.delete(call.dispatchId);
+  }
 }
 
 function runningCallOf(group: GroupAccumulator): string | undefined {
@@ -693,7 +802,11 @@ type ReleasedEntries = Omit<ReleasedRunEntries, keyof CallCounts | "count"> &
 function copyReleased(entries: ReleasedRunEntries | undefined): ReleasedEntries | undefined {
   return entries === undefined
     ? undefined
-    : { ...entries, toolCounts: new Map(entries.toolCounts) };
+    : {
+        ...entries,
+        toolCounts: new Map(entries.toolCounts),
+        dispatchIds: new Set(entries.dispatchIds),
+      };
 }
 
 function isAmong(entries: ReleasedRunEntries | undefined, sequence: number): boolean {
@@ -705,14 +818,32 @@ function isAmong(entries: ReleasedRunEntries | undefined, sequence: number): boo
   );
 }
 
-/** Count a released call without retaining its arguments, result or event. */
+function countReleasedActivity(
+  counts: MutableCallCounts,
+  row: ProjectedTranscriptRow,
+  change: 1 | -1,
+): void {
+  const kind = classifyTranscriptRow(row)?.kind;
+  if (kind === "thinking") counts.thinkingCount += change;
+  if (kind === "tool-call" || row.dispatchChildRunId !== undefined)
+    countCall(counts, callSummaryOf(row), change);
+}
+
+/** Count a released row without retaining its arguments, result or event. */
 function withReleasedRow(
   entries: ReleasedEntries | undefined,
   row: ProjectedTranscriptRow,
   side: "earlier" | "later",
 ): ReleasedEntries {
-  const counts = entries ?? { toolCounts: new Map<string, ToolCount>(), failedCount: 0 };
-  if (classifyTranscriptRow(row)?.kind === "tool-call") countCall(counts, callSummaryOf(row), 1);
+  const counts = entries ?? {
+    dispatchIds: new Set<string>(),
+    blockedCount: 0,
+    declinedCount: 0,
+    toolCounts: new Map<string, ToolCount>(),
+    thinkingCount: 0,
+    failedCount: 0,
+  };
+  countReleasedActivity(counts, row, 1);
   const isOutermost =
     entries === undefined ||
     (side === "earlier"
@@ -720,6 +851,10 @@ function withReleasedRow(
       : row.sequence > entries.outermostEvent.sequence);
   return {
     toolCounts: counts.toolCounts,
+    dispatchIds: counts.dispatchIds,
+    blockedCount: counts.blockedCount,
+    declinedCount: counts.declinedCount,
+    thinkingCount: counts.thinkingCount,
     failedCount: counts.failedCount,
     count: (entries?.count ?? 0) + 1,
     fromSequence: Math.min(entries?.fromSequence ?? row.sequence, row.sequence),

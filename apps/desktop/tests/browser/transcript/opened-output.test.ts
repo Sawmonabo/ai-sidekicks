@@ -57,6 +57,7 @@ function eventAt(index: number): ProjectedSessionEvent {
     payload: {
       sessionId: PAGED_SESSION_ID,
       toolName: isLarge ? LARGE_TOOL_NAME : HELD_TOOL_NAME,
+      toolWord: isLarge ? LARGE_TOOL_NAME : HELD_TOOL_NAME,
       toolCallId: `call-${String(index)}`,
       [CONTENT_LENGTH_PAYLOAD_KEY]: contentLength,
     },
@@ -88,6 +89,13 @@ function isDrawnWhole(row: HTMLElement): boolean {
     !box.classList.contains("meridian-output-cut__body--cut") &&
     Math.round(content.getBoundingClientRect().height / lineHeightPx) === PRINTED_LINE_COUNT &&
     row.querySelector(".meridian-full-output") === null
+  );
+}
+
+function disclosure(row: HTMLElement): HTMLButtonElement {
+  return (
+    row.querySelector<HTMLButtonElement>(".meridian-tool-card__disclosure") ??
+    expect.fail("the call offers its details")
   );
 }
 
@@ -125,7 +133,9 @@ describe("a call's output opened whole", () => {
         }
       };
 
-      // Cut at the flow, and `Show all` draws it whole.
+      // Open the compact call. Its output is cut at the flow until `Show all`.
+      expect(disclosure(drawnHeldRow()).getAttribute("aria-expanded")).toBe("false");
+      await press(disclosure(drawnHeldRow()));
       const showAll =
         [...drawnHeldRow().querySelectorAll<HTMLElement>("button")].find(
           (button) => button.textContent === "Show all",
@@ -140,22 +150,22 @@ describe("a call's output opened whole", () => {
       expect(isDrawnWhole(drawnHeldRow())).toBe(true);
 
       // Folded and opened again, it is drawn whole again.
-      const chevron = (): HTMLElement =>
-        drawnHeldRow().querySelector<HTMLElement>(".meridian-tool-card__disclosure") ??
-        expect.fail("the held call draws its chevron");
-      await press(chevron());
+      await press(disclosure(drawnHeldRow()));
       expect(drawnHeldRow().querySelector(".meridian-machine-body__plain")).toBe(null);
-      await press(chevron());
+      await press(disclosure(drawnHeldRow()));
       expect(isDrawnWhole(drawnHeldRow())).toBe(true);
 
       // A large output: one press reads it, and it lands whole.
       await wheelUntil(WHEEL_STEP_PX, () => callRowOf(scroller, LARGE_TOOL_NAME) !== undefined);
       const largeRow = (): HTMLElement =>
         callRowOf(scroller, LARGE_TOOL_NAME) ?? expect.fail("the large call is drawn");
+      await press(disclosure(largeRow()));
+      expect(waitingReads).toHaveLength(0);
       await press(
         largeRow().querySelector<HTMLElement>(".meridian-full-output") ??
           expect.fail("the large call offers its full output"),
       );
+      expect(waitingReads).toHaveLength(1);
       await act(async () => {
         (waitingReads.shift() ?? expect.fail("a body read is waiting"))();
         await Promise.resolve();

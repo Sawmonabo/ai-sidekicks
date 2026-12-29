@@ -32,6 +32,7 @@ export function toolOutputEventAt(index: number, body: string): ProjectedSession
     payload: {
       sessionId: PAGED_SESSION_ID,
       toolName: "build",
+      toolWord: "Command",
       toolCallId: `call-${String(index)}`,
       [CONTENT_LENGTH_PAYLOAD_KEY]: new TextEncoder().encode(body).byteLength,
     },

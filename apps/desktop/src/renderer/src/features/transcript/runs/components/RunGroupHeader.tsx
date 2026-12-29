@@ -12,7 +12,7 @@ import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { StatusDot } from "#renderer/components/StatusDot/StatusDot.js";
-import { toolMark } from "../../rows/kind.js";
+import { describeRowKind, toolMark } from "../../rows/kind.js";
 import { toolDisplayName } from "#renderer/lib/tool-labels.js";
 import { type RunGroup } from "../groups.js";
 import { runGroupHeadingOf } from "../heading.js";
@@ -53,7 +53,21 @@ export function RunGroupHeader(props: RunGroupHeaderProps): React.JSX.Element {
               </Fragment>
             );
           })}
-          {heading.notifications === undefined ? null : ` · ${heading.notifications}`}
+          {heading.notifications === undefined ? null : (
+            <>
+              {heading.tools.length > 0 ? " · " : null}
+              {heading.notifications}
+            </>
+          )}
+          {heading.thinking === undefined ? null : (
+            <>
+              {heading.tools.length > 0 || heading.notifications !== undefined ? " · " : null}
+              <span className="meridian-transcript-run-tool">
+                <Glyph name={describeRowKind("thinking").glyph} />
+                <span>Thinking</span> <DerivedFigure text={heading.thinking} />
+              </span>
+            </>
+          )}
           {heading.failed === undefined ? null : (
             <>
               {" · "}
@@ -63,6 +77,7 @@ export function RunGroupHeader(props: RunGroupHeaderProps): React.JSX.Element {
               </span>
             </>
           )}
+          {heading.childStatus === undefined ? null : ` · ${heading.childStatus}`}
         </span>
         {heading.running === undefined ? null : (
           <span className="meridian-transcript-run-running">
@@ -92,6 +107,7 @@ function turnDisclosure(
   if (
     !view ||
     !mark ||
+    typeof mark.animate !== "function" ||
     !viewport ||
     !geometry ||
     view.document.hidden ||

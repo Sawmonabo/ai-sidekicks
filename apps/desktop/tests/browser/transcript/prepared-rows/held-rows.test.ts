@@ -31,7 +31,7 @@ import {
 import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import { changeLayout, letFramesPass, nextFrame } from "#test/helpers/animation-frame.js";
 import { ESCAPE, coloredOutputEventAt } from "../colored-output-event.js";
-import { ROW_SELECTOR } from "../long-tool-feed.js";
+import { ROW_SELECTOR, withOpenedCalls } from "../long-tool-feed.js";
 import { PaintedFrameReader } from "../painted-frames.js";
 import { readerScrollsTo } from "#test/helpers/transcript/reader-scroll.js";
 import { endWorkersWithTest } from "#test/helpers/worker-start.js";
@@ -370,7 +370,7 @@ describe("a session opening on command outputs", () => {
         undefined,
         pictures,
         undefined,
-        openPagedSessionStore(0, LOG_ROW_COUNT - 1, undefined, openingEventAt),
+        withOpenedCalls(openPagedSessionStore(0, LOG_ROW_COUNT - 1, undefined, openingEventAt)),
       );
       const outputIds = [...OPENING_OUTPUT_LENGTHS.keys()].map((index) =>
         transcriptFixtureEventId(index),

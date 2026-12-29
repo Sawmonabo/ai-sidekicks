@@ -36,6 +36,10 @@ export interface TranscriptViewportProps {
   readonly binding: TranscriptViewportBinding;
   /** Stable across renders, or the memoized rows re-render with it. */
   readonly renderRow: ViewportRowRenderer;
+  /** One growing row may have a newer body while every other key keeps its renderer. */
+  readonly continuedRow?:
+    | { readonly key: string; readonly render: ViewportRowRenderer }
+    | undefined;
   /** Names the feed, and the scroll region holding it, for a screen reader walking the window. */
   readonly feedLabel: string;
   readonly emptyTitle?: string | undefined;
@@ -95,7 +99,9 @@ export function TranscriptViewport(props: TranscriptViewportProps): React.JSX.El
             rowIndex={virtualItem.index}
             row={row}
             totalRowCount={snapshot.rows.length}
-            renderRow={props.renderRow}
+            renderRow={
+              props.continuedRow?.key === row.key ? props.continuedRow.render : props.renderRow
+            }
             attachRow={binding.attachRow}
             clock={binding.clock}
           />

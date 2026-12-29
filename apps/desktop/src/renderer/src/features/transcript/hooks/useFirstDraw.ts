@@ -2,13 +2,14 @@
 // a band of the log fits, markdown typesetting and the measurements it changes can also
 // move that band. Let both settle under one deadline that starts with the first read.
 
-import { useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
 
 import {
   diagnosticStampAt,
   windowDiagnosticCapture,
 } from "#renderer/lib/diagnostic-capture/capture.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
+import { mayResolveDispatch } from "../dispatches/launches.js";
 import { type FontLoadingDocument } from "#renderer/lib/font-loading-document.js";
 import type { TranscriptFeedWindows } from "../feed/hooks/useTranscriptFeedWindows.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -26,11 +27,27 @@ export const TYPEFACE_WAIT_MS = 3000;
  * first draw past the fallback, and no later arrival hides the log again.
  */
 export function useFirstDraw(windows: TranscriptFeedWindows): boolean {
-  const { viewport, firstReadSettled, frameScheduler } = windows;
+  const { viewport, firstReadSettled, frameScheduler, unfurledWindow } = windows;
   const { readDrawnLayout } = viewport;
   const rowCount = windows.transcriptWindow.viewportRows.length;
+  const [isSettled, setIsSettled] = useState(false);
+  const history = windows.history?.state;
+  // The first link read can replace a launch's raw arguments with its child. Only a log
+  // carrying dispatch evidence waits, and a refused read leaves the original tool visible.
+  const awaitingDispatches = useMemo(() => {
+    if (isSettled || !windows.childLinksPending) return false;
+    if (unfurledWindow.childRunEntryByRowId.size > 0 || unfurledWindow.handoffEntryByRowId.size > 0)
+      return true;
+    if (!history) return false;
+    const missingEarlier = history.earlier.hasMore || history.inside.hasMore;
+    return (
+      (missingEarlier || history.later.hasMore) &&
+      mayResolveDispatch(unfurledWindow.rows, missingEarlier)
+    );
+  }, [isSettled, windows.childLinksPending, unfurledWindow, history]);
   const committed =
     firstReadSettled &&
+    !awaitingDispatches &&
     (rowCount === 0 || viewport.virtualItems.length > 0) &&
     !windows.holdsRowJoiningView();
   const fits = rowCount <= viewport.virtualItems.length;
@@ -38,7 +55,6 @@ export function useFirstDraw(windows: TranscriptFeedWindows): boolean {
   const clock = useClock();
   const fontLoadingDocument: FontLoadingDocument = ownerWindow.document;
   const fonts = fontLoadingDocument.fonts;
-  const [isSettled, setIsSettled] = useState(false);
 
   useLayoutEffect(() => {
     if (isSettled || !firstReadSettled) return;

@@ -108,7 +108,10 @@ export interface ConversationCopyHistory {
    * The windows over `events`: unfolded, and as the feed would draw them, folded and cut as the
    * reader's runs stand.
    */
-  readonly deriveRowSourceWindows: (events: readonly ProjectedSessionEvent[]) => RowSourceWindows;
+  readonly deriveRowSourceWindows: (
+    events: readonly ProjectedSessionEvent[],
+    selection: RowSelection,
+  ) => RowSourceWindows;
 }
 
 /** A copy whose rows the store let go, as it stood when the key was pressed. */
@@ -408,7 +411,7 @@ export function useConversationCopy(source: ConversationCopySource): {
       if (events === undefined) {
         return undefined;
       }
-      const windows = readHistory.deriveRowSourceWindows(events);
+      const windows = readHistory.deriveRowSourceWindows(events, copy.selection);
       const drawnKeys = windows.transcriptWindow.viewportRows.map((row) => row.key);
       const { start, end } = copy.selection;
       const first = start.at === "row" ? drawnKeys.indexOf(start.rowKey) : 0;

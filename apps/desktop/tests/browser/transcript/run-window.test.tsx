@@ -13,13 +13,14 @@ import { beforeEach, describe, expect, it, onTestFinished } from "vitest";
 
 import { changeLayout, letFramesPass } from "../../helpers/animation-frame.js";
 import { readerScrollsTo } from "../../helpers/transcript/reader-scroll.js";
-import { FixtureBridgeProvider } from "../../helpers/app/frame-fixtures.js";
+import { bridgeWrapper } from "../../helpers/app/frame-fixtures.js";
 import { renderSettled } from "../../helpers/app/harness.js";
 import {
   ROW_SELECTOR,
   mountTranscriptFeed,
   positionOfRow,
   quietTranscriptFixture,
+  visibleTranscriptScroller,
 } from "./long-tool-feed.js";
 
 import { installMeridianTokens } from "#renderer/app/token-installation.js";
@@ -46,8 +47,6 @@ import {
 } from "#renderer/features/transcript/runs/call-window.test-support.js";
 import { type TranscriptPageRead } from "#renderer/services/daemon/transcript/page.js";
 import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
-import { ManualClock } from "#renderer/lib/clock.js";
-import { SCROLL_TAIL_TOLERANCE_PX } from "#renderer/lib/scroll/geometry/publisher.js";
 import { WINDOWED_ROW_INDEX_ATTRIBUTE } from "#renderer/lib/windowed-row-markers.js";
 
 /** The pane's box: a small share of the run's window, so the transcript scrolls. */
@@ -65,6 +64,9 @@ const VIEWPORT_SELECTOR = ".meridian-transcript-viewport";
 /** How far a held call may land from where it stood and still be the same place. */
 const HELD_TOLERANCE_PX = 1;
 
+/** Leave a little of the wrapped run header above the earlier edge. */
+const EARLIER_EDGE_INSET_PX = 24;
+
 /** The mounted pane, and the scroll container a case scrolls and measures against. */
 interface MountedPane {
   readonly pane: HTMLElement;
@@ -74,31 +76,23 @@ interface MountedPane {
 /** The pane over a store holding the long run, in its box. */
 function longRunPane(): React.JSX.Element {
   const sessionStore = openSessionStoreWithLongRun(LONG_RUN_EVENT_COUNT);
+  const Wrapper = bridgeWrapper(quietTranscriptFixture().bridge);
   return (
-    <FixtureBridgeProvider fixture={quietTranscriptFixture()}>
-      <LiveAnnouncerProvider clock={new ManualClock()}>
+    <Wrapper>
+      <LiveAnnouncerProvider>
         <div style={{ display: "grid", height: `${String(PANE_HEIGHT_PX)}px` }}>
           <SessionScreenContainer>
             <TranscriptPane context={transcriptPaneContext(sessionStore, SESSION_ID)} />
           </SessionScreenContainer>
         </div>
       </LiveAnnouncerProvider>
-    </FixtureBridgeProvider>
+    </Wrapper>
   );
 }
 
 async function mountPane(): Promise<MountedPane> {
   const { container } = await renderSettled(longRunPane());
-  // The rows measure, the window is cut in their heights, and the list lands on its tail.
-  await changeLayout(() => undefined);
-  await changeLayout(() => undefined);
-  const scrollContainer = container.querySelector<HTMLElement>(
-    ".meridian-transcript-viewport__scroll-container",
-  );
-  if (scrollContainer === null) {
-    throw new Error("the pane rendered no scroll container");
-  }
-  return { pane: container, scrollContainer };
+  return { pane: container, scrollContainer: await visibleTranscriptScroller(container) };
 }
 
 /** One state of a pane's list with rows in it: whether it is shown, and whether it overflows. */
@@ -175,15 +169,14 @@ function rowBeside(pane: HTMLElement, edge: "earlier" | "later", offset: number)
 }
 
 /**
- * The one mounted list row whose text is `text`: the same call after a press, since the list may
- * draw it in a new element.
+ * Locate the same call after a press even if it remounted or its elapsed time advanced.
  */
-function rowReading(pane: HTMLElement, text: string): HTMLElement {
+function callAt(pane: HTMLElement, position: number): HTMLElement {
   const rows = [...pane.querySelectorAll<HTMLElement>(`[${WINDOWED_ROW_INDEX_ATTRIBUTE}]`)].filter(
-    (row) => row.textContent === text,
+    (row) => positionOfRow(row) === position,
   );
   if (rows.length !== 1 || rows[0] === undefined) {
-    throw new Error(`the list mounted ${String(rows.length)} rows reading ${text}`);
+    throw new Error(`the list mounted ${String(rows.length)} rows for call ${String(position)}`);
   }
   return rows[0];
 }
@@ -191,6 +184,18 @@ function rowReading(pane: HTMLElement, text: string): HTMLElement {
 /** How far below the top of the scroll container an element stands on screen. */
 function offsetInBoxPx(mounted: MountedPane, element: HTMLElement): number {
   return element.getBoundingClientRect().top - mounted.scrollContainer.getBoundingClientRect().top;
+}
+
+/** The header can fill several screens. Mount it first, then scroll to the edge below it. */
+async function scrollToEarlierEdge(mounted: MountedPane): Promise<void> {
+  const { pane, scrollContainer } = mounted;
+  await changeLayout(() => {
+    readerScrollsTo(scrollContainer, 0);
+  });
+  await changeLayout(() => {
+    const edgeTopPx = scrollContainer.scrollTop + offsetInBoxPx(mounted, edgeLine(pane, "earlier"));
+    readerScrollsTo(scrollContainer, Math.max(0, edgeTopPx - EARLIER_EDGE_INSET_PX));
+  });
 }
 
 /** Every element inside the list that scrolls on its own. */
@@ -216,8 +221,8 @@ describe("browser — a long run's window", () => {
     const { scrollContainer } = await mountPane();
     await letFramesPass(WATCH_FRAME_COUNT);
     cold.stop();
-    // Opened again with those faces in, as a session switched back to, the rows are shown in the
-    // first commit that holds them. Rendered outside `act`, so each commit lands in its own task.
+    // Even a warm window waits for a stable layout across paints. Observe each commit outside
+    // `act` so the first visible state is checked even if another follows in the same frame.
     const warmBox = document.createElement("div");
     document.body.append(warmBox);
     const warm = watchListStates(warmBox);
@@ -235,11 +240,14 @@ describe("browser — a long run's window", () => {
     await letFramesPass(WATCH_FRAME_COUNT);
     warm.stop();
 
-    // The controls: the cold list was shown and settled past the box, and the warm list was
-    // shown in the first state that held its rows.
-    expect(cold.states.filter((state) => state.isShown).length).toBeGreaterThan(0);
+    // Both windows must become visible. From the first visible state they must stay visible
+    // and extend past the box, including while the run window settles.
     expect(scrollContainer.scrollHeight).toBeGreaterThan(scrollContainer.clientHeight);
-    expect(warm.states[0]?.isShown).toBe(true);
+    for (const { states } of [cold, warm]) {
+      const firstShown = states.findIndex((state) => state.isShown);
+      expect(firstShown).toBeGreaterThanOrEqual(0);
+      expect(states.slice(firstShown).every((state) => state.isShown)).toBe(true);
+    }
     const cutToOneCall = (states: readonly ListState[]): readonly ListState[] =>
       states.filter((state) => state.isShown && !state.overflows);
     expect({ cold: cutToOneCall(cold.states), warm: cutToOneCall(warm.states) }).toEqual({
@@ -253,14 +261,14 @@ describe("browser — a long run's window", () => {
     const { pane, scrollContainer } = mounted;
     expect(scrollContainer.scrollHeight).toBeGreaterThan(scrollContainer.clientHeight);
 
-    // The window opens on the run's newest calls, the earlier edge above them at the top.
-    await changeLayout(() => {
-      readerScrollsTo(scrollContainer, 0);
-    });
+    // The window opens on the run's newest calls, with the earlier edge above them.
+    await scrollToEarlierEdge(mounted);
     const earlierBefore = edgeCount(pane, "earlier");
     expect(earlierBefore).toBeGreaterThan(0);
-    const besideEarlierText = rowBeside(pane, "earlier", 1).textContent ?? "";
-    const besideEarlierOffsetPx = offsetInBoxPx(mounted, rowReading(pane, besideEarlierText));
+    const besideEarlier =
+      positionOfRow(rowBeside(pane, "earlier", 1)) ??
+      expect.fail("a call stands beside the earlier edge");
+    const besideEarlierOffsetPx = offsetInBoxPx(mounted, callAt(pane, besideEarlier));
 
     await changeLayout(() => {
       edgeLine(pane, "earlier").click();
@@ -269,7 +277,7 @@ describe("browser — a long run's window", () => {
     // The next stretch landed above the call, and the reader still sees it where it stood.
     expect(scrollContainer.scrollTop).toBeGreaterThan(0);
     expect(
-      Math.abs(offsetInBoxPx(mounted, rowReading(pane, besideEarlierText)) - besideEarlierOffsetPx),
+      Math.abs(offsetInBoxPx(mounted, callAt(pane, besideEarlier)) - besideEarlierOffsetPx),
     ).toBeLessThanOrEqual(HELD_TOLERANCE_PX);
     await changeLayout(() => {
       readerScrollsTo(scrollContainer, 0);
@@ -280,24 +288,28 @@ describe("browser — a long run's window", () => {
     // Read with the edge line and the stretch's first calls mounted.
     expect(innerScrollers(scrollContainer)).toStrictEqual([]);
 
-    // Moving to the actual tail would resume following and restore the newest calls.
+    // Stop half a screen short of the tail so following does not restore the newest calls.
     await changeLayout(() => {
       readerScrollsTo(
         scrollContainer,
-        scrollContainer.scrollHeight - scrollContainer.clientHeight - SCROLL_TAIL_TOLERANCE_PX - 1,
+        scrollContainer.scrollHeight -
+          scrollContainer.clientHeight -
+          scrollContainer.clientHeight / 2,
       );
     });
     const laterBefore = edgeCount(pane, "later");
     expect(laterBefore).toBeGreaterThan(0);
-    const besideLaterText = rowBeside(pane, "later", -1).textContent ?? "";
-    const besideLaterOffsetPx = offsetInBoxPx(mounted, rowReading(pane, besideLaterText));
+    const besideLater =
+      positionOfRow(rowBeside(pane, "later", -1)) ??
+      expect.fail("a call stands beside the later edge");
+    const besideLaterOffsetPx = offsetInBoxPx(mounted, callAt(pane, besideLater));
 
     await changeLayout(() => {
       edgeLine(pane, "later").click();
     });
 
     expect(
-      Math.abs(offsetInBoxPx(mounted, rowReading(pane, besideLaterText)) - besideLaterOffsetPx),
+      Math.abs(offsetInBoxPx(mounted, callAt(pane, besideLater)) - besideLaterOffsetPx),
     ).toBeLessThanOrEqual(HELD_TOLERANCE_PX);
   });
 
@@ -329,9 +341,7 @@ describe("browser — a long run's window", () => {
     };
     const { scroller } = await mountTranscriptFeed(sessionStore, read);
     const pane = scroller;
-    await changeLayout(() => {
-      readerScrollsTo(scroller, 0);
-    });
+    await scrollToEarlierEdge({ pane, scrollContainer: scroller });
     const earlierBefore = edgeCount(pane, "earlier");
     const firstCallPosition =
       positionOfRow(rowBeside(pane, "earlier", 1)) ?? expect.fail("a call stands below the edge");

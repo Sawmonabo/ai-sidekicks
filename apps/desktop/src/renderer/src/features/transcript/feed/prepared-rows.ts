@@ -242,16 +242,35 @@ export class PreparedRowGate {
     model: TranscriptWindowModel,
     prepareRow: TranscriptRowPreparer,
     feedSources: FeedRowSources,
+    structure: TranscriptWindowModel = model,
+    continuedRowId?: string,
   ): PreparedRows {
     const last = this.#last;
     if (
       last !== undefined &&
-      last.model === model &&
       last.prepareRow === prepareRow &&
       last.sources === feedSources &&
       last.readiness === this.#readiness
     ) {
-      return last.output;
+      if (last.model === model) return last.output;
+      // Only a fully listed window can take a fragment in isolation. A held row or a
+      // replacement still drawing its previous version needs the ordinary readiness pass.
+      if (
+        continuedRowId !== undefined &&
+        last.structure === structure &&
+        last.output.window === last.model
+      ) {
+        const row = model.rowsByKey.get(continuedRowId);
+        if (
+          row !== undefined &&
+          this.#listedRowIds.has(continuedRowId) &&
+          this.#listedRowOf(row, prepareRow, this.#rowSourcesOf(feedSources)) === row
+        ) {
+          const output = { window: model, preparingRows: NO_ROWS };
+          this.#last = { ...last, model, output };
+          return output;
+        }
+      }
     }
     const sources = this.#rowSourcesOf(feedSources);
     this.#reachUnlistedRows(model.rows);
@@ -349,7 +368,14 @@ export class PreparedRowGate {
                   ? last.output.preparingRows
                   : preparingRows,
           };
-    this.#last = { model, prepareRow, sources: feedSources, readiness: this.#readiness, output };
+    this.#last = {
+      model,
+      structure,
+      prepareRow,
+      sources: feedSources,
+      readiness: this.#readiness,
+      output,
+    };
     return output;
   }
 
@@ -585,6 +611,7 @@ interface HeldPreparation {
 /** One pass's inputs and what it published. */
 interface GatePass {
   readonly model: TranscriptWindowModel;
+  readonly structure: TranscriptWindowModel;
   readonly prepareRow: TranscriptRowPreparer;
   readonly sources: FeedRowSources;
   readonly readiness: number;

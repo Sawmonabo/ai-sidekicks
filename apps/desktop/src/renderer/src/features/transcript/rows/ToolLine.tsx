@@ -73,10 +73,14 @@ export function ToolLine(props: ToolLineProps): React.JSX.Element {
               <span className="meridian-tool-card__name">{name}</span>
             </HoverLabel>
             {props.subject ? " " : null}
-            <HoverLabel text={props.subjectTitle} textRole="visible-text">
+            <HoverLabel
+              text={props.subjectTitle}
+              textRole={props.abbreviated ? "description" : "visible-text"}
+            >
               <span
                 ref={props.subjectRef}
                 className="meridian-tool-card__subject"
+                data-human={props.humanSubject || undefined}
                 data-has-changes={props.changes ? true : undefined}
               >
                 {props.subject}
@@ -127,6 +131,8 @@ export function ToolLine(props: ToolLineProps): React.JSX.Element {
 
 interface ToolLineProps extends ToolLabel {
   readonly originalName?: string | undefined;
+  readonly humanSubject?: boolean;
+  readonly abbreviated?: boolean;
   readonly subject: React.ReactNode;
   readonly subjectTitle?: string;
   readonly subjectRef?: React.Ref<HTMLSpanElement>;

@@ -1,27 +1,47 @@
+import type {
+  ToolActivityPayload,
+  ToolCallFailedPayload,
+} from "@ai-sidekicks/contracts/event/declared-variants";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
 import { structuralKey } from "#renderer/lib/structural-key.js";
+import { childParents, childRunKey } from "#renderer/lib/child-run-parent.js";
 import {
   payloadOf,
   type ProjectedSessionEvent,
+  type ProjectedTranscriptRow,
 } from "#renderer/store/session/entities/vocabulary.js";
+import { classifyTranscriptRow } from "../rows/kind.js";
 
 /** Which runs have their own view and which calls dispatched them here. */
 export interface DispatchScope {
   readonly childRuns: ReadonlySet<string>;
   readonly launches: ReadonlyMap<string, Launch>;
+  /** Only direct children can anchor rows here. Their descendants belong inside those rows. */
+  readonly roots: ReadonlyMap<string, DispatchRoot>;
 }
 
 /** Keep the join stable when a reading changed only a child's activity or figures. */
 export class DispatchLaunches {
-  #scope: DispatchScope = { childRuns: new Set(), launches: new Map() };
+  #scope: DispatchScope = { childRuns: new Set(), launches: new Map(), roots: new Map() };
 
   /** A launch must identify exactly one child that this conversation can open. */
   public read(links: readonly ChildRunLink[], parent: ChildRunLink | undefined): DispatchScope {
     const childRuns = new Set<string>();
     const launches = new Map<string, Launch>();
     const ambiguous = new Set<string>();
+    const parents = childParents(links);
+    const parentKey = parent === undefined ? undefined : childRunKey(parent);
+    const roots = new Map<string, DispatchRoot>();
     for (const link of links) {
+      const owner = parents.get(childRunKey(link))!;
+      if (parentKey === undefined ? owner.isLead : owner.key === parentKey) {
+        roots.set(link.childRunId, {
+          parentId: owner.key,
+          handle: link.kind === "providerChild" ? link.childHandle : undefined,
+          state: link.state,
+        });
+      }
       // A workflow step has no dispatcher here. Child views already read their own log.
       if (parent === undefined && link.head.ancestry.length > 0) {
         childRuns.add(link.childRunId);
@@ -39,6 +59,15 @@ export class DispatchLaunches {
     if (
       childRuns.size !== previous.childRuns.size ||
       [...childRuns].some((id) => !previous.childRuns.has(id)) ||
+      roots.size !== previous.roots.size ||
+      [...roots].some(([id, root]) => {
+        const held = previous.roots.get(id);
+        return (
+          held?.parentId !== root.parentId ||
+          held.handle !== root.handle ||
+          held.state !== root.state
+        );
+      }) ||
       launches.size !== previous.launches.size ||
       [...launches].some(([key, child]) => {
         const held = previous.launches.get(key);
@@ -47,7 +76,7 @@ export class DispatchLaunches {
         );
       })
     )
-      this.#scope = { childRuns, launches };
+      this.#scope = { childRuns, launches, roots };
     return this.#scope;
   }
 }
@@ -59,18 +88,13 @@ export function launchChildOf(
 ): string | undefined {
   if (launches.size === 0 || !event.runStamp || event.runStamp.superseded !== undefined)
     return undefined;
-  const call =
+  const callId = launchCallId(
     payloadOf(event, TOOL_CALL_OPENING_EVENT_TYPE) ??
-    payloadOf(event, "agent.toolCall.completed") ??
-    payloadOf(event, "agent.toolCall.failed");
-  if (
-    call?.toolCallId === undefined ||
-    call.mcpServerLabel !== undefined ||
-    call.action?.mcpServerPending ||
-    call.action?.appToolFamily
-  )
-    return undefined;
-  const launch = launches.get(structuralKey([event.runStamp.runId, call.toolCallId]));
+      payloadOf(event, "agent.toolCall.completed") ??
+      payloadOf(event, "agent.toolCall.failed"),
+  );
+  if (callId === undefined) return undefined;
+  const launch = launches.get(structuralKey([event.runStamp.runId, callId]));
   if (launch?.epoch !== undefined && launch.epoch !== event.runStamp.epoch) return undefined;
   return launch?.childRunId;
 }
@@ -109,6 +133,44 @@ export function launchRowsOf(
   return rows;
 }
 
+/** Only the child's conversation moves into its own view. */
+export function isChildBody(row: ProjectedTranscriptRow): boolean {
+  const kind = classifyTranscriptRow(row)?.kind;
+  return (
+    kind === "tool-call" ||
+    kind === "thinking" ||
+    kind === "agent-message" ||
+    kind === "user-message"
+  );
+}
+
+/** A page can retain a launch or a child's body without the start that would anchor it. */
+export function mayResolveDispatch(
+  rows: readonly ProjectedTranscriptRow[],
+  missingEarlier: boolean,
+): boolean {
+  const queued = new Set<string>();
+  for (const row of rows) {
+    if (row.kind !== "run" || row.isChildBody) continue;
+    if (row.type === "agent.run.queued") queued.add(row.runId);
+    if (missingEarlier && !queued.has(row.runId) && isChildBody(row)) return true;
+    if (
+      row.superseded === undefined &&
+      (row.type === TOOL_CALL_OPENING_EVENT_TYPE || row.type === "agent.toolCall.completed") &&
+      !row.toolResult?.failed &&
+      launchCallId(row.payload as unknown as ToolActivityPayload) !== undefined
+    )
+      return true;
+  }
+  return false;
+}
+
+interface DispatchRoot {
+  readonly parentId: string;
+  readonly handle: string | undefined;
+  readonly state: ChildRunLink["state"];
+}
+
 interface Launch {
   readonly childRunId: string;
   readonly epoch: number | undefined;
@@ -118,4 +180,16 @@ interface LaunchRows {
   readonly epoch: number;
   opening?: string;
   result?: string;
+}
+
+function launchCallId(
+  call: ToolActivityPayload | ToolCallFailedPayload | undefined,
+): string | undefined {
+  if (
+    call?.mcpServerLabel !== undefined ||
+    call?.action?.mcpServerPending ||
+    call?.action?.appToolFamily
+  )
+    return undefined;
+  return call?.toolCallId;
 }

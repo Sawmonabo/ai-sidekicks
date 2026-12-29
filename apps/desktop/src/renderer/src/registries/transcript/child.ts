@@ -7,7 +7,7 @@ import type { WindowStore } from "#renderer/store/window/store.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { PaneContext } from "../panes/context.js";
 
-/** A conversation's dispatch roots and its own fold control. */
+/** A conversation's dispatch roots. An activity group supplies its own heading and fold. */
 export interface ChildDispatchProps {
   readonly bridge: PlatformBridge;
   readonly frameStore: WindowStore;
@@ -15,8 +15,7 @@ export interface ChildDispatchProps {
   readonly foldStore: SessionStore;
   readonly links: readonly ChildRunLink[];
   readonly childRunIds: readonly string[];
-  readonly isOpen: boolean;
-  readonly onToggle: () => void;
+  readonly disclosure: { readonly isOpen: boolean; readonly onToggle: () => void } | undefined;
 }
 
 type DispatchRenderer = (props: ChildDispatchProps) => React.ReactNode;
@@ -41,6 +40,8 @@ export interface ChildConversationProps {
   /** A steer was accepted onto this child's queue. */
   readonly onSteerQueued?: (() => void) | undefined;
   readonly messageAnchorCursor?: string | undefined;
+  /** The displayed page ends before this child's newest activity. */
+  readonly hasLaterChildPage?: boolean;
   readonly readChildPage?: (afterCursor: EventCursor) => void;
 }
 

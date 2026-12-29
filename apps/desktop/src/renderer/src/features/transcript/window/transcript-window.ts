@@ -13,7 +13,7 @@
 
 import type { UserMessageSentPayload } from "@ai-sidekicks/contracts/run/queue";
 import type { ReadStretches } from "../runs/read-stretches.js";
-import { classifyTranscriptRow, hasToolBody } from "../rows/kind.js";
+import { hasToolBody } from "../rows/kind.js";
 import { canOpenCommand } from "#renderer/store/session/commands.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import type {
@@ -43,7 +43,13 @@ import {
   type ChildRunEntry,
   type HandoffEntry,
 } from "../dispatches/child-run-entries.js";
-import { launchChildOf, launchRowsOf, type DispatchScope } from "../dispatches/launches.js";
+import {
+  isChildBody,
+  launchChildOf,
+  launchRowsOf,
+  type DispatchScope,
+} from "../dispatches/launches.js";
+import { DispatchGroups } from "../dispatches/groups.js";
 import { TranscriptRowProjector } from "../projection/rows.js";
 import { RunGroupIndex, type RunEntitiesByRunId, type RunGroup } from "../runs/groups.js";
 import {
@@ -56,7 +62,7 @@ import { PublishedKeyedList } from "./published-keyed-list.js";
 import { callKey, SessionToolRows } from "./session-tools.js";
 import { ReplyIndex } from "./reply-rows.js";
 import { ChildDeliveries } from "./child-deliveries.js";
-import { transcriptGrowthOf } from "./row-positions.js";
+import { advancesChildCount, transcriptGrowthOf } from "./row-positions.js";
 import { hasSameMembers } from "./row-retention.js";
 
 /**
@@ -83,6 +89,12 @@ export interface TranscriptWindowModel {
    * Every run group has an entry, live or ended, folded or open.
    */
   readonly runGroupByHeaderKey: ReadonlyMap<string, RunGroup>;
+  /** The group of the newest card, absent if the newest card stands alone. */
+  readonly tailRunGroupKey: string | undefined;
+  /** The projected calls whose details start closed. */
+  readonly compactCallRowIds: ReadonlySet<string>;
+  /** Each visible dispatch anchor and the direct children it represents. */
+  readonly dispatches: ReadonlyMap<string, readonly string[]>;
   /** The key of the run group each member row belongs to, by row id; other rows have no entry. */
   readonly runGroupKeyByRowId: ReadonlyMap<string, string>;
   /**
@@ -123,6 +135,12 @@ export class TranscriptWindowDerivation {
   readonly #rowByEvent = new WeakMap<ProjectedSessionEvent, ProjectedTranscriptRow>();
   /** The last window published, and the indexes it was published from. */
   #held: { model: TranscriptWindowModel; readonly accumulation: WindowAccumulation } | undefined;
+  #continuation: TextContinuation | undefined;
+
+  /** Only the current uninterrupted stretch of one growing row shares a fold. */
+  public get continuation(): TextContinuation | undefined {
+    return this.#continuation;
+  }
 
   /**
    * The window of `transcript`, which may be any log: grown, rewritten or another altogether, its
@@ -142,7 +160,7 @@ export class TranscriptWindowDerivation {
     const growth =
       held === undefined || contextChanged || dispatchScope !== this.#dispatchScope
         ? undefined
-        : transcriptGrowthOf(previous, transcript);
+        : transcriptGrowthOf(previous, transcript, messageContext.childRunId);
     this.#transcript = transcript;
     this.#messageContext = messageContext;
     this.#dispatchScope = dispatchScope;
@@ -158,11 +176,26 @@ export class TranscriptWindowDerivation {
       ) {
         const updated = { ...row, content: event.content };
         this.#rowByEvent.set(event, updated);
-        held.model = held.accumulation.replaceText(updated, held.model);
-        return held.model;
+        const replacement = held.accumulation.replaceText(updated, event, held.model);
+        if (replacement) {
+          // The first visible words can bring a previously empty thinking row into the list.
+          // Hold just one base, never a chain of past windows or the base of a different row.
+          const stretch = this.#continuation?.row.id === row.id ? this.#continuation : undefined;
+          this.#continuation =
+            row.content?.status === "available" && row.content.contentLength !== 0
+              ? {
+                  base: stretch?.base ?? held.model,
+                  row: updated,
+                  summaryRowId: replacement.summaryRowId ?? stretch?.summaryRowId,
+                }
+              : undefined;
+          held.model = replacement.model;
+          return held.model;
+        }
       }
     }
     const appended = growth?.kind === "append" ? growth.events : undefined;
+    if (!isSameRunEntities || appended?.length !== 0) this.#continuation = undefined;
     if (
       held === undefined ||
       appended === undefined ||
@@ -215,12 +248,19 @@ export function deriveTranscriptWindow(
   );
 }
 
+interface TextContinuation {
+  readonly base: TranscriptWindowModel;
+  readonly row: ProjectedTranscriptRow;
+  readonly summaryRowId: string | undefined;
+}
+
 /**
  * Every index one log's window is published from, grown a stretch at a time. One accumulation
  * serves a log across appends and live text continuations.
  */
 class WindowAccumulation {
   readonly #dispatchScope: DispatchScope | undefined;
+  readonly #dispatches: DispatchGroups | undefined;
   readonly #childRuns: Set<string>;
   readonly #projector: TranscriptRowProjector;
   readonly #rows = new PublishedKeyedList<ProjectedTranscriptRow, ProjectedTranscriptRow>(
@@ -273,8 +313,9 @@ class WindowAccumulation {
   ) {
     this.#dispatchScope = dispatchScope;
     this.#childRuns = new Set(dispatchScope?.childRuns);
+    this.#dispatches = dispatchScope && new DispatchGroups(dispatchScope);
     this.#projector = new TranscriptRowProjector(rowByEvent);
-    this.#runGroupIndex = new RunGroupIndex(runEntities);
+    this.#runGroupIndex = new RunGroupIndex(runEntities, dispatchScope?.roots);
   }
 
   /**
@@ -356,17 +397,7 @@ class WindowAccumulation {
     // Read first, so a run the stretch first names takes its facts as they stand now.
     this.#runGroupIndex.admitRunEntities(runEntities);
     const batch = this.#projector.project(events);
-    // A child run the stretch moved restamps its creation row, which an earlier stretch projected.
-    for (const eventId of batch.movedSummaryEventIds) {
-      const position = this.#rows.positionOf(eventId);
-      const heldRow = position === undefined ? undefined : this.#rows.at(position);
-      const restamped =
-        heldRow === undefined ? undefined : this.#projector.withCurrentSummary(heldRow);
-      if (position !== undefined && heldRow !== undefined && restamped !== undefined) {
-        this.#rows.set(position, restamped);
-        this.#childRunIndex.replaceRow(restamped);
-      }
-    }
+    for (const eventId of batch.movedSummaryEventIds) this.#restamp(eventId);
     for (const row of batch.rows) {
       this.#viewportRows ??= [...previous.viewportRows];
       this.#viewportRows.push(
@@ -392,13 +423,43 @@ class WindowAccumulation {
       : { ...previous, deliveryByRowId };
   }
 
-  /** A continuation updates the body without adding another event to any index. */
+  /** A child fragment also advances its creation row's count, even across intervening calls. */
   public replaceText(
     row: ProjectedTranscriptRow,
+    event: ProjectedSessionEvent,
     previous: TranscriptWindowModel,
-  ): TranscriptWindowModel {
+  ): { model: TranscriptWindowModel; summaryRowId: string | undefined } | undefined {
+    let summaryRowId: string | undefined;
+    if (event.childRunSummary) {
+      const { movedSummaryEventIds } = this.#projector.project([event]);
+      for (const id of movedSummaryEventIds) {
+        // The latest summary can be newer than the text's last fragment.
+        if (!advancesChildCount(previous.rowsByKey.get(id)?.childRunSummary, event.childRunSummary))
+          return undefined;
+        this.#restamp(id);
+        summaryRowId = id;
+      }
+    }
     this.#rows.set(this.#rows.positionOf(row.id)!, row);
-    return { ...previous, rows: this.#rows.list(), rowsByKey: this.#rows.map() };
+    return {
+      model: {
+        ...previous,
+        rows: this.#rows.list(),
+        rowsByKey: this.#rows.map(),
+        childRunEntryByRowId: this.#childRunIndex.childRunEntryByRowId(),
+        handoffEntryByRowId: this.#childRunIndex.handoffEntryByRowId(),
+      },
+      summaryRowId,
+    };
+  }
+
+  // A child run the stretch moved restamps its creation row, which an earlier stretch projected.
+  #restamp(eventId: string): void {
+    const position = this.#rows.positionOf(eventId);
+    if (position === undefined) return;
+    const restamped = this.#projector.withCurrentSummary(this.#rows.at(position)!);
+    this.#rows.set(position, restamped);
+    this.#childRunIndex.replaceRow(restamped);
   }
 
   /** Join `row` to every index, answering the key of the run group it joined, if any. */
@@ -427,26 +488,18 @@ class WindowAccumulation {
         undefined
       )
         this.#childRuns.add(row.runId);
-      if (this.#childRuns.has(row.runId)) {
-        const kind = classifyTranscriptRow(row)?.kind;
-        if (
-          kind === "tool-call" ||
-          kind === "thinking" ||
-          kind === "agent-message" ||
-          kind === "user-message"
-        )
-          row = { ...row, isChildBody: true };
-      }
+      if (this.#childRuns.has(row.runId) && isChildBody(row)) row = { ...row, isChildBody: true };
     }
     const systemMessage = this.#classifier.classify(row, messageContext);
     // The group is decided here, before anything is drawn, so every stage and the window cap read
     // one membership.
-    const parentKey = this.#runGroupIndex.admit(row, systemMessage !== undefined);
+    const childId = this.#childRunIndex.admit(row);
+    const isDispatch = this.#dispatches?.admit(row, childId, systemMessage !== undefined);
+    const parentKey = this.#runGroupIndex.admit(row, systemMessage !== undefined, isDispatch);
     this.#rows.push(row);
     if (systemMessage !== undefined) {
       this.#systemMessages.push(systemMessage);
     }
-    this.#childRunIndex.admit(row);
     this.#replyIndex.admit(row);
     if (row.kind !== "general" && row.superseded !== undefined) {
       this.#growingSupersededRowIds ??= new Set(this.#supersededRowIds);
@@ -766,6 +819,9 @@ class WindowAccumulation {
       rowsByKey: this.#rows.map(),
       supersededRowIds: this.#supersededRowIds,
       runGroupByHeaderKey: this.#runGroups.map(),
+      tailRunGroupKey: this.#runGroupIndex.tailGroupKey(),
+      compactCallRowIds: this.#runGroupIndex.compactCallRowIds(),
+      dispatches: this.#dispatches?.rows() ?? EMPTY_DISPATCHES,
       runGroupKeyByRowId: this.#runGroupIndex.runGroupKeyByRowId(),
       systemMessageByRowId: this.#systemMessages.map(),
       childRunEntryByRowId: this.#childRunIndex.childRunEntryByRowId(),
@@ -776,6 +832,8 @@ class WindowAccumulation {
     };
   }
 }
+
+const EMPTY_DISPATCHES: TranscriptWindowModel["dispatches"] = new Map();
 
 /**
  * A row's viewport identity: the one `previousIdentity` names when it says the same, else a new

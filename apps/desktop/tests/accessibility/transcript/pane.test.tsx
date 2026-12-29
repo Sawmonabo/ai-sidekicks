@@ -20,15 +20,18 @@
 // shows: a table wraps its cells to the column rather than scrolling, so a real Tab press passes
 // over it.
 
-import { act } from "@testing-library/react";
+import { act, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { userEvent } from "vitest/browser";
 
+import { letObserversAnswer } from "../../helpers/animation-frame.js";
 import { renderSettled } from "../../helpers/app/harness.js";
 import { emulateSystemScheme } from "../../helpers/media-emulation.js";
 import { describeViolations, runTierAxe } from "../axe-run.js";
 import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
-import { FixtureBridgeProvider } from "../../helpers/app/frame-fixtures.js";
+import { bridgeWrapper } from "../../helpers/app/frame-fixtures.js";
+import { withAlignmentWorker } from "../../helpers/diff/alignment-worker.js";
+import { visibleTranscriptViewport } from "../../helpers/transcript/visible-viewport.js";
 import type { Scenario } from "#fixtures/scenario.js";
 import { EMPTY_SESSION_SCENARIO } from "#fixtures/scenarios/empty-session.js";
 import { TRANSCRIPT_STATES_SCENARIO } from "#fixtures/scenarios/transcript-states.js";
@@ -90,15 +93,17 @@ function openStoreOnScenario(scenario: Scenario): SessionStore {
  */
 async function mountTranscript(scenario: Scenario): Promise<HTMLElement> {
   const sessionStore = openStoreOnScenario(scenario);
+  const Wrapper = withAlignmentWorker(bridgeWrapper(createFixtureBridge({ scenario }).bridge));
   const { container } = await renderSettled(
-    <FixtureBridgeProvider fixture={createFixtureBridge({ scenario })}>
+    <Wrapper>
       <LiveAnnouncerProvider clock={new ManualClock()}>
         <SessionScreenContainer>
           <TranscriptPane context={transcriptPaneContext(sessionStore, scenario.sessionId)} />
         </SessionScreenContainer>
       </LiveAnnouncerProvider>
-    </FixtureBridgeProvider>,
+    </Wrapper>,
   );
+  await visibleTranscriptViewport(container);
   return container;
 }
 
@@ -129,6 +134,11 @@ describe("accessibility — the transcript", () => {
         "the transcript mounted no rows, so a clean axe result says nothing about a card",
       ).toBeGreaterThan(0);
 
+      // The edit reads its patch separately. Audit the loaded diff, including its controls.
+      await waitFor(() => {
+        expect(container.querySelector(".meridian-diff-block")).not.toBeNull();
+      });
+      await letObserversAnswer();
       expect(describeViolations(await runTierAxe(container))).toStrictEqual([]);
     });
 

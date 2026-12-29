@@ -209,6 +209,12 @@ export class RunCallWindows {
     return copy;
   }
 
+  /** Keep both ends in a copy whose log already spans only the selected events. */
+  public holdSelectedCalls(runGroup: RunGroup, measure: RunWindowMeasure): void {
+    const walk = new CallWalk(runGroup, measure);
+    this.#hold(runGroup, walk, 0, walk.callCount, true);
+  }
+
   /** Forget every window but those of the run groups `runGroupByHeaderKey` still holds. */
   public keepOnly(runGroupByHeaderKey: ReadonlyMap<string, RunGroup>): void {
     for (const runGroupKey of this.#heldByKey.keys()) {

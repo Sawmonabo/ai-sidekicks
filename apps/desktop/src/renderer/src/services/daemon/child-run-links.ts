@@ -62,6 +62,8 @@ export function createChildRunLinks(
   return new PushDrivenRead<AgentChildRunLinkListResponse>({
     clock,
     origin: CHILD_RUN_LINKS_ORIGIN,
+    // Join the transcript's opening read. Later changes still coalesce across all views.
+    immediateInitialSubscribe: true,
     shouldRetryFailedReads: true,
     read: async (signal) => {
       const links = await readLinks(

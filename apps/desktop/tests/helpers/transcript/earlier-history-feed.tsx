@@ -5,8 +5,9 @@
 
 import { changeLayout, letObserversAnswer } from "../animation-frame.js";
 import { spiedAnnouncer } from "../spied-announcer.js";
-import { FixtureBridgeProvider } from "../app/frame-fixtures.js";
+import { bridgeWrapper } from "../app/frame-fixtures.js";
 import { renderSettled } from "../app/harness.js";
+import { visibleTranscriptViewport } from "./visible-viewport.js";
 
 import { EMPTY_SESSION_SCENARIO } from "#fixtures/scenarios/empty-session.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
@@ -63,8 +64,9 @@ export async function mountEarlierHistoryFeed(): Promise<EarlierHistoryFeed> {
     hasMore: true,
   });
   const announcer = spiedAnnouncer();
+  const Wrapper = bridgeWrapper(createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO }).bridge);
   const { container } = await renderSettled(
-    <FixtureBridgeProvider fixture={createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO })}>
+    <Wrapper>
       <LiveAnnouncerProvider announcer={announcer.announcer}>
         <div
           style={{
@@ -85,10 +87,11 @@ export async function mountEarlierHistoryFeed(): Promise<EarlierHistoryFeed> {
           />
         </div>
       </LiveAnnouncerProvider>
-    </FixtureBridgeProvider>,
+    </Wrapper>,
   );
+  const viewport = await visibleTranscriptViewport(container);
   await letObserversAnswer();
-  const scrollContainer = container.querySelector<HTMLElement>(
+  const scrollContainer = viewport.querySelector<HTMLElement>(
     ".meridian-transcript-viewport__scroll-container",
   );
   if (scrollContainer === null) {

@@ -17,7 +17,7 @@ import { joinIntoPieces, type PiecedText } from "#renderer/lib/text/pieces.js";
 import { formatClockTime } from "#renderer/lib/wire/figures.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
-import { argumentBody, toolArguments } from "../rows/tool-arguments.js";
+import { argumentBody, compactSubject, toolArguments } from "../rows/tool-arguments.js";
 import { type RowRevealContextValue } from "../reveal/components/RowRevealProvider.js";
 import { publishedTextOf, type PublishedText } from "#renderer/lib/text/published.js";
 import { withoutResidualEscapesInPieces } from "../rows/ansi/escape-sequences.js";
@@ -41,7 +41,14 @@ import {
 import type { PlanProposedPayload } from "@ai-sidekicks/contracts/plan";
 import { questionText } from "#renderer/store/session/events/question-reading.js";
 import { userMessageTextOf } from "../rows/user-message.js";
-import { runGroupHeadingOf, runGroupHeadingText } from "../runs/heading.js";
+import { childStateWords, runGroupHeadingOf, runGroupHeadingText } from "../runs/heading.js";
+import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
+import {
+  childActivityWords,
+  childFailureWords,
+  childUsageWords,
+} from "#renderer/lib/child-run-words.js";
+import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { systemMessageLinesOf } from "../system-messages/classifier.js";
 import { type TranscriptWindowModel } from "../window/transcript-window.js";
 import { type CopyFlavor } from "#renderer/components/Markdown/drawn-text.js";
@@ -63,6 +70,9 @@ export interface RowBodySources {
 
 /** What a row's text is read from: where its body is, its large body read in full, its clock. */
 export interface RowTextSources extends RowBodySources {
+  /** Only dispatch anchors in the copied window can name a child here. */
+  readonly childrenByRunId?: ReadonlyMap<string, ChildRunLink>;
+  readonly foldedRunGroupKeys?: ReadonlySet<string>;
   /** The directory used to disambiguate same-named peers. */
   readonly directory?: Parameters<typeof sessionToolReading>[1];
   /**
@@ -76,6 +86,8 @@ export interface RowTextSources extends RowBodySources {
   readonly clockLocale: string;
   /** The system messages whose summary is open, which copy it under their line. */
   readonly openedSummaryRowIds: ReadonlySet<string>;
+  /** A visible patch has a separate disclosure for the invocation that made it. */
+  readonly openedOutputRowIds?: ReadonlySet<string>;
   /** The window a long output is stripped of its escape sequences in, a slice at a time. */
   readonly view: Window;
 }
@@ -168,6 +180,28 @@ function readRowTextAtOnce(rowKey: string, sources: RowTextSources): SelectedPar
   const runGroup = transcriptWindow.runGroupByHeaderKey.get(rowKey);
   if (runGroup !== undefined) {
     return { flavor: "text", text: runGroupHeadingText(runGroupHeadingOf(runGroup)) };
+  }
+  const dispatch = sources.childrenByRunId && transcriptWindow.dispatches.get(rowKey);
+  if (dispatch) {
+    if (sources.foldedRunGroupKeys?.has(rowKey)) return plainPart([`Sidekick ${dispatch.length}`]);
+    return plainPart(
+      dispatch.flatMap((id) => {
+        const child = sources.childrenByRunId?.get(id);
+        if (!child) return [];
+        const { head, state } = child;
+        const effort = head.effort === undefined ? undefined : effortWord(head.effort);
+        const status =
+          state === "failed" ? childFailureWords(head, sources.clockLocale) : head.result;
+        return [
+          [head.agentName ?? "Sidekick", head.task, head.modelId, effort, childStateWords(state)]
+            .filter(Boolean)
+            .join(" · "),
+          childActivityWords(head.activity, state),
+          status,
+          childUsageWords(head, sources.clockLocale),
+        ].filter((line): line is string => !!line);
+      }),
+    );
   }
   const row = transcriptWindow.rowsByKey.get(rowKey);
   if (row === undefined) {
@@ -271,7 +305,15 @@ function readToolResult(
     (reading.patchCall && sources.densityOf(row.id) === "collapsed"
       ? sources.patches?.foldedCounts.get(reading.patchCall.rowId)
       : undefined);
-  const line = toolRowHeadingText(reading, counts);
+  const input = toolArguments(row, reading.argument);
+  const compact = sources.densityOf(row.id) === "collapsed";
+  // Whole reads copy as individual calls, without the group that disambiguates their links.
+  // Keep each path and location intact even when the call's output is folded.
+  const line = toolRowHeadingText(
+    reading,
+    counts,
+    compact && !reading.isFileRead ? compactSubject(reading, input) : reading.argument,
+  );
   const body = rowBodyOf(row, sources);
   const live = allowsToolOutput(row) ? sources.reveal.publishedTextFor(row.id) : undefined;
   const stored = reading.outputId === undefined ? undefined : storedBodyOf(row.content);
@@ -280,8 +322,10 @@ function readToolResult(
       ? toolResultLine(reading, live ?? stored)
       : "";
   const result = [reading.exit, summary].filter(Boolean).join(" ");
-  const input = sources.densityOf(row.id) === "collapsed" ? undefined : toolArguments(row);
-  const argumentsText = argumentBody(input, reading.argument);
+  const argumentsText =
+    compact || (patch && !sources.openedOutputRowIds?.has(row.id))
+      ? ""
+      : argumentBody(input, reading.argument);
   const partOf = (output?: PiecedText): SelectedPart => ({
     flavor: "text",
     ...(patch ? { preformatted: true } : {}),

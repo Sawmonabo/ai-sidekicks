@@ -15,10 +15,11 @@ import { ChildRunList } from "./ChildRunList.js";
 
 /** A dispatch folds with its conversation. Its count includes every nested child. */
 export function DispatchGroup(props: ChildDispatchProps): React.JSX.Element | null {
-  const { isOpen, onToggle } = props;
   const branches = useDispatchBranches(props);
   const { tree } = branches;
   if (tree.length === 0) return null;
+  if (!props.disclosure) return <DispatchRows dispatch={props} branches={branches} />;
+  const { isOpen, onToggle } = props.disclosure;
   let running = 0;
   for (const row of tree) {
     if (!isRunSettled(row.link.state)) running += 1;

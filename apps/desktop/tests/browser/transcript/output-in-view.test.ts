@@ -14,7 +14,12 @@ import type { ProjectedSessionEvent } from "#renderer/store/session/entities/voc
 import { letFramesPass } from "../../helpers/animation-frame.js";
 import { readerScrollsTo } from "../../helpers/transcript/reader-scroll.js";
 import { ESCAPE, coloredOutputEventAt } from "./colored-output-event.js";
-import { FEED_HEIGHT_PX, ROW_SELECTOR, mountTranscriptFeed } from "./long-tool-feed.js";
+import {
+  FEED_HEIGHT_PX,
+  ROW_SELECTOR,
+  mountTranscriptFeed,
+  withOpenedCalls,
+} from "./long-tool-feed.js";
 import { PaintedFrameReader } from "./painted-frames.js";
 import { unfilledHeightPx } from "./unfilled-box.js";
 
@@ -22,8 +27,6 @@ import { unfilledHeightPx } from "./unfilled-box.js";
 const LOG_ROW_COUNT = 18;
 /** Each output fills its preview, with enough lines for an offscreen parse to wait its turn. */
 const OUTPUT_LENGTH = 16_384;
-/** The write that moves the offset toward the head by half a screen. */
-const OFFSET_MOVE_PX = FEED_HEIGHT_PX / 2;
 /** The frames watched after the write, past the band's parses landing. */
 const WATCHED_FRAME_COUNT = 20;
 
@@ -49,13 +52,21 @@ function readOutputFrame(scroller: HTMLElement): OutputFrame {
 }
 
 /** Where the first drawn row's top stands below the box's top, and its place in the list. */
-function firstDrawnRow(scroller: HTMLElement): { readonly topPx: number; readonly place: number } {
+function firstDrawnRow(scroller: HTMLElement): {
+  readonly topPx: number;
+  readonly heightPx: number;
+  readonly place: number;
+} {
   const boxTopPx = scroller.getBoundingClientRect().top;
   const [first] = [...scroller.querySelectorAll(ROW_SELECTOR)]
-    .map((row) => ({
-      topPx: row.getBoundingClientRect().top - boxTopPx,
-      place: Number(row.getAttribute("aria-posinset")),
-    }))
+    .map((row) => {
+      const rect = row.getBoundingClientRect();
+      return {
+        topPx: rect.top - boxTopPx,
+        heightPx: rect.height,
+        place: Number(row.getAttribute("aria-posinset")),
+      };
+    })
     .sort((upper, lower) => upper.topPx - lower.topPx);
   return first ?? expect.fail("the feed draws a row");
 }
@@ -63,7 +74,7 @@ function firstDrawnRow(scroller: HTMLElement): { readonly topPx: number; readonl
 describe("an output the band is still parsing, brought into the box by a write to the offset", () => {
   it("is drawn formatted in the frame that shows it, the box never left unfilled", async () => {
     const { scroller } = await mountTranscriptFeed(
-      openPagedSessionStore(0, LOG_ROW_COUNT - 1, undefined, eventAt),
+      withOpenedCalls(openPagedSessionStore(0, LOG_ROW_COUNT - 1, undefined, eventAt)),
       undefined,
     );
     const painted: OutputFrame[] = [];
@@ -83,9 +94,13 @@ describe("an output the band is still parsing, brought into the box by a write t
     // The row above the first drawn one is held out, and the write brings its place into the box.
     const first = firstDrawnRow(scroller);
     expect(first.place).toBeGreaterThan(1);
-    expect(first.topPx + OFFSET_MOVE_PX).toBeGreaterThan(0);
+    // These previews are the same height. Leave half the preceding row inside the box
+    // regardless of where the first drawn header landed.
+    const movePx = Math.ceil(first.heightPx / 2 - first.topPx);
+    expect(movePx).toBeGreaterThan(0);
+    expect(scroller.scrollTop).toBeGreaterThan(movePx);
     act(() => {
-      scroller.scrollTop -= OFFSET_MOVE_PX;
+      scroller.scrollTop -= movePx;
       fireEvent.scroll(scroller);
     });
     await letFramesPass(WATCHED_FRAME_COUNT);
@@ -95,9 +110,14 @@ describe("an output the band is still parsing, brought into the box by a write t
     expect(painted.filter((frame) => frame.unfilledPx > 0 || frame.sourceOutputCount > 0)).toEqual(
       [],
     );
-    const broughtIntoView = scroller.querySelector(
-      `${ROW_SELECTOR}[aria-posinset="${String(first.place - 1)}"] .meridian-ansi__body`,
-    );
-    expect(broughtIntoView?.textContent).toContain("ok line 0");
+    const broughtIntoView =
+      scroller.querySelector(
+        `${ROW_SELECTOR}[aria-posinset="${String(first.place - 1)}"] .meridian-ansi__body`,
+      ) ?? expect.fail("the preceding output is drawn");
+    const output = broughtIntoView.getBoundingClientRect();
+    const box = scroller.getBoundingClientRect();
+    expect(output.bottom).toBeGreaterThan(box.top);
+    expect(output.top).toBeLessThan(box.bottom);
+    expect(broughtIntoView.textContent).toContain("ok line 0");
   });
 });

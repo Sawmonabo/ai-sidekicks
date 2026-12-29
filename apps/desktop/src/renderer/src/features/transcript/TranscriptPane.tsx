@@ -119,6 +119,7 @@ export function ChildTranscript(props: ChildConversationProps): React.JSX.Elemen
               sessionStore={props.sessionStore}
               messageAnchorCursor={props.messageAnchorCursor}
               readChildPage={props.readChildPage}
+              hasLaterChildPage={props.hasLaterChildPage}
               readTranscriptBody={readTranscriptBody}
               isServiceUnreachable={
                 connection.kind !== "unreported" && serviceBootStageOf(connection) !== "answered"

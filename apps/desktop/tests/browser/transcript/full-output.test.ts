@@ -239,7 +239,7 @@ describe("a reply whose body is too large to travel with its row", () => {
       expect(bodyReads.slice(copyReadCount)).toStrictEqual([largeReplyRead]);
       expect(control()?.textContent).toBe("Loading…");
       await answerRead(false);
-      expect(control()?.textContent).toBe("Couldn't load full output · Retry");
+      expect(control()?.textContent).toBe("Couldn't load output · Retry");
       expect(drawsWholeBody()).toBe(false);
 
       // Pressed again, the read lands and the body takes the control's place.

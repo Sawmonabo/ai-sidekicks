@@ -1,60 +1,100 @@
-// Which run groups and which calls a person folded, which calls' output they opened whole, and
-// which system messages they opened to the summary under them. Nothing here reads whether a run is
-// still going: every group and every call is open until a press, or `Fold every run`, folds it, a
-// run that ends stays as the person left it, and an output opened whole stays whole through a fold
-// and back. A system message's summary is closed until a press opens it.
-
-import { HeldValues } from "#renderer/store/session/held-values.js";
+import { TRANSCRIPT_READ_LIMIT_MAX } from "@ai-sidekicks/contracts/transcript/limits";
+import { HeldValueKey, HeldValues } from "#renderer/store/session/held-values.js";
 import { type TranscriptRowDensity } from "../rows/renderer.js";
+import type { TranscriptWindowModel } from "../window/transcript-window.js";
+import { waitsForPerson } from "../runs/heading.js";
 
-/**
- * The run groups and calls one session's reader folded, everything else being open, the calls
- * whose output they opened whole, and the system messages whose summary they opened.
- */
+/** The two fold sets used to draw a window, including its defaults. */
+export interface RowFolds {
+  readonly foldedRunGroupKeys: ReadonlySet<string>;
+  readonly foldedCallRowIds: ReadonlySet<string>;
+}
+
+const GROUPS = new HeldValueKey<Map<string, boolean>>();
+const CALLS = new HeldValueKey<Map<string, boolean>>();
+const OUTPUTS = new HeldValueKey<Set<string>>();
+const SUMMARIES = new HeldValueKey<Set<string>>();
+const CARD_FOLDS = new HeldValueKey<HeldValues>();
+
+/** A session keeps choices. Only the current visit keeps activity opened at the live end. */
 export class TranscriptFoldState {
-  readonly #foldedRunGroupKeys = new Set<string>();
-  readonly #foldedCallRowIds = new Set<string>();
-  readonly #openedOutputRowIds = new Set<string>();
-  readonly #openedSummaryRowIds = new Set<string>();
+  readonly #groups: Map<string, boolean>;
+  readonly #calls: Map<string, boolean>;
+  readonly #openedOutputRowIds: Set<string>;
+  readonly #openedSummaryRowIds: Set<string>;
+  readonly #openedHere = new Set<string>();
+  #drawn: RowFolds = { foldedRunGroupKeys: new Set(), foldedCallRowIds: new Set() };
 
   /** A card's own disclosures survive a row scrolling away, alongside the call's fold. */
-  public readonly cardFolds: HeldValues = new HeldValues();
+  public readonly cardFolds: HeldValues;
 
-  /** Fold an open run group, or open a folded one: what a press on its header does. */
-  public toggleRunGroup(runGroupKey: string): void {
-    if (!this.#foldedRunGroupKeys.delete(runGroupKey)) {
-      this.#foldedRunGroupKeys.add(runGroupKey);
+  public constructor(kept: HeldValues) {
+    this.#groups = kept.valueOf(GROUPS, () => new Map());
+    this.#calls = kept.valueOf(CALLS, () => new Map());
+    this.#openedOutputRowIds = kept.valueOf(OUTPUTS, () => new Set());
+    this.#openedSummaryRowIds = kept.valueOf(SUMMARIES, () => new Set());
+    this.cardFolds = kept.valueOf(CARD_FOLDS, () => new HeldValues());
+  }
+
+  /** A history page may stop mid-stretch. Only a verified tail gets the open default. */
+  public read(model: TranscriptWindowModel, reachesTail = false): RowFolds {
+    const groups = new Set<string>();
+    for (const [key, folded] of this.#groups) if (folded) groups.add(key);
+    for (const [key, group] of model.runGroupByHeaderKey) {
+      if (
+        !this.#groups.has(key) &&
+        !this.#openedHere.has(key) &&
+        !group.childStates.some(waitsForPerson) &&
+        !(reachesTail && key === model.tailRunGroupKey)
+      )
+        groups.add(key);
+    }
+    const calls = this.#calls.size ? new Set(model.compactCallRowIds) : undefined;
+    if (calls) {
+      for (const [key, folded] of this.#calls) {
+        if (folded) calls.add(key);
+        else calls.delete(key);
+      }
+    }
+    return {
+      foldedRunGroupKeys: retainKeys(groups, this.#drawn.foldedRunGroupKeys),
+      foldedCallRowIds: retainKeys(calls ?? model.compactCallRowIds, this.#drawn.foldedCallRowIds),
+    };
+  }
+
+  /** Only a committed view can hold a group open. A reply must not close it mid-read. */
+  public commit(model: TranscriptWindowModel, folds: RowFolds): void {
+    this.#drawn = folds;
+    for (const key of this.#openedHere) {
+      if (!model.runGroupByHeaderKey.has(key)) this.#openedHere.delete(key);
+    }
+    const tail = model.tailRunGroupKey;
+    if (tail !== undefined && !folds.foldedRunGroupKeys.has(tail)) this.#openedHere.add(tail);
+    for (const [key, group] of model.runGroupByHeaderKey) {
+      if (group.childStates.some(waitsForPerson) && !folds.foldedRunGroupKeys.has(key))
+        this.#openedHere.add(key);
+    }
+    // Keep all choices on screen and a page of recent choices beyond it.
+    trimChoices(
+      this.#groups,
+      (key) => model.runGroupByHeaderKey.has(key) || model.rowsByKey.has(key),
+    );
+    trimChoices(this.#calls, (key) => model.rowsByKey.has(key));
+  }
+
+  /** A header press and both palette commands write explicit choices, including open ones. */
+  public setGroups(keys: Iterable<string>, folded: boolean): void {
+    for (const key of keys) {
+      this.#groups.delete(key);
+      this.#groups.set(key, folded);
     }
   }
 
-  /** Open one run group. Answers whether it was folded, so an open one costs no repaint. */
-  public openRunGroup(runGroupKey: string): boolean {
-    return this.#foldedRunGroupKeys.delete(runGroupKey);
-  }
-
-  /** Fold every run group named. Answers whether any was open. */
-  public foldRunGroups(runGroupKeys: Iterable<string>): boolean {
-    const foldedBefore = this.#foldedRunGroupKeys.size;
-    for (const runGroupKey of runGroupKeys) {
-      this.#foldedRunGroupKeys.add(runGroupKey);
-    }
-    return this.#foldedRunGroupKeys.size !== foldedBefore;
-  }
-
-  /** Open every run group named. Answers whether any was folded. */
-  public unfoldRunGroups(runGroupKeys: Iterable<string>): boolean {
-    let opened = false;
-    for (const runGroupKey of runGroupKeys) {
-      opened = this.#foldedRunGroupKeys.delete(runGroupKey) || opened;
-    }
-    return opened;
-  }
-
-  /** Fold an open call, or open a folded one: what a press on its chevron does. */
+  /** Toggle the density actually drawn, including calls that arrived closed. */
   public toggleCall(rowId: string): void {
-    if (!this.#foldedCallRowIds.delete(rowId)) {
-      this.#foldedCallRowIds.add(rowId);
-    }
+    const folded = this.#calls.get(rowId) ?? this.#drawn.foldedCallRowIds.has(rowId);
+    this.#calls.delete(rowId);
+    this.#calls.set(rowId, !folded);
   }
 
   /**
@@ -81,16 +121,6 @@ export class TranscriptFoldState {
     }
   }
 
-  /** The run groups a person folded, by key. */
-  public get foldedRunGroupKeys(): ReadonlySet<string> {
-    return this.#foldedRunGroupKeys;
-  }
-
-  /** The calls a person folded, by row id. */
-  public get foldedCallRowIds(): ReadonlySet<string> {
-    return this.#foldedCallRowIds;
-  }
-
   /** The calls whose output a person opened whole, by row id. */
   public get openedOutputRowIds(): ReadonlySet<string> {
     return this.#openedOutputRowIds;
@@ -103,13 +133,27 @@ export class TranscriptFoldState {
 }
 
 /**
- * One row's density as the list hands it to the row renderer: `collapsed` exactly where a person
- * folded the call. Whether a call has a body to fold at all is the call's own fact, which the
- * tool card and the height estimate read beside this.
+ * The tool card and height estimate read the same density, whether the reader changed
+ * it or kept the default. The call itself determines whether it has a body to fold.
  */
 export function densityFor(
   rowId: string,
   foldedCallRowIds: ReadonlySet<string>,
 ): TranscriptRowDensity {
   return foldedCallRowIds.has(rowId) ? "collapsed" : "expanded";
+}
+
+/** Identical membership lets an append keep the incremental fold and the prepared rows. */
+function retainKeys(keys: ReadonlySet<string>, previous: ReadonlySet<string>): ReadonlySet<string> {
+  if (keys === previous || keys.size !== previous.size) return keys;
+  for (const key of keys) if (!previous.has(key)) return keys;
+  return previous;
+}
+
+function trimChoices(choices: Map<string, boolean>, isHeld: (key: string) => boolean): void {
+  if (choices.size <= TRANSCRIPT_READ_LIMIT_MAX) return;
+  const outside = Array.from(choices.keys()).filter((key) => !isHeld(key));
+  for (let index = 0; index < outside.length - TRANSCRIPT_READ_LIMIT_MAX; index++) {
+    choices.delete(outside[index]!);
+  }
 }

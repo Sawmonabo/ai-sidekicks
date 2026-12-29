@@ -21,6 +21,7 @@ export interface RowGrowth {
 export function transcriptGrowthOf(
   previous: readonly ProjectedSessionEvent[],
   next: readonly ProjectedSessionEvent[],
+  childRunId?: string,
 ): TranscriptGrowth | undefined {
   if (previous === next) return { kind: "append", events: [] };
   if (next.length < previous.length) {
@@ -31,7 +32,11 @@ export function transcriptGrowthOf(
     const before = previous[index]!;
     const after = next[index]!;
     if (before === after) continue;
-    if (next.length !== previous.length || continued !== undefined || !continuesText(before, after))
+    if (
+      next.length !== previous.length ||
+      continued !== undefined ||
+      !continuesText(before, after, childRunId)
+    )
       return undefined;
     continued = index;
   }
@@ -114,18 +119,44 @@ export function sequenceInsertionPosition(
   return low;
 }
 
+/** Only the selected child's own fragment count can advance beside its text. */
+export function advancesChildCount(
+  before: ProjectedSessionEvent["childRunSummary"],
+  after: ProjectedSessionEvent["childRunSummary"],
+): boolean {
+  return (
+    before !== undefined &&
+    after !== undefined &&
+    before.completeness.state === "complete" &&
+    hasSameMembers(before.completeness, after.completeness) &&
+    after.eventCount > before.eventCount &&
+    hasSameMembers(before, {
+      ...after,
+      eventCount: before.eventCount,
+      completeness: before.completeness,
+    })
+  );
+}
+
 type TranscriptGrowth =
   | { readonly kind: "append"; readonly events: readonly ProjectedSessionEvent[] }
   | { readonly kind: "continuation"; readonly position: number };
 
 // The store appends to the same live body and replaces its length and fragment watermark.
 // Compare all other fields, including the original cursor, payload and run stamp, by identity.
-function continuesText(before: ProjectedSessionEvent, after: ProjectedSessionEvent): boolean {
-  const { content, joinedThrough } = before;
+function continuesText(
+  before: ProjectedSessionEvent,
+  after: ProjectedSessionEvent,
+  childRunId: string | undefined,
+): boolean {
+  const { content, joinedThrough, childRunSummary } = before;
   const next = after.content;
   return (
     (isReplyBodyEvent(before.kind) || before.kind === "agent.thinking.updated") &&
-    before.childRunSummary === undefined &&
+    (childRunSummary === undefined ||
+      (childRunId === before.runStamp?.runId &&
+        childRunId === childRunSummary.runId &&
+        advancesChildCount(childRunSummary, after.childRunSummary))) &&
     before.runStamp?.superseded === undefined &&
     before.runStamp?.unseen === undefined &&
     !before.isAccountMoveOmitted &&
@@ -141,6 +172,11 @@ function continuesText(before: ProjectedSessionEvent, after: ProjectedSessionEve
     next.contentLength === content.body.byteLength &&
     next.contentLength > content.contentLength &&
     hasSameMembers(content, { ...next, contentLength: content.contentLength }) &&
-    hasSameMembers(before, { ...after, content, joinedThrough })
+    hasSameMembers(before, {
+      ...after,
+      content,
+      joinedThrough,
+      ...(childRunSummary && { childRunSummary }),
+    })
   );
 }

@@ -30,6 +30,7 @@ import {
   dispatchCommand,
   renderFeed,
   scrollContainerOf,
+  settleFirstDraw,
   withdrawTranscriptCommands,
 } from "./TranscriptFeed.test-support.js";
 
@@ -61,6 +62,17 @@ function advance(fixture: FixtureBridge, milliseconds: number): void {
   act(() => {
     fixture.scenarioEngine.advance(milliseconds);
   });
+}
+
+async function settleWindowedLayout(
+  fixture: FixtureBridge,
+  settleFaces: () => void,
+): Promise<void> {
+  await act(async () => {
+    settleFaces();
+    await Promise.resolve();
+  });
+  settleFirstDraw(fixture);
 }
 
 function isShown(feed: HTMLElement): boolean {
@@ -107,10 +119,7 @@ describe("the transcript feed — its first draw", () => {
     const rowsBeforeTheFaces = shownRowCount(facesFeed);
     advance(facesFixture, 1);
     const facesSaidAtTheDelay = saysLoading(facesFeed);
-    await act(async () => {
-      settleFaces();
-      await Promise.resolve();
-    });
+    await settleWindowedLayout(facesFixture, settleFaces);
 
     expect([saidBeforeTheDelay, saidAtTheDelay, saysLoading(unreadFeed)]).toStrictEqual([
       false,
@@ -196,7 +205,13 @@ describe("the transcript feed — its first draw", () => {
     withLaidOutViewport();
     contributeTranscriptCommands();
     const settleFaces = handDocumentFonts("loading");
-    const feed = renderFeed(openSessionStoreWithGeneralLog(SHORT_LOG_EVENT_COUNT));
+    const fixture = createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO });
+    const feed = renderFeed(
+      openSessionStoreWithGeneralLog(SHORT_LOG_EVENT_COUNT),
+      undefined,
+      undefined,
+      { fixture },
+    );
     dispatchCommand("transcript.find");
     const findField =
       feed.querySelector<HTMLInputElement>(".meridian-find__input") ??
@@ -205,10 +220,7 @@ describe("the transcript feed — its first draw", () => {
     const countText = (): string | undefined =>
       feed.querySelector(".meridian-find__count")?.textContent;
     const countWhileHidden = countText();
-    await act(async () => {
-      settleFaces();
-      await Promise.resolve();
-    });
+    await settleWindowedLayout(fixture, settleFaces);
 
     const countOnceShown = countText();
     fireEvent.change(findField, { target: { value: "no row says this" } });
@@ -225,17 +237,20 @@ describe("the transcript feed — its first draw", () => {
     /** Opens find on a feed whose faces are loading, closes it, and lands the faces. */
     const closeFindWhileHidden = async (moveFocus: () => void): Promise<HTMLElement> => {
       const settleFaces = handDocumentFonts("loading");
-      const feed = renderFeed(openSessionStoreWithGeneralLog(SHORT_LOG_EVENT_COUNT));
+      const fixture = createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO });
+      const feed = renderFeed(
+        openSessionStoreWithGeneralLog(SHORT_LOG_EVENT_COUNT),
+        undefined,
+        undefined,
+        { fixture },
+      );
       dispatchCommand("transcript.find");
       const findField =
         feed.querySelector<HTMLInputElement>(".meridian-find__input") ??
         expect.fail("the find field opened");
       fireEvent.keyDown(findField, { key: "Escape" });
       moveFocus();
-      await act(async () => {
-        settleFaces();
-        await Promise.resolve();
-      });
+      await settleWindowedLayout(fixture, settleFaces);
       return feed;
     };
 

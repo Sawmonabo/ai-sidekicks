@@ -6,6 +6,7 @@ import { useCallback, useLayoutEffect, useMemo } from "react";
 
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { type TranscriptRowRenderer } from "../../rows/renderer.js";
+import type { TranscriptFolds } from "../../feed/hooks/useTranscriptFolds.js";
 import { type TranscriptViewportBinding } from "../../viewport/hooks/useTranscriptViewport.js";
 import { type TranscriptProjection } from "../../window/hooks/useTranscriptProjection.js";
 import { estimateDrawnHeightPx } from "../drawn-height.js";
@@ -19,10 +20,7 @@ export interface StretchMeasureInputs {
   readonly deriveHeldWindow: TranscriptProjection["deriveHeldWindow"];
   readonly viewport: TranscriptViewportBinding;
   readonly drawsBody: TranscriptRowRenderer["drawsBody"];
-  /** The run groups the reader folded; every other one draws open. */
-  readonly foldedRunGroupKeys: ReadonlySet<string>;
-  /** The calls the reader folded; every other call with a body draws open. */
-  readonly foldedCallRowIds: ReadonlySet<string>;
+  readonly foldsForHistory: TranscriptFolds["foldsForHistory"];
   /** The calls whose output the reader opened whole; every other open call's output draws cut. */
   readonly openedOutputRowIds: ReadonlySet<string>;
   /** The system messages whose summary the reader opened; every other one draws closed. */
@@ -40,8 +38,7 @@ export function useStretchMeasure(inputs: StretchMeasureInputs): TranscriptStret
     deriveHeldWindow,
     viewport,
     drawsBody,
-    foldedRunGroupKeys,
-    foldedCallRowIds,
+    foldsForHistory,
     openedOutputRowIds,
     openedSummaryRowIds,
   } = inputs;
@@ -56,16 +53,17 @@ export function useStretchMeasure(inputs: StretchMeasureInputs): TranscriptStret
     () => ({
       screenHeightPx,
       smallestRowHeightPx,
-      heldHeightPx: (transcript) =>
-        estimateDrawnHeightPx(deriveHeldWindow(transcript), {
+      heldHeightPx: (transcript) => {
+        const model = deriveHeldWindow(transcript);
+        return estimateDrawnHeightPx(model, {
           estimatedRowHeightPx,
           screenHeightPx,
           drawsBody,
-          foldedRunGroupKeys,
-          foldedCallRowIds,
+          ...foldsForHistory(model),
           openedOutputRowIds,
           openedSummaryRowIds,
-        }),
+        });
+      },
     }),
     [
       deriveHeldWindow,
@@ -73,8 +71,7 @@ export function useStretchMeasure(inputs: StretchMeasureInputs): TranscriptStret
       estimatedRowHeightPx,
       smallestRowHeightPx,
       drawsBody,
-      foldedRunGroupKeys,
-      foldedCallRowIds,
+      foldsForHistory,
       openedOutputRowIds,
       openedSummaryRowIds,
     ],

@@ -8,7 +8,7 @@ import { FullBodyReadsContext } from "./full-body-reads.js";
 import { argumentBody, type ToolArguments } from "./tool-arguments.js";
 import "./ToolInput.css";
 
-/** The whole invocation sits above its result, with no second disclosure for a held input. */
+/** The disclosed invocation sits above its result and copies the original input. */
 export function ToolInput({
   input,
   row,
@@ -34,32 +34,36 @@ export function ToolInput({
       />
     );
   }
-  return <InputText text={input.text} row={row} showText={!!argumentBody(input, subject)} />;
+  return <InputText input={input} row={row} details={argumentBody(input, subject)} />;
 }
 
 function InputText({
-  text,
+  input,
   row,
-  showText,
+  details,
 }: {
-  readonly showText: boolean;
-  readonly text: string;
+  readonly details: string;
+  readonly input: Extract<ToolArguments, { kind: "text" }>;
   readonly row: ToolRowProps;
 }): React.JSX.Element {
-  const copy = useClipboardCopy(() => ({ text }));
+  const copy = useClipboardCopy(() => ({ text: input.source ?? input.text }));
   return (
-    <>
-      {showText ? (
+    <div className="meridian-tool-card__payload">
+      {details ? (
         <OutputHeightCut
           rowKey={row.row.id}
           label="Input"
           className="meridian-tool-card__arguments"
           opening={row.outputOpening}
         >
-          {text}
+          {details}
         </OutputHeightCut>
       ) : null}
-      <CopyButton look="action" label="Copy input" clipboardCopy={copy} />
-    </>
+      <span
+        className={copy.status === "rest" ? "meridian-transcript-row-layout__revealed" : undefined}
+      >
+        <CopyButton look="action" label="Copy input" clipboardCopy={copy} />
+      </span>
+    </div>
   );
 }

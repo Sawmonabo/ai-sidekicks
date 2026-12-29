@@ -24,6 +24,7 @@ import {
   RowIdBody,
   renderFeed,
   scrollContainerOf,
+  settleFirstDraw,
 } from "./TranscriptFeed.test-support.js";
 import { withLaidOutViewport } from "../../viewport/controller.test-support.js";
 import {
@@ -53,12 +54,15 @@ function isMounted(feed: HTMLElement, index: number): boolean {
  */
 function renderLongFeed(messageAnchorCursor?: string): HTMLElement {
   withLaidOutViewport({ content: "laid-out" });
-  return renderFeed(
+  const fixture = createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO });
+  const feed = renderFeed(
     openSessionStoreWithGeneralLog(LONG_LOG_EVENT_COUNT),
     undefined,
     RowIdBody,
-    messageAnchorCursor === undefined ? {} : { messageAnchorCursor },
+    { fixture, ...(messageAnchorCursor === undefined ? {} : { messageAnchorCursor }) },
   );
+  settleFirstDraw(fixture);
+  return feed;
 }
 
 /** The paged session's log: the window holds its newest rows, `WINDOW_FIRST_INDEX` onward. */
@@ -163,13 +167,16 @@ describe("the transcript feed — opened at a message outside the window", () =>
   it("reads the page around the message once and lands on it, focused", async () => {
     withLaidOutViewport();
     const aroundRead = scriptedAroundRead();
+    const fixture = createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO });
     const feed = renderFeed(openWindowAtLogEnd(), undefined, RowIdBody, {
+      fixture,
       messageAnchorCursor: transcriptFixtureStreamCursor(OUTSIDE_WINDOW_INDEX),
       readTranscriptPage: aroundRead.read,
     });
     await waitFor(() => {
       expect(isMounted(feed, OUTSIDE_WINDOW_INDEX)).toBe(true);
     });
+    settleFirstDraw(fixture);
     // One read names the row alone, with no cursor to read before or after.
     expect(aroundRead.requests).toHaveLength(1);
     expect(aroundRead.requests[0]?.aroundCursor).toBe(

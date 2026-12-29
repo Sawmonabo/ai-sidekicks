@@ -79,7 +79,12 @@ function mountWindow(
   const scroller = document.createElement("div");
   let scrollTop = 0;
   Object.defineProperty(scroller, "clientHeight", { get: () => SCROLLER_HEIGHT_PX });
-  Object.defineProperty(scroller, "scrollTop", { get: () => scrollTop });
+  Object.defineProperty(scroller, "scrollTop", {
+    get: () => scrollTop,
+    set: (value: number) => {
+      scrollTop = value;
+    },
+  });
   document.body.append(scroller);
   const scrollController = new ScrollController({ clock: new ManualClock() });
   scrollController.attach(scroller);

@@ -28,11 +28,12 @@ import {
 import { type MessageReadBack } from "../../viewport/landing.js";
 import { useDuplicateRowKeyCapture } from "../../viewport/hooks/useDuplicateRowKeyCapture.js";
 import { useTranscriptFirstReadSettled } from "../../window/hooks/useTranscriptFirstReadSettled.js";
-import { DispatchGroups } from "../../dispatches/groups.js";
 import { useTranscriptProjection } from "../../window/hooks/useTranscriptProjection.js";
 import { ChangingRowIndex } from "../../window/changing-rows.js";
 import { WaitingTailJoin } from "../../window/waiting-tail.js";
 import { type RowSourceWindows } from "../../window/row-sources.js";
+import type { ConversationCopyHistory } from "../../copy/hooks/useConversationCopy.js";
+import type { RowSelection } from "../../viewport/selection/record.js";
 import {
   deriveTranscriptWindow,
   type TranscriptWindowModel,
@@ -53,7 +54,7 @@ import {
 import { type TranscriptPageRead } from "#renderer/services/daemon/transcript/page.js";
 import { fileReadOf, readDisclosureKey } from "../../runs/read-stretches.js";
 import { foldDrawnSummaries } from "../disclosures.js";
-import { DrawnRowFilter, isDrawnRow } from "../drawn-rows.js";
+import { DrawnRowFilter, isDrawnRow, withContinuedText } from "../drawn-rows.js";
 import {
   RenderedRowDrawing,
   runWindowMeasureOf,
@@ -86,6 +87,7 @@ export interface TranscriptFeedWindowsInputs {
   readonly uiStateStore?: UiStateStore | undefined;
   readonly sessionStore: SessionStore;
   readonly child?: ChildRunLink | undefined;
+  readonly hasLaterChildPage?: boolean | undefined;
   readonly parentStore?: SessionStore | undefined;
   /** The frame scheduler's clock, minted once by the mount that holds this chain. */
   readonly clock: Clock;
@@ -114,6 +116,7 @@ export interface TranscriptFeedWindows {
   /** Calls and questions that have not settled, independent of text reveal. */
   readonly changingRowIds: ReadonlySet<string>;
   readonly childLinks: readonly ChildRunLink[];
+  readonly childLinksPending: boolean;
   readonly dispatches: ReadonlyMap<string, readonly string[]>;
   readonly handBackLabels: ReadonlyMap<string, string>;
   /** What this session's reader folded, and the acts that fold and open. */
@@ -127,6 +130,9 @@ export interface TranscriptFeedWindows {
    * only once each draws whole.
    */
   readonly transcriptWindow: TranscriptWindowModel;
+  /** The renderer shared by every key except the growing row can keep this snapshot. */
+  readonly renderWindow: TranscriptWindowModel;
+  readonly continuedRowId: string | undefined;
   readonly reveal: RevealBinding;
   readonly viewport: TranscriptViewportBinding;
   /** The long tables of rows not yet listed, measured off the list at the listed rows' width. */
@@ -163,7 +169,7 @@ export interface TranscriptFeedWindows {
    * reader's runs stand now, without moving them. A copy reads the rows the store let go through
    * them, a run's cut rows from the unfolded one.
    */
-  readonly deriveRowSourceWindows: (events: readonly ProjectedSessionEvent[]) => RowSourceWindows;
+  readonly deriveRowSourceWindows: ConversationCopyHistory["deriveRowSourceWindows"];
 }
 
 /** Derive every window this feed draws from, in the one order they may be derived in. */
@@ -176,10 +182,12 @@ export function useTranscriptFeedWindows(
   // What a person folded is a fact about who is reading, so it is held here and handed to the
   // derivation rather than folded into it.
   const childValues = inputs.child === undefined ? undefined : inputs.sessionStore.heldValues;
-  const folds = useTranscriptFolds(childValues);
   const {
     logWindow,
+    structureWindow,
+    continuation,
     childLinks,
+    childLinksPending,
     dispatchScope,
     waitingTail,
     handBackLabels,
@@ -195,6 +203,12 @@ export function useTranscriptFeedWindows(
     inputs.retriedItemFrom,
     inputs.child,
     inputs.parentStore,
+  );
+  const history = useTranscriptHistory(inputs.sessionStore, inputs.readTranscriptPage);
+  const folds = useTranscriptFolds(
+    inputs.sessionStore.heldValues,
+    structureWindow,
+    !inputs.hasLaterChildPage && !history?.state.later.hasMore,
   );
   const [waitingTailJoin] = useState(() => new WaitingTailJoin());
   const unfurledWindow = useMemo(
@@ -238,8 +252,24 @@ export function useTranscriptFeedWindows(
       runWindowMoveCount,
     ],
   );
+  const { dispatches } = structureWindow;
+  const drawsBody = useMemo<TranscriptRowRenderer["drawsBody"]>(() => {
+    const draw = inputs.drawsBody;
+    return dispatches.size === 0 ? draw : (row) => dispatches.has(row.id) || draw(row);
+  }, [dispatches, inputs.drawsBody]);
+  // A newly visible body or a child creation row drawn in its own right needs a fresh fold.
+  const continuedRow = continuation?.row;
+  const summary = continuation?.summaryRowId;
+  const foldInput =
+    (continuedRow !== undefined &&
+      drawsBody(continuedRow) !== drawsBody(structureWindow.rowsByKey.get(continuedRow.id)!)) ||
+    (summary !== undefined &&
+      (isDrawnRow(logWindow.rowsByKey.get(summary)!, logWindow.systemMessageByRowId, drawsBody) ||
+        drawsBody(structureWindow.rowsByKey.get(summary)!)))
+      ? logWindow
+      : structureWindow;
   const foldedLogWindow = useFoldedRunGroups(
-    logWindow,
+    foldInput,
     folds.foldedRunGroupKeys,
     runWindowInputs,
     inputs.sessionStore.sessionId,
@@ -251,17 +281,21 @@ export function useTranscriptFeedWindows(
   // A find's step and a link's landing open what hides their row before they land on it.
   const foldsOpenRunGroup = folds.openRunGroup;
   const foldsOpenRunStretchAt = folds.openRunStretchAt;
-  const [groups] = useState(() => new DispatchGroups());
-  const dispatches = groups.read(logWindow, childLinks, inputs.child);
-  const drawsBody = useMemo<TranscriptRowRenderer["drawsBody"]>(() => {
-    const draw = inputs.drawsBody;
-    return dispatches.size === 0 ? draw : (row) => dispatches.has(row.id) || draw(row);
-  }, [dispatches, inputs.drawsBody]);
-  const drawnWindow = useDrawnRows(
+  const drawnStructure = useDrawnRows(
     foldedWindow,
     drawsBody,
     inputs.sessionStore.sessionId,
     folds.openedSummaryRowIds,
+  );
+  const drawnWindow = useMemo(
+    () =>
+      withContinuedText(
+        drawnStructure,
+        foldInput,
+        unfurledWindow,
+        foldInput === logWindow ? undefined : continuedRow,
+      ),
+    [drawnStructure, foldInput, unfurledWindow, logWindow, continuedRow],
   );
   const toggleSummary = folds.toggleSummary;
   const unfoldRow = useCallback(
@@ -329,6 +363,7 @@ export function useTranscriptFeedWindows(
     offListTables.streamingTables.retainRows(unfurledWindow.rowsByKey);
   }, [offListTables, unfurledWindow]);
   // After the reveal engine, whose live text a held reply is read through.
+  const continuedRowId = drawnWindow === drawnStructure ? undefined : continuedRow?.id;
   const preparedRows = usePreparedRows(
     drawnWindow,
     inputs.prepareRow,
@@ -337,6 +372,8 @@ export function useTranscriptFeedWindows(
     preparedBodies,
     folds.foldedCallRowIds,
     inputs.sessionStore.sessionId,
+    drawnStructure,
+    continuedRowId,
   );
   const transcriptWindow = preparedRows.window;
   // The edge lines within the drawn band's reach, as the viewport last walked it: their calls the
@@ -351,7 +388,6 @@ export function useTranscriptFeedWindows(
     [observePreparedRowReach],
   );
   const readEdgeKeysInReach = useCallback(() => edgeKeysInReach.current, []);
-  const history = useTranscriptHistory(inputs.sessionStore, inputs.readTranscriptPage);
   // Resolved from the same windows the viewport is handed, so the landing reaches it on the
   // render that brings the row.
   const place = useReadingPlace(
@@ -395,8 +431,8 @@ export function useTranscriptFeedWindows(
     () => new ChangingRowIndex(),
   ).value;
   const changingRowIds = useMemo(
-    () => changingRowIndex.changingRowIdsOf(logWindow, waitingOnPerson),
-    [changingRowIndex, logWindow, waitingOnPerson],
+    () => changingRowIndex.changingRowIdsOf(structureWindow, waitingOnPerson),
+    [changingRowIndex, structureWindow, waitingOnPerson],
   );
   // The check is re-made when the reveal's held lanes change, since a new check is what has the
   // viewport ask a cut the last check stopped short again.
@@ -506,8 +542,7 @@ export function useTranscriptFeedWindows(
     deriveHeldWindow,
     viewport,
     drawsBody,
-    foldedRunGroupKeys: folds.foldedRunGroupKeys,
-    foldedCallRowIds: folds.foldedCallRowIds,
+    foldsForHistory: folds.foldsForHistory,
     openedOutputRowIds: folds.openedOutputRowIds,
     openedSummaryRowIds: folds.openedSummaryRowIds,
   });
@@ -519,9 +554,9 @@ export function useTranscriptFeedWindows(
   const foldsOpenRunStretch = folds.openRunStretch;
   const openHeldRunStretch = useCallback(
     (runGroup: RunGroup, edge: RunWindowEdge) => {
-      foldsOpenRunStretch(runGroup, edge, runWindowInputs.measureOf(logWindow));
+      foldsOpenRunStretch(runGroup, edge, runWindowInputs.measureOf(structureWindow));
     },
-    [foldsOpenRunStretch, runWindowInputs, logWindow],
+    [foldsOpenRunStretch, runWindowInputs, structureWindow],
   );
   const foldedRunGroupKeys = folds.foldedRunGroupKeys;
   const callWindowOf = useCallback(
@@ -534,13 +569,13 @@ export function useTranscriptFeedWindows(
   const openRunStretch = useOpenRunStretch({
     history,
     sessionStore: inputs.sessionStore,
-    unfurledWindow,
+    unfurledWindow: structureWindow,
     callWindowOf,
     edgeKeysInReach: readEdgeKeysInReach,
     openHeldStretch: openHeldRunStretch,
   });
   const deriveRowSourceWindows = useCallback(
-    (events: readonly ProjectedSessionEvent[]): RowSourceWindows => {
+    (events: readonly ProjectedSessionEvent[], selection: RowSelection): RowSourceWindows => {
       // The waiting rows follow every event read, as they follow the window's.
       const derivedWindow = deriveTranscriptWindow(
         placeSentMessages(events),
@@ -548,18 +583,44 @@ export function useTranscriptFeedWindows(
         messageContext,
         dispatchScope,
       );
+      // A read starting inside a stretch mints a new header key. Keep selected members
+      // visible under it without moving the live windows or writing a reader choice.
+      const folded = new Set(folds.foldsForHistory(derivedWindow).foldedRunGroupKeys);
+      const windows = runCallWindows.clone();
+      const measure = runWindowInputs.measureOf(derivedWindow);
+      let startGroup: RunGroup | undefined;
+      for (const boundary of [selection.start, selection.end]) {
+        if (boundary.at !== "row") continue;
+        const key = boundary.rowKey;
+        const rowId = derivedWindow.rowsByKey.has(key)
+          ? key
+          : derivedWindow.rows.find((row) => readDisclosureKey(row.id) === key)?.id;
+        if (rowId === undefined) continue;
+        const header = derivedWindow.runGroupKeyByRowId.get(rowId);
+        const group =
+          header === undefined ? undefined : derivedWindow.runGroupByHeaderKey.get(header);
+        if (!group) continue;
+        folded.delete(group.key);
+        if (group === startGroup) {
+          // Moving to the second end could cut the first one out of the copy.
+          windows.holdSelectedCalls(group, measure);
+        } else {
+          windows.openStretchAt(group, rowId, measure);
+          startGroup = group;
+        }
+      }
       return {
         unfurledWindow: waitingTailJoin.join(derivedWindow, waitingTail),
         transcriptWindow: foldDrawnSummaries(
           new DrawnRowFilter().filter(
             waitingTailJoin.join(
-              new RunGroupFold().fold(derivedWindow, foldedRunGroupKeys, {
+              new RunGroupFold().fold(derivedWindow, folded, {
                 ...runWindowInputs,
-                windows: runCallWindows.clone(),
+                windows,
               }),
               waitingTail,
             ),
-            drawsBody,
+            (row) => derivedWindow.dispatches.has(row.id) || inputs.drawsBody(row),
           ),
           folds.openedSummaryRowIds,
         ),
@@ -568,14 +629,14 @@ export function useTranscriptFeedWindows(
     [
       waitingTailJoin,
       waitingTail,
-      foldedRunGroupKeys,
+      folds.foldsForHistory,
       placeSentMessages,
       runEntities,
       messageContext,
       dispatchScope,
       runWindowInputs,
       runCallWindows,
-      drawsBody,
+      inputs.drawsBody,
       folds.openedSummaryRowIds,
     ],
   );
@@ -655,12 +716,16 @@ export function useTranscriptFeedWindows(
     frameScheduler,
     changingRowIds,
     childLinks,
+    childLinksPending,
     dispatches,
     handBackLabels,
     folds,
     unfurledWindow,
     waitingRowByKey,
     transcriptWindow,
+    // A held preparation may still be displaying an earlier version of a row.
+    renderWindow: transcriptWindow === drawnWindow ? drawnStructure : transcriptWindow,
+    continuedRowId: transcriptWindow === drawnWindow ? continuedRowId : undefined,
     reveal,
     viewport,
     offListTables,

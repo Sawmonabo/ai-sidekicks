@@ -10,6 +10,8 @@ import { fireEvent } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { publishCommandWindow } from "#renderer/registries/commands/command-window.js";
+import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
+import { EMPTY_SESSION_SCENARIO } from "#fixtures/scenarios/empty-session.js";
 import { ViewportController } from "../../viewport/controller.js";
 import { withLaidOutViewport } from "../../viewport/controller.test-support.js";
 import {
@@ -29,6 +31,7 @@ import {
   dispatchCommand,
   renderFeed,
   scrollContainerOf,
+  settleFirstDraw,
   withdrawTranscriptCommands,
 } from "./TranscriptFeed.test-support.js";
 import { readerScrollsTo } from "#test/helpers/transcript/reader-scroll.js";
@@ -174,11 +177,14 @@ describe("the transcript feed — a folded call", () => {
   it("stays folded after it scrolls out of the drawn rows and back", () => {
     withLaidOutViewport({ content: "laid-out" });
     const newestIndex = MESSAGE_LOG_EVENT_COUNT - 1;
+    const fixture = createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO });
     const feed = renderFeed(
       openSessionStoreWithGeneralLog(MESSAGE_LOG_EVENT_COUNT),
       undefined,
       CallFoldingRowBody,
+      { fixture },
     );
+    settleFirstDraw(fixture);
     const scrollContainer = scrollContainerOf(feed);
     const newestRow = (): HTMLElement | null =>
       feed.querySelector<HTMLElement>(`[data-row-id="${transcriptFixtureEventId(newestIndex)}"]`);

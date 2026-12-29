@@ -4,6 +4,7 @@
 
 import type { Range } from "@tanstack/virtual-core";
 
+import { SCROLL_GEOMETRY_EPSILON_PX } from "#renderer/lib/scroll/geometry/sample.js";
 import { type DrawnBandScreenHeights } from "#renderer/lib/scroll/window-side.js";
 import { type ReadingAnchorState } from "./reading-anchor.js";
 import { type RowKeyProjection } from "./row-measurement-table.js";
@@ -105,7 +106,10 @@ export function shouldCompensateForInsertion(
   rowEndOffsetPx: number,
   scrollOffsetPx: number,
 ): boolean {
-  return readingMode !== "following" && rowEndOffsetPx <= scrollOffsetPx;
+  // A fractional row end can align with a scroll offset rounded to a device pixel.
+  return (
+    readingMode !== "following" && rowEndOffsetPx <= scrollOffsetPx + SCROLL_GEOMETRY_EPSILON_PX
+  );
 }
 
 /**
@@ -118,5 +122,8 @@ export function shouldHoldPlaceInsideRow(
   rowEndOffsetPx: number,
   scrollOffsetPx: number,
 ): boolean {
-  return readingMode !== "following" && rowEndOffsetPx > scrollOffsetPx;
+  return (
+    readingMode !== "following" &&
+    !shouldCompensateForInsertion(readingMode, rowEndOffsetPx, scrollOffsetPx)
+  );
 }

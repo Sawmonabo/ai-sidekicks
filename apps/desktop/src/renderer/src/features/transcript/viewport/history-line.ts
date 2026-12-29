@@ -5,6 +5,7 @@
 
 import { observeElementResize } from "#renderer/lib/element-resize.js";
 import { type ScrollController } from "#renderer/lib/scroll/chokepoint.js";
+import { SCROLL_GEOMETRY_EPSILON_PX } from "#renderer/lib/scroll/geometry/sample.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 
 /** What the history line moves and tells. */
@@ -20,12 +21,6 @@ export class ViewportHistoryLine {
   readonly #publish: () => void;
   /** The line's height above the first row, as the last resize observation read it. */
   #heightPx = 0;
-  /**
-   * The part of the line's last change the offset could not move by, and the offset it was left
-   * at. The offset moves in device pixels and the line's height need not be whole, so the fraction
-   * is moved with the next change, unless the offset has moved since, as a reader's scroll does.
-   */
-  #shiftOwed: { readonly px: number; readonly atScrollTopPx: number } | undefined;
   #disposed = false;
 
   public constructor(options: ViewportHistoryLineOptions) {
@@ -72,19 +67,13 @@ export class ViewportHistoryLine {
       return;
     }
     this.#heightPx = heightPx;
-    const owed = this.#shiftOwed;
-    this.#shiftOwed = undefined;
     const scrollTopPx = this.#scroll.geometry?.scrollTop;
-    if (scrollTopPx !== undefined && scrollTopPx > 0 && scrollTopPx >= previousHeightPx) {
-      const owedPx = owed?.atScrollTopPx === scrollTopPx ? owed.px : 0;
-      const write = this.#scroll.glideTo("hold-reading-position", scrollTopPx + owedPx + grownPx);
-      // `glideTo` has already clamped its target to the content, so what the platform left unmoved
-      // is its rounding to a device pixel, which is owed; a pixel or more can only be its own clamp
-      // at the content's end, which owes nothing.
-      const unmovedPx = write === undefined ? 0 : write.requestedScrollTop - write.appliedScrollTop;
-      if (write !== undefined && Math.abs(unmovedPx) < 1) {
-        this.#shiftOwed = { px: unmovedPx, atScrollTopPx: write.appliedScrollTop };
-      }
+    if (
+      scrollTopPx !== undefined &&
+      scrollTopPx > 0 &&
+      scrollTopPx + SCROLL_GEOMETRY_EPSILON_PX >= previousHeightPx
+    ) {
+      this.#scroll.shiftReadingPosition("hold-reading-position", grownPx);
     }
     this.#publish();
   }

@@ -41,9 +41,18 @@
 
 .meridian-tool-card__name {
   flex: none;
+  min-inline-size: min(8ch, 25%);
   max-width: 50%;
-  color: var(--meridian-text-faint);
+  color: var(--meridian-text-muted);
   font: var(--meridian-text-12) / var(--meridian-reading-line-height) var(--meridian-font-mono);
+}
+
+.meridian-tool-card__subject[data-human] {
+  font: var(--meridian-text-sm) / var(--meridian-reading-line-height) var(--meridian-font-sans);
+}
+
+.meridian-tool-card__subject {
+  color: var(--meridian-text);
 }
 
 .meridian-tool-card__subject:not([data-has-changes]) {
@@ -81,8 +90,11 @@
 }
 
 .meridian-tool-card__failure {
-  min-inline-size: var(--meridian-glyph-size);
   align-self: center;
+}
+
+.meridian-tool-card__failure:empty {
+  display: none;
 }
 
 .meridian-tool-card__disclosure {
@@ -128,11 +140,24 @@
   min-width: 0;
 }
 
+.meridian-tool-card__payload {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: var(--meridian-space-1);
+}
+
+.meridian-tool-card__payload > span:has(> .meridian-icon-action) {
+  grid-column: 2;
+  font-family: var(--meridian-font-sans);
+}
+
 .meridian-tool-card__failure > span {
   display: none;
 }
 
 :root[data-screen-reader-mode] .meridian-tool-card,
+:root[data-screen-reader-mode] .meridian-tool-card__payload,
 :root[data-screen-reader-mode] .meridian-tool-card__header,
 :root[data-screen-reader-mode] .meridian-tool-card__result {
   display: block;

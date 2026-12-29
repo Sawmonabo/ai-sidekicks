@@ -72,6 +72,8 @@ export class ScrollController {
   #onContainerScroll: ((event: Event) => void) | undefined;
   #overflowSink: OverflowMeasurementSink | undefined;
   #writeDepth = 0;
+  /** The fraction of a relative layout correction rounded away by the display. */
+  #shiftOwedPx = 0;
   /** How many follow holds are unreleased; while any is, a write that follows the tail drops. */
   #followHoldCount = 0;
   #disposed = false;
@@ -148,6 +150,7 @@ export class ScrollController {
     this.#onContainerScroll = undefined;
     this.#scrollContainer = undefined;
     this.#contentHeight = undefined;
+    this.#shiftOwedPx = 0;
     this.#overflowBatch.release();
   }
 
@@ -175,51 +178,28 @@ export class ScrollController {
   }
 
   /**
-   * Move the content; the only `scrollTop` write. The result tells a skipped no-op from a
+   * Move the content to an absolute offset. The result tells a skipped no-op from a
    * write the browser clamped somewhere else.
    */
   public glideTo(caller: ScrollCaller, targetScrollTop: number): ScrollWrite | undefined {
-    const scrollContainer = this.#scrollContainer;
-    if (scrollContainer === undefined || this.#disposed || this.#isHeldFollowWrite(caller)) {
-      return undefined;
-    }
-    const maximumScrollTop = this.#maximumScrollTopOf(scrollContainer);
-    const requestedScrollTop = clampToContent(targetScrollTop, maximumScrollTop);
-    // A write the frame repeats reads the held sample's offset, not the element's: reading or
-    // writing `scrollTop` lays out what the caller just changed, and a write that moves nothing
-    // needs no layout. A sample can trail the box until its scroll event, which moves the next
-    // repeat's target too; a write asked once is never asked again, so it reads the box.
-    const heldScrollTop = isAskedOnce(caller)
-      ? undefined
-      : this.#geometryPublisher.lastGeometry?.scrollTop;
-    const currentScrollTop = heldScrollTop ?? scrollContainer.scrollTop;
-    this.#writeCountByCaller.set(caller, (this.#writeCountByCaller.get(caller) ?? 0) + 1);
-    if (
-      requestedScrollTop === currentScrollTop ||
-      this.#quantization.isNoOpWrite(requestedScrollTop, currentScrollTop)
-    ) {
-      return { caller, requestedScrollTop, appliedScrollTop: currentScrollTop, wasSkipped: true };
-    }
-    // The veto covers the whole glide, publication included: a prune landing while
-    // subscribers react would change the content height under the chosen offset.
-    this.#writeDepth += 1;
-    try {
-      scrollContainer.scrollTop = requestedScrollTop;
-      const appliedScrollTop = scrollContainer.scrollTop;
-      // A supplied content height knows the platform's whole-pixel maximum only to within a
-      // pixel, so a write that near the edge may have been clamped, and a clamp reads as rounding.
-      const isNearSuppliedEdge =
-        this.#contentHeight !== undefined && requestedScrollTop > maximumScrollTop - 1;
-      if (!isNearSuppliedEdge) {
-        this.#quantization.observe(requestedScrollTop, appliedScrollTop);
-      }
-      // A selection drag is a reader gesture. Let its native scroll event supply the input
-      // timestamp. A sample here would hide that event and let follow undo the drag.
-      if (caller !== "selection-edge-scroll") this.#publishGeometry("scroll");
-      return { caller, requestedScrollTop, appliedScrollTop, wasSkipped: false };
-    } finally {
-      this.#writeDepth -= 1;
-    }
+    if (this.#isHeldFollowWrite(caller)) return undefined;
+    // The virtualizer's measurement targets already include its own accumulated deltas.
+    // They preserve the same reading position without consuming the nested windows' fraction.
+    if (caller !== "measurement-compensation") this.#shiftOwedPx = 0;
+    return this.#write(caller, targetScrollTop, false);
+  }
+
+  /**
+   * Move the reader by the change above them. The history line and nested windows share
+   * the same rounded offset, so only their combined movement should round to device pixels.
+   */
+  public shiftReadingPosition(
+    caller: "hold-reading-position" | "measurement-compensation",
+    deltaPx: number,
+  ): void {
+    const geometry = this.geometry;
+    if (geometry !== undefined)
+      this.#write(caller, geometry.scrollTop + this.#shiftOwedPx + deltaPx, true);
   }
 
   /** Glide to the bottom of the log. */
@@ -341,6 +321,56 @@ export class ScrollController {
     return this.#writeCountByCaller.get(caller) ?? 0;
   }
 
+  #write(caller: ScrollCaller, targetScrollTop: number, isShift: boolean): ScrollWrite | undefined {
+    const scrollContainer = this.#scrollContainer;
+    if (scrollContainer === undefined || this.#disposed) {
+      return undefined;
+    }
+    const maximumScrollTop = this.#maximumScrollTopOf(scrollContainer);
+    const requestedScrollTop = clampToContent(targetScrollTop, maximumScrollTop);
+    // A write the frame repeats reads the held sample's offset, not the element's: reading or
+    // writing `scrollTop` lays out what the caller just changed, and a write that moves nothing
+    // needs no layout. A sample can trail the box until its scroll event, which moves the next
+    // repeat's target too; a write asked once is never asked again, so it reads the box.
+    const heldScrollTop = isAskedOnce(caller)
+      ? undefined
+      : this.#geometryPublisher.lastGeometry?.scrollTop;
+    const currentScrollTop = heldScrollTop ?? scrollContainer.scrollTop;
+    this.#writeCountByCaller.set(caller, (this.#writeCountByCaller.get(caller) ?? 0) + 1);
+    if (
+      requestedScrollTop === currentScrollTop ||
+      this.#quantization.isNoOpWrite(requestedScrollTop, currentScrollTop)
+    ) {
+      if (isShift) this.#shiftOwedPx = requestedScrollTop - currentScrollTop;
+      return { caller, requestedScrollTop, appliedScrollTop: currentScrollTop, wasSkipped: true };
+    }
+    // The veto covers the whole glide, publication included: a prune landing while
+    // subscribers react would change the content height under the chosen offset.
+    this.#writeDepth += 1;
+    try {
+      scrollContainer.scrollTop = requestedScrollTop;
+      const appliedScrollTop = scrollContainer.scrollTop;
+      if (isShift) {
+        // A full pixel or more indicates a clamp at the content edge, not rounding.
+        const remainder = requestedScrollTop - appliedScrollTop;
+        this.#shiftOwedPx = Math.abs(remainder) < 1 ? remainder : 0;
+      }
+      // A supplied content height knows the platform's whole-pixel maximum only to within a
+      // pixel, so a write that near the edge may have been clamped, and a clamp reads as rounding.
+      const isNearSuppliedEdge =
+        this.#contentHeight !== undefined && requestedScrollTop > maximumScrollTop - 1;
+      if (!isNearSuppliedEdge) {
+        this.#quantization.observe(requestedScrollTop, appliedScrollTop);
+      }
+      // A selection drag is a reader gesture. Let its native scroll event supply the input
+      // timestamp. A sample here would hide that event and let follow undo the drag.
+      if (caller !== "selection-edge-scroll") this.#publishGeometry("scroll");
+      return { caller, requestedScrollTop, appliedScrollTop, wasSkipped: false };
+    } finally {
+      this.#writeDepth -= 1;
+    }
+  }
+
   #isHeldFollowWrite(caller: ScrollCaller): boolean {
     return this.#followHoldCount > 0 && isFollowWrite(caller);
   }
@@ -376,8 +406,13 @@ export class ScrollController {
     if (scrollContainer === undefined) {
       return undefined;
     }
+    const scrollTop = scrollContainer.scrollTop;
+    // An event echoing a write sees its already-published offset. A reader move or a
+    // resize that clamped the offset starts a new reading position.
+    if ((inputAt !== undefined || cause === "resize") && scrollTop !== this.geometry?.scrollTop)
+      this.#shiftOwedPx = 0;
     return this.#geometryPublisher.publish(
-      { scrollTop: scrollContainer.scrollTop, ...this.#readHeights(scrollContainer) },
+      { scrollTop, ...this.#readHeights(scrollContainer) },
       cause,
       inputAt,
     );

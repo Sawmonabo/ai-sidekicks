@@ -11,9 +11,9 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { changeLayout } from "../../helpers/animation-frame.js";
 import { readerScrollsTo } from "../../helpers/transcript/reader-scroll.js";
 import { settleFrames } from "./windowed/reply.js";
-import { FixtureBridgeProvider } from "../../helpers/app/frame-fixtures.js";
+import { bridgeWrapper } from "../../helpers/app/frame-fixtures.js";
 import { renderSettled } from "../../helpers/app/harness.js";
-import { quietTranscriptFixture } from "./long-tool-feed.js";
+import { quietTranscriptFixture, visibleTranscriptScroller } from "./long-tool-feed.js";
 
 import { installMeridianTokens } from "#renderer/app/token-installation.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
@@ -28,7 +28,6 @@ import {
   openSessionStoreWithLiveRunAtTail,
   openSessionStoreWithRunsAmongMessages,
 } from "#renderer/features/transcript/runs/groups.logs.test-support.js";
-import { ManualClock } from "#renderer/lib/clock.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 
 /** The pane's box: shorter than the log's rows, so the transcript scrolls. */
@@ -51,31 +50,19 @@ interface MountedPane {
 
 /** Mounts the transcript pane in a fixed box over one store's log, opened at its tail. */
 async function mountPane(sessionStore: SessionStore): Promise<MountedPane> {
-  const fixture = quietTranscriptFixture();
+  const Wrapper = bridgeWrapper(quietTranscriptFixture().bridge);
   const { container } = await renderSettled(
-    <FixtureBridgeProvider fixture={fixture}>
-      <LiveAnnouncerProvider clock={new ManualClock()}>
+    <Wrapper>
+      <LiveAnnouncerProvider>
         <div style={{ display: "grid", height: `${String(PANE_HEIGHT_PX)}px` }}>
           <SessionScreenContainer>
             <TranscriptPane context={transcriptPaneContext(sessionStore, SESSION_ID)} />
           </SessionScreenContainer>
         </div>
       </LiveAnnouncerProvider>
-    </FixtureBridgeProvider>,
+    </Wrapper>,
   );
-  // The rows measure and the list lands on its tail once the observers answer; the rows beyond
-  // the box draw over the tasks after it, which the frozen clock runs when told to.
-  await changeLayout(() => undefined);
-  await changeLayout(() => {
-    fixture.scenarioEngine.advance(0);
-  });
-  const scrollContainer = container.querySelector<HTMLElement>(
-    ".meridian-transcript-viewport__scroll-container",
-  );
-  if (scrollContainer === null) {
-    throw new Error("the pane rendered no scroll container");
-  }
-  return { pane: container, scrollContainer };
+  return { pane: container, scrollContainer: await visibleTranscriptScroller(container) };
 }
 
 /** The header button of the stretch that counts `toolWord`, if the list mounted it. */
@@ -138,6 +125,10 @@ describe("browser — a press on a run group header holds the header where it st
           throw new Error(`the list drew no header reading ${toolWord} anywhere in the box`);
         }
       }
+      // A message follows each stretch, so both initially open only on request.
+      expect(headerButtonOf(mounted.pane, toolWord).getAttribute("aria-expanded")).toBe("false");
+      await pressHeader(mounted, toolWord);
+      await settleFrames();
       // Near the bottom of the box, so the rows left below a folded header still fill it and the
       // scroll position a hold asks for is one the box can take.
       const header = headerButtonOf(mounted.pane, toolWord);
@@ -168,6 +159,7 @@ describe("browser — a press on a run group header holds the header where it st
   it("opens the group ending the log at the tail with its header where it stood", async () => {
     const mounted = await mountPane(openSessionStoreWithLiveRunAtTail());
     const { scrollContainer } = mounted;
+    expect(headerButtonOf(mounted.pane, "Command").getAttribute("aria-expanded")).toBe("true");
     await pressHeader(mounted, "Command");
     await changeLayout(() => {
       readerScrollsTo(scrollContainer, scrollContainer.scrollHeight - scrollContainer.clientHeight);

@@ -40,7 +40,12 @@ import { traceAlone } from "../trace-lock.js";
 import { sampleRunRow } from "#test/helpers/transcript/event-row-samples.js";
 import { letFramesPassUntilStill } from "../../helpers/animation-frame.js";
 import { toolOutputEventAt } from "./colored-output-event.js";
-import { FEED_HEIGHT_PX, ROW_SELECTOR, mountTranscriptFeed } from "./long-tool-feed.js";
+import {
+  FEED_HEIGHT_PX,
+  ROW_SELECTOR,
+  mountTranscriptFeed,
+  withOpenedCalls,
+} from "./long-tool-feed.js";
 import { settleFrames } from "./windowed/reply.js";
 import { projectedContentOf } from "#renderer/store/session/entities/projected-content.js";
 
@@ -629,8 +634,10 @@ describe("a call's output cut at the visible flow", () => {
 
   it("reads the outputs one commit brings in together, each cut with `Show all` from its first frame", async () => {
     const { scroller } = await mountTranscriptFeed(
-      openPagedSessionStore(0, FEED_OUTPUT_COUNT - 1, undefined, (index) =>
-        toolOutputEventAt(index, printedLines(PRINTED_LINE_COUNT)),
+      withOpenedCalls(
+        openPagedSessionStore(0, FEED_OUTPUT_COUNT - 1, undefined, (index) =>
+          toolOutputEventAt(index, printedLines(PRINTED_LINE_COUNT)),
+        ),
       ),
       undefined,
     );
@@ -675,8 +682,10 @@ describe("a call's output cut at the visible flow", () => {
 
   it("draws `Show all` before the frame lays out for a far row a scroll brings into the box before its first report", async () => {
     const { scroller } = await mountTranscriptFeed(
-      openPagedSessionStore(0, FEED_OUTPUT_COUNT - 1, undefined, (index) =>
-        toolOutputEventAt(index, printedLines(PRINTED_LINE_COUNT)),
+      withOpenedCalls(
+        openPagedSessionStore(0, FEED_OUTPUT_COUNT - 1, undefined, (index) =>
+          toolOutputEventAt(index, printedLines(PRINTED_LINE_COUNT)),
+        ),
       ),
       undefined,
     );

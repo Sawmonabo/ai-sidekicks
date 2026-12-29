@@ -115,7 +115,13 @@ export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.
     return <Nothing kind="not-loaded" placement="inline" title="This entry is no longer loaded" />;
   }
   const dispatch = props.renderDispatch(projected.id);
-  if (dispatch !== undefined) return dispatch;
+  if (dispatch !== undefined) {
+    return transcriptWindow.runGroupKeyByRowId.has(projected.id) ? (
+      <div className="meridian-transcript-run-member">{dispatch}</div>
+    ) : (
+      dispatch
+    );
+  }
   const isSuperseded = transcriptWindow.supersededRowIds.has(projected.id);
   // A system message is the transcript's own row, drawn before the row renderer is asked: it has
   // no body, being a change in the run's condition laid on one line. Delegating it would render

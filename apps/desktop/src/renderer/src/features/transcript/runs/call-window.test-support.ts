@@ -36,6 +36,7 @@ export function longRunEvents(eventCount: number): readonly ProjectedSessionEven
       sessionId: SESSION_ID,
       runId: LIVE_RUN_ID,
       toolName: `tool_${String(index)}`,
+      toolWord: `tool_${String(index)}`,
       toolCallId: `call-${String(index)}`,
     },
     runStamp: { runId: LIVE_RUN_ID as RunId, position: index, epoch: 0 },

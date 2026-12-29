@@ -94,7 +94,7 @@ describe("run groups — rows join a run group by runId and by nothing else", ()
 });
 
 describe("run groups — one unbroken stretch of a run under each header", () => {
-  it("keeps replies and thinking out of tool folds and counts only each stretch's calls", () => {
+  it("keeps replies outside activity and counts reasoning alongside the calls it precedes", () => {
     const runGroups = groupRowsByRun(
       [
         runRow({
@@ -130,7 +130,7 @@ describe("run groups — one unbroken stretch of a run under each header", () =>
       runGroups.map((group) => [group.key, runGroupHeadingText(runGroupHeadingOf(group))]),
     ).toStrictEqual([
       ["run-a:a-running", "Read 1 · Command 1"],
-      ["run-a:run-a-call-6", "Read 2 · Command 2 · running pnpm test"],
+      ["run-a:a-thought", "Read 2 · Command 2 · Thinking 1 · running pnpm test"],
     ]);
   });
 
@@ -138,7 +138,7 @@ describe("run groups — one unbroken stretch of a run under each header", () =>
     const derivation = new TranscriptWindowDerivation();
     const events = longRunEvents(9).map((event, index) => ({
       ...event,
-      payload: { ...event.payload, toolWord: "Read", toolCallId: String(index) },
+      payload: { ...event.payload, toolName: "read", toolWord: "Read", toolCallId: String(index) },
     }));
     const openings = events.slice(0, 3);
     const heading = (rows: typeof events) =>
@@ -170,7 +170,9 @@ describe("run groups — one unbroken stretch of a run under each header", () =>
     };
     const failed = [...openings, ...result];
     expect(heading(failed)).toBe("Read 3 · 3 failed");
-    expect(heading([...failed, request, decline, block])).toBe("Read 3 · 1 failed");
+    expect(heading([...failed, request, decline, block])).toBe(
+      "Read 3 · 1 failed · 1 declined · 1 blocked",
+    );
   });
 
   it("ends the stretch at a person's message, even one stamped with the run it steers", () => {

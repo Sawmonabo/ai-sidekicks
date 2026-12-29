@@ -99,6 +99,7 @@ export interface TranscriptFeedProps {
   readonly parentStore?: SessionStore | undefined;
   readonly isActive?: boolean;
   readonly readChildPage?: ((afterCursor: EventCursor) => void) | undefined;
+  readonly hasLaterChildPage?: boolean | undefined;
   /** The registered row renderer. Resolved by the pane, so this file reads no registry. */
   readonly rowRenderer: TranscriptRowRenderer;
   /** Names the feed for a screen reader walking the window. */
@@ -157,6 +158,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
   const windows = useTranscriptFeedWindows({
     uiStateStore: props.uiStateStore,
     child: props.child,
+    hasLaterChildPage: props.hasLaterChildPage,
     parentStore: props.parentStore,
     sessionStore: props.sessionStore,
     clock,
@@ -344,6 +346,13 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
   const foldStore = props.sessionStore;
   const sessionStore = props.parentStore ?? foldStore;
   const { dispatches, childLinks } = windows;
+  // A verified launch is already a member of an activity group. Only a standalone
+  // dispatch has its own header, both on screen and in the palette's fold actions.
+  const membership = transcriptWindow.runGroupKeyByRowId;
+  const standaloneDispatches = useMemo(
+    () => new Set([...dispatches.keys()].filter((key) => !membership.has(key))),
+    [dispatches, membership],
+  );
   const renderDispatch = useCallback(
     (key: string) => {
       const ids = dispatches.get(key);
@@ -359,8 +368,11 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
           foldStore={foldStore}
           links={childLinks}
           childRunIds={ids}
-          isOpen={!foldedRunGroupKeys.has(key)}
-          onToggle={() => toggleRunGroup(key)}
+          disclosure={
+            standaloneDispatches.has(key)
+              ? { isOpen: !foldedRunGroupKeys.has(key), onToggle: () => toggleRunGroup(key) }
+              : undefined
+          }
         />
       );
     },
@@ -370,33 +382,38 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
       sessionStore,
       foldStore,
       dispatches,
+      standaloneDispatches,
       childLinks,
       foldedRunGroupKeys,
       toggleRunGroup,
     ],
   );
-  const renderRow = useTranscriptRowRenderer({
-    renderDispatch,
-    changingRowIds: windows.changingRowIds,
+  const { renderRow, continuedRow } = useTranscriptRowRenderer(
+    {
+      renderDispatch,
+      changingRowIds: windows.changingRowIds,
+      transcriptWindow: windows.renderWindow,
+      foldedRunGroupKeys,
+      foldedCallRowIds,
+      openedOutputRowIds,
+      openedSummaryRowIds,
+      toggleRunGroup,
+      toggleSummary,
+      runCallWindows,
+      openRunStretch,
+      renderTranscriptRow,
+    },
+    windows.continuedRowId,
     transcriptWindow,
-    foldedRunGroupKeys,
-    foldedCallRowIds,
-    openedOutputRowIds,
-    openedSummaryRowIds,
-    toggleRunGroup,
-    toggleSummary,
-    runCallWindows,
-    openRunStretch,
-    renderTranscriptRow,
-  });
+  );
 
   // The palette's chords cannot import this component, so the feed adopts the mounted transcript
   // for its lifetime; what each act does is its own module's. A press that would change no group
   // holds nothing, so it leaves a reader following the tail where they are.
   const runGroupByHeaderKey = transcriptWindow.runGroupByHeaderKey;
   const runGroupKeys = useMemo(
-    () => [...runGroupByHeaderKey.keys(), ...dispatches.keys()],
-    [runGroupByHeaderKey, dispatches],
+    () => [...runGroupByHeaderKey.keys(), ...standaloneDispatches],
+    [runGroupByHeaderKey, standaloneDispatches],
   );
   const foldEveryRun = useCallback(() => {
     if (runGroupKeys.every((runGroupKey) => foldedRunGroupKeys.has(runGroupKey))) {
@@ -433,21 +450,52 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
   const clockLocale = useClockLocale();
   const ownerWindow = useOwnerWindow();
   const revealChannel = windows.reveal.channel;
+  const childrenByRunId = useMemo(
+    () => new Map<string, ChildRunLink>(childLinks.map((child) => [child.childRunId, child])),
+    [childLinks],
+  );
+  const { foldsForHistory } = folds;
+  // A selection can span pages no longer mounted. Resolve that window's calls once,
+  // before deciding which large bodies to read, and keep the same folds for its text.
+  const copyDensityOf = useMemo(() => {
+    const readings = new WeakMap<TranscriptWindowModel, RowTextSources["densityOf"]>();
+    return (model: TranscriptWindowModel) => {
+      const held = readings.get(model);
+      if (held) return held;
+      const calls = foldsForHistory(model).foldedCallRowIds;
+      const densityOf = (rowId: string) => densityFor(rowId, calls);
+      readings.set(model, densityOf);
+      return densityOf;
+    };
+  }, [foldsForHistory]);
   const rowTextSources = useCallback(
     (
       rowTextWindow: TranscriptWindowModel,
       fullBodyOf: (rowId: string) => ProjectedFullBody | undefined,
     ): RowTextSources => ({
       transcriptWindow: rowTextWindow,
+      childrenByRunId,
+      foldedRunGroupKeys,
       directory: sessionDirectoryFeeds.stateOf(sessionDirectoryFeedFor(bridge)),
       reveal: revealChannel,
-      densityOf: (rowId) => densityFor(rowId, foldedCallRowIds),
+      densityOf: copyDensityOf(rowTextWindow),
       fullBodyOf,
       clockLocale,
+      openedOutputRowIds,
       openedSummaryRowIds,
       view: ownerWindow,
     }),
-    [bridge, revealChannel, foldedCallRowIds, clockLocale, openedSummaryRowIds, ownerWindow],
+    [
+      bridge,
+      revealChannel,
+      copyDensityOf,
+      childrenByRunId,
+      foldedRunGroupKeys,
+      clockLocale,
+      openedOutputRowIds,
+      openedSummaryRowIds,
+      ownerWindow,
+    ],
   );
   const [offListPatches] = useState(() => new OffListPatches());
   const isProject = useContext(WorkspaceFiles)?.isProject;
@@ -487,9 +535,9 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
       readLargeBodyRowId(rowKey, {
         transcriptWindow: rowTextWindow,
         reveal: revealChannel,
-        densityOf: (rowId) => densityFor(rowId, foldedCallRowIds),
+        densityOf: copyDensityOf(rowTextWindow),
       }),
-    [revealChannel, foldedCallRowIds],
+    [revealChannel, copyDensityOf],
   );
   const readPage = props.readTranscriptPage;
   const deriveRowSourceWindows = windows.deriveRowSourceWindows;
@@ -614,6 +662,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
                               ) : undefined
                             }
                             renderRow={renderRow}
+                            continuedRow={continuedRow}
                             feedLabel={props.feedLabel}
                             emptyTitle={props.child === undefined ? undefined : "No output yet"}
                             firstReadSettled={windows.firstReadSettled}

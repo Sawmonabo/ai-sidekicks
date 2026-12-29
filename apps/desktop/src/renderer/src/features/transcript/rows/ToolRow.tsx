@@ -38,7 +38,7 @@ import {
   toolResultLine,
   toolRowHeadingOf,
 } from "./tool-heading.js";
-import { toolArguments } from "./tool-arguments.js";
+import { compactSubject, toolArguments } from "./tool-arguments.js";
 import { ToolFile } from "./ToolFile.js";
 import { ToolInput } from "./ToolInput.js";
 import { ToolLine } from "./ToolLine.js";
@@ -65,7 +65,7 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
   const toggles = useContext(RowToggleContext);
   const patchCall = workspace?.isProject ? heading.patchCall : undefined;
   const originalName = heading.originalName === word ? undefined : heading.originalName;
-  const invocation = useInvocation(props, argument);
+  const invocation = useInvocation(props, heading);
   const hasOutput =
     allowsToolOutput(row) &&
     (liveText !== undefined || (heading.outputId !== undefined && hasToolBody(row)));
@@ -93,22 +93,35 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
   });
 
   const short = output !== undefined && !liveText && isShortToolOutput(output);
-  const hasDetails = (hasOutput && (!short || !!outcome)) || !!patchCall;
+  // A short or absent result can still have a full invocation to inspect. The feed
+  // owns the one disclosure, including when the result arrives after it was opened.
+  const hasDetails = hasOutput || !!patchCall || !!invocation.input;
   const open = !hasDetails || props.density === "expanded";
   const summary =
     failed || !open || outcome !== undefined || !hasOutput ? toolResultLine(heading, output) : "";
+  const copyOutput =
+    open && canCopy ? (
+      <span
+        className={copy.status === "rest" ? "meridian-transcript-row-layout__revealed" : undefined}
+      >
+        <CopyButton look="action" label="Copy output" clipboardCopy={copy} />
+      </span>
+    ) : null;
   const body =
     open && hasOutput && !(failed && short && !outcome) ? (
-      <ToolOutput
-        content={row.content}
-        liveText={liveText}
-        sourceId={row.id}
-        largeBodyId={heading.outputId}
-        footnotes={props.footnotes}
-        label={`Output of ${toolDisplayName(heading)}`}
-        opening={props.outputOpening}
-        holdRowInPlace={props.holdRowInPlace}
-      />
+      <div className="meridian-tool-card__payload">
+        <ToolOutput
+          content={row.content}
+          liveText={liveText}
+          sourceId={row.id}
+          largeBodyId={heading.outputId}
+          footnotes={props.footnotes}
+          label={`Output of ${toolDisplayName(heading)}`}
+          opening={props.outputOpening}
+          holdRowInPlace={props.holdRowInPlace}
+        />
+        {copyOutput}
+      </div>
     ) : null;
   const hasReason = !!summary || exit !== undefined;
   const reason =
@@ -139,8 +152,16 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
       family={heading.family}
       server={heading.server}
       originalName={originalName}
-      subject={file ? <ToolFile file={file} label={argument} cell={heading.cell} /> : argument}
-      subjectTitle={argument}
+      subject={
+        file ? (
+          <ToolFile file={file} label={invocation.subject} cell={heading.cell} />
+        ) : (
+          invocation.subject
+        )
+      }
+      subjectTitle={file ? argument : invocation.subject}
+      abbreviated={!!file && argument !== invocation.subject}
+      humanSubject={!file && argument !== invocation.subject}
       changes={
         counts ? (
           <span className="meridian-transcript-tool__counts">
@@ -154,7 +175,24 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
       failed={failed}
       open={open}
       onToggle={hasDetails ? props.onDensityToggle : undefined}
-      {...invocation}
+      subjectRef={invocation.subjectRef}
+      input={
+        patchCall && invocation.input && props.outputOpening && toggles ? (
+          <>
+            <button
+              type="button"
+              className="meridian-disclosure-trigger"
+              aria-expanded={props.outputOpening.isOpened}
+              onClick={() => toggles.toggleOutput(row.id)}
+            >
+              {props.outputOpening.isOpened ? "Hide input" : "Show input"}
+            </button>
+            {props.outputOpening.isOpened && invocation.input}
+          </>
+        ) : (
+          invocation.input
+        )
+      }
       patches={changes}
       result={
         statuses && heading.startedAt !== undefined ? (
@@ -166,8 +204,7 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
         )
       }
     >
-      {hasReason ? body : null}
-      {canCopy ? <CopyButton look="action" label="Copy output" clipboardCopy={copy} /> : null}
+      {body === null ? copyOutput : hasReason ? body : null}
     </ToolLine>
   );
   if (!patchCall) return renderChanges(null);
@@ -209,15 +246,20 @@ function ToolProgress({
 }
 
 // An invocation identical to its heading still needs the whole line if the heading clips it.
-function useInvocation(props: ToolRowProps, argument: string) {
+function useInvocation(props: ToolRowProps, heading: ReturnType<typeof toolRowHeadingOf>) {
   const { row } = props;
-  const input = useMemo(() => toolArguments(row), [row]);
+  const { argument } = heading;
+  const input = useMemo(() => toolArguments(row, argument), [row, argument]);
+  const subject = props.density === "collapsed" ? compactSubject(heading, input) : argument;
   const { subjectLine, clipped } = useClippedSubject(
-    argument,
-    input?.kind === "text" && input.text === argument,
+    subject,
+    props.density === "expanded" &&
+      input?.kind === "text" &&
+      (input.text === argument || input.details !== undefined),
   );
   return {
     subjectRef: subjectLine,
+    subject,
     input: input && (
       <ToolInput input={input} subject={clipped ? undefined : argument} row={props} />
     ),
@@ -247,17 +289,18 @@ function RunningTool({
   readonly row: ToolRowProps;
 }): React.JSX.Element {
   const heading = toolRowHeadingOf(row.row);
-  const invocation = useInvocation(row, heading.argument);
-  const canFold = useSyncExternalStore(command.tail.subscribe, () => {
-    const { text, endOffset } = command.tail.snapshot();
-    return !command.command.outputHeld && (text.byteLength < endOffset || !isShortToolOutput(text));
-  });
-  const open = row.density === "expanded";
+  const invocation = useInvocation(row, heading);
+  const hasOutput = useSyncExternalStore(
+    command.tail.subscribe,
+    () => command.tail.snapshot().endOffset > 0,
+  );
+  const canFold = !!invocation.input || (!command.command.outputHeld && hasOutput);
+  const open = !canFold || row.density === "expanded";
   const blocked = row.row.toolDecision?.kind === "blocked";
   return (
     <RunningCommandRow
       row={command}
-      argument={heading.argument}
+      argument={invocation.subject}
       output={<RunningOutput command={command} row={row} />}
       renderTranscript={(subject, output, controls) => (
         <ToolLine
@@ -266,21 +309,25 @@ function RunningTool({
           server={heading.server}
           originalName={heading.originalName}
           subject={subject}
-          subjectTitle={command.command.name}
+          subjectTitle={invocation.subject || command.command.name}
+          humanSubject={invocation.subject !== heading.argument}
           startedAt={command.command.startedAt}
           elapsed={undefined}
           failed={heading.failed}
           onToggle={canFold ? row.onDensityToggle : undefined}
-          {...invocation}
+          subjectRef={invocation.subjectRef}
+          input={invocation.input}
           result={
             blocked ? (
               <ReviewerLines row={row.row} />
-            ) : canFold && !open ? (
+            ) : !open && command.command.outputHeld ? (
+              output
+            ) : !open ? (
               <RunningSummary command={command} row={row} />
             ) : null
           }
           controls={controls}
-          open={!canFold || open}
+          open={open}
         >
           {output}
         </ToolLine>
@@ -297,7 +344,7 @@ function RunningSummary({
   readonly row: ToolRowProps;
 }): React.JSX.Element {
   const { text } = useSyncExternalStore(command.tail.subscribe, command.tail.snapshot);
-  const summary = toolResultLine(toolRowHeadingOf(row.row), text);
+  const summary = toolResultLine(toolRowHeadingOf(row.row, true), text);
   return (
     <HoverLabel text={summary} textRole="visible-text">
       <span className="meridian-transcript-tool__summary">{summary}</span>
@@ -362,7 +409,7 @@ function RunningOutput({
   };
   if (endOffset === 0) return <span>Waiting for output…</span>;
   return (
-    <>
+    <div className="meridian-tool-card__payload">
       <AnsiOutput
         opening={opening}
         className="meridian-transcript-tool__tail"
@@ -372,9 +419,15 @@ function RunningOutput({
         liveByteLength={endOffset}
       />
       {complete || available ? (
-        <CopyButton look="action" label="Copy output" clipboardCopy={copy} />
+        <span
+          className={
+            copy.status === "rest" ? "meridian-transcript-row-layout__revealed" : undefined
+          }
+        >
+          <CopyButton look="action" label="Copy output" clipboardCopy={copy} />
+        </span>
       ) : null}
-    </>
+    </div>
   );
 }
 

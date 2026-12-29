@@ -1,7 +1,7 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useLayoutEffect, useMemo } from "react";
 
 import { HeldValueKey, type HeldValues } from "#renderer/store/session/held-values.js";
-import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import type { TranscriptWindowModel } from "../../window/transcript-window.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import {
   RunCallWindows,
@@ -9,15 +9,13 @@ import {
   type RunWindowMeasure,
 } from "../../runs/call-window.js";
 import { type RunGroup } from "../../runs/groups.js";
-import { TranscriptFoldState } from "../fold-state.js";
+import { TranscriptFoldState, type RowFolds } from "../fold-state.js";
 
 /** What one session's reader folded and opened, and the acts that fold and open. */
-export interface TranscriptFolds {
+export interface TranscriptFolds extends RowFolds {
   readonly cardFolds: HeldValues;
-  /** The run groups folded, by key; every other group is open. */
-  readonly foldedRunGroupKeys: ReadonlySet<string>;
-  /** The calls folded, by row id; every other call with a body is open. */
-  readonly foldedCallRowIds: ReadonlySet<string>;
+  /** Apply the same choices when measuring or copying rows outside the loaded window. */
+  readonly foldsForHistory: (model: TranscriptWindowModel) => RowFolds;
   /** Fold an open run group, or open a folded one. */
   readonly toggleRunGroup: (runGroupKey: string) => void;
   /** Open one run group, if it is folded. */
@@ -60,88 +58,73 @@ export interface TranscriptFolds {
   readonly returnRunWindowsToNewestCalls: () => void;
 }
 
-/**
- * Hold one session's folds and long-run windows. `TranscriptFoldState` owns the folds and
- * `RunCallWindows` the windows; this hook publishes copies of the four fold sets, and a count of
- * the window moves, so a press repaints. A child keeps both across visits to the pane list.
- */
-export function useTranscriptFolds(kept?: HeldValues): TranscriptFolds {
-  const bridge = usePlatformBridge();
-  const held = useSubjectScopedState(
-    bridge,
+/** A visit remembers what it showed live. A session remembers the reader's choices. */
+export function useTranscriptFolds(
+  kept: HeldValues,
+  model: TranscriptWindowModel,
+  reachesTail: boolean,
+): TranscriptFolds {
+  const foldState = useSubjectScopedState(
+    kept,
     undefined,
-    () => kept?.valueOf(CHILD_FOLDS, () => new TranscriptFoldState()) ?? new TranscriptFoldState(),
+    () => new TranscriptFoldState(kept),
+  ).value;
+  const { value: revision, publish: revise } = useSubjectScopedState(kept, undefined, () => 0);
+  const rows = useMemo(
+    () => foldState.read(model, reachesTail),
+    [foldState, model, reachesTail, revision],
   );
-  const foldedRunGroupKeysState = useSubjectScopedState<ReadonlySet<string>>(
-    bridge,
-    undefined,
-    () => new Set(held.value.foldedRunGroupKeys),
-  );
-  const foldedCallRowIdsState = useSubjectScopedState<ReadonlySet<string>>(
-    bridge,
-    undefined,
-    () => new Set(held.value.foldedCallRowIds),
+  useLayoutEffect(() => foldState.commit(model, rows), [foldState, model, rows]);
+  const foldsForHistory = useCallback(
+    (history: TranscriptWindowModel) => foldState.read(history),
+    [foldState, revision],
   );
   const openedOutputRowIdsState = useSubjectScopedState<ReadonlySet<string>>(
-    bridge,
+    kept,
     undefined,
-    () => new Set(held.value.openedOutputRowIds),
+    () => new Set(foldState.openedOutputRowIds),
   );
   const openedSummaryRowIdsState = useSubjectScopedState<ReadonlySet<string>>(
-    bridge,
+    kept,
     undefined,
-    () => new Set(held.value.openedSummaryRowIds),
+    () => new Set(foldState.openedSummaryRowIds),
   );
-  const runCallWindows = useSubjectScopedState(
-    bridge,
-    undefined,
-    () => kept?.valueOf(CHILD_WINDOWS, () => new RunCallWindows()) ?? new RunCallWindows(),
+  const runCallWindows = useSubjectScopedState(kept, undefined, () =>
+    kept.valueOf(RUN_WINDOWS, () => new RunCallWindows()),
   ).value;
-  const runWindowMoveCountState = useSubjectScopedState(bridge, undefined, () => 0);
-  const foldState = held.value;
-  const publishFoldedRunGroupKeys = foldedRunGroupKeysState.publish;
-  const publishFoldedCallRowIds = foldedCallRowIdsState.publish;
-  const publishRunGroups = useCallback(() => {
-    publishFoldedRunGroupKeys(new Set(foldState.foldedRunGroupKeys));
-  }, [foldState, publishFoldedRunGroupKeys]);
-
-  const toggleRunGroup = useCallback(
-    (runGroupKey: string) => {
-      foldState.toggleRunGroup(runGroupKey);
-      publishRunGroups();
+  const runWindowMoveCountState = useSubjectScopedState(kept, undefined, () => 0);
+  const { foldedRunGroupKeys, foldedCallRowIds } = rows;
+  const setGroups = useCallback(
+    (keys: readonly string[], folded: boolean) => {
+      foldState.setGroups(keys, folded);
+      revise((value) => value + 1);
     },
-    [foldState, publishRunGroups],
+    [foldState, revise],
+  );
+  const toggleRunGroup = useCallback(
+    (key: string) => setGroups([key], !foldedRunGroupKeys.has(key)),
+    [foldedRunGroupKeys, setGroups],
   );
   const openRunGroup = useCallback(
-    (runGroupKey: string) => {
-      if (foldState.openRunGroup(runGroupKey)) {
-        publishRunGroups();
-      }
+    (key: string) => {
+      if (foldedRunGroupKeys.has(key)) setGroups([key], false);
     },
-    [foldState, publishRunGroups],
+    [foldedRunGroupKeys, setGroups],
   );
   const foldEveryRunGroup = useCallback(
-    (runGroupKeys: readonly string[]) => {
-      if (foldState.foldRunGroups(runGroupKeys)) {
-        publishRunGroups();
-      }
-    },
-    [foldState, publishRunGroups],
+    (keys: readonly string[]) => setGroups(keys, true),
+    [setGroups],
   );
   const unfoldEveryRunGroup = useCallback(
-    (runGroupKeys: readonly string[]) => {
-      if (foldState.unfoldRunGroups(runGroupKeys)) {
-        publishRunGroups();
-      }
-    },
-    [foldState, publishRunGroups],
+    (keys: readonly string[]) => setGroups(keys, false),
+    [setGroups],
   );
   const toggleCall = useCallback(
     (rowId: string) => {
       foldState.toggleCall(rowId);
-      publishFoldedCallRowIds(new Set(foldState.foldedCallRowIds));
+      revise((value) => value + 1);
     },
-    [foldState, publishFoldedCallRowIds],
+    [foldState, revise],
   );
   const publishOpenedOutputRowIds = openedOutputRowIdsState.publish;
   const openOutput = useCallback(
@@ -193,8 +176,6 @@ export function useTranscriptFolds(kept?: HeldValues): TranscriptFolds {
     }
   }, [runCallWindows, publishRunWindowMoveCount]);
 
-  const foldedRunGroupKeys = foldedRunGroupKeysState.value;
-  const foldedCallRowIds = foldedCallRowIdsState.value;
   const openedOutputRowIds = openedOutputRowIdsState.value;
   const openedSummaryRowIds = openedSummaryRowIdsState.value;
   return useMemo(
@@ -202,6 +183,7 @@ export function useTranscriptFolds(kept?: HeldValues): TranscriptFolds {
       cardFolds: foldState.cardFolds,
       foldedRunGroupKeys,
       foldedCallRowIds,
+      foldsForHistory,
       toggleRunGroup,
       openRunGroup,
       foldEveryRunGroup,
@@ -222,6 +204,7 @@ export function useTranscriptFolds(kept?: HeldValues): TranscriptFolds {
       foldState,
       foldedRunGroupKeys,
       foldedCallRowIds,
+      foldsForHistory,
       toggleRunGroup,
       openRunGroup,
       foldEveryRunGroup,
@@ -241,5 +224,4 @@ export function useTranscriptFolds(kept?: HeldValues): TranscriptFolds {
   );
 }
 
-const CHILD_FOLDS = new HeldValueKey<TranscriptFoldState>();
-const CHILD_WINDOWS = new HeldValueKey<RunCallWindows>();
+const RUN_WINDOWS = new HeldValueKey<RunCallWindows>();

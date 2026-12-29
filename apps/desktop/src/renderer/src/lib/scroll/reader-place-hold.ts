@@ -13,6 +13,7 @@
 import type { VirtualItem } from "@tanstack/virtual-core";
 
 import { type ScrollController } from "./chokepoint.js";
+import { SCROLL_GEOMETRY_EPSILON_PX } from "./geometry/sample.js";
 
 /** What a hold reads of a window's whole layout: a virtualizer's own members. */
 export interface ReaderPlaceLayout {
@@ -46,7 +47,8 @@ export class ReaderPlaceHold {
    * window's `scrollOffsetPx` and the changes held in earlier passes and not yet written.
    */
   public holdThroughResizedItem(itemEndPx: number, deltaPx: number, scrollOffsetPx: number): void {
-    if (!this.#isRelayingOut && itemEndPx <= scrollOffsetPx + this.#pendingPx - this.#passHeldPx) {
+    const foldPx = scrollOffsetPx + this.#pendingPx - this.#passHeldPx;
+    if (!this.#isRelayingOut && itemEndPx <= foldPx + SCROLL_GEOMETRY_EPSILON_PX) {
       this.add(deltaPx);
       this.#passHeldPx += deltaPx;
       this.#queuePassEnd();
@@ -122,10 +124,8 @@ export class ReaderPlaceHold {
     const pendingPx = this.#pendingPx;
     this.#pendingPx = 0;
     this.#isWriteQueued = false;
-    const geometry = this.#scrollController.geometry;
-    if (geometry !== undefined && pendingPx !== 0) {
-      this.#scrollController.glideTo("measurement-compensation", geometry.scrollTop + pendingPx);
-    }
+    if (pendingPx !== 0)
+      this.#scrollController.shiftReadingPosition("measurement-compensation", pendingPx);
   }
 }
 
@@ -144,10 +144,12 @@ function placeAt(layout: ReaderPlaceLayout, offsetPx: number): ReaderPlace | und
   if (offsetPx <= 0 || endPx === 0) {
     return undefined;
   }
-  if (offsetPx >= endPx) {
+  // Prefer the item aligned with the rounded offset over the last fraction of its neighbor.
+  const alignedPx = offsetPx + SCROLL_GEOMETRY_EPSILON_PX;
+  if (alignedPx >= endPx) {
     return { index: undefined, startPx: endPx };
   }
-  const item = layout.getVirtualItemForOffset(offsetPx);
+  const item = layout.getVirtualItemForOffset(alignedPx);
   return item === undefined ? undefined : { index: item.index, startPx: item.start };
 }
 

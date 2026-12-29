@@ -12,6 +12,7 @@ import { classifyTranscriptRow, isFoldableCall } from "../rows/kind.js";
 import { type TranscriptViewportBinding } from "../viewport/hooks/useTranscriptViewport.js";
 import { type TranscriptWindowModel } from "../window/transcript-window.js";
 import { sessionToolOpen } from "../rows/session-tool.js";
+import { toolRowHeadingOf } from "../rows/tool-heading.js";
 import { briefSummaryKey, hasSummary } from "../system-messages/content.js";
 import { densityFor } from "./fold-state.js";
 
@@ -141,12 +142,29 @@ export function rowHeightKindOf(
     return kind;
   }
   const folded = densityFor(row.id, drawing.foldedCallRowIds) === "collapsed";
-  if (
-    row.sessionTool === undefined
-      ? !isFoldableCall(row, drawing.isRevealing(row.id)) || folded
-      : !sessionToolOpen(row, folded)
-  ) {
-    return "tool-call-collapsed";
+  if (row.sessionTool !== undefined) {
+    if (!sessionToolOpen(row, folded)) return "tool-call-collapsed";
+  } else {
+    const revealing = drawing.isRevealing(row.id);
+    if (folded || !isFoldableCall(row, revealing)) {
+      // A waiting line occupies the same space as a result. Estimate it before
+      // cutting a run window, including on history pages outside the mounted list.
+      const live =
+        row.toolHandoff !== undefined ||
+        (row.kind === "run" && transcriptWindow.liveRunIds.has(row.runId));
+      const heading = toolRowHeadingOf(row, live);
+      const output =
+        heading.outputId !== undefined &&
+        (row.content?.status === "large" ||
+          (row.content?.status === "available" && row.content.body.length > 0));
+      return revealing ||
+        output ||
+        heading.failed ||
+        heading.outcome !== undefined ||
+        heading.startedAt !== undefined
+        ? "tool-call-summary"
+        : "tool-call-collapsed";
+    }
   }
   return drawing.openedOutputRowIds.has(row.id) ? "tool-call-output-opened" : "tool-call-expanded";
 }

@@ -44,6 +44,8 @@ export function usePreparedRows(
   preparedBodies: PreparedBodies,
   foldedCallRowIds: ReadonlySet<string>,
   sessionId: string,
+  structure: TranscriptWindowModel,
+  continuedRowId: string | undefined,
 ): PreparedRowsBinding {
   const bridge = usePlatformBridge();
   const gate = useSubjectScopedResource(bridge, sessionId, openGate, CONTROLLER_DISPOSAL).value;
@@ -74,7 +76,7 @@ export function usePreparedRows(
   return useMemo(() => {
     gate.observeFolds(foldedCallRowIds);
     return {
-      ...gate.filter(model, prepareRow, sources),
+      ...gate.filter(model, prepareRow, sources, structure, continuedRowId),
       isPrepared: gate.isPrepared,
       isHeldOut: gate.isHeldOut,
       holdsRowAfter: gate.holdsRowAfter,
@@ -85,7 +87,7 @@ export function usePreparedRows(
       holdsRowJoiningView: gate.holdsRowJoiningView,
     };
     // A held row becoming ready is what `readiness` reports; the pass reads it from the gate.
-  }, [gate, foldedCallRowIds, model, prepareRow, sources, readiness]);
+  }, [gate, foldedCallRowIds, model, prepareRow, sources, readiness, structure, continuedRowId]);
 }
 
 function openGate(): PreparedRowGate {

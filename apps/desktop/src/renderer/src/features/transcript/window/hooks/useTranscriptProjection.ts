@@ -43,7 +43,11 @@ import { TranscriptWindowDerivation, type TranscriptWindowModel } from "../trans
 export interface TranscriptProjection {
   /** The log's rows, with no waiting row among them: what the run group fold reads. */
   readonly logWindow: TranscriptWindowModel;
+  /** The same rows before the current text continuation, for grouping and disclosure. */
+  readonly structureWindow: TranscriptWindowModel;
+  readonly continuation: TranscriptWindowDerivation["continuation"];
   readonly childLinks: readonly ChildRunLink[];
+  readonly childLinksPending: boolean;
   /** Child conversations and verified launches, including for reads outside the viewport. */
   readonly dispatchScope: DispatchScope;
   readonly handBackLabels: ReadonlyMap<string, string>;
@@ -211,6 +215,7 @@ export function useTranscriptProjection(
     createChildRunLinks(bridge, parentStore, clock, readChildRunLinks),
   );
   const children = usePushDrivenRead(links);
+  const childLinksPending = children.kind === "not-loaded";
   const childLinks = children.kind === "loaded" ? children.value.children : NO_CHILDREN;
   const dispatchScope = useMemo(
     () => held.dispatchScope.read(childLinks, child),
@@ -286,11 +291,21 @@ export function useTranscriptProjection(
       sentMessages.release(releasableKeys);
     }
   }, [sentMessages, reportedKeys, releasableKeys]);
-  return useMemo(
-    () => ({
-      childLinks,
+  return useMemo(() => {
+    const logWindow = held.derivation.derive(
+      placed.events,
+      runEntities,
+      messageContext,
       dispatchScope,
-      logWindow: held.derivation.derive(placed.events, runEntities, messageContext, dispatchScope),
+    );
+    const continuation = held.derivation.continuation;
+    return {
+      childLinks,
+      childLinksPending,
+      dispatchScope,
+      logWindow,
+      structureWindow: continuation?.base ?? logWindow,
+      continuation,
       waitingTail: placed.waitingEvents,
       handBackLabels: placed.handBackLabels,
       waitingRowByKey: placed.waitingRowByKey,
@@ -299,18 +314,18 @@ export function useTranscriptProjection(
       deriveHeldWindow,
       placeSentMessages,
       messageContext,
-    }),
-    [
-      placed,
-      runEntities,
-      held,
-      deriveHeldWindow,
-      placeSentMessages,
-      messageContext,
-      childLinks,
-      dispatchScope,
-    ],
-  );
+    };
+  }, [
+    placed,
+    runEntities,
+    held,
+    deriveHeldWindow,
+    placeSentMessages,
+    messageContext,
+    childLinks,
+    childLinksPending,
+    dispatchScope,
+  ]);
 }
 
 const NO_CHILDREN: readonly ChildRunLink[] = [];

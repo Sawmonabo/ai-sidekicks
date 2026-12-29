@@ -54,7 +54,12 @@ describe("letting go of the calls a long run's window leaves out", () => {
       ...event,
       kind:
         index < 2 ? event.kind : index === 2 ? "agent.toolCall.failed" : "agent.toolCall.completed",
-      payload: { ...event.payload, toolWord: "Read", toolCallId: String(index % 2) },
+      payload: {
+        ...event.payload,
+        toolName: "read",
+        toolWord: "Read",
+        toolCallId: String(index % 2),
+      },
     }));
     const measure = { screenHeightPx: () => 1, rowHeightPx: () => 10 };
     for (const held of [0, 1]) {

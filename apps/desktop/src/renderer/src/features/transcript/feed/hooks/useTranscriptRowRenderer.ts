@@ -3,21 +3,23 @@ import { createElement, Fragment, useCallback, useMemo } from "react";
 import { formatDate } from "#renderer/lib/wire/figures.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 
-import { type ViewportRowRenderer } from "../../viewport/components/VirtualRow.js";
+import { type TranscriptViewportProps } from "../../viewport/components/TranscriptViewport.js";
 import { type ViewportRow } from "../../viewport/snapshot.js";
+import { type TranscriptWindowModel } from "../../window/transcript-window.js";
 import {
   TranscriptRowDispatch,
   type TranscriptRowDispatchOptions,
 } from "../components/TranscriptRowDispatch.js";
 
 /**
- * Build the feed's row renderer. Its identity moves whenever the window does, deliberately: the
- * window is what a row's body is looked up in, so a callback pinned across a changed window
- * would hand the viewport a lookup that could not see the change.
+ * Share one renderer for the structural window. A proven text continuation gets a renderer
+ * over its own fresh window, keeping every other mounted row and its day stamp untouched.
  */
 export function useTranscriptRowRenderer(
   options: TranscriptRowDispatchOptions,
-): ViewportRowRenderer {
+  continuedRowId: string | undefined,
+  latest: TranscriptWindowModel,
+): Pick<TranscriptViewportProps, "renderRow" | "continuedRow"> {
   const {
     transcriptWindow,
     changingRowIds,
@@ -43,11 +45,11 @@ export function useTranscriptRowRenderer(
     }
     return previous;
   }, [viewportRows]);
-  return useCallback(
-    (row: ViewportRow) => {
+  const renderRow = useCallback(
+    (row: ViewportRow, model = transcriptWindow) => {
       const body = createElement(TranscriptRowDispatch, {
         row,
-        transcriptWindow,
+        transcriptWindow: model,
         changingRowIds,
         foldedRunGroupKeys,
         foldedCallRowIds,
@@ -94,4 +96,12 @@ export function useTranscriptRowRenderer(
       openRunStretch,
     ],
   );
+  const continuedRow = useMemo(
+    () =>
+      continuedRowId === undefined
+        ? undefined
+        : { key: continuedRowId, render: (row: ViewportRow) => renderRow(row, latest) },
+    [continuedRowId, renderRow, latest],
+  );
+  return { renderRow, continuedRow };
 }
