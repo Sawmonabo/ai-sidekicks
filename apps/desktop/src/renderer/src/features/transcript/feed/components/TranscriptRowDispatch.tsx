@@ -66,7 +66,7 @@ export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.
       </div>
     );
   }
-  const label = transcriptWindow.undone?.labelByKey.get(props.row.key);
+  const label = transcriptWindow.disclosures?.labelByKey.get(props.row.key);
   if (label !== undefined) {
     const isOpen = props.openedSummaryRowIds.has(props.row.key);
     return (

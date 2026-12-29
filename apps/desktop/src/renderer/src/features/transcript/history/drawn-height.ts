@@ -3,7 +3,7 @@
 // by the viewport's measurement table, so a stretch is counted in the same heights the window is
 // laid out in rather than in rows.
 
-import { foldDrawnSummaries } from "../feed/undone-messages.js";
+import { foldDrawnSummaries } from "../feed/disclosures.js";
 import { DrawnRowFilter } from "../feed/drawn-rows.js";
 import { estimatedRowHeightPxOf, runWindowMeasureOf } from "../feed/row-height-inputs.js";
 import { RunGroupFold } from "../feed/run-group-fold.js";

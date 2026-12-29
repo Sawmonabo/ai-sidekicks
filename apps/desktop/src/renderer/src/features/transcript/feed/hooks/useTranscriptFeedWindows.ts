@@ -52,7 +52,7 @@ import {
 } from "../../history/hooks/useTranscriptHistory.js";
 import { type TranscriptPageRead } from "#renderer/services/daemon/transcript/page.js";
 import { fileReadOf, readDisclosureKey } from "../../runs/read-stretches.js";
-import { foldDrawnSummaries } from "../undone-messages.js";
+import { foldDrawnSummaries } from "../disclosures.js";
 import { DrawnRowFilter, isDrawnRow } from "../drawn-rows.js";
 import {
   RenderedRowDrawing,
@@ -267,7 +267,7 @@ export function useTranscriptFeedWindows(
   const unfoldRow = useCallback(
     (rowId: string) => {
       const runGroup = runGroupFoldingAway(rowId, logWindow, foldedLogWindow);
-      const hidden = drawnWindow.undone?.hidingKeyByRowId;
+      const hidden = drawnWindow.disclosures?.hidingKeyByRowId;
       const disclosure = hidden?.get(rowId) ?? (runGroup && hidden?.get(runGroup.key));
       const reveal: string[] = [];
       if (disclosure !== undefined) reveal.push(disclosure);

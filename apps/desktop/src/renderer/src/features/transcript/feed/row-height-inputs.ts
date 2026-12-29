@@ -99,7 +99,7 @@ export function rowHeightKindOf(
   rowKey: string,
 ): RowHeightKind {
   if (transcriptWindow.reads?.byKey.has(rowKey)) return "tool-call-collapsed";
-  if (transcriptWindow.undone?.labelByKey.has(rowKey) === true) {
+  if (transcriptWindow.disclosures?.labelByKey.has(rowKey) === true) {
     return "system-message";
   }
   if (transcriptWindow.runGroupByHeaderKey.has(rowKey)) {

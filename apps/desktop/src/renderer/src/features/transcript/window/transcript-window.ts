@@ -55,6 +55,7 @@ import { type ViewportRow } from "../viewport/snapshot.js";
 import { PublishedKeyedList } from "./published-keyed-list.js";
 import { callKey, SessionToolRows } from "./session-tools.js";
 import { ReplyIndex } from "./reply-rows.js";
+import { ChildDeliveries } from "./child-deliveries.js";
 import { transcriptGrowthOf } from "./row-positions.js";
 import { hasSameMembers } from "./row-retention.js";
 
@@ -63,8 +64,10 @@ import { hasSameMembers } from "./row-retention.js";
  * did not change keeps its identity, and so does every row and identity object that did not.
  */
 export interface TranscriptWindowModel {
-  /** Disclosures that stand in for the rows cut from the conversation. */
-  readonly undone?: {
+  /** The lead's verified delivery details, keyed by the original row id. */
+  readonly deliveryByRowId?: ReadonlyMap<string, string>;
+  /** Disclosures for cuts and child deliveries in the drawn conversation. */
+  readonly disclosures?: {
     readonly labelByKey: ReadonlyMap<string, string>;
     readonly hidingKeyByRowId: ReadonlyMap<string, string>;
   };
@@ -239,6 +242,7 @@ class WindowAccumulation {
     (systemMessage) => systemMessage,
   );
   readonly #childRunIndex = new ChildRunIndex();
+  readonly #deliveries = new ChildDeliveries(this.#rows);
   readonly #sessionTools = new SessionToolRows(this.#rows, (position, row, source) =>
     this.#updateCall(position, row, source),
   );
@@ -336,7 +340,7 @@ class WindowAccumulation {
       }
       return identityOf(row, runGroupKeyByRowId.get(row.id), previousIdentityByKey.get(row.id));
     });
-    return this.#publish(undefined);
+    return this.#publish(undefined, runEntities);
   }
 
   /**
@@ -369,18 +373,23 @@ class WindowAccumulation {
         identityOf(row, this.#admitRow(row, messageContext, runEntities), undefined),
       );
     }
-    return this.#publish(previous);
+    return this.#publish(previous, runEntities);
   }
 
   /**
-   * The window `previous` was published as, its run groups reading `runEntities`: `previous`
-   * itself when no header and no run's ending moved.
+   * Keep the published window while its run groups, live runs and deliveries still agree
+   * with the store's latest facts, even if the transcript is detached from the stream.
    */
   public admitRunEntities(
     runEntities: RunEntitiesByRunId,
     previous: TranscriptWindowModel,
   ): TranscriptWindowModel {
-    return this.#runGroupIndex.admitRunEntities(runEntities) ? this.#publish(previous) : previous;
+    if (this.#runGroupIndex.admitRunEntities(runEntities))
+      return this.#publish(previous, runEntities);
+    const deliveryByRowId = this.#deliveries.read(runEntities);
+    return deliveryByRowId === previous.deliveryByRowId
+      ? previous
+      : { ...previous, deliveryByRowId };
   }
 
   /** A continuation updates the body without adding another event to any index. */
@@ -410,6 +419,7 @@ class WindowAccumulation {
     if (previous?.hasSessionOpening && !row.hasSessionOpening)
       row = { ...row, hasSessionOpening: true };
     if (row.kind === "run" && messageContext.childRunId === undefined) {
+      this.#deliveries.admit(row);
       // A native helper owns its messages even before the child list arrives. The run
       // facts also identify earlier turns on pages that start after their creation.
       if (
@@ -734,7 +744,10 @@ class WindowAccumulation {
       : { ...row, hasToolOpening: true };
   }
 
-  #publish(previous: TranscriptWindowModel | undefined): TranscriptWindowModel {
+  #publish(
+    previous: TranscriptWindowModel | undefined,
+    runEntities: RunEntitiesByRunId,
+  ): TranscriptWindowModel {
     for (const runGroup of this.#runGroupIndex.sealTouched()) {
       const position = this.#runGroups.positionOf(runGroup.key);
       if (position === undefined) {
@@ -749,6 +762,7 @@ class WindowAccumulation {
     this.#growingSupersededRowIds = undefined;
     return {
       viewportRows,
+      deliveryByRowId: this.#deliveries.read(runEntities),
       rowsByKey: this.#rows.map(),
       supersededRowIds: this.#supersededRowIds,
       runGroupByHeaderKey: this.#runGroups.map(),

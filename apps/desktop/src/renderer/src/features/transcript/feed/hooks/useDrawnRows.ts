@@ -4,7 +4,7 @@ import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatform
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { type TranscriptRowRenderer } from "../../rows/renderer.js";
 import { type TranscriptWindowModel } from "../../window/transcript-window.js";
-import { foldDrawnSummaries } from "../undone-messages.js";
+import { foldDrawnSummaries } from "../disclosures.js";
 import { DrawnRowFilter } from "../drawn-rows.js";
 
 /**
