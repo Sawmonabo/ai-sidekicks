@@ -147,6 +147,9 @@ impl ClaudeDeliveryStream {
             let arrival =
                 read_peer_arrival(frame, session.session_id, Some(lead.run_id), is_turn_start);
             let arrivals = arrival.map_or_default(|arrival| {
+                if let Some(turn) = &mut readings.turn {
+                    turn.has_input = true;
+                }
                 readings.turn_senders.observe(&arrival);
                 self.dependencies
                     .hosted

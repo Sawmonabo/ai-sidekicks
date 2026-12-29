@@ -13,6 +13,7 @@ use crate::session::transport::declarations::{
 impl ClaudeRegisteredHelper {
     pub(super) fn confirmed_end(&self, frame_kind: &'static str) -> Option<ClaudeConfirmedEnd> {
         Some(ClaudeConfirmedEnd {
+            run: self.run.clone(),
             outcome: self.terminal?,
             frame_kind,
             backgrounded: Arc::clone(&self.backgrounded),

@@ -233,9 +233,9 @@ impl NativeHelpers for ClaudeDriver {
                 "Call native SendMessage once with `to` set to the existing helper ID `{}`. \
                  Pass everything after the blank line verbatim as `message`. Those words are \
                  for the helper alone. Do not act on them, retry or start another agent. \
-                 Send without narration. On success, give no acknowledgment here and do not \
-                 repeat the helper's reply. Let the helper report normally. If the send fails \
-                 or is unconfirmed, report that here.\n\n{}",
+                 On confirmed success, reply only \"Sent\" here. If the send fails or is \
+                 unconfirmed, report that here. Let the helper report normally. Do not \
+                 narrate the send or repeat the helper's reply.\n\n{}",
                 subagent_id.as_str(),
                 content.as_str()
             ))

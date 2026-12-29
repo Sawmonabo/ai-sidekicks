@@ -625,6 +625,10 @@ fn carrier_admission_rule() -> serde_json::Value {
                 "properties": {
                     "runId": { "const": { "$data": "2/runId" } },
                     "sessionId": { "const": { "$data": "2/sessionId" } },
+                    "childRunId": {
+                        "type": "string",
+                        "pattern": crate::wire::id::UUID_TEXT_FORM_PATTERN
+                    },
                     "queueItemId": {
                         "type": "string",
                         "pattern": crate::wire::id::UUID_TEXT_FORM_PATTERN

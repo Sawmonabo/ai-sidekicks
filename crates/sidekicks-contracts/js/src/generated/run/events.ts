@@ -615,6 +615,10 @@ export interface AgentTurnCompletedPayload {
    * The turn's number within its run.
    */
   turnNumber: number;
+  /**
+   * The child whose completion notification alone prompted this provider-started turn.
+   */
+  childRunId?: RunId;
 }
 /**
  * The `agent.turn.interrupted` payload: the turn was cut, its partial output kept.

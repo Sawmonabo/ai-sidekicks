@@ -452,6 +452,14 @@ run_event_payloads! {
     pub struct AgentTurnCompletedPayload {
         /// The turn's number within its run.
         pub turn_number: SafeInt<1>,
+        /// The child whose completion notification alone prompted this provider-started turn.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "RunId")]
+        pub child_run_id: Option<RunId>,
     }
 
     /// The `agent.turn.interrupted` payload: the turn was cut, its partial output kept.

@@ -1818,6 +1818,10 @@ export interface AgentQueueItemAdmittedPayload {
    * The run that took it.
    */
   runId: RunId;
+  /**
+   * The child the person addressed when its owning conversation took a relay.
+   */
+  childRunId?: RunId;
 }
 /**
  * The `agent.queueItem.superseded` payload: the item that replaced the message.

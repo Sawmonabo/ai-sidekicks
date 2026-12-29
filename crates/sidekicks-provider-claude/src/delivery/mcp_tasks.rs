@@ -653,7 +653,7 @@ impl ClaudeToolServerTasks {
 }
 
 /// The newest numbered run of one native task. Only runs of the same task are ordered.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClaudeTaskRun(Option<String>);
 
 impl ClaudeTaskRun {

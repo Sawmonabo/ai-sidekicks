@@ -269,6 +269,7 @@ pub(crate) fn turn_completed_at(
         run_id,
         run_version: run_version(version),
         turn_number: turn(turn_number),
+        child_run_id: None,
     })
 }
 

@@ -2,6 +2,7 @@
 
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::run::events::TurnEndCause;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 
@@ -56,8 +57,17 @@ pub struct StartedTurn {
 pub enum TurnOutcome {
     /// `agent.turn.completed`.
     Completed,
+    /// A completed turn prompted solely by the named child run's completion notification.
+    CompletedNotification(RunId),
     /// `agent.turn.interrupted`.
     Interrupted(Option<TurnEndCause>),
     /// `agent.turn.failed`.
     Failed(Option<TurnEndCause>),
+}
+
+impl TurnOutcome {
+    /// Whether the turn ended normally, regardless of what opened it.
+    pub const fn is_completed(self) -> bool {
+        matches!(self, Self::Completed | Self::CompletedNotification(_))
+    }
 }

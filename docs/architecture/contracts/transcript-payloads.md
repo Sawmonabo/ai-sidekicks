@@ -271,6 +271,11 @@ type TranscriptReadRow = TranscriptEventRow & { content: TranscriptRowContent };
 // Show the person's device message once in the selected child's conversation, never as a
 // user message in the lead's chat. Keep the owning model's SendMessage request and the
 // provider's actual report separate, each with its original author and run.
+// A device relay admission identifies the original child run in childRunId. Match the
+// accepting turn to the message and its successful call to the same helper's new run.
+// A later agent.turn.completed.childRunId identifies the child run whose completion alone
+// prompted that turn. Keep unrelated activity visible. Group only confirmed relay work
+// in expandable detail, preserving its events. Sequence or wording alone proves no link.
 // See SubagentProgressPayload and HelperLaunch in orchestration-payloads.md.
 //
 // The run stamp a session.event.subscribe change carries for an event of a run (Plan-010 T2.4): the

@@ -147,6 +147,30 @@ pub(crate) struct ClaudeTurnEnd {
 // The `origin` kind of a turn Claude Code started by itself to report a task's notification.
 const TASK_NOTIFICATION_ORIGIN: &str = "task-notification";
 
+/// The invocation that queued a background task's own notice. The same origin kind
+/// can carry a scheduled prompt or another session's message, so require a sole cause.
+pub(crate) fn notification_run(frame: &Value) -> Option<&str> {
+    let origin = frame.get("origin")?.as_object()?;
+    if read_non_empty_string(origin, "kind") != Some(TASK_NOTIFICATION_ORIGIN)
+        || origin.iter().any(|(key, value)| match key.as_str() {
+            "kind" | "runId" => false,
+            "producer" => value.as_str() != Some("session-task"),
+            _ => true,
+        })
+        || frame.get("num_turns")?.as_u64()? == 0
+        || !frame.get("permission_denials")?.as_array()?.is_empty()
+        || frame.get("user_message_uuid").is_some()
+        || frame
+            .get("user_message_uuids")
+            .is_some_and(|ids| !matches!(ids.as_array(), Some(ids) if ids.is_empty()))
+        || frame.get("local_command").is_some()
+        || frame.get("resume_reason").is_some()
+    {
+        return None;
+    }
+    read_non_empty_string(origin, "runId")
+}
+
 /// Whether a lead `result` is one Claude Code wrote for a task's notification with no model turn
 /// and no message, as a relaunched or forked process does before any input for a task the last
 /// process left running: it answers nothing the daemon sent. One naming a message the daemon sent

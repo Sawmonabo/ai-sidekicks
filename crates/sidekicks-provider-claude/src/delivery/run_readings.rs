@@ -75,6 +75,8 @@ pub(crate) struct ClaudeOpenTurn {
     /// The uuid of the message that opened it; `None` for a turn Claude Code started itself or a
     /// continued one, which opened on no message written.
     pub(crate) opening: Option<String>,
+    /// A prompt, continuation or peer message opened or joined this turn.
+    pub(crate) has_input: bool,
     /// The run's messages written before the turn opened and not yet reported taken, which
     /// Claude Code reports as members of the command the turn took until the turn's
     /// `system/init`; empty from then on.
@@ -89,6 +91,7 @@ impl ClaudeOpenTurn {
     /// command the turn took names the group's start, the first member of a turn opened at no
     /// message naming none and becoming that start; any other message is a command of its own.
     pub(crate) fn take_group_start(&mut self, message_id: QueueItemId) -> Option<CutGroupStart> {
+        self.has_input = true;
         let at = self
             .awaited_members
             .iter()

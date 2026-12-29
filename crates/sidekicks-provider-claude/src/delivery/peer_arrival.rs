@@ -315,11 +315,13 @@ impl ClaudePeerTurn {
         for message_id in self.opening {
             let turn_record = run_id.to_string();
             publisher.publish(match outcome {
-                TurnOutcome::Completed => SessionMessageReading::Answered {
-                    message_id,
-                    turn_record,
-                    answer: (!self.reply.is_empty()).then(|| self.reply.clone()),
-                },
+                TurnOutcome::Completed | TurnOutcome::CompletedNotification(_) => {
+                    SessionMessageReading::Answered {
+                        message_id,
+                        turn_record,
+                        answer: (!self.reply.is_empty()).then(|| self.reply.clone()),
+                    }
+                }
                 TurnOutcome::Failed(_) => SessionMessageReading::Failed {
                     message_id,
                     turn_record,

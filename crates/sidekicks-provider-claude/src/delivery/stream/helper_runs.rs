@@ -472,6 +472,8 @@ impl ClaudeDeliveryStream {
             && (matches!(change.entry, RunStateEntry::Interrupted { .. })
                 || (matches!(change.entry, RunStateEntry::Completed { .. })
                     && self.dependencies.engine.has_reached_turn_cap(child_run_id)));
+        let completed =
+            !is_daemon_interrupt_end && matches!(change.entry, RunStateEntry::Completed { .. });
         let delivery = InboundDelivery::RunLifecycle {
             binding: bound(&ClaudeBoundRun {
                 run_id: child_run_id,
@@ -484,10 +486,13 @@ impl ClaudeDeliveryStream {
             change,
             is_daemon_interrupt_end,
         };
-        session
-            .lock()
-            .helper_resumes
-            .record_end(agent_id, child_run_id, is_interrupted, end);
+        session.lock().helper_resumes.record_end(
+            agent_id,
+            child_run_id,
+            is_interrupted,
+            completed,
+            end,
+        );
         let kind = match end {
             ClaudeHelperEnd::Notification(_) => "system/task_notification",
             ClaudeHelperEnd::Confirmed(end) => end.frame_kind,

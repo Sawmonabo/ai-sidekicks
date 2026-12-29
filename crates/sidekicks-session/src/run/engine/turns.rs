@@ -194,12 +194,19 @@ impl TurnEnd {
             outcome,
         } = self;
         let event = match outcome {
-            TurnOutcome::Completed => SessionEvent::AgentTurnCompleted(AgentTurnCompletedPayload {
-                session_id,
-                run_id,
-                run_version,
-                turn_number,
-            }),
+            TurnOutcome::Completed | TurnOutcome::CompletedNotification(_) => {
+                SessionEvent::AgentTurnCompleted(AgentTurnCompletedPayload {
+                    session_id,
+                    run_id,
+                    run_version,
+                    turn_number,
+                    child_run_id: if let TurnOutcome::CompletedNotification(id) = outcome {
+                        Some(id)
+                    } else {
+                        None
+                    },
+                })
+            }
             TurnOutcome::Interrupted(cause) => {
                 SessionEvent::AgentTurnInterrupted(AgentTurnInterruptedPayload {
                     session_id,
@@ -463,7 +470,7 @@ impl RunEngine {
         } = turn_end;
         let live = lock(&self.live);
         let held_limit = live.current_limit(&(*run_id, turn_number)).or_else(|| {
-            (matches!(outcome, TurnOutcome::Completed)
+            (outcome.is_completed()
                 && live
                     .agent_rounds
                     .get(run_id)

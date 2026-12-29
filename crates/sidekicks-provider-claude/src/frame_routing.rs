@@ -100,6 +100,8 @@ pub(crate) struct ClaudeRoutedObservation {
 /// One invocation confirmed by a foreground result or a terminal update and removal.
 #[derive(Debug)]
 pub(crate) struct ClaudeConfirmedEnd {
+    /// The task invocation whose terminal update was confirmed.
+    pub(crate) run: ClaudeTaskRun,
     /// The start's identity, shared with the route independently of delivery lag.
     pub(crate) backgrounded: Arc<OnceLock<()>>,
     /// Frame that confirmed the outcome.

@@ -57,7 +57,7 @@ impl ClaudeDeliveryStream {
         // Claude Code answers a local command such as bare /goal with zero model turns.
         // No stop hook could have run. Keep real errors and capped checks visible.
         if frame.get("num_turns").and_then(Value::as_u64) == Some(0)
-            && end.outcome == TurnOutcome::Completed
+            && end.outcome.is_completed()
             && !session.lock().is_goal_check_capped
         {
             return GoalEnding::Nothing;

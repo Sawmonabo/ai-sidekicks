@@ -829,6 +829,7 @@ fn admitted_event(item: &QueueItemRecord, run_id: RunId) -> SessionEvent {
         queue_item_id: item.id,
         state: AgentQueueItemAdmittedState::Value,
         run_id,
+        child_run_id: item.relay().map(|relay| relay.child_run_id),
     })
 }
 

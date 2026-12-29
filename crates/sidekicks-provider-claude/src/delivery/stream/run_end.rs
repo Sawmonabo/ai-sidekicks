@@ -21,7 +21,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::port::usage_sink::QuotaReport;
 use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, RunMarker};
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
-use sidekicks_provider::run::turn_end::ProviderTurnEnd;
+use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
 use sidekicks_provider::terminal_emission_gate::{TerminalEmissionDecision, TerminalRunFrame};
 use sidekicks_provider::thread_frame_router::ThreadFrameRoute;
 use sidekicks_std::mutex_lock::lock;
@@ -36,7 +36,7 @@ use crate::delivery::run_readings::{
     ClaudeEndedAs, ClaudeOpenTurn, ClaudeTooLongRun, ClaudeTurnEndDelivery,
 };
 use crate::delivery::turn_end::{
-    ClaudeTurnEndMarks, compose_claude_turn_end, too_long_cut_failure,
+    ClaudeTurnEndMarks, compose_claude_turn_end, notification_run, too_long_cut_failure,
 };
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::hooks::peer_send::ClaudeTurnSenders;
@@ -119,19 +119,22 @@ impl ClaudeDeliveryStream {
                 .then(|| readings.settle_interrupted_daemon_end(routes, lead.run_id))
                 .flatten();
             let continues = readings.take_continuable_run(routes, lead.run_id);
-            readings.turn = Some(ClaudeOpenTurn {
-                run_id: lead.run_id,
-                binding_id: lead.binding_id.clone(),
-                turn_number: None,
-                opening: opening_uuid,
-                awaited_members,
-                group_start: None,
-            });
             let taken: Vec<QueueItemId> = std::mem::take(&mut readings.taken_without_turn)
                 .into_iter()
                 .filter(|taken| taken.run_id == lead.run_id && Some(taken.message_id) != opening)
                 .map(|taken| taken.message_id)
                 .collect();
+            let arrivals = readings.peer_turn.open(lead.run_id);
+            readings.has_turn_message = has_opening || !taken.is_empty() || !arrivals.is_empty();
+            readings.turn = Some(ClaudeOpenTurn {
+                run_id: lead.run_id,
+                binding_id: lead.binding_id.clone(),
+                turn_number: None,
+                opening: opening_uuid,
+                has_input: continues || readings.has_turn_message,
+                awaited_members,
+                group_start: None,
+            });
             readings.failed_call_words.clear();
             readings.helper_resumes.clear_message_calls();
             readings.event_ids_by_message_key.clear();
@@ -140,8 +143,6 @@ impl ClaudeDeliveryStream {
             readings.refusal = None;
             readings.is_goal_check_capped = false;
             readings.turn_readings.open(lead.run_id, turn_id.clone());
-            let arrivals = readings.peer_turn.open(lead.run_id);
-            readings.has_turn_message = has_opening || !taken.is_empty() || !arrivals.is_empty();
             (
                 interrupted,
                 continues,
@@ -374,6 +375,13 @@ impl ClaudeDeliveryStream {
             allowance = ClaudeRequestAllowance::default();
         }
         let has_untaken_message = session.lock_prompts().has_untaken_message(lead.run_id);
+        let notification = notification_run(frame).filter(|_| {
+            failed_call_words.is_empty()
+                && !self
+                    .dependencies
+                    .reviewer
+                    .has_denial(session.session_id, lead.run_id)
+        });
         let (mut end, reader_carried, marked, holds_too_long_end, intended_close) = {
             let mut readings = session.lock();
             let reader_carried = readings.reader_carried_run.take() == Some(lead.run_id);
@@ -457,7 +465,30 @@ impl ClaudeDeliveryStream {
                 has_final_retry: open_turn.is_some()
                     && readings.turn_readings.final_retry.take().is_some(),
             };
-            let end = compose_claude_turn_end(frame, kind, lead.run_id, marks);
+            let mut end = compose_claude_turn_end(frame, kind, lead.run_id, marks);
+            if let Some(native) = notification
+                && let Some(child) = readings.helper_resumes.take_notification(native)
+                && *kind == ClaudeWireFrameKind::ResultSuccess
+                && end.outcome == TurnOutcome::Completed
+                && end.change.as_ref().is_some_and(|change| {
+                    matches!(
+                        change.entry,
+                        RunStateEntry::Completed {
+                            intended_close: None,
+                            structured_output: None
+                        }
+                    )
+                })
+                && open_turn.as_ref().is_some_and(|turn| {
+                    turn.turn_number.is_some()
+                        && turn.binding_id == lead.binding_id
+                        && !turn.has_input
+                })
+                && !has_untaken_message
+                && marked.is_none()
+            {
+                end.outcome = TurnOutcome::CompletedNotification(child);
+            }
             // An interrupted turn leaves no task list behind.
             let is_interrupted = end
                 .change

@@ -209,6 +209,13 @@ impl ClaudeReviewerCapture {
         }
     }
 
+    /// A hook can report a block even when the result lists none.
+    pub(crate) fn has_denial(&self, session_id: SessionId, run_id: RunId) -> bool {
+        self.lock()
+            .get(&session_id)
+            .is_some_and(|calls| calls.iter().any(|(run, _)| *run == run_id))
+    }
+
     /// Forgets a closed session's captured calls.
     pub(crate) fn forget_session(&self, session_id: SessionId) {
         self.lock().remove(&session_id);

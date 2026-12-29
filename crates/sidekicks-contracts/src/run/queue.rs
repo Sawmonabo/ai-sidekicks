@@ -605,6 +605,14 @@ queue_item_event_payload! {
     AgentQueueItemAdmittedPayload(AgentQueueItemAdmittedState) {
         /// The run that took it.
         pub run_id: RunId,
+        /// The child the person addressed when its owning conversation took a relay.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "RunId")]
+        pub child_run_id: Option<RunId>,
     }
     /// The `agent.queueItem.superseded` payload: the item that replaced the message.
     AgentQueueItemSupersededPayload(AgentQueueItemSupersededState) {

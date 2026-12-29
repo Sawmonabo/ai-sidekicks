@@ -20,6 +20,7 @@ use sidekicks_provider::run::delivery::{InboundDelivery, InboundOutcome, LateEve
 use sidekicks_provider::thread_frame_router::{SubagentLifecycleEmission, ThreadFrameRoute};
 
 use super::{ClaudeDeliveryStream, ClaudeSessionStream, bound};
+use crate::delivery::mcp_tasks::ClaudeTaskRun;
 use crate::delivery::messages::ClaudeMessageFrame;
 use crate::delivery::system::ClaudeHelperEnd;
 use crate::event_normalizer::{ClaudeSubagentLifecycleSignal, ClaudeWireFrameKind};
@@ -60,6 +61,8 @@ struct ClaudeHelperRecord {
     parent: ClaudeBoundRun,
     /// Whether it ended interrupted.
     is_interrupted: bool,
+    /// Only a numbered completion can identify the notification that starts a later turn.
+    notification: ClaudeTaskRun,
 }
 
 /// What a resumed helper's start reads of its helper: the run its call names, where the call is
@@ -183,6 +186,7 @@ impl ClaudeHelperResumes {
                     binding_id: route.binding_id.clone(),
                 },
                 is_interrupted: false,
+                notification: ClaudeTaskRun::default(),
             },
         );
     }
@@ -201,17 +205,41 @@ impl ClaudeHelperResumes {
         agent_id: &str,
         run_id: RunId,
         is_interrupted: bool,
+        completed: bool,
         end: ClaudeHelperEnd<'_>,
     ) {
         if let Some(record) = self.helpers.get_mut(agent_id)
             && record.run_id == run_id
         {
             record.is_interrupted = is_interrupted;
+            if completed && !is_interrupted && !record.is_refused {
+                // The router matched the task and call before either form of end retired it.
+                record.notification = match end {
+                    ClaudeHelperEnd::Notification(task) => ClaudeTaskRun::new(task.run_id()),
+                    ClaudeHelperEnd::Confirmed(end) => end.run.clone(),
+                    ClaudeHelperEnd::Replaced(_) => ClaudeTaskRun::default(),
+                };
+            }
             // A late interrupt receipt can outlive an ordinary end, never a new start.
             if matches!(end, ClaudeHelperEnd::Replaced(_)) {
                 record.invocation = None;
             }
         }
+    }
+
+    /// A notification's origin identifies one native task invocation, never just a task.
+    /// A parked restart invalidates the previous invocation before its replacement binds.
+    pub(super) fn take_notification(&mut self, run_id: &str) -> Option<RunId> {
+        let mut matches = self
+            .helpers
+            .values_mut()
+            .filter(|record| record.notification.matches(run_id));
+        let record = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        record.notification = ClaudeTaskRun::default();
+        record.invocation.as_ref().map(|_| record.run_id)
     }
 
     /// Forgets the `SendMessage` calls read and the moves still owed to calls not read, as the
