@@ -7,6 +7,7 @@ import {
 } from "@ai-sidekicks/contracts/transcript/search";
 import { readWireString } from "./wire/strings.js";
 import { parseInstant } from "./instant.js";
+import { isRunSettled } from "./run-state.js";
 import {
   UNREADABLE_FIGURE,
   formatClockTime,
@@ -33,22 +34,19 @@ export function childUsageWords(head: ChildRunHead, locale: string): string {
   ].join(" · ");
 }
 
-const ACTIVE_VERBS: Readonly<Record<ToolCallActionKind, string>> = {
-  command: "running",
-  commandInput: "typing",
-  fileRead: "reading",
-  fileChange: "editing",
-  search: "searching",
-  network: "fetching",
-  tool: "calling",
-};
-
-/** A child's last action, also its working line while it runs. */
-export function childActivityWords(activity: ChildRunHead["activity"]): string | undefined {
+/** The head records the last invocation, without saying whether that tool succeeded. */
+export function childActivityWords(
+  activity: ChildRunHead["activity"],
+  state?: ChildRunLink["state"],
+): string | undefined {
   if (activity === null) return undefined;
   const { kind, subject } = activity;
+  const words = ACTIVITY_WORDS[kind];
+  if (state !== undefined && isRunSettled(state)) {
+    return subject === undefined ? words.last : `${words.last} · ${subject}`;
+  }
   if (subject === undefined) return kind === "search" ? "browsing…" : undefined;
-  return ACTIVE_VERBS[kind] + " " + subject;
+  return words.live + " " + subject;
 }
 
 /** Use the same pause edge in the list and the child's working line, even after reopening. */
@@ -107,3 +105,13 @@ export function runFailureWords(
       return undefined;
   }
 }
+
+const ACTIVITY_WORDS: Readonly<Record<ToolCallActionKind, { live: string; last: string }>> = {
+  command: { live: "running", last: "Last command" },
+  commandInput: { live: "typing", last: "Last terminal input" },
+  fileRead: { live: "reading", last: "Last read request" },
+  fileChange: { live: "editing", last: "Last edit request" },
+  search: { live: "searching", last: "Last search" },
+  network: { live: "fetching", last: "Last network request" },
+  tool: { live: "calling", last: "Last tool call" },
+};

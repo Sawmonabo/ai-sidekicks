@@ -120,7 +120,7 @@ function visibleRows(
     const activity =
       first === undefined
         ? "done"
-        : [first.head.agentName, childActivityWords(first.head.activity) ?? "running"]
+        : [first.head.agentName, childActivityWords(first.head.activity, first.state) ?? "running"]
             .filter(Boolean)
             .join(" ");
     const count = quantity(position - start, "sidekick");
@@ -175,7 +175,7 @@ function ChildRunRow(props: {
   ]
     .filter((name) => name !== undefined)
     .join(" ");
-  const activityLine = childActivityWords(head.activity);
+  const activityLine = childActivityWords(head.activity, state);
   const backgroundChildren = useContext(RunningCommandsContext)?.backgroundChildren;
   const inBackground =
     !isSettled &&

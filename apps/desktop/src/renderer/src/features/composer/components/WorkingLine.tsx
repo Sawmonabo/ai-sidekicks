@@ -205,7 +205,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
         {readOnly && <span>{readOnly}</span>}
         {activity === undefined ? null : (
           <span className="meridian-composer-activity">
-            <WorkingIndicator isPaused={stopped} />
+            {!isChild || active ? <WorkingIndicator isPaused={stopped} /> : null}
             {latest === undefined ? (
               <HoverLabel text={activity} textRole="visible-text">
                 <span className="meridian-working-line__action">{activity}</span>

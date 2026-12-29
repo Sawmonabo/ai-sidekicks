@@ -10,7 +10,7 @@
 // the text size, which the window writes as the root's font size, moves every width the break is
 // made of, so it tries again too.
 
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { getWindow } from "@floating-ui/utils/dom";
 
 import { watchElementsResize } from "#renderer/lib/element-resize.js";
@@ -43,9 +43,9 @@ export function useSettingsPaneArrangement(options: SettingsPaneArrangementOptio
   const { screen, pagePane, frameStore, route } = options;
   // The bare address steps back to the list. Keep this visit's page, including
   // the original selection, mounted behind it until a different page opens.
-  const namesPage = route.page !== undefined;
+  const bareRoute = route.page === undefined ? route : undefined;
   const pageRoute = useWindowStore(frameStore, ({ routeShownBefore }) =>
-    !namesPage && routeShownBefore?.kind === "settings" && routeShownBefore.page !== undefined
+    bareRoute && routeShownBefore?.kind === "settings" && routeShownBefore.page !== undefined
       ? routeShownBefore
       : route,
   );
@@ -59,22 +59,27 @@ export function useSettingsPaneArrangement(options: SettingsPaneArrangementOptio
     setArrangement("side-by-side");
   }, [pageRoute.page]);
 
-  useLayoutEffect(() => {
-    if (screen === null || pagePane === null) {
-      return undefined;
+  const settleSideBySide = useEffectEvent(() => {
+    if (screen === null || pagePane === null) return;
+    const neededWidth = sideBySideShortfall(screen, pagePane);
+    if (neededWidth !== undefined) {
+      neededWidthRef.current = neededWidth;
+      setArrangement("one-at-a-time");
+    } else if (bareRoute && screen.clientWidth > 0) {
+      // Only a real wide view opens a page on the bare address. A later
+      // fold keeps it in front until the next Back or new address.
+      setWideRoute(bareRoute);
     }
-    const settleSideBySide = (): void => {
-      const neededWidth = sideBySideShortfall(screen, pagePane);
-      if (neededWidth !== undefined) {
-        neededWidthRef.current = neededWidth;
-        setArrangement("one-at-a-time");
-      } else if (!namesPage && screen.clientWidth > 0) {
-        // Only a real wide view opens a page on the bare address. A later
-        // fold keeps it in front until the next Back or new address.
-        setWideRoute(route);
-      }
-    };
+  });
+
+  // Measure a new page or bare address before paint. A selection within the
+  // same page only needs another check if it actually resizes the pane.
+  useLayoutEffect(() => {
     if (arrangement === "side-by-side") settleSideBySide();
+  }, [screen, pagePane, arrangement, pageRoute.page, bareRoute]);
+
+  useLayoutEffect(() => {
+    if (screen === null || pagePane === null) return;
     // A window drag usually changes both boxes in one frame. Settle once per delivery.
     const watch = watchElementsResize(getWindow(screen), (entries) => {
       if (arrangement === "side-by-side") {
@@ -107,9 +112,9 @@ export function useSettingsPaneArrangement(options: SettingsPaneArrangementOptio
       watch.disconnect();
       textSizeObserver.disconnect();
     };
-  }, [screen, pagePane, route, namesPage, arrangement]);
+  }, [screen, pagePane, arrangement]);
 
-  const isPageOpen = namesPage || wideRoute === route;
+  const isPageOpen = bareRoute === undefined || wideRoute === bareRoute;
   const shownPane = arrangement === "side-by-side" ? "both" : isPageOpen ? "page" : "list";
   return { arrangement, shownPane, pageRoute, isPageOpen };
 }

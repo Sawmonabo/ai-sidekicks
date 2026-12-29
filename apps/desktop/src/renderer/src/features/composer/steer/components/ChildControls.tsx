@@ -169,7 +169,7 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
         : "Failed · " + cause
       : child.head.stopTrigger === "tokenLimit"
         ? "Token limit reached"
-        : (childActivityWords(child.head.activity) ??
+        : (childActivityWords(child.head.activity, child.state) ??
           (child.state === "running" ? "Thinking" : undefined));
   return (
     <footer ref={region} className="meridian-run-composer__foot">
