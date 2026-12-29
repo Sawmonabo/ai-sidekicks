@@ -197,7 +197,7 @@ async fn start_codex_window(
         cause: Some(Box::new(error)),
     })?;
     let mut arguments = telemetry.exec_switches(&home.target.kind);
-    arguments.extend(write_exec_overrides(overrides));
+    arguments.extend(write_exec_overrides(overrides)?);
     arguments.extend(CODEX_WINDOW_TURN_ARGUMENTS.map(str::to_owned));
     let mut launch = compose_codex_native_launch(&dependencies.data_folder, &executable, arguments)
         .await?

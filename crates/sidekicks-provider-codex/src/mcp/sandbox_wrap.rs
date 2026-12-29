@@ -126,14 +126,15 @@ pub(crate) fn compose_codex_sandbox_wrap(
     }))
 }
 
-/// The native sandbox invocation up to the protected program, passing names and no values.
+/// The native sandbox invocation up to the protected program, passing names
+/// and no values. Fails if the profile cannot be expressed in TOML.
 pub(crate) fn sandbox_arguments(
     native_command: &CodexNativeCommand,
     profile_name: &str,
     profile: Value,
     working_folder: &std::path::Path,
     names: &BTreeSet<&str>,
-) -> Vec<String> {
+) -> Result<Vec<String>, CodexError> {
     let mut wrapped_arguments = native_command.leading_arguments.clone();
     wrapped_arguments.extend(write_exec_overrides(vec![
         (format!("permissions.{profile_name}"), profile),
@@ -149,7 +150,7 @@ pub(crate) fn sandbox_arguments(
             "shell_environment_policy.include_only".to_owned(),
             json!(names),
         ),
-    ]));
+    ])?);
     wrapped_arguments.extend([
         "sandbox".to_owned(),
         "-P".to_owned(),
@@ -158,7 +159,7 @@ pub(crate) fn sandbox_arguments(
         working_folder.to_string_lossy().into_owned(),
         "--".to_owned(),
     ]);
-    wrapped_arguments
+    Ok(wrapped_arguments)
 }
 
 impl CodexSandboxWrap {
@@ -175,6 +176,7 @@ impl CodexSandboxWrap {
             &self.worktree,
             &server_variable_names(declared_names, rules),
         )
+        .expect("the generated sandbox settings contain only names, permissions and switches")
     }
 
     /// Verify the entire generated wrapper before comparing its policy without

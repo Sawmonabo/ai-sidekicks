@@ -31,6 +31,7 @@ use crate::service::supervisor::start::compose_codex_native_launch;
 use crate::service::supervisor::{CodexService, CodexServiceDependencies};
 use crate::session::errors::CodexError;
 use crate::thread::settings::MCP_SERVERS_KEY;
+use crate::toml_input::TomlInput;
 
 mod observations;
 
@@ -221,7 +222,7 @@ impl Command<'_> {
         arguments: &[&str],
     ) -> Result<String, CodexError> {
         let mut switches = home_exec_switches(&self.home.target.kind);
-        switches.extend(write_exec_overrides(overrides));
+        switches.extend(write_exec_overrides(overrides)?);
         switches.push("mcp".to_owned());
         switches.extend(arguments.iter().map(|argument| (*argument).to_owned()));
         let mut launch =
@@ -461,12 +462,13 @@ pub(super) async fn supplemental(
     let directory = guest
         .map_or_else(|| folder.clone(), |guest| guest.host_path(&folder))
         .join(CODEX_PROJECT_SETTINGS_FOLDER);
-    let content = toml::to_string(&json!({MCP_SERVERS_KEY:identities})).map_err(|error| {
-        CodexError::Transport {
-            detail: "Codex's server identities could not be prepared.".to_owned(),
-            cause: Some(Box::new(error)),
-        }
-    })?;
+    let content =
+        toml::to_string(&TomlInput(&json!({MCP_SERVERS_KEY:identities}))).map_err(|error| {
+            CodexError::Transport {
+                detail: "Codex's server identities could not be prepared.".to_owned(),
+                cause: Some(Box::new(error)),
+            }
+        })?;
     let failure = |error: Box<dyn std::error::Error + Send + Sync>| CodexError::Transport {
         detail: "A private Codex settings folder could not be prepared.".to_owned(),
         cause: Some(error),

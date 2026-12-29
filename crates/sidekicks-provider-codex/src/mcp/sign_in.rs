@@ -49,6 +49,7 @@ use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
 use crate::thread::settings::MCP_SERVERS_KEY;
+use crate::toml_input::TomlInput;
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 use crate::transport::login_notices::{LoginNotice, LoginNotices};
 
@@ -576,7 +577,7 @@ fn compose_sign_in_settings(
     let unmade = |error| CodexSignInError::FolderUnmade(Box::new(error));
     servers.insert(
         name.as_str().to_owned(),
-        toml::Value::try_from(entry).map_err(unmade)?,
+        toml::Value::try_from(TomlInput(&entry)).map_err(unmade)?,
     );
     let mut settings = toml::Table::new();
     let (store_setting, store_value) = CREDENTIALS_STORE_SETTING;

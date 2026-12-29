@@ -18,8 +18,10 @@ use sidekicks_provider::wsl::GuestHome;
 use crate::DESCRIPTOR;
 use crate::service::home::CodexServiceKind;
 use crate::service::supervisor::CodexService;
+use crate::session::errors::CodexError;
 use crate::shells::CodexShellKind;
 use crate::thread::settings::hook_rows::CodexHookRow;
+use crate::toml_input::TomlInput;
 
 /// The hold of a daemon hook, 10^12 seconds, which no call outlasts and Codex runs without fault:
 /// a hook command's `timeout` on the terminal service, a hook row's on the account services, and
@@ -181,15 +183,16 @@ pub(crate) fn compose_own_thread_unload() -> (String, serde_json::Value) {
     )
 }
 
-/// The `key=value` text of one `-c` switch, `value` written by TOML's own writer so any string,
-/// quotes, reverse solidi and control characters included, reads back unchanged. Panics on a value
-/// TOML cannot write, such as a JSON null.
-pub(crate) fn write_config_override(key: &str, value: &impl Serialize) -> String {
+/// The `key=value` text of a `-c` switch. TOML's writer quotes strings and
+/// rejects values outside its domain. Keep the setting itself out of errors.
+pub(crate) fn write_config_override(key: &str, value: &Value) -> Result<String, CodexError> {
     let mut written = String::new();
-    value
+    TomlInput(value)
         .serialize(toml::ser::ValueSerializer::new(&mut written))
-        .expect("a config override's value is a TOML value");
-    format!("{key}={written}")
+        .map_err(|error| {
+            CodexError::transport_failure("A Codex setting could not be written.", error)
+        })?;
+    Ok(format!("{key}={written}"))
 }
 
 impl CodexHookCommands {

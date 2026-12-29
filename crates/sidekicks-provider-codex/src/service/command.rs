@@ -553,7 +553,10 @@ pub(crate) async fn read_home_model_catalog(
     if let Some(provider) = model_provider {
         arguments.extend([
             "-c".to_owned(),
-            crate::service::command_line::write_config_override("model_provider", &provider),
+            crate::service::command_line::write_config_override(
+                "model_provider",
+                &serde_json::Value::from(provider),
+            )?,
         ]);
     }
     arguments.extend(["debug".to_owned(), "models".to_owned()]);

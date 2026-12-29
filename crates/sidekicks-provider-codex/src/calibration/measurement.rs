@@ -295,7 +295,7 @@ async fn run_calibration_turn(
                 "model_catalog_json".to_owned(),
                 Value::from(catalog.display().to_string()),
             ),
-        ]));
+        ])?);
         let mut launch =
             compose_codex_native_launch(&dependencies.data_folder, &executable, arguments)
                 .await?

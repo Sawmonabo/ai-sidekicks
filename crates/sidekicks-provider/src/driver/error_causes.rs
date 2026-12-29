@@ -263,6 +263,18 @@ pub fn driver_setup_failure(error: &(dyn Error + 'static)) -> Option<RunFailureC
     })
 }
 
+/// Keep the driver's setup guidance on a failed start and on an explicit resume.
+/// Only the app's explanation travels with the refusal. The cause stays in the service.
+pub fn provider_setup_refusal(
+    provider: &ProviderDescriptor,
+    message: &str,
+    error: impl Error + Send + Sync + 'static,
+) -> DriverError {
+    let refusal = setup_refusal(message, RefusalCode::ProviderUnavailable, Box::new(error))
+        .with_detail(json!({ "providerId": provider.provider_id().as_str() }));
+    with_fallback_action(refusal, message).into()
+}
+
 /// The provider explicitly rejected the handshake itself. A failed connection, an unreadable
 /// reply or an unavailable optional operation cannot establish this.
 pub fn incompatible_handshake(
@@ -273,9 +285,7 @@ pub fn incompatible_handshake(
         "Update {APP_DISPLAY_NAME} to use this version of {}",
         provider.name
     );
-    let refusal = setup_refusal(&message, RefusalCode::ProviderUnavailable, Box::new(error))
-        .with_detail(json!({ "providerId": provider.provider_id().as_str() }));
-    with_fallback_action(refusal, &message).into()
+    provider_setup_refusal(provider, &message, error)
 }
 
 #[derive(Debug, thiserror::Error)]

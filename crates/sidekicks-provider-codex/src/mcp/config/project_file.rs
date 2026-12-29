@@ -26,6 +26,7 @@ use toml_edit::{Document, Item, Table};
 use crate::config_read::CODEX_CONFIG_FILE_NAME;
 use crate::rules::CODEX_PROJECT_SETTINGS_FOLDER;
 use crate::thread::settings::MCP_SERVERS_KEY;
+use crate::toml_input::TomlInput;
 use crate::transport::socket::CODEX_MAX_RECEIVED_MESSAGE_BYTES;
 
 /// The mode a project config the daemon makes is created with, less the umask: the person's to
@@ -428,7 +429,7 @@ fn edit_document(
                     server.remove(&member);
                     continue;
                 };
-                let mut written = match value.serialize(ValueSerializer::new()) {
+                let mut written = match TomlInput(&value).serialize(ValueSerializer::new()) {
                     Ok(written) => written,
                     Err(failure) => {
                         return Err(CodexProjectFileError::UnwritableValue { member, failure });

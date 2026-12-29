@@ -60,6 +60,7 @@ mod telemetry;
 mod terminal_session;
 mod thread;
 mod token_usage;
+mod toml_input;
 mod tools;
 mod transport;
 mod turn_evidence;

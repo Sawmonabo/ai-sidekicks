@@ -135,7 +135,10 @@ pub(crate) fn compose_daemon_export_overrides(target: &TelemetryTarget) -> Vec<S
             "protocol": OTLP_HTTP_PROTOCOL,
         }
     });
-    let mut config_overrides = vec![write_config_override(EXPORTER_KEY, &exporter)];
+    let mut config_overrides = vec![
+        write_config_override(EXPORTER_KEY, &exporter)
+            .expect("the generated exporter contains only string settings"),
+    ];
     config_overrides.extend(
         [TRACE_EXPORTER_OFF, METRICS_EXPORTER_OFF]
             .into_iter()

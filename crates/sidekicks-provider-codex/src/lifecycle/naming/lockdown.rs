@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 
 use crate::config_read::permission_profiles::{CODEX_READ_ONLY_PROFILE, DEFAULT_PERMISSIONS_KEY};
 use crate::service::command_line::write_config_override;
+use crate::session::errors::CodexError;
 use crate::thread::settings::memories::{
     CODEX_GENERATE_MEMORIES_KEY, CODEX_MEMORIES_FEATURE_KEY, CODEX_USE_MEMORIES_KEY,
 };
@@ -71,12 +72,16 @@ pub(crate) fn compose_lockdown_overrides(server_names: &[String]) -> Vec<(String
         .collect()
 }
 
-/// The `-c` arguments that set `overrides` on `codex`, each value written by TOML's own writer.
-pub(crate) fn write_exec_overrides(overrides: Vec<(String, Value)>) -> Vec<String> {
-    overrides
-        .into_iter()
-        .flat_map(|(key, value)| ["-c".to_owned(), write_config_override(&key, &value)])
-        .collect()
+/// The `-c` arguments for one process. Reject the entire launch if any
+/// setting cannot be written, including an inherited permissions profile.
+pub(crate) fn write_exec_overrides(
+    overrides: Vec<(String, Value)>,
+) -> Result<Vec<String>, CodexError> {
+    let mut arguments = Vec::with_capacity(overrides.len() * 2);
+    for (key, value) in overrides {
+        arguments.extend(["-c".to_owned(), write_config_override(&key, &value)?]);
+    }
+    Ok(arguments)
 }
 
 /// The MCP servers the effective config `config` names, its TOML keys at the top.

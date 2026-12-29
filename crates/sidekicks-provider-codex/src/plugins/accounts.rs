@@ -39,6 +39,7 @@ use crate::service::process::LaunchFolders;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
+use crate::toml_input::TomlInput;
 use crate::transport::connection::{CodexAppServerConnection, CodexRequests, unreadable_reply};
 
 pub(crate) mod files;
@@ -515,15 +516,17 @@ pub(crate) async fn prepare_on_disk(
         if value.is_null() {
             table.remove(name);
         } else {
-            let value = value.serialize(ValueSerializer::new()).map_err(|error| {
-                // A custom serializer message can contain settings from this account.
-                let safe = if matches!(error, toml_edit::ser::Error::Custom(_)) {
-                    toml_edit::ser::Error::Custom("invalid TOML value".to_owned())
-                } else {
-                    error
-                };
-                CodexError::transport_failure(PREPARE_FAILURE, safe)
-            })?;
+            let value = TomlInput(&value)
+                .serialize(ValueSerializer::new())
+                .map_err(|error| {
+                    // A custom serializer message can contain settings from this account.
+                    let safe = if matches!(error, toml_edit::ser::Error::Custom(_)) {
+                        toml_edit::ser::Error::Custom("invalid TOML value".to_owned())
+                    } else {
+                        error
+                    };
+                    CodexError::transport_failure(PREPARE_FAILURE, safe)
+                })?;
             table.insert(name, Item::Value(value));
         }
     }

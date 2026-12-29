@@ -251,10 +251,13 @@ impl TerminalHooks {
             let rows = commands.rows();
             let expected = discovery::discover(service, rows, false).await?;
             for (event, groups) in compose_codex_hooks_config(&expected.rows) {
-                overrides.push(write_config_override(&format!("hooks.{event}"), &groups));
+                overrides.push(write_config_override(&format!("hooks.{event}"), &groups)?);
             }
             // A dotted assignment inside a hook's key is not a state table.
-            overrides.push(write_config_override("hooks.state", &expected.state()));
+            overrides.push(write_config_override(
+                "hooks.state",
+                &Value::Object(expected.state()),
+            )?);
             expected
         } else {
             Arc::default()

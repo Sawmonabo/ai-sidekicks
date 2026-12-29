@@ -518,7 +518,7 @@ async fn compose_exec(
         cause: Some(Box::new(error)),
     })?;
     let mut arguments = telemetry.exec_switches(&home.target.kind);
-    arguments.extend(lockdown::write_exec_overrides(overrides));
+    arguments.extend(lockdown::write_exec_overrides(overrides)?);
     arguments.extend([
         "exec".to_owned(),
         "--ephemeral".to_owned(),

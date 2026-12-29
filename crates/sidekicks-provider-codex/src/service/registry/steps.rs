@@ -245,7 +245,7 @@ fn wrap(
             }
             native
                 .leading_arguments
-                .extend(write_exec_overrides(inherited));
+                .extend(write_exec_overrides(inherited)?);
             profile["extends"] = Value::String(parent);
             for deny in deny_paths {
                 profile["filesystem"][deny.path.to_string_lossy().as_ref()] = json!("deny");
@@ -260,7 +260,7 @@ fn wrap(
         .chain([SPAWN_NONCE_ENVIRONMENT_NAME])
         .chain(TEMPORARY_FOLDER_VARIABLES)
         .collect();
-    let arguments = sandbox_arguments(&native, &name, profile, &request.working_folder, &names);
+    let arguments = sandbox_arguments(&native, &name, profile, &request.working_folder, &names)?;
     let mut command = Command::new(native.program);
     command
         .args(arguments)

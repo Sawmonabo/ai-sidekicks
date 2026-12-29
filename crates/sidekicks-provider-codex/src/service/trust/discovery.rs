@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_provider::account::read_folder::ReadFolder;
+use sidekicks_provider::driver::error_causes::provider_setup_refusal;
 use sidekicks_provider::spawned_version::SpawnedProviderVersionReading;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::Mutex;
@@ -62,6 +64,20 @@ struct PrivateRead {
 enum HookProcess {
     Unconfirmed(UnconfirmedLaunch),
     Started(ManagedCodexService),
+}
+
+// A private listing can echo hook commands and settings. Keep only the process status
+// in the failure chain, never the output tail or the contents of an unreadable reply.
+#[derive(Debug, thiserror::Error)]
+enum HookReadEnd {
+    #[error("the private Codex hook check exited with code {0}")]
+    Code(i64),
+    #[error("the private Codex hook check ended on {0}")]
+    Signal(String),
+    #[error("the private Codex hook check stopped after {0} seconds of silence")]
+    Silent(u64),
+    #[error("the private Codex hook check's exit was unreadable ({0:?})")]
+    Unreadable(std::io::ErrorKind),
 }
 
 impl HookCache {
@@ -293,7 +309,7 @@ async fn read_on_folder(
         "features.shell_snapshot=false".to_owned(),
         "features.apps=false".to_owned(),
         "features.memories=false".to_owned(),
-        write_config_override("hooks", &compose_codex_hooks_config(flags)),
+        write_config_override("hooks", &Value::Object(compose_codex_hooks_config(flags)))?,
     ]);
     let reply = list_privately(dependencies, build, scratch, overrides).await?;
     let mut identities = read_identities(&reply, SESSION_FLAGS_HOOK_SOURCE, flags)?;
@@ -403,7 +419,21 @@ async fn list_privately(
         listed = timeout(bound, request) => listed
             .map_err(|error| failed("Codex took too long to list its hooks.", error))
             .and_then(std::convert::identity),
-        _exit = child.exited() => Err(refusal("Codex closed before it could list its hooks.")),
+        exit = child.exited() => {
+            let cause = match exit {
+                Ok(ProcessExit::Code(end)) => HookReadEnd::Code(end.exit_code.get()),
+                Ok(ProcessExit::Signal(end)) => HookReadEnd::Signal(end.signal.into_string()),
+                Ok(ProcessExit::Silent(end)) => HookReadEnd::Silent(end.silent_seconds.get()),
+                Err(error) => HookReadEnd::Unreadable(error.kind()),
+            };
+            let message = if matches!(cause, HookReadEnd::Unreadable(_)) {
+                "Couldn’t confirm whether Codex finished checking hooks. Try again."
+            } else {
+                "Codex closed before it could list its hooks. Check the Codex command under \
+                 Providers in Settings, then try again."
+            };
+            Err(CodexError::Driver(provider_setup_refusal(&DESCRIPTOR, message, cause)))
+        },
     };
     scratch.process = Some(HookProcess::Started(child));
     answer
