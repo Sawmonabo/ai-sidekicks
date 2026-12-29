@@ -224,11 +224,17 @@ async fn event_subscribe_sends_each_rows_block_starts_and_a_failed_cut_fails_its
     let (end, end_attachments) = wire_message(end);
     let ended_rows = end["endedRows"]
         .as_array()
-        .expect("the turn's end ends a row");
-    assert_eq!(ended_rows.len(), 1);
-    assert_eq!(ended_rows[0]["rowId"], row_id.as_str());
+        .expect("the turn ends both rows");
+    assert_eq!(ended_rows.len(), 2);
+    assert_ne!(row_id, stalled_row_id);
+    assert!(ended_rows.contains(&json!({ "rowId": stalled_row_id })));
+    let normal_end = ended_rows
+        .iter()
+        .find(|row| row["rowId"] == row_id.as_str())
+        .expect("the other row ends with its remaining starts");
+    assert!(normal_end.get("blockCutFailure").is_none());
     starts.extend(wire_block_starts(
-        &ended_rows[0]["blockStarts"],
+        &normal_end["blockStarts"],
         &end_attachments,
     ));
     assert_eq!(starts, [0, 8, 17, 25]);
