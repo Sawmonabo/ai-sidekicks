@@ -40,7 +40,7 @@ use super::{CURRENT_HELPER_SQL, HELPER_ALIAS_JOIN};
 // latest snapshot, so an old carrier's late report cannot replace a valid reading.
 static SELECT_HELPER_HEADS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT node.child_handle, node.own_run_id, started.type, started.payload, MAX(started.sequence)
+        "SELECT node.child_handle, queued.run_id, started.type, started.payload, MAX(started.sequence)
            FROM session_events AS started
            {HELPER_ALIAS_JOIN}
            JOIN session_events AS queued
@@ -60,11 +60,10 @@ static SELECT_HELPER_HEADS_SQL: LazyLock<String> = LazyLock::new(|| {
           WHERE started.session_id = @session_id AND {readable}
             AND started.type IN ('{started}', '{progress}')
             AND started.run_id = json_extract(started.payload, '$.runId')
-            AND (started.type = '{started}' OR (
-                node.own_run_id = queued.run_id
-                AND started.run_id = COALESCE(json_extract(correction.payload, '$.parentRunId'),
-                                             json_extract(queued.payload, '$.parentRunId'))))
-          GROUP BY node.child_handle, started.type,
+            AND (started.type = '{started}' OR
+                 started.run_id = COALESCE(json_extract(correction.payload, '$.parentRunId'),
+                                           json_extract(queued.payload, '$.parentRunId')))
+          GROUP BY node.child_handle, queued.run_id, started.type,
                    CASE WHEN started.type = '{started}' THEN started.sequence END
           ORDER BY MAX(started.sequence)",
         started = SessionEventType::AgentSubagentStarted.as_str(),
@@ -78,16 +77,22 @@ static SELECT_HELPER_HEADS_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// The provider's description and original launch belong to the helper. Its counters belong
-/// only to its current invocation and never contribute to the usage ledger.
+/// to individual invocations and never contribute to the usage ledger.
 #[derive(Default)]
 pub(super) struct HelperHead {
     /// The first description the provider supplied.
     pub(super) task: Option<MessageContent>,
     /// The original launch, excluding later messages.
     pub(super) launch: Option<HelperLaunch>,
-    /// The newest measured totals since the current run started.
-    pub(super) progress: Option<SubagentProgressPayload>,
-    has_current_start: bool,
+    // Only a readable start creates an entry. A new start of the same run clears its snapshot.
+    progress: HashMap<RunId, Option<SubagentProgressPayload>>,
+}
+
+impl HelperHead {
+    /// The newest snapshot since this run's last start, if measured.
+    pub(super) fn progress(&self, run_id: RunId) -> Option<&SubagentProgressPayload> {
+        self.progress.get(&run_id)?.as_ref()
+    }
 }
 
 /// Read the first launch and latest progress together so a resumed run cannot inherit stale
@@ -124,12 +129,9 @@ pub(super) fn helper_heads(
                     source_epoch: start.source_epoch,
                 });
             }
-            if start.child_run_id == Some(run_id_column(row, 1)?) {
-                head.has_current_start = true;
-                head.progress = None;
-            }
-        } else if head.has_current_start {
-            head.progress = Some(text_column(row, 3, |text| {
+            head.progress.insert(run_id_column(row, 1)?, None);
+        } else if let Some(snapshot) = head.progress.get_mut(&run_id_column(row, 1)?) {
+            *snapshot = Some(text_column(row, 3, |text| {
                 serde_json::from_str::<SubagentProgressPayload>(&text)
                     .map_err(StoredJsonFault::from)
             })?);
@@ -284,13 +286,14 @@ pub(super) struct HeadLog {
 impl HeadLog {
     /// What the log of `session_id` holds for `head_runs`, each a head's own run, with the asks of
     /// `admitted_runs`, the runs of their own that a send started; what the log reports is read
-    /// before `read_bound`, the tool count as the token count is, and a final message only for
-    /// `ended_runs`. Fails as SQLite or a stored column does, and on a stored body that does not
-    /// decode.
+    /// before `read_bound`. Counts include all of the children's `own_ids`. Only
+    /// `ended_runs` need a final message. Fails as SQLite or a stored
+    /// column does, and on a stored body that does not decode.
     pub(super) fn read(
         reader: &Connection,
         session_id: &SessionId,
         read_bound: i64,
+        own_ids: &str,
         (head_runs, ended_runs, admitted_runs): (&[RunId], &[RunId], &[RunId]),
     ) -> rusqlite::Result<Self> {
         let session_text = session_id.text().as_str().to_owned();
@@ -300,7 +303,7 @@ impl HeadLog {
             .query_map(
                 named_params! {
                     "@session_id": session_text,
-                    "@run_ids": head_ids,
+                    "@run_ids": own_ids,
                     "@read_bound": read_bound,
                 },
                 |row| Ok((run_id_column(row, 0)?, safe_int_column::<0>(row, 1)?)),

@@ -9,6 +9,7 @@ import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
 import {
   childActivityWords,
   childClockEnd,
+  childClockStart,
   childFailureWords,
   childUsageWords,
 } from "#renderer/lib/child-run-words.js";
@@ -53,7 +54,7 @@ export function ChildRunList(props: {
   const visible = useMemo(() => visibleRows(rows, folded), [rows, folded]);
   const hasLive = visible.some(
     ({ row }) =>
-      isLiveDuration(row.link) && parseInstant(row.link.head.startedAt).kind === "instant",
+      isLiveDuration(row.link) && parseInstant(childClockStart(row.link)).kind === "instant",
   );
   const now = useDrawnInstant(useClock(), visible, (instant) =>
     hasLive ? nextSecondMark(instant) : Number.POSITIVE_INFINITY,
@@ -84,6 +85,45 @@ export function HelperMoveFailure({ child }: { readonly child: ChildRunLink }): 
   const failure = useContext(RunningCommandsContext)?.helperFailure(child);
   return failure === undefined ? null : (
     <span className="meridian-child-runs__failed">{failure}</span>
+  );
+}
+
+/** The provider's role stays visible. A distinct nickname belongs to its hover. */
+export function ChildRunIdentity(props: {
+  readonly head: ChildRunLink["head"];
+  readonly definition: React.ComponentProps<typeof AgentMark>["definition"];
+  readonly hueTokenName: string | undefined;
+}): React.JSX.Element {
+  const { agentName, nickname } = props.head;
+  return (
+    <span className="meridian-child-runs__identity">
+      <AgentMark definition={props.definition} fallbackHue={props.hueTokenName} />
+      {agentName === null ? null : (
+        <HoverLabel
+          text={nickname ?? agentName}
+          textRole={
+            nickname === undefined || nickname === agentName ? "visible-text" : "description"
+          }
+        >
+          <span className="meridian-child-runs__name">{agentName}</span>
+        </HoverLabel>
+      )}
+    </span>
+  );
+}
+
+/** A recorded run keeps its own model even if the lead's current catalog changes. */
+export function ChildRunTuning({
+  head,
+}: {
+  readonly head: ChildRunLink["head"];
+}): React.JSX.Element {
+  const provider = useProviderName(head.providerName);
+  const effort = head.effort === undefined ? undefined : effortWord(head.effort);
+  return (
+    <span className="meridian-child-runs__tuning">
+      {[provider, head.modelId, effort].filter(Boolean).join(" · ")}
+    </span>
   );
 }
 
@@ -184,9 +224,6 @@ function ChildRunRow(props: {
       : backgroundChildren?.has(link.childRunId));
   const failure = childFailureWords(head, clockLocale);
   const paused = state === "paused" || state === "pausing";
-  const providerName = useProviderName(head.providerName);
-  const effort = head.effort === undefined ? undefined : effortWord(head.effort);
-  const tuning = [providerName, head.modelId, effort].filter(Boolean).join(" · ");
   const isWaiting = state === "waitingForApproval" || state === "waitingForInput";
   return (
     <li
@@ -215,36 +252,28 @@ function ChildRunRow(props: {
       )}
       <Row className={className} data-state={state} data-depth={depth} {...action}>
         <span className="meridian-child-runs__line">
-          <AgentMark definition={props.definition} fallbackHue={props.hueTokenName} />
-          {head.agentName === null ? null : (
-            <HoverLabel
-              text={head.nickname ?? head.agentName}
-              textRole={
-                head.nickname === undefined || head.nickname === head.agentName
-                  ? "visible-text"
-                  : "description"
-              }
-            >
-              <span className="meridian-child-runs__name">{head.agentName}</span>
-            </HoverLabel>
-          )}
-          {head.task === null ? null : (
-            <HoverLabel text={head.task} textRole="visible-text">
+          <span className="meridian-child-runs__heading">
+            <ChildRunIdentity
+              head={head}
+              definition={props.definition}
+              hueTokenName={props.hueTokenName}
+            />
+            {head.task === null ? null : (
               <span className="meridian-child-runs__task">{head.task}</span>
-            </HoverLabel>
-          )}
-          <span className="meridian-child-runs__tuning">{tuning}</span>
+            )}
+            <ChildRunTuning head={head} />
+          </span>
           {state === "completed" ? (
             <HoverLabel text="Completed" textRole="name">
-              <span role="img">
+              <span role="img" className="meridian-child-runs__state">
                 <Glyph name="check" />
               </span>
             </HoverLabel>
           ) : isSettled || inBackground || isWaiting ? null : (
-            <>
+            <span className="meridian-child-runs__state">
               <WorkingIndicator isPaused={paused} />
               {paused ? null : <span className="meridian-visually-hidden">Running</span>}
-            </>
+            </span>
           )}
         </span>
         {isWaiting && !reveal ? (
@@ -334,7 +363,7 @@ function durationOf(
   nowEpochMilliseconds: number,
   locale: string,
 ): string {
-  const startedAt = parseInstant(link.head.startedAt).epochMilliseconds;
+  const startedAt = parseInstant(childClockStart(link)).epochMilliseconds;
   if (startedAt !== undefined && isLiveDuration(link)) {
     return formatElapsedClock(Math.max(0, nowEpochMilliseconds - startedAt), locale, "live");
   }

@@ -63,7 +63,7 @@ type AgentTreeMember =
 // A provider nickname belongs in the hover detail. Open the child to read its full ask,
 // falling back to the task when no ask was recorded. The link's state says if approval is due.
 // A helper's model and effort use its own reports and start settings, then the nearest
-// available parent values. Activity, results, failures and counts belong to its newest own run.
+// available parent values. Activity, results and failures belong to its newest own run.
 interface ChildRunHead {
   stopTrigger?: "tokenLimit" | "stopAll" | "daemonStop" | "messagesRemoved" | "turnTaken";
   providerName: ProviderId;
@@ -78,8 +78,9 @@ interface ChildRunHead {
   toolCount: number | null;
   tokens: number | null;
   spendUsdMicros: number | null; // own priced requests across this member's runs in the session
-  startedAt: string;
-  endedAt: string | null; // its terminal record's time, null while it is live; the duration runs from startedAt
+  startedAt: string; // first dispatch
+  runStartedAt?: string; // latest run's start when different from startedAt
+  endedAt: string | null; // latest run's terminal time, null while live
   activity: ToolCallAction | null; // the action of its newest call that recorded one, as the call's start recorded it, or as its end named it where the start named no subject; kept once it ends; null before its first
   result: string | null; // its newest message's opening, at most 4,096 code points, once it ended
   failureReason: {
@@ -810,7 +811,9 @@ A subtree stop walks the index at every depth and addresses each child separatel
 
 **Opening and task.** The first verified `agent.subagent.started` with `isLaunch` and `parentToolCallId` supplies `launch`. The short task can be a Claude Code task description or a Codex v2 task name rendered in words. A start with only a task name can supply the same text for the ask. Later runs keep the original launch, and the child conversation opens through its newest own run.
 
-**Measurements.** Count the current run's `agent.toolCall.invoked` rows. Sum its readable `usage.tokenCount.recorded` rows using each row's `tokenCount` or, when absent, its reported input and output tokens. A row with none of those measurements contributes no evidence. For each counter, use the larger of the observed count and the latest valid `agent.subagent.progress` total when both exist. With one source, use it alone. These sources can describe the same work.
+**Measurements.** For each distinct run of the child, count its `agent.toolCall.invoked` rows. Sum its readable `usage.tokenCount.recorded` rows using each row's `tokenCount` or, when absent, its reported input and output tokens. A row with none of those measurements contributes no evidence. For each counter, use the larger of the observed count and the latest valid `agent.subagent.progress` total when both exist. With one source, use it alone. These sources can describe the same work. Sum the resulting measurements across the helper's own runs on the same handle.
+
+The tree and child view show the latest run's elapsed time. Both clocks start at `runStartedAt` when present and otherwise at `startedAt`. The original dispatch time remains visible in the child header.
 
 A progress report must match the helper's session, provider, identity, current child run and carrying parent at the report. A parent correction changes the accepted carrier from that point. The next invocation starts with its own counters. These display totals never create usage, prices or charges. The budget accountant supplies the member's own spend by agent ID or helper handle. Descendant charges alone leave `spendUsdMicros` null, even when the member has a subtree total in `session.budget.read`.
 

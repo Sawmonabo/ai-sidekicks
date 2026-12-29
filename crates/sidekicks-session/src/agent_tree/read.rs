@@ -261,8 +261,8 @@ pub fn resolve_child(
 /// Each helper inherits missing model and effort from its nearest parent through the carrying
 /// invocation. A report of no effort overrides the requested effort. A helper's name is its node's
 /// role, its nickname kept apart, and its ask its node's; each head's spend is
-/// its member's own in `session_spend`, absent without its own price; its tool calls, end, activity,
-/// failure and result are its own run's, a node's newest own run's.
+/// its member's own in `session_spend`, absent without its own price. Counts cover the child's own
+/// runs. Elapsed time, activity, failure and result describe its newest run.
 /// Fails as a run's agent read does, with [`AgentTreeReadError::RunMissing`] when a run the tree
 /// names has no row, and as SQLite, a stored column or a stored body does.
 pub fn read_agent_tree(
@@ -290,7 +290,12 @@ pub fn read_agent_tree(
         read_session_lead(reader, session_id, read_bound)?.map(|lead| lead.agent_id)
     };
     let head_runs: Vec<RunId> = drafts.iter().map(|draft| draft.head_run).collect();
-    let token_counts = read_token_counts(reader, session_id, read_bound, &head_runs)?;
+    let own_runs: Vec<RunId> = drafts
+        .iter()
+        .flat_map(|draft| draft.own_runs.iter().copied())
+        .collect();
+    let own_ids = run_ids_json(&own_runs);
+    let token_counts = read_token_counts(reader, session_id, read_bound, &own_ids)?;
     let ended_runs: Vec<RunId> = drafts
         .iter()
         .filter(|draft| draft.subject.state().is_terminal())
@@ -300,6 +305,7 @@ pub fn read_agent_tree(
         reader,
         session_id,
         read_bound,
+        &own_ids,
         (&head_runs, &ended_runs, &invocations.admitted_runs),
     )?;
 
@@ -394,9 +400,19 @@ pub fn read_agent_tree(
             LinkSubject::Node { place, .. } => helpers.remove(&tree.nodes[place].child_handle),
         }
         .unwrap_or_default();
-        // Native snapshots and the observed rows describe the same work. The latest
-        // snapshot can lag the rows, so use the larger measurement, never their sum.
-        let progress = helper.progress;
+        // The native snapshot and the log cover the same work. Take the larger reading
+        // for each run before summing distinct runs of the same child.
+        let tool_count = draft.total(|run| {
+            head_log
+                .tool_count(run)
+                .max(helper.progress(run).map(|p| p.tool_count))
+        });
+        let tokens = draft.total(|run| {
+            token_counts
+                .get(&run)
+                .copied()
+                .max(helper.progress(run).map(|p| p.tokens))
+        });
         let head = ChildRunHead {
             stop_trigger,
             provider_name: run_agent.binding.provider_name,
@@ -407,15 +423,16 @@ pub fn read_agent_tree(
             task: helper.task,
             model_id: run_agent.binding.model_id,
             effort: run_agent.binding.effort,
-            tool_count: head_log
-                .tool_count(draft.head_run)
-                .max(progress.as_ref().map(|p| p.tool_count)),
-            tokens: token_counts
-                .get(&draft.head_run)
-                .copied()
-                .max(progress.map(|p| p.tokens)),
+            tool_count,
+            tokens,
             spend_usd_micros: spend,
             started_at: draft.started_at.clone(),
+            run_started_at: tree
+                .run(draft.head_run)?
+                .queued_at
+                .as_ref()
+                .filter(|start| **start != draft.started_at)
+                .cloned(),
             ended_at: end.map(|end| end.ended_at.clone()),
             activity: head_log.activity(draft.head_run),
             result: head_log.result(draft.head_run),
@@ -747,15 +764,29 @@ impl SessionTree {
 
 // A link before its head is read.
 struct LinkDraft {
-    // The run whose agent, binding and tokens the head reads: the run itself, or a node's newest
+    // The run whose agent and binding the head reads: the run itself, or a node's newest
     // own run.
     head_run: RunId,
-    // The runs whose newest usage model and newest reported effort the head reads.
+    // Distinct runs of this child across carriers, including its newest.
     own_runs: Vec<RunId>,
     started_at: WireInstant,
     // The run id's or the handle's text, which orders links that started together.
     order_key: String,
     subject: LinkSubject,
+}
+
+impl LinkDraft {
+    // No reading is different from an explicitly measured zero.
+    fn total(&self, reading: impl Fn(RunId) -> Option<SafeInt<0>>) -> Option<SafeInt<0>> {
+        let mut values = self
+            .own_runs
+            .iter()
+            .copied()
+            .filter_map(reading)
+            .map(SafeInt::get);
+        let first = values.next()?;
+        SafeInt::new(values.try_fold(first, u64::checked_add)?)
+    }
 }
 
 enum LinkSubject {
@@ -785,14 +816,14 @@ fn read_token_counts(
     reader: &Connection,
     session_id: &SessionId,
     read_bound: i64,
-    run_ids: &[RunId],
+    run_ids: &str,
 ) -> rusqlite::Result<HashMap<RunId, SafeInt<0>>> {
     reader
         .prepare_cached(&SELECT_TOKEN_COUNTS_SQL)?
         .query_map(
             named_params! {
                 "@session_id": session_id.text().as_str(),
-                "@run_ids": run_ids_json(run_ids),
+                "@run_ids": run_ids,
                 "@read_bound": read_bound,
             },
             |row| {

@@ -317,11 +317,11 @@ export interface ChildRunHead {
    */
   effort?: string;
   /**
-   * Its tool calls, when measured.
+   * Its measured tool calls across the child's own runs.
    */
   toolCount: number | null;
   /**
-   * Its tokens, when measured.
+   * Its measured tokens across the child's own runs.
    */
   tokens: number | null;
   /**
@@ -329,11 +329,15 @@ export interface ChildRunHead {
    */
   spendUsdMicros: UsdMicros | null;
   /**
-   * When it started.
+   * When it was first dispatched, even after a later message starts another run.
    */
   startedAt: WireInstant;
   /**
-   * When it ended, `null` while it is live; its duration runs from `startedAt` to here.
+   * Start of the latest run for the elapsed clock, when different from `startedAt`.
+   */
+  runStartedAt?: WireInstant;
+  /**
+   * When its latest run ended, `null` while it is live.
    */
   endedAt: WireInstant | null;
   /**

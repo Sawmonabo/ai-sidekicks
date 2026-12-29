@@ -35,12 +35,46 @@
   gap: var(--meridian-space-2);
 }
 
+.meridian-child-view__head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--meridian-space-1);
+}
+
+.meridian-child-view__ask {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meridian-child-view__started {
+  display: inline-block;
+}
+
+.meridian-child-view__ancestry {
+  gap: var(--meridian-space-1) var(--meridian-space-2);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-child-view__ancestor {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  min-inline-size: 0;
+}
+
+.meridian-child-view__ancestor + .meridian-child-view__ancestor::before {
+  content: "›" / "";
+  color: var(--meridian-text-faint);
+}
+
 .meridian-child-view .meridian-child-runs__bar button {
   padding: 0;
   border: 0;
   background: none;
   color: var(--meridian-text-muted);
   font: inherit;
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 

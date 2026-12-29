@@ -4,7 +4,6 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { childUsageWords } from "#renderer/lib/child-run-words.js";
@@ -14,15 +13,13 @@ import { isRunSettled } from "#renderer/lib/run-state.js";
 import { formatCount, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import type { PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
 import { childControls, childConversation } from "#renderer/registries/transcript/child.js";
-import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { ChildRunDisclosure } from "../child-run-expansion.js";
 import { linkMemberKeyOf, memberKeyOf, type ChildRunTreeRow } from "../child-run-tree.js";
 import { useChildTranscript } from "../hooks/useChildTranscript.js";
 import { openAgentsPane } from "../navigation.js";
-import { HelperMoveFailure } from "./ChildRunList.js";
-import { AgentMark } from "#renderer/components/AgentIdentity/AgentIdentity.js";
+import { ChildRunIdentity, ChildRunTuning, HelperMoveFailure } from "./ChildRunList.js";
 
 /** One child in the Sidekicks pane, with its own conversation, controls and ancestry. */
 export function ChildRunView(props: {
@@ -35,7 +32,7 @@ export function ChildRunView(props: {
   readonly stopFailure: string | undefined;
   readonly rows: readonly ChildRunTreeRow[];
   readonly hueTokenName: string | undefined;
-  readonly definition: React.ComponentProps<typeof AgentMark>["definition"];
+  readonly definition: React.ComponentProps<typeof ChildRunIdentity>["definition"];
   readonly onOpen: (link?: ChildRunLink) => void;
 }): React.JSX.Element {
   const { row, rows, onOpen, disclosure, context } = props;
@@ -45,7 +42,6 @@ export function ChildRunView(props: {
   const turn = props.runs.findIndex((link) => link.childRunId === childRunId);
   const previousRun = props.runs[turn - 1];
   const nextRun = props.runs[turn + 1];
-  const name = head.agentName;
   const ancestors = new Map<number, ChildRunLink>();
   let position = head.ancestry.length - 1;
   let parent = row.parentKey;
@@ -73,7 +69,6 @@ export function ChildRunView(props: {
   }
   const clock = useClock();
   const locale = useClockLocale();
-  const provider = useProviderName(head.providerName);
   const started = parseInstant(head.startedAt).epochMilliseconds;
   const page = disclosure.expansionFor(childRunId);
   const { readPage } = disclosure;
@@ -156,65 +151,58 @@ export function ChildRunView(props: {
         if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false);
       }}
     >
-      <header>
-        <div className="meridian-child-runs__line">
-          <AgentMark definition={props.definition} fallbackHue={props.hueTokenName} />
-          {name === null ? null : (
-            <HoverLabel
-              text={head.nickname ?? name}
-              textRole={
-                head.nickname === undefined || head.nickname === name
-                  ? "visible-text"
-                  : "description"
-              }
-            >
-              <span className="meridian-child-runs__name">{name}</span>
-            </HoverLabel>
-          )}
-        </div>
+      <header className="meridian-child-view__head">
+        <ChildRunIdentity
+          head={head}
+          definition={props.definition}
+          hueTokenName={props.hueTokenName}
+        />
         {ask === null ? null : (
           <HoverLabel text={ask} textRole="visible-text">
-            <div className="meridian-child-runs__task">{ask}</div>
+            <div className="meridian-child-view__ask">{ask}</div>
           </HoverLabel>
         )}
         {props.stopFailure === undefined ? null : (
           <span className="meridian-child-runs__failed">{props.stopFailure}</span>
         )}
         <HelperMoveFailure child={child} />
+        <ChildRunTuning head={head} />
         <div className="meridian-child-runs__foot">
-          {[
-            provider,
-            head.modelId,
-            head.effort === undefined ? undefined : effortWord(head.effort),
-            childUsageWords(head, locale),
-          ]
-            .filter((part) => part !== undefined)
-            .join(" · ")}
+          {childUsageWords(head, locale)}
           {started === undefined ? null : (
             <>
               {" · "}
               <HoverLabel text={formatZonedDateTime(head.startedAt, locale)} textRole="description">
-                <span>started {dateTimeFormatFor("clockMinute", locale).format(started)}</span>
+                <span className="meridian-child-view__started">
+                  started {dateTimeFormatFor("clockMinute", locale).format(started)}
+                </span>
               </HoverLabel>
             </>
           )}
         </div>
-        <nav aria-label="Ancestry" className="meridian-child-runs__bar">
+        <nav
+          aria-label="Ancestry"
+          className="meridian-child-runs__bar meridian-child-view__ancestry"
+        >
           {head.ancestry.map((member, index) => {
             const ancestor = ancestors.get(index);
             if (ancestor === undefined && (index > 0 || member.kind !== "agent")) return null;
             const key = ancestor?.childRunId ?? memberKeyOf(member);
             const label = ancestor === undefined ? "Lead" : ancestor.head.agentName;
-            return label === null ? (
-              <HoverLabel key={key} text="Open parent sidekick" textRole="name">
-                <button type="button" onClick={() => onOpen(ancestor)}>
-                  <Glyph name="agent" />
-                </button>
-              </HoverLabel>
-            ) : (
-              <button key={key} type="button" onClick={() => onOpen(ancestor)}>
-                {label}
-              </button>
+            return (
+              <span key={key} className="meridian-child-view__ancestor">
+                {label === null ? (
+                  <HoverLabel text="Open parent sidekick" textRole="name">
+                    <button type="button" onClick={() => onOpen(ancestor)}>
+                      <Glyph name="agent" />
+                    </button>
+                  </HoverLabel>
+                ) : (
+                  <button type="button" onClick={() => onOpen(ancestor)}>
+                    {label}
+                  </button>
+                )}
+              </span>
             );
           })}
         </nav>

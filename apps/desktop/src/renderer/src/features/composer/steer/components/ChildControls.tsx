@@ -10,6 +10,7 @@ import { useSessionEntity } from "#renderer/store/session/hooks/useOpenSessionSt
 import {
   childActivityWords,
   childClockEnd,
+  childClockStart,
   childFailureWords,
 } from "#renderer/lib/child-run-words.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
@@ -182,7 +183,7 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
         isChild
         childName={child.head.agentName ?? undefined}
         activity={status}
-        startedAt={child.head.startedAt}
+        startedAt={childClockStart(child)}
         stoppedAt={childClockEnd(child, body?.["stateChangedAt"])}
         liveChildren={props.liveChildren ?? 0}
         controls={controls.map((row) => ({

@@ -32,7 +32,7 @@
 .meridian-child-runs {
   display: flex;
   flex-direction: column;
-  gap: var(--meridian-space-2);
+  gap: var(--meridian-space-3);
   margin: 0;
   padding: 0;
   list-style: none;
@@ -82,31 +82,52 @@
   color: var(--meridian-text-muted);
 }
 
-/* The task takes the spare space. A long model can wrap without hiding the task. */
+/* Keep the status beside the first line. The task and the model can each
+ * move to a line of their own before anything inside them needs to wrap. */
 .meridian-child-runs__line {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--meridian-space-2);
+  min-inline-size: 0;
+}
+
+.meridian-child-runs__heading {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--meridian-space-1) var(--meridian-space-2);
+  min-inline-size: 0;
+}
+
+.meridian-child-runs__state {
+  display: flex;
+  align-items: center;
+  flex: none;
+  block-size: 1lh;
+}
+
+.meridian-child-runs__identity {
   display: flex;
   align-items: center;
   gap: var(--meridian-space-2);
-  min-width: 0;
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
 .meridian-child-runs__name {
-  min-width: 0;
+  font-weight: 500;
   overflow-wrap: anywhere;
 }
 
 .meridian-child-runs__task {
-  flex: 1 1 25%;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
 }
 
 .meridian-child-runs__tuning {
-  min-width: 0;
   overflow-wrap: anywhere;
-  color: var(--meridian-text-faint);
+  color: var(--meridian-text-muted);
   font-size: var(--meridian-text-xs);
 }
 

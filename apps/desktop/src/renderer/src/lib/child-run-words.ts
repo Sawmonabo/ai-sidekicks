@@ -49,6 +49,11 @@ export function childActivityWords(
   return words.live + " " + subject;
 }
 
+/** The clock restarts with the latest run while the header keeps the first dispatch. */
+export function childClockStart(child: ChildRunLink): string {
+  return child.head.runStartedAt ?? child.head.startedAt;
+}
+
 /** Use the same pause edge in the list and the child's working line, even after reopening. */
 export function childClockEnd(child: ChildRunLink, stateChangedAt: unknown): string | undefined {
   return (

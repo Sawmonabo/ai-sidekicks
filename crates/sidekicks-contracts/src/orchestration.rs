@@ -316,11 +316,11 @@ pub struct ChildRunHead {
     )]
     #[schemars(with = "FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>")]
     pub effort: Option<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>,
-    /// Its tool calls, when measured.
+    /// Its measured tool calls across the child's own runs.
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<SafeInt<0>>")]
     pub tool_count: Option<SafeInt<0>>,
-    /// Its tokens, when measured.
+    /// Its measured tokens across the child's own runs.
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<SafeInt<0>>")]
     pub tokens: Option<SafeInt<0>>,
@@ -328,10 +328,19 @@ pub struct ChildRunHead {
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<UsdMicros>")]
     pub spend_usd_micros: Option<UsdMicros>,
-    /// When it started.
+    /// When it was first dispatched, even after a later message starts another run.
     #[garde(dive)]
     pub started_at: WireInstant,
-    /// When it ended, `null` while it is live; its duration runs from `startedAt` to here.
+    /// Start of the latest run for the elapsed clock, when different from `startedAt`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WireInstant")]
+    #[garde(dive)]
+    pub run_started_at: Option<WireInstant>,
+    /// When its latest run ended, `null` while it is live.
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<WireInstant>")]
     #[garde(dive)]
