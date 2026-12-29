@@ -428,6 +428,12 @@ impl ClaudeSessionRestarts {
         lock(&self.table).is_stopped
     }
 
+    /// A close or a newer relaunch can supersede a restart before it claims a slot.
+    pub(crate) fn owns_restart(&self, id: SessionId, mark: &ClaudeSlotSettled) -> bool {
+        let table = lock(&self.table);
+        !table.is_stopped && table.owns_relaunch(id, mark)
+    }
+
     /// Waits until the session's process no longer comes back on its own: a restart held for its
     /// crash window's wait, a relaunch or a bring-up in flight each waited out. Answers once the
     /// process is live; fails `provider.unavailable` once none serves the session.
@@ -671,7 +677,7 @@ impl ClaudeSessionRestarts {
             .resume(
                 compose_claude_relaunch(&live),
                 true,
-                ClaudeResumedConversation::Kept,
+                ClaudeResumedConversation::Restart(Arc::clone(&relaunching.settled)),
             )
             .await
         else {
@@ -767,6 +773,13 @@ impl ClaudeSessionRestarts {
 }
 
 impl ClaudeRestartTable {
+    fn owns_relaunch(&self, id: SessionId, mark: &ClaudeSlotSettled) -> bool {
+        matches!(
+            self.restarting.get(&id),
+            Some(ClaudeRestartStage::Relaunching { settled, .. }) if Arc::ptr_eq(settled, mark)
+        )
+    }
+
     fn forget_session(&mut self, session_id: SessionId) -> Option<ClaudeEndedConversation> {
         self.restarting.remove(&session_id);
         self.crash_windows.remove(&session_id);
@@ -788,12 +801,7 @@ impl Drop for ClaudeRelaunchMark {
     fn drop(&mut self) {
         {
             let mut table = lock(&self.table);
-            let is_own = matches!(
-                table.restarting.get(&self.session_id),
-                Some(ClaudeRestartStage::Relaunching { settled, .. })
-                    if Arc::ptr_eq(settled, &self.settled)
-            );
-            if is_own {
+            if table.owns_relaunch(self.session_id, &self.settled) {
                 table.restarting.remove(&self.session_id);
             }
         }

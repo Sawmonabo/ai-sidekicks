@@ -50,7 +50,7 @@ use crate::session::errors::{
 };
 use crate::session::restart::ClaudeRelaunchMark;
 use crate::session::slots::ClaudeResumeSlot;
-use crate::session::state::{ClaudeUsageEstablishment, LiveClaudeSession};
+use crate::session::state::{ClaudeSlotSettled, ClaudeUsageEstablishment, LiveClaudeSession};
 use crate::session::ultracode::requested_claude_ultracode;
 use crate::settings_rows::session_rows;
 use crate::spawn::arguments::ClaudeConversationStart;
@@ -142,6 +142,8 @@ pub(crate) struct ClaudeHeldLead {
 pub(crate) enum ClaudeResumedConversation {
     /// The conversation as kept.
     Kept,
+    /// An automatic crash restart can open only under its original relaunch mark.
+    Restart(ClaudeSlotSettled),
     /// An independent opening reserved until its run binding is recorded.
     Agent(Arc<ClaudeRelaunchMark>),
     /// A copy just made of another conversation, which Claude Code is told is one, so it neither
@@ -156,10 +158,12 @@ impl ClaudeResumedConversation {
     // The spawn's start of the conversation `resume_handle`.
     fn start(&self, resume_handle: &str) -> ClaudeConversationStart {
         match self {
-            Self::Kept | Self::Agent(_) | Self::Copy(_) => ClaudeConversationStart::Resume {
-                resume_handle: resume_handle.to_owned(),
-                is_copy: matches!(self, Self::Copy(_)),
-            },
+            Self::Kept | Self::Restart(_) | Self::Agent(_) | Self::Copy(_) => {
+                ClaudeConversationStart::Resume {
+                    resume_handle: resume_handle.to_owned(),
+                    is_copy: matches!(self, Self::Copy(_)),
+                }
+            }
             Self::New(_) => ClaudeConversationStart::New {
                 provider_session_id: resume_handle.to_owned(),
                 use_provider_model: false,
@@ -170,9 +174,11 @@ impl ClaudeResumedConversation {
     // How the usage of the conversation `resume_handle` is counted from: fresh for a new one.
     fn usage_establishment(&self, resume_handle: &str) -> ClaudeUsageEstablishment {
         match self {
-            Self::Kept | Self::Agent(_) | Self::Copy(_) => ClaudeUsageEstablishment::Resume {
-                prior_emitted_thread_id: resume_handle.to_owned(),
-            },
+            Self::Kept | Self::Restart(_) | Self::Agent(_) | Self::Copy(_) => {
+                ClaudeUsageEstablishment::Resume {
+                    prior_emitted_thread_id: resume_handle.to_owned(),
+                }
+            }
             Self::New(_) => ClaudeUsageEstablishment::Fresh,
         }
     }
@@ -303,7 +309,16 @@ impl ClaudeSessionEstablishment {
             return Err(unreadable(std::io::ErrorKind::InvalidData.into()));
         }
         let claim = loop {
-            match self.slots.claim_resume(session_id).await? {
+            let slot = self.slots.claim_resume(session_id).await?;
+            // A close that won before this claim removed the mark. A later close
+            // sees the claim and waits. A replacement belongs to its own opener.
+            if let ClaudeResumedConversation::Restart(mark) = &conversation
+                && (!matches!(slot, ClaudeResumeSlot::Claimed(_))
+                    || !self.task_services.restarts.owns_restart(session_id, mark))
+            {
+                return Err(ClaudeEstablishmentError::Closed);
+            }
+            match slot {
                 ClaudeResumeSlot::Claimed(claim) => break claim,
                 // A process on another conversation is no resume of the one asked for.
                 ClaudeResumeSlot::CameUp(live)
@@ -436,9 +451,9 @@ impl ClaudeSessionEstablishment {
                 let mut start = ClaudeSessionStart {
                     resumed_binding_id: Some(binding_id.clone()),
                     restart_fence: match &conversation {
-                        ClaudeResumedConversation::Kept | ClaudeResumedConversation::Agent(_) => {
-                            None
-                        }
+                        ClaudeResumedConversation::Kept
+                        | ClaudeResumedConversation::Restart(_)
+                        | ClaudeResumedConversation::Agent(_) => None,
                         ClaudeResumedConversation::Copy(fence)
                         | ClaudeResumedConversation::New(fence) => Some(fence.clone()),
                     },
@@ -456,7 +471,9 @@ impl ClaudeSessionEstablishment {
                 };
                 if matches!(
                     &conversation,
-                    ClaudeResumedConversation::Kept | ClaudeResumedConversation::Agent(_)
+                    ClaudeResumedConversation::Kept
+                        | ClaudeResumedConversation::Restart(_)
+                        | ClaudeResumedConversation::Agent(_)
                 ) && let Some(home) = start.legs.config_folder()
                 {
                     self.sources.recover_fork(
