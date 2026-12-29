@@ -119,9 +119,7 @@ impl ClaudeRunRoutes {
 
     /// Drops every child route on a session whose process is gone; its helpers went with it.
     pub(crate) fn retire_child_routes(&self, session_id: SessionId) {
-        self.lock()
-            .children
-            .retain(|_, route| route.session_id != session_id);
+        self.lock().remove_children(session_id);
         self.child_bound.notify_waiters();
     }
 
@@ -146,6 +144,37 @@ impl ClaudeRunRoutes {
 }
 
 impl RouteTables {
+    fn remove_children(&mut self, session_id: SessionId) {
+        self.children
+            .retain(|_, route| route.session_id != session_id);
+    }
+
+    // Once a parent finishes it no longer owns a route. Its surviving helpers
+    // still belong to the process and become roots for the engine to settle.
+    pub(super) fn take_child_roots(&mut self, session_id: SessionId) -> Vec<RunId> {
+        let mut roots = Vec::new();
+        for (run, route) in &self.children {
+            if route.session_id != session_id || route.is_refused {
+                continue;
+            }
+            let parent = &route.parent_run_id;
+            if self
+                .bindings
+                .get(parent)
+                .is_some_and(|(id, _)| *id == session_id)
+                || self
+                    .children
+                    .get(parent)
+                    .is_some_and(|owner| owner.session_id == session_id && !owner.is_refused)
+            {
+                continue;
+            }
+            roots.push(*run);
+        }
+        self.remove_children(session_id);
+        roots
+    }
+
     fn unique_child(
         &self,
         run_id: RunId,

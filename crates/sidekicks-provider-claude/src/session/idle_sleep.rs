@@ -686,7 +686,7 @@ impl ClaudeDriver {
             .task_services
             .idle_sleep
             .forget_session(session_id);
-        parts.restarts.forget_session(session_id);
+        drop(parts.restarts.forget_session(session_id));
         parts
             .establishment
             .inspector_reads

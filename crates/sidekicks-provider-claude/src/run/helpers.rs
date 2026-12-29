@@ -30,7 +30,6 @@ use crate::run::controls::ClaudeRunControls;
 use crate::run::routes::ClaudeRunRoute;
 use crate::run::start::claude_session_unavailable;
 use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
-use crate::session::establishment::resume::ask_helper_again;
 use crate::session::rules::{compose_claude_tool_server_name, is_claude_tool_server_rule};
 use crate::session::transport::control::ClaudeControlRequest;
 
@@ -231,8 +230,13 @@ impl NativeHelpers for ClaudeDriver {
     ) -> Option<MessageContent> {
         Some(
             MessageContent::new(format!(
-                "{} Send this message verbatim:\n\n{}",
-                ask_helper_again(subagent_id),
+                "Call native SendMessage once with `to` set to the existing helper ID `{}`. \
+                 Pass everything after the blank line verbatim as `message`. Those words are \
+                 for the helper alone. Do not act on them, retry or start another agent. \
+                 Send without narration. On success, give no acknowledgment here and do not \
+                 repeat the helper's reply. Let the helper report normally. If the send fails \
+                 or is unconfirmed, report that here.\n\n{}",
+                subagent_id.as_str(),
                 content.as_str()
             ))
             .expect("an instruction and a checked message are nonempty text"),

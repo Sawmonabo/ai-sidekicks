@@ -269,6 +269,10 @@ impl RouteTables {
         });
     }
 
+    fn retire_turn(&mut self, session_id: SessionId) {
+        self.change_turn(session_id, |state| (state.holder.take().is_some(), ()));
+    }
+
     // Releases the session's turn where `run_id` holds it, to the command it holds the turn over.
     fn release_run(&mut self, session_id: SessionId, run_id: RunId) {
         self.change_turn(session_id, |state| match state.holder {
@@ -655,19 +659,6 @@ impl ClaudeRunRoutes {
         tables.note_holder(session_id);
     }
 
-    /// Every lead run bound to the session, with its binding, whether or not it holds the turn.
-    pub(crate) fn bound_runs_on(&self, session_id: SessionId) -> Vec<ClaudeBoundRun> {
-        self.lock()
-            .bindings
-            .iter()
-            .filter(|(_, (bound, _))| *bound == session_id)
-            .map(|(run_id, (_, binding_id))| ClaudeBoundRun {
-                run_id: *run_id,
-                binding_id: binding_id.clone(),
-            })
-            .collect()
-    }
-
     /// Where `run_id` is routed, or `None` for a run the routes do not hold.
     pub(crate) fn route_of(&self, run_id: RunId) -> Option<ClaudeRunRoute> {
         let tables = self.lock();
@@ -758,21 +749,29 @@ impl ClaudeRunRoutes {
     /// Drops the session's turn hold, a command's, one a run holds the turn over, a carried run's
     /// and one for Claude Code's own opening run included; bindings stay.
     pub(crate) fn retire_run_routes(&self, session_id: SessionId) {
-        self.lock()
-            .change_turn(session_id, |state| match state.holder {
-                Some(_) => {
-                    state.holder = None;
-                    (true, ())
-                }
-                None => (false, ()),
-            });
+        self.lock().retire_turn(session_id);
     }
 
-    /// Forgets every run binding on a closed session, whose runs can deliver nothing more, and its
-    /// turn where nothing holds it; a turn still held is left to its release.
-    pub(crate) fn forget_session_bindings(&self, session_id: SessionId) {
+    /// Detach an ended process's uncovered helper roots and leads under its slot.
+    /// The engine settles every native descendant, including through ended runs.
+    pub(crate) fn take_process_runs(&self, session_id: SessionId) -> (Vec<RunId>, Vec<RunId>) {
         let mut tables = self.lock();
-        tables.bindings.retain(|_, (bound, _)| *bound != session_id);
+        // A waiting opener needs its binding to release a hold acquired after this point.
+        tables.retire_turn(session_id);
+        let helpers = tables.take_child_roots(session_id);
+        let leads = tables
+            .bindings
+            .extract_if(|_, (bound, _)| *bound == session_id)
+            .map(|(run, _)| run)
+            .collect();
+        drop(tables);
+        self.child_bound.notify_waiters();
+        (helpers, leads)
+    }
+
+    /// Drop the turn watch on a closed session once its holder is gone.
+    pub(crate) fn forget_session_turn(&self, session_id: SessionId) {
+        let mut tables = self.lock();
         if let Entry::Occupied(turn) = tables.turns.entry(session_id)
             && turn.get().borrow().holder.is_none()
         {

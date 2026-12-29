@@ -22,7 +22,15 @@ use crate::session::transport::channel::ClaudeProcessChannel;
 
 /// What runs when a rewind's predecessor, restored after a failed fork, exited while the fork
 /// held its slot: the path any unrequested exit takes.
-pub(crate) type ClaudePredecessorExited = Arc<dyn Fn(Arc<LiveClaudeSession>) + Send + Sync>;
+pub(crate) type ClaudePredecessorExited = Arc<dyn Fn(ClaudeExitedSlot) + Send + Sync>;
+
+/// The exited process retains its slot until its routes have been detached.
+pub(crate) struct ClaudeExitedSlot {
+    /// The process whose channel held the slot at exit.
+    pub(crate) session: Arc<LiveClaudeSession>,
+    /// Keeps a replacement from publishing routes during the handoff.
+    pub(crate) hold: ClaudeSlotRestHold,
+}
 
 #[derive(Default)]
 struct SlotTable {
@@ -362,25 +370,27 @@ impl ClaudeSessionSlots {
         session_id: SessionId,
     ) -> Result<ClaudeRestSlot, ClaudeSessionError> {
         let settled = self
-            .wait_for_settled_slot(session_id, |table| {
-                let settled: ClaudeSlotSettled = Arc::new(SetOnce::new());
-                table.by_session.insert(
-                    session_id,
-                    ClaudeSessionSlot::Resting {
-                        settled: Arc::clone(&settled),
-                    },
-                );
-                ClaudeSlotRestHold {
-                    table: Arc::clone(&self.table),
-                    session_id,
-                    settled,
-                }
-            })
+            .wait_for_settled_slot(session_id, |table| self.reserve_rest(table, session_id))
             .await?;
         Ok(match settled {
             SettledSlot::Taken(hold) => ClaudeRestSlot::Reserved(hold),
             SettledSlot::Live(live) => ClaudeRestSlot::Live(live),
         })
+    }
+
+    fn reserve_rest(&self, table: &mut SlotTable, session_id: SessionId) -> ClaudeSlotRestHold {
+        let settled: ClaudeSlotSettled = Arc::new(SetOnce::new());
+        table.by_session.insert(
+            session_id,
+            ClaudeSessionSlot::Resting {
+                settled: Arc::clone(&settled),
+            },
+        );
+        ClaudeSlotRestHold {
+            table: Arc::clone(&self.table),
+            session_id,
+            settled,
+        }
     }
 
     // Waits out each transition holding the session's slot, one that settles into another
@@ -462,20 +472,20 @@ impl ClaudeSessionSlots {
         }
     }
 
-    /// Empties the slot of a process that exited with nothing in the daemon asking it to, and
-    /// answers the session it held; a rewind's predecessor exiting while the fork comes up is
-    /// recorded, for the fork's failure to act on. `None` when the slot no longer holds `channel`.
+    /// Takes an unrequested exit under a hold. A predecessor's exit waits for the
+    /// fork to fail. A channel that no longer owns the slot gets no hold.
     pub(crate) fn release_exited(
         &self,
         session_id: SessionId,
         channel: &Arc<dyn ClaudeProcessChannel>,
-    ) -> Option<Arc<LiveClaudeSession>> {
+    ) -> Option<ClaudeExitedSlot> {
         let mut table = lock(&self.table);
         match table.by_session.get(&session_id) {
             Some(ClaudeSessionSlot::Live { session }) if Arc::ptr_eq(&session.channel, channel) => {
-                let session = Arc::clone(session);
-                table.by_session.remove(&session_id);
-                Some(session)
+                Some(ClaudeExitedSlot {
+                    session: Arc::clone(session),
+                    hold: self.reserve_rest(&mut table, session_id),
+                })
             }
             Some(ClaudeSessionSlot::Establishing {
                 predecessor: Some(session),
@@ -601,7 +611,12 @@ impl Drop for ClaudeSlotClaim {
                     None
                 };
                 match restored {
-                    Some(ClaudeSessionSlot::Live { session }) if has_exited => Some(session),
+                    Some(ClaudeSessionSlot::Live { session }) if has_exited => {
+                        Some(ClaudeExitedSlot {
+                            session,
+                            hold: self.slots.reserve_rest(&mut table, self.session_id),
+                        })
+                    }
                     Some(slot) => {
                         table.by_session.insert(self.session_id, slot);
                         None

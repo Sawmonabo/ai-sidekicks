@@ -788,11 +788,9 @@ impl ClaudeSessionTask {
             ClaudeSessionInboxes::remove_process_socket(session_id, socket).await;
         }
         // Set before the slot is read, so a fork that fails after this finds the exit.
-        let exit = self
-            .live
+        self.live
             .process_exit
-            .get_or_init(|| claude_process_exit_of(end))
-            .clone();
+            .get_or_init(|| claude_process_exit_of(end));
         // A failed wait can leave the process alive. A confirmed exit counts even after a fork.
         if end.is_ok()
             && let Some(denials) = services.sources.ports.reviewer_denials.port()
@@ -834,8 +832,8 @@ impl ClaudeSessionTask {
         services.controls.forget_process(session_id).await;
         lock(&services.prompts).forget_session(session_id);
         lock(&services.pauses).forget_session(&session_id);
-        if let Some(live) = slots.release_exited(session_id, &self.live.channel) {
-            services.restarts.process_exited(live, exit).await;
+        if let Some(exited) = slots.release_exited(session_id, &self.live.channel) {
+            services.restarts.process_exited(exited).await;
         }
         if !services.restarts.is_stopped() {
             services

@@ -415,11 +415,8 @@ impl ClaudeDriver {
             // Read once the session's task has ended, so a turn Claude Code started by itself
             // while the close drained it is ended too.
             let routes = &parts.establishment.routes;
-            let runs = routes.bound_runs_on(session_id);
-            // Routes once the channel is closed, so a frame read before it still reaches its run,
-            // and no later interrupt aims at a run of the dead process.
-            routes.retire_run_routes(session_id);
-            routes.forget_session_bindings(session_id);
+            let (helpers, leads) = routes.take_process_runs(session_id);
+            routes.forget_session_turn(session_id);
             lock(&parts.establishment.prompts).forget_session(session_id);
             if parts.establishment.sources.agent.is_none() {
                 self.pending_compactions
@@ -427,8 +424,8 @@ impl ClaudeDriver {
             }
             // The daemon's stop settles its runs itself, so a run that should resume still can.
             if cause != SessionCloseCause::DaemonStop {
-                for run in &runs {
-                    if let Err(error) = parts.run_start.engine.end_turn_on_close(run.run_id).await {
+                for run_id in helpers.into_iter().chain(leads) {
+                    if let Err(error) = parts.run_start.engine.end_turn_on_close(run_id).await {
                         record_unheard_claude_failure(
                             DriverDiagnosticKind::ProcessReportFailed,
                             session_id,
@@ -805,8 +802,12 @@ impl ClaudeSessionClose {
     // is the close's, a `result` read from then on ends its turn as the daemon's intended close,
     // unless the daemon stops.
     fn take_slot(&mut self, parts: &ClaudeSessionParts) -> Option<ClaudeSlotSettled> {
-        match parts.slots().begin_close(self.session_id) {
-            ClaudeCloseStart::Empty => None,
+        let (slot, ended) = parts.restarts.take_close_slot(self.session_id);
+        match slot {
+            ClaudeCloseStart::Empty => {
+                self.conversation = ended.or_else(|| self.conversation.take());
+                None
+            }
             ClaudeCloseStart::Wait(settled) => Some(settled),
             // The daemon's stop ends the work's process with every other, inside its own bound.
             ClaudeCloseStart::Resting(settled) => {
@@ -846,9 +847,7 @@ async fn begin_session_close(
     params: CloseSessionParams,
 ) -> ClaudeSessionClose {
     let session_id = params.session_id;
-    // Read before the restarts forget it: the conversation of a process that ended here.
-    let conversation = parts.restarts.ended_conversation(session_id);
-    parts.restarts.forget_session(session_id);
+    let conversation = parts.restarts.forget_session(session_id);
     let task_services = &parts.establishment.task_services;
     task_services.idle_sleep.forget_session(session_id);
     parts

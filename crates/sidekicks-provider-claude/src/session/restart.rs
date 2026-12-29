@@ -47,7 +47,9 @@ use crate::run::routes::ClaudeRunRoutes;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::establishment::ClaudeSessionEstablishment;
 use crate::session::establishment::resume::ClaudeResumedConversation;
-use crate::session::slots::{ClaudeSessionSlots, ClaudeSlotClose, ClaudeSlotReading};
+use crate::session::slots::{
+    ClaudeCloseStart, ClaudeExitedSlot, ClaudeSessionSlots, ClaudeSlotClose, ClaudeSlotReading,
+};
 use crate::session::state::{ClaudeLiveSettings, ClaudeSlotSettled, LiveClaudeSession};
 use crate::session::waiting_changes::ClaudeWaitingChanges;
 
@@ -157,12 +159,7 @@ impl ClaudeSessionRestarts {
                 let Some(restarts) = restarts.upgrade() else {
                     return;
                 };
-                let exit = predecessor
-                    .process_exit
-                    .get()
-                    .expect("a predecessor's exit is set before its slot records it")
-                    .clone();
-                tokio::spawn(async move { restarts.process_exited(predecessor, exit).await });
+                tokio::spawn(async move { restarts.process_exited(predecessor).await });
             }));
             Self {
                 slots,
@@ -187,20 +184,22 @@ impl ClaudeSessionRestarts {
         &self.waiting_changes
     }
 
-    /// Takes `live`'s process, which ended on its own while its slot held it, the slot already
-    /// released so no run starts on it. Each run it held ends on `exit`, and the session
-    /// restarts after its window's wait or stops restarting. `exit` is `None`
-    /// for an end no wait read.
-    pub(crate) async fn process_exited(
-        self: &Arc<Self>,
-        live: Arc<LiveClaudeSession>,
-        exit: Option<ProcessExit>,
-    ) {
+    /// Detach the ended process's runs before another process can take its slot.
+    /// Their settlement precedes the driver's own restart.
+    pub(crate) async fn process_exited(self: &Arc<Self>, exited: ClaudeExitedSlot) {
+        let ClaudeExitedSlot {
+            session: live,
+            hold,
+        } = exited;
+        let exit = live
+            .process_exit
+            .get()
+            .expect("the exit precedes slot release");
         let session_id = live.session_id;
-        let runs = self.routes.bound_runs_on(session_id);
+        let (mut helpers, leads) = self.routes.take_process_runs(session_id);
         // Decided before anything awaits, so a read of the session's state from here on, the
         // queue's on hearing the process gone among them, sees whether it comes back.
-        let outcome = {
+        let (outcome, stopped) = {
             let mut table = lock(&self.table);
             // The restart resumes on the build installed now, so a move that waited is done; every
             // waiting account move fails, its session no longer running.
@@ -209,7 +208,7 @@ impl ClaudeSessionRestarts {
             table
                 .ended_conversations
                 .insert(session_id, ended_conversation_of(&live));
-            if table.is_stopped || live.spawn_bound_legs.agent.is_some() {
+            let outcome = if table.is_stopped || live.spawn_bound_legs.agent.is_some() {
                 None
             } else {
                 let outcome = table
@@ -217,7 +216,7 @@ impl ClaudeSessionRestarts {
                     .entry(session_id)
                     .or_insert_with(CrashWindow::provider)
                     .record_crash(SystemTime::now());
-                if !runs.is_empty() {
+                if !leads.is_empty() {
                     table.turn_ended_by_crash.insert(session_id);
                 }
                 if matches!(outcome, CrashOutcome::CrashLoop) {
@@ -235,20 +234,26 @@ impl ClaudeSessionRestarts {
                     );
                 }
                 Some(outcome)
-            }
+            };
+            (outcome, table.is_stopped)
         };
-        self.routes.retire_run_routes(session_id);
-        self.routes.retire_child_routes(session_id);
-        for run in &runs {
-            // Forgotten first with the helpers beneath it, so nothing is delivered to it after.
-            self.routes.forget_run(run.run_id);
+        drop(hold);
+        if stopped {
+            self.report_gone(session_id);
+            return;
+        }
+        // A failed wait does not establish that a detached helper's process died.
+        if exit.is_none() {
+            helpers.clear();
+        }
+        for run_id in helpers.into_iter().chain(leads) {
             let process_exit = ProviderProcessExit {
                 provider: DESCRIPTOR.provider_id(),
                 exit: exit.clone(),
             };
             if let Err(error) = self
                 .engine
-                .end_turn_on_process_exit(run.run_id, process_exit)
+                .end_turn_on_process_exit(run_id, process_exit)
                 .await
             {
                 record_unheard_claude_failure(
@@ -307,16 +312,26 @@ impl ClaudeSessionRestarts {
         }
     }
 
-    /// Forgets a closed session's crash window and anything it had waiting.
-    pub(crate) fn forget_session(&self, session_id: SessionId) {
+    /// Cancel pending restarts and return the last conversation for cleanup at rest.
+    pub(crate) fn forget_session(&self, session_id: SessionId) -> Option<ClaudeEndedConversation> {
+        lock(&self.table).forget_session(session_id)
+    }
+
+    /// An exit can publish a restart while close waits for the slot. Consume it
+    /// with the final slot decision before the restart can claim the session.
+    pub(crate) fn take_close_slot(
+        &self,
+        session_id: SessionId,
+    ) -> (ClaudeCloseStart, Option<ClaudeEndedConversation>) {
         let mut table = lock(&self.table);
-        table.restarting.remove(&session_id);
-        table.crash_windows.remove(&session_id);
-        table.pending_build_moves.remove(&session_id);
-        drop_waiting_account_move(&mut table, session_id);
-        table.ended_conversations.remove(&session_id);
-        table.crash_looped.remove(&session_id);
-        table.turn_ended_by_crash.remove(&session_id);
+        let slot = self.slots.begin_close(session_id);
+        let ended = match &slot {
+            ClaudeCloseStart::Empty | ClaudeCloseStart::Closing(_) => {
+                table.forget_session(session_id)
+            }
+            ClaudeCloseStart::Wait(_) | ClaudeCloseStart::Resting(_) => None,
+        };
+        (slot, ended)
     }
 
     /// Whether the session's crash loop stopped its restarts and no restart has brought it back.
@@ -748,6 +763,18 @@ impl ClaudeSessionRestarts {
             )
             .await,
         );
+    }
+}
+
+impl ClaudeRestartTable {
+    fn forget_session(&mut self, session_id: SessionId) -> Option<ClaudeEndedConversation> {
+        self.restarting.remove(&session_id);
+        self.crash_windows.remove(&session_id);
+        self.pending_build_moves.remove(&session_id);
+        drop_waiting_account_move(self, session_id);
+        self.crash_looped.remove(&session_id);
+        self.turn_ended_by_crash.remove(&session_id);
+        self.ended_conversations.remove(&session_id)
     }
 }
 
