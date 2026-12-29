@@ -6,7 +6,7 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 
 The daemon enforces both the row limit and the serialized byte budget. Every paged reply travels in a single JSON-RPC frame under `MAX_MESSAGE_BYTES`. A reply over that limit receives `-32603` under the request ID while the connection stays open. An oversized subscription value ends that subscription with a `refused` `$/subscription/end` ([Spec-006 §Wire Format](../../specs/006-local-ipc-and-daemon-control.md#wire-format)).
 
-`PAGE_MAX_BYTES` in `crates/sidekicks-contracts/src/jsonrpc/page.rs` leaves room for the envelope, request ID and continuation cursor. Measure the encoded JSON, including escaping. The budget covers `entries` and `runs` together for `transcript.read`, `entries` and `earlierRunIds` together for `transcript.childRun.expand`, and `reasoningEntries` for `transcript.reasoning.read`. The daemon reserves room for the facts or earlier run IDs of the candidate rows before cutting the page, then returns only the metadata represented by the retained rows.
+`PAGE_MAX_BYTES` in `crates/sidekicks-contracts/src/jsonrpc/page.rs` leaves room for the envelope, request ID and continuation cursor. Measure the encoded JSON, including escaping. The budget covers `entries` and `runs` together for `transcript.read`, `entries`, `earlierRunIds` and `queueOutcomes` together for `transcript.childRun.expand`, and `reasoningEntries` for `transcript.reasoning.read`. The daemon reserves room for the facts, earlier run IDs or queue outcomes of the candidate rows before cutting the page, then returns only the metadata represented by the retained rows.
 
 The daemon checks the caller's `TranscriptReadRequest.limit` when supplied. `TRANSCRIPT_READ_LIMIT_MAX` is both the default and the ceiling. Child expansion uses that ceiling and has no limit parameter. If the first row alone exceeds the byte budget, the producer includes it so the response boundary can report the oversized member and measured bytes. The cursor rules below cover empty pages after skipping events that produce no rows.
 
@@ -268,6 +268,9 @@ type TranscriptReadRow = TranscriptEventRow & { content: TranscriptRowContent };
 // A provider helper keeps its own run ID on its messages, tool calls and usage. A helper
 // lifecycle or agent.subagent.progress event belongs to the carrying run. Its payload.childRunId links
 // the measurements to the helper without assigning the carrier's epoch or position to it.
+// Show the person's device message once in the selected child's conversation, never as a
+// user message in the lead's chat. Keep the owning model's SendMessage request and the
+// provider's actual report separate, each with its original author and run.
 // See SubagentProgressPayload and HelperLaunch in orchestration-payloads.md.
 //
 // The run stamp a session.event.subscribe change carries for an event of a run (Plan-010 T2.4): the
@@ -410,8 +413,15 @@ interface TranscriptChildRunExpandRequest {
 // Return rows oldest first, preserving their original run IDs, epochs and positions. Include
 // each run's own rows, events directed at it and the creation rows of its immediate children.
 // A nested creation keeps its child's runId and identifies its owner through the summary's
-// parentRunId. General rows have no run ID. Every other run ID must be the requested run
-// or one of the earlier runs represented on this page.
+// parentRunId. General rows have no run ID. A queue admission keeps the run that took
+// the message. Every other run ID must be the requested run or one of its earlier runs.
+//
+// Include agent.queueItem.admitted, .canceled and .superseded events for this child's
+// user.message.sent rows by session and queueItemId, even if the message was on an earlier
+// page. An admission carries no body and grants no access to the accepting run's other rows.
+// When the outcome of a message on this page falls after nextCursor, return it separately
+// in queueOutcomes through joinedThrough. Apply it to that message without advancing the
+// cursor. A later page can include the same event in its ordinary sequence.
 //
 // Follow nextCursor with the same requested runId. A continuing page must advance, even
 // when the daemon reaches its cap on stretches of skipped events. joinedThrough marks the
@@ -424,9 +434,14 @@ type TranscriptChildRunExpandResponse = {
   // a row on this page. Excludes runId. The list is empty if no earlier run appears on the
   // page, and cannot exceed TRANSCRIPT_READ_LIMIT_MAX or the row count.
   earlierRunIds: RunId[];
-  entries: TranscriptReadRow[]; // shares PAGE_MAX_BYTES with earlierRunIds
+  entries: TranscriptReadRow[]; // shares TRANSCRIPT_READ_LIMIT_MAX with queueOutcomes
 } & (
-  | { hasMore: true; nextCursor: EventCursor; joinedThrough: EventCursor }
+  | {
+      hasMore: true;
+      nextCursor: EventCursor;
+      joinedThrough: EventCursor;
+      queueOutcomes?: TranscriptReadRow[]; // nonempty, oldest first, at most one per send
+    }
   | { hasMore: false; nextCursor?: EventCursor; joinedThrough?: EventCursor }
 );
 

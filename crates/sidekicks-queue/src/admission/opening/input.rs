@@ -22,6 +22,7 @@ impl DriverOpening {
     pub(in crate::admission) fn for_brief() -> Self {
         Self {
             quota: false,
+            followup: None,
             grant: None,
             id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id"),
             origin: OutboundTextOrigin::HumanText,
@@ -59,6 +60,7 @@ impl DriverOpening {
         Some(Self {
             id: opening.id,
             quota: false,
+            followup: None,
             grant: None,
             origin: OutboundTextOrigin::HumanText,
             item,
@@ -74,6 +76,7 @@ impl DriverOpening {
         Self {
             id,
             quota: message.quota.is_some(),
+            followup: message.followup.clone(),
             origin: message.provider_origin(),
             grant: message.bridge_grant().cloned().map(Box::new),
             item: OpeningItem::Ready(RunOpeningItem::Message {

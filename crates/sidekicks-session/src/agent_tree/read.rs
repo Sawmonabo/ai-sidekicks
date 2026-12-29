@@ -37,7 +37,7 @@ use crate::run::agent::{
 use crate::run::read::RunStateReader;
 
 use super::{
-    agent_queue_handle, can_steer_native, helper_owner_available, latest_child_runs,
+    HelperConversation, agent_queue_handle, can_steer_native, latest_child_runs,
     pending_bridge_opening_sql,
 };
 
@@ -377,11 +377,10 @@ pub fn read_agent_tree(
             LinkSubject::Node { state, .. } if !state.is_terminal() => true,
             LinkSubject::Node { state, .. } => {
                 can_steer_native(state, stop_trigger)
-                    && helper_owner_available(
-                        run_agent.agent_id,
-                        lead,
-                        standalone.get(&run_agent.agent_id),
-                    )
+                    && HelperConversation::resolve(run_agent.agent_id, lead, |agent| {
+                        Ok(standalone.get(&agent).copied())
+                    })?
+                    .is_some()
                     && bindings.carries(
                         run_agent.agent_id,
                         invocation.followup_provider.as_ref(),

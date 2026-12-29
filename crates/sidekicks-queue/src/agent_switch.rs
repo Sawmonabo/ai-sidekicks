@@ -26,6 +26,7 @@ use sidekicks_provider::port::run_host::RunHostError;
 use sidekicks_provider::run::posture::RunDelivery;
 use sidekicks_provider::run::posture::opening::OpeningPermit;
 use sidekicks_session::agents::projection::read_agent_row;
+use sidekicks_session::queue_store::HelperFollowup;
 use sidekicks_session::run::agent::SessionLead;
 use sidekicks_session::run::recovery::RecoveryRequest;
 use sidekicks_session::run::start_request::{AfterDelivery, DaemonStopRefusal};
@@ -195,6 +196,8 @@ pub(crate) struct OpeningInput {
     pub(crate) params: StartRunParams,
     /// A scoped send must still reach the recipient approved at enqueue.
     pub(crate) grant: Option<Box<BridgeGrant>>,
+    /// A native follow-up stays bound to its original conversation on retry.
+    pub(crate) followup: Option<Box<HelperFollowup>>,
     /// Authority kept until the native writer accepts this opening.
     pub(crate) permit: Option<OpeningPermit>,
     /// A seed needs a fresh destination check. Automatic continuation is one-shot.
@@ -205,6 +208,7 @@ pub(crate) struct OpeningInput {
 struct OpeningGateway {
     delivery: QueueDelivery,
     grant: Option<Box<BridgeGrant>>,
+    followup: Option<Box<HelperFollowup>>,
     retry_if_absent: bool,
     driver: Arc<dyn ProviderDriver>,
     sessions: Arc<ProviderSessions>,
@@ -253,6 +257,15 @@ impl OpeningGateway {
             )
             .into());
         }
+        if let Some(helper) = &self.followup
+            && self
+                .sessions
+                .followup_recipient(session_id, run_id, helper, self.driver.as_ref())
+                .await?
+                != agent_id
+        {
+            return Err(QueueError::Canceled);
+        }
         if let Some(grant) = &self.grant {
             let recipient = self.delivery.bridge_recipient(session_id, run_id).await;
             if recipient.check(grant, self.driver.as_ref())? != agent_id {
@@ -298,7 +311,7 @@ pub(crate) async fn opening_received(
         .find_taken_messages(FindTakenMessagesParams {
             session_id,
             run_id: Some(run_id),
-            helper: None,
+            target: None,
             message_ids: vec![id],
         })
         .await?;
@@ -395,6 +408,7 @@ pub(crate) async fn send_opening(
     let OpeningInput {
         params,
         grant,
+        followup,
         permit,
         retry_if_absent,
     } = input;
@@ -403,6 +417,7 @@ pub(crate) async fn send_opening(
         let gateway = OpeningGateway {
             delivery,
             grant,
+            followup,
             retry_if_absent,
             driver,
             sessions,
@@ -452,6 +467,7 @@ pub(crate) async fn send_opening(
     let gateway = Arc::new(OpeningGateway {
         delivery,
         grant,
+        followup,
         retry_if_absent,
         driver,
         sessions,

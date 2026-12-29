@@ -7,7 +7,8 @@ use std::sync::Arc;
 use sidekicks_contracts::agent::definition::{AgentId, AgentNativeAccess, AgentNativeRole};
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::MessageText;
+use sidekicks_contracts::run::queue::{MessageContent, MessageText};
+use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -29,6 +30,7 @@ use crate::run::controls::ClaudeRunControls;
 use crate::run::routes::ClaudeRunRoute;
 use crate::run::start::claude_session_unavailable;
 use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
+use crate::session::establishment::resume::ask_helper_again;
 use crate::session::rules::{compose_claude_tool_server_name, is_claude_tool_server_rule};
 use crate::session::transport::control::ClaudeControlRequest;
 
@@ -220,6 +222,21 @@ impl NativeHelpers for ClaudeDriver {
 
     fn can_steer_helper(&self, run_id: RunId, _origin: OutboundTextOrigin) -> bool {
         self.helper_accepts_input(run_id, false)
+    }
+
+    fn helper_followup(
+        &self,
+        subagent_id: &SubagentId,
+        content: &MessageContent,
+    ) -> Option<MessageContent> {
+        Some(
+            MessageContent::new(format!(
+                "{} Send this message verbatim:\n\n{}",
+                ask_helper_again(subagent_id),
+                content.as_str()
+            ))
+            .expect("an instruction and a checked message are nonempty text"),
+        )
     }
 }
 

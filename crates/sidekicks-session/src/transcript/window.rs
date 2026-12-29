@@ -56,7 +56,7 @@ use sidekicks_store::transcript::rejoin::RowReads;
 
 use crate::transcript::block_cut::BlockParse;
 use crate::transcript::child_run::stamp_child_run_summaries;
-use crate::transcript::projector::{TranscriptProjectionError, project_window};
+use crate::transcript::projector::{ProjectionScope, TranscriptProjectionError, project_window};
 use crate::transcript::run_facts::TranscriptRunFactsReader;
 
 /// The most stretches of events standing as no row one read passes over: a request projects at
@@ -482,6 +482,7 @@ where
             stretch,
             head,
             self.parse,
+            ProjectionScope::Session,
         )?;
         stamp_child_run_summaries(
             self.reader,

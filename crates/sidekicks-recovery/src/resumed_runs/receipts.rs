@@ -21,20 +21,40 @@ pub(crate) struct WaitingMessages {
     /// The session and run the provider should have received the inputs on.
     pub(crate) target: SessionRun,
     messages: Vec<QueueItemId>,
+    relays: Vec<QueueItemId>,
     builds: Vec<QueueItemId>,
     seeds: Vec<QueueItemId>,
 }
 
 impl WaitingMessages {
-    /// Direct helper writes already exclude held and unsent items. A terminal
-    /// helper can have an outstanding receipt even with no live run left.
-    pub(crate) fn direct(target: SessionRun, writes: &[QueueItemRecord]) -> Self {
+    fn new(target: SessionRun) -> Self {
         Self {
             target,
-            messages: writes.iter().map(|item| item.id).collect(),
+            messages: Vec::new(),
+            relays: Vec::new(),
             builds: Vec::new(),
             seeds: Vec::new(),
         }
+    }
+
+    // A relay needs the receiving run's exact binding. Ordinary lead input
+    // can span turns and must remain readable even if that binding is missing.
+    fn add_message(&mut self, item: &QueueItemRecord) {
+        if item.relay().is_some() {
+            self.relays.push(item.id);
+        } else {
+            self.messages.push(item.id);
+        }
+    }
+
+    /// Outstanding helper writes already exclude held and unsent items.
+    /// Their physical recipient can have ended before the receipt arrived.
+    pub(crate) fn dispatched(target: SessionRun, writes: &[QueueItemRecord]) -> Self {
+        let mut pending = Self::new(target);
+        for item in writes {
+            pending.add_message(item);
+        }
+        pending
     }
 
     /// A held continuation owns its own receipts. A seed can be in flight only at
@@ -45,22 +65,20 @@ impl WaitingMessages {
         waiting: &[QueueItemRecord],
     ) -> Option<Self> {
         let (session_id, run_id) = (live.run.session_id, live.run_id);
-        let mut messages = Vec::new();
-        let mut builds = Vec::new();
-        let mut seeds = Vec::new();
+        let mut pending = Self::new(SessionRun { session_id, run_id });
         for item in waiting {
             if held.contains(&item.id) {
                 continue;
             }
             match &item.body {
-                QueueItemBody::Message(_) => messages.push(item.id),
+                QueueItemBody::Message(_) => pending.add_message(item),
                 QueueItemBody::PlanMessage { plan_message, .. }
                     if item.target_run_id == Some(run_id) =>
                 {
                     match plan_message.kind {
-                        PlanMessageKind::Build => builds.push(item.id),
+                        PlanMessageKind::Build => pending.builds.push(item.id),
                         PlanMessageKind::Seed if live.run.state == RunState::Starting => {
-                            seeds.push(item.id);
+                            pending.seeds.push(item.id);
                         }
                         PlanMessageKind::Seed => {}
                     }
@@ -70,12 +88,11 @@ impl WaitingMessages {
                 | QueueItemBody::Compaction {} => {}
             }
         }
-        (!messages.is_empty() || !builds.is_empty() || !seeds.is_empty()).then_some(Self {
-            target: SessionRun { session_id, run_id },
-            messages,
-            builds,
-            seeds,
-        })
+        (!pending.messages.is_empty()
+            || !pending.relays.is_empty()
+            || !pending.builds.is_empty()
+            || !pending.seeds.is_empty())
+        .then_some(pending)
     }
 
     /// The driver was unavailable. It cannot prove that any handoff failed.
@@ -85,6 +102,7 @@ impl WaitingMessages {
             unreadable: self
                 .messages
                 .into_iter()
+                .chain(self.relays)
                 .chain(self.builds)
                 .chain(self.seeds)
                 .collect(),
@@ -101,6 +119,7 @@ impl WaitingMessages {
         let Self {
             target: SessionRun { session_id, run_id },
             messages,
+            relays,
             mut builds,
             seeds,
         } = self;
@@ -109,9 +128,12 @@ impl WaitingMessages {
             builds.clear();
         }
         let mut receipts = WaitingReceipts::default();
-        let continuation = (!messages.is_empty()).then_some((messages, None));
-        for (ids, kind) in continuation
+        // The driver resolves each logical id to its original physical opener,
+        // including when a continue carried both ordinary input and relays.
+        for (ids, kind) in [messages, relays]
             .into_iter()
+            .filter(|ids| !ids.is_empty())
+            .map(|ids| (ids, None))
             .chain(
                 builds
                     .into_iter()

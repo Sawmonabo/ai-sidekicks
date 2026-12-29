@@ -465,7 +465,12 @@ pub(crate) fn take_echoed_codex_steer(
     let matches = match steer.content {
         CodexSteerContent::Helper(run) => Some(run) == helper,
         CodexSteerContent::HelperMoveNote => true,
-        _ => thread_id == record.thread_id,
+        CodexSteerContent::Message
+        | CodexSteerContent::Build
+        | CodexSteerContent::HeldAnswer
+        | CodexSteerContent::DeclineFollowUp
+        | CodexSteerContent::Correction
+        | CodexSteerContent::DeliveryNote => thread_id == record.thread_id,
     };
     if !matches {
         return None;

@@ -80,7 +80,7 @@ impl QueueAdmission {
         if !self.wait_for_lead(session_id, run_id, &mut spend).await? {
             return Ok(());
         }
-        let pending = self.pending_reservation(run_id);
+        let mut pending = self.pending_reservation(run_id);
         let (provider, provider_account_id, driver) =
             self.admit_session_account(session_id).await?;
         if !self
@@ -161,6 +161,19 @@ impl QueueAdmission {
                 }
             }
             let head = self.take_opening(pending, &messages);
+            if let Some(opening) = &head
+                && !self
+                    .accepts_opening(
+                        run_id,
+                        &opening.item,
+                        driver.as_ref(),
+                        QueueItemDeliveryFailureCause::ContinueFailed,
+                    )
+                    .await?
+            {
+                pending = self.pending_reservation(run_id);
+                continue;
+            }
             let own_run_id = if head.is_none() && !own_run_items.is_empty() {
                 match self.queue_next_lead_run(&hold, &own_run_items).await? {
                     NextLeadRun::Queued(own_run_id) => Some(own_run_id),

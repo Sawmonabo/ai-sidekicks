@@ -8,16 +8,18 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemDeliveryFailureCause;
+use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, read_message_words};
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::port::run_pause::ContinuedMessages;
+use sidekicks_session::agent_tree::store::read_node;
 use sidekicks_session::queue_store::{
-    CurrentLeadRun, QueueItemOutcome, QueueItemReader, QueueItemRecord,
+    CurrentLeadRun, QueueItemBody, QueueItemOutcome, QueueItemReader, QueueItemRecord,
 };
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::pause::RunPauseError;
@@ -26,6 +28,7 @@ use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::{MovedLeftovers, QueueRunLifecycle, log_failure};
+use crate::admission::agent::{HelperParent, helper_followup};
 use crate::admission::next_lead_run::NextLeadRun;
 use crate::delivery::run_end::{failed_delivery, outcome_companions};
 use crate::error::QueueError;
@@ -34,6 +37,7 @@ use crate::recorder::{QueueRecordError, RetargetRun, session_agent_queued};
 
 enum ChildOpening {
     Continue,
+    ForwardToInterrupted,
     NewRun,
 }
 
@@ -166,7 +170,7 @@ impl QueueRunLifecycle {
             self.defer_end(session_id, run_id);
             return Ok(());
         }
-        // A child owns its opening even across a restart. It never becomes a lead send.
+        // The child owns its transcript even when its conversation carries a follow-up.
         if let Some(parent) = run.parent_run_id {
             if run.reached_by == Some(ChildRunProvenance::WorkflowStep) {
                 // The active step owns these messages and its cancellation on reattachment.
@@ -189,17 +193,17 @@ impl QueueRunLifecycle {
             {
                 return Ok(());
             }
+            let token_stop = !waiting.is_empty()
+                && run.state == RunState::Stopped
+                && self
+                    .deps
+                    .admission
+                    .end_trigger(session_id, run_id, SessionEventType::AgentRunStopped)
+                    .await?
+                    .as_deref()
+                    == Some("tokenLimit");
             let mut continuation_error = None;
             if run.reached_by == Some(ChildRunProvenance::BridgeRun) {
-                let token_stop = !waiting.is_empty()
-                    && run.state == RunState::Stopped
-                    && self
-                        .deps
-                        .admission
-                        .end_trigger(session_id, run_id, SessionEventType::AgentRunStopped)
-                        .await?
-                        .as_deref()
-                        == Some("tokenLimit");
                 self.deps.admission.close_child(run_id).await?;
                 if !waiting.is_empty() && (token_stop || run.state == RunState::Interrupted) {
                     let opening = if token_stop {
@@ -229,7 +233,24 @@ impl QueueRunLifecycle {
                 }
                 continuation_error = Some(error);
             }
-            // A lost hook leaves the message undelivered on the same child.
+            if continuation_error.is_none()
+                && !waiting.is_empty()
+                && run.reached_by == Some(ChildRunProvenance::ProviderSubagent)
+                && (token_stop
+                    || (run.state == RunState::Interrupted
+                        && self
+                            .deps
+                            .admission
+                            .interrupt_trigger(session_id, run_id)
+                            .await?
+                            .as_deref()
+                            == Some("spendLimit")))
+                && self
+                    .forward_waiting(hold, run_id, &waiting, !token_stop)
+                    .await?
+            {
+                return Ok(());
+            }
             let outcome = match &continuation_error {
                 Some(error) => {
                     failed_delivery(QueueItemDeliveryFailureCause::ContinueFailed, Some(error))
@@ -350,6 +371,17 @@ impl QueueRunLifecycle {
         }
         let next = match opening {
             ChildOpening::Continue => run_id,
+            ChildOpening::ForwardToInterrupted => {
+                self.deps
+                    .recorder
+                    .record_retarget(
+                        RetargetRun::InterruptedChild(run_id),
+                        waiting,
+                        &WireInstant::now(),
+                    )
+                    .await?;
+                run_id
+            }
             ChildOpening::NewRun => {
                 self.next_child_run(session_id, run_id, parent, waiting)
                     .await?
@@ -395,6 +427,210 @@ impl QueueRunLifecycle {
             .record_next_run(queued, waiting, &WireInstant::now())
             .await?;
         Ok(next)
+    }
+
+    /// A continuation or Send now can own a helper's input past the run's end.
+    pub(crate) fn helper_input_held(
+        &self,
+        session_id: SessionId,
+        waiting: &[QueueItemRecord],
+    ) -> bool {
+        let delivery = &self.deps.delivery;
+        let held = delivery.held_continue_messages(session_id);
+        waiting.iter().any(|item| {
+            held.contains(&item.id) || delivery.is_handed(&item.id) || delivery.is_reserved(item)
+        })
+    }
+
+    // Only an unattempted device message left at a limit can follow the helper
+    // through its owner. A lost hand or a peer message stays on the original run.
+    async fn forward_waiting(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        run_id: RunId,
+        waiting: &[QueueItemRecord],
+        spend_limit: bool,
+    ) -> Result<bool, QueueError> {
+        let session_id = *hold.key();
+        let delivery = &self.deps.delivery;
+        if delivery.is_held_for_interrupt(run_id)
+            || delivery.is_message_kept_for_run(session_id, run_id)
+            || self.helper_input_held(session_id, waiting)
+        {
+            self.defer_end(session_id, run_id);
+            return Ok(true);
+        }
+        let Some(handle) = waiting.iter().find_map(|item| {
+            item.person_message()
+                .and(item.child_handle.as_ref())
+                .cloned()
+        }) else {
+            return Ok(false);
+        };
+        let ids = waiting.iter().map(|item| item.id).collect::<Vec<_>>();
+        let (node, current, released, attempted) = self
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                let queue = QueueItemReader::new(&snapshot);
+                let mut attempted = HashSet::new();
+                for id in ids {
+                    let dispatch = queue.dispatch(session_id, id)?;
+                    if dispatch.provider_id.is_some() || dispatch.retry_used.is_some() {
+                        attempted.insert(id);
+                    }
+                }
+                Ok::<_, QueueError>((
+                    read_node(&snapshot, &handle)?,
+                    queue.read_current_lead_run(&session_id)?,
+                    !spend_limit || queue.requests_continue(run_id)?,
+                    attempted,
+                ))
+            })
+            .await?;
+        let Some(node) =
+            node.filter(|node| node.session_id == session_id && node.own_run_id == run_id)
+        else {
+            return Ok(false);
+        };
+        let admission = &self.deps.admission;
+        let Some((owner, driver)) = admission.helper_parent(&node).await? else {
+            return Ok(false);
+        };
+        let (mut followups, left): (Vec<_>, Vec<_>) = waiting.iter().cloned().partition(|item| {
+            item.session_id == session_id
+                && item.child_handle.as_ref() == Some(&node.child_handle)
+                && item.target_run_id == Some(run_id)
+                && item
+                    .person_message()
+                    .is_some_and(|body| body.agent_message.is_none() && body.followup.is_none())
+                && !attempted.contains(&item.id)
+        });
+        if followups.is_empty() {
+            return Ok(false);
+        }
+        for item in &mut followups {
+            let QueueItemBody::Message(message) = &mut item.body else {
+                return Ok(false);
+            };
+            let Some(words) = read_message_words(&message.content) else {
+                return Ok(false);
+            };
+            let Some(followup) = helper_followup(driver.as_ref(), &node, &words, &owner) else {
+                return Ok(false);
+            };
+            message.followup = Some(Box::new(followup));
+        }
+        // A spend release authorizes exactly the interrupted version.
+        if !released
+            || driver.has_held_helper(run_id)
+            || admission.reached_limit(session_id).await?.is_some()
+        {
+            self.defer_end(session_id, run_id);
+            return Ok(true);
+        }
+        self.finish_waiting_messages(
+            &left,
+            failed_delivery(QueueItemDeliveryFailureCause::RunStopped, None),
+        )
+        .await?;
+        self.wake_owner(hold, &owner, current, &node.provider_name, &followups)
+            .await?;
+        Ok(true)
+    }
+
+    async fn wake_owner(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        owner: &HelperParent,
+        current: Option<CurrentLeadRun>,
+        provider: &ProviderId,
+        followups: &[QueueItemRecord],
+    ) -> Result<(), QueueError> {
+        let session_id = *hold.key();
+        let admission = &self.deps.admission;
+        match *owner {
+            HelperParent::Lead => {
+                if let Err(error) = admission.helper_lead_account(session_id, provider).await {
+                    if !matches!(error, QueueError::Refused(_)) {
+                        return Err(error);
+                    }
+                    return self
+                        .finish_waiting_messages(
+                            followups,
+                            failed_delivery(
+                                QueueItemDeliveryFailureCause::ContinueFailed,
+                                Some(&error),
+                            ),
+                        )
+                        .await;
+                }
+            }
+            HelperParent::Agent {
+                run_id,
+                state,
+                can_continue,
+                ..
+            } => {
+                if state.is_terminal() {
+                    let parent = self
+                        .deps
+                        .pool
+                        .read(ReadLength::Short, move |reader| {
+                            Ok::<_, QueueError>(
+                                RunStateReader::new(reader)
+                                    .read_run_parentage(&run_id)?
+                                    .and_then(|run| run.parent_run_id),
+                            )
+                        })
+                        .await?;
+                    let Some(parent) = parent else {
+                        return self
+                            .finish_waiting_messages(
+                                followups,
+                                failed_delivery(QueueItemDeliveryFailureCause::RunStopped, None),
+                            )
+                            .await;
+                    };
+                    let opening = if state == RunState::Interrupted && can_continue {
+                        ChildOpening::ForwardToInterrupted
+                    } else {
+                        ChildOpening::NewRun
+                    };
+                    self.restart_child(hold, run_id, parent, followups, opening)
+                        .await?;
+                } else {
+                    self.deps
+                        .recorder
+                        .record_retarget(RetargetRun::Live(run_id), followups, &WireInstant::now())
+                        .await?;
+                    self.hand_waiting(hold, run_id).await?;
+                }
+                return Ok(());
+            }
+        }
+        if let Some(current) = current.filter(|lead| !lead.state.is_final()) {
+            let target = if current.state == RunState::Interrupted {
+                RetargetRun::Interrupted(current.run_id)
+            } else {
+                RetargetRun::Live(current.run_id)
+            };
+            self.deps
+                .recorder
+                .record_retarget(target, followups, &WireInstant::now())
+                .await?;
+            if current.state == RunState::Interrupted {
+                self.continue_interrupted_run(hold, current.run_id).await?;
+            } else {
+                self.hand_waiting(hold, current.run_id).await?;
+            }
+        } else if let NextLeadRun::Queued(next) =
+            admission.queue_next_lead_run(hold, followups).await?
+        {
+            admission.start(session_id, next);
+        }
+        Ok(())
     }
 
     // The ended run's leftovers go to the run before it resting interrupted again, else a next

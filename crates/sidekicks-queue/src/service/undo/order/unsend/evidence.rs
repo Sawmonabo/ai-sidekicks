@@ -92,6 +92,7 @@ impl UndoService {
                     || queued.device_id.as_ref() != Some(&stop.device)
                     || queued.child_handle.is_some()
                     || queued.state != RecordedQueueItemState::Admitted
+                    || body.followup.is_some()
                     || body.answers_question_id.is_some()
                     || body.bridge_task.is_some()
                 {

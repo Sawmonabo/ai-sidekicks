@@ -173,7 +173,7 @@ pub(crate) enum SendTarget {
         AppendCancellation,
         Vec<sidekicks_store::database::statement::WriteStatement>,
     ),
-    /// Retry an undelivered lead item.
+    /// Retry an undelivered item in its original queue.
     Retry(QueueItemId),
     /// Continue an interruption whose trigger and version have already been checked.
     Limit(LimitRelease),
@@ -310,6 +310,7 @@ impl QueueSends {
                 return Err(QueueError::Stopped);
             }
             let proposed = send.item.id;
+            let child = send.item.child_handle.clone();
             let recorded = match self.record(send).await {
                 Ok(item) if item.id != proposed => {
                     return Ok(WrittenSend {
@@ -326,7 +327,7 @@ impl QueueSends {
                 Err(SendFailure::RetryChanged) => {
                     let id = retries.expect("only a retry has a retry guard");
                     // The agent took the failed message after all, or another retry replaced it.
-                    let left = self.replacement_target(session_id, id, None).await?;
+                    let left = self.replacement_target(session_id, id, child).await?;
                     return Err(left_queue_refusal(&left).into());
                 }
                 Err(SendFailure::Error(error)) => return Err(*error),
@@ -392,8 +393,9 @@ impl QueueSends {
         device_id: DeviceId,
     ) -> Result<WrittenSend, QueueError> {
         let session_id = *hold.key();
+        let child = message.followup_handle();
         let replaces = self
-            .replacement_target(session_id, replaces_queue_item_id, None)
+            .replacement_target(session_id, replaces_queue_item_id, child)
             .await?;
         match (&replaces.body, &replaces.state) {
             (QueueItemBody::Review { target }, RecordedQueueItemState::NotDelivered { .. }) => {
@@ -494,6 +496,7 @@ impl QueueSends {
                     return Err(not_own_words_refusal(replaces.id).into());
                 }
                 let mut body = replaced.clone();
+                body.followup.clone_from(&message.body.followup);
                 if let Some(id) = body.answers_question_id
                     && !self
                         .deps
@@ -514,6 +517,9 @@ impl QueueSends {
                     .await
             }
             (QueueItemBody::Message(_), RecordedQueueItemState::Queued) => {
+                if !replaces.goes_to_lead() {
+                    return Err(run_changed(session_id).into());
+                }
                 if let SendDestination::Prepared(expected) = &message.destination {
                     expected
                         .require_destination(&self.deps.admission.work_target(session_id).await?)?;
@@ -793,7 +799,7 @@ impl QueueSends {
             .await
     }
 
-    // Recheck an idle retry when the new run exists. Only a live hand can edit.
+    /// Recheck an idle retry when the new run exists. Only a live hand can edit.
     pub(crate) async fn child_replacement(
         &self,
         item: &NewQueueItem,
@@ -805,7 +811,7 @@ impl QueueSends {
             .await?;
         match old.state {
             RecordedQueueItemState::Queued if editing.is_some() && old.target_run_id == editing => {
-                return Ok(old);
+                Ok(old)
             }
             RecordedQueueItemState::NotDelivered { .. } => {
                 if old.body.as_message().map(|body| &body.content)
@@ -813,10 +819,14 @@ impl QueueSends {
                 {
                     return Err(not_own_words_refusal(old.id).into());
                 }
+                Ok(old)
             }
-            _ => return Err(left_queue_refusal(&old).into()),
+            RecordedQueueItemState::Queued
+            | RecordedQueueItemState::Admitted
+            | RecordedQueueItemState::Superseded
+            | RecordedQueueItemState::Canceled
+            | RecordedQueueItemState::HandedBack { .. } => Err(left_queue_refusal(&old).into()),
         }
-        Ok(old)
     }
 
     async fn replacement_target(

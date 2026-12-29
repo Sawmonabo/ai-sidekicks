@@ -521,6 +521,7 @@ impl RunQueue {
                 destination: SendDestination::Prepared(Box::new(destination)),
                 run_config,
                 body: QueueMessageBody {
+                    followup: None,
                     bridge_task: None,
                     agent_message: None,
                     quota: None,

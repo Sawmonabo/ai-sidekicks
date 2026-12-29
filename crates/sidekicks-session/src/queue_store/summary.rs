@@ -7,6 +7,7 @@ use std::hash::BuildHasher;
 
 use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSummary;
 use sidekicks_contracts::artifacts::id::ArtifactId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::summary::{
     QueueCompactionSummary, QueueItemSummary, QueueMessageSummary, QueuePlanMessageSummary,
     QueueReviewSummary,
@@ -21,7 +22,7 @@ use sidekicks_provider::driver::attachments::{
 };
 
 use crate::queue_store::{
-    QueueItemBody, QueueItemRecord, QueueMessageBody, RecordedQueueItemState,
+    HelperFollowup, QueueItemBody, QueueItemRecord, QueueMessageBody, RecordedQueueItemState,
 };
 
 /// The read of a queue's message files failed, so its stored items could not be read as the
@@ -108,13 +109,32 @@ impl QueueItemRecord {
         self.device_id.as_ref().and_then(|_| self.body.as_message())
     }
 
+    /// A person's helper message physically sent to the owning conversation.
+    pub fn relay(&self) -> Option<&HelperFollowup> {
+        self.person_message()?.followup.as_deref()
+    }
+
     /// Whether a lead hold or a change of lead turn affects this message.
     pub fn goes_to_lead(&self) -> bool {
         self.child_handle.is_none()
+            || self
+                .body
+                .as_message()
+                .and_then(|message| message.followup.as_ref())
+                .is_some_and(|followup| followup.through_lead)
     }
 }
 
 impl QueueItemBody {
+    /// A native helper's message and its hand-back belong to the helper's own transcript,
+    /// even when its parent delivers the instruction.
+    pub fn transcript_run_id(&self, target: Option<RunId>) -> Option<RunId> {
+        self.as_message()
+            .and_then(|body| body.followup.as_ref())
+            .map(|followup| followup.child_run_id)
+            .or(target)
+    }
+
     /// The key the client sent into this session. An original plan message uses a plan id or a
     /// hand-off key from another session for deduplication alone.
     pub fn client_send_key(&self, key: Option<ClientUuid>) -> Option<ClientUuid> {

@@ -39,7 +39,7 @@ use sidekicks_provider::hand_over::brief::frame::ComposedBrief;
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_session::console_state::read_session_max_steps_per_turn;
 use sidekicks_session::queue_store::plan_message::PlanPrompt;
-use sidekicks_session::queue_store::{QueueItemOutcome, QueueItemRecord};
+use sidekicks_session::queue_store::{HelperFollowup, QueueItemOutcome, QueueItemRecord};
 use sidekicks_session::run::agent::{LeadOpening, RunAgentReader, SessionLead};
 use sidekicks_session::run::read::read_turn_taken_through;
 use sidekicks_session::run::start_request::RunTurnStart;
@@ -84,6 +84,7 @@ struct OpeningsTable {
 #[derive(Clone)]
 pub(super) struct DriverOpening {
     quota: bool,
+    followup: Option<Box<HelperFollowup>>,
     grant: Option<Box<BridgeGrant>>,
     id: QueueItemId,
     origin: OutboundTextOrigin,
@@ -525,6 +526,7 @@ impl QueueAdmission {
         let DriverOpening {
             id: opening_id,
             quota,
+            followup,
             grant,
             origin: opening_origin,
             item,
@@ -668,6 +670,7 @@ impl QueueAdmission {
             OpeningInput {
                 permit,
                 params,
+                followup,
                 grant,
                 retry_if_absent: checked_seed.is_none() && !quota,
             },

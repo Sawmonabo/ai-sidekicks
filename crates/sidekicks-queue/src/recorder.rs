@@ -201,6 +201,8 @@ pub(crate) enum RetargetRun {
     Live(RunId),
     /// The session's current lead run, resting interrupted for a continue.
     Interrupted(RunId),
+    /// An independent agent whose turn can continue.
+    InterruptedChild(RunId),
 }
 
 impl QueueRecorder {
@@ -498,7 +500,7 @@ impl QueueRecorder {
             && item.target_run_id != Some(run_id)
         {
             // A provider-started turn can take a message queued for a different run.
-            statements.insert(0, retarget_statement(&item.id, &run_id, now));
+            statements.insert(0, retarget_statement(item, &run_id, now));
             drafts.extend(moved_message_drafts(std::slice::from_ref(item), run_id)?);
         }
         self.append_all(drafts, statements).await?;
@@ -607,7 +609,7 @@ impl QueueRecorder {
         statements.extend(
             items
                 .iter()
-                .map(|item| retarget_statement(&item.id, &run_id, now)),
+                .map(|item| retarget_statement(item, &run_id, now)),
         );
         let mut drafts = vec![SessionEventDraft::of_session(
             session_id,
@@ -633,12 +635,16 @@ impl QueueRecorder {
             RetargetRun::Interrupted(run_id) => {
                 (current_interrupted_lead_run_statement(&run_id), run_id)
             }
+            RetargetRun::InterruptedChild(run_id) => (
+                sidekicks_session::queue_store::interrupted_child_statement(&run_id),
+                run_id,
+            ),
         };
         let mut statements = vec![guard];
         statements.extend(
             items
                 .iter()
-                .map(|item| retarget_statement(&item.id, &run_id, now)),
+                .map(|item| retarget_statement(item, &run_id, now)),
         );
         let drafts = moved_message_drafts(items, run_id)?;
         if drafts.is_empty() {
@@ -851,7 +857,7 @@ fn sent_message_draft(
         client_idempotency_key: item
             .body
             .client_send_key(item.client_idempotency_key.clone()),
-        run_id: Some(item.target_run_id),
+        run_id: item.body.transcript_run_id(Some(item.target_run_id)),
         actor: FreeFormText::new(device_id.as_str().to_owned())
             .expect("a device id is non-blank, NUL-free text within an event field's cap"),
         device_id: Some(device_id),

@@ -8,6 +8,7 @@ use rusqlite::named_params;
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemState;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -35,6 +36,8 @@ pub struct LimitRelease {
     pub handle: Option<ChildHandle>,
     /// A token stop needs a new run. Step and spend limits rest the same run.
     pub is_stopped: bool,
+    /// The owner already has a later message for this helper, behind its original queue.
+    pub has_waiting_relay: bool,
 }
 
 /// Record a raise once. A fresh Continue press can replace a canceled grant
@@ -108,7 +111,17 @@ impl QueueItemReader<'_> {
     ) -> rusqlite::Result<Vec<PendingLimit>> {
         static READ: LazyLock<String> = LazyLock::new(|| {
             format!(
-            "SELECT q.end_event_id, q.device_id, q.child_handle, e.run_id, r.run_version, r.state
+            "SELECT q.end_event_id, q.device_id, q.child_handle, e.run_id, r.run_version, r.state,
+                    q.child_handle IS NOT NULL AND EXISTS (
+                        SELECT 1 FROM queue_items i
+                        WHERE i.session_id=q.session_id AND i.child_handle=q.child_handle
+                          AND i.state='{queued}' AND i.target_run_id <> e.run_id
+                          AND json_extract(i.payload,'$.followup.childRunId')=e.run_id),
+                    q.child_handle IS NOT NULL AND EXISTS (
+                        SELECT 1 FROM queue_items original
+                        WHERE original.session_id=q.session_id
+                          AND original.child_handle=q.child_handle
+                          AND original.target_run_id=e.run_id AND original.state='{queued}')
              FROM queue_limit_releases q
              LEFT JOIN session_events e ON e.session_id=q.session_id AND e.id=q.end_event_id AND {}
              LEFT JOIN runs r ON r.session_id=q.session_id AND r.run_id=e.run_id
@@ -124,6 +137,7 @@ impl QueueItemReader<'_> {
             SessionEventType::AgentRunInterrupted.as_str(),
             <&'static str>::from(RunState::Stopped),
             SessionEventType::AgentRunStopped.as_str(),
+            queued = <&'static str>::from(QueueItemState::Queued),
         )
         });
         let mut statement = self.reader.prepare_cached(&READ)?;
@@ -138,6 +152,12 @@ impl QueueItemReader<'_> {
                 let Some(version) = row.get(4)? else {
                     return Ok(PendingLimit::Expired(key));
                 };
+                // A later relay replaces synthetic Continue words only. Earlier
+                // messages on the original run still require this exact grant.
+                let has_waiting_relay = row.get(6)?;
+                if has_waiting_relay && !row.get::<_, bool>(7)? {
+                    return Ok(PendingLimit::Expired(key));
+                }
                 Ok(PendingLimit::Current(LimitRelease {
                     run_id: text_column(row, 3, |text| RunId::new(&text))?,
                     version,
@@ -145,6 +165,7 @@ impl QueueItemReader<'_> {
                     device: text_column(row, 1, closed_word::<DeviceId>)?,
                     handle: optional_text_column(row, 2, closed_word::<ChildHandle>)?,
                     is_stopped: text_column(row, 5, closed_word::<RunState>)? == RunState::Stopped,
+                    has_waiting_relay,
                 }))
             })?
             .collect()

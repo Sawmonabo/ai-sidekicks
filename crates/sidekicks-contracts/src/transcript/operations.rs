@@ -10,24 +10,30 @@ use std::collections::HashSet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::event::registry::SessionEventType;
 use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::jsonrpc::byte_length::{fits_budget, json_utf8_byte_length};
 use crate::jsonrpc::page::{PAGE_MAX_BYTES, fits_one_page};
 use crate::run::id::RunId;
+use crate::run::queue::{
+    AgentQueueItemAdmittedPayload, AgentQueueItemCanceledPayload, AgentQueueItemSupersededPayload,
+    QueueItemId,
+};
 use crate::run::state::RunState;
-use crate::session::event_cursor::EventCursor;
+use crate::session::event_cursor::{EventCursor, decode_event_cursor};
 use crate::session::id::SessionId;
 use crate::transcript::child_run_summary::refuse_self_parenting_run;
 use crate::transcript::content::{
     TranscriptBodyReadRequest, TranscriptBodyReadResponse, TranscriptBodySource,
     TranscriptPatchCursor, TranscriptPatchFile, TranscriptPatchListRequest,
-    TranscriptPatchListResponse,
+    TranscriptPatchListResponse, TranscriptRowContent,
 };
 use crate::transcript::limits::TRANSCRIPT_READ_LIMIT_MAX;
 use crate::transcript::row::TranscriptReadRow;
 use crate::transcript::run_facts::{
     RUN_STATE_EVENT_TYPES, RunStateEventType, TranscriptRunFacts, USER_MESSAGE_EVENT_TYPE,
 };
+use crate::transcript::turn_attribution::QUEUE_ITEM_ID_PAYLOAD_KEY;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::{BoundedInt, SafeInt, count_bound};
@@ -99,7 +105,8 @@ fn require_one_fact_per_named_run(
 }
 
 /// Validate the rows against the requested run and the earlier runs of that same helper on this
-/// page. A general row has no run. A summarized child belongs under its parent.
+/// page. A summarized child belongs under its parent. A receipt keeps the run that took the
+/// message, even if the message itself was on a previous page of this child.
 fn require_entries_to_belong_to_run(
     run_id: &RunId,
     earlier: &[RunId],
@@ -118,6 +125,8 @@ fn require_entries_to_belong_to_run(
             && (&child.parent_run_id == run_id || own.contains(&child.parent_run_id))
         {
             &child.parent_run_id
+        } else if child_queue_outcome(entry).is_some() {
+            continue;
         } else {
             return Err(garde::Error::new(
                 "a child-run expansion contains a row from another conversation",
@@ -449,6 +458,61 @@ pub struct TranscriptChildRunExpandRequest {
 /// Earlier runs actually represented on an expansion page, at most one per row.
 pub type EarlierRunIds = BoundedVec<RunId, 0, TRANSCRIPT_READ_LIMIT_MAX>;
 
+/// The recorded outcomes that retire a waiting message from a child transcript.
+pub const CHILD_QUEUE_OUTCOMES: [SessionEventType; 3] = [
+    SessionEventType::AgentQueueItemAdmitted,
+    SessionEventType::AgentQueueItemCanceled,
+    SessionEventType::AgentQueueItemSuperseded,
+];
+
+/// The session and queue item of a person's message on this child's page.
+pub fn child_queue_send(entry: &TranscriptReadRow) -> Option<(SessionId, QueueItemId)> {
+    let TranscriptReadRow::Run(row) = entry else {
+        return None;
+    };
+    if row.event_type.as_str() != USER_MESSAGE_EVENT_TYPE
+        || row.category != SessionEventType::UserMessageSent.category()
+    {
+        return None;
+    }
+    let id = row.payload.get(QUEUE_ITEM_ID_PAYLOAD_KEY)?.as_str()?;
+    Some((row.session_id, QueueItemId::new(id).ok()?))
+}
+
+/// The queue item whose recorded outcome this is, with the accepting run still on an admission.
+pub fn child_queue_outcome(entry: &TranscriptReadRow) -> Option<(SessionId, QueueItemId)> {
+    let admitted = SessionEventType::AgentQueueItemAdmitted;
+    match entry {
+        TranscriptReadRow::Run(row)
+            if row.event_type.as_str() == admitted.as_str()
+                && row.category == admitted.category()
+                && matches!(row.content, TranscriptRowContent::Unavailable { .. }) =>
+        {
+            let receipt = AgentQueueItemAdmittedPayload::deserialize(&row.payload).ok()?;
+            (row.session_id == receipt.session_id && row.run_id == receipt.run_id)
+                .then_some((row.session_id, receipt.queue_item_id))
+        }
+        TranscriptReadRow::General(row)
+            if row.category == admitted.category()
+                && matches!(row.content, TranscriptRowContent::Unavailable { .. }) =>
+        {
+            let (session, item) = match SessionEventType::from_wire_name(row.event_type.as_str())? {
+                SessionEventType::AgentQueueItemCanceled => {
+                    let canceled = AgentQueueItemCanceledPayload::deserialize(&row.payload).ok()?;
+                    (canceled.session_id, canceled.queue_item_id)
+                }
+                SessionEventType::AgentQueueItemSuperseded => {
+                    let edited = AgentQueueItemSupersededPayload::deserialize(&row.payload).ok()?;
+                    (edited.session_id, edited.queue_item_id)
+                }
+                _ => return None,
+            };
+            (row.session_id == session).then_some((session, item))
+        }
+        _ => None,
+    }
+}
+
 /// Holds an expansion's rows to the page budget, sequence order and the child's conversation.
 fn require_expansion_rows(
     run_id: &RunId,
@@ -466,7 +530,7 @@ fn require_expansion_rows(
 macro_rules! child_run_expand_arm {
     (
         $(#[doc = $doc:literal])+
-        $name:ident {
+        $name:ident $(with $outcomes:ident)? {
             $($arm_member:tt)*
         }
     ) => {
@@ -501,7 +565,7 @@ macro_rules! child_run_expand_arm {
                     { "enum": { "$data": "3/earlierRunIds" } }
                 ] } } },
                 "required": ["runId"],
-                "not": {
+                "not": { "anyOf": [{
                     "type": "object",
                     "properties": { "childRunSummary": {
                         "type": "object",
@@ -512,25 +576,113 @@ macro_rules! child_run_expand_arm {
                         "required": ["parentRunId"],
                     } },
                     "required": ["childRunSummary"],
-                },
+                }, carrier_admission_rule()] },
             } }))]
             pub entries: ReadEntries<0>,
             $($arm_member)*
+            $(
+                /// Later receipts, removals and replacements for messages on this page, through
+                /// `joinedThrough`. They leave `nextCursor` at the end of the page.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "ReadEntries<1>", extend(
+                    "maxJsonBytes" = PAGE_MAX_BYTES,
+                    "not" = { "contains": {
+                        "type": "object",
+                        "properties": { "type": { "not": {
+                            "enum": CHILD_QUEUE_OUTCOMES.map(SessionEventType::as_str)
+                        } } }
+                    } }
+                ))]
+                #[garde(dive)]
+                #[garde(custom(|outcomes: &Option<ReadEntries<1>>, (): &()| {
+                    self.require_queue_outcomes(outcomes.as_ref())
+                }))]
+                pub $outcomes: Option<ReadEntries<1>>,
+            )?
         }
     };
+}
+
+// Only an admission without a body can carry the identity of another accepting run.
+fn carrier_admission_rule() -> serde_json::Value {
+    let admitted = SessionEventType::AgentQueueItemAdmitted;
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "type": { "const": admitted.as_str() },
+            "category": { "const": admitted.category() },
+            "content": {
+                "type": "object",
+                "properties": { "status": { "const": "unavailable" } },
+                "required": ["status"]
+            },
+            "payload": {
+                "type": "object",
+                "properties": {
+                    "runId": { "const": { "$data": "2/runId" } },
+                    "sessionId": { "const": { "$data": "2/sessionId" } },
+                    "queueItemId": {
+                        "type": "string",
+                        "pattern": crate::wire::id::UUID_TEXT_FORM_PATTERN
+                    },
+                    "state": { "const": crate::run::queue::AgentQueueItemAdmittedState::Value }
+                },
+                "required": ["runId", "sessionId", "queueItemId", "state"],
+                "additionalProperties": false
+            }
+        },
+        "required": ["type", "category", "payload", "content"]
+    })
 }
 
 child_run_expand_arm! {
     /// An expansion with more after it, and the cursor to continue from: at least one row, unless
     /// the read passed over as many events standing as no row as one request projects, its cursor
     /// then past them.
-    TranscriptChildRunExpandContinuing {
+    TranscriptChildRunExpandContinuing with queue_outcomes {
         /// More rows follow.
         pub has_more: True,
         /// Where to continue.
         pub next_cursor: EventCursor,
         /// The newest event the page's rows joined their pieces through.
         pub joined_through: EventCursor,
+    }
+}
+
+impl TranscriptChildRunExpandContinuing {
+    fn require_queue_outcomes(&self, outcomes: Option<&ReadEntries<1>>) -> garde::Result {
+        let Some(outcomes) = outcomes else {
+            return Ok(());
+        };
+        let entries = self.entries.as_slice();
+        let outcomes = outcomes.as_slice();
+        if entries.len() + outcomes.len() > TRANSCRIPT_READ_LIMIT_MAX {
+            return Err(garde::Error::new("too many child rows with queue outcomes"));
+        }
+        fits_budget(&(&self.earlier_run_ids, entries, outcomes), PAGE_MAX_BYTES)?;
+        let mut waiting: HashSet<_> = entries.iter().filter_map(child_queue_send).collect();
+        for item in entries.iter().filter_map(child_queue_outcome) {
+            waiting.remove(&item);
+        }
+        let mut after = decode_event_cursor(&self.next_cursor)
+            .map_err(|_| garde::Error::new("invalid child page cursor"))?;
+        let head = decode_event_cursor(&self.joined_through)
+            .map_err(|_| garde::Error::new("invalid child page head"))?;
+        for row in outcomes {
+            let sequence = i64::from(row.sequence());
+            if sequence <= after
+                || sequence > head
+                || !child_queue_outcome(row).is_some_and(|item| waiting.remove(&item))
+            {
+                return Err(garde::Error::new("unexpected child queue outcome"));
+            }
+            after = sequence;
+        }
+        Ok(())
     }
 }
 

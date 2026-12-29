@@ -1,5 +1,6 @@
 //! Admission inputs and the durable row for one item of the lead's queue.
 
+use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSummary;
 use sidekicks_contracts::orchestration::OrchestrationRunConfig;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -25,6 +26,16 @@ pub(crate) enum SendDestination {
     Prepared(Box<WorkTarget>),
     /// The parent or peer whose address was checked under the queue hold.
     Addressed(ProviderAccountId),
+}
+
+impl QueueSendMessage {
+    /// The visible queue stays with the helper whose owner receives the instruction.
+    pub(super) fn followup_handle(&self) -> Option<ChildHandle> {
+        self.body
+            .followup
+            .as_ref()
+            .map(|followup| followup.child_handle.clone())
+    }
 }
 
 impl QueueSendItem {
@@ -132,12 +143,13 @@ pub(super) fn new_item(
     replaces_queue_item_id: Option<QueueItemId>,
     is_retry: bool,
 ) -> NewQueueItem {
-    let (id, body, device_id, client_idempotency_key) = match item {
+    let (id, body, device_id, client_idempotency_key, child_handle) = match item {
         QueueSendItem::Message { message, device_id } => (
             message.item_id,
             QueueItemBody::Message(message.body.clone()),
             device_id.clone(),
             &message.client_idempotency_key,
+            message.followup_handle(),
         ),
         QueueSendItem::Review {
             item_id,
@@ -149,6 +161,7 @@ pub(super) fn new_item(
             QueueItemBody::Review { target: *target },
             None,
             client_idempotency_key,
+            None,
         ),
         QueueSendItem::Compaction {
             item_id,
@@ -159,6 +172,7 @@ pub(super) fn new_item(
             QueueItemBody::Compaction {},
             None,
             client_idempotency_key,
+            None,
         ),
         QueueSendItem::PlanMessage {
             item_id,
@@ -176,13 +190,14 @@ pub(super) fn new_item(
             },
             Some(device_id.clone()),
             client_idempotency_key,
+            None,
         ),
     };
     NewQueueItem {
         id,
         session_id,
         body,
-        child_handle: None,
+        child_handle,
         target_run_id: run_id,
         device_id,
         client_idempotency_key: Some(client_idempotency_key.id.clone()),

@@ -16,6 +16,7 @@ use crate::queue_store::{
 /// A message carrying only `text`.
 pub fn words(text: &str) -> QueueMessageBody {
     QueueMessageBody {
+        followup: None,
         bridge_task: None,
         agent_message: None,
         quota: None,

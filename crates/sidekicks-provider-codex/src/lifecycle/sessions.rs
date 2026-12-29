@@ -21,7 +21,9 @@ use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::driver::native_helpers::{AGENT_LIST, AGENT_MESSAGE, AGENT_RUN};
 use sidekicks_provider::driver::prior_usage::read_prior_emitted;
 use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading, WrittenItems};
-use sidekicks_provider::driver::run_control::{FindTakenMessagesParams, TakenMessages};
+use sidekicks_provider::driver::run_control::{
+    FindTakenMessagesParams, ReceiptTarget, TakenMessages,
+};
 use sidekicks_provider::driver::session_control::{
     CloseSessionParams, CreateSessionParams, DriverResumeResult, MoveSessionToForkParams,
     MoveSessionToForkResult, ProviderBuildTarget, ProviderSessionHandle, PurgeSessionParams,
@@ -778,16 +780,18 @@ impl CodexDriver {
             return Ok(TakenMessages::default());
         }
         let session = params.session_id;
-        let (conversation, helper) = if let Some(target) = params.helper {
-            if target.binding.provider_name != DESCRIPTOR.provider_id() {
+        let (conversation, helper) = match params.target {
+            None => (self.session_conversation(session).await?, None),
+            Some(ReceiptTarget::Helper {
+                binding,
+                subagent_id,
+            }) if binding.provider_name == DESCRIPTOR.provider_id() => (
+                self.stored_conversation(session, *binding).await?,
+                Some(subagent_id),
+            ),
+            Some(ReceiptTarget::Helper { .. } | ReceiptTarget::Relay { .. }) => {
                 return Ok(TakenMessages::from_record(&writes, |_| false, false));
             }
-            (
-                self.stored_conversation(session, *target.binding).await?,
-                Some(target.subagent_id),
-            )
-        } else {
-            (self.session_conversation(session).await?, None)
         };
         let Some((service, thread_id)) = conversation else {
             return Err(DriverError::Internal(

@@ -284,7 +284,7 @@ impl RunQueue {
                         .claim_helper_opening(opening, run, handing)
                         .await
                         .map_err(driver_error)?;
-                    let _ = admitted.send(());
+                    let _sent = admitted.send(());
                     Ok(receipt)
                 })
             }),
@@ -292,12 +292,14 @@ impl RunQueue {
         .await;
         // Waiting inside the actor would block a prior job using that actor.
         self.delivery.settle(session_id).await;
-        result.map_err(|error| match error {
-            DriverError::Internal(error) => match error.downcast::<QueueError>() {
+        result.map_err(|error| {
+            let DriverError::Internal(inner) = error else {
+                return QueueError::Driver(error);
+            };
+            match inner.downcast::<QueueError>() {
                 Ok(error) => *error,
                 Err(error) => QueueError::Driver(DriverError::Internal(error)),
-            },
-            other => QueueError::Driver(other),
+            }
         })
     }
 
@@ -385,8 +387,9 @@ impl RunQueue {
 }
 
 fn driver_error(error: QueueError) -> DriverError {
-    match error {
-        QueueError::Refused(refusal) => refusal.into(),
-        other => DriverError::Internal(Box::new(other)),
+    if let QueueError::Refused(refusal) = error {
+        refusal.into()
+    } else {
+        DriverError::Internal(Box::new(error))
     }
 }

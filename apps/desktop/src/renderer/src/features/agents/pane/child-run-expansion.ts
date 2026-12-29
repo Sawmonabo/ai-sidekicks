@@ -21,7 +21,7 @@ export type ChildRunExpansionStatus = "summarized" | "expanding" | "expanded" | 
 /** One child run's expansion, as a view reads it. */
 export interface ChildRunExpansion {
   readonly status: ChildRunExpansionStatus;
-  /** The entries the expansion returned, in the order the daemon sent them. */
+  /** The page and any later queue outcomes for its messages, in log order. */
   readonly entries: readonly ProjectedSessionEvent[];
   /** Prior runs of this native helper represented on this page. */
   readonly earlierRunIds: readonly RunId[];
@@ -154,13 +154,17 @@ export class ChildRunExpansionState {
         retryAfterCursor: afterCursor,
       };
     }
+    // Later admissions and removals settle only this page's sends. The next page
+    // still starts at the daemon's continuation, before those later events.
+    const outcomes = reply.value.hasMore ? reply.value.queueOutcomes : undefined;
+    const rows = outcomes ? [...reply.value.entries, ...outcomes] : reply.value.entries;
     return {
       status: "expanded",
       earlierRunIds: reply.value.earlierRunIds,
       afterCursor,
       joinedThrough: reply.value.joinedThrough,
       nextCursor: reply.value.nextCursor,
-      entries: reply.value.entries.map((row) =>
+      entries: rows.map((row) =>
         withEventFileRefs(readTranscriptReadRowAsEvent(row), reply.fileRefs),
       ),
       hasUnreadEntries: reply.value.hasMore,

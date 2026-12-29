@@ -20,7 +20,7 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{QueueItemId, QueuedAgentPick};
+use sidekicks_contracts::run::queue::{MessageContent, QueueItemId, QueuedAgentPick};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
@@ -509,6 +509,15 @@ pub trait NativeHelpers {
 
     /// Whether this running or held helper accepts this author through its own input route.
     fn can_steer_helper(&self, run_id: RunId, origin: OutboundTextOrigin) -> bool;
+
+    /// The owning conversation's instruction for a finished helper, if supported.
+    fn helper_followup(
+        &self,
+        _subagent_id: &SubagentId,
+        _content: &MessageContent,
+    ) -> Option<MessageContent> {
+        None
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]

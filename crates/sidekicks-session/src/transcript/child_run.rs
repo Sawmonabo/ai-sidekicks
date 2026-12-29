@@ -13,7 +13,7 @@ use rusqlite::{Connection, named_params};
 use serde_json::json;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
-use sidekicks_contracts::jsonrpc::page::{PAGE_MAX_BYTES, count_entries_fitting_one_frame};
+use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::failure_cause::RunFailureCause;
 use sidekicks_contracts::run::id::RunId;
@@ -45,10 +45,12 @@ use crate::run::agent::queued_run_agent_sql;
 use crate::run::read::{FailureCauseRead, RUN_FAILURE_CAUSE_SQL, RunStateReader};
 use crate::run::refusals::RunRefusal;
 use crate::transcript::block_cut::BlockParse;
-use crate::transcript::projector::project_window;
+use crate::transcript::projector::{ProjectionScope, project_window};
 use crate::transcript::window::{
     PASSED_OVER_STRETCHES_MAX, TranscriptReadError, read_transcript_head,
 };
+
+pub(crate) mod queue;
 
 /// The payload member of an `agent.run.queued` that names the run it is a child of.
 const PARENT_RUN_ID_PAYLOAD_KEY: &str = "parentRunId";
@@ -99,6 +101,8 @@ static RUN_ROWS_AFTER_SQL: LazyLock<String> = LazyLock::new(|| {
           WHERE session_id = @session_id AND target_run_id IN own
             AND run_id IS NULL AND sequence > @after_position
          UNION ALL
+         {outcomes}
+         UNION ALL
          SELECT * FROM session_events
           WHERE session_id = @session_id AND type = '{queued}' AND sequence > @after_position
             AND run_id IN (SELECT run_id FROM runs WHERE parent_run_id IN own)
@@ -126,6 +130,7 @@ static RUN_ROWS_AFTER_SQL: LazyLock<String> = LazyLock::new(|| {
         readable_event_sql("event"),
         row_condition_sql("event"),
         earlier = *EARLIER_RUNS_SQL,
+        outcomes = queue::outcomes_sql(),
     )
 });
 
@@ -455,6 +460,7 @@ where
             &stretch,
             head,
             parse,
+            ProjectionScope::Child,
         )?;
         let Some(newest) = stretch
             .last()
@@ -485,14 +491,26 @@ where
         Vec::new()
     };
     let earlier_bytes = json_utf8_byte_length(&earlier).expect("run ids serialize");
-    let page_count = count_entries_fitting_one_frame(
-        &rows,
-        TRANSCRIPT_READ_LIMIT_MAX,
+    let later = if let Some(last) = stretch.last().filter(|_| has_later) {
+        let outcomes = queue::later_outcomes(&reads, session_id, &rows, i64::from(last.sequence))?;
+        project_window(
+            reader,
+            read_damaged_from_sequence,
+            &session_id,
+            &outcomes,
+            head,
+            parse,
+            ProjectionScope::Child,
+        )?
+    } else {
+        Vec::new()
+    };
+    let queue_outcomes = queue::fit_page(
+        &mut rows,
+        later,
         PAGE_MAX_BYTES.saturating_sub(earlier_bytes),
-        json_utf8_byte_length,
-    )
-    .expect("a transcript row serializes");
-    rows.truncate(page_count);
+    );
+    let page_count = rows.len();
     if !earlier.is_empty() && page_count < projected_count {
         let named = named_runs(&rows);
         earlier.retain(|id| named.contains(id));
@@ -520,6 +538,7 @@ where
                 has_more: True::default(),
                 next_cursor: cursor_at(i64::from(continues_after)),
                 joined_through,
+                queue_outcomes,
             },
         ));
     }

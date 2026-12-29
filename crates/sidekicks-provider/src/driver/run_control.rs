@@ -257,13 +257,23 @@ pub struct ResumeRunOutcome {
     pub is_hold_lost: bool,
 }
 
-/// The provider helper that received a physical input and the binding it ran on.
+/// The exact conversation that could have taken a message addressed to a native helper.
 #[derive(Clone, Debug, PartialEq)]
-pub struct HelperReceiptTarget {
-    /// The helper's own provider conversation.
-    pub subagent_id: SubagentId,
-    /// The conversation leg that owns this helper.
-    pub binding: Box<RuntimeBinding>,
+pub enum ReceiptTarget {
+    /// A direct input requires the helper's own record.
+    Helper {
+        /// The helper's provider conversation.
+        subagent_id: SubagentId,
+        /// The conversation leg that owns this helper.
+        binding: Box<RuntimeBinding>,
+    },
+    /// The helper's owner received an instruction on its own turn.
+    Relay {
+        /// The original receiving run's binding, even after a switch.
+        binding: Box<RuntimeBinding>,
+        /// Whether the lead's process owns this conversation.
+        through_lead: bool,
+    },
 }
 
 /// Params of `find_taken_messages`: messages a resume of the run sent with no answer back, by the
@@ -275,8 +285,8 @@ pub struct FindTakenMessagesParams {
     /// The run the messages were sent into, when already known. A peer send
     /// can open a new turn and have no receiver run until the provider replies.
     pub run_id: Option<RunId>,
-    /// Only this helper's own record can confirm a direct input to it.
-    pub helper: Option<HelperReceiptTarget>,
+    /// A helper or its owner requires an exact target. Other requests use the session.
+    pub target: Option<ReceiptTarget>,
     /// The original logical ids. A driver resolves the physical input each went under.
     pub message_ids: Vec<QueueItemId>,
 }

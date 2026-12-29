@@ -296,8 +296,9 @@ impl RestartSettle {
         Ok(rearmed)
     }
 
-    // Only a reserved physical input needs a receipt. Unsent messages stay
-    // with their current queue owner. A missing echo never authorizes a retry.
+    // A run receives either direct helper writes or relays to the owning agent.
+    // A relay's saved conversation can confirm delivery even under stop, when
+    // no process may start and no retry may be reserved.
     async fn settle_helper_dispatches(
         &self,
         target: SessionRun,
@@ -311,18 +312,26 @@ impl RestartSettle {
         if writes.is_empty() {
             return Ok(());
         }
-        if !is_under_stop
-            && !self
+        let relayed = writes.iter().all(|item| item.relay().is_some());
+        let stopping = is_under_stop
+            || self
                 .read(move |reader| read_is_run_stopping(reader, &run))
-                .await?
-        {
+                .await?;
+        if relayed || !stopping {
+            let retry = (relayed && !stopping).then_some(delivery);
             let receipts = self
-                .read_receipts(WaitingMessages::direct(target, &writes))
+                .read_receipts(WaitingMessages::dispatched(target, &writes), retry)
                 .await?;
             delivery
                 .admit_taken_after_restart(run, &receipts.taken)
                 .await?;
-            writes.retain(|item| !receipts.taken.contains(&item.id));
+            writes.retain(|item| {
+                if retry.is_some() {
+                    receipts.unreadable.contains(&item.id)
+                } else {
+                    !receipts.taken.contains(&item.id)
+                }
+            });
         }
         if !writes.is_empty() {
             delivery.fail_unread_after_restart(&writes).await?;
@@ -523,32 +532,43 @@ impl RestartSettle {
     ) -> Result<RunRead, RunEngineError> {
         let engine = &self.deps.run_engine;
         let run_id = live_run.run_id;
+        let at_stop = matches!(end, LiveRunsEnd::AtStop);
         let mut waiting = Vec::new();
         // Stop settles all waiting items. A cold restart without a resume needs a receipt
         // only for an opening seed that could have reached the wire before `running`.
         if live_run.is_lead()
             && live_run.run.state != RunState::Queued
-            && (matches!(end, LiveRunsEnd::AtStop) || live_run.run.state == RunState::Starting)
+            && (at_stop || live_run.run.state == RunState::Starting)
         {
             waiting = self
                 .deps
                 .reads
                 .read(ReadLength::Short, move |reader| {
-                    QueueItemReader::new(reader)
-                        .list_waiting_for_run(&run_id)
-                        .map_err(RunEngineError::from)
+                    let snapshot = reader.unchecked_transaction()?;
+                    let queue = QueueItemReader::new(&snapshot);
+                    let mut pending = Vec::new();
+                    for item in queue.list_waiting_for_run(&run_id)? {
+                        // Stop still settles every item. A relay held locally
+                        // has no outstanding write to look up in its owner's file.
+                        let needs_receipt = if at_stop {
+                            item.relay().is_none() || queue.relay_needs_receipt(&item)?
+                        } else {
+                            item.body.is_hand_off_seed()
+                        };
+                        if needs_receipt {
+                            pending.push(item);
+                        }
+                    }
+                    Ok::<_, RunEngineError>(pending)
                 })
                 .await?;
-            if matches!(end, LiveRunsEnd::AfterRestart(_)) {
-                waiting.retain(|item| item.body.is_hand_off_seed());
-            }
         }
         let held = self
             .deps
             .delivery
             .held_continue_messages(live_run.run.session_id);
         let mut receipts = match WaitingMessages::of(&held, live_run, &waiting) {
-            Some(messages) => self.read_receipts(messages).await?,
+            Some(messages) => self.read_receipts(messages, None).await?,
             None => WaitingReceipts::default(),
         };
         match end {
@@ -575,10 +595,11 @@ impl RestartSettle {
         }
     }
 
-    // Only a positive record admits an item. No driver means no confirmed delivery.
+    // Only a positive record admits an item. Only proven absence permits a retry.
     async fn read_receipts(
         &self,
         messages: WaitingMessages,
+        retry: Option<&QueueDelivery>,
     ) -> Result<WaitingReceipts, RunEngineError> {
         let SessionRun { session_id, run_id } = messages.target;
         let driver =
@@ -598,7 +619,9 @@ impl RestartSettle {
                 Err(TakenAskError::Read(failure)) => return Err(failure.into()),
                 Err(TakenAskError::Pool(failure)) => return Err(failure.into()),
             };
-        Ok(messages.read(&self.deps.reads, driver.as_ref(), None).await)
+        Ok(messages
+            .read(&self.deps.reads, driver.as_ref(), retry)
+            .await)
     }
 
     /// Settle the startup snapshot once. Only a session still closed for its rebuild

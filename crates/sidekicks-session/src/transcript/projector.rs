@@ -94,6 +94,15 @@ pub enum TranscriptProjectionError {
     },
 }
 
+/// Which runs the window includes when reading the events that advance a turn.
+#[derive(Clone, Copy)]
+pub(crate) enum ProjectionScope {
+    /// All runs in the session.
+    Session,
+    /// The child conversation and individual receipts from other runs.
+    Child,
+}
+
 /// One row per event of `rows`, events of `session_id`'s log that each stand as a row, in
 /// ascending order, each stamped and carrying its body joined through `head`, read on `reader`, a
 /// reply's cut into blocks by `parse`; `read_damaged_from_sequence` answers where a damaged
@@ -109,10 +118,14 @@ pub(crate) fn project_window<DamagedFrom>(
     rows: &[EventEnvelope],
     head: i64,
     parse: BlockParse,
+    scope: ProjectionScope,
 ) -> Result<Vec<TranscriptReadRow>, TranscriptProjectionError>
 where
     DamagedFrom: Fn(&SessionId) -> Option<i64>,
 {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
     let session_reads = SessionEventReads::new(reader, &read_damaged_from_sequence);
     let row_sequences: Vec<i64> = rows.iter().map(|row| i64::from(row.sequence)).collect();
     let row_reads = RowReads::new(&session_reads, reader, session_id);
@@ -151,7 +164,16 @@ where
                 parse,
             );
             // Every event is attributed, a dropped one too, so the fold holds what the log holds.
-            let attributed = match attribution.attribute(&reads, event) {
+            // A child can have several receipts from the same carrier without any of the
+            // carrier's intervening turns or rollbacks. Seed each from its own log position.
+            let attributed = if matches!(scope, ProjectionScope::Child)
+                && event.event_type.as_str() == SessionEventType::AgentQueueItemAdmitted.as_str()
+            {
+                SessionTurnAttribution::new(*session_id).attribute(&reads, event)
+            } else {
+                attribution.attribute(&reads, event)
+            };
+            let attributed = match attributed {
                 Ok(attributed) => attributed,
                 Err(error) => return Some(Err(TranscriptProjectionError::from(error))),
             };

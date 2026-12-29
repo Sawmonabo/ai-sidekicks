@@ -135,6 +135,7 @@ impl RunQueue {
                         previous: run_id,
                         discussion: Some(target),
                         release: None,
+                        helper: None,
                         replaces: None,
                     }),
                 )
@@ -252,6 +253,7 @@ fn discussion_item(target: &Discussion, key: SendKey, content: MessageContent) -
         target.route.recipient.clone(),
         content,
         key,
+        None,
         None,
     );
     if let QueueItemBody::Message(body) = &mut item.body {

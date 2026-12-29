@@ -456,6 +456,12 @@ impl Prefix {
                 .transpose()?;
             if let QueueItemBody::Message(message) = &mut source.body {
                 message.workspace_id = None;
+                if let Some(followup) = &mut message.followup {
+                    followup.child_handle = self.copied_child(&followup.child_handle)?;
+                    followup.child_run_id =
+                        RunId::new(self.copied_id(&followup.child_run_id.to_string())?)
+                            .expect("a copied run id");
+                }
             }
             self.ids
                 .message(&mut source.body)

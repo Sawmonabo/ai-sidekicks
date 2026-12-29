@@ -52,11 +52,13 @@ pub(crate) struct InterruptEndWrites {
 }
 
 impl QueueDelivery {
-    /// The public queue for this turn excludes messages sent by another agent.
+    /// Peer messages and helper follow-ups have no place in the receiver's public queue.
     pub(crate) fn is_send_now_target(run_id: RunId, child: bool, item: &QueueItemRecord) -> bool {
         item.target_run_id == Some(run_id)
             && child == item.child_handle.is_some()
-            && (!child || item.person_message().is_some())
+            && (!child
+                || (item.person_message().is_some()
+                    && item.body.transcript_run_id(item.target_run_id) == Some(run_id)))
     }
 
     /// Orders positions only within the selected conversation’s public queue.

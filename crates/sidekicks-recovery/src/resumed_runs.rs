@@ -34,22 +34,19 @@ use crate::divergence::{RecoveryDecisionError, RecoveryDecisions};
 pub(crate) mod receipts;
 
 /// The run, queue and recovery history statements the resumed runs share.
-pub const RESUMED_RUNS_STATEMENT_CAPACITY: usize = 9;
+pub const RESUMED_RUNS_STATEMENT_CAPACITY: usize = 10;
 
 /// What the resumed runs' finalize reads, writes and calls through.
 pub struct ResumedRunsFinalizeDeps {
     /// Compares each resumed record, sharing the reads and engine with the finalize.
     pub decisions: Arc<RecoveryDecisions>,
-    /// The queue's delivery, which admits a message a run's provider took and reads the ends of
-    /// those whose record could not be read.
+    /// Admits confirmed messages and settles unreadable receipts.
     pub delivery: QueueDelivery,
-    /// The interventions service, which hands a pending interrupt again, a person's or a limit's,
-    /// to a run its provider runs on.
+    /// Restores pending user and limit interrupts on resumed runs.
     pub interventions: Arc<InterventionService>,
 }
 
-// The turn a lead run is finalized from and, where its record was unreadable, the messages still
-// waiting for it with the companions that end them not delivered.
+// The provider's answer and any messages to end as undelivered in the same write.
 type SentSettle = (
     ProviderTurnAnswer,
     Option<(Vec<QueueItemRecord>, RunWriteCompanions)>,
@@ -176,10 +173,8 @@ impl ResumedRunsFinalize {
         Ok(())
     }
 
-    // The runs `resumed` names that a start in this daemon is opening and that hold no binding yet.
-    // Read after the live runs' states: a start marks its run before it writes it `starting`, so a
-    // run read `starting` by a start of this daemon is marked by now. A run its start bound keeps
-    // its settle.
+    // Read after the live runs. A start marks its run before writing `starting`.
+    // Only those starts still awaiting a binding need to skip settlement.
     async fn read_unbound_runs_being_opened(
         &self,
         resumed: &ResumedRuns,
@@ -208,8 +203,7 @@ impl ResumedRunsFinalize {
             .await
     }
 
-    // Admit confirmed writes before completing the run. An unreadable record ends only
-    // the affected messages, so none of them goes out again automatically.
+    // Admit confirmed writes and fail only unreadable messages before completing the run.
     async fn settle_sent(
         &self,
         driver: &dyn ProviderDriver,
@@ -218,23 +212,29 @@ impl ResumedRunsFinalize {
     ) -> Result<SentSettle, ResumedRunsFinalizeError> {
         let (session_id, run_id) = (live.run.session_id, live.run_id);
         let delivery = &self.deps.delivery;
-        let waiting = self
-            .deps
-            .decisions
-            .reads
+        let reads = &self.deps.decisions.reads;
+        let waiting = reads
             .read(ReadLength::Short, move |reader| {
-                QueueItemReader::new(reader)
-                    .list(&session_id, None, Some(QueueItemState::Queued))
-                    .map_err(ResumedRunsFinalizeError::from)
+                let snapshot = reader.unchecked_transaction()?;
+                let queue = QueueItemReader::new(&snapshot);
+                let mut waiting = queue.list(&session_id, None, Some(QueueItemState::Queued))?;
+                // Live reattachment can bypass startup's check of dispatched relays.
+                for item in queue.public_waiting_for_run(&run_id)? {
+                    if item.session_id == session_id
+                        && item.goes_to_lead()
+                        && queue.relay_needs_receipt(&item)?
+                    {
+                        waiting.push(item);
+                    }
+                }
+                Ok::<_, ResumedRunsFinalizeError>(waiting)
             })
             .await?;
         let held = delivery.held_continue_messages(session_id);
         let Some(messages) = WaitingMessages::of(&held, live, &waiting) else {
             return Ok((answered, None));
         };
-        let receipts = messages
-            .read(&self.deps.decisions.reads, driver, Some(delivery))
-            .await;
+        let receipts = messages.read(reads, driver, Some(delivery)).await;
         delivery
             .admit_taken_after_restart(run_id, &receipts.taken)
             .await?;

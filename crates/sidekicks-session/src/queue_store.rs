@@ -13,6 +13,7 @@ use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::artifacts::attachment_reference::AttachmentReferenceList;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::question::{PickedLabels, QuestionId};
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::mount::WorkspaceId;
@@ -31,7 +32,9 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_store::database::sql_list::sql_list_of;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
 use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, safe_int_column, text_column,
 };
@@ -132,8 +135,16 @@ static CANCEL_UNDELIVERED_SQL: LazyLock<String> =
 static RETARGET_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE queue_items SET target_run_id = @run_id, updated_at = @now,
-      continue_at_version = NULL
-  WHERE id = @id AND state = '{}'",
+      continue_at_version = NULL, payload = COALESCE(@followup, payload)
+  WHERE id = @id AND state = '{}'
+    AND (@followup IS NULL OR (
+        session_id = @session AND device_id = @device
+        AND target_run_id = json_extract(@followup, '$.followup.childRunId')
+        AND child_handle = json_extract(@followup, '$.followup.childHandle')
+        AND target_run_id <> @run_id
+        AND json_type(payload, '$.followup') IS NULL
+        AND json_type(payload, '$.agentMessage') IS NULL
+        AND provider_message_id IS NULL AND delivery_retry IS NULL))",
         <&'static str>::from(QueueItemState::Queued)
     )
 });
@@ -321,6 +332,23 @@ impl QueueItemBody {
     }
 }
 
+/// Instructions to the agent that owns a native helper. The person's own words stay on
+/// the helper's queue and in its transcript.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HelperFollowup {
+    /// Only the provider that owns the native helper can receive this instruction.
+    pub provider: ProviderId,
+    /// The helper receiving the words.
+    pub child_handle: ChildHandle,
+    /// Its last run, whose transcript takes the message.
+    pub child_run_id: RunId,
+    /// Whether the helper belongs to the session lead's provider conversation.
+    pub through_lead: bool,
+    /// The instruction only the provider reads.
+    pub instruction: MessageText,
+}
+
 /// What a queued message carries: the words and what rides with them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -336,6 +364,9 @@ pub struct QueueMessageBody {
     /// The person's explicit choices, limited to this message and its own caller.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_picks: Vec<QueuedAgentPick>,
+    /// A native helper reached through the conversation that started it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followup: Option<Box<HelperFollowup>>,
     /// Present on a task another agent opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge_task: Option<Box<BridgeTask>>,
@@ -545,10 +576,28 @@ pub fn cancel_undelivered_statement(id: &QueueItemId, now: &WireInstant) -> Writ
 }
 
 /// The statement that points a waiting item at the run it now goes to; refused once it has left.
-pub fn retarget_statement(id: &QueueItemId, run_id: &RunId, now: &WireInstant) -> WriteStatement {
+pub fn retarget_statement(
+    item: &QueueItemRecord,
+    run_id: &RunId,
+    now: &WireInstant,
+) -> WriteStatement {
+    // Only the first move from the child's queue adds the instruction. Later
+    // changes of the owner's turn keep the persisted payload untouched.
+    let followup = item
+        .body
+        .as_message()
+        .and_then(|body| body.followup.as_ref())
+        .filter(|followup| item.target_run_id == Some(followup.child_run_id))
+        .map(|_| {
+            serde_json::to_string(&item.body).expect("a body of typed members serializes to JSON")
+        });
+    let id = item.id;
     WriteStatement {
         sql: Cow::Borrowed(RETARGET_SQL.as_str()),
         bindings: StatementBindings::Named(vec![
+            nullable_text_binding("@followup", followup.as_deref()),
+            text_binding("@session", item.session_id.text().as_str()),
+            nullable_text_binding("@device", item.device_id.as_ref().map(DeviceId::as_str)),
             text_binding("@id", id.text().as_str()),
             text_binding("@run_id", run_id.text().as_str()),
             text_binding("@now", now.as_str()),
@@ -747,8 +796,8 @@ impl<'reader> QueueItemReader<'reader> {
 }
 
 /// The item a row of `COLUMNS` holds; fails with `rusqlite::Error::FromSqlConversionFailure` when a
-/// value does not read as its type. The payload is written only by `insert_queue_item_statement`,
-/// from a typed body.
+/// value does not read as its type. Both insertion and the first helper
+/// follow-up write the payload from a typed body.
 pub fn record_of(row: &Row<'_>) -> rusqlite::Result<QueueItemRecord> {
     let state: QueueItemState = text_column(row, 2, closed_word)?;
     let reason = read_reason(row)?;

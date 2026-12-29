@@ -16,11 +16,14 @@ use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading
 use sidekicks_provider::driver::rewind::{
     RewindConversationParams, RewindConversationResult, RewindTargetPresence,
 };
-use sidekicks_provider::driver::run_control::{FindTakenMessagesParams, TakenMessages};
+use sidekicks_provider::driver::run_control::{
+    FindTakenMessagesParams, ReceiptTarget, TakenMessages,
+};
 use sidekicks_provider::driver::session_control::{
     CloseSessionParams, DriverResumeResult, MoveSessionToForkParams, MoveSessionToForkResult,
     ProviderBuildTarget, PurgeSessionParams, ResumeSessionParams, SessionCloseCause,
 };
+use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_std::mutex_lock::lock;
 use tokio::time::{Instant, timeout_at};
@@ -57,34 +60,41 @@ struct ClaudeSessionClose {
 }
 
 impl ClaudeDriver {
-    async fn record_file(&self, session_id: SessionId) -> Result<PathBuf, DriverError> {
+    async fn record_file(
+        &self,
+        session_id: SessionId,
+        relay: Option<&RuntimeBinding>,
+    ) -> Result<PathBuf, DriverError> {
         let missing = || {
             DriverError::Internal(
                 format!("no Claude Code conversation of session {session_id} is known").into(),
             )
         };
-        let (home, guest, handle) = if let Some(known) = self.last_conversation(session_id) {
+        let (home, guest, handle) = if relay.is_none()
+            && let Some(known) = self.last_conversation(session_id)
+        {
             let home = known.config_folder().ok_or_else(missing)?;
+            self.sources
+                .check_conversation_home(&home, known.guest.as_deref())
+                .await?;
             (home, known.guest, known.provider_session_id)
         } else {
             // After a daemon restart a file read needs neither sign-in nor a surviving worktree.
-            let leg = self
-                .read_session_leg(session_id)
-                .await?
-                .ok_or_else(missing)?;
-            let handle = leg.resume_handle.ok_or_else(missing)?;
-            let guest = self.sources.session_files_guest(session_id).await?;
-            let account = &leg.spawn_config.provider_account_id;
-            let home =
-                match read_claude_conversation_home(&leg.runtime_metadata).map_err(internal)? {
-                    Some(home) => home,
-                    None => self.sources.bound_home(account, guest.as_deref())?,
-                };
+            let stored;
+            let (leg, read) = match relay {
+                Some(binding) => (binding, WriterRead::AfterExit),
+                None => {
+                    stored = self
+                        .read_session_leg(session_id)
+                        .await?
+                        .ok_or_else(missing)?;
+                    (&stored, WriterRead::Launch)
+                }
+            };
+            let handle = leg.resume_handle.clone().ok_or_else(missing)?;
+            let (home, guest, _) = self.sources.saved_home(session_id, leg, read).await?;
             (home, guest, handle)
         };
-        self.sources
-            .check_conversation_home(&home, guest.as_deref())
-            .await?;
         let folder = sidekicks_platforms::wsl::host_path(guest.as_ref().map(|g| &g.place), &home);
         find_claude_conversation_file(&folder, &handle)
             .await
@@ -101,7 +111,7 @@ impl ClaudeDriver {
         &self,
         params: ReadRecordParams,
     ) -> Result<RecordReading, DriverError> {
-        let mut file = self.record_file(params.session_id).await?;
+        let mut file = self.record_file(params.session_id, None).await?;
         if let Some(helper) = &params.subagent_id {
             let id = helper.as_str();
             if id.contains(['/', '\\']) {
@@ -703,11 +713,22 @@ impl ClaudeDriver {
         if messages.is_empty() {
             return Ok(TakenMessages::default());
         }
-        if params.helper.is_some() {
-            // A session file cannot attest to a helper's own hook receipt.
-            return Ok(TakenMessages::from_record(&messages, |_| false, false));
-        }
-        let file = self.record_file(session_id).await?;
+        let (relay, lead) = match params.target {
+            None => (None, true),
+            Some(ReceiptTarget::Relay {
+                binding,
+                through_lead,
+            }) if binding.provider_name == crate::DESCRIPTOR.provider_id()
+                && Some(binding.run_id) == params.run_id =>
+            {
+                (Some(binding), through_lead)
+            }
+            // A session file cannot attest to a helper's hook or another owner's write.
+            Some(ReceiptTarget::Helper { .. } | ReceiptTarget::Relay { .. }) => {
+                return Ok(TakenMessages::from_record(&messages, |_| false, false));
+            }
+        };
+        let file = self.record_file(session_id, relay.as_deref()).await?;
         let asked: Vec<String> = messages
             .iter()
             .map(|message| message.provider_id.to_string())
@@ -718,7 +739,8 @@ impl ClaudeDriver {
         Ok(TakenMessages::from_record(
             &messages,
             |id| found.taken.contains(id),
-            found.complete && self.starts_process(session_id),
+            // A lead slot says nothing about an independent agent's process.
+            found.complete && lead && self.starts_process(session_id),
         ))
     }
 

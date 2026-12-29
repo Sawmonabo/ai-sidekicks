@@ -16,7 +16,7 @@ use sidekicks_provider::driver::native_helpers::IdleHelperTarget;
 use super::lookup::{HelperBindings, HelperCarrier, helper_owner};
 use super::read::{AgentTreeReadError, ResolvedChild, resolve_child};
 use super::store::{AgentTreeNode, read_node};
-use super::{agent_queue_handle, child_queue_agent, helper_owner_available, latest_child_run};
+use super::{HelperConversation, agent_queue_handle, child_queue_agent, latest_child_run};
 use crate::agents::projection::AgentRow;
 use crate::queue_store::{AgentMessageRoute, QueueItemReader, bridge};
 use crate::run::agent::{RunAgentReadError, RunAgentReader, read_session_lead};
@@ -134,14 +134,12 @@ pub(crate) fn direct_parent(
     let session = node.session_id;
     let provider = &node.provider_name;
     let lead = read_session_lead(reader, &session, bound)?.map(|lead| lead.agent_id);
-    let independent = if lead == Some(owner) {
-        None
-    } else {
-        latest_child_run(reader, session, owner, bound)?
-    };
-    if !helper_owner_available(owner, lead, independent.as_ref()) {
+    let Some(conversation) = HelperConversation::resolve(owner, lead, |agent| {
+        latest_child_run(reader, session, agent, bound)
+    })?
+    else {
         return Ok(None);
-    }
+    };
     if let Some(handle) = &node.parent_child_handle {
         let Some(parent) = read_node(reader, handle)?.filter(|parent| {
             parent.session_id == session
@@ -159,12 +157,14 @@ pub(crate) fn direct_parent(
     if node.parent_subagent_id.is_some() {
         return Ok(None);
     }
-    let run = if let Some(agent) = independent {
-        agent.run_id
-    } else if let Some(lead) = QueueItemReader::new(reader).read_current_lead_run(&session)? {
-        lead.run_id
-    } else {
-        return Ok(None);
+    let run = match conversation {
+        HelperConversation::Agent { run, .. } => run.run_id,
+        HelperConversation::Lead => {
+            let Some(lead) = QueueItemReader::new(reader).read_current_lead_run(&session)? else {
+                return Ok(None);
+            };
+            lead.run_id
+        }
     };
     let Some(row) = RunStateReader::new(reader).read_run_parentage(&run)? else {
         return Ok(None);

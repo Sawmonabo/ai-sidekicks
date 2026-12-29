@@ -76,7 +76,7 @@ pub mod spend_hold;
 pub(crate) mod start;
 mod workflow;
 
-pub(crate) use self::agent::Dispatch;
+pub(crate) use self::agent::{Dispatch, followup_owner};
 pub(crate) use self::opening::RunOpenings;
 
 /// How long a queued run waits for the memory gate before its messages are not delivered, and
@@ -516,7 +516,7 @@ impl QueueAdmission {
                 }
             };
             let start_failed = QueueItemDeliveryFailureCause::StartFailed;
-            let (opening, driver_opening) = loop {
+            let (mut opening, mut driver_opening) = loop {
                 match self.run_first_compactions(session_id, run_id, None).await? {
                     CompactionsRun::Ran { has_ended } => has_ended_item |= has_ended,
                     // The run stays queued for the daemon's next start.
@@ -580,6 +580,15 @@ impl QueueAdmission {
                             pending = self.pending_reservation(run_id);
                             continue;
                         }
+                        if binding.hand_over.is_none()
+                            && !self
+                                .accepts_opening(run_id, &opening, driver.as_ref(), start_failed)
+                                .await?
+                        {
+                            has_ended_item = true;
+                            pending = self.pending_reservation(run_id);
+                            continue;
+                        }
                         if let Some((source, prompt)) = &initial.prompt
                             && *source == provider
                             && binding.hand_over.is_none()
@@ -595,8 +604,8 @@ impl QueueAdmission {
                         if binding.hand_over.is_some()
                             && matches!(opening.body, QueueItemBody::Review { .. })
                         {
-                            // Reviews use a separate provider request. Leave it queued behind the
-                            // daemon's brief, so the review still runs as the provider's own next turn.
+                            // Reviews use a separate provider request. Leave the review
+                            // queued for the turn after the daemon's brief.
                             self.deps.openings.remove(run_id);
                             break (None, DriverOpening::for_brief());
                         }
@@ -607,7 +616,7 @@ impl QueueAdmission {
                         self.deps.openings.remove(run_id);
                         pending = self.pending_reservation(run_id);
                     }
-                    // Compactions and canceled openings can leave a run with nothing to open.
+                    // Compactions and refused follow-ups can leave a run with nothing to open.
                     None if has_ended_item && is_placed => {
                         return self
                             .stop_emptied_run(&hold, run_id, Vec::new(), Vec::new())
@@ -641,6 +650,22 @@ impl QueueAdmission {
             } else {
                 None
             };
+            // Only a confirmed move can displace a helper. Keep its reservation until then.
+            if switch_hold.is_some()
+                && let Some(item) = &opening
+                && item
+                    .body
+                    .as_message()
+                    .is_some_and(|message| message.followup.is_some())
+            {
+                let _queue = self.deps.session_lock.hold_session(session_id).await;
+                if !self
+                    .accepts_opening(run_id, item, driver.as_ref(), start_failed)
+                    .await?
+                {
+                    (opening, driver_opening) = (None, DriverOpening::for_brief());
+                }
+            }
             let hand_over = binding.hand_over.clone();
             let follow = hand_over.as_ref().and_then(|_| {
                 self.deps

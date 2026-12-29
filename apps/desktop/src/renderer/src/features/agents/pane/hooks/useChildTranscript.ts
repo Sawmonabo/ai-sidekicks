@@ -4,6 +4,7 @@ import { RUN_INITIAL_STATE } from "@ai-sidekicks/contracts/run/state";
 import { runStateOfEventType } from "@ai-sidekicks/contracts/transcript/run-facts";
 import { decodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
 import { TRANSCRIPT_READ_LIMIT_MAX } from "@ai-sidekicks/contracts/transcript/limits";
+import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
 import {
   appendTranscriptChange,
   childTranscriptRow,
@@ -50,23 +51,54 @@ export function useChildTranscript(
     const rejoining = opened.current !== childRunId;
     opened.current = childRunId;
     const current = parent.snapshot();
+    const joined =
+      page.joinedThrough === undefined ? undefined : decodeEventCursor(page.joinedThrough);
     const gap =
-      page.joinedThrough !== undefined &&
+      joined !== undefined &&
       (current.transcriptTail.following !== "live" ||
-        (current.transcript[0]?.sequence ?? current.cursor) >
-          decodeEventCursor(page.joinedThrough) + 1 ||
+        (current.transcript[0]?.sequence ?? current.cursor) > joined + 1 ||
         current.releasedStretches.length > 0);
-    if (
-      page.status === "summarized" ||
-      (rejoining && gap && page.status === "expanded" && !page.hasUnreadEntries)
-    ) {
+    // An earlier page keeps its place, but a message on it may have left the queue.
+    const stale = page.hasUnreadEntries
+      ? joined !== undefined &&
+        current.cursor > joined &&
+        page.entries.some(
+          (row) => payloadOf(row, USER_MESSAGE_EVENT_TYPE)?.queueItemId !== undefined,
+        )
+      : gap;
+    if (page.status === "summarized" || (rejoining && stale && page.status === "expanded")) {
       readPage(childRunId, page.afterCursor);
     }
   }, [page, parent, readPage, childRunId]);
 
   useLayoutEffect(() => {
     const ownRuns = new Set([childRunId, ...page.earlierRunIds]);
-    const belongs = (event: ProjectedSessionEvent): boolean => {
+    const belongs = (
+      event: ProjectedSessionEvent,
+      held: readonly ProjectedSessionEvent[],
+    ): boolean => {
+      // Admission names the receiving run. Edits and removals have no run stamp.
+      // Follow the original send's identity without changing the event's attribution.
+      const outcome =
+        payloadOf(event, "agent.queueItem.admitted") ??
+        payloadOf(event, "agent.queueItem.canceled") ??
+        payloadOf(event, "agent.queueItem.superseded");
+      if (outcome) {
+        const { queueItemId } = outcome;
+        if (
+          held.some((row) => payloadOf(row, USER_MESSAGE_EVENT_TYPE)?.queueItemId === queueItemId)
+        )
+          return true;
+        if (page.hasUnreadEntries || (!isNative && agentId === undefined)) return false;
+        return store.sentMessages
+          .snapshot()
+          .some(
+            (send) =>
+              send.kind === "sent" &&
+              (send.queueItemId === queueItemId || send.editOf === queueItemId),
+          );
+      }
+      if (page.hasUnreadEntries) return false;
       const returned = payloadOf(event, "agent.queueItem.handedBack");
       if (returned)
         return (
@@ -102,11 +134,11 @@ export function useChildTranscript(
     // A fragment can advance a row that began inside the page. Compare its own watermark
     // with the page, not just the creation event's sequence.
     const append = (arrivals: readonly ProjectedSessionEvent[]): boolean => {
-      if (page.hasUnreadEntries) return false;
       let next: ProjectedSessionEvent[] | undefined;
       const through = Math.max(readThrough, events.at(-1)?.sequence ?? -1);
       for (const event of arrivals) {
-        if ((event.joinedThrough ?? event.sequence) <= through || !belongs(event)) continue;
+        if ((event.joinedThrough ?? event.sequence) <= through || !belongs(event, next ?? events))
+          continue;
         if (event.joinedThrough !== undefined) {
           const index = (next ?? events).findLastIndex((row) => row.id === event.id);
           const held = (next ?? events)[index];
@@ -120,7 +152,8 @@ export function useChildTranscript(
         }
       }
       if (next === undefined) return false;
-      events = next.slice(-TRANSCRIPT_READ_LIMIT_MAX);
+      // Only a held send's own outcome may join an earlier page. Keep that page's first row.
+      events = page.hasUnreadEntries ? next : next.slice(-TRANSCRIPT_READ_LIMIT_MAX);
       return true;
     };
     append(store.snapshot().transcript);

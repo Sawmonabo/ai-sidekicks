@@ -24,6 +24,18 @@ use tokio::sync::watch;
 
 use crate::delivery::chain::SessionChain;
 
+/// Only a native helper's own input waits for its hook or provider echo.
+/// A relay keeps the child's address but is delivered to the owning agent.
+pub(super) fn is_native_input(item: &QueueItemRecord) -> bool {
+    item.body
+        .as_message()
+        .is_some_and(|message| message.followup.is_none())
+        && item
+            .child_handle
+            .as_ref()
+            .is_some_and(|handle| child_queue_agent(handle).is_none())
+}
+
 /// How a message reached its provider: by the driver, which answered how it takes messages at the
 /// hand, or by the continue of a paused run, which delivers the messages that waited for it.
 #[derive(Clone, Copy, Debug)]
@@ -590,12 +602,7 @@ impl DeliveryState {
             let item = Borrow::<QueueItemRecord>::borrow(item);
             // Let the driver reclaim a waiting hook message or report a direct
             // write as taken. Neither belongs to the lead's next turn.
-            let route = if item.body.as_message().is_some()
-                && item
-                    .child_handle
-                    .as_ref()
-                    .is_some_and(|handle| child_queue_agent(handle).is_none())
-            {
+            let route = if is_native_input(item) {
                 let withdrawable = |handing: MessageHanding| MessageHanding {
                     can_withdraw: true,
                     kept_by_process: false,

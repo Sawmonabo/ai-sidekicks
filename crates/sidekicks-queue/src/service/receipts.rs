@@ -121,8 +121,8 @@ impl SendKey {
         self.read_for(pool, session, false).await
     }
 
-    /// Only the original queue can claim a request digest. A helper's direct
-    /// send can never take the receipt of a lead action with the same key.
+    /// Only the original queue can claim a request digest. A native helper
+    /// keeps its child handle even when its owner carries the follow-up.
     pub(crate) async fn read_for(
         &self,
         pool: &DatabaseReadPool,

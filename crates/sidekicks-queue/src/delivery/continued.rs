@@ -37,7 +37,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use crate::delivery::bridge::requires_recipient;
 use crate::delivery::run_end::{failed_delivery, not_delivered_ends};
 use crate::delivery::state::{
-    HandReply, HandRoute, HandedMessage, PendingReceipt, is_kept_by_process,
+    HandReply, HandRoute, HandedMessage, PendingReceipt, is_kept_by_process, is_native_input,
 };
 use crate::delivery::{DeliveryError, QueueDelivery, needs_speed_opening, reordered_of};
 use crate::provider_session::held_run_continue::{HeldContinueMessages, KeptInput, KeptMessages};
@@ -130,7 +130,7 @@ impl QueueDelivery {
             let recipient = self.bridge_recipient(session_id, run_id).await;
             let mut accepted = Vec::new();
             for item in items {
-                if let Err(error) = recipient.check_item(&item, driver.as_ref()) {
+                if let Err(error) = recipient.check_item(&item, driver.as_ref()).await {
                     let outcome = failed_delivery(
                         QueueItemDeliveryFailureCause::ContinueFailed,
                         Some(&error),
@@ -353,7 +353,7 @@ impl QueueDelivery {
             if let Some(item) = read::item::<DeliveryError>(&self.shared.deps.pool, id).await?
                 && item.session_id == session_id
                 && item.target_run_id == Some(lead_run_id)
-                && item.child_handle.is_none()
+                && item.goes_to_lead()
                 && item.state == RecordedQueueItemState::Queued
             {
                 items.push(item);
@@ -394,7 +394,7 @@ impl QueueDelivery {
             .retain_hands(|handed| handed.run_id != run_id || !is_kept_without_process(handed));
     }
 
-    /// Only physical inputs left by the previous process need a history check.
+    /// Only physical helper inputs and relays from the previous process need a history check.
     /// A live hand or a held continuation keeps ownership of its own receipt.
     pub async fn helper_dispatches_after_restart(
         &self,
@@ -409,9 +409,12 @@ impl QueueDelivery {
                 let queue = QueueItemReader::new(reader);
                 let mut dispatched = Vec::new();
                 for item in queue.public_waiting_for_run(&run)? {
-                    if item.child_handle.is_some()
-                        && item.body.as_message().is_some()
-                        && queue.dispatch(session, item.id)?.provider_id.is_some()
+                    if item.session_id != session {
+                        continue;
+                    }
+                    if (is_native_input(&item)
+                        && queue.dispatch(session, item.id)?.provider_id.is_some())
+                        || queue.relay_needs_receipt(&item)?
                     {
                         dispatched.push(item);
                     }

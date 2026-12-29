@@ -59,9 +59,11 @@ use crate::refusals::conversation_unavailable;
 
 mod approval;
 mod dispatch;
+mod followup;
 mod reattach;
 
 use approval::ApprovalTurn;
+pub(crate) use followup::{HelperParent, followup_owner, helper_followup};
 
 /// An existing agent's next turn or a message reopening an interrupted turn.
 #[derive(Clone, Copy)]
@@ -709,6 +711,9 @@ impl AgentStart {
         let deps = &self.admission.deps;
         let (expected_handle, message) = match &self.input {
             AgentInput::Message(message) => {
+                deps.delivery
+                    .check_followup(message, self.run_id, self.driver.as_ref())
+                    .await?;
                 let OpeningItem::Ready(item) = DriverOpening::of(message)
                     .ok_or("the agent's opening is not a message")?
                     .item
@@ -768,6 +773,11 @@ impl AgentStart {
             return approval
                 .open(self, binding_id, step_bound, &session.provider_account_id)
                 .await;
+        }
+        if let Some(queued) = self.input.message() {
+            deps.delivery
+                .check_followup(queued, self.run_id, self.driver.as_ref())
+                .await?;
         }
         let (message_id, item) = message.ok_or("the agent has no opening item")?;
         let mut params = StartRunParams {

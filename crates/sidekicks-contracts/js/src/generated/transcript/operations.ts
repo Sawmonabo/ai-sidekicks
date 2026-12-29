@@ -398,6 +398,14 @@ export type TranscriptChildRunExpandResponse =
        * The newest event the page's rows joined their pieces through.
        */
       joinedThrough: EventCursor;
+      /**
+       * Later receipts, removals and replacements for messages on this page, through
+       * `joinedThrough`. They leave `nextCursor` at the end of the page.
+       *
+       * @minItems 1
+       * @maxItems 256
+       */
+      queueOutcomes?: [TranscriptReadRow, ...TranscriptReadRow[]];
     }
   | {
       /**

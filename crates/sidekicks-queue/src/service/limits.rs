@@ -161,7 +161,7 @@ impl RunQueue {
                             }
                             Some(agent_queue_handle(agent))
                         }
-                        // The step owns its opening, cancellation and continuation, even while held.
+                        // The step owns its opening and continuation, even while held.
                         _ => continue,
                     };
                     runs.push(LimitedRun { handle, key });
@@ -301,6 +301,7 @@ impl RunQueue {
                 version: run.version,
                 handle: None,
                 is_stopped: false,
+                has_waiting_relay: false,
             });
             // A refused direct press must not turn into a later automatic
             // send. A new press can request this exact end again.
@@ -451,12 +452,6 @@ impl RunQueue {
     ) -> Result<bool, QueueError> {
         let session_id = *hold.key();
         let run_id = release.run_id;
-        if !self.limit_target_is_current(hold, release).await? {
-            self.writer
-                .write(vec![forget_limit_release(&release.key)])
-                .await?;
-            return Ok(false);
-        }
         if self.delivery.is_held_for_interrupt(run_id) {
             return Ok(false);
         }
@@ -466,7 +461,18 @@ impl RunQueue {
                 if self.delivery.is_message_kept_for_run(session_id, run_id) {
                     return Ok::<_, QueueError>(None);
                 }
+                if !self.limit_target_is_current(hold, release).await? {
+                    self.writer
+                        .write(vec![forget_limit_release(&release.key)])
+                        .await?;
+                    return Ok(None);
+                }
                 let waiting = read::public_waiting::<QueueError>(&self.pool, run_id).await?;
+                if release.has_waiting_relay
+                    && self.lifecycle.helper_input_held(session_id, &waiting)
+                {
+                    return Ok(None);
+                }
                 let mut grants = Vec::new();
                 for item in waiting {
                     if item.body.as_message().is_none()
@@ -477,6 +483,10 @@ impl RunQueue {
                     grants.push(continue_waiting_statement(run_id, item.id));
                 }
                 if grants.is_empty() {
+                    if release.has_waiting_relay {
+                        self.writer.write(vec![release.consume()]).await?;
+                        return Ok(None);
+                    }
                     return Ok(Some(true));
                 }
                 grants.push(release.consume());
@@ -492,6 +502,10 @@ impl RunQueue {
                     self.lifecycle
                         .continue_interrupted_run(hold, run_id)
                         .await?;
+                } else if release.has_waiting_relay {
+                    // The owner's opening also needs this session hold. Move the older
+                    // input first, after leaving the delivery chain that settlement drains.
+                    self.lifecycle.settle_end(hold, run_id).await?;
                 } else {
                     self.lifecycle.settle_ended_run(session_id, run_id);
                 }
@@ -588,8 +602,8 @@ impl RunQueue {
         let result = self
             .steer_under_hold(hold, request, release.device.clone(), Some(release))
             .await;
-        // A release grants one continuation on this recipient. A provider
-        // without direct input must not keep retrying it in the background.
+        // A release grants one continuation on this recipient. A refused
+        // route must not keep retrying it in the background.
         if matches!(&result, Err(QueueError::Refused(error))
             if error.code == RefusalCode::AgentChildRunControlRefused)
         {

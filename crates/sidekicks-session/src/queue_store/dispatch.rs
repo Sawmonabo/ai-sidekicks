@@ -12,7 +12,7 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::stored_column::optional_text_column;
 
-use super::QueueItemReader;
+use super::{QueueItemReader, QueueItemRecord};
 use crate::run::read::{SessionRun, session_run_of_row};
 
 // A provider's terminal event can commit before the queue records its echo.
@@ -25,7 +25,10 @@ static PENDING_HELPER_DISPATCHES: LazyLock<SessionScopedSql> = LazyLock::new(|| 
                AND runs.session_id = queue_items.session_id
              WHERE queue_items.state = '{}' AND queue_items.child_handle IS NOT NULL
                AND queue_items.provider_message_id IS NOT NULL
-               AND runs.reached_by = '{}' {scope}",
+               AND (runs.reached_by = '{}' OR
+                    (queue_items.device_id IS NOT NULL
+                     AND json_type(queue_items.payload, '$.followup') = 'object'
+                     AND queue_items.delivery_retry IS NOT 0)) {scope}",
             <&'static str>::from(QueueItemState::Queued),
             <&'static str>::from(ChildRunProvenance::ProviderSubagent),
         )
@@ -42,13 +45,23 @@ pub struct Dispatch {
 }
 
 impl QueueItemReader<'_> {
-    /// The native helper runs with a physical write still awaiting a receipt,
-    /// across the startup listing or in one session after a projection rebuild.
+    /// The runs with outstanding helper writes, including the owning conversation
+    /// of a relay, across startup or in one session after a projection rebuild.
     pub fn pending_helper_dispatches(
         &self,
         session: Option<&SessionId>,
     ) -> rusqlite::Result<Vec<SessionRun>> {
         PENDING_HELPER_DISPATCHES.query(self.reader, session, session_run_of_row)
+    }
+
+    /// A device relay needs its owner's record only after a physical write.
+    /// A reserved but unused retry already has proof the first write was absent.
+    pub fn relay_needs_receipt(&self, item: &QueueItemRecord) -> rusqlite::Result<bool> {
+        if item.relay().is_none() {
+            return Ok(false);
+        }
+        let dispatch = self.dispatch(item.session_id, item.id)?;
+        Ok(dispatch.provider_id.is_some() && dispatch.retry_used != Some(false))
     }
 
     /// The last write, or a row with no id for a message still held locally.

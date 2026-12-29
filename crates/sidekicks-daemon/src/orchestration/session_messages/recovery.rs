@@ -514,7 +514,7 @@ impl SessionMessageService {
             .find_taken_messages(FindTakenMessagesParams {
                 session_id: context.target_session_id,
                 run_id: opening,
-                helper: None,
+                target: None,
                 message_ids: vec![id],
             })
             .await?;

@@ -295,6 +295,7 @@ impl QueueDelivery {
                 .bridge_recipient(session_id, run_id)
                 .await
                 .check_item(&item, driver)
+                .await
         {
             chain_of(&self.lock_state(), session_id).mark_in_flight(None);
             return self
@@ -388,16 +389,18 @@ impl QueueDelivery {
         } else {
             None
         };
-        let answers = join_all(items.iter().zip(payloads).map(|((_, item), payload)| {
+        let mut steers: Vec<futures::future::BoxFuture<'_, _>> = Vec::with_capacity(items.len());
+        for ((_, item), payload) in items.iter().zip(payloads) {
             if let Some(recipient) = &recipient
-                && let Err(error) = recipient.check_item(item, driver)
+                && let Err(error) = recipient.check_item(item, driver).await
             {
-                return Box::pin(std::future::ready(Err(error)))
-                    as futures::future::BoxFuture<'_, _>;
+                steers.push(Box::pin(std::future::ready(Err(error))));
+            } else {
+                let steer = steer_of(item.id, payload, run_id, run.version);
+                steers.push(driver.apply_intervention(steer));
             }
-            driver.apply_intervention(steer_of(item.id, payload, run_id, run.version))
-        }))
-        .await;
+        }
+        let answers = join_all(steers).await;
         chain_of(&self.lock_state(), session_id).mark_in_flight(None);
         for ((number, item), answer) in items.iter().zip(answers) {
             if let Err(error) = answer {
@@ -643,9 +646,9 @@ impl QueueDelivery {
             .pool
             .read(ReadLength::Short, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
-                if !RunStateReader::new(&snapshot)
+                if RunStateReader::new(&snapshot)
                     .read_run(&recipient)?
-                    .is_some_and(|run| run.session_id == session)
+                    .is_none_or(|run| run.session_id != session)
                 {
                     return Ok(false);
                 }

@@ -10,6 +10,7 @@ use sidekicks_agent::definition::run_start_resolution::{
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::run::children::AgentChildRunControlRefusedReason;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::agent_run::{
@@ -29,9 +30,12 @@ use sidekicks_provider::runtime_binding::store::{
 use sidekicks_session::agents::entry::compose_agent_entry;
 use sidekicks_session::agents::projection::read_agent_row;
 use sidekicks_session::directory::provider_port::SessionProviderOpening;
-use sidekicks_session::run::agent::RunAgentReadError;
+use sidekicks_session::queue_store::HelperFollowup;
+use sidekicks_session::run::agent::{RunAgentReadError, RunAgentReader};
 use sidekicks_session::run::stored_leg::read_agent_leg;
 use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::session::read::session_read_bound;
 use sidekicks_workflow::engine::ports::PortError;
 use sidekicks_workspace::run_setup_gates::{RunSetupContext, RunSetupGate as _};
 use sidekicks_workspace::working_folder::read_working_folder;
@@ -39,6 +43,9 @@ use sidekicks_workspace::working_folder::read_working_folder;
 use super::errors::ProviderSessionError;
 use super::{ProviderSessions, spawn_config_of};
 use crate::admission::agent::AgentOpening;
+use crate::admission::followup_owner;
+use crate::error::QueueError;
+use crate::refusals::conversation_unavailable;
 
 // Read the lead snapshot committed at birth or on another Try it. Its folder and
 // memory switch follow the session across a move or a restart.
@@ -107,6 +114,40 @@ impl LeadOpening {
 }
 
 impl ProviderSessions {
+    /// A new delivery must reach the agent whose current conversation still owns the helper.
+    /// Receipts for earlier attempts remain valid even after a switch.
+    pub(crate) async fn followup_recipient(
+        &self,
+        session: SessionId,
+        run: RunId,
+        helper: &HelperFollowup,
+        driver: &dyn ProviderDriver,
+    ) -> Result<AgentId, DriverError> {
+        let unavailable =
+            || conversation_unavailable(AgentChildRunControlRefusedReason::ProviderRefused);
+        let bound = session_read_bound(&*self.deps.read_damaged_from_sequence, &session, None);
+        let original = helper.clone();
+        let recipient = self
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                let (agent, child) =
+                    RunAgentReader::new(&snapshot).read_conversation_binding(&session, &run)?;
+                let owner = followup_owner(&snapshot, session, &original, bound)?;
+                Ok::<_, QueueError>(owner.filter(|id| child.is_none() && *id == agent.agent_id))
+            })
+            .await
+            .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        let providers = &self.deps.providers;
+        if !providers.matches_driver(&helper.provider, driver)?
+            || driver.has_held_helper(helper.child_run_id)
+        {
+            return Err(unavailable().into());
+        }
+        recipient.ok_or_else(|| unavailable().into())
+    }
+
     /// Sets a saved lead's goal on its first running turn. The provider has already taken the
     /// opening message, so a refusal posts a notice without returning that message for a retry.
     pub(crate) async fn set_initial_goal(
