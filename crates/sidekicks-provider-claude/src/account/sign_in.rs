@@ -547,7 +547,7 @@ impl Flow {
                 return Ok((manual_url, ProviderSignInArm::DeviceCode));
             }
             Ok(SignInReply::Refused(Some(reason))) => {
-                keep_error_line(reason.as_bytes(), &mut last_error)
+                keep_error_line(reason.as_bytes(), &mut last_error);
             }
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof && errors_open => {
                 self.drain_errors(line, &mut last_error).await;

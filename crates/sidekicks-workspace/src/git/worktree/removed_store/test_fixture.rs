@@ -266,7 +266,7 @@ impl KeptCopyFixture {
             place: None,
             kept_folder: kept_folder.clone(),
         });
-        move_worktree_aside(
+        Box::pin(move_worktree_aside(
             KeptCopyTools {
                 git: &self.git,
                 place: None,
@@ -283,7 +283,7 @@ impl KeptCopyFixture {
                 copy: &copy,
             },
             &row_writes,
-        )
+        ))
         .await
         .expect("the tree moves aside");
         self.worktrees

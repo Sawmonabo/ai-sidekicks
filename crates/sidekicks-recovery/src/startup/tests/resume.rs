@@ -28,6 +28,7 @@ use sidekicks_provider::driver::session_control::{
     ContinueReceipt, DriverResumeResult, EndKeptTurnsParams, KeptRunTurns, KeptTurnsEnding,
     ProviderTurnAnswer, ResumeSessionParams, ResumedRunAnswer,
 };
+use sidekicks_provider::runtime_binding::store::metadata::LiveRoutePatch;
 use sidekicks_provider::runtime_binding::test_store::spawned_build;
 use sidekicks_session::queue_store::{QueueItemReader, RecordedQueueItemState};
 use sidekicks_session::run::engine::test_fixture::{insert_run, stored_run_state};
@@ -566,7 +567,7 @@ pub(super) fn resumed_on(
             .held_run_continue
             .as_ref()
             .map(|held| ContinueReceipt::Delivered(held.lead_run_id)),
-        live_route: Default::default(),
+        live_route: LiveRoutePatch::default(),
         binding_id,
         resume_handle: NonEmptyText::new(params.resume_handle.clone()).expect("a resume handle"),
         spawned_version: spawned_build("1.0.1", "/opt/provider/bin"),

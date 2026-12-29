@@ -713,21 +713,20 @@ impl PassFixture {
                 .session_id;
             let now = WireInstant::now();
             let bound = session_read_bound(|_| None, &session_id, None);
-            let agent_id = match read_session_lead(&connection, &session_id, bound)
+            let agent_id = if let Some(lead) = read_session_lead(&connection, &session_id, bound)
                 .expect("the session's lead reads")
             {
-                Some(lead) => lead.agent_id,
-                None => {
-                    let agent_id = new_agent_id();
-                    let created = session_created(
-                        session_id,
-                        agent_id.text().as_str(),
-                        &binding(provider.as_str(), "test-model"),
-                    );
-                    insert_test_event(&connection, session_id, json!(created), None, now.as_str());
-                    project(&connection, session_id, &created);
-                    agent_id
-                }
+                lead.agent_id
+            } else {
+                let agent_id = new_agent_id();
+                let created = session_created(
+                    session_id,
+                    agent_id.text().as_str(),
+                    &binding(provider.as_str(), "test-model"),
+                );
+                insert_test_event(&connection, session_id, json!(created), None, now.as_str());
+                project(&connection, session_id, &created);
+                agent_id
             };
             insert_test_event(
                 &connection,

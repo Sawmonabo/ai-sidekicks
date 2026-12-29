@@ -90,7 +90,7 @@ async fn a_tree_on_a_branch_is_kept_at_the_commit_its_branch_names_as_the_record
         .capture_source(&tree, None)
         .await
         .expect("the tree's record");
-    let kept = keep_saved_state(
+    let kept = Box::pin(keep_saved_state(
         KeptCopyTools {
             git: &git,
             place: None,
@@ -110,7 +110,7 @@ async fn a_tree_on_a_branch_is_kept_at_the_commit_its_branch_names_as_the_record
         },
         &mut false,
         &mut None,
-    )
+    ))
     .await
     .expect("the saved state is kept");
 

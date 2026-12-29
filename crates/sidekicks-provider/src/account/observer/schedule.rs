@@ -33,7 +33,7 @@ const RECOVERY_DELAY: Duration = Duration::from_secs(1);
 pub(super) type ObservationDue = Arc<dyn Fn(ProviderAccountId, Weak<()>, ReadAsker) + Send + Sync>;
 
 /// A completed interactive login needs its first free read as soon as the broker lets go.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FirstRead {
     SignIn(CredentialGeneration),
     After(Duration),

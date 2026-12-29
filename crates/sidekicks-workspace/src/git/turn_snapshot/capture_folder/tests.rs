@@ -19,6 +19,7 @@ use crate::git::process::{
 use crate::git::turn_snapshot::capture::TURN_SNAPSHOT_SUBJECT;
 use crate::git::turn_snapshot::capture_steps::SnapshotCheckout;
 use crate::git::turn_snapshot::command_capture::before_images::BeforeImage;
+use crate::git::turn_snapshot::command_capture::evidence::FileEvidence;
 use crate::git::turn_snapshot::command_capture::{CommandCaptureService, TreeChange};
 use crate::git::turn_snapshot::repack::CapturePacking;
 use crate::git::turn_snapshot::service::test_support::{checkout_of, utf8};
@@ -87,7 +88,7 @@ async fn a_capture_writes_into_its_folder_and_leaves_the_repository_as_it_was() 
             &[],
             None,
             &[],
-            &Default::default(),
+            &FileEvidence::default(),
             Timestamp::from_second(1_800_000_000).expect("the instant is in range"),
         )
         .await

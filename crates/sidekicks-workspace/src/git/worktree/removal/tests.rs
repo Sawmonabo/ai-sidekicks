@@ -189,7 +189,7 @@ impl RemovalFixture {
             place: None,
             kept_folder: kept_folder.clone(),
         });
-        let moved = move_worktree_aside(
+        let moved = Box::pin(move_worktree_aside(
             KeptCopyTools {
                 git: &self.kept.git,
                 place: None,
@@ -203,7 +203,7 @@ impl RemovalFixture {
                 copy: &copy,
             },
             &row_writes,
-        )
+        ))
         .await
         .expect("the tree moves aside");
         (removed_worktree_id, moved.state.record_folder)

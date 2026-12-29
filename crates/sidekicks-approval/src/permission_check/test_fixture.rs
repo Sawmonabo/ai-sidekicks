@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
 use sidekicks_contracts::machine::id::MachineId;
+use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::session::id::UserId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_policy::authorizer::Authorizer;
@@ -88,7 +89,7 @@ pub fn test_permission_check(
         )),
         approvals: Arc::clone(approvals),
         rules: Arc::clone(&rules),
-        live_settings: tokio::sync::watch::channel(Default::default()).1,
+        live_settings: tokio::sync::watch::channel(MachineSettings::default()).1,
         shell_lines: Arc::clone(&shell_lines),
         background_work: Arc::new(BackgroundWorkForms::of_providers(STAND_IN_PROVIDERS)),
         postures: Arc::clone(&postures),

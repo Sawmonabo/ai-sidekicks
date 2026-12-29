@@ -174,7 +174,7 @@ async fn an_interrupted_put_back_is_undone_at_the_next_pass() {
         .expect("the kept copy is listed");
     let kept_folder = Path::new(kept.kept_path.as_str());
     let common_folder = fixture.common_folder();
-    let placed = put_worktree_back_at_free_name(
+    let placed = Box::pin(put_worktree_back_at_free_name(
         fixture.store.put_back_tools(None),
         PutBackAtFreeNameInput {
             kept_folder,
@@ -192,7 +192,7 @@ async fn an_interrupted_put_back_is_undone_at_the_next_pass() {
             store: &fixture.store,
             kept: &kept,
         },
-    )
+    ))
     .await
     .expect("the tree is put back");
     // As a crash leaves it: the tree in its folder, its branch made and the row marked, nothing
@@ -392,7 +392,7 @@ async fn a_put_back_that_finds_its_name_taken_leaves_the_other_put_back_s_hold()
         .expect("the kept copy is listed");
     let common_folder = fixture.common_folder();
 
-    let placed = put_worktree_back_at_free_name(
+    let placed = Box::pin(put_worktree_back_at_free_name(
         fixture.store.put_back_tools(None),
         PutBackAtFreeNameInput {
             kept_folder: Path::new(kept.kept_path.as_str()),
@@ -411,7 +411,7 @@ async fn a_put_back_that_finds_its_name_taken_leaves_the_other_put_back_s_hold()
             },
             is_read: AtomicBool::new(false),
         },
-    )
+    ))
     .await
     .expect("the second put-back takes the next name");
 

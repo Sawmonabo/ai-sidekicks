@@ -1,7 +1,10 @@
+use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::future::ready;
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
+use sidekicks_contracts::daemon::backup::BackupKeptDistributionPart;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_platforms::{make_folder_link, real_path, remove_link};
 use sidekicks_provider::driver::schema::schema_parts;
@@ -435,43 +438,40 @@ impl super::RestoreFiles for NativeLocations {
         root.name() == "agent-memory" && root.place(home) == agent_memory_folder(&data_folder(home))
     }
 
-    fn workflow_captures(
-        _: &Path,
-        _: &rusqlite::Connection,
-    ) -> std::io::Result<std::collections::HashSet<std::path::PathBuf>> {
-        Ok(Default::default())
+    fn workflow_captures(_: &Path, _: &rusqlite::Connection) -> std::io::Result<HashSet<PathBuf>> {
+        Ok(HashSet::default())
     }
 
     fn check_contents(data: &Path, target: &Path) -> std::io::Result<()> {
         super::check_restore_path(data, target)
     }
 
-    async fn prepare(
+    fn prepare(
         &mut self,
         locations: super::RestoreLocations<'_>,
         _: &mut Vec<()>,
-    ) -> std::io::Result<Vec<sidekicks_contracts::daemon::backup::BackupKeptDistributionPart>> {
+    ) -> impl Future<Output = std::io::Result<Vec<BackupKeptDistributionPart>>> {
         assert!(locations.manifest.distribution_parts.is_none());
-        Ok(Vec::new())
+        ready(Ok(Vec::new()))
     }
 
-    async fn stage(&mut self, _: &Path, guests: &mut [()]) -> std::io::Result<()> {
-        assert!(guests.is_empty());
-        Ok(())
+    fn stage(&mut self, _: &Path, guests: &mut [()]) -> impl Future<Output = std::io::Result<()>> {
+        assert_eq!(guests, []);
+        ready(Ok(()))
     }
 
-    async fn change(
+    fn change(
         &mut self,
         _: &Path,
         _: bool,
         guests: &[()],
         _: super::RestoreChange,
-    ) -> std::io::Result<()> {
-        assert!(guests.is_empty());
-        Ok(())
+    ) -> impl Future<Output = std::io::Result<()>> {
+        assert_eq!(guests, []);
+        ready(Ok(()))
     }
 
-    async fn stop(&mut self) -> std::io::Result<()> {
-        Ok(())
+    fn stop(&mut self) -> impl Future<Output = std::io::Result<()>> {
+        ready(Ok(()))
     }
 }

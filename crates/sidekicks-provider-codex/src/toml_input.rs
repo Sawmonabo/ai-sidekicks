@@ -4,7 +4,7 @@ use serde::ser::Error as _;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 
-/// Emit numbers as TOML scalars even when serde_json's arbitrary precision
+/// Emit numbers as TOML scalars even when `serde_json`'s arbitrary precision
 /// representation would serialize them as a private map. An out-of-range
 /// integer must fail instead of losing precision in a float.
 pub(crate) struct TomlInput<'a>(pub(crate) &'a Value);

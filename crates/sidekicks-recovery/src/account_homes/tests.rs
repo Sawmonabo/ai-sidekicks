@@ -9,7 +9,7 @@ use sidekicks_provider::account::credential_home::marks::{
 };
 use sidekicks_provider::account::credential_home::test_legs::RecordedSignOuts;
 use sidekicks_provider::account::registry::{
-    AccountAdmission, HealthObservation, open_test_registry,
+    AccountAdmission, HealthObservation, HomePlacements, open_test_registry,
 };
 use sidekicks_provider::account::resolver::credential_home_folders;
 use sidekicks_provider::driver::contract::account::ProviderAccountLegs;
@@ -57,7 +57,7 @@ async fn a_start_removes_only_the_homes_minted_for_accounts_no_row_took() {
         &first_provider(),
         Some(STAND_IN_PROVIDERS[0]),
         removed.home().clone(),
-        Default::default(),
+        HomePlacements::default(),
     )
     .expect("the removed account carries a removed mark");
     let unmade = registry
