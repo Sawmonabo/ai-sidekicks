@@ -89,12 +89,42 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         workspace: &WorkspaceRow,
         mount: &AttachedMount,
         gate: BracketGate,
-        materialization: RootMaterialization,
+        mut materialization: RootMaterialization,
     ) -> Result<PreparedExecutionRoot, ExecutionRootError> {
         let workspace_id = workspace.id;
         let execution_mode = materialization.execution_mode();
         // Before the bracket, open or not: an open bracket skips the begin's own check.
         assert_mode_offered(execution_mode, mount)?;
+        let preparing = workspace.state == WorkspaceState::Preparing;
+        if let BracketGate::Gated(cancel) = &gate {
+            if preparing {
+                self.workspaces.assert_mount_healthy(workspace_id).await?;
+            } else {
+                self.workspaces.assert_writable(workspace_id).await?;
+            }
+            let authorize = || {
+                if cancel.as_ref().is_some_and(AppendCancellation::is_canceled) {
+                    return Err(DomainError::new(
+                        "The caller no longer has permission to prepare a worktree.",
+                        RefusalCode::AuthCallerRefused,
+                    ));
+                }
+                Ok(())
+            };
+            authorize()?;
+            // A first bind is already preparing. Resolve the implicit base before either
+            // opening a new bracket or reserving a tree in that original preparation.
+            if let RootMaterialization::NewWorktree(new) = &mut materialization
+                && new.name.base(new.base_ref.as_ref()).is_none()
+            {
+                let base = self
+                    .creator
+                    .default_base(mount.place.as_ref(), &mount.canonical_root)
+                    .await;
+                authorize()?;
+                new.base_ref = Some(base?);
+            }
+        }
         let selected = match &materialization {
             RootMaterialization::ExistingWorktree(tree) => {
                 Some((tree.checkout.as_path(), Some(tree.as_ref())))
@@ -108,25 +138,8 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         };
         // A first bind already opened the bracket. A subsequent selection
         // still records its own checkout before reading a branch or root.
-        let preparing = workspace.state == WorkspaceState::Preparing;
         let (cancel_before_queue, moved_to) = match gate {
-            BracketGate::Gated(cancel) => {
-                if preparing {
-                    self.workspaces.assert_mount_healthy(workspace_id).await?;
-                } else {
-                    self.workspaces.assert_writable(workspace_id).await?;
-                }
-                // A first worktree reservation follows immediately in materialize.
-                // A refusal here leaves the original preparation untouched.
-                if preparing && cancel.as_ref().is_some_and(AppendCancellation::is_canceled) {
-                    return Err(DomainError::new(
-                        "The caller no longer has permission to prepare a worktree.",
-                        RefusalCode::AuthCallerRefused,
-                    )
-                    .into());
-                }
-                (cancel, None)
-            }
+            BracketGate::Gated(cancel) => (cancel, None),
             BracketGate::Move(cancel) => {
                 let (path, _) = selected.expect("an admitted move selects a checkout");
                 let destination =

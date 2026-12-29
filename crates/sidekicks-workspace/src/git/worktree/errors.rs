@@ -40,6 +40,8 @@ pub enum WorktreeCreateFailureReason {
     BaseRefOptionLike,
     /// No base ref was supplied and the mount's HEAD names no branch.
     BaseRefUnresolved,
+    /// The current branch has no commit from which to create a worktree.
+    BranchHasNoCommit,
     /// Git's branch-name rule refused the branch name.
     BranchNameInvalid {
         /// The line refusing it: git's `fatal:` line as git printed it, with none of its `hint:`
@@ -93,7 +95,7 @@ pub enum WorktreeRefusal {
         /// The kept copy asked for.
         removed_worktree_id: RemovedWorktreeId,
     },
-    /// Making the worktree failed (`worktree.createFailed`); the workspace goes `rootLost`.
+    /// Making the worktree failed (`worktree.createFailed`).
     #[error("{}", create_failed_message(.reason))]
     CreateFailed {
         /// Why.
@@ -269,6 +271,10 @@ fn create_failed_message(reason: &WorktreeCreateFailureReason) -> Cow<'_, str> {
             "worktree creation failed: no base ref was supplied and the repo mount's HEAD does \
              not resolve to a branch",
         ),
+        WorktreeCreateFailureReason::BranchHasNoCommit => Cow::Borrowed(
+            "A new worktree needs a commit · Make the first commit or switch to the project \
+             folder, then retry",
+        ),
         WorktreeCreateFailureReason::BranchNameInvalid { line }
         | WorktreeCreateFailureReason::BranchNameTaken { git_line: line } => Cow::Borrowed(line),
         WorktreeCreateFailureReason::BranchNameUnderivable => Cow::Borrowed(
@@ -313,6 +319,7 @@ fn create_failed_detail(reason: &WorktreeCreateFailureReason) -> Map<String, Val
         }),
         WorktreeCreateFailureReason::BaseRefOptionLike
         | WorktreeCreateFailureReason::BaseRefUnresolved
+        | WorktreeCreateFailureReason::BranchHasNoCommit
         | WorktreeCreateFailureReason::BranchNameInvalid { .. }
         | WorktreeCreateFailureReason::BranchNameTaken { .. }
         | WorktreeCreateFailureReason::BranchNameUnderivable
@@ -340,6 +347,22 @@ fn retire_conflict_message(details: &WorktreeRetireConflictDetails) -> String {
              ignored or unpushed work, or an attached session"
         ),
     }
+}
+
+/// A missing first commit blocks setup before any worktree is reserved. Keep the action
+/// available to the person without copying Git output or the underlying error into the run.
+pub(crate) fn setup_precondition(cause: &RunSetupGateError) -> Option<DomainError> {
+    let reason = WorktreeCreateFailureReason::BranchHasNoCommit;
+    if let RunSetupGateError::Refused(error) = cause
+        && error.code == RefusalCode::WorktreeCreateFailed
+        && error.detail.as_deref() == Some(&create_failed_detail(&reason))
+    {
+        return Some(DomainError::new(
+            create_failed_message(&reason),
+            RefusalCode::GitActionUnavailable,
+        ));
+    }
+    None
 }
 
 // The code of a cause that is itself a refusal; any other failure has none.

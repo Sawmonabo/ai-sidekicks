@@ -1,14 +1,6 @@
-//! The git reads behind the switcher's rows, the branch list, the working-folder watch, creation
-//! and Put back: the trees git lists for a repository, each branch's distance from its upstream,
-//! refs' commits, a branch's holding tree and its upstream, every branch's name, the branch a
-//! folder is on, its own git folder, a linked tree's record, the record a `.git` file names and
-//! the `.git` a record names. Every answer but the last two is git's own; those read git's files
-//! themselves, so they answer even when what the file names is gone.
-//!
-//! Each git read runs in the background with no optional lock, so it never rewrites the index
-//! under a run working in the same tree. Output stays bytes, and a path git prints is read back as
-//! the path it names; a git that prints something these reads cannot parse fails with
-//! [`GitError::Read`].
+//! Git reads for worktrees, branches, upstreams and checkout records. Background reads skip
+//! optional locks to protect the index. Keep paths and ref identities as bytes. Read linked
+//! records directly so a missing target can still be identified.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -575,24 +567,26 @@ pub(crate) async fn read_remote_default_ref(
         .map(|(_, branch, target)| (text(branch), text(target))))
 }
 
-/// The branch `folder` has checked out, or `None` while its HEAD is detached or names no branch.
-/// Fails as [`GitRunner::run`] does.
+/// The checkout branch for display, replacing invalid UTF-8. Fails as [`GitRunner::run`] does.
 pub async fn read_current_branch(
     git: &GitRunner,
     place: Option<&Place>,
     folder: &Path,
 ) -> Result<Option<String>, GitError> {
+    Ok(read_branch_bytes(git, place, folder)
+        .await?
+        .map(|name| String::from_utf8_lossy(&name).into_owned()))
+}
+
+/// Exact local branch bytes, or `None` for a non-branch HEAD. Fails as [`GitRunner::run`] does.
+pub(crate) async fn read_branch_bytes(
+    git: &GitRunner,
+    place: Option<&Place>,
+    folder: &Path,
+) -> Result<Option<Vec<u8>>, GitError> {
     // The full name, since `--short` prints `heads/<name>` for a branch a tag shares a name with.
-    let output = git
-        .run(
-            place,
-            GitCall::read(background_read(
-                folder,
-                &["symbolic-ref", "--quiet", "HEAD"],
-            )),
-        )
-        .await;
-    let ref_name = match output {
+    let arguments = background_read(folder, &["symbolic-ref", "--quiet", "HEAD"]);
+    let mut ref_name = match git.run(place, GitCall::read(arguments)).await {
         Ok(output) => strip_line_end(output.stdout),
         // `--quiet` makes a detached HEAD exit 1 with nothing printed.
         Err(GitError::Exited {
@@ -601,9 +595,11 @@ pub async fn read_current_branch(
         }) => return Ok(None),
         Err(failure) => return Err(failure),
     };
-    Ok(ref_name
-        .strip_prefix(BRANCH_REF_PREFIX.as_bytes())
-        .map(|name| String::from_utf8_lossy(name).into_owned()))
+    if !ref_name.starts_with(BRANCH_REF_PREFIX.as_bytes()) {
+        return Ok(None);
+    }
+    ref_name.drain(..BRANCH_REF_PREFIX.len());
+    Ok(Some(ref_name))
 }
 
 /// The folder that holds `folder`'s own HEAD and index: the checkout's git folder, or for a linked

@@ -59,7 +59,7 @@ use crate::git::worktree::event_emitter::{EmitWorktreeEventInput, WorktreeEventE
 use crate::git::worktree::naming::{
     WorktreeName, WorktreeNamePlan, WorktreeNaming, WorktreeNamingError,
 };
-use crate::git::worktree::reads::read_current_branch;
+use crate::git::worktree::reads::{has_branch, read_branch_bytes};
 use crate::git::worktree::rows::{
     AttachedMountRow, CreationBase, CreationWrite, WorktreeRowChange, WorktreeRowRefusal,
     transition_statement,
@@ -155,6 +155,16 @@ pub enum WorktreeNameRequest {
     ExistingBranch(GitRefName),
     /// A tail the pattern fills in.
     Tail(String),
+}
+
+impl WorktreeNameRequest {
+    /// An existing branch is its own base, which also tells recovery to keep its ref.
+    pub(crate) fn base<'a>(&'a self, supplied: Option<&'a GitRefName>) -> Option<&'a GitRefName> {
+        match self {
+            Self::ExistingBranch(branch) => Some(branch),
+            Self::BranchName(_) | Self::Tail(_) => supplied,
+        }
+    }
 }
 
 /// What a taken name does: a supplied one is refused, a derived one takes the first ordinal git
@@ -326,13 +336,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             .require_attached_mount(&input.repo_mount_id)
             .await
             .map_err(WorktreeCreationError::Mount)?;
-        // An existing branch is its own base. This also tells recovery to keep its ref.
-        let base = match &input.name {
-            WorktreeNameRequest::ExistingBranch(branch) => Some(branch),
-            WorktreeNameRequest::BranchName(_) | WorktreeNameRequest::Tail(_) => {
-                input.base_ref.as_ref()
-            }
-        };
+        let base = input.name.base(input.base_ref.as_ref());
         let base_ref = self.resolve_base_ref(&mount, base).await?;
         if let Some(carry_from) = &input.carry_uncommitted_from {
             require_carry_onto_current_branch(
@@ -421,17 +425,36 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             }
             return Ok(supplied.clone());
         }
-        let repository = Path::new(mount.canonical_root.as_str());
-        match read_current_branch(&self.deps.git, mount.place.as_ref(), repository).await {
-            Ok(Some(branch)) => {
-                Ok(GitRefName::new(branch).expect("a branch git has checked out is text"))
-            }
-            Ok(None) => Err(refused(WorktreeCreateFailureReason::BaseRefUnresolved)),
-            Err(failure) => Err(create_failed(
-                WorktreeCreateFailureReason::BaseRefUnresolved,
-                failure,
-            )),
+        self.default_base(
+            mount.place.as_ref(),
+            Path::new(mount.canonical_root.as_str()),
+        )
+        .await
+    }
+
+    /// Resolve the implicit base before reserving a tree. A symbolic HEAD alone can name
+    /// an unborn branch. Refuse a missing branch separately from a detached HEAD or read error.
+    pub(crate) async fn default_base(
+        &self,
+        place: Option<&Place>,
+        repository: &Path,
+    ) -> Result<GitRefName, WorktreeCreationError> {
+        use WorktreeCreateFailureReason::BaseRefUnresolved;
+        let branch = read_branch_bytes(&self.deps.git, place, repository)
+            .await
+            .map_err(|error| create_failed(BaseRefUnresolved, error))?
+            .ok_or_else(|| refused(BaseRefUnresolved))?;
+        let name = String::from_utf8(branch).map_err(|e| create_failed(BaseRefUnresolved, e))?;
+        let branch = GitRefName::new(name).map_err(|e| create_failed(BaseRefUnresolved, e))?;
+        if !has_branch(&self.deps.git, place, repository, branch.as_str())
+            .await
+            .map_err(|error| {
+                create_failed(WorktreeCreateFailureReason::GitInvocationFailed, error)
+            })?
+        {
+            return Err(refused(WorktreeCreateFailureReason::BranchHasNoCommit));
         }
+        Ok(branch)
     }
 
     // Stashing takes the checkout's uncommitted work from under any run working there, so a carry

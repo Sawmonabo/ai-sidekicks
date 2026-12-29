@@ -82,7 +82,7 @@ use crate::execution_root::{
 };
 use crate::git::process::GitRunner;
 use crate::git::turn_snapshot::source::{CheckoutIdentity, SessionStart};
-use crate::git::worktree::errors::WorktreeRefusal;
+use crate::git::worktree::errors::{WorktreeRefusal, setup_precondition};
 use crate::git::worktree::moved_tree::MovedTreeFollower;
 use crate::git::worktree::naming::{derive_run_tail, suggest_tail_for};
 use crate::git::worktree::rows::standing_worktree_state_predicate;
@@ -746,11 +746,9 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
 }
 
 impl<W: Watcher + Send + Sync + 'static> RunSetupGate for ExecutionRootSetupGate<W> {
-    /// Binds the run, refusing `workspace.executionRoot.unresolved` wrapping why it could not,
-    /// which ends the run `failed`; a send that named, or a helper whose parent is bound in, a
-    /// workspace the session does not hold live is refused so with the cause `workspace.notFound`,
-    /// never placed in the newest. A session bound to no repository, and a helper whose parent is
-    /// bound in no workspace, have nothing to bind.
+    /// Bind the agent's workspace. Report a missing first commit as a Git precondition and
+    /// other binding failures as `workspace.executionRoot.unresolved`. Never substitute a
+    /// newer workspace for a named one that is gone.
     fn assert_run_ready<'a>(
         &'a self,
         context: &'a RunSetupContext,
@@ -814,7 +812,10 @@ impl<W: Watcher + Send + Sync + 'static> RunSetupGate for ExecutionRootSetupGate
                     Err(cause) => Err(cause),
                 },
             };
-            bound.map_err(|cause| unresolved(before.id, cause))?;
+            bound.map_err(|cause| {
+                setup_precondition(&cause)
+                    .map_or_else(|| unresolved(before.id, cause), RunSetupGateError::Refused)
+            })?;
             // The run's held root changed without an event.
             self.list_feed.refresh_sessions(&[context.session_id]);
             Ok(())
