@@ -49,6 +49,7 @@ export type SessionEventType =
   | "agent.toolCall.completed"
   | "agent.toolCall.failed"
   | "agent.subagent.started"
+  | "agent.subagent.progress"
   | "agent.subagent.completed"
   | "agent.subagent.stopped"
   | "agent.subagent.backgrounded"

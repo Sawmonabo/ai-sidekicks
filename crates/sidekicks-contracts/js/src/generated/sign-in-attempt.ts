@@ -14,7 +14,7 @@ export const SIGN_IN_CODE_SUBMIT_STATUSES = ["submitted", "mismatched", "notFoun
  */
 export type SignInAttemptCancelStatus = "canceled" | "notFound";
 /**
- * How a code submit ended. `mismatched` is a code whose `state` part names another attempt, so
- * nothing is redeemed; `notFound` covers an attempt that is not waiting for a code.
+ * How a code submit ended. An incomplete paste or a state from another attempt answers
+ * `mismatched`. An attempt that is not waiting for a code answers `notFound`.
  */
 export type SignInCodeSubmitStatus = "submitted" | "mismatched" | "notFound";

@@ -26,7 +26,7 @@
 // composer toolbar control, or a control verb the app offers.
 
 /** Stroke as a fraction of the glyph edge, based on the 24-unit icon grid. */
-export const GLYPH_STROKE_WIDTH = 2.25 / 24;
+export const GLYPH_STROKE_WIDTH: number = 2.25 / 24;
 
 /** Edge length of an ordinary glyph, in CSS pixels at every text size. */
 export const GLYPH_DEFAULT_SIZE = 14;

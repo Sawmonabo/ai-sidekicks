@@ -104,7 +104,7 @@ import type {
   UserMessageSentPayload,
 } from "../run/queue.js";
 import type { AgentRunQueuedPayload } from "../run/queued.js";
-import type { SubagentLifecyclePayload } from "../run/subagent.js";
+import type { SubagentLifecyclePayload, SubagentProgressPayload } from "../run/subagent.js";
 import type {
   AgentRunStepLimitReachedPayload,
   AgentRunTokenLimitReachedPayload,
@@ -222,6 +222,7 @@ export const SESSION_EVENT_TYPES = [
   "agent.toolCall.completed",
   "agent.toolCall.failed",
   "agent.subagent.started",
+  "agent.subagent.progress",
   "agent.subagent.completed",
   "agent.subagent.stopped",
   "agent.subagent.backgrounded",
@@ -472,6 +473,10 @@ export type SessionEvent =
   | {
       type: "agent.subagent.started";
       payload: SubagentLifecyclePayload;
+    }
+  | {
+      type: "agent.subagent.progress";
+      payload: SubagentProgressPayload;
     }
   | {
       type: "agent.subagent.completed";

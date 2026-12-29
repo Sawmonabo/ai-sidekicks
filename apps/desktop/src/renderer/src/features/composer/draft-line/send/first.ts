@@ -17,7 +17,7 @@ import { hasDraft, sessionComposition } from "../../hooks/useHeldDraft.js";
 import { composerDraftKey } from "../draft-key.js";
 import { returnWordsToDraft } from "../returned-words.js";
 import type { DraftLineCaret } from "./controller-contract.js";
-import { deliverMessage, instantOf, sentFiles } from "./delivery.js";
+import { deliverMessage, instantOf, sentContent, sentFiles } from "./delivery.js";
 import { sendCallsOver } from "./dispatch.js";
 import { DAEMON_REFUSAL_ORIGIN, sendFailedLabel } from "./refusals.js";
 import { carriesNothing, ComposerSendRouter } from "./router.js";
@@ -125,8 +125,7 @@ export async function sendFirstMessage(
   const taken = heldDraft.clearSent(extras, prepared.request.to);
   const row = {
     key,
-    content,
-    fileMentions: prepared.request.fileMentions,
+    ...sentContent(content, prepared.request.fileMentions),
     sentAt: instantOf(clock),
     files: sentFiles(taken.files, copies),
   };

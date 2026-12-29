@@ -20,6 +20,7 @@ import {
   type DraftCaret,
   type FailedCopy,
   type SentFile,
+  type SentMessage,
   type UnansweredSend,
 } from "#renderer/store/session/sent-messages.js";
 import { selectTranscript } from "#renderer/store/session/selectors.js";
@@ -57,6 +58,14 @@ export interface MessageDelivery {
   /** A first slash line can only run once its new session is ready. */
   readonly command?: (() => Promise<CommandOutcome>) | undefined;
   readonly providerName: (provider: string) => string | undefined;
+}
+
+/** The words shown at the press, with the file references picked for this message. */
+export function sentContent(
+  content: string,
+  fileMentions: SentMessage["fileMentions"],
+): Pick<SentMessage, "content" | "fileMentions"> {
+  return fileMentions?.length ? { content, fileMentions } : { content };
 }
 
 /** The row is visible before the first copy or queue operation completes. */

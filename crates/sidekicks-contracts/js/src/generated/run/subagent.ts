@@ -51,6 +51,56 @@ export interface SubagentLifecyclePayload {
    */
   parentToolCallId?: ToolCallId;
   /**
+   * True only on a verified launch. A later message can start another run of the same helper.
+   */
+  isLaunch?: boolean;
+  /**
+   * The provider's short task description, separate from the full opening message.
+   */
+  task?: string;
+  /**
+   * The execution epoch a late row is attributed to; comes with `source_position`.
+   */
+  sourceEpoch?: SourceEpoch;
+  /**
+   * The run position the row occupies within its epoch; comes with `source_epoch`.
+   */
+  sourcePosition?: SourcePosition;
+}
+/**
+ * A provider's cumulative progress for a helper. The carrier owns the event and its stamp.
+ * These counters are for display only and never enter the usage or pricing ledger.
+ */
+export interface SubagentProgressPayload {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+  /**
+   * The run carrying the helper.
+   */
+  runId: RunId;
+  /**
+   * The helper's own run.
+   */
+  childRunId: RunId;
+  /**
+   * The provider.
+   */
+  provider: ProviderId;
+  /**
+   * The provider's id for the helper.
+   */
+  subagentId: SubagentId;
+  /**
+   * Total tokens reported for this invocation.
+   */
+  tokens: number;
+  /**
+   * Total tools used in this invocation.
+   */
+  toolCount: number;
+  /**
    * The execution epoch a late row is attributed to; comes with `source_position`.
    */
   sourceEpoch?: SourceEpoch;
@@ -60,4 +110,8 @@ export interface SubagentLifecyclePayload {
   sourcePosition?: SourcePosition;
 }
 
-export { validateSubagentId, validateSubagentLifecyclePayload } from "../checks/run/subagent.js";
+export {
+  validateSubagentId,
+  validateSubagentLifecyclePayload,
+  validateSubagentProgressPayload,
+} from "../checks/run/subagent.js";

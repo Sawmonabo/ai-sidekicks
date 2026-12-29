@@ -45,6 +45,7 @@ export const SESSION_EVENT_CATEGORY_RECORD = {
   "agent.toolCall.completed": "toolActivity",
   "agent.toolCall.failed": "toolActivity",
   "agent.subagent.started": "toolActivity",
+  "agent.subagent.progress": "toolActivity",
   "agent.subagent.completed": "toolActivity",
   "agent.subagent.stopped": "toolActivity",
   "agent.subagent.backgrounded": "toolActivity",

@@ -258,11 +258,6 @@ export interface ProviderAccountSignInResponse {
    * failed the daemon's check.
    */
   expiresAt?: WireInstant;
-  /**
-   * Whether the provider opened the address in a browser itself: the client then opens
-   * nothing, and still draws `Open the sign-in page` with the address.
-   */
-  isBrowserOpenedByProvider: boolean;
 }
 /**
  * Cancels one sign-in attempt by the id its `provider.account.signIn` reply returned.

@@ -3,6 +3,7 @@
 
 // The transcript reads: `transcript.read`, the reasoning read and the child-run expansion, each page held to the shared page budget; the run facts a window serves; and the reads of a row's large body and of a tool call's left-out patches.
 
+import type { ChildHandle } from "../agent/tree.js";
 import type { CommandOutputId } from "../command.js";
 import type { HydratedContentUnavailableReason } from "../event/envelope.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
@@ -374,7 +375,13 @@ export type TranscriptChildRunExpandResponse =
        */
       state: RunState;
       /**
-       * The run's rows, oldest first, each with its body.
+       * Earlier own runs of this provider helper represented on this page.
+       *
+       * @maxItems 256
+       */
+      earlierRunIds: RunId[];
+      /**
+       * The child's rows, oldest first, each with its body and original attribution.
        *
        * @maxItems 256
        */
@@ -406,7 +413,13 @@ export type TranscriptChildRunExpandResponse =
        */
       state: RunState;
       /**
-       * The run's rows, oldest first, each with its body.
+       * Earlier own runs of this provider helper represented on this page.
+       *
+       * @maxItems 256
+       */
+      earlierRunIds: RunId[];
+      /**
+       * The child's rows, oldest first, each with its body and original attribution.
        *
        * @maxItems 256
        */
@@ -440,6 +453,10 @@ export interface TranscriptRunFacts {
    * Who the run's first event naming anyone names, wire-verbatim.
    */
   actor?: string;
+  /**
+   * The provider helper this run belongs to, even on a page without its creation.
+   */
+  providerChildHandle?: ChildHandle;
   /**
    * The account the run was admitted under, as its creation named it.
    */
@@ -595,8 +612,8 @@ export interface ReasoningEntry {
   timestamp: WireInstant;
 }
 /**
- * Expands one summarized child-run row into its own rows, continuing from `afterCursor` when the
- * previous expansion did not reach the end.
+ * Expands a child conversation through the requested run, including earlier runs on the same
+ * provider helper. Continue from `afterCursor` when the previous expansion did not reach the end.
  */
 export interface TranscriptChildRunExpandRequest {
   /**

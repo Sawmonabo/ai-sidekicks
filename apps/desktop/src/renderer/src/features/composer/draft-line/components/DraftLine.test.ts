@@ -2,8 +2,8 @@
 // draft store, and a send that fails puts what the person wrote back into it (a line with its own
 // copy would lose it). Two presses inside one frame send once, since the first takes the draft,
 // and a line-reading command sent with Send runs instead of going out as a message. `/compact`
-// clears the line once its compaction starts, is held or is answered, and a compaction that did
-// not compact says why on the line beside the message box until the next keystroke.
+// clears the line once compaction starts, is held or succeeds. A refusal keeps the draft and
+// shows the reason beside the message box until the next keystroke.
 
 import { act, fireEvent } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -293,9 +293,7 @@ describe("DraftLine — Send runs a line-reading command", () => {
 });
 
 describe("DraftLine — `/compact` compacts the session", () => {
-  it("says why a compaction did not compact on the line, until the next keystroke", async () => {
-    // The line clears either way; what was not compacted reads its cause, or none where no plain
-    // words are known.
+  it("keeps the draft when compaction never starts and shows why until the next keystroke", async () => {
     const answers: readonly (readonly [SessionContextCompactResponse, string])[] = [
       [
         { status: "refused", reason: "noConversation" },
@@ -309,8 +307,9 @@ describe("DraftLine — `/compact` compacts the session", () => {
     ];
     for (const [answer, drawnLine] of answers) {
       const compaction = compactionBridge(async () => answer);
+      const queue = vi.fn(async () => QUEUE_CREATED);
       const { line, result } = mountDraftLine({
-        calls: NO_MESSAGE_SENT,
+        calls: sendCallsAnswering(queue),
         draftStore: new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT }),
         sessionStore: openSessionStore(),
         bridge: compaction.bridge,
@@ -319,7 +318,8 @@ describe("DraftLine — `/compact` compacts the session", () => {
       await sendLine(line, result.container, "/compact");
 
       expect(compaction.compactions()).toHaveLength(1);
-      expect(line.value).toBe("");
+      expect(queue).not.toHaveBeenCalled();
+      expect(line.value).toBe("/compact");
       expect(answerLine(result.container)).toBe(drawnLine);
       fireEvent.keyDown(line, { key: "a" });
       expect(answerLine(result.container)).toBeUndefined();
@@ -336,8 +336,9 @@ describe("DraftLine — `/compact` compacts the session", () => {
             answerStarted = resolve;
           }),
     );
+    const queue = vi.fn(async () => QUEUE_CREATED);
     const { line, result } = mountDraftLine({
-      calls: NO_MESSAGE_SENT,
+      calls: sendCallsAnswering(queue),
       draftStore: new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT }),
       sessionStore: openSessionStore(),
       bridge: compaction.bridge,
@@ -365,17 +366,16 @@ describe("DraftLine — `/compact` compacts the session", () => {
       await crossMacrotaskBoundary();
     });
     expect(compaction.compactions()).toHaveLength(2);
+    expect(queue).not.toHaveBeenCalled();
+    expect(line.value).toBe("");
     expect(answerLine(result.container)).toBe("Couldn't compact · Request was aborted");
   });
 
-  it("asks the compaction for `/compact` alone and sends it with words as typed", async () => {
-    const sentBodies: string[] = [];
+  it("compacts for `/compact` alone and keeps unsupported arguments in the draft", async () => {
+    const queue = vi.fn(async () => QUEUE_CREATED);
     const compaction = compactionBridge(async () => ({ status: "applied" }));
     const { line, result } = mountDraftLine({
-      calls: sendCallsAnswering(async ({ params }) => {
-        sentBodies.push((params as { readonly content: string }).content);
-        return QUEUE_CREATED;
-      }),
+      calls: sendCallsAnswering(queue),
       draftStore: new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT }),
       sessionStore: openSessionStore(),
       bridge: compaction.bridge,
@@ -384,16 +384,17 @@ describe("DraftLine — `/compact` compacts the session", () => {
     await sendLine(line, result.container, "/compact");
     expect(compaction.compactions()).toHaveLength(1);
     expect(line.value).toBe("");
+    expect(answerLine(result.container)).toBeUndefined();
 
-    await sendLine(line, result.container, "/compact keep the parser decisions");
-    expect(sentBodies).toStrictEqual(["/compact keep the parser decisions"]);
+    const draft = "/compact keep the parser decisions";
+    await sendLine(line, result.container, draft);
+    expect(line.value).toBe(draft);
+    expect(answerLine(result.container)).toBe(
+      "Couldn't run /compact · Use /compact without arguments",
+    );
+    expect(queue).not.toHaveBeenCalled();
     expect(compaction.compactions()).toHaveLength(1);
   });
-});
-
-/** Calls that fail the case if a line reaches the queue as a message. */
-const NO_MESSAGE_SENT = sendCallsAnswering(async () => {
-  throw new Error("a compaction must send no message");
 });
 
 const LEAD = agentEntry("019b7b30-0280-7c3d-8110-cca0117a0151", "Lead");

@@ -5,9 +5,10 @@
 
 import type { AgentBindingOverrides, AgentDefinitionId, AgentId } from "./agent/definition.js";
 import type { AgentTreeMember, ChildHandle } from "./agent/tree.js";
+import type { SourceEpoch } from "./event/envelope.js";
 import type { WireInstant } from "./internal/wire-scalars.js";
 import type { ProviderId } from "./provider/id.js";
-import type { ToolCallAction } from "./provider/tool-call.js";
+import type { ToolCallAction, ToolCallId } from "./provider/tool-call.js";
 import type { StopTrigger } from "./run/control.js";
 import type { RunFailureCause } from "./run/failure-cause.js";
 import type { RunId } from "./run/id.js";
@@ -151,6 +152,10 @@ export type ChildRunLink =
        */
       childHandle: ChildHandle;
       /**
+       * The original verified launch, even after the helper took another message.
+       */
+      launch?: HelperLaunch;
+      /**
        * The helper it is a child of, when it is not the run's own.
        */
       parentChildHandle?: ChildHandle;
@@ -248,6 +253,23 @@ export interface ChildRunFailureReason {
   providerFailureDetail?: string;
 }
 /**
+ * The tool call that first launched a provider helper, on the run that issued it.
+ */
+export interface HelperLaunch {
+  /**
+   * The original carrier.
+   */
+  runId: RunId;
+  /**
+   * The call on that carrier.
+   */
+  callId: ToolCallId;
+  /**
+   * The launch's epoch where its provider supplied a stamp.
+   */
+  sourceEpoch?: SourceEpoch;
+}
+/**
  * What a child's row and head read: its name, a helper's nickname, the ask it was dispatched
  * with, then the model, the effort as one word, its tool calls, tokens and spend, when it started
  * and ended, what it is doing, its result and why it failed, and its ancestry from the lead down
@@ -283,6 +305,10 @@ export interface ChildRunHead {
    */
   ask: string | null;
   /**
+   * The provider's short task description, if supplied apart from the ask.
+   */
+  task: string | null;
+  /**
    * The model.
    */
   modelId: string;
@@ -291,17 +317,17 @@ export interface ChildRunHead {
    */
   effort?: string;
   /**
-   * The tool calls it made.
+   * Its tool calls, when measured.
    */
-  toolCount: number;
+  toolCount: number | null;
   /**
-   * Its tokens.
+   * Its tokens, when measured.
    */
-  tokens: number;
+  tokens: number | null;
   /**
-   * Its spend.
+   * Its own spend, when priced.
    */
-  spendUsdMicros: UsdMicros;
+  spendUsdMicros: UsdMicros | null;
   /**
    * When it started.
    */

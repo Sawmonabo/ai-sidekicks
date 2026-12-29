@@ -46,7 +46,7 @@ import { useSettlementIdentities } from "../../hooks/useSettlementIdentities.js"
 import { composerRefusal, DAEMON_REFUSAL_ORIGIN } from "../refusals.js";
 import { visitOperationKey, type ComposerSettlementIdentity } from "../settlement.js";
 import { carriesNothing, ComposerSendRouter, type ComposerSendExtras } from "../router.js";
-import { deliverMessage, instantOf, sentFiles } from "../delivery.js";
+import { deliverMessage, instantOf, sentContent, sentFiles } from "../delivery.js";
 import { readSendReceipts } from "../dispatch.js";
 import {
   answerRequest,
@@ -167,8 +167,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
       if (undoEdit === undefined) {
         sentMessages.press({
           key,
-          content: body,
-          fileMentions: request.fileMentions,
+          ...sentContent(body, request.fileMentions),
           sentAt,
           ...(files.length === 0 ? {} : { files }),
         });
