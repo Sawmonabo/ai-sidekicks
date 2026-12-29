@@ -137,6 +137,11 @@ pub(crate) struct ClaudeRegisteredHelper {
     pub(crate) launcher: String,
     /// The run of this start.
     pub(crate) run: ClaudeTaskRun,
+    /// A complete list omitted this invocation after it was known to be in the background.
+    pub(crate) background_removed: bool,
+    /// The launcher answered this exact wait. The parent row is complete,
+    /// but the child still needs a terminal status or notification.
+    pub(crate) awaiting_foreground_outcome: bool,
     /// Claude Code's final status if its notification has not settled this invocation yet.
     pub(crate) terminal: Option<ClaudeHelperOutcome>,
 }

@@ -166,6 +166,11 @@ impl ClaudeDeliveryStream {
             )
             .await;
         }
+        // A launcher can answer before its child reports the outcome. Finish
+        // each confirmed child even when this frame has no new parent row.
+        for (helper, end) in routed.confirmed_ends {
+            self.finish_confirmed_helper(session, &helper, &end).await;
+        }
         if let Some(helper_id) = &frame.observation.backgrounded_helper_id {
             self.move_helper_to_background(session, helper_id).await;
         }

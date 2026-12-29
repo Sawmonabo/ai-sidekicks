@@ -1,6 +1,5 @@
 //! Match native reports to one helper invocation before its route retires.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{ClaudeConfirmedEnd, ClaudeRoutedObservation, complete_helper};
@@ -12,6 +11,14 @@ use crate::session::transport::declarations::{
 };
 
 impl ClaudeRegisteredHelper {
+    pub(super) fn confirmed_end(&self, frame_kind: &'static str) -> Option<ClaudeConfirmedEnd> {
+        Some(ClaudeConfirmedEnd {
+            outcome: self.terminal?,
+            frame_kind,
+            backgrounded: Arc::clone(&self.backgrounded),
+        })
+    }
+
     // Agent output belongs to the launch, never a replacement.
     pub(super) fn matches_result(&self, helper: &str, frame: &ClaudeRoutableFrame) -> bool {
         let observation = &frame.frame.observation;
@@ -119,19 +126,34 @@ pub(super) fn accept(
     if terminal.is_some() || *clears_terminal {
         start.terminal = *terminal;
     }
-    if observation.backgrounded_helper_id.is_some() {
+    let backgrounded = observation.backgrounded_helper_id.is_some();
+    if *clears_terminal || (backgrounded && terminal.is_none()) {
+        start.background_removed = false;
+    }
+    if backgrounded && !start.background_removed {
         task.background = Some(start.run.clone());
     }
     true
 }
 
-/// A task can leave because it paused. Only a terminal update for that same
-/// background invocation can stand in for a lost notification.
-pub(super) fn observe_list(
+/// The list and status can arrive in either order. A paused task can also
+/// disappear, so neither fact alone replaces the notification.
+pub(super) fn observe_ends(
     band: &mut ClaudeSessionRoutingBand,
-    entries: &HashMap<String, Option<String>>,
+    report: &ClaudeHelperTaskRuns,
     routed: &mut ClaudeRoutedObservation,
 ) {
+    let entries = match report {
+        ClaudeHelperTaskRuns::Listed(entries) => entries,
+        ClaudeHelperTaskRuns::Event {
+            task_id, terminal, ..
+        } => {
+            if terminal.is_some() {
+                confirm_end(band, task_id, "system/task_updated", routed);
+            }
+            return;
+        }
+    };
     band.helper_tasks
         .retain(|id, task| task.registered.is_some() || entries.contains_key(id));
     for (task_id, run_id) in entries {
@@ -141,11 +163,18 @@ pub(super) fn observe_list(
         {
             continue;
         }
+        // An unnumbered reappearance contradicts absence but cannot establish
+        // membership for a numbered run.
+        if let Some(start) = &mut task.registered
+            && (run_id.is_none() || start.run == task.latest)
+        {
+            start.background_removed = false;
+        }
         if run_id.is_some() || !task.latest.is_numbered() {
             task.background = Some(task.latest.clone());
         }
     }
-    let mut removed = HashMap::new();
+    let mut removed = Vec::new();
     for (id, task) in &mut band.helper_tasks {
         let Some(start) = &mut task.registered else {
             continue;
@@ -153,28 +182,42 @@ pub(super) fn observe_list(
         if entries.contains_key(id) || task.background.take().as_ref() != Some(&start.run) {
             continue;
         }
-        if let Some(outcome) = start.terminal
-            && band.router.child_attribution_for(id).is_some()
-        {
-            removed.insert(
-                id.clone(),
-                ClaudeConfirmedEnd {
-                    outcome,
-                    frame_kind: "system/background_tasks_changed",
-                    backgrounded: Arc::clone(&start.backgrounded),
-                },
-            );
+        start.background_removed = true;
+        if start.terminal.is_some() {
+            removed.push(id.clone());
         }
     }
-    for id in removed.keys() {
-        let call = band
-            .helper_tasks
-            .get(id)
-            .and_then(|task| task.registered.as_ref())
-            .and_then(|start| start.current_call.clone());
-        complete_helper(band, id, call, routed);
+    for id in removed {
+        confirm_end(band, &id, "system/background_tasks_changed", routed);
     }
-    routed.confirmed_ends = removed;
+}
+
+fn confirm_end(
+    band: &mut ClaudeSessionRoutingBand,
+    id: &str,
+    frame_kind: &'static str,
+    routed: &mut ClaudeRoutedObservation,
+) {
+    let Some(start) = band
+        .helper_tasks
+        .get_mut(id)
+        .and_then(|task| task.registered.as_mut())
+    else {
+        return;
+    };
+    let Some(end) = start.confirmed_end(frame_kind) else {
+        return;
+    };
+    if start.awaiting_foreground_outcome {
+        // The matching foreground answer already retired the reader route.
+        start.awaiting_foreground_outcome = false;
+    } else if start.background_removed && band.router.child_attribution_for(id).is_some() {
+        let call = start.current_call.clone();
+        complete_helper(band, id, call, routed);
+    } else {
+        return;
+    }
+    routed.confirmed_ends.insert(id.to_owned(), end);
 }
 
 /// Read one cumulative display snapshot, including a late result for the same launch.

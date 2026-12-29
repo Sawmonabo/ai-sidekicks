@@ -350,6 +350,8 @@ impl ClaudeFrameRouting {
             original_parent: original_parent.clone(),
             launcher,
             run,
+            background_removed: false,
+            awaiting_foreground_outcome: false,
             terminal: None,
         });
         if let Some(parent) = original_parent
@@ -738,12 +740,19 @@ fn complete_ended_helpers(
     routed: &mut ClaudeRoutedObservation,
 ) {
     let observation = &frame.frame.observation;
-    if let Some(ClaudeHelperTaskRuns::Listed(entries)) = &observation.helper_task_runs {
-        helper_tasks::observe_list(band, entries, routed);
+    if let Some(report) = &observation.helper_task_runs {
+        helper_tasks::observe_ends(band, report, routed);
     }
     if let Some(signal) = &observation.subagent_lifecycle
         && signal.signal == ClaudeSubagentSignal::SubagentStop
     {
+        if let Some(start) = band
+            .helper_tasks
+            .get_mut(&signal.subagent_id)
+            .and_then(|task| task.registered.as_mut())
+        {
+            start.awaiting_foreground_outcome = false;
+        }
         complete_helper(
             band,
             &signal.subagent_id,
@@ -763,22 +772,21 @@ fn complete_ended_helpers(
                 .get_mut(&helper_id)
                 .and_then(|task| task.registered.as_mut())
             && start.launcher == frame.thread_id
+            && !start.resumed
+            && start.current_call.as_ref() == Some(call_id)
         {
-            // A resumed task retains the first launch call in its message frames.
-            // A late result for that call must never close its replacement.
+            // A bundled answer can release a known terminal status. Only a
+            // structured result matching this launch can supply a missing status.
             if observation.completed_helper_id.is_some() {
                 if !start.matches_result(&helper_id, frame) {
                     continue;
                 }
-                let outcome = *start.terminal.get_or_insert(ClaudeHelperOutcome::Completed);
-                routed.confirmed_ends.insert(
-                    helper_id.clone(),
-                    ClaudeConfirmedEnd {
-                        outcome,
-                        frame_kind: "user",
-                        backgrounded: Arc::clone(&start.backgrounded),
-                    },
-                );
+                start.terminal.get_or_insert(ClaudeHelperOutcome::Completed);
+            }
+            if let Some(end) = start.confirmed_end("user") {
+                routed.confirmed_ends.insert(helper_id.clone(), end);
+            } else {
+                start.awaiting_foreground_outcome = true;
             }
             complete_helper(band, &helper_id, Some(call_id.clone()), routed);
         }

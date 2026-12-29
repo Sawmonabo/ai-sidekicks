@@ -44,6 +44,12 @@ use crate::frame_routing::ClaudeConfirmedEnd;
 use crate::hooks::callbacks::helper_calls::ClaudeHelperOpening;
 use crate::run::routes::{ClaudeBoundRun, ClaudeChildRunRoute};
 
+impl ClaudeConfirmedEnd {
+    fn matches_route(&self, route: &ClaudeChildRunRoute) -> bool {
+        Arc::ptr_eq(&self.backgrounded, &route.backgrounded)
+    }
+}
+
 impl ClaudeDeliveryStream {
     // A helper's start gets a child run beneath the run of the helper that launched it, else the
     // lead run holding the turn as the frame was read, and both its rows go on that run, naming the
@@ -71,7 +77,7 @@ impl ClaudeDeliveryStream {
         if let Some(end) = confirmed
             && prior
                 .as_ref()
-                .is_none_or(|(_, route)| !Arc::ptr_eq(&end.backgrounded, &route.backgrounded))
+                .is_none_or(|(_, route)| !end.matches_route(route))
         {
             return;
         }
@@ -155,10 +161,6 @@ impl ClaudeDeliveryStream {
                 );
                 self.send_lifecycle_row(session, &carrier, emission.event_type, payload)
                     .await;
-                if let (Some(end), Some((run_id, route))) = (confirmed, prior) {
-                    self.finish_helper(session, run_id, &route, ClaudeHelperEnd::Confirmed(end))
-                        .await;
-                }
             }
         }
     }
@@ -414,6 +416,23 @@ impl ClaudeDeliveryStream {
             ClaudeHelperEnd::Notification(task),
         )
         .await;
+    }
+
+    pub(super) async fn finish_confirmed_helper(
+        &self,
+        session: &ClaudeSessionStream,
+        helper: &str,
+        end: &ClaudeConfirmedEnd,
+    ) {
+        if let Some((run_id, route)) = self
+            .dependencies
+            .routes
+            .child_route_for(session.session_id, helper)
+            && end.matches_route(&route)
+        {
+            self.finish_helper(session, run_id, &route, ClaudeHelperEnd::Confirmed(end))
+                .await;
+        }
     }
 
     // Stops and holds are recorded under the same lock. Drop the old route there too, before
