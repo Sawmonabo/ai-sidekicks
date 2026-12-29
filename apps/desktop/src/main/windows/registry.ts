@@ -222,15 +222,13 @@ export class OpenWindows {
     // close writes the file.
     this.#keepOnlyPlacesOf(this.#windows);
     const hiddenWindow = this.#hiddenWindow;
-    // Already gone when a probe or a crash closed every window before the quit.
-    if (hiddenWindow === undefined || hiddenWindow.baseWindow.isDestroyed()) {
-      this.#closeEveryWindow();
-      return;
+    if (hiddenWindow && !hiddenWindow.baseWindow.isDestroyed()) {
+      const document = liveDocument(hiddenWindow);
+      document?.once("destroyed", () => this.#closeEveryWindow());
+      hiddenWindow.baseWindow.close();
+      if (document) return;
     }
-    hiddenWindow.view.webContents.once("destroyed", () => {
-      this.#closeEveryWindow();
-    });
-    hiddenWindow.baseWindow.close();
+    this.#closeEveryWindow();
   }
 
   /** Keep the menu-bar icon for the app’s life and reopen the last window on a click. */
@@ -249,8 +247,7 @@ export class OpenWindows {
 
   /** The document of the window a person sees with `windowId`, or `undefined` when none is open. */
   public documentOfWindow(windowId: string): WebContents | undefined {
-    return this.#windows.find((openWindow) => openWindow.windowId === windowId)?.rendererWindow.view
-      .webContents;
+    return liveDocument(this.#windows.find((entry) => entry.windowId === windowId)?.rendererWindow);
   }
 
   /** The window a person used last, or `undefined` when none is open. */
@@ -352,12 +349,13 @@ export class OpenWindows {
     );
     if (action === "toggleDeveloperTools") {
       const target = hidden?.baseWindow === chosenWindow ? hidden : child?.rendererWindow;
-      target?.view.webContents.toggleDevTools();
+      liveDocument(target)?.toggleDevTools();
       return;
     }
     const waitMs = this.#reloadWaitMs?.();
     if (!waitMs || !hidden || !child || this.#pendingReload) return;
-    const document = hidden.view.webContents;
+    const document = liveDocument(hidden);
+    if (!document) return;
     // A quit, another navigation or crash recovery can take over while saves finish.
     const canReload = (): boolean =>
       this.#hiddenWindow === hidden &&
@@ -365,9 +363,9 @@ export class OpenWindows {
       !this.#isRecoveryPending &&
       !this.#isConsoleDocumentBeingReplaced &&
       !this.#closingWithTheirDocument.has(child) &&
-      !child.rendererWindow.view.webContents.isDestroyed() &&
+      liveDocument(child.rendererWindow) !== undefined &&
       !chosenWindow.isDestroyed() &&
-      !document.isDestroyed();
+      liveDocument(hidden) === document;
     if (!canReload()) return;
     const pending = new AbortController();
     const signal = AbortSignal.any([pending.signal, AbortSignal.timeout(waitMs)]);
@@ -690,7 +688,7 @@ export class OpenWindows {
         this.windowActions.ready &&
         !this.#isQuitting &&
         !this.#closingWithTheirDocument.has(openWindow) &&
-        !openWindow.rendererWindow.view.webContents.isDestroyed()
+        liveDocument(openWindow.rendererWindow) !== undefined
       ) {
         event.preventDefault();
         this.requestWindowAction({ closeWindow: windowId });
@@ -847,9 +845,8 @@ export class OpenWindows {
   }
 
   #sendToConsoleDocument(channel: string, value: unknown): boolean {
-    const consoleDocument = this.#hiddenWindow?.view.webContents;
-    // A quit or a reload destroys the document a moment before its window goes.
-    if (consoleDocument === undefined || consoleDocument.isDestroyed()) return false;
+    const consoleDocument = liveDocument(this.#hiddenWindow);
+    if (!consoleDocument) return false;
     consoleDocument.send(channel, value);
     return true;
   }
@@ -894,4 +891,10 @@ export class OpenWindows {
       view.setBackgroundColor(ground);
     }
   }
+}
+
+/** Electron can clear the view's document before its paired native window closes. */
+function liveDocument(window: RendererWindow | undefined): WebContents | undefined {
+  const document = window?.view.webContents;
+  return document?.isDestroyed() === false ? document : undefined;
 }

@@ -58,6 +58,8 @@ export class HostedPage {
   readonly #options: PageOptions;
   readonly #clip = new View();
   readonly #view: WebContentsView;
+  /** The view can clear this reference before the page's destruction listener runs. */
+  readonly contents: WebContents;
   readonly debugger: PageDebugger;
   #placement: Placement | undefined;
   #signIn: BaseWindow | undefined;
@@ -87,6 +89,7 @@ export class HostedPage {
     const { sessionId, pageId, partition, client, onFailure } = options;
     this.#view = createPreviewView(partition);
     const contents = this.#view.webContents;
+    this.contents = contents;
     this.debugger = new PageDebugger({
       contents,
       pageId,
@@ -246,9 +249,6 @@ export class HostedPage {
   }
   public get pageId(): PreviewPageId {
     return this.#options.pageId;
-  }
-  public get contents(): WebContents {
-    return this.#view.webContents;
   }
 
   public get streamedSignIn(): boolean {
