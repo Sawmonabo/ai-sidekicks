@@ -10,7 +10,8 @@
 
 import "./SettingsScreen.css";
 
-import { useCallback, useId, useState } from "react";
+import { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
+import { writeScrollOffset } from "#renderer/lib/scroll/chokepoint.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { useGoneSessionRaise } from "#renderer/store/window/hooks/useGoneSessionRaise.js";
 import { MissingTargetLine } from "#renderer/components/MissingTargetLine/MissingTargetLine.js";
@@ -35,7 +36,8 @@ import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar
 import { useLastSettingsPageId } from "./hooks/useLastSettingsPageId.js";
 import { SettingsRouteContext } from "./hooks/useSettingsControlLanding.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
-import { useSettingsPageIdleWarm } from "./hooks/useSettingsPageIdleWarm.js";
+import { useSettingsAccountList } from "./hooks/useSettingsAccountList.js";
+import { ReadVisibilityContext } from "#renderer/components/LoadingNotice/context.js";
 import { useSettingsPaneArrangement } from "./hooks/useSettingsPaneArrangement.js";
 import { useSettingsSearch } from "./hooks/useSettingsSearch.js";
 import { SettingsSearchField } from "./components/SettingsSearchField.js";
@@ -101,7 +103,8 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
     frameStore.navigate({ kind: "settings", page: undefined });
   }, [frameStore]);
 
-  const pageScrollbar = useDrawOverlayScrollbar<HTMLDivElement>();
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const pageScrollbar = useDrawOverlayScrollbar(scrollRef);
   const selectedName = useMachineName(context.bridge);
   const remoteMachineName = context.bridge.remote ? selectedName : undefined;
   const search = useSettingsSearch(
@@ -130,6 +133,14 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
     pageId === "projects" ? pageId : undefined,
     context.hasServiceAnswered,
   );
+  const pageKey = projectEditor ?? page;
+  // The pane and its overlay scrollbar stay mounted. Open a new page at its origin
+  // before a search result or a link lands on the requested control.
+  useLayoutEffect(() => {
+    const scroller = scrollRef.current;
+    if (scroller?.scrollTop) writeScrollOffset(scroller, "vertical", 0, "window-opening");
+    if (scroller?.scrollLeft) writeScrollOffset(scroller, "horizontal", 0, "window-opening");
+  }, [pageKey]);
   const currentPageId = shownPane === "list" ? undefined : pageId;
   // Measuring the wide layout must not overwrite the last page before a narrow list opens.
   const restingPageId = useLastSettingsPageId(
@@ -169,8 +180,12 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
     updateReading: context.updateReading,
   };
 
-  // Warm the deferred pages at idle: a person reads the list before choosing a page.
-  useSettingsPageIdleWarm(pages);
+  useSettingsAccountList(
+    context.bridge,
+    context.hasServiceAnswered &&
+      pageId === "providers" &&
+      pages.descriptorFor(pageId) !== undefined,
+  );
 
   const hitIdAt = (hitIndex: number): string => `${hitsId}-${String(hitIndex)}`;
   const needsToolInventory = pageId === "mcp-servers" && context.hasServiceAnswered;
@@ -255,27 +270,25 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
         inert={shownPane === "list"}
       >
         <StandingContent isOpening={shownPane === "list"}>
-          <SettingsToolInventory
-            visible={needsToolInventory && isPageOpen}
-            isRetained={needsToolInventory && !isPageOpen}
-          >
-            <div
-              className="meridian-settings__page-scroll"
-              ref={pageScrollbar}
-              key={projectEditor ?? page}
+          <div className="meridian-settings__page-scroll" ref={pageScrollbar}>
+            <SettingsToolInventory
+              visible={needsToolInventory && isPageOpen}
+              isRetained={needsToolInventory && !isPageOpen}
             >
-              <SettingsRouteContext.Provider value={pageRoute}>
-                <SettingsPane
-                  pageId={pageId}
-                  attempted={page}
-                  context={pageContext}
-                  pages={pages}
-                  isSearchHit={pageRoute === searchRoute}
-                  isPageBodyDrawn={context.hasServiceAnswered || projectEditor !== undefined}
-                />
+              <SettingsRouteContext.Provider key={pageKey} value={pageRoute}>
+                <ReadVisibilityContext.Provider value={isPageOpen}>
+                  <SettingsPane
+                    pageId={pageId}
+                    attempted={page}
+                    context={pageContext}
+                    pages={pages}
+                    isSearchHit={pageRoute === searchRoute}
+                    isPageBodyDrawn={context.hasServiceAnswered || projectEditor !== undefined}
+                  />
+                </ReadVisibilityContext.Provider>
               </SettingsRouteContext.Provider>
-            </div>
-          </SettingsToolInventory>
+            </SettingsToolInventory>
+          </div>
         </StandingContent>
       </div>
     </section>

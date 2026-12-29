@@ -85,7 +85,9 @@ function EditorChoice(props: EditorChoiceRowProps): ReactNode {
           }
           renderControl={() =>
             state.kind === "not-loaded" ? (
-              <LoadingNotice clock={props.clock} placement="inline" title="Loading…" />
+              <span className="meridian-settings-row__choice">
+                <LoadingNotice clock={props.clock} placement="inline" title="Loading…" />
+              </span>
             ) : null
           }
         />

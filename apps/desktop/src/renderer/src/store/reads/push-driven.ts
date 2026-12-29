@@ -90,7 +90,8 @@ export interface PushDrivenReadOptions<TValue> {
 export class PushDrivenRead<TValue> {
   readonly #options: PushDrivenReadOptions<TValue>;
   readonly #changes = new Emitter<void>("push-driven read");
-  readonly #scheduler: RefreshScheduler;
+  #scheduler: RefreshScheduler | undefined;
+  #readsBeforePause = 0;
   /** The timed retries, on a read built to retry its failures by itself. */
   readonly #retries: ReadRetries | undefined;
   #state: PushDrivenReadState<TValue> = { kind: "not-loaded" };
@@ -102,19 +103,7 @@ export class PushDrivenRead<TValue> {
     this.#options = options;
     this.#retries =
       options.shouldRetryFailedReads === true ? new ReadRetries(options.clock) : undefined;
-    this.#scheduler = new RefreshScheduler({
-      clock: options.clock,
-      perform: async (reasons, round) => {
-        await this.#performRead(reasons, round);
-      },
-      // The perform body already turns a rejection into the `failed` arm, so this covers only a
-      // throw from that conversion; without it the scheduler re-throws inside a timer callback
-      // that no view can render. It settles as any failed read does, so a retrying read still
-      // counts it and arms its next retry.
-      onError: (error) => {
-        this.#settleFailed(this.#refusalFor(error), []);
-      },
-    });
+    this.#scheduler = this.#createScheduler();
   }
 
   /** The current state. Stable by identity between changes, so a selector can compare. */
@@ -124,7 +113,7 @@ export class PushDrivenRead<TValue> {
 
   /** Reads actually performed. The coalescing assertion, counted rather than inferred. */
   public get readCount(): number {
-    return this.#scheduler.performCount;
+    return this.#readsBeforePause + (this.#scheduler?.performCount ?? 0);
   }
 
   /**
@@ -165,7 +154,7 @@ export class PushDrivenRead<TValue> {
    * the coalescing window cost one read.
    */
   public refresh(reason: RefreshReason): void {
-    if (this.#disposed) {
+    if (!this.#scheduler) {
       return;
     }
     if (this.#unsubscribe === undefined) {
@@ -175,15 +164,42 @@ export class PushDrivenRead<TValue> {
     this.#scheduler.request(reason);
   }
 
+  /** A hidden view keeps its snapshot. Its next trigger after resuming opens a fresh read. */
+  public setPaused(paused: boolean): void {
+    if (this.#disposed) return;
+    if (!paused) {
+      this.#scheduler ??= this.#createScheduler();
+    } else {
+      this.#stop();
+    }
+  }
+
   /** Release the subscription and the scheduler. Terminal. */
   public dispose(): void {
-    if (this.#disposed) {
-      return;
-    }
     this.#disposed = true;
+    this.#stop();
+  }
+
+  #stop(): void {
+    const scheduler = this.#scheduler;
+    if (!scheduler) return;
+    this.#readsBeforePause += scheduler.performCount;
+    this.#scheduler = undefined;
     this.#retries?.cancel();
-    this.#scheduler.dispose();
+    scheduler.dispose();
     this.#releaseSubscription();
+  }
+
+  #createScheduler(): RefreshScheduler {
+    const scheduler = new RefreshScheduler({
+      clock: this.#options.clock,
+      perform: (reasons, round) => this.#performRead(reasons, round),
+      // A conversion failure can reach this handler after the read has been abandoned.
+      onError: (error) => {
+        if (scheduler === this.#scheduler) this.#settleFailed(this.#refusalFor(error), []);
+      },
+    });
+    return scheduler;
   }
 
   /**
@@ -192,21 +208,23 @@ export class PushDrivenRead<TValue> {
    * own subscribe re-enters holding nothing, which `#opening` catches.
    */
   #open(reason: RefreshReason): void {
-    if (this.#disposed || this.#opening || this.#unsubscribe !== undefined) {
+    const scheduler = this.#scheduler;
+    if (!scheduler || this.#opening || this.#unsubscribe !== undefined) {
       return;
     }
     this.#opening = true;
     try {
       const release = this.#options.subscribe(() => {
-        this.refresh("terminal-event");
+        if (scheduler === this.#scheduler) this.refresh("terminal-event");
       });
-      if (this.#disposed) {
-        // Disposed from inside the subscribe call; only here can the just-handed handle close.
+      if (scheduler !== this.#scheduler) {
+        // Stopped from inside the subscribe call. Only here can the just-handed handle close.
         release();
         return;
       }
       this.#unsubscribe = release;
     } catch (subscriptionFailure: unknown) {
+      if (scheduler !== this.#scheduler) return;
       // Cleared ahead of the `finally` so a listener answering this refusal with a synchronous
       // `refresh()` reaches `#open`, not the guard.
       this.#opening = false;
@@ -223,7 +241,7 @@ export class PushDrivenRead<TValue> {
       // `not-loaded` because no value is held; the read requested below fills it.
       this.#settle({ kind: "not-loaded" });
     }
-    this.#scheduler.request(reason);
+    scheduler.request(reason);
   }
 
   /** Close whatever subscription is open, at most once. Safe with none. */

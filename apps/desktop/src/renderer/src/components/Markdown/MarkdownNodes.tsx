@@ -136,7 +136,7 @@ function renderNode(
         return (
           <HoverLabel
             text={mention.path}
-            textRole={mention.label === mention.path ? "spoken" : "description"}
+            textRole={mention.label === mention.path ? "visible-text" : "description"}
           >
             <code className="meridian-markdown__code">{mention.label}</code>
           </HoverLabel>

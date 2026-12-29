@@ -1,0 +1,7 @@
+/* A long identity wraps within the space left by the registration actions. */
+.meridian-settings-terminal-sign-in {
+  flex: 1 1 24ch;
+  align-self: center;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}

@@ -1,3 +1,5 @@
+import "./GeneralPage.css";
+
 import type { ReactNode } from "react";
 
 import {
@@ -204,13 +206,13 @@ const CHECKOUT_OPTIONS: Readonly<Record<ExecutionMode, PreferenceChoiceOption>> 
 /**
  * What a new session would carry: the model by the name the newest read lists it under, or by its
  * id where that read left it out, and the effort as the wire sent it, `auto` at the provider's
- * default. No line before the first model was picked or before the first read has come back.
+ * default. Once a model has been picked, reserve its line while looking up the label.
  */
 function lastUsedLines(
   lastLeadModel: LastLeadModel | null,
   modelList: ProviderModelList,
-): readonly string[] {
-  if (lastLeadModel === null || !modelList.hasSettled) {
+): readonly ReactNode[] {
+  if (lastLeadModel === null) {
     return [];
   }
   const modelName =
@@ -220,5 +222,16 @@ function lastUsedLines(
       lastLeadModel.modelId,
       lastLeadModel.largerWindow,
     )?.name ?? lastLeadModel.modelId;
-  return [`Last used: ${modelName}, at ${lastLeadModel.effort ?? "auto"} effort`];
+  return [
+    <span
+      key="last-model"
+      className="meridian-settings-last-model"
+      aria-hidden={!modelList.hasSettled}
+    >
+      <span>
+        {modelList.hasSettled &&
+          `Last used: ${modelName}, at ${lastLeadModel.effort ?? "auto"} effort`}
+      </span>
+    </span>,
+  ];
 }

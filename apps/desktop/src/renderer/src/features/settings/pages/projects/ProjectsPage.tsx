@@ -22,7 +22,7 @@ import { EnvironmentRows } from "./EnvironmentRows.js";
 import { ProjectRow } from "./ProjectRow.js";
 
 /** Projects, loaded when opened. A setup card can land directly in its project's fold. */
-function ProjectsPage({ bridge, hasServiceAnswered }: SettingsPageContext): ReactNode {
+export function ProjectsPage({ bridge, hasServiceAnswered }: SettingsPageContext): ReactNode {
   const clock = useClock();
   const preferences = useMachineSettings(bridge);
   const { settings } = preferences;
@@ -156,6 +156,3 @@ function ProjectsPage({ bridge, hasServiceAnswered }: SettingsPageContext): Reac
     </div>
   );
 }
-
-/** The lazy settings registry's entry point. */
-export { ProjectsPage as Body };

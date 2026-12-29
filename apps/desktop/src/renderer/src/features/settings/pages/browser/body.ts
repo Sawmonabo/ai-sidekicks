@@ -1,8 +1,3 @@
-// The browser settings page's body, and the root of the chunk it arrives in.
-//
-// Loader-backed so the page stays off the initial import graph. The body binds this window's
-// machine settings and clock and hands them to the page.
-
 import { createElement } from "react";
 
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";

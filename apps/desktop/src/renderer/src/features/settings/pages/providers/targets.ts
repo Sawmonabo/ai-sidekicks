@@ -196,37 +196,6 @@ export function accountSwitchControls(
   })[];
 }> {
   const available = accounts.filter((account) => showsUsageControls(account, false));
-  const panel = { id: `switching-${provider}`, label: "Account switching", heading: name };
-  const heading = `${name} › ${panel.label}`;
-  const controls = {
-    panel,
-    enabled: {
-      id: `switch-automatically-${provider}`,
-      label: "Switch accounts automatically",
-      hint: "Changes the default when usage reaches either threshold",
-      heading,
-    },
-    accounts: {
-      id: `switch-accounts-${provider}`,
-      label: "Accounts to use",
-      hint:
-        available.length === 0
-          ? "Sign in to two accounts with usage windows to switch automatically"
-          : available.length === 1
-            ? "Sign in to another account with usage windows to switch automatically"
-            : "Include the default and at least one other account",
-      heading,
-    },
-    preference: { id: `switch-preference-${provider}`, label: "Prefer", heading },
-    shortThreshold: { id: `switch-short-${provider}`, label: "Short window usage", heading },
-    weeklyThreshold: { id: `switch-weekly-${provider}`, label: "Weekly usage", heading },
-    autoContinue: {
-      id: `continue-automatically-${provider}`,
-      label: "Continue chats automatically",
-      hint: "When capacity returns after a usage limit, one message explains what changed and asks the chat to resume",
-      heading,
-    },
-  } satisfies Record<string, SettingsControl>;
   const expected = policies?.find((saved) => saved.provider === provider) ?? null;
   const byId = new Map(available.map((account) => [account.accountId, account]));
   const ordered: ListedProviderAccount[] = [];
@@ -237,6 +206,33 @@ export function accountSwitchControls(
       byId.delete(id);
     }
   }
+  const hint = policies && switchAccountHint(available, ordered);
+  const panel = { id: `switching-${provider}`, label: "Account switching", heading: name };
+  const heading = `${name} › ${panel.label}`;
+  const controls = {
+    panel,
+    enabled: {
+      id: `switch-automatically-${provider}`,
+      label: "Switch accounts automatically",
+      hint: "Changes the default at either usage threshold",
+      heading,
+    },
+    accounts: {
+      id: `switch-accounts-${provider}`,
+      label: "Accounts to use",
+      ...(hint && { hint }),
+      heading,
+    },
+    preference: { id: `switch-preference-${provider}`, label: "Preferred order", heading },
+    shortThreshold: { id: `switch-short-${provider}`, label: "Short window usage", heading },
+    weeklyThreshold: { id: `switch-weekly-${provider}`, label: "Weekly usage", heading },
+    autoContinue: {
+      id: `continue-automatically-${provider}`,
+      label: "Continue chats automatically",
+      hint: "After a usage limit, one message explains why work can resume",
+      heading,
+    },
+  } satisfies Record<string, SettingsControl>;
   // The picker draws no individual switches until the saved order is known.
   const rows =
     policies === undefined
@@ -251,6 +247,20 @@ export function accountSwitchControls(
           return { accountId, label, included, control };
         });
   return { controls, expected, rows };
+}
+
+function switchAccountHint(
+  available: readonly ListedProviderAccount[],
+  selected: readonly ListedProviderAccount[],
+): string | undefined {
+  if (available.length === 0) return "Sign in to two accounts with usage windows";
+  if (available.length === 1) return "Sign in to another account with usage windows";
+  if (!available.some((account) => account.isDefault))
+    return "Set an account with usage windows as the default";
+  if (selected.length === 0) return "Include the default and at least one other account";
+  if (!selected.some((account) => account.isDefault)) return "Include the default account";
+  if (selected.length === 1) return "Include at least one more account";
+  return undefined;
 }
 
 /** Prompt on the masked field for a new or replacement token. */

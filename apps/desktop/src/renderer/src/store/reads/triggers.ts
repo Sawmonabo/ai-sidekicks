@@ -26,6 +26,8 @@ export interface ReadTriggerTarget {
   readonly triggeringEventKinds: ReadonlySet<string>;
   /** Retry a network read when this computer comes back online. */
   readonly retryWhenOnline?: boolean;
+  /** Stop this view's pending work and retries while its triggers are detached. */
+  setPaused?(paused: boolean): void;
   /**
    * Whether this frame, of an already-declared kind, owes this reading a read. Optional: a
    * reading whose question is answered by the kind alone declares nothing and every frame of a

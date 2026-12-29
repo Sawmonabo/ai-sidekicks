@@ -70,6 +70,7 @@ export function useToolInventory(
               }
             },
           }),
+    options.visible,
   );
   return {
     read,
@@ -94,6 +95,8 @@ export function useToolInventory(
 interface InventoryOptions {
   readonly bridge: PlatformBridge;
   readonly clock: Clock;
+  /** Keep sign-in events and binding changes live even between visits to the page. */
+  readonly visible?: boolean;
   readonly operations?: ReturnType<typeof inventoryCallsOver>;
   readonly onSignIn?: (completion: McpServerSignInCompletedPayload) => void;
 }

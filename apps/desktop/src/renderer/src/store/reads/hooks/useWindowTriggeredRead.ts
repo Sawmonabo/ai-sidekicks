@@ -22,6 +22,8 @@ export interface AlwaysOpenWindowTriggeredReadHold<TValue> extends WindowTrigger
 
 /**
  * Hold a read for this subject and key, refreshing it on mount, window focus and reconnect.
+ * A hidden view can pause work while keeping its answer until the next visible refresh.
+ * A live subscription can also stop following the window independently of the whole view.
  * An absent read holds no listeners and stays `not-loaded` until the subject or key changes.
  */
 export function useWindowTriggeredRead<TValue>(
@@ -29,6 +31,7 @@ export function useWindowTriggeredRead<TValue>(
   subject: object,
   key: SubjectKey,
   open: () => PushDrivenRead<TValue>,
+  followWindow?: boolean,
 ): AlwaysOpenWindowTriggeredReadHold<TValue>;
 /** The same hold where `open` may answer `undefined`, and `read` is then absent. */
 export function useWindowTriggeredRead<TValue>(
@@ -36,12 +39,14 @@ export function useWindowTriggeredRead<TValue>(
   subject: object,
   key: SubjectKey,
   open: () => PushDrivenRead<TValue> | undefined,
+  followWindow?: boolean,
 ): WindowTriggeredReadHold<TValue>;
 export function useWindowTriggeredRead<TValue>(
   transportReconnect: TransportReconnectObservable,
   subject: object,
   key: SubjectKey,
   open: () => PushDrivenRead<TValue> | undefined,
+  followWindow = true,
 ): WindowTriggeredReadHold<TValue> {
   const { value: read } = useSubjectScopedResource<PushDrivenRead<TValue> | undefined>(
     subject,
@@ -55,10 +60,11 @@ export function useWindowTriggeredRead<TValue>(
         ? undefined
         : {
             triggeringEventKinds: NO_TRIGGERING_EVENT_KINDS,
+            setPaused: (paused) => read.setPaused(paused),
             requestRead: (reason) => read.refresh(reason),
           },
     [read],
   );
-  useWindowReadTriggers(triggerTarget, transportReconnect);
+  useWindowReadTriggers(followWindow ? triggerTarget : undefined, transportReconnect);
   return { read, state: usePushDrivenRead(read) };
 }

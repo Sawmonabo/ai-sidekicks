@@ -143,11 +143,15 @@ function PaneButton({
       ? `${title} · in its own window`
       : title;
   return (
-    <HoverLabel textRole={help === undefined ? "name" : "description"} text={help ?? label}>
+    <HoverLabel
+      textRole={help === undefined ? "name" : help === failure ? "visible-text" : "description"}
+      text={help ?? label}
+    >
       <button
         ref={control.button}
         type="button"
         aria-label={help === undefined ? undefined : label}
+        aria-description={failure}
         className="meridian-session-header__pane"
         aria-disabled={help !== undefined}
         onClick={help === undefined ? (event) => control.run(event.currentTarget) : undefined}

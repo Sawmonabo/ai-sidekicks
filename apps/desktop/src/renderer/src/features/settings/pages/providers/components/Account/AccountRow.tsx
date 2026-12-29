@@ -1,3 +1,5 @@
+import "./AccountRow.css";
+
 import type { ReactNode } from "react";
 
 import { Chip } from "#renderer/components/Chip/Chip.js";
@@ -35,6 +37,8 @@ export function AccountRow(props: {
   readonly onSelect: (account: ListedProviderAccount) => void;
 }): ReactNode {
   const { account, selected, nowMilliseconds, onSelect } = props;
+  const identity = account.displayLabel ?? account.observedAccountEmail;
+  const primary = identity && account.label.startsWith(identity) ? identity : account.label;
   const clockLocale = useClockLocale();
   const providerName = useProviderName(account.provider);
   const { refreshedAt, expectedAt } = signInTimes(account);
@@ -53,7 +57,10 @@ export function AccountRow(props: {
         onSelect(account);
       }}
     >
-      <span className="meridian-accounts__identity">{account.label}</span>
+      <span className="meridian-accounts__identity">
+        <strong>{primary}</strong>
+        {account.label.slice(primary.length)}
+      </span>
       {account.billingMode !== "unknown" && (
         <Chip label={BILLING_MODE_WORDS[account.billingMode]} />
       )}
@@ -73,16 +80,16 @@ export function AccountRow(props: {
           "Last check unknown"
         ) : (
           <>
-            Last checked{" "}
+            {refreshedAt === account.healthObservedAt ? "Checked and refreshed " : "Checked "}
             <WireFigure
               value={formatRelativeTime(account.healthObservedAt, nowMilliseconds)}
               hoverLabel={formatZonedDateTime(account.healthObservedAt, clockLocale)}
             />
           </>
         )}
-        {refreshedAt !== null && (
+        {refreshedAt !== null && refreshedAt !== account.healthObservedAt && (
           <>
-            {" · Last refreshed "}
+            {" · Refreshed "}
             <WireFigure
               value={formatRelativeTime(refreshedAt, nowMilliseconds)}
               hoverLabel={formatZonedDateTime(refreshedAt, clockLocale)}

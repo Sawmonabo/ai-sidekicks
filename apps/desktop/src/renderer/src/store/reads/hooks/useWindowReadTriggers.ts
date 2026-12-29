@@ -1,6 +1,7 @@
-import { useEffect } from "react";
+import { useContext, useEffect, useLayoutEffect } from "react";
 
 import { requestReadOnWindowFocus, type ReadTriggerTarget } from "../triggers.js";
+import { ReadVisibilityContext } from "#renderer/components/LoadingNotice/context.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import type { TransportReconnectObservable } from "#renderer/lib/transport-reconnect.js";
 
@@ -17,10 +18,15 @@ import type { TransportReconnectObservable } from "#renderer/lib/transport-recon
  * away pays nothing for it.
  */
 export function useWindowReadTriggers(
-  reader: ReadTriggerTarget | undefined,
+  target: ReadTriggerTarget | undefined,
   transportReconnect: TransportReconnectObservable,
 ): void {
   const ownerWindow = useOwnerWindow();
+  const visible = useContext(ReadVisibilityContext);
+  const reader = visible ? target : undefined;
+  useLayoutEffect(() => {
+    target?.setPaused?.(!visible);
+  }, [target, visible]);
   useEffect(() => {
     // In an effect, not the render body: a discarded render would otherwise call the wire for a
     // view nobody saw.

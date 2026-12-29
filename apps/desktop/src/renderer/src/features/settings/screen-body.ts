@@ -1,13 +1,13 @@
 // The Settings screen's body, and the root of the chunk it arrives in.
 //
 // Reached only by the screen registration's loader, so what it imports is paid for when a
-// person opens Settings and never before. The sheet below styles every page frame, so this chunk
-// root imports it; each component imports its own sheet.
+// person opens Settings and never before. This chunk root imports the sheets shared across pages.
 //
 // The page registry is composed per mount rather than at module scope: no second window
 // inherits this one's pages, and a suite renders against a registry it owns.
 
 import "./settings-page.css";
+import "./choices.css";
 
 import { createElement, useState } from "react";
 

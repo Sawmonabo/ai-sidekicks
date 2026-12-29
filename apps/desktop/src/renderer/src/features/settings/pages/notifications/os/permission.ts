@@ -59,6 +59,7 @@ export class OsNotificationPermissionRead implements ReadTriggerTarget {
   readonly #scheduler: RefreshScheduler;
   #reading: OsNotificationPermissionReading = UNREAD;
   #isDisposed = false;
+  #paused = false;
 
   public constructor(options: OsNotificationPermissionReadOptions) {
     this.#probeMachine = options.probe;
@@ -95,10 +96,16 @@ export class OsNotificationPermissionRead implements ReadTriggerTarget {
 
   /** Ask the machine again. Every window trigger arrives here and none probes. */
   public requestRead(reason: RefreshReason): void {
-    if (this.#isDisposed) {
+    if (this.#isDisposed || this.#paused) {
       return;
     }
     this.#scheduler.request(reason);
+  }
+
+  /** The native probe cannot be canceled. Ignore its answer after the pane closes. */
+  public setPaused(paused: boolean): void {
+    this.#paused = paused;
+    if (paused) this.#rounds.supersedeAll();
   }
 
   /** Terminal. A probe landing after this publishes nothing. */
@@ -110,6 +117,7 @@ export class OsNotificationPermissionRead implements ReadTriggerTarget {
 
   /** Probe once, and publish only if this round is still the live one. */
   async #probe(): Promise<void> {
+    if (this.#paused) return;
     const round = this.#rounds.currentClaim(this, OS_PERMISSION_READ_KEY);
     const state = await this.#probeMachine();
     round.settle(() => {

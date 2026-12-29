@@ -72,7 +72,16 @@ export function HoverLabel(props: HoverLabelProps): React.JSX.Element {
   const descriptionId = useId();
   // An empty string draws no label: there are no words to show.
   const text = props.text === "" ? undefined : props.text;
-  const isDescription = props.textRole === "description" && text !== undefined;
+  const trigger = props.children.props;
+  // A dynamic hint can resolve to the literal text on the control. Use the same
+  // clipping check as an explicit visible-text label, without walking the DOM.
+  const repeatsText =
+    typeof props.children.type === "string" && "children" in trigger && trigger.children === text;
+  const isDescription =
+    props.textRole === "description" &&
+    text !== undefined &&
+    trigger["aria-label"] !== text &&
+    (!repeatsText || trigger["aria-label"] !== undefined);
   // Only the keys this label sets: one it leaves unset keeps the trigger's own value, and one it
   // sets replaces it.
   const labelProps: HoverLabelTriggerProps =
@@ -81,7 +90,9 @@ export function HoverLabel(props: HoverLabelProps): React.JSX.Element {
       : {
           [HOVER_LABEL_TEXT_ATTRIBUTE]: text,
           ...(props.singleLine ? { [HOVER_LABEL_SINGLE_LINE_ATTRIBUTE]: "" } : {}),
-          ...(props.textRole === "visible-text" ? { [HOVER_LABEL_CLIPPED_ATTRIBUTE]: "" } : {}),
+          ...(props.textRole === "visible-text" || repeatsText
+            ? { [HOVER_LABEL_CLIPPED_ATTRIBUTE]: "" }
+            : {}),
           ...(props.side === undefined ? {} : { [HOVER_LABEL_SIDE_ATTRIBUTE]: props.side }),
           ...(props.textRole === "name" ? { "aria-label": text } : {}),
           ...(isDescription

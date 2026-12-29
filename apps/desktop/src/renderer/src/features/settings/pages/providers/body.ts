@@ -1,8 +1,3 @@
-// The Providers settings page's body, and the root of the chunk it arrives in.
-//
-// Loader-backed so the page and its sheet stay off the initial import graph. The body draws the
-// page frame around the mount, which binds this window's bridge and clock.
-
 import { createElement } from "react";
 
 import type { SettingsPageContext } from "../../types.js";

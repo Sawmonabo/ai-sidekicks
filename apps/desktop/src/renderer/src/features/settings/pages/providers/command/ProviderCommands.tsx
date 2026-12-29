@@ -6,6 +6,7 @@ import type {
 } from "@ai-sidekicks/contracts/provider/account/record";
 import type {
   ProviderRow,
+  ProviderChoiceOption,
   ProviderSettingControl,
   ProviderActionProgress,
 } from "@ai-sidekicks/contracts/provider/declaration";
@@ -34,6 +35,7 @@ import {
 import { PreferenceToggleRow } from "#renderer/features/settings/components/PreferenceToggleRow.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { SettingsRouteContext } from "#renderer/features/settings/hooks/useSettingsControlLanding.js";
+import { ReadVisibilityContext } from "#renderer/components/LoadingNotice/context.js";
 import { ProviderDisclosure } from "../components/ProviderDisclosure.js";
 import { ReadinessRow } from "../components/ReadinessRow.js";
 import { ProviderLimits } from "../components/ProviderLimits.js";
@@ -72,9 +74,10 @@ export function ProviderCommands({
   const { name, provider, places } = section;
   const controls = sectionControls(section);
   const route = useContext(SettingsRouteContext);
+  const visible = useContext(ReadVisibilityContext);
   const voice = voiceSettingsTarget(route && settingsSelection(route), section);
   const scoped = voice?.kind === "call";
-  const session = settingsOpen && scoped ? readSessionId(voice.sessionId) : undefined;
+  const session = visible && settingsOpen && scoped ? readSessionId(voice.sessionId) : undefined;
   const store = useOpenSessionStore(openSessions, session);
   const agents = useSessionAgentList(agentListFeedFor(bridge), session);
   const lead = findSessionLead(agents);
@@ -279,6 +282,7 @@ function ValueField({
   readonly control: Exclude<ProviderSettingControl, { control: "switch" }>;
 }): ReactNode {
   const bridge = usePlatformBridge();
+  const descriptionId = useId();
   const { provider } = section;
   const edit = useRowEdit({
     bridge,
@@ -292,13 +296,18 @@ function ValueField({
       edit.submit(() => callDaemon(bridge, "provider.update", { provider, rowId: row.id, value }));
   };
   if (control.control === "choice") {
+    const choiceDetail = (option: ProviderChoiceOption) => {
+      const detail = option.unavailableReason ?? option.line;
+      return detail === option.label || detail === row.line ? undefined : detail;
+    };
     const selected = control.options.find((option) => option.value === control.value);
-    const description = selected?.unavailableReason ?? selected?.line;
+    const description = selected && choiceDetail(selected);
     return (
       <>
         <select
           className="meridian-form__input"
           aria-label={row.label}
+          aria-describedby={description ? descriptionId : undefined}
           value={control.value ?? ""}
           disabled={edit.pending}
           onChange={(event) => save(event.target.value || null)}
@@ -309,19 +318,26 @@ function ValueField({
                 {control.value}
               </option>
             )}
-          {control.options.map((option) => (
-            <option
-              key={option.value}
-              value={option.value}
-              title={option.unavailableReason ?? option.line}
-              disabled={option.unavailableReason !== undefined}
-            >
-              {option.label}
-            </option>
-          ))}
+          {control.options.map((option) => {
+            const detail = option === selected ? undefined : choiceDetail(option);
+            return (
+              <option
+                key={option.value}
+                value={option.value}
+                disabled={option.unavailableReason !== undefined}
+              >
+                {option.label}
+                {detail ? ` · ${detail}` : null}
+              </option>
+            );
+          })}
           {control.noneLabel !== undefined && <option value="">{control.noneLabel}</option>}
         </select>
-        {description && <p className="meridian-settings-page__aside">{description}</p>}
+        {description && (
+          <p id={descriptionId} className="meridian-settings-page__aside">
+            {description}
+          </p>
+        )}
         <WriteFailure edit={edit} />
       </>
     );

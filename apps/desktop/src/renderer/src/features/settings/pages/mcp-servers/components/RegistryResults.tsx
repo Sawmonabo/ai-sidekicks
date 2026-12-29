@@ -63,8 +63,13 @@ export function RegistryResults(props: {
     () => ({
       triggeringEventKinds: NO_TRIGGERING_EVENT_KINDS,
       retryWhenOnline: true,
+      setPaused: (paused) => read.setPaused(paused),
       requestRead: (reason) => {
-        if (reason === "subscribe" || read.state.kind === "failed") read.refresh(reason);
+        if (
+          read.state.kind === "failed" ||
+          (reason === "subscribe" && read.state.kind === "not-loaded")
+        )
+          read.refresh(reason);
       },
     }),
     [read],

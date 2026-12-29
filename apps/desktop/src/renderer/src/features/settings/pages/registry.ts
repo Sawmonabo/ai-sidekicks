@@ -10,7 +10,12 @@ import { createElement } from "react";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 
 import { KeyedRegistry } from "#renderer/lib/keyed-registry.js";
-import { LoaderBackedBody, type LazyBodyLoader } from "#renderer/components/LazyBody/loader.js";
+import { Body as BrowserPage } from "./browser/body.js";
+import { Body as DevicesPage } from "./devices/Body.js";
+import { Body as McpServersPage } from "./mcp-servers/body.js";
+import { Body as NotificationsPage } from "./notifications/Body.js";
+import { ProjectsPage } from "./projects/ProjectsPage.js";
+import { Body as ProvidersPage } from "./providers/body.js";
 import { AppearancePage } from "./appearance/AppearancePage.js";
 import { APPEARANCE_CONTROLS } from "./appearance/controls.js";
 import { MCP_CONTROLS } from "./mcp-servers/controls.js";
@@ -37,7 +42,7 @@ import {
 } from "./providers/controls.js";
 import { runtimeControlList, supervisorControls } from "./runtime/controls.js";
 import { RuntimePage } from "./runtime/RuntimePage.js";
-import type { SettingsControl, SettingsPageContext, SettingsPageRender } from "../types.js";
+import type { SettingsControl, SettingsPageRender } from "../types.js";
 import { SETTINGS_PAGE_IDS, type SettingsPageId } from "#renderer/routing/settings-page-ids.js";
 
 /** One registered page, as the page list, the pane and search read it. */
@@ -57,29 +62,6 @@ export interface SettingsPageDescriptor {
 }
 
 /**
- * One entry of the page table, in one of exactly two forms: an eager `render`, or a `body`
- * loader.
- *
- * The same union as the pane layout's and the frame's (see `registries/panes/registry.ts`),
- * normalized by the same `LoaderBackedBody`. A settings page is not painted before a person
- * acts, so a loader keeps its page and stylesheet off the initial import graph: a module
- * reachable both statically and dynamically lands in the static chunk, and a loader lets the
- * registration name a chunk root instead of a component.
- *
- * A union rather than two optional members, since `render?` beside `body?` would make "both"
- * and "neither" representable, and a registry cannot know which the page meant.
- */
-export type SettingsPageRegistration =
-  | (SettingsPageRegistrationBase & {
-      readonly render: SettingsPageRender;
-      readonly body?: never;
-    })
-  | (SettingsPageRegistrationBase & {
-      readonly body: LazyBodyLoader<SettingsPageContext>;
-      readonly render?: never;
-    });
-
-/**
  * The pages one mount of the Settings screen holds, keyed by page.
  *
  * A second claim on a page throws rather than replacing it.
@@ -91,73 +73,8 @@ export class SettingsPageRegistry {
     duplicateHint: "the settings pane renders one body per page, in page-list order",
   });
 
-  /**
-   * The loader-backed pages, so {@link preload} has something to resolve.
-   *
-   * Kept apart from the descriptor because every mount site reads the descriptor and none
-   * needs to know whether the page arrived as a chunk.
-   */
-  readonly #loadedBodiesByPageId = new Map<SettingsPageId, LoaderBackedBody<SettingsPageContext>>();
-
-  /**
-   * Claim a page. A second claim on it is an error, not a swap.
-   *
-   * A loader-form registration becomes one `LoaderBackedBody` (one memoized promise, one
-   * stable lazy component) and a descriptor whose `render` mounts it, so `descriptorFor` and
-   * `entries` answer the same shape for both forms and neither `SettingsPane` nor search
-   * branches on how a body arrived. The descriptor is registered first so a refusal (a
-   * second claim on a taken page) throws before the loader table is touched and cannot
-   * strip the loader off the registration that survives it.
-   */
-  public register(registration: SettingsPageRegistration): void {
-    const descriptorBase = {
-      pageId: registration.pageId,
-      keywords: registration.keywords,
-      note: registration.note,
-      controls: registration.controls ?? [],
-    };
-    if (registration.body === undefined) {
-      this.#descriptorsByPageId.register(registration.pageId, {
-        ...descriptorBase,
-        render: registration.render,
-      });
-      this.#loadedBodiesByPageId.delete(registration.pageId);
-      return;
-    }
-    // Nothing draws while the page loads: the pane above has already drawn the frame and
-    // heading, and the page has asked the daemon for nothing, so no empty state fits.
-    const loadedBody = new LoaderBackedBody(registration.body, () => null);
-    this.#descriptorsByPageId.register(registration.pageId, {
-      ...descriptorBase,
-      render: loadedBody.render,
-    });
-    this.#loadedBodiesByPageId.set(registration.pageId, loadedBody);
-  }
-
-  /**
-   * Start this page's body loading, without opening it.
-   *
-   * Idempotent, because the promise is memoized on the registration; a component-form or
-   * unregistered page settles immediately. The one production caller is the idle walk
-   * (`hooks/useSettingsPageIdleWarm.ts`) after the first frame. A load that fails is
-   * reported where the page mounts, inside the screen's error boundary; the walk drops its
-   * own rejection because nobody is waiting on it.
-   */
-  public async preload(pageId: SettingsPageId): Promise<void> {
-    await this.#loadedBodiesByPageId.get(pageId)?.load();
-  }
-
-  /**
-   * Which registered pages have a body still to load, in page-list order.
-   *
-   * Page-list order, not registration order, so what the idle walk warms first does not depend
-   * on which page module evaluated first. Resolved pages drop out, so a second walk over a
-   * warm board does nothing.
-   */
-  public unloadedKeys(): readonly SettingsPageId[] {
-    return SETTINGS_PAGE_IDS.filter(
-      (pageId) => this.#loadedBodiesByPageId.get(pageId)?.isResolved === false,
-    );
+  public register(page: SettingsPageRegistration): void {
+    this.#descriptorsByPageId.register(page.pageId, { ...page, controls: page.controls ?? [] });
   }
 
   public descriptorFor(pageId: SettingsPageId): SettingsPageDescriptor | undefined {
@@ -197,12 +114,6 @@ export class SettingsPageRegistry {
       });
   }
 }
-
-// There is no module-scope registry of page descriptors: the screen is handed the one its
-// registrar composed, so a test rendering the screen directly composes its own set and a second
-// settings window could compose a different subset. A page's body is the exception, held at
-// module scope in `pages/body-registry.ts` as the composer is in the composer registry: a
-// composition fills it before any screen mounts, and the page that draws it imports no body.
 
 /**
  * A registry holding every page on this host, composed for one mount of the screen.
@@ -269,7 +180,7 @@ export function settingsPagesOn(bridge: PlatformBridge): readonly SettingsPageRe
         "shared shell",
       ],
       note: "Manage provider commands, accounts and approvals",
-      body: () => import("./providers/body.js"),
+      render: (context) => createElement(ProvidersPage, context),
     },
     {
       pageId: "mcp-servers",
@@ -286,24 +197,21 @@ export function settingsPagesOn(bridge: PlatformBridge): readonly SettingsPageRe
         "status",
       ],
       note: "Check connections and choose which tools sidekicks can use",
-      body: () => import("./mcp-servers/body.js"),
+      render: () => createElement(McpServersPage),
     },
     {
       pageId: "projects",
       keywords: ["repositories", "clone", "worktree", "environment variables", "branch names"],
       note: "Repository locations, attached projects, worktree setup and environment variables",
       controls: Object.values(PROJECT_CONTROLS),
-      body: () => import("./projects/ProjectsPage.js"),
+      render: (context) => createElement(ProjectsPage, context),
     },
     {
-      // A loader, so the page and its sheet stay off the initial import graph: the note and
-      // keywords stay here because the pane and search read them before the page's chunk has
-      // loaded.
       pageId: "browser",
       keywords: ["web", "site data", "cookies", "storage", "clear"],
       note: "What the browser inside the app remembers, and whether sidekicks can drive it",
       controls: Object.values(BROWSER_CONTROLS),
-      body: () => import("./browser/body.js"),
+      render: (context) => createElement(BrowserPage, context),
     },
     {
       pageId: "keyboard",
@@ -346,7 +254,7 @@ export function settingsPagesOn(bridge: PlatformBridge): readonly SettingsPageRe
         : Object.values(NOTIFICATION_CONTROLS).flatMap((control) =>
             control === NOTIFICATION_CONTROLS.address ? [control, ...WEB_MOMENTS] : [control],
           ),
-      body: () => import("./notifications/Body.js"),
+      render: (context) => createElement(NotificationsPage, context),
     },
     {
       pageId: "runtime",
@@ -374,16 +282,13 @@ export function settingsPagesOn(bridge: PlatformBridge): readonly SettingsPageRe
       note: "Computers and devices linked to reach sessions remotely",
       // A browser follows the signed machine name with the other live search rows.
       controls: bridge.web ? [] : deviceControlList(bridge),
-      body: () => import("./devices/Body.js"),
+      render: (context) => createElement(DevicesPage, context),
     },
   ];
 }
 
-/** What every registration carries, whichever form it takes. */
-interface SettingsPageRegistrationBase {
-  readonly pageId: SettingsPageId;
-  readonly keywords: readonly string[];
-  readonly note: string;
-  /** Absent for a page that declares no findable controls. */
+// The deferred Settings screen loads the page components together so a switch draws
+// the heading and controls in the same commit. Only the active page mounts.
+type SettingsPageRegistration = Omit<SettingsPageDescriptor, "controls"> & {
   readonly controls?: readonly SettingsControl[];
-}
+};

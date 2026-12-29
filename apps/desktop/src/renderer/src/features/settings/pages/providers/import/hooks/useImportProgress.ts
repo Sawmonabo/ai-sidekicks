@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 
+import { ReadVisibilityContext } from "#renderer/components/LoadingNotice/context.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import type { ProviderImportProgress } from "@ai-sidekicks/contracts/provider/import";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
@@ -22,15 +23,19 @@ const NOTHING_SAID: ImportProgressReading = {
 export function useImportProgress(
   subscribe: ImportProgressSubscribeCall,
   provider: ProviderId,
+  starting: (reading: ImportProgressReading) => boolean,
 ): ImportProgress {
+  const visible = useContext(ReadVisibilityContext);
   const { value: reading, publish: setReading } = useSubjectScopedState<ImportProgressReading>(
     subscribe,
     provider,
     () => NOTHING_SAID,
   );
   const [openingOrdinal, setOpeningOrdinal] = useState(0);
+  const follow = visible || reading.newest?.kind === "progress" || starting(reading);
 
   useEffect(() => {
+    if (!follow) return;
     let replayed: ProviderImportProgress | undefined;
     const reopen = (): void => {
       replayed = undefined;
@@ -64,7 +69,7 @@ export function useImportProgress(
         }
       },
     );
-  }, [subscribe, provider, openingOrdinal, setReading]);
+  }, [subscribe, provider, openingOrdinal, setReading, follow]);
 
   return {
     reading,

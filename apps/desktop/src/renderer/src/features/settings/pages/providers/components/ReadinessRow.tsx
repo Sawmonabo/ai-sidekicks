@@ -20,14 +20,15 @@ export function ReadinessRow({
   readonly state: ReturnType<typeof installationState>;
 }): ReactNode {
   const clockLocale = useClockLocale();
+  // The account section owns the first read, any refusal and the empty-list guidance.
   const status =
-    readiness === undefined
-      ? "Sign-in status unavailable"
-      : readiness.state === "noAccount"
-        ? hasAccounts
+    !hasAccounts && (readiness === undefined || readiness.state === "noAccount")
+      ? undefined
+      : readiness === undefined
+        ? "Sign-in status unavailable"
+        : readiness.state === "noAccount"
           ? "No default account"
-          : "No account added"
-        : PROVIDER_READINESS_STATE_WORDS[readiness.state](section.name);
+          : PROVIDER_READINESS_STATE_WORDS[readiness.state](section.name);
   return (
     <div className="meridian-settings-provider__identity">
       <h3 className="meridian-settings-provider__title">{section.name}</h3>
@@ -37,25 +38,29 @@ export function ReadinessRow({
       >
         {installationWords(state)}
       </span>
-      {" · "}
-      <HoverLabel
-        textRole="description"
-        text={
-          readiness?.observedAt === undefined
-            ? undefined
-            : `Last checked ${formatZonedDateTime(readiness.observedAt, clockLocale)}`
-        }
-      >
-        <span
-          className={
-            hasAccounts && readiness?.state !== "authenticated"
-              ? "meridian-settings-provider__attention"
-              : undefined
-          }
-        >
-          {status}
-        </span>
-      </HoverLabel>
+      {status !== undefined && (
+        <>
+          {" · "}
+          <HoverLabel
+            textRole="description"
+            text={
+              readiness?.observedAt === undefined
+                ? undefined
+                : `Last checked ${formatZonedDateTime(readiness.observedAt, clockLocale)}`
+            }
+          >
+            <span
+              className={
+                hasAccounts && readiness?.state !== "authenticated"
+                  ? "meridian-settings-provider__attention"
+                  : undefined
+              }
+            >
+              {status}
+            </span>
+          </HoverLabel>
+        </>
+      )}
       {state === "installed" && !section.availableForNewSessions && " · Off for new sessions"}
     </div>
   );

@@ -1,0 +1,41 @@
+/* Keep the same wrap point for the pending slot and the longest installed editor name. */
+.meridian-settings-row[data-settings-control="editor"] > .meridian-settings-row__choice {
+  box-sizing: border-box;
+  inline-size: min(34ch, 100%);
+  min-block-size: max(
+    var(--meridian-touch-floor, 0px),
+    var(--meridian-settings-action-height, var(--meridian-space-6))
+  );
+  font-size: var(--meridian-text-sm);
+  font-weight: 500;
+  white-space: normal;
+  overflow-wrap: anywhere;
+
+  &:is(span) {
+    display: flex;
+    align-items: center;
+  }
+}
+
+/* Measure the space beside the switch. A longer provider label can still use more lines. */
+.meridian-settings-last-model {
+  display: block;
+  container: last-model / inline-size;
+}
+
+.meridian-settings-last-model > span {
+  display: block;
+  min-block-size: 1lh;
+}
+
+@container last-model (max-width: 48ch) {
+  .meridian-settings-last-model > span {
+    min-block-size: 2lh;
+  }
+}
+
+@container last-model (max-width: 24ch) {
+  .meridian-settings-last-model > span {
+    min-block-size: 3lh;
+  }
+}

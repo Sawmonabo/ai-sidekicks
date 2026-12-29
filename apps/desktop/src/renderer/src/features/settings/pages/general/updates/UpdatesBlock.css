@@ -22,8 +22,8 @@
   margin: 0;
   padding: 0;
   list-style-position: inside;
-  color: var(--meridian-text-faint);
-  font-size: var(--meridian-text-12);
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
 }
 
 .meridian-settings-updates__label {

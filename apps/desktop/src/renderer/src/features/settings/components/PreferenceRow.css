@@ -7,6 +7,8 @@
   flex-wrap: wrap;
   gap: var(--meridian-space-2) var(--meridian-space-4);
   min-width: 0;
+  /* Reserve a control's height while its read is pending. */
+  min-block-size: var(--meridian-settings-action-height, var(--meridian-space-6));
 }
 
 .meridian-settings-row + .meridian-settings-row {
@@ -17,13 +19,7 @@
 .meridian-settings-row__choice {
   flex: none;
   field-sizing: content;
-  max-inline-size: 100%;
   min-inline-size: min(16ch, 100%);
-  cursor: pointer;
-}
-
-.meridian-settings-row__choice:disabled {
-  cursor: default;
 }
 
 .meridian-settings-row input {
@@ -50,7 +46,11 @@
   overflow-wrap: anywhere;
 }
 
-/* Keep a switch beside its label even when wider controls need a line of their own. */
+/* Keep a switch beside the first line of its label, however long its description. */
+.meridian-settings-row:has(> [role="switch"]):has(.meridian-settings-row__name + *) {
+  align-items: baseline;
+}
+
 .meridian-settings-row:has(> [role="switch"]) > .meridian-settings-row__text {
   flex-basis: 0;
 }
@@ -63,18 +63,19 @@
   min-width: 0;
 }
 
-/*
- * The two custom properties are this label's public API: a page whose label is a wire value
- * sets them for the provenance face, and every other page leaves them unset. A page's own
- * sheet redeclaring the class would make load order decide which one wins.
- */
 .meridian-settings-row__label {
   color: var(--meridian-text);
-  font-family: var(--meridian-settings-row-label-font, inherit);
-  font-size: var(--meridian-settings-row-label-size, var(--meridian-text-sm));
+  font-size: var(--meridian-settings-row-label-size, var(--meridian-text-md));
+  font-weight: 500;
 }
 
 /* Only a label tied to a drawn control takes a press; a row whose control is not drawn does not. */
 label.meridian-settings-row__label {
   cursor: pointer;
+}
+
+.meridian-settings-row:has(> :disabled, > [aria-disabled="true"])
+  label.meridian-settings-row__label {
+  color: var(--meridian-text-muted);
+  cursor: default;
 }

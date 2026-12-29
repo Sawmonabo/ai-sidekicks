@@ -1,4 +1,4 @@
-import { createContext, useEffect, useRef, useState, type Context, type ReactNode } from "react";
+import { createContext, useState, type Context, type ReactNode } from "react";
 import type { McpServerSignInCompletedPayload } from "@ai-sidekicks/contracts/mcp/governance";
 import { Emitter } from "#renderer/lib/emitter.js";
 import { useToolInventory } from "#renderer/services/daemon/hooks/useToolInventory.js";
@@ -44,17 +44,10 @@ function LiveInventory({ children, operations, visible }: InventoryProps): React
   const inventory = useToolInventory({
     bridge,
     clock,
+    visible,
     ...(operations && { operations }),
     onSignIn: (result) => signIns.emit(result),
   });
-  const { read, state } = inventory;
-  const wasVisible = useRef(visible);
-  useEffect(() => {
-    // An edit outside the app may not have produced a notification.
-    if (visible && !wasVisible.current && state.kind !== "not-loaded") read.refresh("subscribe");
-    wasVisible.current = visible;
-  }, [visible, read, state.kind]);
-
   return (
     <SettingsToolInventoryContext.Provider value={{ ...inventory, signIns }}>
       {children}

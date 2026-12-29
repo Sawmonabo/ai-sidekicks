@@ -22,7 +22,11 @@ export function AccountMaintenance({
   const { keepAccountsFresh, startUsageWindowsAutomatically, wakeForWindowStart } =
     preferences.settings;
   const starting = keepAccountsFresh && startUsageWindowsAutomatically;
-  const wakeLines = [wake.hint];
+  const wakeLines = [
+    starting
+      ? wake.hint
+      : `Turn on “${keepAccountsFresh ? start.label : fresh.label}” first to wake this computer when a window resets.`,
+  ];
   const helper = bridge.app.wakeHelper;
   if (helper !== undefined) {
     wakeLines.push(helper.disclosure);
@@ -37,18 +41,18 @@ export function AccountMaintenance({
     }
   }
   return (
-    <section className="meridian-settings-page__block">
+    <section className="meridian-settings-provider-group">
       <MachineSettingSwitchRow
         preferences={preferences}
         member="keepAccountsFresh"
         control={fresh}
         descriptionLines={[
           fresh.hint,
-          "Some token accounts need a short, billable message for each check. You can still use Check now when automatic checks are off.",
+          "For some token accounts, each check sends a short, billable message. Check now still works when this is off.",
         ]}
         isPastLoadingDelay={isPastLoadingDelay}
       />
-      <div className="meridian-accounts__nested">
+      <div className="meridian-settings-provider-group__nested">
         <MachineSettingSwitchRow
           preferences={preferences}
           member="startUsageWindowsAutomatically"
@@ -57,10 +61,7 @@ export function AccountMaintenance({
           isPastLoadingDelay={isPastLoadingDelay}
           isSuspended={!keepAccountsFresh}
         />
-        <div
-          className="meridian-accounts__nested"
-          title={starting ? undefined : "The switch above is off, so nothing wakes this computer."}
-        >
+        <div className="meridian-settings-provider-group__nested">
           <MachineSettingSwitchRow
             preferences={preferences}
             member="wakeForWindowStart"

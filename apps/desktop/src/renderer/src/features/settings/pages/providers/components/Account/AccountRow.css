@@ -1,0 +1,44 @@
+.meridian-accounts__row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-1) var(--meridian-space-2);
+  padding: var(--meridian-space-2);
+  margin-inline: calc(-1 * var(--meridian-space-2));
+  border: none;
+  border-radius: var(--meridian-radius-md);
+  background: transparent;
+  color: var(--meridian-text);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  transition: background var(--meridian-motion-quick) var(--meridian-ease-settle);
+}
+
+.meridian-accounts__row:hover {
+  background: var(--meridian-hover);
+}
+
+.meridian-accounts__row[aria-current="true"] {
+  background: var(--meridian-surface-sunken);
+}
+
+.meridian-accounts__identity {
+  margin-inline-end: auto;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-md);
+  overflow-wrap: anywhere;
+}
+
+.meridian-accounts__identity strong {
+  font-size: var(--meridian-text-15);
+  font-weight: 600;
+  color: var(--meridian-text);
+}
+
+.meridian-accounts__row-observed {
+  flex-basis: 100%;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+  line-height: 1.5;
+}

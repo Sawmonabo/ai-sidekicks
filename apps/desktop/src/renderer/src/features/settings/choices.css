@@ -1,0 +1,129 @@
+/* Preferences and page forms use the same native single-choice field. Keep each
+   row's sizing and the shared form's surface, type, edge and disabled treatment. */
+:where(.meridian-settings) select:where(:not([multiple], [size])) {
+  box-sizing: border-box;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  min-block-size: var(--meridian-settings-action-height, var(--meridian-space-6));
+  padding-inline: var(--meridian-space-3);
+  gap: var(--meridian-space-3);
+  align-items: center;
+  text-align: start;
+  text-overflow: ellipsis;
+  font-weight: 500;
+
+  &:enabled {
+    cursor: pointer;
+  }
+
+  &:enabled:hover {
+    background-color: var(--meridian-surface-raised);
+  }
+
+  &:enabled:hover:not([aria-invalid="true"], :open) {
+    border-color: var(--meridian-text-muted);
+  }
+
+  &:focus-visible {
+    outline: var(--meridian-leading-edge) solid var(--meridian-focus);
+    outline-offset: calc(var(--meridian-space-1) / 2);
+  }
+
+  /* Leave positioning, scrolling and keys to the browser. Forced colors
+     retain the system picker. */
+  @media (forced-colors: none) {
+    &,
+    &::picker(select) {
+      appearance: base-select;
+    }
+
+    &:open:not([aria-invalid="true"]) {
+      border-color: var(--meridian-focus);
+    }
+
+    &::picker-icon {
+      content: "";
+      flex: none;
+      inline-size: var(--meridian-space-2);
+      block-size: var(--meridian-space-2);
+      box-sizing: border-box;
+      margin-inline-start: auto;
+      color: var(--meridian-text-muted);
+      border-right: var(--meridian-leading-edge) solid currentColor;
+      border-bottom: var(--meridian-leading-edge) solid currentColor;
+      rotate: 45deg;
+      translate: 0 calc(var(--meridian-space-1) / -2);
+    }
+
+    &:open::picker-icon {
+      color: var(--meridian-accent-text);
+      rotate: 225deg;
+      translate: 0 calc(var(--meridian-space-1) / 2);
+    }
+
+    &::picker(select) {
+      margin-block: var(--meridian-space-1);
+      max-inline-size: min(48ch, 100dvi - 2 * var(--meridian-space-2));
+      padding: var(--meridian-space-1);
+      border: 1px solid var(--meridian-edge-strong);
+      border-radius: var(--meridian-radius-lg);
+      background: var(--meridian-surface-raised);
+      box-shadow: var(--meridian-shadow-float);
+      color: var(--meridian-text);
+      font: inherit;
+      overscroll-behavior: contain;
+    }
+
+    & optgroup {
+      color: var(--meridian-text-muted);
+      font-size: var(--meridian-text-12);
+      font-style: normal;
+      font-weight: 500;
+      overflow-wrap: anywhere;
+      padding-block: var(--meridian-space-1);
+    }
+
+    & optgroup + optgroup {
+      border-block-start: 1px solid var(--meridian-edge);
+    }
+
+    & option {
+      box-sizing: border-box;
+      min-block-size: max(
+        var(--meridian-touch-floor, 0px),
+        var(--meridian-settings-action-height, var(--meridian-space-6))
+      );
+      padding: var(--meridian-space-1) var(--meridian-space-2);
+      gap: var(--meridian-space-2);
+      border-radius: var(--meridian-radius-md);
+      color: var(--meridian-text);
+      font-size: var(--meridian-text-sm);
+      font-weight: 400;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+
+    & option:checked {
+      background: color-mix(in oklab, var(--meridian-accent) 10%, transparent);
+      font-weight: 500;
+    }
+
+    & option::checkmark {
+      color: var(--meridian-accent-text);
+    }
+
+    & option:enabled:hover {
+      background: var(--meridian-hover);
+    }
+
+    & option:focus-visible {
+      outline: var(--meridian-leading-edge) solid var(--meridian-focus);
+      outline-offset: calc(-1 * var(--meridian-leading-edge));
+    }
+
+    & option:disabled {
+      color: var(--meridian-text-faint);
+      cursor: default;
+    }
+  }
+}

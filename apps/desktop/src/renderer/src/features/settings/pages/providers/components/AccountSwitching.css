@@ -2,6 +2,52 @@
   --meridian-refusal-quiet-color: var(--meridian-red-text);
 }
 
+.meridian-settings-switch-accounts,
+.meridian-settings-switch-criteria {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-2);
+  min-inline-size: 0;
+}
+
+.meridian-settings-switch-accounts__heading {
+  margin: 0;
+  font-size: var(--meridian-text-md);
+  font-weight: 500;
+}
+
+.meridian-settings-switch-accounts__choice,
+.meridian-settings-switch-accounts__order {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-1);
+}
+
+.meridian-settings-switch-accounts__choice {
+  flex: 1 1 22ch;
+  min-inline-size: 0;
+}
+
+.meridian-settings-switch-accounts__move {
+  justify-content: center;
+  min-inline-size: var(--meridian-space-6);
+  min-block-size: var(--meridian-space-6);
+}
+
+.meridian-settings-switch-accounts__move[data-direction="down"] {
+  rotate: 180deg;
+}
+
+.meridian-settings-switch-accounts__move[aria-disabled="true"] {
+  color: var(--meridian-text-faint);
+  background: transparent;
+  cursor: default;
+}
+
+.meridian-settings-switch-criteria {
+  --meridian-settings-row-label-size: var(--meridian-text-md);
+}
+
 .meridian-settings-switch-threshold {
   display: flex;
   align-items: center;

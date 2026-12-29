@@ -19,7 +19,7 @@
   flex-direction: column;
   cursor: pointer;
   color: var(--meridian-text);
-  font-size: var(--meridian-text-sm);
+  font-size: var(--meridian-text-md);
   font-weight: 500;
   border: 1px solid var(--meridian-edge-strong);
   border-radius: var(--meridian-radius-lg);
@@ -33,12 +33,13 @@
 }
 
 .meridian-settings-appearance__caption {
+  flex-wrap: wrap;
   justify-content: space-between;
   padding: var(--meridian-space-2) var(--meridian-space-3);
 }
 
 .meridian-settings-appearance__default {
-  font-size: var(--meridian-text-10);
+  font-size: var(--meridian-text-xs);
   text-transform: uppercase;
   letter-spacing: var(--meridian-tracking-caps);
   color: var(--meridian-text-muted);
@@ -47,9 +48,15 @@
   border-radius: var(--meridian-radius-sm);
 }
 
-.meridian-settings-appearance__tile:is(:hover, [data-checked]),
-.meridian-settings-appearance__size:is(:hover, [data-checked]) {
+.meridian-settings-appearance__tile:is(:hover, :focus-visible, [data-checked]),
+.meridian-settings-appearance__size:is(:hover, :focus-visible) {
   color: var(--meridian-accent-text);
+}
+
+.meridian-settings-appearance__tile:focus-visible,
+.meridian-settings-appearance__size:focus-visible {
+  outline: var(--meridian-leading-edge) solid var(--meridian-focus);
+  outline-offset: calc(var(--meridian-space-1) / 2);
 }
 
 .meridian-settings-appearance__tile[data-checked] {
@@ -71,7 +78,7 @@
   padding: var(--meridian-space-1) var(--meridian-space-3);
   text-align: center;
   color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-12);
+  font-size: var(--meridian-text-sm);
   font-weight: 500;
   border-radius: var(--meridian-radius-sm);
   cursor: pointer;

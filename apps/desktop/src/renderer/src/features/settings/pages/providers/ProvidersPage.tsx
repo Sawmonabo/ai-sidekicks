@@ -16,6 +16,7 @@ import { AccountSwitching } from "./components/AccountSwitching.js";
 import { TerminalSignIn } from "./components/TerminalSignIn.js";
 import type { ProviderAccountSignInRequest } from "@ai-sidekicks/contracts/provider/account/sign-in";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubjectScopedResource.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
@@ -312,7 +313,7 @@ export function ProvidersPage(props: {
   };
 
   return (
-    <div className="meridian-settings-page">
+    <div className="meridian-settings-providers">
       {listed &&
         removing &&
         removal.refusal &&
@@ -351,11 +352,16 @@ export function ProvidersPage(props: {
             <div className="meridian-settings-provider__accounts">
               <h4 className="meridian-settings-page__section-head">{ACCOUNT_HEADING}</h4>
               {registry.phase === "reading" ? (
-                <LoadingNotice
-                  isPastDelay={showLoading}
-                  placement="block"
-                  title={ACCOUNT_LIST_READ_WORDS.reading}
-                />
+                <div className="meridian-settings-provider__pending">
+                  <Nothing kind="not-loaded" title={ACCOUNT_HEADING} />
+                  {index === 0 && (
+                    <LoadingNotice
+                      isPastDelay={showLoading}
+                      placement="block"
+                      title={ACCOUNT_LIST_READ_WORDS.reading}
+                    />
+                  )}
+                </div>
               ) : (
                 registry.failure && <InlineRefusal {...registry.failure} isStanding={index > 0} />
               )}
@@ -379,7 +385,6 @@ export function ProvidersPage(props: {
                     className="meridian-accounts__registration"
                     aria-label="Register an account"
                   >
-                    {!bridge.remote && <TerminalSignIn provider={provider} accounts={accounts} />}
                     {renderSignIn(
                       { provider },
                       alias && !accountTarget ? { ...registration, id: alias } : registration,
@@ -390,6 +395,7 @@ export function ProvidersPage(props: {
                       accounts={listed.accounts}
                       secretsPlace={listed.secretsPlace}
                     />
+                    {!bridge.remote && <TerminalSignIn provider={provider} accounts={accounts} />}
                     {destination?.provider === provider &&
                       destination.accountId !== undefined &&
                       accountTarget === undefined && (

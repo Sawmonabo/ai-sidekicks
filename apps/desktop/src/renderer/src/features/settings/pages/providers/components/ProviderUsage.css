@@ -1,0 +1,83 @@
+.meridian-accounts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-3);
+  padding-block-start: var(--meridian-space-2);
+}
+
+.meridian-accounts__rows {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.meridian-accounts__item {
+  --meridian-clickable-word-color: var(--meridian-accent-text);
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-3);
+  min-inline-size: 0;
+}
+
+.meridian-accounts__item + .meridian-accounts__item {
+  margin-block-start: var(--meridian-space-2);
+  padding-block-start: var(--meridian-space-3);
+  border-block-start: 1px solid var(--meridian-edge);
+}
+
+.meridian-accounts__controls {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-3);
+}
+
+.meridian-accounts__controls > button {
+  align-self: flex-start;
+}
+
+.meridian-accounts__billing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--meridian-space-2);
+}
+
+.meridian-accounts__billing select {
+  max-inline-size: 100%;
+}
+
+.meridian-accounts__renewal:empty {
+  display: none;
+}
+
+.meridian-accounts__renewal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-2);
+}
+
+.meridian-accounts__figures,
+.meridian-settings-account-resets {
+  display: flex;
+  gap: var(--meridian-space-1) var(--meridian-space-3);
+  font-variant-numeric: tabular-nums;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-settings-account-resets {
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.meridian-accounts__figures {
+  flex-direction: column;
+  line-height: 1.5;
+}
+
+.meridian-accounts__figures > span {
+  min-block-size: 1lh;
+}

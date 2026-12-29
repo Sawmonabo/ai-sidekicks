@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useContext, useEffect, useState, type ReactNode } from "react";
 
 import { WORKTREE_COPY_STREAM } from "#shared/daemon/streams.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -12,6 +12,7 @@ import { useRemovedWorktrees } from "#renderer/services/daemon/hooks/useRemovedW
 import { useLatestFrame } from "#renderer/services/daemon/hooks/useLatestFrame.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
+import { ReadVisibilityContext } from "#renderer/components/LoadingNotice/context.js";
 import { RUNTIME_CONTROLS } from "../controls.js";
 import { readFolderInventory } from "./inventory.js";
 import { MountedFolderList } from "./MountedFolderList.js";
@@ -25,6 +26,7 @@ export function MountedFoldersBlock({
   readonly context: SettingsPageContext;
 }): ReactNode {
   const { bridge } = context;
+  const visible = useContext(ReadVisibilityContext);
   const clock = useClock();
   const { projects, sessionDirectory } = useSettingsProjects(bridge);
   const { read, state } = useWindowTriggeredRead(
@@ -50,9 +52,10 @@ export function MountedFoldersBlock({
     sessionDirectory.status === "served" ? sessionDirectory.sessions.length : undefined;
   const refreshRemoved = removed.refresh;
   useEffect(() => {
+    if (!visible) return;
     read.refresh("terminal-event");
     refreshRemoved();
-  }, [read, refreshRemoved, holdings, sessions, copies.length]);
+  }, [read, refreshRemoved, holdings, sessions, copies.length, visible]);
   const refresh = (message?: string): void => {
     setReceipt(message);
     read.refresh("user-request");

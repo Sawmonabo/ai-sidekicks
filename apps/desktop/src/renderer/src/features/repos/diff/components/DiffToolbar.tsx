@@ -19,11 +19,10 @@ export function DiffToolbar(props: DiffToolbarProps): React.JSX.Element {
   const { controls } = props;
   const label = props.folded ? "Unfold all" : "Fold all";
   const fold = (
-    <HoverLabel textRole="description" text={label}>
+    <HoverLabel textRole="name" text={label}>
       <button
         type="button"
         className="meridian-diff-pane__toggle"
-        aria-label={label}
         aria-pressed={props.folded}
         disabled={props.folded === undefined}
         aria-busy={props.folded === undefined}

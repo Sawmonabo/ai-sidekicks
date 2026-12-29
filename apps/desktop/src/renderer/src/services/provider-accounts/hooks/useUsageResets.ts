@@ -12,10 +12,10 @@ import { useClockLocale } from "../../platform/hooks/useClockLocale.js";
 import { usePlatformBridge } from "../../platform/hooks/usePlatformBridge.js";
 
 /** Keep the ordinary account feed count-only. Fetch exact credit IDs only while the list is open. */
-export function useUsageResets({
-  accountId,
-  credentialGeneration,
-}: ProviderUsageAccount): UsageResetControls {
+export function useUsageResets(
+  { accountId, credentialGeneration }: ProviderUsageAccount,
+  visible = true,
+): UsageResetControls {
   const bridge = usePlatformBridge();
   const clock = useClock();
   const locale = useClockLocale();
@@ -33,7 +33,7 @@ export function useUsageResets({
         : undefined,
     [accountId, bridge, credentialGeneration, open],
   );
-  const { reply, retry, refresh } = useDaemonRead(read);
+  const { reply, retry, refresh } = useDaemonRead(read, visible ? 0 : "paused");
   return {
     account: { accountId, credentialGeneration },
     clock,

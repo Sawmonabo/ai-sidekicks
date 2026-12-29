@@ -8,14 +8,16 @@ import { callDaemon, unwrapDaemonReply } from "../reply.js";
 
 type KeptCopies = PushDrivenReadState<readonly RemovedWorktree[]>;
 
-/** Swept transcript rows and Runtime share one list, released with its last visible reader. */
+/** Swept transcript rows and Runtime share one list. A retained pane keeps the last rows. */
 export const removedWorktreesFor: typeof openList = new BridgeFeeds(openList).feedFor;
 
 function openList(bridge: PlatformBridge): {
   readonly feed: SharedFeed<KeptCopies, KeptCopies>;
   readonly refresh: () => void;
+  readonly show: () => () => void;
 } {
   let reader: PushDrivenRead<readonly RemovedWorktree[]> | undefined;
+  let visible = 0;
   const feed = new SharedFeed<KeptCopies, KeptCopies>(
     (receive) => {
       const read = new PushDrivenRead<readonly RemovedWorktree[]>({
@@ -31,7 +33,8 @@ function openList(bridge: PlatformBridge): {
       });
       reader = read;
       const release = read.onChange(() => receive(read.state));
-      read.start();
+      if (visible > 0) read.start();
+      else read.setPaused(true);
       return () => {
         release();
         read.dispose();
@@ -40,5 +43,17 @@ function openList(bridge: PlatformBridge): {
     },
     { initial: { kind: "not-loaded" }, open: () => (_previous, state) => state },
   );
-  return { feed, refresh: () => reader?.refresh("user-request") };
+  function show(): () => void {
+    // A hidden Runtime page must not suspend the transcript's copy of the same reading.
+    visible += 1;
+    if (visible === 1) {
+      reader?.setPaused(false);
+      reader?.start();
+    }
+    return () => {
+      visible -= 1;
+      if (visible === 0) reader?.setPaused(true);
+    };
+  }
+  return { feed, show, refresh: () => reader?.refresh("user-request") };
 }

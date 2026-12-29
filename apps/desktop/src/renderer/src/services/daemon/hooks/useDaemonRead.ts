@@ -9,11 +9,13 @@ import { useClock } from "../../platform/hooks/useClock.js";
 import type { DaemonReply } from "../reply.js";
 
 const CLOSED = {};
+const PAUSED = {};
 
-/** Bind an automatic read to its request or to a stable address when a new snapshot revises it. */
+/** Bind an automatic read to its request or a stable address. A paused revision keeps the
+ * same subject's reply, stops its round and retries, and reads again when resumed. */
 export function useDaemonRead<Value>(
   read: ((signal: AbortSignal) => Promise<DaemonReply<Value>>) | undefined,
-  revision: number | object = 0,
+  revision: number | object | "paused" = 0,
   address?: { readonly subject: object; readonly key: string },
 ): {
   readonly reply: DaemonReply<Value> | undefined;
@@ -33,7 +35,7 @@ export function useDaemonRead<Value>(
   const { value, publish } = useSubjectRead<DaemonReply<Value>, DaemonReply<Value> | undefined>(
     subject,
     key,
-    (_key, signal) => read?.(signal),
+    (_key, signal) => (revision === "paused" ? undefined : read?.(signal)),
     {
       unsettled: () => undefined,
       retry: { attempts, failed: (reply) => reply.status === "refused" },
@@ -42,7 +44,7 @@ export function useDaemonRead<Value>(
           ? { status: "refused", refusal: keepStandingRefusal(prior.refusal, reply.refusal, []) }
           : reply,
     },
-    revision,
+    revision === "paused" ? PAUSED : revision,
   );
   return {
     reply: value,

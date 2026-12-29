@@ -22,12 +22,16 @@
 
 .meridian-settings-projects__trigger {
   width: 100%;
+  min-block-size: var(--meridian-space-6);
+  color: var(--meridian-text);
+  font-size: var(--meridian-text-md);
+  font-weight: 500;
   text-align: start;
   cursor: pointer;
 }
 
-.meridian-settings-projects__trigger:hover {
-  color: var(--meridian-accent);
+.meridian-settings-projects__trigger:is(:hover, :focus-visible) {
+  color: var(--meridian-accent-text);
 }
 
 .meridian-settings-projects__trigger > :last-child {

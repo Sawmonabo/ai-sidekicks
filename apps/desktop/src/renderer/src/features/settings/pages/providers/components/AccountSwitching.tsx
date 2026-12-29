@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import "./AccountSwitching.css";
 import {
   ACCOUNT_SWITCH_DEFAULTS,
@@ -11,6 +11,8 @@ import {
 } from "@ai-sidekicks/contracts/machine/settings";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import { deepEqual } from "@ai-sidekicks/contracts/schema-check";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { NumberSlider } from "#renderer/components/NumberSlider/NumberSlider.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { Switch } from "#renderer/components/Switch/Switch.js";
@@ -106,7 +108,7 @@ export function AccountSwitching({
                 <InlineRefusal
                   isQuiet
                   code={refusal.code}
-                  detail="Account settings changed elsewhere. Review them and choose again."
+                  detail="Couldn't save · Settings changed elsewhere · Review and choose again"
                 />
               </div>
               <MachineSettingsReadFailure preferences={preferences} />
@@ -139,46 +141,52 @@ export function AccountSwitching({
 
   return (
     <ProviderDisclosure control={controls.panel}>
-      {toggle("enabled")}
-      {row(
-        "accounts",
-        <SwitchAccounts
-          control={controls.accounts}
-          rows={rows}
-          pending={pending}
-          onChange={(accounts) => change({ accounts })}
-        />,
-      )}
-      {row(
-        "preference",
-        <PreferenceChoiceRow
-          control={controls.preference}
-          value={policy.preference}
-          defaultOption={{
-            value: ACCOUNT_SWITCH_DEFAULTS.preference,
-            label: preferenceLabels[ACCOUNT_SWITCH_DEFAULTS.preference],
-          }}
-          options={choices}
-          isPending={pending}
-          onChoose={(value) => {
-            const preference = ACCOUNT_SWITCH_PREFERENCES.find((choice) => choice === value);
-            if (preference !== undefined) change({ preference });
-          }}
-        />,
-      )}
-      {(["shortThreshold", "weeklyThreshold"] as const).map((field) =>
-        row(
-          field,
-          <UsageThreshold
-            control={controls[field]}
-            defaultValue={ACCOUNT_SWITCH_DEFAULTS[field]}
-            saved={policy[field]}
-            pending={pending}
-            onChange={(value) => change({ [field]: value })}
-          />,
-        ),
-      )}
-      {toggle("autoContinue")}
+      <div className="meridian-settings-provider-group">
+        {toggle("enabled")}
+        <div className="meridian-settings-provider-group__nested">
+          {row(
+            "accounts",
+            <SwitchAccounts
+              control={controls.accounts}
+              rows={rows}
+              pending={pending}
+              onChange={(accounts) => change({ accounts })}
+            />,
+          )}
+          <div className="meridian-settings-switch-criteria">
+            {row(
+              "preference",
+              <PreferenceChoiceRow
+                control={controls.preference}
+                value={policy.preference}
+                defaultOption={{
+                  value: ACCOUNT_SWITCH_DEFAULTS.preference,
+                  label: preferenceLabels[ACCOUNT_SWITCH_DEFAULTS.preference],
+                }}
+                options={choices}
+                isPending={pending}
+                onChoose={(value) => {
+                  const preference = ACCOUNT_SWITCH_PREFERENCES.find((choice) => choice === value);
+                  if (preference !== undefined) change({ preference });
+                }}
+              />,
+            )}
+            {(["shortThreshold", "weeklyThreshold"] as const).map((field) =>
+              row(
+                field,
+                <UsageThreshold
+                  control={controls[field]}
+                  defaultValue={ACCOUNT_SWITCH_DEFAULTS[field]}
+                  saved={policy[field]}
+                  pending={pending}
+                  onChange={(value) => change({ [field]: value })}
+                />,
+              ),
+            )}
+          </div>
+        </div>
+        {toggle("autoContinue")}
+      </div>
     </ProviderDisclosure>
   );
 }
@@ -194,6 +202,8 @@ function SwitchAccounts({
   readonly pending: boolean;
   readonly onChange: (accounts: AccountSwitchPolicy["accounts"]) => void;
 }): ReactNode {
+  const headingId = useId();
+  const hintId = useId();
   const ids = rows.filter((row) => row.included).map((row) => row.accountId);
   function move(from: number, to: number): void {
     const moved = [...ids];
@@ -203,14 +213,21 @@ function SwitchAccounts({
   }
   return (
     <div
-      className="meridian-accounts__controls"
+      className="meridian-settings-switch-accounts"
       role="group"
-      aria-label={control.label}
+      aria-labelledby={headingId}
+      aria-describedby={control.hint && hintId}
       {...settingsControlAnchor(control, "self")}
     >
-      <div>
-        <h4 className="meridian-settings-page__section-head">{control.label}</h4>
-        <p className="meridian-settings-page__aside">{control.hint}</p>
+      <div className="meridian-settings-page__actions">
+        <h4 className="meridian-settings-switch-accounts__heading" id={headingId}>
+          {control.label}
+        </h4>
+        {control.hint && (
+          <p className="meridian-settings-page__aside" id={hintId}>
+            {control.hint}
+          </p>
+        )}
       </div>
       {rows.map(({ accountId, label, included, control: target }, index) => {
         return (
@@ -220,36 +237,39 @@ function SwitchAccounts({
             tabIndex={-1}
             {...settingsControlAnchor(target)}
           >
-            <Switch
-              label={target.label}
-              checked={included}
-              disabled={pending}
-              onCheckedChange={(checked) =>
-                onChange(checked ? [...ids, accountId] : ids.filter((id) => id !== accountId))
-              }
-            />
-            {included && <ChangedFromDefaultMark isOnByDefault={false} />}
+            <div className="meridian-settings-switch-accounts__choice">
+              <Switch
+                label={target.label}
+                checked={included}
+                disabled={pending}
+                onCheckedChange={(checked) =>
+                  onChange(checked ? [...ids, accountId] : ids.filter((id) => id !== accountId))
+                }
+              />
+              {included && <ChangedFromDefaultMark isOnByDefault={false} />}
+            </div>
             {included && ids.length > 1 && (
-              <>
-                <button
-                  type="button"
-                  className="meridian-clickable-word"
-                  aria-label={`Move ${label} up`}
-                  disabled={pending || index === 0}
-                  onClick={() => move(index, index - 1)}
-                >
-                  Move up
-                </button>
-                <button
-                  type="button"
-                  className="meridian-clickable-word"
-                  aria-label={`Move ${label} down`}
-                  disabled={pending || index === ids.length - 1}
-                  onClick={() => move(index, index + 1)}
-                >
-                  Move down
-                </button>
-              </>
+              <div className="meridian-settings-switch-accounts__order">
+                {(["up", "down"] as const).map((direction) => {
+                  const to = index + (direction === "up" ? -1 : 1);
+                  const disabled = pending || to < 0 || to >= ids.length;
+                  return (
+                    <HoverLabel key={direction} text={`Move ${label} ${direction}`} textRole="name">
+                      <button
+                        type="button"
+                        className="meridian-icon-action meridian-settings-switch-accounts__move"
+                        data-direction={direction}
+                        aria-disabled={disabled}
+                        onClick={() => {
+                          if (!disabled) move(index, to);
+                        }}
+                      >
+                        <Glyph name="arrow-up" />
+                      </button>
+                    </HoverLabel>
+                  );
+                })}
+              </div>
             )}
           </div>
         );

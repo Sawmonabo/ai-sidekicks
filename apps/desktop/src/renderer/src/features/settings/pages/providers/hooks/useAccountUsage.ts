@@ -2,6 +2,7 @@ import type {
   ProviderAccountUsageListRequest,
   ProviderAccountUsageListResponse,
 } from "@ai-sidekicks/contracts/provider/account/methods";
+import { useEffect, useRef } from "react";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -12,10 +13,11 @@ import {
 } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 
-/** Read committed usage on mount, focus, reconnect or a change in the accounts being shown. */
+/** Keep a reading while its accounts stay the same. New observations refresh it in place. */
 export function useAccountUsage(
   request: Pick<ProviderAccountUsageListRequest, "scope" | "groupBy">,
   revision: string,
+  members: readonly string[] = [],
 ): AlwaysOpenWindowTriggeredReadHold<ProviderAccountUsageListResponse> {
   const bridge = usePlatformBridge();
   const clock = useClock();
@@ -23,9 +25,9 @@ export function useAccountUsage(
   const key = structuralKey([
     ...("provider" in scope ? ["provider", scope.provider] : ["account", scope.accountId]),
     groupBy ?? "",
-    revision,
+    ...members,
   ]);
-  return useWindowTriggeredRead(
+  const { read, state } = useWindowTriggeredRead(
     bridge.transportReconnect,
     bridge,
     key,
@@ -41,4 +43,13 @@ export function useAccountUsage(
         subscribe: () => () => undefined,
       }),
   );
+  // A new subject already requests its initial read through the window triggers.
+  const previous = useRef({ read, revision });
+  useEffect(() => {
+    if (previous.current.read === read && previous.current.revision !== revision) {
+      read.refresh("terminal-event");
+    }
+    previous.current = { read, revision };
+  }, [read, revision]);
+  return { read, state };
 }

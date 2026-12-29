@@ -2,7 +2,7 @@ import { settingsControlAnchor } from "#renderer/features/settings/control/ancho
 import { DeleteConfirm } from "#renderer/features/settings/components/DeleteConfirm.js";
 import { useSettingsPrerequisite } from "#renderer/features/settings/hooks/useSettingsControlLanding.js";
 import { BROWSER_CONTROLS } from "./controls.js";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
 import { SignInPage } from "./SignInPage.js";
 import type { BrowserChromiumReadResponse } from "@ai-sidekicks/contracts/browser";
@@ -23,25 +23,28 @@ import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js"
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { ReadVisibilityContext } from "#renderer/components/LoadingNotice/context.js";
 
 /** A cookie is evidence of saved data. Only the site knows if it represents a login. */
 export function SiteData({ bridge }: BrowserProps): React.JSX.Element {
+  const visible = useContext(ReadVisibilityContext);
   const read = useCallback(
     (signal: AbortSignal) => callDaemon(bridge, "browser.siteData.list", {}, { signal }),
     [bridge],
   );
-  const { reply, retry, refresh } = useDaemonRead(read);
+  const { reply, retry, refresh } = useDaemonRead(read, visible ? 0 : "paused");
   const [confirm, setConfirm] = useState(false);
   const clearButton = useRef<HTMLButtonElement>(null);
   const action = useSiteAction(refresh);
   const locale = useClockLocale();
   const owner = useOwnerWindow();
   useEffect(() => {
+    if (!visible) return;
     owner.addEventListener("focus", refresh);
     return () => {
       owner.removeEventListener("focus", refresh);
     };
-  }, [owner, refresh]);
+  }, [owner, refresh, visible]);
   const [signIn, setSignIn] = useState<{
     origin: string;
     pageId: PreviewPageId;

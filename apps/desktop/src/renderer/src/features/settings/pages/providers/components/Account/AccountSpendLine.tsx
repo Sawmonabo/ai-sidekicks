@@ -1,3 +1,5 @@
+import "./AccountSpendLine.css";
+
 import type {
   ProviderAccountUsageGrouping,
   ProviderAccountUsageSummary,
@@ -5,6 +7,7 @@ import type {
 import { SPEND_MODE_WORDS } from "#renderer/lib/provider-accounts/listing.js";
 import { useState, type ReactNode } from "react";
 import { structuralKey } from "#renderer/lib/structural-key.js";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { formatCompactCount, formatCount, formatUsdMicros } from "#renderer/lib/wire/figures.js";
@@ -32,33 +35,60 @@ export function UsageFailure({ state, read }: ReturnType<typeof useAccountUsage>
 /** Only an open breakdown asks the service for individual days or models. */
 export function AccountSpendLine({
   summary,
+  isReading,
   revision,
 }: {
+  readonly isReading: boolean;
   readonly summary: ProviderAccountUsageSummary | undefined;
   readonly revision: string;
 }): ReactNode {
   const [groupBy, setGroupBy] = useState<ProviderAccountUsageGrouping>();
+  const expanded = summary !== undefined && groupBy !== undefined;
   return (
     <>
-      {summary && (
-        <div className="meridian-accounts__figures">
-          <span>
-            Lifetime spend · {formatUsdMicros(summary.costUsdMicros)} ·{" "}
-            {SPEND_MODE_WORDS[summary.billingMode]}
+      {(summary || isReading) && (
+        <button
+          className="meridian-disclosure-trigger meridian-settings-spend"
+          type="button"
+          aria-busy={isReading}
+          disabled={isReading}
+          aria-expanded={expanded}
+          onClick={() => setGroupBy(groupBy === undefined ? "day" : undefined)}
+        >
+          <span className="meridian-settings-spend__figures">
+            <span>
+              Lifetime spend
+              {summary && (
+                <span>
+                  <strong>{formatUsdMicros(summary.costUsdMicros)}</strong> ·{" "}
+                  {SPEND_MODE_WORDS[summary.billingMode]}
+                </span>
+              )}
+            </span>
+            <span>
+              Today
+              {summary && (
+                <span>
+                  <strong>
+                    <TokenCount tokens={summary.todayTokens} /> tokens
+                  </strong>{" "}
+                  · {formatUsdMicros(summary.todayCostUsdMicros)}
+                </span>
+              )}
+            </span>
+            <span>
+              This week
+              {summary && (
+                <strong>
+                  <TokenCount tokens={summary.thisWeekTokens} /> tokens
+                </strong>
+              )}
+            </span>
           </span>
-          <button
-            className="meridian-clickable-word"
-            type="button"
-            aria-expanded={groupBy !== undefined}
-            onClick={() => setGroupBy(groupBy === undefined ? "day" : undefined)}
-          >
-            Today <TokenCount tokens={summary.todayTokens} /> tokens ·{" "}
-            {formatUsdMicros(summary.todayCostUsdMicros)} · This week{" "}
-            <TokenCount tokens={summary.thisWeekTokens} /> tokens
-          </button>
-        </div>
+          <Glyph name={expanded ? "chevron-down" : "chevron-right"} />
+        </button>
       )}
-      {summary && groupBy && (
+      {expanded && (
         <UsageBreakdown
           summary={summary}
           revision={revision}
@@ -85,7 +115,7 @@ function UsageBreakdown({
   const usage = breakdown.state.kind === "loaded" ? breakdown.state.value : undefined;
   return (
     <>
-      <div className="meridian-settings-page__actions">
+      <div className="meridian-settings-page__actions meridian-settings-spend__grouping">
         <button
           type="button"
           className="meridian-clickable-word"
@@ -105,7 +135,7 @@ function UsageBreakdown({
       </div>
       <UsageFailure {...breakdown} />
       {usage && (
-        <table className="meridian-accounts__quota">
+        <table className="meridian-settings-spend__breakdown">
           <thead>
             <tr>
               <th scope="col">{groupBy === "day" ? "Day" : "Model"}</th>

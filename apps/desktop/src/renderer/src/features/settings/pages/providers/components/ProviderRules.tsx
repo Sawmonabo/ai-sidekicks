@@ -1,7 +1,8 @@
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { sectionControls } from "../targets.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
-import { useCallback, useState, type ReactNode } from "react";
+import { useCallback, useContext, useState, type ReactNode } from "react";
+import { ReadVisibilityContext } from "#renderer/components/LoadingNotice/context.js";
 import type {
   ProviderProtectedPath,
   ProviderProtectedPathListResponse,
@@ -24,6 +25,7 @@ import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatform
 /** The provider's active rules and read-only protections, refreshed together after each edit. */
 export function ProviderRules({ section }: { readonly section: ProviderSection }): ReactNode {
   const bridge = usePlatformBridge();
+  const visible = useContext(ReadVisibilityContext);
   const { name, provider } = section;
   const controls = sectionControls(section);
   const {
@@ -36,8 +38,13 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
         callDaemon(bridge, "provider.standingRule.list", { provider }, { signal }),
       [bridge, provider],
     ),
+    visible ? 0 : "paused",
   );
   // The two lists can each start a provider command. Read them in sequence.
+  // On return the old rules still draw while the new command runs.
+  const [pausedRules, setPausedRules] = useState<typeof rules>();
+  if (!visible && pausedRules !== rules) setPausedRules(rules);
+  if (visible && pausedRules && pausedRules !== rules) setPausedRules(undefined);
   const readPaths = useCallback(
     (signal: AbortSignal) =>
       callDaemon(bridge, "provider.protectedPath.list", { provider }, { signal }),
@@ -45,6 +52,7 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
   );
   const { reply: paths, retry: retryPaths } = useDaemonRead(
     rules === undefined || (rules.status === "refused" && !retry) ? undefined : readPaths,
+    visible && pausedRules !== rules ? 0 : "paused",
   );
   const [change, setChange] = useState<Revoke>();
   const saving = change?.phase === "saving";

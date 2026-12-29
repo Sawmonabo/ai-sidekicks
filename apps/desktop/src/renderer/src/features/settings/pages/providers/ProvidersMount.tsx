@@ -1,9 +1,10 @@
 // The Providers page shares the registry with the rest of the window. Only this page checks
 // the running commands and reads the local credential storage and wake helper.
 
-import { useCallback, useMemo, type ReactNode } from "react";
+import { useCallback, useContext, useMemo, type ReactNode } from "react";
 
 import type { SettingsPageContext } from "#renderer/features/settings/types.js";
+import { ReadVisibilityContext } from "#renderer/components/LoadingNotice/context.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
@@ -28,6 +29,7 @@ export function ProvidersMount({
   readonly openSessions?: SettingsPageContext["openSessions"] | undefined;
 }): ReactNode {
   const bridge = usePlatformBridge();
+  const visible = useContext(ReadVisibilityContext);
   const { read, state, failure } = useProviderAccountRead(bridge, useBridgeClock());
   const sections = useProviderSections();
   // Only this page asks for fresh command readings. Its replies also reach the shared feed.
@@ -37,6 +39,7 @@ export function ProvidersMount({
         callDaemon(bridge, "provider.list", { checkRunning: true }, { signal }),
       [bridge],
     ),
+    visible ? 0 : "paused",
   );
   const requestRegistryRead = useCallback(() => read.refresh("terminal-event"), [read]);
   const operations = useMemo(() => accountOperationsOver(bridge, read), [bridge, read]);
@@ -46,7 +49,11 @@ export function ProvidersMount({
       (signal: AbortSignal) => callDaemon(bridge, "daemon.status.read", {}, { signal }),
       [bridge],
     ),
-    Number(preferences.settings.wakeForWindowStart && !preferences.isPending("wakeForWindowStart")),
+    visible
+      ? Number(
+          preferences.settings.wakeForWindowStart && !preferences.isPending("wakeForWindowStart"),
+        )
+      : "paused",
   );
   const machine = status.reply?.status === "served" ? status.reply.value : undefined;
 

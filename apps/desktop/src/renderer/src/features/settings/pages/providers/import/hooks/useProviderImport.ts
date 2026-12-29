@@ -117,14 +117,18 @@ export function useProviderImport(
       }, START_FAILED_CODE),
   ).value;
   const started = useProviderImportCall(startCall);
-  const { reading: progress, reopen } = useImportProgress(calls.subscribe, provider);
-  const previousId = progress.newest?.importId;
   // An accepted start bridges only the gap until the provider stream names the next import.
   // A reconnect can skip the entire run and replay a later window's settled outcome.
-  const answer =
-    started.status === "settled" && started.answer.previousId === previousId
+  const pendingAnswer = (reading: ImportProgressReading) =>
+    started.status === "settled" && started.answer.previousId === reading.newest?.importId
       ? started.answer
       : undefined;
+  const { reading: progress, reopen } = useImportProgress(calls.subscribe, provider, (reading) => {
+    const pending = pendingAnswer(reading);
+    return started.status === "running" || (pending !== undefined && "importId" in pending);
+  });
+  const previousId = progress.newest?.importId;
+  const answer = pendingAnswer(progress);
   const runningImportId =
     progress.status === "failed"
       ? undefined

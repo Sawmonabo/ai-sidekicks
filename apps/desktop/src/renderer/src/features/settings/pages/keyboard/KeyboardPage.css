@@ -35,7 +35,7 @@
 .meridian-keymap__row {
   --meridian-refusal-inline-margin-block-start: 0;
   --meridian-refusal-quiet-color: var(--meridian-red-text);
-  --meridian-refusal-quiet-font-size: var(--meridian-text-12);
+  --meridian-refusal-quiet-font-size: var(--meridian-text-sm);
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-1);
@@ -77,7 +77,7 @@
 
 .meridian-keymap__title {
   color: var(--meridian-text);
-  font-size: var(--meridian-text-sm);
+  font-size: var(--meridian-text-md);
   font-weight: 500;
 }
 
@@ -94,24 +94,15 @@
   gap: var(--meridian-space-1);
 }
 
-/* Let the keycaps yield just enough room for this row's actions. Keep them reachable by Tab. */
+/* Keep each row's space for its actions so focus and hover never move the keys. */
 @media (hover: hover) and (pointer: fine) and (not (any-pointer: coarse)) {
   .meridian-keymap__controls {
-    interpolate-size: allow-keywords;
-    inline-size: max-content;
-    max-inline-size: 100%;
-    flex-wrap: nowrap;
-    overflow: clip;
-    overflow-clip-margin: var(--meridian-space-1);
-    transition:
-      inline-size var(--meridian-motion-quick) var(--meridian-ease-settle),
-      opacity var(--meridian-motion-quick) var(--meridian-ease-settle);
+    transition: opacity var(--meridian-motion-quick) var(--meridian-ease-settle);
   }
 
   :root:not([data-screen-reader-mode])
     .meridian-keymap__row:not(:hover, :focus-within)
     .meridian-keymap__controls {
-    inline-size: 0;
     opacity: 0;
     pointer-events: none;
   }
@@ -122,7 +113,7 @@
   flex: none;
   white-space: nowrap;
   border-radius: var(--meridian-radius-md);
-  font-size: var(--meridian-text-12);
+  font-size: var(--meridian-text-sm);
   line-height: 1.2;
 }
 
@@ -145,13 +136,13 @@
 .meridian-keymap__message {
   margin: 0;
   color: var(--meridian-accent-text);
-  font-size: var(--meridian-text-12);
+  font-size: var(--meridian-text-sm);
 }
 
 .meridian-keymap__unavailable {
   margin: 0;
   color: var(--meridian-red-text);
-  font-size: var(--meridian-text-12);
+  font-size: var(--meridian-text-sm);
 }
 
 .meridian-keymap__unbound {
@@ -159,7 +150,7 @@
   border: 1px dashed var(--meridian-edge-strong);
   border-radius: var(--meridian-radius-sm);
   background: var(--meridian-surface-raised);
-  font-size: var(--meridian-text-12);
+  font-size: var(--meridian-text-sm);
 }
 
 .meridian-keymap__reset-all {
@@ -177,7 +168,7 @@
 .meridian-keymap__empty {
   margin: 0;
   color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-12);
+  font-size: var(--meridian-text-sm);
   text-align: center;
 }
 

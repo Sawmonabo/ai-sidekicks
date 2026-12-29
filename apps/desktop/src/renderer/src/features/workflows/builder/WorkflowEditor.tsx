@@ -392,8 +392,8 @@ export function WorkflowEditor(props: {
         <HoverLabel
           text={
             saved === undefined
-              ? "Versions"
-              : `Versions · b3:${saved.contentHash.replace(/^b3:/u, "").slice(0, 8)}`
+              ? undefined
+              : `b3:${saved.contentHash.replace(/^b3:/u, "").slice(0, 8)}`
           }
           textRole="description"
           side="bottom"
@@ -403,7 +403,7 @@ export function WorkflowEditor(props: {
             type="button"
             className={actionButtonClasses("outline", "meridian-workflow-setting")}
             aria-expanded={versions.open}
-            aria-label={saved === undefined ? "Versions" : `Versions · v${saved.versionNumber}`}
+            aria-label={saved === undefined ? undefined : `Versions · v${saved.versionNumber}`}
             onClick={versions.open ? closeVersions : versions.show}
           >
             <Glyph name="worktree" />

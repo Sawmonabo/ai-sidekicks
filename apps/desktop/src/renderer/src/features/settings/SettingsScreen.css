@@ -21,7 +21,7 @@
   border-block-end: 1px solid var(--meridian-edge);
   background: var(--meridian-surface);
   color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-12);
+  font-size: var(--meridian-text-sm);
 }
 
 .meridian-settings__header h1,
@@ -39,8 +39,8 @@
 .meridian-settings__list-pane {
   display: flex;
   flex-direction: column;
-  gap: var(--meridian-space-2);
-  padding: var(--meridian-space-3);
+  gap: var(--meridian-space-3);
+  padding: var(--meridian-space-4) var(--meridian-space-3);
   border-inline-end: 1px solid var(--meridian-edge);
   background: var(--meridian-surface);
   min-block-size: 0;
@@ -93,17 +93,20 @@
   box-sizing: border-box;
   position: relative;
   display: block;
-  width: 100%;
+  inline-size: 100%;
+  min-block-size: var(--meridian-space-6);
   padding: var(--meridian-space-1) var(--meridian-space-3);
   border: 0;
   border-radius: var(--meridian-radius-md);
   background: transparent;
   color: var(--meridian-text);
   font: inherit;
-  font-size: var(--meridian-text-sm);
+  font-size: var(--meridian-text-md);
   text-align: start;
   cursor: pointer;
-  transition: background var(--meridian-motion-quick) var(--meridian-ease-settle);
+  transition:
+    background-color var(--meridian-motion-quick) var(--meridian-ease-settle),
+    color var(--meridian-motion-quick) var(--meridian-ease-settle);
 }
 
 .meridian-settings__page-entry {
@@ -111,17 +114,17 @@
   white-space: nowrap;
 }
 
-.meridian-settings__page-entry:hover,
+.meridian-settings__page-entry:is(:hover, :focus-visible),
 .meridian-settings__hit:hover {
-  background: var(--meridian-ground);
+  background: var(--meridian-hover);
   color: var(--meridian-text);
 }
 
 .meridian-settings__page-entry[aria-current="page"],
 .meridian-settings__hit[aria-selected="true"] {
   color: var(--meridian-text);
-  background: var(--meridian-hover);
-  font-weight: 500;
+  background: color-mix(in oklab, var(--meridian-accent) 12%, var(--meridian-surface));
+  font-weight: 600;
 }
 
 .meridian-settings__page-entry[aria-current="page"]::before,
@@ -138,7 +141,7 @@
 .meridian-settings__hit-place {
   display: block;
   color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-12);
+  font-size: var(--meridian-text-sm);
   font-weight: 400;
 }
 
@@ -173,13 +176,14 @@
 }
 
 .meridian-settings__page {
+  /* A preference pairs its text with up to a slider's width of controls. */
+  --meridian-settings-page-measure: calc(56ch + 32ch + var(--meridian-space-4));
   display: flex;
   flex-direction: column;
   flex: none;
   inline-size: 100%;
-  gap: var(--meridian-space-3);
-  /* Keep simple preferences readable. Tables and split views use the whole pane. */
-  max-inline-size: calc(56ch + 32ch + var(--meridian-space-4));
+  gap: var(--meridian-space-5);
+  max-inline-size: var(--meridian-settings-page-measure);
 }
 
 /* Keep room for a short label and a control together before switching to the page alone. */
@@ -187,12 +191,9 @@
   min-inline-size: calc(22ch + 16ch + var(--meridian-space-4));
 }
 
-.meridian-settings__page:is(
-  [data-page="providers"],
-  [data-page="keyboard"],
-  [data-page="mcp-servers"]
-) {
-  max-inline-size: none;
+/* MCP pairs the detail with a server list. The list and detail stack when space runs out. */
+.meridian-settings__page[data-page="mcp-servers"] {
+  max-inline-size: calc(var(--meridian-settings-page-measure) + 17rem + var(--meridian-space-4));
 }
 
 /* The heading and, close under it, the one line saying what the page is and where its values
@@ -205,6 +206,7 @@
 
 .meridian-settings__page-heading {
   align-self: flex-start;
+  font-size: var(--meridian-text-xl);
 }
 
 .meridian-settings__page-heading:focus-visible {
@@ -217,7 +219,8 @@
   margin: 0;
   max-inline-size: 72ch;
   color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-sm);
+  font-size: var(--meridian-text-md);
+  overflow-wrap: anywhere;
 }
 
 /* --- The light a landing leaves on a control ------------------------------- */

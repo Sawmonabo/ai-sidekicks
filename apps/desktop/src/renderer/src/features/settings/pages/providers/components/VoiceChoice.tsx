@@ -1,4 +1,5 @@
-import { useId, useLayoutEffect, useMemo } from "react";
+import { useContext, useId, useLayoutEffect, useMemo } from "react";
+import { ReadVisibilityContext } from "#renderer/components/LoadingNotice/context.js";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import {
   VOICE_DICTATION_LANGUAGES,
@@ -61,6 +62,7 @@ function SpeakingVoice({
   control,
 }: VoiceSettings & { readonly control: ReturnType<typeof voiceControl> }): React.JSX.Element {
   const bridge = usePlatformBridge();
+  const visible = useContext(ReadVisibilityContext);
   const id = useId();
   const read = useMemo(
     () =>
@@ -70,16 +72,16 @@ function SpeakingVoice({
             callDaemon(bridge, "voice.list", { provider: section.provider, target }, { signal }),
     [target, bridge, section.provider],
   );
-  const { reply, refresh } = useDaemonRead(read);
+  const { reply, refresh } = useDaemonRead(read, visible ? 0 : "paused");
   // The switch can finish or fail after the registry and configured pin have settled.
   useLayoutEffect(() => {
-    if (!sessionStore) return;
+    if (!visible || !sessionStore) return;
     return subscribeToSessionEventKinds(
       sessionStore,
       ["agent.providerBinding.changed", "agent.providerBinding.changeFailed"],
       refresh,
     );
-  }, [sessionStore, refresh]);
+  }, [visible, sessionStore, refresh]);
   const name = reply?.status === "served" ? reply.value.selectedName : null;
   return (
     <PreferenceRow

@@ -365,17 +365,14 @@ function RunControls(props: {
   readonly childName: string | undefined;
 }): React.JSX.Element {
   const chord = useContext(BoundChordContext)?.(INTERRUPT_BINDING_ID);
-  const interrupt = props.childName ? `Interrupt ${props.childName}` : "Interrupt";
-  const interruptHint = chord
-    ? `${interrupt} · ${formatChordForPlatform(chord, HOST_KEYBOARD_CONVENTION)}`
-    : interrupt;
+  const shortcut = chord && formatChordForPlatform(chord, HOST_KEYBOARD_CONVENTION);
   return (
     <span className="meridian-composer-run-controls">
       {props.controls.map(({ control, disabled, press, refusal }) =>
         control === "interrupt" ? (
           <HoverLabel
             key={control}
-            text={refusal === undefined ? interruptHint : interruptHint + " · " + refusal}
+            text={[props.childName, shortcut, refusal].filter(Boolean).join(" · ")}
             textRole="description"
           >
             <button
@@ -390,10 +387,7 @@ function RunControls(props: {
         ) : (
           <HoverLabel
             key="pause"
-            text={
-              refusal ??
-              (props.paused ? "Pause · continue working" : "Pause · finishes this step, then waits")
-            }
+            text={refusal ?? (props.paused ? "Continue working" : "Finishes this step, then waits")}
             textRole="description"
           >
             <button

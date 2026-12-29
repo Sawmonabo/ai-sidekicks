@@ -1,3 +1,5 @@
+import "./TerminalSignIn.css";
+
 import type { ReactNode } from "react";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -25,11 +27,11 @@ export function TerminalSignIn({
       : undefined;
   const words =
     result?.status === "candidate"
-      ? ["Terminal sign-in", result.email, result.orgName, "Choose an account in the browser"]
+      ? ["Terminal", result.email, result.orgName, "Choose an account in the browser"]
           .filter(Boolean)
           .join(" · ")
       : matched
-        ? `Terminal sign-in · Already saved as ${matched.label}`
+        ? `Terminal · Saved as ${matched.label}`
         : result?.status === "ambiguous"
           ? "Terminal sign-in · No unique match"
           : undefined;
@@ -37,8 +39,8 @@ export function TerminalSignIn({
     <StandingContent isOpening={result === undefined}>
       {words && (
         <AnnouncedLine
-          element="p"
-          className="meridian-settings-page__aside"
+          element="span"
+          className="meridian-settings-page__aside meridian-settings-terminal-sign-in"
           politeness="polite"
           words={words}
         />

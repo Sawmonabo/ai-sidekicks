@@ -1,0 +1,102 @@
+.meridian-settings-quota {
+  display: grid;
+  gap: var(--meridian-space-2);
+  font-variant-numeric: tabular-nums;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+  line-height: 1.5;
+}
+
+.meridian-settings-quota__heading,
+.meridian-settings-quota__note {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-1) var(--meridian-space-2);
+  justify-content: space-between;
+  text-align: start;
+}
+
+.meridian-settings-quota__heading strong {
+  font-weight: 500;
+  color: var(--meridian-text);
+  font-size: var(--meridian-text-md);
+}
+
+.meridian-settings-quota tbody {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto fit-content(34%);
+  gap: var(--meridian-space-2) var(--meridian-space-3);
+}
+
+.meridian-settings-quota tbody tr {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  align-items: center;
+  row-gap: var(--meridian-space-1);
+}
+
+.meridian-settings-quota :is(th, td) {
+  padding: 0;
+  min-inline-size: 0;
+}
+
+.meridian-settings-quota th {
+  text-align: start;
+  font-weight: 500;
+  color: var(--meridian-text);
+  font-size: var(--meridian-text-md);
+}
+
+.meridian-settings-quota__meter progress {
+  display: block;
+  appearance: none;
+  inline-size: 100%;
+  block-size: var(--meridian-space-2);
+  border: 0;
+  border-radius: var(--meridian-radius-md);
+  background: var(--meridian-edge);
+  overflow: hidden;
+}
+
+.meridian-settings-quota__meter progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.meridian-settings-quota__meter progress::-webkit-progress-value {
+  background: var(--meridian-accent);
+  border-radius: inherit;
+}
+
+.meridian-settings-quota__used {
+  color: var(--meridian-text);
+  font-weight: 500;
+  text-align: end;
+}
+
+.meridian-settings-quota__reset {
+  text-align: end;
+}
+
+.meridian-settings-quota__note {
+  grid-column: 1 / -1;
+}
+
+/* Put the meter across the full row before the label or reset has to squeeze around it. */
+@container provider (max-width: 34rem) {
+  .meridian-settings-quota tbody {
+    grid-template-columns: minmax(0, 1fr) fit-content(50%);
+    row-gap: var(--meridian-space-3);
+  }
+
+  .meridian-settings-quota__meter {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+
+  .meridian-settings-quota__reset {
+    grid-column: 1 / -1;
+    text-align: start;
+  }
+}

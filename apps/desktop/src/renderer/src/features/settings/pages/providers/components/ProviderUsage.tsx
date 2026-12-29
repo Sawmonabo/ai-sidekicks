@@ -1,9 +1,12 @@
+import "./ProviderUsage.css";
+
 import { UsageResets } from "#renderer/components/UsageResets/UsageResets.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { useUsageResets } from "#renderer/services/provider-accounts/hooks/useUsageResets.js";
 import { resetControl, showsUsageControls } from "../targets.js";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
-import { useMemo, type ReactNode } from "react";
+import { useContext, useMemo, type ReactNode } from "react";
+import { ReadVisibilityContext } from "#renderer/components/LoadingNotice/context.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { WirePercentFigure } from "#renderer/components/WireFigure/WirePercentFigure.js";
 import { useDeadlineWake } from "#renderer/hooks/useDeadlineWake.js";
@@ -46,11 +49,9 @@ export function ProviderUsage(props: {
   }
   return (
     <div className="meridian-accounts">
-      {accounts.some((account) => account.isDefault) && (
+      {accounts.length > 1 && accounts.some((account) => account.isDefault) && (
         <p className="meridian-settings-page__aside">
-          New sessions use the default account.
-          {accounts.length > 1 && " Running sessions follow changes to the default."} Sidekicks and
-          workflow steps can use a specific account instead.
+          New and running sessions follow the default unless pinned to an account
         </p>
       )}
       <AccountList {...props} />
@@ -70,9 +71,24 @@ function AccountList({
   const clock = useClock();
   const rows = accounts.map((account) => {
     const quotas = accountQuotaRowsFrom(registry, account);
+    const subject = structuralKey([account.accountId, String(account.credentialGeneration)]);
     return {
       account,
       quotas,
+      subject,
+      revision: structuralKey([
+        subject,
+        account.billingMode,
+        account.healthObservedAt ?? "",
+        ...quotas.map(({ window }) =>
+          structuralKey([
+            window.limitId,
+            window.observedAt,
+            String(window.usedPercent),
+            window.resetsAt ?? "",
+          ]),
+        ),
+      ]),
       resets: resetControl(section, account),
       canReadLimits: showsUsageControls(account, quotas.length > 0),
     };
@@ -89,35 +105,31 @@ function AccountList({
   const observations = useMemo(() => accountRowTimes(accounts), [accounts]);
   const relativeNow = useRelativeTimesNow(clock, observations.stamps);
   const thresholdNow = useDeadlineWake(clock, observations.deadlines);
-  const revision = structuralKey([
-    ...rows.map(({ account, quotas }) =>
-      structuralKey([
-        account.accountId,
-        account.billingMode,
-        account.healthObservedAt ?? "",
-        String(account.credentialGeneration),
-        ...quotas.map(({ window }) =>
-          structuralKey([
-            window.limitId,
-            window.observedAt,
-            String(window.usedPercent),
-            window.resetsAt ?? "",
-          ]),
-        ),
-      ]),
-    ),
-    String(now),
-  ]);
-  const totals = useAccountUsage({ scope: { provider: section.provider } }, revision);
+  // Moving the default account can reorder the list without changing who paid.
+  const totals = useAccountUsage(
+    { scope: { provider: section.provider } },
+    structuralKey([String(now), ...rows.map((row) => row.revision).sort()]),
+    rows.map((row) => row.subject).sort(),
+  );
   const usage = totals.state.kind === "loaded" ? totals.state.value : undefined;
-  const hasMultipleAccounts = usage !== undefined && usage.accounts.length > 1;
+  const isReading = totals.state.kind === "not-loaded";
+  const accountCount = usage?.accounts.length ?? accounts.length;
+  const hasMultipleAccounts = accountCount > 1;
+  // Reserve one line while reading. Only the service can name the closest current limit.
+  const awaitingLimit =
+    isReading && rows.some(({ quotas }) => quotas.some((row) => !row.behindAccountGeneration));
   const tightest = usage?.tightest;
   const payer = accounts.find((account) => account.accountId === tightest?.accountId);
+  const showLimit = awaitingLimit || payer !== undefined;
   return (
     <>
       <ul className="meridian-accounts__rows" data-provider={section.provider}>
-        {rows.map(({ account, quotas, canReadLimits, resets }) => (
-          <li key={account.accountId} className="meridian-accounts__item">
+        {rows.map(({ account, quotas, canReadLimits, resets, subject, revision }) => (
+          <li
+            key={account.accountId}
+            className="meridian-accounts__item"
+            aria-label={account.label}
+          >
             <AccountRow
               account={account}
               controlId={arrival?.accountId === account.accountId ? arrival.id : account.accountId}
@@ -142,43 +154,59 @@ function AccountList({
               />
             )}
             <AccountSpendLine
+              key={subject}
+              isReading={isReading}
               summary={usage?.accounts.find((entry) => entry.accountId === account.accountId)}
-              revision={revision}
+              revision={structuralKey([String(now), revision])}
             />
             {renderAccountControls(account)}
           </li>
         ))}
       </ul>
       <UsageFailure {...totals} />
-      {(hasMultipleAccounts || (tightest && payer)) && (
-        <>
-          <div className="meridian-accounts__figures">
-            {hasMultipleAccounts && (
-              <span>
-                All accounts · today <TokenCount tokens={usage.todayTokens} /> tokens ·{" "}
-                {formatUsdMicros(usage.todayCostUsdMicros)}
-              </span>
-            )}
-            {tightest && payer && (
-              <span>
-                Closest to limit · {hasMultipleAccounts && `${payer.label} · `}
-                <QuotaName window={tightest} /> <WirePercentFigure percent={tightest.usedPercent} />
-              </span>
-            )}
-          </div>
+      {totals.state.kind !== "failed" && (hasMultipleAccounts || showLimit) && (
+        <div className="meridian-accounts__figures" aria-busy={isReading}>
           {hasMultipleAccounts && (
-            <div className="meridian-accounts__figures">
-              Across {formatCount(usage.accounts.length)} accounts ·{" "}
-              {formatUsdMicros(usage.costUsdMicros)} ·{" "}
-              {usage.byBillingMode
-                .map(
-                  (share) =>
-                    `${formatUsdMicros(share.costUsdMicros)} ${SPEND_MODE_WORDS[share.billingMode]}`,
-                )
-                .join(", ")}
-            </div>
+            <>
+              <span>
+                All accounts · today
+                {usage && (
+                  <>
+                    {" "}
+                    <TokenCount tokens={usage.todayTokens} /> tokens ·{" "}
+                    {formatUsdMicros(usage.todayCostUsdMicros)}
+                  </>
+                )}
+              </span>
+              <span>
+                Across {formatCount(accountCount)} accounts
+                {usage && (
+                  <>
+                    {" · "}
+                    {formatUsdMicros(usage.costUsdMicros)} ·{" "}
+                    {usage.byBillingMode
+                      .map(
+                        (share) =>
+                          `${formatUsdMicros(share.costUsdMicros)} ${SPEND_MODE_WORDS[share.billingMode]}`,
+                      )
+                      .join(", ")}
+                  </>
+                )}
+              </span>
+            </>
           )}
-        </>
+          {showLimit && (
+            <span>
+              {tightest && payer && (
+                <>
+                  Closest to limit · {hasMultipleAccounts && `${payer.label} · `}
+                  <QuotaName window={tightest} />{" "}
+                  <WirePercentFigure percent={tightest.usedPercent} />
+                </>
+              )}
+            </span>
+          )}
+        </div>
       )}
     </>
   );
@@ -191,10 +219,11 @@ function AccountResets({
   readonly account: ListedProviderAccount;
   readonly control: NonNullable<ReturnType<typeof resetControl>>;
 }): ReactNode {
-  const resets = useUsageResets(account);
+  const visible = useContext(ReadVisibilityContext);
+  const resets = useUsageResets(account, visible);
   const count = account.resetCreditsAvailable;
   return (
-    <div className="meridian-accounts__controls" {...settingsControlAnchor(control)}>
+    <div className="meridian-settings-account-resets" {...settingsControlAnchor(control)}>
       <UsageResets
         {...resets}
         label={control.label}
