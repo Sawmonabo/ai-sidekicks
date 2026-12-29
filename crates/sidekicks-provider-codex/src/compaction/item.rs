@@ -22,6 +22,11 @@ use crate::notification_routing::{CodexContextWindowReading, CodexRoutedFrames};
 use crate::session::state::CodexSessionRecord;
 use crate::transport::connection::read_codex_object;
 
+mod child;
+mod occurrences;
+pub(crate) use child::ChildContexts;
+pub(crate) use occurrences::CompactionOccurrences;
+
 /// A compaction item open on the session's own conversation, with the newest context reading a
 /// usage report gave while it is open; it leaves with its completion or its turn's end.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +43,7 @@ pub(crate) struct CodexCompactionItem {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CompactionItemFrame {
+    thread_id: Option<String>,
     turn_id: Option<String>,
     item: Option<FrameItem>,
 }
@@ -66,8 +72,8 @@ pub(crate) fn hold_codex_compaction_reading(
 }
 
 impl CodexFrameDelivery {
-    /// Takes the `item/started` or `item/completed` of a compaction item on the session's own
-    /// conversation, its frame `method` with `params`: the start opens the item; the completion
+    /// Handles a compaction item on its own thread. A helper never settles the
+    /// session's compaction. On the lead, the start opens the item and completion
     /// closes it, hands the reading it held to `routed` to publish and lands the session's
     /// compacted row, settling the person's compaction `applied` in its proven turn. Answers
     /// whether the frame was a compaction item's, which draws nothing else.
@@ -76,6 +82,7 @@ impl CodexFrameDelivery {
         record: &mut CodexSessionRecord,
         method: &str,
         params: &RawValue,
+        child_thread: Option<&str>,
         routed: &mut CodexRoutedFrames,
     ) -> bool {
         if method != ITEM_STARTED_METHOD && method != ITEM_COMPLETED_METHOD {
@@ -87,8 +94,38 @@ impl CodexFrameDelivery {
         let Some(item) = frame.item.filter(FrameItem::is_compaction_item) else {
             return false;
         };
+        if let Some(thread) = child_thread {
+            if let (Some(turn), Some(id)) = (
+                frame.turn_id.filter(|id| !id.is_empty()),
+                item.id.filter(|id| !id.is_empty()),
+            ) {
+                self.child_compaction(record, thread, &turn, id, method)
+                    .await;
+            }
+            return true;
+        }
+        let run = frame
+            .turn_id
+            .as_deref()
+            .and_then(|turn| self.turn_row_run(record, turn));
         if method == ITEM_STARTED_METHOD {
             if let (Some(item_id), Some(turn_id)) = (item.id, frame.turn_id) {
+                if record
+                    .delivery
+                    .compaction_item
+                    .as_ref()
+                    .is_some_and(|open| open.turn_id == turn_id && open.item_id == item_id)
+                    || run.as_ref().is_some_and(|run| {
+                        record.delivery.compaction_occurrences.completed(
+                            &record.thread_id,
+                            &turn_id,
+                            run.run_id,
+                            &item_id,
+                        )
+                    })
+                {
+                    return true;
+                }
                 record.delivery.compaction_item = Some(CodexCompactionItem {
                     item_id,
                     turn_id,
@@ -111,20 +148,33 @@ impl CodexFrameDelivery {
                 .pending_compactions
                 .observe_boundary(&codex_compaction_wait_key(record, &record.thread_id));
         }
-        let closed = record
-            .delivery
-            .compaction_item
-            .take_if(|open| item.id.as_deref() == Some(open.item_id.as_str()));
+        let closed = record.delivery.compaction_item.take_if(|open| {
+            item.id.as_ref() == Some(&open.item_id) && frame.turn_id.as_ref() == Some(&open.turn_id)
+        });
         routed
             .context_windows
             .extend(closed.and_then(|closed| closed.held_reading));
-        let run = frame
-            .turn_id
-            .and_then(|turn_id| self.turn_row_run(record, &turn_id));
+        let provider_occurrence = if let (Some(run), Some(turn), Some(id)) =
+            (&run, frame.turn_id, item.id.filter(|id| !id.is_empty()))
+        {
+            let Some(occurrence) =
+                record
+                    .delivery
+                    .complete_compaction(&record.thread_id, &turn, run.run_id, id)
+            else {
+                return true;
+            };
+            Some(occurrence)
+        } else {
+            None
+        };
         let payload = SessionContextCompactedPayload {
             session_id: record.session_id,
             run_id: run.as_ref().map(|run| run.run_id),
             provider: DESCRIPTOR.provider_id(),
+            provider_occurrence,
+            trigger: None,
+            duration_ms: None,
             pre_compaction_tokens: None,
             post_compaction_tokens: None,
             summary: None,

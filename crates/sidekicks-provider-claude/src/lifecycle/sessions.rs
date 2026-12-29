@@ -81,15 +81,14 @@ impl ClaudeDriver {
         } else {
             // After a daemon restart a file read needs neither sign-in nor a surviving worktree.
             let stored;
-            let (leg, read) = match relay {
-                Some(binding) => (binding, WriterRead::AfterExit),
-                None => {
-                    stored = self
-                        .read_session_leg(session_id)
-                        .await?
-                        .ok_or_else(missing)?;
-                    (&stored, WriterRead::Launch)
-                }
+            let (leg, read) = if let Some(binding) = relay {
+                (binding, WriterRead::AfterExit)
+            } else {
+                stored = self
+                    .read_session_leg(session_id)
+                    .await?
+                    .ok_or_else(missing)?;
+                (&stored, WriterRead::Launch)
             };
             let handle = leg.resume_handle.clone().ok_or_else(missing)?;
             let (home, guest, _) = self.sources.saved_home(session_id, leg, read).await?;

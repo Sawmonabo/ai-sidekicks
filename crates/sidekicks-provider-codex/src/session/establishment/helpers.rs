@@ -18,6 +18,7 @@ use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_provider::driver::run_control::ReattachedHelper;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 
+use crate::delivery::children::CodexHelperSettings;
 use crate::delivery::children::later_runs::HelperReceipt;
 use crate::delivery::frames::CodexFrameDelivery;
 use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun, HelperAdmission};
@@ -47,8 +48,8 @@ pub(crate) struct CodexReopenedHelper {
     pub(crate) role: Option<String>,
     /// Its newest turn, `None` where it holds none.
     pub(crate) newest_turn: Option<CodexListedTurn>,
-    /// The model it runs on, `None` where the reply names none or a blank one.
-    pub(crate) model: Option<String>,
+    /// Settings on the reopened conversation.
+    pub(crate) settings: CodexHelperSettings,
     /// The multi-agent tools Codex reports it was started with.
     pub(crate) multi_agent_version: CodexMultiAgentVersion,
 }
@@ -75,18 +76,36 @@ impl CodexReopenedHelper {
             multi_agent_version: reading
                 .as_ref()
                 .map_or(CodexMultiAgentVersion::V1, |view| view.multi_agent_version),
+            settings: reading
+                .as_ref()
+                .map_or_else(CodexHelperSettings::default, CodexHelperSettings::read),
             role: reading.and_then(|view| view.agent_role),
-            model: None,
             newest_turn,
         })
     }
 
     /// Reads the helper's newest turn, model and tool generation from its resume reply.
     pub(crate) fn of_reply(reply: &RawValue) -> Self {
+        let reading = read_thread_reading(reply);
+        let settings = if let Some(model) = read_resumed_model(reply) {
+            let effort =
+                crate::thread::view::read_thread_reasoning_effort(reply, &model).or_else(|| {
+                    reading
+                        .as_ref()
+                        .filter(|r| r.model.as_ref() == Some(&model))?
+                        .reasoning_effort
+                        .clone()
+                });
+            CodexHelperSettings::configured(Some(model), effort)
+        } else {
+            reading
+                .as_ref()
+                .map_or_else(CodexHelperSettings::default, CodexHelperSettings::read)
+        };
         Self {
-            role: read_thread_reading(reply).and_then(|reading| reading.agent_role),
+            role: reading.and_then(|reading| reading.agent_role),
             newest_turn: read_codex_resumed_newest_turn(reply),
-            model: read_resumed_model(reply),
+            settings,
             multi_agent_version: read_codex_multi_agent_version(reply),
         }
     }
@@ -178,7 +197,7 @@ pub(crate) async fn restore_reattached_codex_helper(
 ) -> CodexRoutedFrames {
     let role = reopened.effective_role(helper.role.as_deref());
     let CodexReopenedHelper {
-        model,
+        settings,
         role: _,
         newest_turn,
         multi_agent_version,
@@ -221,7 +240,7 @@ pub(crate) async fn restore_reattached_codex_helper(
             task.record,
             thread_id,
             prior_emitted,
-            model,
+            settings,
         )
         .await
 }
@@ -341,7 +360,7 @@ impl CodexSessionRouting {
             record,
             thread,
             prior,
-            reopened.model,
+            reopened.settings,
         )
         .await
     }
@@ -429,7 +448,7 @@ impl CodexSessionRouting {
             record,
             thread,
             prior,
-            helper.model.map(|model| model.as_str().to_owned()),
+            CodexHelperSettings::default(),
         )
         .await
     }

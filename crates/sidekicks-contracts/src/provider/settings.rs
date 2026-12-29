@@ -45,6 +45,8 @@ use crate::wire::text::FreeFormText;
 pub mod rules;
 
 ts_constants! {
+    /// Additional spellings accepted by drivers with extended goal spelling enabled.
+    pub const EXTENDED_GOAL_SPELLING_PATTERN: &str = "^goo+al$";
     /// The step in percentage points between provider compaction choices.
     PROVIDER_COMPACT_PERCENT_STEP = CompactPercent::STEP;
     /// The longest provider command version, as the command prints it, in code points; the

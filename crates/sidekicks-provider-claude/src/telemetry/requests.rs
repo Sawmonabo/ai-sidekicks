@@ -3,7 +3,7 @@
 //! it is let go; one with only its span is a helper request the figure leaves out, priced once
 //! its turn's `result` and two export intervals after its arrival have passed. At the process's
 //! end every request is decided at once: a record no `result` followed is priced, unless a
-//! message its stream showed after the last `result` is its twin, and a lone span is priced. A
+//! streamed message is its twin, and a lone span is priced. A helper can span a lead result. A
 //! record carries no message id, so its twin is the message on its model with its input and cache
 //! counts, which a message states whole in its first frame and never grows.
 
@@ -26,8 +26,7 @@ use crate::telemetry::records::{ClaudeExportedRequest, ClaudeInteraction, Claude
 /// closed are decided at once, else the oldest is dropped unpriced.
 pub(crate) const OPEN_REQUESTS_KEPT: usize = 10_000;
 
-// How many messages the stream showed since the last `result` are kept as twins of records no
-// `result` states; past it the oldest goes, and its record is priced at the process's end.
+// Bound streamed twins, including helpers that can outlast a lead result.
 const STREAMED_KEPT: usize = 256;
 
 // How many interactions' sequences are kept for the cross-check.
@@ -37,6 +36,9 @@ const INTERACTIONS_KEPT: usize = 64;
 // cache-read and cache-write counts summed over its frames.
 struct StreamedMessage {
     message_id: Option<String>,
+    helper: Option<blake3::Hash>,
+    // First priced result since this helper's latest block.
+    crossed_at_ms: Option<u64>,
     model_id: ModelId,
     counts: [u64; 3],
 }
@@ -76,7 +78,7 @@ struct StatedResult {
 }
 
 /// One process's undecided requests, the `result`s that may state them, the messages its stream
-/// showed since its last `result`, and the region its last message named.
+/// showed, and the region its last message named.
 pub(crate) struct ClaudeProcessRequests {
     export_interval: Duration,
     open_kept: usize,
@@ -124,6 +126,7 @@ impl ClaudeProcessRequests {
     /// priced from here on.
     pub(crate) fn streamed(
         &mut self,
+        helper: Option<&str>,
         message_id: Option<&str>,
         model_id: Option<&ModelId>,
         deltas: &UsageAxisCounts,
@@ -138,13 +141,16 @@ impl ClaudeProcessRequests {
             return;
         };
         let deltas = twin_counts(deltas);
+        let helper = helper.map(|agent| blake3::hash(agent.as_bytes()));
         let known = message_id.and_then(|message_id| {
-            self.streamed
-                .iter_mut()
-                .rev()
-                .find(|message| message.message_id.as_deref() == Some(message_id))
+            self.streamed.iter_mut().rev().find(|message| {
+                message.message_id.as_deref() == Some(message_id)
+                    && message.helper == helper
+                    && message.model_id == *model_id
+            })
         });
         if let Some(message) = known {
+            message.crossed_at_ms = None;
             for (count, delta) in message.counts.iter_mut().zip(deltas) {
                 *count = count.saturating_add(delta);
             }
@@ -155,6 +161,8 @@ impl ClaudeProcessRequests {
         }
         self.streamed.push_back(StreamedMessage {
             message_id: message_id.map(str::to_owned),
+            helper,
+            crossed_at_ms: None,
             model_id: model_id.clone(),
             counts: deltas,
         });
@@ -175,7 +183,13 @@ impl ClaudeProcessRequests {
                 ordinal: self.results_stated,
             });
             self.results_stated += 1;
-            self.streamed.clear();
+            self.streamed.retain_mut(|message| {
+                if message.helper.is_none() || message.message_id.is_none() {
+                    return false;
+                }
+                message.crossed_at_ms.get_or_insert(at_ms);
+                true
+            });
         }
         self.reviewed_request = false;
         self.made_request_since.take()
@@ -245,8 +259,7 @@ impl ClaudeProcessRequests {
     }
 
     /// Decides every request at the process's end: a record a `result` stated is let go, one no
-    /// `result` stated is priced unless a message the stream showed since the last `result` is
-    /// its twin, and a lone span is priced.
+    /// `result` stated is priced unless the stream showed its twin, and a lone span is priced.
     pub(crate) fn take_all(&mut self) -> Vec<ClaudeHelperRequest> {
         let mut opens: Vec<OpenRequest> = self.open.drain().map(|(_, open)| open).collect();
         opens.sort_by_key(|open| open.order);
@@ -256,7 +269,7 @@ impl ClaudeProcessRequests {
                 None => true,
                 Some(record) => {
                     stating_result(&self.results, open.ended_at_ms()).is_none()
-                        && !self.claim_twin(&record.model_id, &record.counts)
+                        && !self.claim_twin(record, open.started_at_ms(), open.ended_at_ms())
                 }
             };
             if is_priced {
@@ -330,11 +343,8 @@ impl ClaudeProcessRequests {
     // The decided request `open`, priced from its record where it has one, else its span, begun
     // at its span's start where it has one.
     fn helper(&self, open: OpenRequest) -> ClaudeHelperRequest {
+        let started_at_ms = open.started_at_ms();
         let OpenRequest { record, span, .. } = open;
-        let started_at_ms = span
-            .as_ref()
-            .or(record.as_ref())
-            .map_or(0, |request| request.started_at_ms);
         let trace_id = span.as_ref().map(|span| span.trace_id.clone());
         let request = record
             .or(span)
@@ -369,24 +379,40 @@ impl ClaudeProcessRequests {
         }
     }
 
-    // Takes the oldest message the stream showed on `model_id` with the input and cache counts of
-    // `counts`; answers whether one was there.
-    fn claim_twin(&mut self, model_id: &ModelId, counts: &UsageAxisCounts) -> bool {
-        let counts = twin_counts(counts);
-        // A span may include the window selection where the streamed model
-        // omitted it. Only use that pairing if there is no exact twin.
-        let Some(index) = self
+    // A helper without a later correction can match only a record spanning the result
+    // that followed its last block. Prefer an exact model over a window-mark variant.
+    fn claim_twin(
+        &mut self,
+        record: &ClaudeExportedRequest,
+        started_at_ms: u64,
+        ended_at_ms: u64,
+    ) -> bool {
+        let counts = twin_counts(&record.counts);
+        let helper = record
+            .agent_id
+            .as_ref()
+            .map(|agent| blake3::hash(agent.as_bytes()));
+        let model = without_larger_window_mark(record.model_id.as_str());
+        let index = self
             .streamed
             .iter()
-            .position(|message| message.model_id == *model_id && message.counts == counts)
-            .or_else(|| {
-                self.streamed.iter().position(|message| {
-                    message.counts == counts
-                        && without_larger_window_mark(message.model_id.as_str())
-                            == without_larger_window_mark(model_id.as_str())
-                })
+            .enumerate()
+            .filter(|(_, message)| {
+                message.counts == counts
+                    && helper.is_none_or(|id| message.helper == Some(id))
+                    && message
+                        .crossed_at_ms
+                        .is_none_or(|at| started_at_ms <= at && at < ended_at_ms)
+                    && without_larger_window_mark(message.model_id.as_str()) == model
             })
-        else {
+            .min_by_key(|(_, message)| {
+                (
+                    message.model_id != record.model_id,
+                    message.crossed_at_ms.is_some(),
+                )
+            })
+            .map(|(index, _)| index);
+        let Some(index) = index else {
             return false;
         };
         self.streamed.remove(index);
@@ -409,6 +435,14 @@ impl ClaudeProcessRequests {
 }
 
 impl OpenRequest {
+    // A record can omit the duration even when the span names the exact start.
+    fn started_at_ms(&self) -> u64 {
+        self.span
+            .as_ref()
+            .or(self.record.as_ref())
+            .map_or(0, |request| request.started_at_ms)
+    }
+
     // When it ended, by the latest of its record and span.
     fn ended_at_ms(&self) -> u64 {
         self.record

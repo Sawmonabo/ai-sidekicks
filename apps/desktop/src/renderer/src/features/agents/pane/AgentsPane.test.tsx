@@ -168,6 +168,8 @@ function liveHead(
 
 const DOCS_RUN: ChildRunLink = {
   kind: "run",
+  commandProvider: "codex" as ChildRunHead["providerName"],
+  bindingRevision: "a".repeat(64),
   runVersion: 1,
   childHandle: "docs" as ChildHandle,
   childRunId: DOCS_RUN_ID,

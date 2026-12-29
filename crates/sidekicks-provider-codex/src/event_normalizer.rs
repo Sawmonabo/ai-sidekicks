@@ -473,9 +473,17 @@ impl CodexInboundMethod {
             // running-commands stream.
             Self::ItemAgentMessageDelta
             | Self::ItemPlanDelta
-            | Self::ItemReasoningSummaryTextDelta
-            | Self::ItemReasoningSummaryPartAdded
-            | Self::ItemReasoningTextDelta => notification(CONTENT, Reads(STREAMED_PROSE_READING)),
+            | Self::ItemReasoningSummaryTextDelta => {
+                notification(CONTENT, Reads(STREAMED_PROSE_READING))
+            }
+            Self::ItemReasoningSummaryPartAdded => notification(
+                CONTENT,
+                Reads("a summary boundary, applied only when its first text delta arrives"),
+            ),
+            Self::ItemReasoningTextDelta => notification(
+                CONTENT,
+                Reads("private reasoning, excluded from the transcript"),
+            ),
             Self::ItemCommandExecutionOutputDelta => notification(
                 CONTENT,
                 Reads("a running command's live output, published to the running-commands stream"),

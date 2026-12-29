@@ -60,7 +60,7 @@ async fn an_undo_ends_a_cut_held_call_stopped_and_it_never_closes_again() {
         .expect("the cut calls are settled");
     let closed_by_the_settle = closed_calls(&fixture);
     hand_scripted_frame(
-        &*start.listener,
+        &start,
         &parts.run_start.routes,
         session_id,
         &json!({
@@ -146,7 +146,7 @@ async fn an_undo_whose_stop_is_not_taken_fails_and_leaves_that_call_open(
     );
 
     hand_scripted_frame(
-        &*start.listener,
+        &start,
         &parts.run_start.routes,
         session_id,
         &json!({

@@ -3,8 +3,8 @@
 // max-content width, and the widest width a cell can narrow to, its min-content width, which under
 // the cells' `overflow-wrap: anywhere` is the width of its widest single character. Every row is
 // ranked by both from its parsed text, measured in the fonts the cells draw each inline kind in, so
-// the browser lays out only the rows holding each column's widest cells and gives every column the
-// width the whole table would. Ranking a table that grows ranks only its new rows.
+// the browser lays out the first body row and the rows holding each column's widest cells to give
+// every column the width the whole table would.
 
 import type { Table, TableCell, TableRow } from "mdast";
 
@@ -72,15 +72,18 @@ export class WidestCells {
   }
 
   /**
-   * The body rows the browser must lay out to size the table's columns as the whole table: per
-   * column, the rows holding its widest one-line cell and its widest character, ascending;
-   * `undefined` while a row of the table last taken is not ranked.
+   * The body rows to measure, ascending. The first row shares the head's heavier rule. Each
+   * column also needs its widest one-line cell and its widest character. Returns `undefined`
+   * while a row of the table last taken is not ranked.
    */
   public sampleRowIndexes(): readonly number[] | undefined {
     if (this.#table === undefined || this.#nextIndex < bodyRowCountOf(this.#table)) {
       return undefined;
     }
     const indexes = new Set<number>();
+    if (bodyRowCountOf(this.#table) > 0) {
+      indexes.add(0);
+    }
     for (const column of this.#columns) {
       for (const cell of [...column.widestLines(this.#measure), ...column.widestCharacters]) {
         indexes.add(cell.index);

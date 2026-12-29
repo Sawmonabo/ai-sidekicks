@@ -95,11 +95,10 @@ pub(crate) enum ClaudeDaemonTurnOpening {
         /// The blocks of its files, in staging order.
         attachment_blocks: Vec<ClaudeUserContentBlock>,
     },
-    /// A command Claude Code runs, written only where the process's handshake lists `name`; one it
-    /// does not list refuses the turn `CommandAbsent` before anything is held or written.
+    /// A native command addressed to a process that offers it.
     Command {
-        /// The command's name, bare, as the handshake lists it.
-        name: &'static str,
+        /// Verify the command and its intended conversation through the write.
+        check: ClaudeCommandCheck,
         /// The command line, `/<name>` and its arguments.
         text: OutboundText,
         /// The message's id.
@@ -130,7 +129,7 @@ pub(crate) enum ClaudeDaemonTurnOpening {
 
 enum OpeningSource<'a> {
     Message(&'a StartRunParams, MessageDispatch),
-    Daemon(&'a RunDelivery, Option<&'static str>),
+    Daemon(&'a RunDelivery, Option<ClaudeCommandCheck>),
     Narration(ClaudeNarrationTarget, &'a RunDelivery),
 }
 
@@ -741,7 +740,7 @@ impl ClaudeRunStart {
         }
         live.guard_writer(&mut frame);
         if let Some(stream) = &stream {
-            stream.guard_turn_speed(&mut frame);
+            stream.prepare_input(&mut frame);
         }
         match live.channel.write_user_frame(frame).await {
             ClaudeWriteAttempt::Written => {

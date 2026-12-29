@@ -86,6 +86,7 @@ mod apart;
 pub(crate) mod controls;
 mod held_calls;
 mod inspector;
+mod recap;
 mod runs;
 pub(crate) mod sandbox;
 mod sessions;

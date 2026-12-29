@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use secrecy::SecretString;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::WindowTurnReceipt;
 use sidekicks_std::mutex_lock::lock;
@@ -66,6 +67,8 @@ struct ClaudeProcessSignIn {
     admission: Arc<()>,
     moved: tokio::sync::watch::Sender<()>,
     provider_account_id: Option<ProviderAccountId>,
+    // Only the latest lead can be recapped. An overage on it rules out a background pass.
+    blocked_recap: Option<RunId>,
     // A delayed request outside the retained history must not inherit its successor.
     truncated: bool,
     moves: VecDeque<(u64, ProviderAccountId)>,
@@ -79,6 +82,7 @@ impl ClaudeProcessAccount {
             admission: Arc::new(()),
             moved: tokio::sync::watch::Sender::default(),
             provider_account_id,
+            blocked_recap: None,
             truncated: false,
             moves: VecDeque::new(),
         })))
@@ -93,6 +97,19 @@ impl ClaudeProcessAccount {
     /// The account the process runs on now.
     pub(crate) fn read(&self) -> Option<ProviderAccountId> {
         lock(&self.0).provider_account_id.clone()
+    }
+
+    /// Remember an explicit restriction even after the request's allowance has been consumed.
+    pub(crate) fn block_recap(&self, account: &ProviderAccountId, run_id: RunId) {
+        let mut sign_in = lock(&self.0);
+        if sign_in.provider_account_id.as_ref() == Some(account) {
+            sign_in.blocked_recap = Some(run_id);
+        }
+    }
+
+    /// A missing quota event is normal, particularly on non-subscription accounts.
+    pub(crate) fn recap_blocked(&self, run_id: RunId) -> bool {
+        lock(&self.0).blocked_recap == Some(run_id)
     }
 
     /// Capture the account and this uninterrupted period of work on it together.
@@ -152,6 +169,7 @@ impl ClaudeProcessAccount {
             sign_in.moves.push_back((now, provider_account_id.clone()));
         }
         sign_in.admission = Arc::new(());
+        sign_in.blocked_recap = None;
         sign_in.moved.send_replace(());
         sign_in.provider_account_id = Some(provider_account_id);
     }

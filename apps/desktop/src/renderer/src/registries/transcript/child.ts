@@ -35,6 +35,8 @@ export interface ChildConversationProps {
   readonly child: ChildRunLink;
   readonly isFocused: boolean;
   readonly sessionStore: SessionStore;
+  /** The tree still offers this child as a stop target, including a held helper. */
+  readonly isStopTarget?: boolean;
   /** Descendants still active after this child was interrupted. */
   readonly liveChildren?: number;
   /** A steer was accepted onto this child's queue. */

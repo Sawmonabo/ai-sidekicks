@@ -76,7 +76,7 @@ async fn resume_answered_by(
         tool_call("message-1", "call-1", "Bash", None),
         result(&json!({})),
     ] {
-        hand_scripted_frame(&*start.listener, routes, session_id, &frame);
+        hand_scripted_frame(&start, routes, session_id, &frame);
     }
     settle().await;
     (fixture, run_id, message, channel)

@@ -329,6 +329,7 @@ async fn follow_provider_commands(
     sources
         .providers
         .check_capability(&provider, DriverCapabilityFlag::ProviderCommands)?;
+    let skills_use_slash = sources.providers.descriptor(&provider)?.skill_call_sigil == "/";
     let feed = LatestValueFeed::open(|outlet| async move {
         let subscription = driver.subscribe_provider_commands(
             SubscribeProviderCommandsParams {
@@ -336,7 +337,7 @@ async fn follow_provider_commands(
                 provider_account_id,
             },
             Arc::new(move |list: ProviderCommandListResponse| {
-                outlet.send(session_command_list(session_id, list));
+                outlet.send(session_command_list(session_id, skills_use_slash, list));
             }),
         );
         Ok(move || drop(subscription))
@@ -349,6 +350,7 @@ async fn follow_provider_commands(
 // that server's name with the title it gives.
 fn session_command_list(
     session_id: SessionId,
+    skills_use_slash: bool,
     list: ProviderCommandListResponse,
 ) -> SessionProviderCommandList {
     let mut commands = Vec::new();
@@ -379,6 +381,7 @@ fn session_command_list(
     }
     SessionProviderCommandList {
         session_id,
+        skills_use_slash,
         commands,
         server_prompts,
     }

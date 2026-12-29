@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::agent::definition::AgentId;
 use crate::method::methods;
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use crate::provider::id::ProviderId;
 use crate::release_manifest::Sha256Hex;
+use crate::run::queue::FirstSendDestination;
 use crate::session::controls::methods::SessionAcknowledgment;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule};
@@ -57,7 +59,7 @@ pub struct SessionGoalEdit {
     pub revision: Sha256Hex,
 }
 
-/// Sets or replaces one agent's goal, or edits the goal the person opened.
+/// Resolves a manual goal argument or saves a literal edit on the addressed provider.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -66,6 +68,30 @@ pub struct SessionGoalUpdateRequest {
     pub session_id: SessionId,
     /// The agent.
     pub agent_id: AgentId,
+    /// The provider selected before this command waited for earlier sends.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProviderId")]
+    pub expected_provider_id: Option<ProviderId>,
+    /// The independent conversation and payer selected at the press.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Sha256Hex")]
+    pub binding_revision: Option<Sha256Hex>,
+    /// A draft's first command requires its original lead and controls.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FirstSendDestination")]
+    pub first_send: Option<FirstSendDestination>,
     /// The goal.
     pub goal: SessionGoal,
     /// Present only on save from the native editor. The condition is then literal.
@@ -159,6 +185,30 @@ pub struct SessionGoalControlRequest {
     pub session_id: SessionId,
     /// The addressed agent.
     pub agent_id: AgentId,
+    /// The provider selected before this command waited for earlier sends.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProviderId")]
+    pub expected_provider_id: Option<ProviderId>,
+    /// The independent conversation and payer selected at the press.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Sha256Hex")]
+    pub binding_revision: Option<Sha256Hex>,
+    /// A draft's first command requires its original lead and controls.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FirstSendDestination")]
+    pub first_send: Option<FirstSendDestination>,
     /// The requested operation.
     pub control: SessionGoalControl,
 }

@@ -157,6 +157,7 @@ impl ProviderSessions {
         goal: String,
     ) {
         let params = SessionGoalParams {
+            selected: None,
             target: SessionGoalTarget::lead(session_id),
             action: SessionGoalAction::Set {
                 text: goal,

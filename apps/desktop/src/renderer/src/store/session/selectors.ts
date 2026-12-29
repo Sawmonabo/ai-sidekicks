@@ -12,6 +12,7 @@ import type { SessionRecord, SessionShape } from "@ai-sidekicks/contracts/sessio
 import { payloadOf, type ProjectedSessionEvent, type StoredEntity } from "./entities/vocabulary.js";
 import type { EntityKind, EntityRef } from "#renderer/lib/entity-kinds.js";
 import { PENDING_WORKING_FOLDER_EVENT_KIND } from "./standing-events.js";
+import { StreamedText } from "./apply/streamed-rows.js";
 import type { SessionStoreState } from "./state.js";
 
 /**
@@ -20,6 +21,24 @@ import type { SessionStoreState } from "./state.js";
  */
 export function selectTranscript(state: SessionStoreState): readonly ProjectedSessionEvent[] {
   return state.transcript;
+}
+
+/** A live summary can resume after a tool. A new invocation, reply or turn ends the indication. */
+export function selectIsStreamingReasoning(state: SessionStoreState, runId: string): boolean {
+  const last = selectTranscript(state).findLast(
+    (event) =>
+      event.payload?.["runId"] === runId &&
+      (event.kind === "agent.thinking.updated" ||
+        event.kind === "agent.message.sent" ||
+        event.kind === "agent.toolCall.invoked" ||
+        event.kind === "agent.turn.started"),
+  );
+  const content = last?.kind === "agent.thinking.updated" ? last.content : undefined;
+  return (
+    content?.status === "available" &&
+    content.body instanceof StreamedText &&
+    !content.body.isComplete
+  );
 }
 
 /** Whether the session is a chat or a project, or `undefined` until its first read lands. */

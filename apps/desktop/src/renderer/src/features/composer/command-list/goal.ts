@@ -1,4 +1,5 @@
 import type { AgentId } from "@ai-sidekicks/contracts/agent/definition";
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type {
   SessionGoalEditResult,
@@ -41,9 +42,10 @@ export function goalCommand(
   agent: string | undefined,
   line: string,
   provider: ProviderSection | undefined,
+  selection: GoalSelection,
 ): (() => Promise<DaemonReply<unknown>>) | undefined {
   if (!isGoalLine(line, provider)) return undefined;
-  return () => runGoalCommand(bridge, session, agent, line);
+  return () => runGoalCommand(bridge, session, agent, line, selection);
 }
 
 /** The command resolver already matched the spelling on the selected conversation. */
@@ -52,10 +54,11 @@ export async function runGoalCommand(
   session: SessionStore,
   agent: string | undefined,
   line: string,
+  selection: GoalSelection,
 ): Promise<DaemonReply<unknown>> {
+  const { providerId: expectedProviderId, bindingRevision, firstSend } = selection;
   const text = splitFirstWord(line).rest.trim();
-  const control = text === "" ? "read" : text === "pause" || text === "resume" ? text : undefined;
-  const title = `${control ?? (text === "clear" ? "clear" : "change")} goal`;
+  const title = text === "" ? "read goal" : "change goal";
   if (agent === undefined) {
     return {
       status: "refused",
@@ -68,12 +71,16 @@ export async function runGoalCommand(
   }
   const sessionId = heldIdAsWireId<SessionId>(session.sessionId);
   const agentId = heldIdAsWireId<AgentId>(agent);
-  const target = { sessionId, agentId };
-  const reply = await (control !== undefined
-    ? callDaemon(bridge, "session.goal.control", { ...target, control })
-    : text === "clear"
-      ? callDaemon(bridge, "session.goal.clear", target)
-      : updateGoal(bridge, session, target, text));
+  const target: Target = {
+    sessionId,
+    agentId,
+    ...(expectedProviderId === undefined ? {} : { expectedProviderId }),
+    ...(bindingRevision === undefined ? {} : { bindingRevision }),
+    ...(firstSend === undefined ? {} : { firstSend }),
+  };
+  const reply = await (text === ""
+    ? callDaemon(bridge, "session.goal.control", { ...target, control: "read" })
+    : updateGoal(bridge, session, target, text));
   return reply.status === "refused"
     ? {
         status: "refused",
@@ -105,7 +112,16 @@ function isGoalLine(line: string, provider: ProviderSection | undefined): boolea
   return name !== undefined && consoleWord(name, provider) === "goal";
 }
 
-type Target = Pick<SessionGoalUpdateRequest, "sessionId" | "agentId">;
+type Target = Pick<
+  SessionGoalUpdateRequest,
+  "sessionId" | "agentId" | "expectedProviderId" | "bindingRevision" | "firstSend"
+>;
+
+interface GoalSelection {
+  readonly providerId: ProviderId | undefined;
+  readonly bindingRevision?: Target["bindingRevision"];
+  readonly firstSend?: Target["firstSend"];
+}
 
 async function updateGoal(
   bridge: PlatformBridge,

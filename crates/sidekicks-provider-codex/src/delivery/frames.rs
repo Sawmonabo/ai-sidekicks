@@ -57,6 +57,7 @@ use crate::app_server_protocol::{
     THREAD_GOAL_UPDATED_METHOD, TURN_COMPLETED_METHOD, TURN_PLAN_UPDATED_METHOD,
     TURN_STARTED_METHOD,
 };
+use crate::delivery::children::activity::HelperTurnEnd;
 use crate::delivery::file_tool_writes::CODEX_FILE_CHANGE_CLAIM_BYTES_BUDGET;
 use crate::delivery::rows::{CodexRowDelivery, CodexRowRun};
 use crate::delivery::turn_readings::deliver_codex_plan_update;
@@ -195,6 +196,8 @@ pub(crate) struct CodexTurnMove {
 /// What one frame told the rest of the driver.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CodexFrameDispatch {
+    /// Child turns a completed item on the sender may settle.
+    pub(crate) helper_endings: Vec<HelperTurnEnd>,
     /// A native message to a helper missing from this connection after a restart.
     pub(crate) helper_receipt: Option<Box<crate::delivery::children::later_runs::HelperReceipt>>,
     /// A tool finished on this conversation and turn. Its parallel calls may still be open.
@@ -295,6 +298,13 @@ impl CodexFrameDelivery {
         route: ThreadFrameRoute,
     ) -> CodexFrameDispatch {
         let method = frame.method.as_str();
+        // Only public summary deltas carry reasoning for display. Each names its own part.
+        if matches!(
+            method,
+            ITEM_REASONING_TEXT_DELTA_METHOD | ITEM_REASONING_SUMMARY_PART_ADDED_METHOD
+        ) {
+            return CodexFrameDispatch::default();
+        }
         let params = &frame.params;
         // A frame whose params are no object reads as one with no members, as each reader skips
         // what it lacks.
@@ -342,12 +352,11 @@ impl CodexFrameDelivery {
             ITEM_COMPLETED_METHOD => {
                 self.deliver_item_completed(record, &members, &mut dispatch)
                     .await;
+                dispatch.helper_endings = HelperTurnEnd::candidates(record, &members);
             }
             ITEM_AGENT_MESSAGE_DELTA_METHOD
             | ITEM_PLAN_DELTA_METHOD
-            | ITEM_REASONING_SUMMARY_TEXT_DELTA_METHOD
-            | ITEM_REASONING_SUMMARY_PART_ADDED_METHOD
-            | ITEM_REASONING_TEXT_DELTA_METHOD => {
+            | ITEM_REASONING_SUMMARY_TEXT_DELTA_METHOD => {
                 self.deliver_prose_delta(record, method, &members).await;
             }
             ITEM_COMMAND_EXECUTION_OUTPUT_DELTA_METHOD => {

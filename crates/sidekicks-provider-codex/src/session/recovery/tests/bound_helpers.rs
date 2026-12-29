@@ -102,7 +102,7 @@ async fn a_reconnect_reopens_bound_helpers_and_ends_the_finished_one() {
             &dependencies.forks.delivery,
             task.record,
             &binding_id,
-            WrittenItems::new(),
+            WrittenItems::default(),
         )
         .await
         .expect("the comparison released the session");

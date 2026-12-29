@@ -69,7 +69,7 @@ async fn stop_task_a_in_the_resumed_process(
         ClaudeConversationStart::Resume { resume_handle, .. }
             if resume_handle == STORED_CONVERSATION
     ));
-    let text = helper_started("task-A", "mcp_task", "call-A").to_string();
+    let text = start.frame_text(&helper_started("task-A", "mcp_task", "call-A"));
     let read = ClaudeStreamFrameRead::read(&text).expect("a test frame is an object");
     start
         .listener

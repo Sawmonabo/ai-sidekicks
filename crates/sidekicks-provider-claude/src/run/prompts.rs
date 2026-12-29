@@ -98,6 +98,7 @@ struct SessionPrompts {
     // Non-steers awaiting a turn opening, oldest first.
     unopened: Vec<String>,
     daemon_openings: HashSet<String>,
+    typed_commands: HashSet<String>,
     reviews: HashMap<String, SessionReviewTarget>,
     // A terminal command frame may precede the control reply for this turn.
     dropped: HashMap<String, QueueItemId>,
@@ -244,6 +245,22 @@ impl ClaudeSentPrompts {
             .get(&session_id)?
             .message(uuid)
             .map(|message| message.item_id)
+    }
+
+    /// Only an outstanding human write can authorize a command's parentless helper.
+    pub(crate) fn mark_typed_command(&mut self, session_id: SessionId, uuid: &str) {
+        if let Some(session) = self.sessions.get_mut(&session_id)
+            && session.unreported.contains_key(uuid)
+        {
+            session.typed_commands.insert(uuid.to_owned());
+        }
+    }
+
+    /// Only the native start spends a command's launch, even if its receipt arrived first.
+    pub(crate) fn take_typed_command(&mut self, session_id: SessionId, uuid: &str) -> bool {
+        self.sessions
+            .get_mut(&session_id)
+            .is_some_and(|session| session.typed_commands.remove(uuid))
     }
 
     /// Records the message before the provider can echo it.
@@ -402,6 +419,7 @@ impl ClaudeSentPrompts {
             return None;
         }
         let prompt = session.unreported.remove(uuid);
+        session.typed_commands.remove(uuid);
         if prompt.is_some() {
             if let Some(message) = session.message(uuid) {
                 session.dropped.insert(uuid.to_owned(), message.item_id);
@@ -438,8 +456,27 @@ impl ClaudeSentPrompts {
     /// The provider sends a terminal command frame through the following turn.
     pub(crate) fn note_turn_end(&mut self, session_id: SessionId) {
         if let Some(session) = self.sessions.get_mut(&session_id) {
+            // An echo or transcript record can precede the command's own start.
+            session
+                .typed_commands
+                .retain(|uuid| session.unreported.contains_key(uuid));
             session.previously_dropped = std::mem::take(&mut session.dropped);
         }
+    }
+
+    /// Skip reading transcript bodies when there is no input left to confirm.
+    pub(crate) fn has_unreported_prompts(&self, session_id: SessionId) -> bool {
+        self.sessions
+            .get(&session_id)
+            .is_some_and(|session| !session.unreported.is_empty())
+    }
+
+    /// A recorded prompt confirms its own run's input. Only native turn evidence
+    /// can assign a message waiting for its next run.
+    pub(crate) fn awaits_recording(&self, session_id: SessionId, uuid: &str) -> bool {
+        self.sessions
+            .get(&session_id)
+            .is_some_and(|session| matches!(session.unreported.get(uuid), Some(Some(_))))
     }
 
     /// Whether this run still has a message waiting in its process.

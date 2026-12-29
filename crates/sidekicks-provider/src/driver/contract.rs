@@ -137,12 +137,14 @@ pub trait ProviderDriver:
     + super::command_sandbox::stdio::TerminalSandbox
     + super::native_helpers::NativeHelpers
     + super::agent_run::AgentRunDriver
+    + super::session_control::GoalCommands
     + super::session_messages::TerminalSessionQueries
     + crate::port::session_inbox_address::SessionInboxProvider
     + super::plugin::ProviderPluginAccess
     + super::import::ProviderConversationAccess
     + rules::ProviderRules
     + settings::ProviderSettings
+    + generation::AutoRecap
     + super::skill::SkillInventory
     + crate::voice::VoiceProvider
     + Send

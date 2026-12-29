@@ -30,10 +30,10 @@
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
-use sidekicks_contracts::context_window::ContextWindowSource;
 use sidekicks_contracts::event::usage::{UsageContainment, UsageCostSource, UsageSighting};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::run::queued::RunSettingSource;
 use sidekicks_contracts::session::cost::UsdMicros;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
@@ -45,6 +45,10 @@ use crate::driver::diagnostics::{
 };
 use crate::pricing::quote::split_figure;
 use crate::pricing::rule::RequestPricing;
+
+mod context;
+
+pub use context::{WindowTelemetry, derive_window_telemetry};
 
 /// A cumulative token axis a provider reading may carry: uncached input, cached input, cache-write
 /// input, output, reasoning output, and the total. A driver maps its own wire members onto them.
@@ -110,6 +114,8 @@ pub struct CumulativeUsageReading {
 pub struct UsageRequestFacts {
     /// The model the provider attributes the request to.
     pub model_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    /// A pricing model alone does not establish the model that answered.
+    pub model_source: Option<RunSettingSource>,
     /// The provider's id of the request, shared by every row of that request.
     pub request_key: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
     /// The speed tier the request ran at, in the provider's word.
@@ -209,30 +215,6 @@ pub struct UsageDeltaAccountant {
     // The turn each thread last reported a failed containment identity on, so a turn's every
     // reading after the first logs none.
     containment_reported_turn_by_thread_id: HashMap<String, Option<String>>,
-}
-
-/// Window telemetry for one update. The counts travel both or neither, since a lone numerator or
-/// denominator is an emitter bug; the source and `exceeded` are on every update.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WindowTelemetry {
-    /// The provider reported both counts.
-    Counted {
-        /// Where the figures came from.
-        window_source: ContextWindowSource,
-        /// Whether the used count reached the window.
-        exceeded: bool,
-        /// The tokens the conversation fills, as the provider reports them.
-        window_used_tokens: u64,
-        /// The window's ceiling.
-        window_max_tokens: u64,
-    },
-    /// The frame carried at most one of the counts, so neither travels.
-    CountsAbsent {
-        /// Where the figures came from.
-        window_source: ContextWindowSource,
-        /// The wire's own limit signal.
-        exceeded: bool,
-    },
 }
 
 impl UsageDeltaAccountant {
@@ -688,33 +670,6 @@ fn whole_usd_micros(usd_micros: f64) -> Option<UsdMicros> {
     )]
     let whole = rounded as u64;
     SafeInt::new(whole).map(UsdMicros)
-}
-
-/// Derives one window-telemetry update. The used count is carried as reported, with nothing
-/// subtracted. A frame with only half the pair yields the counts-absent arm, whose `exceeded` is
-/// the caller's reading of the wire's own limit signal, since a fixed `false` would claim an
-/// unmeasured window is not exceeded.
-pub fn derive_window_telemetry(
-    window_source: ContextWindowSource,
-    window_used_tokens: Option<u64>,
-    window_max_tokens: Option<u64>,
-    exceeded_when_counts_absent: bool,
-) -> WindowTelemetry {
-    if let (Some(window_used_tokens), Some(window_max_tokens)) =
-        (window_used_tokens, window_max_tokens)
-    {
-        WindowTelemetry::Counted {
-            window_source,
-            exceeded: window_used_tokens >= window_max_tokens,
-            window_used_tokens,
-            window_max_tokens,
-        }
-    } else {
-        WindowTelemetry::CountsAbsent {
-            window_source,
-            exceeded: exceeded_when_counts_absent,
-        }
-    }
 }
 
 // Every usage diagnostic is about the session's provider with no single frame named, so the

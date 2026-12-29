@@ -1,10 +1,6 @@
 import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useMemo, useSyncExternalStore, type ReactNode } from "react";
 
-import {
-  AGENT_PROVIDER_BINDING_CHANGED_EVENT,
-  AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT,
-} from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { AgentConfigUpdateRequest } from "@ai-sidekicks/contracts/agent/methods";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { SessionCompactionBound } from "@ai-sidekicks/contracts/session/inspector";
@@ -26,13 +22,12 @@ import { providerNameOf } from "#renderer/store/providers/name.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { useSessionReadTriggers } from "#renderer/store/reads/hooks/useSessionReadTriggers.js";
 import type { ReadTriggerTarget } from "#renderer/store/reads/triggers.js";
-import { payloadOf } from "#renderer/store/session/entities/vocabulary.js";
 import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { selectStandingEvents, selectWaitingChanges } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { ComposerLeadContext, useComposerLead } from "../hooks/useComposerLead.js";
-import { leadChangeFor } from "../lead-change.js";
+import { leadBindingSequence, leadChangeFor } from "../lead-change.js";
 import type { ComposerHeldDraft } from "../../held-draft/holder.js";
 
 interface SessionLeadChipsProps {
@@ -81,14 +76,10 @@ export function SessionLeadProvider(
       ? undefined
       : state.windowPlacementCount,
   );
-  const switched = standing.findLast((event) => {
-    const change =
-      payloadOf(event, AGENT_PROVIDER_BINDING_CHANGED_EVENT) ??
-      payloadOf(event, AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT);
-    return change !== undefined && change.agentId === lead?.agentId;
-  });
   const sessionRevision =
-    placement === undefined ? null : ([placement, switched?.sequence] as const);
+    placement === undefined
+      ? null
+      : ([placement, leadBindingSequence(standing, lead?.agentId)] as const);
   const { accounts, identities, listing } = useDriverCatalog(bridge, clock, {
     enabled: binding !== undefined,
     sessionId,
@@ -171,7 +162,7 @@ export function SessionLeadProvider(
         };
   return (
     <ComposerLeadContext
-      value={{ agents, controls, feed, lead, change, configure, providerSwitch }}
+      value={{ agents, controls, feed, lead, account, change, configure, providerSwitch }}
     >
       {props.children}
     </ComposerLeadContext>

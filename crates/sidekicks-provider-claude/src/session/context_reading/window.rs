@@ -109,6 +109,8 @@ pub(super) fn window_row(
         None => (None, None, false),
     };
     LateAppendableRow::UsageContextWindowUpdated(UsageContextWindowUpdatedPayload {
+        is_compacting: false,
+        last_request: None,
         session_id: reading.session_id,
         run_id: Some(run_id),
         window_used_tokens,

@@ -20,6 +20,7 @@ pub(crate) mod list;
 pub(crate) mod max_steps;
 pub(crate) mod mcp_servers;
 pub(crate) mod read;
+pub(crate) mod recap;
 pub(crate) mod recovery;
 pub(crate) mod restart;
 pub(crate) mod restore;

@@ -69,7 +69,7 @@ export function MachineBody(props: MachineBodyProps): React.JSX.Element {
   const fullBodyReads = useContext(FullBodyReadsContext);
   // Only a call's output names its running size; a streaming reply is never cut.
   const liveByteLength = useLiveOutputByteLength(
-    props.opening === undefined ? undefined : props.liveText,
+    props.opening === undefined || props.isReasoning ? undefined : props.liveText,
   );
 
   if (kind === undefined) {

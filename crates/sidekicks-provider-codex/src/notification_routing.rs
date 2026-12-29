@@ -12,9 +12,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sidekicks_contracts::context_window::ContextWindowSource;
-use sidekicks_contracts::event::usage::UsageSightingSource;
 use sidekicks_contracts::mcp::server::McpServerName;
-use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
@@ -24,17 +22,16 @@ use sidekicks_provider::thread_frame_router::{
     ThreadFrameFamilyClass, ThreadFrameRoute, ThreadFrameRouter,
 };
 use sidekicks_provider::usage_delta_accountant::{
-    CumulativeUsageReading, MeteredUsageDelta, ThreadBaseEstablishment, UsageAxisCounts,
-    UsageDeltaAccountant, UsageRequestFacts, WindowTelemetry, derive_window_telemetry,
+    CumulativeUsageReading, ThreadBaseEstablishment, UsageAxisCounts, UsageDeltaAccountant,
+    WindowTelemetry, derive_window_telemetry,
 };
 use tokio::time::Instant;
 
 use crate::DESCRIPTOR;
-use crate::app_server_protocol::{
-    ITEM_COMPLETED_METHOD, THREAD_TOKEN_USAGE_UPDATED_METHOD, TURN_COMPLETED_METHOD,
-};
+use crate::app_server_protocol::{ITEM_COMPLETED_METHOD, TURN_COMPLETED_METHOD};
 use crate::compaction::item::hold_codex_compaction_reading;
-use crate::delivery::children::{CodexHelperStart, read_codex_helper_thread};
+use crate::delivery::children::activity::HelperTurnEnd;
+use crate::delivery::children::{CodexHelperSettings, CodexHelperStart, read_codex_helper_thread};
 use crate::delivery::frames::{CodexFrameDelivery, CodexFrameDispatch};
 use crate::event_normalizer::classify_codex_frame_family_for_routing;
 use crate::mcp::status_list::{ServerScope, StartupReadings};
@@ -43,16 +40,17 @@ use crate::service::supervisor::routing::{
     CodexFrameThreads, CodexSpawnedHelper, read_codex_frame_threads,
 };
 use crate::session::inbound::CodexNotification;
+use crate::session::owed_turn_ends::end_owed_codex_helper_turn;
 use crate::session::resumed_delivery_hold::CodexResumedDeliveryHold;
 use crate::session::state::{CODEX_THREAD_FRAME_ROUTER_CONFIG, CodexSessionRecord};
-use crate::telemetry::sighting::compose_codex_sighting;
 use crate::thread::view::CodexThreadReading;
-use crate::token_usage::read_codex_token_usage;
 use crate::transport::connection::read_codex_object;
 use crate::turn_evidence::CodexTurnStatus;
-use crate::web_search::CodexWebSearch;
 
 mod servers;
+mod usage;
+
+pub(crate) use usage::{CodexMeteredUsage, CodexUsageOwner};
 
 /// Startups on this conversation. Identically named servers can start and finish
 /// independently in different environments.
@@ -98,7 +96,9 @@ pub(crate) struct CodexRoutedFrames {
     /// The dispatch of each frame handed to the frame delivery, in the order it was delivered.
     pub(crate) dispatches: Vec<CodexFrameDispatch>,
     /// The usage deltas metered, each on its own conversation.
-    pub(crate) metered_usage: Vec<MeteredUsageDelta>,
+    pub(crate) metered_usage: Vec<CodexMeteredUsage>,
+    /// Confirmed child ends that did not pass through the session's turn observer.
+    pub(crate) recovered_turns: Vec<(String, String)>,
     /// The session conversation's context-window readings.
     pub(crate) context_windows: Vec<CodexContextWindowReading>,
 }
@@ -163,8 +163,10 @@ impl CodexSessionRouting {
         let released = self.router.register_session_thread(thread_id);
         let mut routed = CodexRoutedFrames::default();
         for frame in released {
-            self.route_registered(delivery, record, frame, &mut routed)
-                .await;
+            routed.extend(
+                self.route_notification(delivery, record, frame.notification)
+                    .await,
+            );
         }
         routed
     }
@@ -224,17 +226,15 @@ impl CodexSessionRouting {
 
     /// Registers again a helper of the session's conversation that an adoption restored, running
     /// or with its newest turn over, beneath the conversation, its usage based on
-    /// `prior_emitted_cumulative`, what was already metered on it, and its model kept before the
-    /// frames that waited for it are delivered: `model`, the one its reopen or its node named,
-    /// else the one its conversation's `thread/read` gives. Starts no child run: the helper's run
-    /// is the one it already holds.
+    /// `prior_emitted_cumulative`, what was already metered on it. Restore the thread's
+    /// settings before releasing frames, without starting a second child run.
     pub(crate) async fn restore_helper_thread(
         &mut self,
         delivery: &CodexFrameDelivery,
         record: &mut CodexSessionRecord,
         helper_thread_id: String,
         prior_emitted_cumulative: UsageAxisCounts,
-        model: Option<String>,
+        mut settings: CodexHelperSettings,
     ) -> CodexRoutedFrames {
         let mut routed = CodexRoutedFrames::default();
         let registered = self.router.register_child_thread(helper_announcement(
@@ -254,42 +254,23 @@ impl CodexSessionRouting {
                 },
             );
             // Read only for a helper the router took, so a refused one costs no read.
-            let model = match model {
-                Some(model) => Some(model),
-                None => read_codex_helper_thread(record, &helper_thread_id)
-                    .await
-                    .and_then(|reading| reading.model),
-            };
-            if let Some(model) = model {
-                record
-                    .delivery
-                    .helper_models
-                    .insert(helper_thread_id, model);
+            if settings.model.is_none()
+                && let Some(reading) = read_codex_helper_thread(record, &helper_thread_id).await
+            {
+                settings = CodexHelperSettings::read(&reading);
             }
+            record
+                .delivery
+                .helper_settings
+                .insert(helper_thread_id, settings);
             for frame in released_frames {
-                self.route_registered(delivery, record, frame, &mut routed)
-                    .await;
+                routed.extend(
+                    self.route_notification(delivery, record, frame.notification)
+                        .await,
+                );
             }
         }
         routed
-    }
-
-    // Registration can drain frames the thread router received before adoption.
-    // Keep their place ahead of notifications still waiting on the session queue.
-    async fn route_registered(
-        &mut self,
-        delivery: &CodexFrameDelivery,
-        record: &mut CodexSessionRecord,
-        mut frame: CodexRoutableFrame,
-        routed: &mut CodexRoutedFrames,
-    ) {
-        if let Some(notification) = self
-            .resumed_delivery_hold
-            .hold_or_pass(frame.notification, Instant::now())
-        {
-            frame.notification = notification;
-            self.route_frame(delivery, record, &frame, routed).await;
-        }
     }
 
     /// Whether the session's routing meters `thread_id` already: its conversation's or a
@@ -301,6 +282,14 @@ impl CodexSessionRouting {
     /// Whether `thread_id` is one of the session's helpers.
     pub(crate) fn is_helper_thread(&self, thread_id: &str) -> bool {
         self.router.child_attribution_for(thread_id).is_some()
+    }
+
+    /// The service can route a direct export before the resume hold releases
+    /// the spawn. Only an identified root can borrow the lead's run.
+    pub(crate) fn needs_helper_match(&self, record: &CodexSessionRecord, thread: &str) -> bool {
+        thread != record.thread_id
+            && !self.router.projects_on_session(thread)
+            && !record.service.is_side_question_thread(thread)
     }
 
     /// Lets go of the helper on `helper_thread_id` once the session no longer holds it: its router
@@ -321,7 +310,7 @@ impl CodexSessionRouting {
         }
         self.router.complete_child_thread(helper_thread_id);
         self.accountant.release_thread(helper_thread_id);
-        record.delivery.helper_models.remove(helper_thread_id);
+        record.delivery.helper_settings.remove(helper_thread_id);
         record.delivery.forget_resting_helper(helper_thread_id);
         stopped_helpers.forget_helper(record.session_id, helper_thread_id);
     }
@@ -350,31 +339,63 @@ impl CodexSessionRouting {
         let Some(notification) = self.resumed_delivery_hold.hold_or_pass(notification, now) else {
             return routed;
         };
-        let (frame, spawned_helpers) = CodexRoutableFrame::read(notification);
-        // A spawn item rides its parent's turn, so the frame's own conversation is the parent.
-        // `item/started` registers nothing: the router holds the helper's frames until the item
-        // completes.
-        if frame.notification.method == ITEM_COMPLETED_METHOD
-            && let Some(parent_thread_id) = &frame.thread_id
-        {
-            let mut registered = Vec::new();
-            for helper in spawned_helpers {
-                if let ChildRegistrationResult::Registered {
-                    child_thread_id,
-                    attribution,
-                    released_frames,
-                } = self.router.register_child_thread(helper_announcement(
-                    helper.thread_id.clone(),
-                    parent_thread_id,
-                )) {
-                    registered.push((child_thread_id, attribution, released_frames, helper));
+        // Only a recognized parent can announce a helper. Held notifications can
+        // themselves contain spawns, including at several levels of nesting.
+        let mut pending = Vec::new();
+        let mut first = Some(notification);
+        while let Some(notification) = first.take().or_else(|| pending.pop()) {
+            let (frame, spawned_helpers) = CodexRoutableFrame::read(notification);
+            let route = self.router.route_frame(&frame, Instant::now());
+            if frame.notification.method == ITEM_COMPLETED_METHOD
+                && !spawned_helpers.is_empty()
+                && matches!(
+                    route,
+                    ThreadFrameRoute::Project | ThreadFrameRoute::ChildTranscript { .. }
+                )
+                && let Some(parent) = &frame.thread_id
+            {
+                let released = self
+                    .register_helpers(delivery, record, parent, spawned_helpers)
+                    .await;
+                for held in released.into_iter().rev() {
+                    pending.push(held.notification);
                 }
             }
-            // Read together, so a spawn naming several helpers waits one read's bound, not one per
-            // helper; a helper already metered or not a subagent starts nothing, so is not read.
-            let shared_record: &CodexSessionRecord = record;
-            let readings = join_all(registered.iter().map(
-                |(child_thread_id, attribution, _, _)| {
+            servers::report_mcp_server_startup(record, &frame).await;
+            self.route_frame(delivery, record, &frame, route, &mut routed)
+                .await;
+        }
+        routed
+    }
+
+    async fn register_helpers(
+        &mut self,
+        delivery: &CodexFrameDelivery,
+        record: &mut CodexSessionRecord,
+        parent_thread_id: &str,
+        spawned_helpers: Vec<CodexSpawnedHelper>,
+    ) -> Vec<CodexRoutableFrame> {
+        let mut released = Vec::new();
+        let mut registered = Vec::new();
+        for helper in spawned_helpers {
+            if let ChildRegistrationResult::Registered {
+                child_thread_id,
+                attribution,
+                released_frames,
+            } = self.router.register_child_thread(helper_announcement(
+                helper.thread_id.clone(),
+                parent_thread_id,
+            )) {
+                registered.push((child_thread_id, attribution, released_frames, helper));
+            }
+        }
+        // Read together, so a spawn naming several helpers waits one read's bound, not one per
+        // helper; a helper already metered or not a subagent starts nothing, so is not read.
+        let shared_record: &CodexSessionRecord = record;
+        let readings = join_all(
+            registered
+                .iter()
+                .map(|(child_thread_id, attribution, _, _)| {
                     let is_read = matches!(attribution, ChildSpendAttribution::Subagent { .. })
                         && !self.accountant.has_thread(child_thread_id);
                     async move {
@@ -384,30 +405,23 @@ impl CodexSessionRouting {
                             None
                         }
                     }
-                },
-            ))
-            .await;
-            for ((child_thread_id, attribution, released_frames, helper), reading) in
-                registered.into_iter().zip(readings)
-            {
-                let spawned = CodexRegisteredHelper {
-                    child_thread_id,
-                    attribution,
-                    helper,
-                    reading,
-                };
-                self.start_registered_child(delivery, record, parent_thread_id, spawned)
-                    .await;
-                for released in released_frames {
-                    self.route_frame(delivery, record, &released, &mut routed)
-                        .await;
-                }
-            }
+                }),
+        )
+        .await;
+        for ((child_thread_id, attribution, released_frames, helper), reading) in
+            registered.into_iter().zip(readings)
+        {
+            let spawned = CodexRegisteredHelper {
+                child_thread_id,
+                attribution,
+                helper,
+                reading,
+            };
+            self.start_registered_child(delivery, record, parent_thread_id, spawned)
+                .await;
+            released.extend(released_frames);
         }
-        servers::report_mcp_server_startup(record, &frame).await;
-        self.route_frame(delivery, record, &frame, &mut routed)
-            .await;
-        routed
+        released
     }
 
     // A helper registered once: its usage based at zero and, for a subagent, its model kept and its
@@ -446,22 +460,28 @@ impl CodexSessionRouting {
             return;
         };
         let reading = reading.as_ref();
-        let model = helper
-            .model
-            .or_else(|| reading.and_then(|reading| reading.model.clone()));
-        if let Some(model) = &model {
-            record
-                .delivery
-                .helper_models
-                .insert(child_thread_id.to_owned(), model.clone());
+        let mut current =
+            reading.map_or_else(CodexHelperSettings::default, CodexHelperSettings::read);
+        let launch = current.launched(
+            helper.model,
+            helper.reasoning_effort,
+            helper.multi_agent_version,
+        );
+        // The launch can still price later usage when the thread has no model
+        // snapshot. It cannot establish what later turns were configured to use.
+        if current.model.is_none() {
+            current.model.clone_from(&launch.model);
         }
+        record
+            .delivery
+            .helper_settings
+            .insert(child_thread_id.to_owned(), current);
         let helper_start = CodexHelperStart::new(
             reading.and_then(|reading| reading.agent_nickname.clone()),
             reading.and_then(|reading| reading.agent_role.clone()),
             helper.provider_path,
             helper.ask,
-            model,
-            helper.reasoning_effort,
+            launch,
             helper.multi_agent_version,
         );
         delivery
@@ -478,17 +498,16 @@ impl CodexSessionRouting {
 
     // Applies the router's decision to one frame: the session's own and connection-wide frames
     // meter and deliver, the session's own compaction item drawing only its row and the person's
-    // compaction's settle, its readings held while it runs; a helper's usage only meters; a
-    // helper's ask and rows deliver on its own identity; a held or quarantined frame the router
-    // already reported.
+    // compaction's settle, its readings held while it runs. A helper's usage, compactions,
+    // asks and rows deliver on its own identity. The router already reported held frames.
     async fn route_frame(
         &mut self,
         delivery: &CodexFrameDelivery,
         record: &mut CodexSessionRecord,
         frame: &CodexRoutableFrame,
+        route: ThreadFrameRoute,
         routed: &mut CodexRoutedFrames,
     ) {
-        let route = self.router.route_frame(frame, Instant::now());
         match route {
             ThreadFrameRoute::Project | ThreadFrameRoute::RouteConnectionScoped => {
                 // Metered first, so no cumulative counter is passed on as a turn's own.
@@ -508,6 +527,7 @@ impl CodexSessionRouting {
                             record,
                             &frame.notification.method,
                             &frame.notification.params,
+                            None,
                             routed,
                         )
                         .await
@@ -518,15 +538,37 @@ impl CodexSessionRouting {
                     .await;
                 self.deliver(delivery, record, frame, route, routed).await;
             }
-            ThreadFrameRoute::CarveOutUsage { .. } => {
-                self.meter_usage_frame(record, frame, &route, routed);
+            ThreadFrameRoute::CarveOutUsage {
+                ref child_thread_id,
+                ..
+            } => {
+                if let Some(usage) = self.meter_usage_frame(record, frame, &route, routed)
+                    && usage.thread_id == *child_thread_id
+                {
+                    let window = read_context_window(&usage, &frame.notification.params);
+                    delivery.deliver_child_window(record, &usage, window).await;
+                }
             }
             ThreadFrameRoute::CarveOutInteractiveRequest { .. } => {
                 // The parent's pipeline on the helper's own identity; dropping it would hang the
                 // helper.
                 self.deliver(delivery, record, frame, route, routed).await;
             }
-            ThreadFrameRoute::ChildTranscript { .. } => {
+            ThreadFrameRoute::ChildTranscript {
+                ref child_thread_id,
+            } => {
+                if delivery
+                    .deliver_compaction_item(
+                        record,
+                        &frame.notification.method,
+                        &frame.notification.params,
+                        Some(child_thread_id),
+                        routed,
+                    )
+                    .await
+                {
+                    return;
+                }
                 Self::meter_web_search(record, frame, true, routed);
                 // A helper's rows go on its child run, which its last turn's end then closes.
                 self.deliver(delivery, record, frame, route, routed).await;
@@ -534,111 +576,6 @@ impl CodexSessionRouting {
                     .await;
             }
             ThreadFrameRoute::HeldPendingRegistration | ThreadFrameRoute::Quarantined => {}
-        }
-    }
-
-    // Meters a usage frame and answers its reading; `None` for any other frame or no reading. A
-    // reading that cannot be read is reported, since a silent drop is spend no receipt shows.
-    fn meter_usage_frame(
-        &mut self,
-        record: &CodexSessionRecord,
-        frame: &CodexRoutableFrame,
-        route: &ThreadFrameRoute,
-        routed: &mut CodexRoutedFrames,
-    ) -> Option<CumulativeUsageReading> {
-        if frame.notification.method != THREAD_TOKEN_USAGE_UPDATED_METHOD {
-            return None;
-        }
-        let Some(mut reading) = read_codex_token_usage(&frame.notification.params) else {
-            report(
-                record,
-                DriverDiagnosticKind::UsageAxisReadingRejected,
-                Some(THREAD_TOKEN_USAGE_UPDATED_METHOD),
-                "the provider's token-usage notification carried no readable cumulative \
-                 breakdown; nothing was metered for this reading",
-                [("threadId", Value::from(frame.thread_id.clone()))],
-            );
-            return None;
-        };
-        let is_helper = matches!(route, ThreadFrameRoute::CarveOutUsage { .. });
-        reading.request = Self::request_facts(
-            record,
-            &reading.thread_id,
-            reading.named_turn_id.as_deref(),
-            is_helper,
-        );
-        // Only a metered delta is a sighting, so a stale `last`, a replay or a full window's
-        // synthetic reading leaves nothing an export or a rollout line could be matched to.
-        if let Some(mut delta) = self.accountant.meter_reading(reading.clone()) {
-            delta.sighting = compose_codex_sighting(
-                UsageSightingSource::Stream,
-                &delta.thread_id,
-                &delta.axis_deltas,
-                None,
-            );
-            routed.metered_usage.push(delta);
-        }
-        Some(reading)
-    }
-
-    // Charges the billed hosted web search a completed item of a helper's conversation, where
-    // `is_helper`, or of any other states, at the facts its conversation's usage is priced by.
-    fn meter_web_search(
-        record: &CodexSessionRecord,
-        frame: &CodexRoutableFrame,
-        is_helper: bool,
-        routed: &mut CodexRoutedFrames,
-    ) {
-        let Some(search) =
-            CodexWebSearch::read(&frame.notification.method, &frame.notification.params)
-        else {
-            return;
-        };
-        let request = Self::request_facts(record, search.thread_id(), search.turn_id(), is_helper);
-        routed
-            .metered_usage
-            .push(search.meter(UsageSightingSource::Stream, request));
-    }
-
-    // The facts a request on `thread_id` under `turn_id` is priced by: a helper's runs at the
-    // thread's tier and names the model its spawn or its conversation's read named; any other runs
-    // at its turn's sent tier and model, else the thread's, as for a turn the daemon started,
-    // which keeps none.
-    fn request_facts(
-        record: &CodexSessionRecord,
-        thread_id: &str,
-        turn_id: Option<&str>,
-        is_helper: bool,
-    ) -> UsageRequestFacts {
-        let input = turn_id
-            .filter(|_| !is_helper)
-            .and_then(|turn_id| record.turn_input_by_turn_id.get(turn_id));
-        let thread_speed = record
-            .declared_output_speed
-            .as_ref()
-            .map(|speed| speed.declared.as_str());
-        let speed = input
-            .and_then(|input| input.output_speed_for_turn.as_deref())
-            .or_else(|| {
-                let turn = turn_id.filter(|_| !is_helper)?;
-                record
-                    .delivery
-                    .turn_opening_by_turn_id
-                    .get(turn)?
-                    .output_speed_for_turn
-                    .as_deref()
-            })
-            .or(thread_speed);
-        let model = if is_helper {
-            record.delivery.helper_models.get(thread_id)
-        } else {
-            Some(input.map_or(&record.thread_settings.model, |input| &input.model))
-        };
-        UsageRequestFacts {
-            model_id: model.and_then(|model| FreeFormText::new(model.clone()).ok()),
-            speed: speed.and_then(|speed| BoundedText::new(speed.to_owned())),
-            thread_speed: thread_speed.and_then(|speed| BoundedText::new(speed.to_owned())),
-            ..UsageRequestFacts::default()
         }
     }
 
@@ -710,7 +647,7 @@ impl CodexSessionRouting {
             Some(ChildSpendAttribution::ParentRun) => {
                 self.router.complete_child_thread(thread_id);
                 self.accountant.release_thread(thread_id);
-                record.delivery.helper_models.remove(thread_id);
+                record.delivery.helper_settings.remove(thread_id);
             }
             None => {}
         }
@@ -728,7 +665,20 @@ impl CodexSessionRouting {
             .deliver(record, &mut self.gate, &frame.notification, route)
             .await;
         let recipient = dispatch.helper_receipt.take();
+        let endings = std::mem::take(&mut dispatch.helper_endings);
         routed.dispatches.push(dispatch);
+        if !endings.is_empty() {
+            for (thread, turn) in HelperTurnEnd::verified(record, endings).await {
+                record.service.reconcile_turn(&thread, &turn);
+                routed.extend(
+                    Box::pin(end_owed_codex_helper_turn(
+                        self, delivery, record, &thread, &turn,
+                    ))
+                    .await,
+                );
+                routed.recovered_turns.push((thread, turn.id));
+            }
+        }
         if let Some(receipt) = recipient {
             // The recipient's held frames can include another message at the next depth.
             routed.extend(Box::pin(self.restore_recipient(delivery, record, *receipt)).await);
@@ -778,6 +728,7 @@ impl CodexRoutedFrames {
     pub(crate) fn extend(&mut self, later: Self) {
         self.dispatches.extend(later.dispatches);
         self.metered_usage.extend(later.metered_usage);
+        self.recovered_turns.extend(later.recovered_turns);
         self.context_windows.extend(later.context_windows);
     }
 }

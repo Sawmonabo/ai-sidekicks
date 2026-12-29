@@ -49,13 +49,14 @@ pub(crate) struct RunRecovery {
 impl RunRecovery {
     /// Resume only a committed authorization, before the queue releases later work.
     pub(crate) async fn recover_files(&self, stop: &CancellationToken) {
-        self.settle_restores(stop, true).await;
+        // Keep the restore state out of startup and the dormant retry loop.
+        Box::pin(self.settle_restores(stop, true)).await;
         let service = self.clone();
         let stop = stop.clone();
         self.undo.follow_interrupted(stop.clone(), move || {
             let service = service.clone();
             let stop = stop.clone();
-            async move { service.settle_restores(&stop, false).await }
+            async move { Box::pin(service.settle_restores(&stop, false)).await }
         });
     }
 

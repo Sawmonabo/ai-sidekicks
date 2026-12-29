@@ -21,7 +21,7 @@ use crate::delivery::streamed_blocks::ClaudeStreamedRun;
 use crate::delivery::turn_readings::is_claude_message_start;
 use crate::goals::endings::GoalEndingInput;
 use crate::run::routes::ClaudeBoundRun;
-use crate::session::transport::declarations::{ClaudeMcpToolCalls, ClaudeMessageUsageObservation};
+use crate::session::transport::declarations::ClaudeInboundFrameObservation;
 
 /// What opens a local command's output in the `user` frame Claude Code echoes it in, by stream.
 const CLAUDE_LOCAL_COMMAND_OUTPUT_OPENINGS: [&str; 2] =
@@ -35,9 +35,10 @@ impl ClaudeDeliveryStream {
         session: &ClaudeSessionStream,
         lead: &ClaudeBoundRun,
         frame: &mut ClaudeMessageFrame,
-        usage: Option<&ClaudeMessageUsageObservation>,
-        own_names: &ClaudeMcpToolCalls,
+        observation: &ClaudeInboundFrameObservation,
     ) {
+        self.bind_request(session, lead, None, observation).await;
+        let usage = observation.message_usage.as_ref();
         if usage.is_some()
             && let Some(cap) = session.turn_cap
         {
@@ -83,7 +84,7 @@ impl ClaudeDeliveryStream {
                     &session.tool_call_arguments,
                     readings.tool_server_tasks.for_agent(None),
                 )),
-                own_names,
+                &observation.mcp_tool_calls,
                 Some(Timestamp::now()),
             );
             readings
@@ -246,11 +247,14 @@ impl ClaudeDeliveryStream {
         }
         let provider_account_id = session.provider_account_id();
         let usage = {
-            let mut readings = session.lock();
-            readings
-                .streamed_blocks
-                .observe(text, run, &provider_account_id, Instant::now());
-            readings.turn_readings.observe_stream_event(text)
+            let readings = &mut *session.lock();
+            readings.streamed_blocks.observe(
+                text,
+                run,
+                &provider_account_id,
+                Instant::now(),
+                &mut readings.turn_readings,
+            )
         };
         if let (Some(usage), Some(publisher)) = (usage, self.dependencies.turn_readings.port()) {
             publisher.publish_turn_usage(session.session_id, usage);

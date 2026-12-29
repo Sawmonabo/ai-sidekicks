@@ -72,6 +72,8 @@ fn a_mixed_export_yields_its_one_completed_response_and_logs_it_without_identity
         [CodexCompletedResponse {
             conversation_id: THREAD.to_owned(),
             turn_id: None,
+            request_model: true,
+            effort: None,
             model_id: FreeFormText::new("gpt-5.6-luna".to_owned()).expect("the model fits"),
             service_tier: BoundedText::new("priority".to_owned()),
             counts: COUNTS,

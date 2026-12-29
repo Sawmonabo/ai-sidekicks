@@ -34,6 +34,7 @@ use crate::agent_tree::store::read_child_handle;
 use crate::agents::projection::{AgentRow, read_agent_row};
 use crate::directory::provider_port::run_folder_sql;
 
+pub mod command;
 pub mod followers;
 mod opening;
 

@@ -213,17 +213,19 @@ pub(crate) struct CodexRequestAdoption<'a> {
     owner: Arc<()>,
 }
 
-impl CodexRequestAdoption<'_> {
-    /// A socket loss can hide a turn's completion. Reconcile only that turn, leaving
+impl CodexService {
+    /// A missed notification can hide a turn's completion. Reconcile only that turn, leaving
     /// later retries, background compaction and any surviving pre-hook intact.
-    pub(crate) fn reconcile(&self, thread: &str, turn: &CodexListedTurn) {
-        let turns = &mut self.service.lock_routing().running_turns;
+    pub(crate) fn reconcile_turn(&self, thread: &str, turn: &CodexListedTurn) {
+        let turns = &mut self.lock_routing().running_turns;
         if !is_codex_turn_in_progress(&turn.turn) {
             turns.completed(thread, &turn.id);
             turns.publish();
         }
     }
+}
 
+impl CodexRequestAdoption<'_> {
     /// Counts a running turn until the first request boundary, excluding a wait for a
     /// person or another agent.
     pub(crate) fn resumed(&self, thread_id: &str, newest: Option<&CodexListedTurn>, is_held: bool) {

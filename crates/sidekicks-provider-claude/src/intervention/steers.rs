@@ -575,7 +575,7 @@ impl ClaudeSteerWriter {
                 let message_id = sending.dispatch.provider_id.to_string();
                 let opening = if sending.review.is_some() {
                     ClaudeDaemonTurnOpening::Command {
-                        name: CLAUDE_REVIEW_SKILL_NAME,
+                        check: ClaudeCommandCheck::Builtin(CLAUDE_REVIEW_SKILL_NAME),
                         text,
                         message_id,
                     }

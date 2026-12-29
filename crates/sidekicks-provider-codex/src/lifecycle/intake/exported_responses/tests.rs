@@ -169,6 +169,8 @@ fn rollout_response(is_root_tier: bool) -> CodexExportedResponse {
         response: CodexCompletedResponse {
             conversation_id: "child-thread".to_owned(),
             turn_id: Some("child-turn".to_owned()),
+            request_model: true,
+            effort: None,
             model_id: FreeFormText::new("gpt-6.1-sol".to_owned()).expect("a model id"),
             service_tier: BoundedText::new("flex".to_owned()),
             counts: UsageAxisCounts {

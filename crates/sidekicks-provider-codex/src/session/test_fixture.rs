@@ -449,11 +449,13 @@ impl TestCodexSession {
         process_gone: Arc<PortRegistration<Arc<dyn ProcessGoneListener>>>,
         session_relaunched: Arc<PortRegistration<Arc<dyn SessionRelaunchListener>>>,
     ) -> Arc<CodexServiceRecovery> {
+        // A resume must read permissions from the service the move just promoted.
+        let services = CodexServiceRegistry::holding(&self.scripted);
         Arc::new(CodexServiceRecovery::new(
             CodexServiceRecoveryDependencies {
                 slots: Arc::clone(&self.slots),
-                establishment: Arc::new(self.establishment(folder)),
-                services: CodexServiceRegistry::holding(&self.scripted),
+                establishment: Arc::new(self.establishment_on(folder, Arc::clone(&services))),
+                services,
                 release: Arc::clone(&self.scripted.dependencies.release),
                 run_ends: Arc::clone(&self.engine) as _,
                 dispatch: Arc::clone(&self.engine) as _,

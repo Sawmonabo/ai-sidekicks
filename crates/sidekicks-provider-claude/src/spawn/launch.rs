@@ -63,6 +63,9 @@ const CLAUDE_CONTROL_ONLY_FOLDER: [&str; 2] = ["claude", "control-only"];
 /// Why a Claude Code process could not be started or brought up.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ClaudeLaunchError {
+    /// The executable refused the optional transcript flag before entering stream mode.
+    #[error("Claude Code does not support transcript mirroring")]
+    MirrorUnsupported,
     /// The daemon is stopping, so no process starts.
     #[error("the daemon is stopping, so no Claude Code process starts")]
     Stopping,
@@ -407,6 +410,7 @@ impl From<ClaudeLaunchError> for DriverError {
             ClaudeLaunchError::Build(error) => error,
             ClaudeLaunchError::Session(error) => error.into(),
             error @ (ClaudeLaunchError::Stopping
+            | ClaudeLaunchError::MirrorUnsupported
             | ClaudeLaunchError::SealedToken(_)
             | ClaudeLaunchError::Spawn(_)
             | ClaudeLaunchError::WorkingFolderGone { .. }

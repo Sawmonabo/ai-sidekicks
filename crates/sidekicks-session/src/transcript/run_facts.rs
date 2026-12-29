@@ -8,8 +8,10 @@ use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use serde_json::{Map, Value};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RUN_INITIAL_STATE;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::row::TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE;
@@ -25,7 +27,9 @@ use sidekicks_store::database::stored_column::{
 };
 use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
 
-const BEAT_COLUMNS_SQL: &str = "sequence, type, actor, payload";
+use crate::agent_tree::read::history;
+
+const BEAT_COLUMNS_SQL: &str = "sequence, type, actor, payload, historical";
 
 // Through the run-and-type index.
 static SELECT_CREATION_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -142,7 +146,12 @@ where
                 Ok(TranscriptRunFacts {
                     run_id: *run_id,
                     actor: folded.actor,
-                    provider_child_handle: folded.provider_child_handle,
+                    provider_child_handle: folded.provider_child_handle.or_else(|| {
+                        beats
+                            .iter()
+                            .any(StoredBeat::is_imported_child)
+                            .then(|| history::handle(*run_id))
+                    }),
                     admitted_provider_account_id: folded.admitted_provider_account_id,
                     state_event_type: folded.state_event_type,
                     is_rewound: folded.is_rewound,
@@ -190,6 +199,7 @@ struct StoredBeat {
     event_type: String,
     actor: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     payload: Map<String, Value>,
+    historical: bool,
 }
 
 impl StoredBeat {
@@ -199,7 +209,17 @@ impl StoredBeat {
             event_type: row.get(1)?,
             actor: optional_text_column(row, 2, FreeFormText::new)?,
             payload: json_object_column(row, 3)?,
+            historical: row.get(4)?,
         })
+    }
+
+    // The creation can be many pages before the first visible row of an imported helper.
+    fn is_imported_child(&self) -> bool {
+        self.historical
+            && self.event_type == SessionEventType::AgentRunQueued.as_str()
+            && self.payload.get("reachedBy").and_then(Value::as_str)
+                == Some(<&'static str>::from(ChildRunProvenance::ProviderSubagent))
+            && self.payload.contains_key("parentRunId")
     }
 
     fn as_beat(&self) -> TranscriptRunBeat<'_> {

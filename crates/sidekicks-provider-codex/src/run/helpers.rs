@@ -386,7 +386,7 @@ impl CodexRunControl {
                 reply,
             })
             .await?;
-            let mut reopened = match reopened {
+            let reopened = match reopened {
                 Ok(reply) => CodexReopenedHelper::of_reply(&reply),
                 Err(error) => {
                     tracing::warn!(
@@ -409,13 +409,6 @@ impl CodexRunControl {
                 thread_id,
             )
             .await;
-            // The reopen names the model the helper runs on now, else its node names its first.
-            reopened.model = reopened.model.or_else(|| {
-                helper
-                    .model_id
-                    .as_ref()
-                    .map(|model| model.as_str().to_owned())
-            });
             let restored = call_codex_session(&inbound, |reply| CodexSessionCall::RestoreHelper {
                 helper: Box::new(helper.clone()),
                 prior_emitted,

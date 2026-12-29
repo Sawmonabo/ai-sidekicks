@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use opentelemetry_proto::tonic::logs::v1::ResourceLogs;
 use serde_json::Map;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::event::usage::{UsageBillingTurn, UsageCostSource};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -15,6 +16,7 @@ use sidekicks_contracts::session::cost::UsdMicros;
 use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_provider::driver::DriverServices;
 use sidekicks_provider::driver::ports::RequestHeldListener;
+use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::port::usage_sink::{PricedRequest, PricedUsageRow, UsageSink};
 use sidekicks_provider::pricing::BoxedError;
 use sidekicks_provider::pricing::decimal::ExactDecimal;
@@ -58,6 +60,13 @@ struct BillingKey {
 struct Message {
     turn: BillingKey,
     estimate: Option<TurnEstimate>,
+    effort: Option<TurnEffort>,
+    price: bool,
+}
+
+struct TurnEffort {
+    value: ProviderToken,
+    account: Option<ProviderAccountId>,
 }
 
 struct TurnEstimate {
@@ -71,7 +80,9 @@ struct Worker {
     registry: Weak<CodexServiceRegistry>,
     usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
     held: Arc<PortRegistration<Arc<dyn RequestHeldListener>>>,
+    engine: Arc<PortRegistration<Arc<dyn RunHost>>>,
     early: HashMap<BillingKey, (Instant, TurnEstimate)>,
+    early_effort: HashMap<BillingKey, (Instant, TurnEffort)>,
     candidates: HashMap<BillingKey, Candidate>,
 }
 
@@ -112,7 +123,9 @@ impl TurnCosts {
             registry: Arc::downgrade(registry),
             usage: Arc::clone(&services.ports.usage),
             held: Arc::clone(&services.ports.request_held),
+            engine: Arc::clone(&services.ports.run_engine),
             early: HashMap::new(),
+            early_effort: HashMap::new(),
             candidates: HashMap::new(),
         };
         tasks.spawn(async move {
@@ -136,6 +149,8 @@ impl TurnCosts {
             .try_send(Message {
                 turn,
                 estimate: None,
+                effort: None,
+                price: true,
             })
             .is_err()
         {
@@ -143,16 +158,30 @@ impl TurnCosts {
         }
     }
 
-    /// Reads only whole-turn prices from a launch whose export has been authenticated.
+    /// Read whole-turn reports from an authenticated launch. API keys retain list pricing.
     pub(super) fn receive(&self, logs: &ResourceLogs, accounts: &CodexAccountTimeline) {
         let fixed_account = match accounts {
-            CodexAccountTimeline::Fixed(Some(account)) => Some(account),
+            CodexAccountTimeline::Fixed(Some(account)) | CodexAccountTimeline::ApiKey(account) => {
+                Some(account)
+            }
             CodexAccountTimeline::Switching(_) => None,
-            CodexAccountTimeline::Fixed(None) | CodexAccountTimeline::ApiKey(_) => return,
+            CodexAccountTimeline::Fixed(None) => return,
         };
         for record in logs.scope_logs.iter().flat_map(|scope| &scope.log_records) {
             let fields = &record.attributes;
             if !is_text(fields, "event.name", COST_EVENT) {
+                continue;
+            }
+            let price = !matches!(accounts, CodexAccountTimeline::ApiKey(_));
+            let effort = read_text(fields, "reasoning_effort")
+                .ok()
+                .flatten()
+                .and_then(|value| ProviderToken::new(value.to_owned()).ok())
+                .map(|value| TurnEffort {
+                    value,
+                    account: fixed_account.cloned(),
+                });
+            if !price && effort.is_none() {
                 continue;
             }
             let read = || {
@@ -168,23 +197,34 @@ impl TurnCosts {
                     thread_id: word(CONVERSATION_KEY)?,
                     turn_id: word("turn.id")?,
                 };
-                let estimate = read_text(fields, "usage.estimated_usd")?
-                    .and_then(ExactDecimal::parse_json_number)
-                    .and_then(|amount| reported_dollars(amount).ok())
-                    .ok_or(RecordRefusal {
-                        field: "usage.estimated_usd",
-                        reason: "the turn price is missing or out of range",
-                    })?;
+                let estimate = if price {
+                    let cost = read_text(fields, "usage.estimated_usd")?
+                        .and_then(ExactDecimal::parse_json_number)
+                        .and_then(|amount| reported_dollars(amount).ok())
+                        .ok_or(RecordRefusal {
+                            field: "usage.estimated_usd",
+                            reason: "the turn price is missing or out of range",
+                        })?;
+                    Some(TurnEstimate {
+                        cost,
+                        fixed_account: fixed_account.cloned(),
+                    })
+                } else {
+                    None
+                };
                 Ok::<_, RecordRefusal>(Message {
                     turn,
-                    estimate: Some(TurnEstimate {
-                        cost: estimate,
-                        fixed_account: fixed_account.cloned(),
-                    }),
+                    estimate,
+                    effort,
+                    price,
                 })
             };
             match read() {
                 Ok(message) => {
+                    // Supplementary API-key reports must leave space for price handoffs.
+                    if !price && self.0.capacity() < CODEX_EXPORT_HAND_OFF_DEPTH / 2 {
+                        continue;
+                    }
                     if self.0.try_send(message).is_err() {
                         tracing::warn!(
                             "the turn cost worker could not take the export and will check the thread"
@@ -212,17 +252,20 @@ impl Worker {
             tokio::select! {
                 message = items.recv() => {
                     let Some(message) = message else { return };
-                    if remaining == 0 {
-                        next = Instant::now() + SETTLE;
+                    if message.price {
+                        if remaining == 0 {
+                            next = Instant::now() + SETTLE;
+                        }
+                        remaining = CHECK_ROUNDS;
+                        // A second payer unlocks per-request prices even without a turn export.
+                        if let Err(error) = self.outstanding(&message.turn, message.estimate).await {
+                            tracing::warn!(
+                                error = &*error as &(dyn Error + 'static),
+                                "the provider's turn price could not be committed"
+                            );
+                        }
                     }
-                    remaining = CHECK_ROUNDS;
-                    // A second payer unlocks per-request prices even without a turn export.
-                    if let Err(error) = self.outstanding(&message.turn, message.estimate).await {
-                        tracing::warn!(
-                            error = &*error as &(dyn Error + 'static),
-                            "the provider's turn price could not be committed"
-                        );
-                    }
+                    self.note_effort(message.turn, message.effort).await;
                 }
                 () = sleep_until(next), if remaining > 0 => {
                     self.early.retain(|_, (at, _)| at.elapsed() < EXPORT_LIFETIME);
@@ -265,6 +308,34 @@ impl Worker {
                     }
                 }
             }
+        }
+    }
+
+    // A report can beat the durable token reading. Only that exact key can
+    // retry it, independently of whether a price was eligible or committed.
+    async fn note_effort(&mut self, key: BillingKey, effort: Option<TurnEffort>) {
+        let prior = self
+            .early_effort
+            .remove(&key)
+            .filter(|(at, _)| at.elapsed() < EXPORT_LIFETIME);
+        let Some((at, effort)) = prior.or_else(|| effort.map(|value| (Instant::now(), value)))
+        else {
+            return;
+        };
+        match self.record_effort(&key, &effort).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                error = &*error as &(dyn Error + 'static),
+                "a turn effort report could not be recorded"
+            ),
+        }
+        if self.early_effort.len() >= CODEX_EXPORT_HAND_OFF_DEPTH {
+            self.early_effort
+                .retain(|_, (at, _)| at.elapsed() < EXPORT_LIFETIME);
+        }
+        if self.early_effort.len() < CODEX_EXPORT_HAND_OFF_DEPTH {
+            self.early_effort.insert(key, (at, effort));
         }
     }
 

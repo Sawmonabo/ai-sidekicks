@@ -2,11 +2,14 @@
 //! rows of their block, a row or marker of the lead's run, and each delivery with the frame kind it
 //! came from.
 
+use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::controls::events::{
     ProviderWarningSource, SessionNotice, SessionNoticePostedPayload,
 };
+use sidekicks_contracts::session::events::SessionProviderStatusReportedPayload;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::delivery_dispatch::dispatch_delivery;
 use sidekicks_provider::driver::reorder_buffer::ReorderBufferedEvent;
 use sidekicks_provider::run::delivery::{
@@ -15,11 +18,29 @@ use sidekicks_provider::run::delivery::{
 use tokio::time::Instant;
 
 use super::{ClaudeDeliveryStream, ClaudeSessionStream, bound};
+use crate::DESCRIPTOR;
 use crate::delivery::claude_delivery_origin;
 use crate::delivery::run_readings::{ClaudeMessageKey, ClaudeRowDelivery};
 use crate::delivery::streamed_blocks::ClaudeStreamedPiece;
 use crate::delivery::system::{ClaudeProviderWords, reports_billed_checks};
 use crate::run::routes::ClaudeBoundRun;
+
+pub(super) fn provider_status(
+    session: &ClaudeSessionStream,
+    lead: &ClaudeBoundRun,
+    status: FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>,
+    detail: Option<ClaudeProviderWords>,
+) -> LateAppendableRow {
+    LateAppendableRow::SessionProviderStatusReported(SessionProviderStatusReportedPayload {
+        session_id: session.session_id,
+        run_id: Some(lead.run_id),
+        provider: DESCRIPTOR.provider_id(),
+        status,
+        detail,
+        source_epoch: None,
+        source_position: None,
+    })
+}
 
 impl ClaudeDeliveryStream {
     // Admits rows through the reorder buffer and sends what it releases.

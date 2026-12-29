@@ -398,6 +398,7 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
         | SessionEventType::PlanHandOffCompleted
         | SessionEventType::PlanHandOffFailed
         | SessionEventType::UsageTokenCountRecorded
+        | SessionEventType::UsageRunAttributed
         | SessionEventType::UsageCostUpdated
         | SessionEventType::UsageContextWindowUpdated
         | SessionEventType::UsageRateLimitUpdated

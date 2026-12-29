@@ -15,7 +15,9 @@ use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use rusqlite::{Connection, OptionalExtension, named_params};
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use sidekicks_contracts::event::declared_variants::ProviderBlock;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::run_attribution::transcript_run_id_of;
@@ -187,18 +189,13 @@ pub fn insert_session_event(
     let join_key = run_id.as_ref().and_then(|_| join_key_of(event));
     let patch_place = event.patch_part().map(|part| part.place);
     let joins_sequence: Option<i64> = match (&run_id, &join_key) {
-        (Some(run_id), Some(join_key)) => connection
-            .prepare_cached(&JOINED_ROW_SQL)?
-            .query_row(
-                named_params! {
-                    "@session_id": session_id.as_str(),
-                    "@run_id": run_id.as_str(),
-                    "@type": event.event_type().as_str(),
-                    "@join_key": join_key,
-                },
-                |joined| joined.get(0),
-            )
-            .optional()?,
+        (Some(run_id), Some(join_key)) => joined_row(
+            connection,
+            &session_id,
+            run_id,
+            event.event_type(),
+            join_key,
+        )?,
         _ => None,
     };
     // An event that is no run's own but names one, an intervention naming its target, is filed
@@ -260,6 +257,55 @@ pub fn insert_session_event(
     Ok(sequence)
 }
 
+/// The open row this piece would join now. Recovery uses the same owner, block and
+/// row-ending check as the writer. Fails on a database read error.
+pub(super) fn joined_row(
+    connection: &Connection,
+    session_id: &UuidText,
+    run_id: &UuidText,
+    event_type: SessionEventType,
+    join_key: &str,
+) -> rusqlite::Result<Option<i64>> {
+    connection
+        .prepare_cached(&JOINED_ROW_SQL)?
+        .query_row(
+            named_params! {
+                "@session_id": session_id.as_str(),
+                "@run_id": run_id.as_str(),
+                "@type": event_type.as_str(),
+                "@join_key": join_key,
+            },
+            |joined| joined.get(0),
+        )
+        .optional()
+}
+
+/// The native block of a reply or thought. Fails if a stored block is malformed.
+pub fn provider_block_of(
+    kind: SessionEventType,
+    payload: &Map<String, Value>,
+) -> Result<Option<ProviderBlock>, serde_json::Error> {
+    if !matches!(
+        kind,
+        SessionEventType::AgentMessageSent | SessionEventType::AgentThinkingUpdated
+    ) {
+        return Ok(None);
+    }
+    payload
+        .get(PROVIDER_BLOCK_PAYLOAD_KEY)
+        .map(ProviderBlock::deserialize)
+        .transpose()
+}
+
+/// The provider message and block, including the response attempt, identify one prose row.
+pub(super) fn prose_key(payload: &Map<String, Value>) -> String {
+    serde_json::to_string(&(
+        payload.get(PROVIDER_MESSAGE_ID_PAYLOAD_KEY),
+        payload.get(PROVIDER_BLOCK_PAYLOAD_KEY),
+    ))
+    .expect("two JSON values serialize")
+}
+
 /// The key a piece of a run's reply or reasoning joins its row by: its provider message's id and
 /// content block, as one JSON text; for a tool completion that names patched files, its own id,
 /// and for each stored part of its files, that completion's id; `None` for every other event.
@@ -272,13 +318,7 @@ fn join_key_of(event: &UnsequencedEventEnvelope) -> Option<String> {
         event.event_type(),
         SessionEventType::AgentMessageSent | SessionEventType::AgentThinkingUpdated
     ) {
-        return Some(
-            serde_json::to_string(&(
-                payload.get(PROVIDER_MESSAGE_ID_PAYLOAD_KEY),
-                payload.get(PROVIDER_BLOCK_PAYLOAD_KEY),
-            ))
-            .expect("two JSON values serialize"),
-        );
+        return Some(prose_key(payload));
     }
     event
         .is_patch_bearing()

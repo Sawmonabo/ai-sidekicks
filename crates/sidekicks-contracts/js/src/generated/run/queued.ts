@@ -23,6 +23,16 @@ import type { SubagentId } from "./subagent.js";
  */
 export type ChildRunProvenance = "providerSubagent" | "bridgeRun" | "workflowStep";
 /**
+ * What the provider or caller established about one model or effort value.
+ */
+export type RunSettingSource =
+  | "savedDefault"
+  | "requested"
+  | "resolvedAtLaunch"
+  | "configured"
+  | "rerouted"
+  | "execution";
+/**
  * A run created and placed in the queue. It names its agent exactly once: by id for an agent
  * already in the session, or as the agent minted with this run.
  */
@@ -136,6 +146,19 @@ export type AgentRunQueuedPayload =
     };
 
 /**
+ * Model and effort can come from different observations. Omit an unknown source.
+ */
+export interface RunSettingSources {
+  /**
+   * Evidence for the model.
+   */
+  model?: RunSettingSource;
+  /**
+   * Evidence for the reasoning effort, including an explicit report of no level.
+   */
+  effort?: RunSettingSource;
+}
+/**
  * A helper the workflow lead can call, with only that member's binding overrides.
  */
 export interface WorkflowTeamMember {
@@ -237,6 +260,10 @@ export interface ProviderChildStart {
    */
   effort?: string;
   /**
+   * Where the launch values came from.
+   */
+  settingSources?: RunSettingSources;
+  /**
    * The provider's call that started this run of the helper, where the provider names one.
    */
   startCallId?: ToolCallId;
@@ -246,6 +273,8 @@ export {
   validateAgentRunQueuedPayload,
   validateChildRunProvenance,
   validateProviderChildStart,
+  validateRunSettingSource,
+  validateRunSettingSources,
   validateWorkflowAgentOpening,
   validateWorkflowTeamMember,
 } from "../checks/run/queued.js";

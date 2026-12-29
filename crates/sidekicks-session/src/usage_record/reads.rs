@@ -26,7 +26,9 @@ use sidekicks_store::database::stored_column::{
 use sidekicks_store::events::session::read::{
     DamagedFromSequenceReader, readable_event_sql, session_read_bound,
 };
-use sidekicks_store::events::session::usage::token_count_sum_sql;
+use sidekicks_store::events::session::usage::{
+    COUNTED_SIGHTINGS_SQL, attributed_usage_sql, token_count_sum_sql,
+};
 
 use crate::agent_tree::read::{CURRENT_HELPER_SQL, HELPER_ALIAS_JOIN};
 use crate::run::engine::usage_tallies::{RunUsageTally, TokenLimitStop};
@@ -42,8 +44,7 @@ const SELECT_STORED_WINDOWS_SQL: &str = "
     FROM provider_account_usage_windows
    WHERE account_id = ?1";
 
-// A helper's own run, as the newest start of the helper on the session by provider and id names
-// it.
+// Verify the original helper run for a delayed reading. Otherwise take its newest start.
 static SELECT_HELPER_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     let started = SessionEventType::AgentSubagentStarted;
     format!(
@@ -57,6 +58,7 @@ static SELECT_HELPER_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     AND {CURRENT_HELPER_SQL} = @subagent_id
     AND {readable}
     AND json_extract(started.payload, '$.childRunId') IS NOT NULL
+    AND (@original IS NULL OR json_extract(started.payload, '$.childRunId') = @original)
   ORDER BY sequence DESC
   LIMIT 1",
         started = started.as_str(),
@@ -101,14 +103,11 @@ static SELECT_TOKEN_COUNT_SQL: LazyLock<String> = LazyLock::new(|| {
        AND run_id = @run_id)
   + (SELECT {tokens}
        FROM session_events
-       WHERE id IN (SELECT opener.usage_row_id
-                      FROM usage_sightings AS counted
-                      JOIN usage_sightings AS opener ON opener.record_id = counted.record_id
-                     WHERE counted.run_id = @run_id AND opener.session_id IS NOT NULL))
-  + (SELECT COALESCE(SUM(opener.token_count), 0)
-       FROM usage_sightings AS counted
-       JOIN usage_sightings AS opener ON opener.record_id = counted.record_id
-      WHERE counted.run_id = @run_id AND opener.token_count IS NOT NULL)",
+       WHERE session_id = @session_id AND run_id IS NULL AND type = '{recorded}'
+         AND id IN (SELECT event_id FROM ({assigned}) WHERE run_id = @run_id))
+  + (SELECT COALESCE(SUM(token_count), 0) FROM ({COUNTED_SIGHTINGS_SQL})
+      WHERE run_id = @run_id AND token_count IS NOT NULL)",
+        assigned = attributed_usage_sql("@session_id", false),
         recorded = recorded.as_str(),
         tokens = token_count_sum_sql(),
     )
@@ -154,9 +153,9 @@ const SELECT_RUN_AT_SQL: &str = "SELECT run_id FROM provider_account_usage_turns
    WHERE session_id = @session_id AND occurred_at <= @at AND subagent_id IS NULL
    ORDER BY occurred_at DESC LIMIT 1";
 
-// The cumulative counts the rows of a thread's own runs carry, the helpers' rows aside, since a
-// helper meters a thread of its own; an axis no row reported is NULL. A row's input is put back to
-// the provider's raw figure by adding the cache reads and writes its containment took out.
+// One thread's counters, independent of its parent and siblings. Runtime bindings identify
+// standalone runs. Helpers name their own thread at creation. A billing thread, when reported,
+// must agree: a run can carry requests from another conversation. Keep each unseen axis NULL.
 static SELECT_PRIOR_EMITTED_SQL: LazyLock<String> = LazyLock::new(|| {
     let recorded = SessionEventType::UsageTokenCountRecorded;
     let subtracted = serde_json::to_value(UsageContainment::ConfirmedSubtracted)
@@ -165,21 +164,59 @@ static SELECT_PRIOR_EMITTED_SQL: LazyLock<String> = LazyLock::new(|| {
         .as_str()
         .expect("a unit variant serializes to its name");
     format!(
-        "SELECT SUM(json_extract(payload, '$.inputTokens')
+        "WITH threads AS (
+    SELECT binding.run_id, binding.provider_name, NULL AS helper
+      FROM runs JOIN runtime_bindings AS binding ON binding.run_id = runs.run_id
+     WHERE runs.session_id = @session_id AND binding.resume_handle = @thread_id
+    UNION
+    SELECT queued.run_id, json_extract(queued.payload, '$.providerChild.provider'), @thread_id
+      FROM session_events AS queued
+     WHERE queued.session_id = @session_id AND queued.type = '{queued}'
+       AND json_extract(queued.payload, '$.providerChild.subagentId') = @thread_id
+       AND {queued_readable}
+  ), marked AS (
+    SELECT sighting.*, threads.provider_name
+      FROM threads JOIN ({COUNTED_SIGHTINGS_SQL}) AS sighting ON sighting.run_id = threads.run_id
+     WHERE sighting.session_id = @session_id
+       AND (sighting.billing_thread_id IS NULL OR sighting.billing_thread_id = @thread_id)
+  ), events AS (
+    SELECT token.payload FROM threads JOIN session_events AS token ON token.run_id = threads.run_id
+     WHERE token.session_id = @session_id AND token.type = '{recorded}' AND {readable}
+       AND json_extract(token.payload, '$.providerName') = threads.provider_name
+       AND json_extract(token.payload, '$.subagentId') IS threads.helper
+    UNION ALL
+    SELECT token.payload FROM ({assigned}) AS assigned
+      JOIN threads ON threads.run_id = assigned.run_id
+      JOIN session_events AS token ON token.id = assigned.event_id
+     WHERE token.session_id = @session_id AND token.type = '{recorded}' AND {readable}
+       AND token.run_id IS NULL AND json_extract(token.payload, '$.providerName') = threads.provider_name
+  ), axes AS (
+    SELECT json_extract(payload, '$.inputTokens')
            + CASE WHEN json_extract(payload, '$.containment') = '{subtracted}'
                THEN COALESCE(json_extract(payload, '$.cacheReadTokens'), 0)
                   + COALESCE(json_extract(payload, '$.cacheWriteTokens'), 0)
-               ELSE 0 END),
-       SUM(json_extract(payload, '$.cacheReadTokens')),
-       SUM(json_extract(payload, '$.cacheWriteTokens')),
-       SUM(json_extract(payload, '$.outputTokens')),
-       SUM(json_extract(payload, '$.reasoningTokens')),
-       SUM(json_extract(payload, '$.tokenCount'))
-  FROM session_events
-  WHERE session_id = @session_id
-    AND type = '{recorded}'
-    AND json_extract(payload, '$.subagentId') IS NULL
-    AND run_id IN (SELECT run_id FROM runtime_bindings WHERE resume_handle = @thread_id)",
+               ELSE 0 END AS input,
+           json_extract(payload, '$.cacheReadTokens') AS cached,
+           json_extract(payload, '$.cacheWriteTokens') AS written,
+           json_extract(payload, '$.outputTokens') AS output,
+           json_extract(payload, '$.reasoningTokens') AS reasoning,
+           json_extract(payload, '$.tokenCount') AS total
+      FROM events WHERE COALESCE(json_extract(payload, '$.billingTurn.threadId'), @thread_id) = @thread_id
+    UNION ALL
+    SELECT CASE WHEN total_tokens = input_tokens + output_tokens
+                                   + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)
+                THEN total_tokens - output_tokens ELSE input_tokens END,
+           cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, total_tokens
+      FROM marked JOIN provider_account_usage_turns AS usage ON usage.turn_id = marked.usage_row_id
+     WHERE marked.token_count IS NOT NULL AND usage.session_id IS NULL
+       AND usage.account_id = marked.account_id AND usage.provider = marked.provider_name
+       AND COALESCE(usage.billing_thread_id, marked.billing_thread_id) = @thread_id
+  )
+  SELECT SUM(input), SUM(cached), SUM(written), SUM(output), SUM(reasoning), SUM(total) FROM axes",
+        queued = SessionEventType::AgentRunQueued.as_str(),
+        assigned = attributed_usage_sql("@session_id", true),
+        queued_readable = readable_event_sql("queued"),
+        readable = readable_event_sql("token"),
         recorded = recorded.as_str(),
     )
 });
@@ -231,8 +268,19 @@ pub(super) fn read_metered_target(
                 session_id,
                 &binding.provider_name,
                 subagent_id,
+                None,
             )?),
         },
+        MeteredUsageOwner::HelperRun {
+            subagent_id,
+            run_id,
+        } => Some(read_helper_run(
+            reader,
+            session_id,
+            &binding.provider_name,
+            subagent_id,
+            Some(*run_id),
+        )?),
         MeteredUsageOwner::Session => None,
     };
     let credential_generation = read_credential_generation(reader, provider_account_id.clone())?;
@@ -249,6 +297,7 @@ fn read_helper_run(
     session_id: SessionId,
     provider: &ProviderId,
     subagent_id: &SubagentId,
+    original: Option<RunId>,
 ) -> Result<RunId, UsageRecordError> {
     let found = reader
         .prepare_cached(&SELECT_HELPER_RUN_SQL)?
@@ -257,6 +306,7 @@ fn read_helper_run(
                 "@session_id": session_id.text().as_str(),
                 "@provider": provider.as_str(),
                 "@subagent_id": subagent_id.as_str(),
+                "@original": original.map(|run| run.text().as_str().to_owned()),
             },
             |row| text_column(row, 0, |text| RunId::new(&text)),
         )
@@ -468,15 +518,18 @@ pub(super) fn read_turn_opening(
 /// the provider counted it.
 pub(super) fn read_prior_emitted(
     reader: &Connection,
+    read_damaged_from_sequence: &DamagedFromSequenceReader,
     session_id: SessionId,
     thread_id: &str,
 ) -> Result<UsageAxisCounts, UsageRecordError> {
+    let read_bound = session_read_bound(read_damaged_from_sequence, &session_id, None);
     let sums = reader
         .prepare_cached(&SELECT_PRIOR_EMITTED_SQL)?
         .query_row(
             named_params! {
                 "@session_id": session_id.text().as_str(),
                 "@thread_id": thread_id,
+                "@read_bound": read_bound,
             },
             |row| {
                 let sum = |index: usize| -> rusqlite::Result<Option<u64>> {

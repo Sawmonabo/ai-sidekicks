@@ -171,6 +171,8 @@ fn off_stream_response(at_ms: u64) -> CodexExportedResponse {
         response: CodexCompletedResponse {
             conversation_id: TEST_THREAD.to_owned(),
             turn_id: None,
+            request_model: true,
+            effort: None,
             model_id: FreeFormText::new("gpt-5".to_owned()).expect("the model fits"),
             service_tier: None,
             counts: counts(300, 20),

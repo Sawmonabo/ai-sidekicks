@@ -5,7 +5,7 @@
 //! drops repeated rows only after the router identifies their run. As with unregistered threads,
 //! a hold past its count or byte bound or release deadline fails the resume.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -69,6 +69,9 @@ pub(crate) struct CodexResumedDeliveryHold {
     connection: Weak<CodexAppServerConnection>,
     /// The held notifications, in arrival order.
     held_frames: VecDeque<CodexNotification>,
+    /// Positions of completions already present when their thread's scan ended.
+    /// The queue only appends until release, so these never name a later frame.
+    scanned_completions: HashSet<usize>,
     /// The bytes of the held notifications' params.
     held_bytes: usize,
     /// The first bound the open hold passed; it holds nothing more once set.
@@ -97,6 +100,7 @@ impl CodexResumedDeliveryHold {
             binding_id: None,
             connection: Weak::new(),
             held_frames: VecDeque::new(),
+            scanned_completions: HashSet::new(),
             held_bytes: 0,
             failure: None,
         }
@@ -120,6 +124,7 @@ impl CodexResumedDeliveryHold {
     pub(crate) fn open(&mut self, now: Instant) {
         self.deadline = Some(Arc::new(now + self.release_deadline));
         self.held_frames.clear();
+        self.scanned_completions.clear();
         self.held_bytes = 0;
         self.failure = None;
     }
@@ -301,6 +306,38 @@ impl CodexResumedDeliveryHold {
         None
     }
 
+    /// A completed spawn on this dial can own an admission. Compactions
+    /// completed after this thread's scan cannot match its imported boundaries.
+    pub(super) fn finish_history_scan(
+        &mut self,
+        connection: &Arc<CodexAppServerConnection>,
+        thread_id: &str,
+    ) -> HashSet<(String, String)> {
+        use crate::app_server_protocol::ITEM_COMPLETED_METHOD;
+        use crate::service::supervisor::routing::read_codex_frame_threads;
+        let mut launches = HashSet::new();
+        if self.deadline.is_none() || !self.connection.ptr_eq(&Arc::downgrade(connection)) {
+            return launches;
+        }
+        for (index, frame) in self.held_frames.iter().enumerate() {
+            if frame.method != ITEM_COMPLETED_METHOD {
+                continue;
+            }
+            let observed = read_codex_frame_threads(&frame.method, &frame.params);
+            if observed.thread_id.as_deref() != Some(thread_id) {
+                continue;
+            }
+            self.scanned_completions.insert(index);
+            launches.extend(
+                observed
+                    .spawned_helpers
+                    .into_iter()
+                    .filter_map(|helper| Some((helper.thread_id, helper.call_id?))),
+            );
+        }
+        launches
+    }
+
     /// A refused steer may need a fresh turn while the compare still
     /// buffers the terminal frame. Do not consume or reorder any frame.
     pub(crate) fn ended(&self, thread: &str, turn: &str) -> bool {
@@ -365,6 +402,11 @@ impl CodexResumedDeliveryHold {
         let held_frames = std::mem::take(&mut self.held_frames);
         self.held_bytes = 0;
         delivery.restore_written_items(written_items);
+        delivery.compaction_occurrences.resume(
+            self.scanned_completions
+                .drain()
+                .filter_map(|index| held_frames.get(index)),
+        );
         Ok(held_frames.into_iter().collect())
     }
 
@@ -374,6 +416,7 @@ impl CodexResumedDeliveryHold {
             "Codex resume could not release its pending deliveries");
         self.failure = Some(failure);
         self.held_frames.clear();
+        self.scanned_completions.clear();
         self.held_bytes = 0;
     }
 }

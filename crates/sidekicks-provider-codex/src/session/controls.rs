@@ -708,7 +708,18 @@ pub(crate) fn observe_codex_reasoning_effort(
     let Some(updated) = read_codex_object::<SettingsUpdatedFrame>(params.get()) else {
         return;
     };
-    if updated.thread_id.as_deref() != Some(record.thread_id.as_str()) {
+    let Some(thread) = updated.thread_id else {
+        return;
+    };
+    if thread != record.thread_id {
+        if let Some(current) = record.delivery.helper_settings.get_mut(&thread)
+            && let Some(settings) = updated.thread_settings
+        {
+            current.refresh(crate::delivery::children::CodexHelperSettings::configured(
+                Some(settings.model),
+                Some(settings.effort),
+            ));
+        }
         return;
     }
     let Some(settings) = updated
@@ -805,10 +816,7 @@ mod tests {
                 .as_str()
                 .expect("the session folder");
             assert_eq!(config["projects"][cwd]["trust_level"], "trusted");
-            script.answer(
-                &resumed,
-                &json!({"thread": {"id": "thread-left", "sessionId": "codex-session"}}),
-            );
+            script.answer(&resumed, &fork_reply("thread-left", &resumed));
             let selected = script.next_sent().await;
             assert_eq!(selected["method"], "thread/settings/update");
             script.answer(&selected, &json!({}));

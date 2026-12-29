@@ -5,7 +5,6 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 use serde_json::Value;
-use serde_json::value::RawValue;
 use sidekicks_contracts::provider::driver::usage_limit::ProviderSpentRetriesSignal;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::turn::{
@@ -35,30 +34,9 @@ struct ClaudeStreamEventFrame {
 struct ClaudeStreamEvent {
     #[serde(rename = "type", default, deserialize_with = "read_lenient")]
     event_type: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    message: Option<ClaudeStreamMessage>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    usage: Option<ClaudeStreamUsage>,
 }
 
-#[derive(Deserialize)]
-struct ClaudeStreamMessage {
-    #[serde(default, deserialize_with = "read_lenient")]
-    id: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ClaudeStreamUsage {
-    #[serde(default)]
-    output_tokens: Option<Box<RawValue>>,
-}
-
-lenient_object!(
-    ClaudeStreamEventFrame,
-    ClaudeStreamEvent,
-    ClaudeStreamMessage,
-    ClaudeStreamUsage
-);
+lenient_object!(ClaudeStreamEventFrame, ClaudeStreamEvent);
 
 /// What the lead's running turn reports about its requests and tasks.
 #[derive(Clone, Default)]
@@ -69,7 +47,6 @@ pub(crate) struct ClaudeTurnReadings {
     pub(super) final_retry: Option<ProviderSpentRetriesSignal>,
     /// Only an unanswered lead request may supply a terminal plan refusal.
     pub(super) allowance: ClaudeRequestAllowance,
-    open_message: Option<String>,
     output_tokens: HashMap<String, u64>,
     tasks: TaskListFold,
     task_calls: HashMap<ReorderItemId, (ClaudeTaskTool, Option<Value>)>,
@@ -181,45 +158,29 @@ impl ClaudeTurnReadings {
     pub(crate) fn open(&mut self, run_id: RunId, turn_id: Option<ProviderTurnId>) {
         self.turn = turn_id.map(|turn_id| (run_id, turn_id));
         self.clear_request();
-        self.open_message = None;
         self.output_tokens.clear();
         self.task_calls.clear();
     }
 
-    /// The tokens the turn received so far, where the streamed event `text` changes them.
-    pub(crate) fn observe_stream_event(&mut self, text: &str) -> Option<TurnUsageUpdate> {
-        let event = <ClaudeStreamEventFrame as Lenient>::read(
-            &mut serde_json::Deserializer::from_str(text),
-        )
-        .ok()
-        .flatten()?
-        .event?;
-        match event.event_type.as_deref() {
-            Some("message_start") => {
-                self.clear_request();
-                self.open_message = event.message.and_then(|message| message.id);
-                None
-            }
-            Some("message_delta") => {
-                let count = event
-                    .usage
-                    .and_then(|usage| usage.output_tokens)
-                    .and_then(|count| serde_json::from_str::<u64>(count.get()).ok())?;
-                let message_id = self.open_message.clone()?;
-                // Each delta carries its message's count so far, so the last one counts.
-                if self.output_tokens.insert(message_id, count) == Some(count) {
-                    return None;
-                }
-                let (run_id, turn_id) = self.turn.clone()?;
-                let received = self.output_tokens.values().sum::<u64>();
-                Some(TurnUsageUpdate {
-                    run_id,
-                    turn_id,
-                    tokens_received: SafeInt::new(received)?,
-                })
-            }
-            Some(_) | None => None,
+    /// Each message delta carries its cumulative count, so only the last reading counts.
+    pub(super) fn observe_output_tokens(
+        &mut self,
+        message_id: String,
+        count: u64,
+    ) -> Option<TurnUsageUpdate> {
+        if self.output_tokens.insert(message_id, count) == Some(count) {
+            return None;
         }
+        let (run_id, turn_id) = self.turn.clone()?;
+        let received = self
+            .output_tokens
+            .values()
+            .try_fold(0_u64, |sum, &tokens| sum.checked_add(tokens))?;
+        Some(TurnUsageUpdate {
+            run_id,
+            turn_id,
+            tokens_received: SafeInt::new(received)?,
+        })
     }
 
     /// Remember only accepted native openings. A change takes effect on success.

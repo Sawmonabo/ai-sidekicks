@@ -165,6 +165,7 @@ async fn a_goal_set_whose_turn_never_starts_is_not_applied_and_puts_the_goal_bac
     let goals = goals_for(&session, path).await;
     let session_id = session.task.record.session_id;
     let set = goals.run(SessionGoalParams {
+        selected: None,
         target: SessionGoalTarget::lead(session_id),
         action: SessionGoalAction::Set {
             text: "ship the checkout fix".to_owned(),
@@ -269,6 +270,7 @@ async fn a_replace_whose_set_is_refused_puts_the_old_goal_back_and_draws_no_row(
     let mut session = TestCodexSession::start().await;
     let goals = goals_for(&session, SetPath::Open).await;
     let set = goals.run(SessionGoalParams {
+        selected: None,
         target: SessionGoalTarget::lead(session.task.record.session_id),
         action: SessionGoalAction::Set {
             text: "ship the checkout fix".to_owned(),

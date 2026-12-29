@@ -17,10 +17,11 @@ use sidekicks_contracts::provider::account::record::{
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId};
+use sidekicks_contracts::run::events::AgentRunEffortReportedPayload;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::UserMessageSentPayload;
 use sidekicks_contracts::run::queued::{
-    AgentRunQueuedNewState, AgentRunQueuedPayload, RunQueuedSessionAgentPayload,
+    AgentRunQueuedNewState, AgentRunQueuedPayload, ChildRunProvenance, RunQueuedSessionAgentPayload,
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -49,6 +50,7 @@ use crate::auto_title::{first_words_of, message_first_words};
 use crate::changes::session_name_of;
 use crate::permission_level::SessionPermission;
 use crate::run::projection::{RunStateSwap, insert_queued_run_statement, swap_run_state_statement};
+use crate::run::read::safe_run_version;
 use crate::run::state_change::RunStateChange;
 
 type Append = (SessionEventDraft, SessionEventLinkage);
@@ -229,7 +231,7 @@ impl SessionCreation {
             return Err(SessionImportError::SourceChanged);
         }
         let mut turns = imported.turns;
-        turns.retain(|turn| !turn.rows.is_empty());
+        turns.retain(|turn| turn.parent_run_id.is_some() || !turn.rows.is_empty());
         if turns.is_empty() {
             return Err(SessionImportError::Empty);
         }
@@ -325,7 +327,8 @@ impl ImportedLead<'_> {
     ) -> Result<(), SessionEventDraftError> {
         let session_id = self.session_id;
         let run_id = turn.run_id;
-        if !turn.rows.is_empty()
+        if turn.parent_run_id.is_none()
+            && !turn.rows.is_empty()
             && turn.rows.iter().all(|row| match row {
                 ImportedRow::Spoken(..) => true,
                 // A terminal can finish an existing run's foreground
@@ -347,9 +350,12 @@ impl ImportedLead<'_> {
             new_state: AgentRunQueuedNewState::Value,
             agent_id: self.agent_id,
             resolved_agent: None,
+            // An imported child has inspectable history, but no addressable live binding.
             provider_child: None,
-            parent_run_id: None,
-            reached_by: None,
+            parent_run_id: turn.parent_run_id,
+            reached_by: turn
+                .parent_run_id
+                .map(|_| ChildRunProvenance::ProviderSubagent),
             effective_run_config: None,
             admitted_model_family: None,
             admitted_provider_account_id: self.account.clone(),
@@ -390,9 +396,10 @@ impl ImportedLead<'_> {
             1,
             RunStateReport::new(run_id, RunStateEntry::Starting),
         )?);
+        let running_version = 2;
         appends.push(change(
             RunState::Starting,
-            2,
+            running_version,
             RunStateReport::new(
                 run_id,
                 RunStateEntry::Running {
@@ -400,6 +407,17 @@ impl ImportedLead<'_> {
                 },
             ),
         )?);
+        if let Some(settings) = turn.launch_settings {
+            let report = SessionEvent::AgentRunEffortReported(AgentRunEffortReportedPayload {
+                session_id,
+                run_id,
+                run_version: safe_run_version(running_version),
+                model_id: settings.model_id,
+                effort: settings.effort,
+                setting_sources: settings.setting_sources,
+            });
+            appends.push((SessionEventDraft::of_session(session_id, &report)?, link()));
+        }
         self.append_rows(run_id, turn.rows, appends)?;
         appends.push(change(RunState::Running, 3, turn.end)?);
         Ok(())

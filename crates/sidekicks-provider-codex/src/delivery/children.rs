@@ -14,14 +14,17 @@ use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::MessageContent;
+use sidekicks_contracts::run::queued::{RunSettingSource, RunSettingSources};
 use sidekicks_contracts::run::subagent::{SubagentId, SubagentLifecyclePayload};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::run_control::HelperStopReason;
+use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::run::delivery::DeliveryOperation;
 use sidekicks_provider::run::delivery::LateAppendableRow;
 use sidekicks_provider::run::delivery::{
     ChildRunSubagent, DeliveryBinding, DirectHelperInput, InboundDelivery, InboundOutcome,
+    RunSettings,
 };
 use sidekicks_provider::run::state_entry::RunStateEntry;
 
@@ -41,9 +44,95 @@ use crate::session::state::CodexSessionRecord;
 use crate::thread::view::{CodexThreadReading, request_thread_reading};
 use crate::turn_evidence::{CodexTurnStatus, compose_codex_child_terminal};
 
+pub(crate) mod activity;
 pub(crate) mod background;
 mod direct;
 pub(crate) mod later_runs;
+
+/// A snapshot for the next run, never evidence of a model request by itself.
+#[derive(Clone, Default)]
+pub(crate) struct CodexHelperSettings {
+    /// Model to attribute the thread's usage to when no request supplies one.
+    pub(crate) model: Option<String>,
+    effort: Option<ProviderToken>,
+    sources: RunSettingSources,
+    /// A safety reroute applies to one native turn only.
+    pub(crate) rerouted: Option<(String, String)>,
+}
+
+impl CodexHelperSettings {
+    /// A thread's own settings, where available. Native null gives no specific level.
+    pub(crate) fn configured(model: Option<String>, effort: Option<RequestedEffort>) -> Self {
+        let effort = match effort {
+            Some(RequestedEffort::Level(level)) => Some(level),
+            Some(RequestedEffort::ModelDefault) | None => None,
+        };
+        Self {
+            sources: RunSettingSources {
+                model: model.as_ref().map(|_| RunSettingSource::Configured),
+                effort: effort.as_ref().map(|_| RunSettingSource::Configured),
+            },
+            model,
+            effort,
+            rerouted: None,
+        }
+    }
+
+    /// Refresh current settings without losing the active turn's temporary route.
+    pub(crate) fn refresh(&mut self, mut settings: Self) {
+        settings.rerouted = self.rerouted.take();
+        *self = settings;
+    }
+
+    /// Capture both values from the same native thread.
+    pub(crate) fn read(thread: &CodexThreadReading) -> Self {
+        Self::configured(thread.model.clone(), thread.reasoning_effort.clone())
+    }
+
+    /// A spawn and a subsequent thread read need not agree. Keep the launch on
+    /// its own run, and use the latest thread snapshot for later turns.
+    pub(crate) fn launched(
+        &self,
+        model: Option<String>,
+        effort: Option<String>,
+        version: CodexMultiAgentVersion,
+    ) -> Self {
+        let mut launch = self.clone();
+        let source = match version {
+            CodexMultiAgentVersion::V1 => RunSettingSource::Requested,
+            CodexMultiAgentVersion::V2 => RunSettingSource::ResolvedAtLaunch,
+        };
+        if let Some(model) = model {
+            if self.model.as_ref() != Some(&model) {
+                launch.effort = None;
+                launch.sources.effort = None;
+            }
+            launch.model = Some(model);
+            launch.sources.model = Some(source);
+        }
+        if let Some(effort) = effort.and_then(|value| ProviderToken::new(value).ok()) {
+            launch.effort = Some(effort);
+            launch.sources.effort = Some(source);
+        }
+        launch
+    }
+
+    /// A model used only for pricing cannot establish a run's launch settings.
+    pub(crate) fn into_run_settings(mut self) -> RunSettings {
+        let model_id = self
+            .model
+            .filter(|_| self.sources.model.is_some())
+            .and_then(|model| ProviderToken::new(model).ok());
+        if model_id.is_none() {
+            self.sources.model = None;
+        }
+        RunSettings {
+            model_id,
+            effort: self.effort,
+            setting_sources: self.sources,
+        }
+    }
+}
 
 /// What a helper's child run carries from Codex: its names and path, the ask it was spawned with,
 /// and the model and effort it runs on, each `None` where Codex gives none or one the contract
@@ -58,10 +147,8 @@ pub(crate) struct CodexHelperStart {
     /// The ask it was spawned with, `prompt` on a v1 spawn item, whole; on a v2 one, which carries
     /// no ask, the task name its path ends in, in words.
     pub(crate) ask: Option<MessageContent>,
-    /// The model it runs on, the spawn item's `model`, else its conversation's.
-    pub(crate) model_id: Option<ProviderToken>,
-    /// The effort it runs at, the spawn item's `reasoningEffort`, as Codex words it.
-    pub(crate) effort: Option<ProviderToken>,
+    /// Model and effort observed for this run.
+    pub(crate) settings: CodexHelperSettings,
     /// The multi-agent version that spawned it.
     pub(crate) multi_agent_version: CodexMultiAgentVersion,
 }
@@ -90,19 +177,16 @@ impl CodexHelperStart {
         role: Option<String>,
         provider_path: Option<String>,
         ask: Option<String>,
-        model: Option<String>,
-        reasoning_effort: Option<String>,
+        settings: CodexHelperSettings,
         multi_agent_version: CodexMultiAgentVersion,
     ) -> Self {
         let handle = |text: Option<String>| text.and_then(|text| FreeFormText::new(text).ok());
-        let token = |text: Option<String>| text.and_then(|text| ProviderToken::new(text).ok());
         Self {
             name: handle(name),
             role: handle(role),
             provider_path: handle(provider_path),
             ask: ask.and_then(|ask| MessageContent::new(ask).ok()),
-            model_id: token(model),
-            effort: token(reasoning_effort),
+            settings,
             multi_agent_version,
         }
     }
@@ -127,8 +211,15 @@ pub(crate) async fn read_codex_helper_thread(
         Err(error) => Err(error),
     };
     let error = match read {
-        Ok(Some(reading)) => return Some(reading),
-        Ok(None) => None,
+        Ok(Some(reading))
+            if reading
+                .id
+                .as_deref()
+                .is_none_or(|id| id == helper_thread_id) =>
+        {
+            return Some(reading);
+        }
+        Ok(_) => None,
         Err(error) => Some(error),
     };
     tracing::warn!(
@@ -244,11 +335,14 @@ impl CodexFrameDelivery {
         } else if let Some(parent) = parent_child {
             let parent_run_id = parent.bound.as_ref().map(|bound| bound.child_run_id);
             (parent.agent_id, parent.binding_id.clone(), parent_run_id)
-        } else {
+        } else if parent_thread_id == record.thread_id {
             let Some(lead) = self.lead_row_run(record) else {
                 return;
             };
             (lead.agent_id, lead.binding_id, Some(lead.run_id))
+        } else {
+            // An unbound or resting helper cannot lend its descendant to the lead.
+            return;
         };
         let mut child = CodexChildRun {
             mcp_generation: record
@@ -327,17 +421,17 @@ impl CodexFrameDelivery {
             .and_then(serde_json::Value::as_str)
             .and_then(CodexTurnStatus::read)
             == Some(CodexTurnStatus::Interrupted);
+        if let Some(turn_id) = turn_id {
+            self.finish_prose_turn(record, child_thread_id, turn_id)
+                .await;
+        }
         if let ChildRunLookup::Bound {
             run,
             start_row_event_id,
         } = record.child_run_on(child_thread_id)
         {
-            if let Some(turn_id) = turn_id {
-                for piece in record.delivery.streamed_text.end_turn(turn_id) {
-                    self.admit_prose_piece(record, &piece.key, piece.text).await;
-                }
-            }
             self.flush_run_rows(record, run.run_id).await;
+            self.finish_reroute(record, child_thread_id).await;
             let flag = end_codex_review_turn(
                 &mut record.delivery,
                 child_thread_id,
@@ -542,6 +636,10 @@ impl CodexFrameDelivery {
             CodexMultiAgentVersion::V2 => helper_start.ask.clone(),
             CodexMultiAgentVersion::V1 => None,
         };
+        let defaults = record
+            .thread_settings
+            .helper_definition(child.role.as_deref());
+        let settings = helper_start.settings.into_run_settings();
         let start = InboundDelivery::ChildRun {
             direct,
             binding: DeliveryBinding {
@@ -559,10 +657,15 @@ impl CodexFrameDelivery {
                 role: helper_start.role,
                 provider_path: helper_start.provider_path,
                 ask: helper_start.ask,
-                model_id: helper_start.model_id,
-                effort: helper_start.effort,
+                model_id: settings.model_id,
+                effort: settings.effort,
+                setting_sources: settings.setting_sources,
                 start_call_id: start_call_id(child),
-            },
+            }
+            .with_saved_defaults(
+                defaults.and_then(|agent| agent.model.as_ref()),
+                defaults.and_then(|agent| agent.effort.as_ref()),
+            ),
         };
         child.admission = None;
         let mut turn_number = None;

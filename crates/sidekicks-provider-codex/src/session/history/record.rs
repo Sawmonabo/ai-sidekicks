@@ -1,5 +1,7 @@
 //! Codex's active turns in delivery order. Their items use the live row readers.
 
+pub(super) mod activity;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,8 +9,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::canonical_json::digest_canonical_json;
-use sidekicks_contracts::event::declared_variants::AgentOutputPayload;
-use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
@@ -20,10 +21,11 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::import::RecordedPrompt;
 use sidekicks_provider::driver::import::transfer::NativeStage;
 use sidekicks_provider::driver::record_reading::{
-    ProviderStep, ReadRecordParams, RecordComparison, RecordReading, StepEffect, recorded_row,
+    ProviderStep, ReadRecordParams, RecordAnchor, RecordComparison, RecordReading,
+    RecordedBlockIdentity, StepEffect, recorded_row, recorded_thinking,
 };
 use sidekicks_provider::record_readers::{read_count, read_non_empty_string, read_present_member};
-use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventDraftError};
+use sidekicks_store::events::session::appender::SessionEventDraft;
 
 use super::{
     CODEX_ITEM_IN_PROGRESS_STATUS, CODEX_TURNS_PAGE_LIMIT, CodexPage, ItemReading, ListedTurnId,
@@ -43,6 +45,8 @@ use crate::delivery::rows::{
     read_codex_tool_start_row, read_duration_ms, read_tool_failure_status, recorded_server,
 };
 use crate::run::helper_move::is_codex_helper_move_note;
+use crate::session::calls::call_codex_session;
+use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 use crate::thread::view::request_thread_reading;
 use crate::transport::connection::{
     CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, CodexPageCursors,
@@ -72,10 +76,18 @@ pub(super) struct RecordedItems {
     pub(super) items: Vec<Map<String, Value>>,
 }
 
+/// A historical boundary receives a new item id. Use its ordinal within the native
+/// turn instead. The carrying run scopes it to the original conversation.
+pub(crate) fn compaction_occurrence(turn_id: &str, ordinal: usize) -> Sha256Hex {
+    digest_canonical_json(&serde_json::json!([turn_id, ordinal]))
+        .expect("a turn name and bounded ordinal are canonical")
+}
+
 /// Compares a lead or helper one page at a time, keeping only the unmatched steps.
 /// Fails when a page or a transcript row cannot be read.
 pub(crate) async fn read_codex_record_after(
-    connection: &CodexAppServerConnection,
+    connection: &Arc<CodexAppServerConnection>,
+    inbound: Option<&CodexSessionInboundSender>,
     thread_id: &str,
     conversation: SessionId,
     params: ReadRecordParams,
@@ -95,14 +107,37 @@ pub(crate) async fn read_codex_record_after(
     }
     let params = &params;
     let comparison = RecordComparison::new(&params.anchors);
-    let start = (comparison, Vec::new(), Vec::new());
+    let activity = activity::Activity::new(connection, thread_id, Some(&params.observed));
+    let start = (comparison, Vec::new(), Vec::new(), activity);
     let reading = fold_turns(
         connection,
         thread_id,
         None,
         start,
         |state, turn| async move {
-            let (mut comparison, mut steps, mut results) = state;
+            let (mut comparison, mut steps, mut results, mut activity) = state;
+            activity.begin_turn(&turn.id);
+            let before_turn = comparison.through();
+            // A child may compact before its first shared message. Only an exact
+            // native item in this turn can name the owner of that leading activity.
+            let leading_owner = params.anchors.get(before_turn).and_then(|anchor| {
+                let expected = match &anchor.anchor {
+                    RecordAnchor::Tool { id, .. } => id,
+                    RecordAnchor::Step { id, kind, .. }
+                        if *kind != SessionEventType::UserMessageSent =>
+                    {
+                        id
+                    }
+                    RecordAnchor::Step { .. } | RecordAnchor::TurnOpening(_) => return None,
+                };
+                turn.items
+                    .iter()
+                    .any(|item| {
+                        read_non_empty_string(item, "id") == Some(expected.as_str())
+                            && (is_codex_tool_item(item) || read_codex_item_prose(item).is_some())
+                    })
+                    .then_some(anchor.run_id)
+            });
             // A helper may have no queued opener. Only its first unmatched item can
             // authorize removing this turn, and never after a shared item in it.
             let mut cut_before_turn = ProviderTurnId::new(turn.id).ok();
@@ -112,15 +147,7 @@ pub(crate) async fn read_codex_record_after(
                     .filter(|name| !name.is_empty())
                     .ok_or_else(incomplete)?;
                 let id = read_non_empty_string(&item, "id").ok_or_else(incomplete)?;
-                // These frames belong to their own lifecycle handlers. They
-                // produce no transcript step and cannot establish agreement.
-                if matches!(
-                    kind,
-                    CONTEXT_COMPACTION_ITEM_TYPE
-                        | ENTERED_REVIEW_MODE_ITEM_TYPE
-                        | HOOK_PROMPT_ITEM_TYPE
-                        | SUB_AGENT_ACTIVITY_ITEM_TYPE
-                ) {
+                if matches!(kind, ENTERED_REVIEW_MODE_ITEM_TYPE | HOOK_PROMPT_ITEM_TYPE) {
                     continue;
                 }
                 if kind == FUNCTION_CALL_OUTPUT_ITEM_TYPE {
@@ -172,6 +199,44 @@ pub(crate) async fn read_codex_record_after(
                 } else {
                     None
                 };
+                // Concurrent child and compaction rows cannot establish or break an agreement.
+                // Keep their native positions outside the comparison of executable steps.
+                let current = if comparison.through() > before_turn {
+                    Some(params.anchors[comparison.through() - 1].run_id)
+                } else if comparison.diverged() || comparison.through() == params.anchors.len() {
+                    Some(params.run_id)
+                } else {
+                    leading_owner
+                };
+                let mut owner = CodexRowRun {
+                    session_id: params.session_id,
+                    run_id: current.unwrap_or(key.run_id),
+                    agent_id: params.agent_id,
+                    binding_id: params.binding_id.clone(),
+                };
+                if current.is_some() {
+                    for event in activity.read(&item, &owner).await? {
+                        let step = ProviderStep {
+                            cut_before_turn: None,
+                            item: event.key,
+                            prompt: None,
+                            effect: StepEffect::ReadOnly,
+                            boundary: comparison.boundary(opened),
+                            rows: vec![event.row],
+                        };
+                        if comparison.diverged() {
+                            steps.push(step);
+                        } else {
+                            results.push(step);
+                        }
+                    }
+                }
+                if matches!(
+                    kind,
+                    CONTEXT_COMPACTION_ITEM_TYPE | SUB_AGENT_ACTIVITY_ITEM_TYPE
+                ) {
+                    continue;
+                }
                 if let Some(call) = shared {
                     cut_before_turn = None;
                     steps.clear();
@@ -180,12 +245,7 @@ pub(crate) async fn read_codex_record_after(
                         continue;
                     }
                 }
-                let owner = CodexRowRun {
-                    session_id: params.session_id,
-                    run_id: key.run_id,
-                    agent_id: params.agent_id,
-                    binding_id: params.binding_id.clone(),
-                };
+                owner.run_id = key.run_id;
                 let mut rows: Vec<_> = recorded_codex_item(&item, &owner, shells)?
                     .into_iter()
                     .map(|(row, at)| match at {
@@ -193,6 +253,10 @@ pub(crate) async fn read_codex_record_after(
                         None => row,
                     })
                     .collect();
+                if rows.is_empty() && kind == REASONING_ITEM_TYPE {
+                    // An item with no public summary contributes no transcript position.
+                    continue;
+                }
                 if shared.is_some() {
                     if rows.len() < 2 {
                         continue;
@@ -201,7 +265,7 @@ pub(crate) async fn read_codex_record_after(
                     // was missing, even if other parallel calls already agreed.
                     rows.remove(0);
                 } else if !tool
-                    && comparison.step(id, rows.first().map(SessionEventDraft::event_type))
+                    && comparison.step(id, rows.first(), RecordedBlockIdentity::IndexAndAttempt)
                 {
                     cut_before_turn = None;
                     steps.clear();
@@ -229,12 +293,47 @@ pub(crate) async fn read_codex_record_after(
                 });
             }
 
-            Ok((comparison, steps, results))
+            Ok((comparison, steps, results, activity))
         },
     )
     .await?;
-    let (comparison, steps, mut results) = reading;
+    let (comparison, steps, mut results, _) = reading;
     results.extend(steps);
+    // Freeze possible compaction echoes before comparing the next conversation.
+    // For a buffered spawn, keep the real admission and its link to the child's run.
+    if let Some(inbound) = inbound
+        && results.iter().any(|step| {
+            matches!(step.rows.as_slice(), [row] if matches!(row.event_type(),
+                SessionEventType::AgentSubagentStarted | SessionEventType::SessionContextCompacted))
+        })
+    {
+        let held = call_codex_session(inbound, |reply| CodexSessionCall::FinishHistoryScan {
+            connection: Arc::clone(connection),
+            thread_id: thread_id.to_owned(),
+            reply,
+        })
+        .await?;
+        if !held.is_empty() {
+            results.retain(|step| {
+                let [row] = step.rows.as_slice() else {
+                    return true;
+                };
+                if !matches!(
+                    row.event_type(),
+                    SessionEventType::AgentSubagentStarted
+                        | SessionEventType::AgentSubagentCompleted
+                ) {
+                    return true;
+                }
+                let Ok((payload, _)) = row.clone().into_read_content() else {
+                    return true;
+                };
+                !read_non_empty_string(&payload, "subagentId").is_some_and(|id| {
+                    held.contains(&(id.to_owned(), step.item.provider_id.clone()))
+                })
+            });
+        }
+    }
     Ok(comparison.finish(results))
 }
 
@@ -252,6 +351,9 @@ pub(crate) async fn helper_history(
         Vec::new(),
         |mut history, mut turn| async move {
             for item in &mut turn.items {
+                if item_type(item) == Some(CONTEXT_COMPACTION_ITEM_TYPE) {
+                    item.remove("id");
+                }
                 item.remove("startedAtMs");
                 item.remove("completedAtMs");
             }
@@ -459,19 +561,28 @@ pub(super) fn recorded_codex_item(
 ) -> Result<Vec<(SessionEventDraft, Option<WireInstant>)>, DriverError> {
     let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
     let mut rows = Vec::new();
-    let dated = |row, key: &str| -> Result<_, DriverError> {
-        let draft = draft(row).map_err(internal)?;
-        Ok((draft, recorded_time(item, key)))
+    let mut record = |row: CodexItemRow, key: &str| -> Result<(), DriverError> {
+        let at = recorded_time(item, key);
+        let body = row.event.body;
+        match row.event.row {
+            CodexRow::Late(row) => rows.push((recorded_row(row, body).map_err(internal)?, at)),
+            CodexRow::Thinking(payload) => {
+                let drafts = recorded_thinking(payload, body.as_deref().unwrap_or_default())
+                    .map_err(internal)?;
+                rows.extend(drafts.into_iter().map(|draft| (draft, at.clone())));
+            }
+        }
+        Ok(())
     };
     if let Some(prose) = read_codex_item_prose(item) {
         if let Some(piece) =
             compose_codex_prose_piece(run, id, prose.row_type, prose.text, ITEM_COMPLETED_METHOD)
         {
-            rows.push(dated(piece, "startedAtMs")?);
+            record(piece, "startedAtMs")?;
         }
     } else if let Some(start) = read_codex_tool_start_row(item, run, shells, ITEM_STARTED_METHOD) {
         let opening = start.event.opening_action();
-        rows.push(dated(start, "startedAtMs")?);
+        record(start, "startedAtMs")?;
         if recorded_tool_completed(item)
             && let Some(end) = read_codex_item_completed_row(
                 item,
@@ -482,7 +593,7 @@ pub(super) fn recorded_codex_item(
                 shells,
             )
         {
-            rows.push(dated(end, "completedAtMs")?);
+            record(end, "completedAtMs")?;
         }
     }
     Ok(rows)
@@ -519,19 +630,6 @@ fn recorded_tool_completed(item: &Map<String, Value>) -> bool {
         Some(MCP_TOOL_CALL_ITEM_TYPE) => present("result") || present("error"),
         Some(DYNAMIC_TOOL_CALL_ITEM_TYPE) => present("success"),
         _ => false,
-    }
-}
-
-fn draft(row: CodexItemRow) -> Result<SessionEventDraft, SessionEventDraftError> {
-    let body = row.event.body;
-    match row.event.row {
-        CodexRow::Late(row) => recorded_row(row, body),
-        CodexRow::Thinking(payload) => {
-            let session_id = payload.session_id;
-            let event = SessionEvent::AgentThinkingUpdated(AgentOutputPayload::Run(payload));
-            Ok(SessionEventDraft::of_session(session_id, &event)?
-                .with_content_body(body.unwrap_or_default()))
-        }
     }
 }
 

@@ -500,6 +500,7 @@ async fn reopen_bound_codex_helper(
     {
         Ok(CodexReopenedHelper {
             newest_turn: Some(newest),
+            settings,
             ..
         }) => {
             let Some(child) = record
@@ -520,7 +521,13 @@ async fn reopen_bound_codex_helper(
                 .admission
                 .as_ref()
                 .is_some_and(|admission| admission.run_id == helper.run_id);
-            adoption.reconcile(&helper.thread_id, &newest);
+            task.record
+                .delivery
+                .helper_settings
+                .entry(helper.thread_id.clone())
+                .or_default()
+                .refresh(settings);
+            service.reconcile_turn(&helper.thread_id, &newest);
             drop(adoption);
             if admitted && let Some(status) = read_codex_listed_turn(&newest.turn).status {
                 // The original turn start need not be replayed on a new connection.

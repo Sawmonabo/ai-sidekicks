@@ -305,6 +305,7 @@ impl Prefix {
                 | SessionEvent::CloudTaskCheckpointed(_)
                 | SessionEvent::CloudTaskUpdated(_)
                 | SessionEvent::UsageTokenCountRecorded(_)
+                | SessionEvent::UsageRunAttributed(_)
                 | SessionEvent::UsageCostUpdated(_)
                 | SessionEvent::UsageRateLimitUpdated(_)
         ) {

@@ -2,17 +2,84 @@
 //! release. An exact run binding takes precedence over the session's current turn.
 //! The session recorder commits each batch with its sightings and region together.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::run::queued::{RunSettingSource, RunSettingSources};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::BoundedText;
+use sidekicks_provider::bounded_queue::remember;
 use sidekicks_provider::port::usage_sink::{MeteredUsage, MeteredUsageOwner, UsageSink};
+use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, RunMarker};
 
 use crate::lifecycle::intake::CodexSessionIntake;
 use crate::lifecycle::intake::routed_frames::attribute_codex_usage;
+use crate::notification_routing::CodexUsageOwner;
+use crate::pricing::compose_billing_turn;
 use crate::telemetry::exported_response::{CodexExportedResponse, CodexOffStreamPlacement};
-use crate::telemetry::placement::refuse_response;
+use crate::telemetry::placement::{KEPT_RESPONSES, refuse_response};
+
+// The export and stream share a thread and six token counts, but no request
+// id. Never use the thread's newest run for an unnamed response. Repeated
+// keys cannot distinguish invocations, so discard both sides on ambiguity.
+#[derive(Default)]
+pub(super) struct HelperRequests(VecDeque<Observation>);
+
+struct Observation {
+    key: String,
+    payer: ProviderAccountId,
+    evidence: Option<Evidence>,
+}
+
+enum Evidence {
+    Stream {
+        turn: String,
+        owner: MeteredUsageOwner,
+        binding: RuntimeBindingId,
+    },
+    Export {
+        turn: Option<String>,
+        report: Report,
+    },
+}
+
+struct Report {
+    model: Option<ProviderToken>,
+    effort: Option<ProviderToken>,
+    rollout: bool,
+}
+
+impl HelperRequests {
+    fn pair(
+        &mut self,
+        reading: &MeteredUsage,
+        observe: impl FnOnce() -> Evidence,
+    ) -> Option<Evidence> {
+        let key = reading.delta.sighting.as_ref()?.match_key.as_str();
+        let payer = reading.provider_account_id.as_ref()?;
+        if let Some(prior) = self
+            .0
+            .iter_mut()
+            .find(|entry| entry.key == key && &entry.payer == payer)
+        {
+            return prior.evidence.take();
+        }
+        remember(
+            &mut self.0,
+            Observation {
+                key: key.to_owned(),
+                payer: payer.clone(),
+                evidence: Some(observe()),
+            },
+            KEPT_RESPONSES,
+        );
+        None
+    }
+}
 
 impl CodexSessionIntake {
     /// Price one handover, retaining the payer on each individual response.
@@ -49,20 +116,159 @@ impl CodexSessionIntake {
                 }
                 _ => true,
             };
+            let needs_helper = self.record.as_ref().is_some_and(|record| {
+                if exported.placed.is_none() {
+                    self.routing
+                        .needs_helper_match(record, exported.owner_thread())
+                } else {
+                    self.routing.is_helper_thread(exported.owner_thread())
+                }
+            });
             let metered = if retained || !priced {
                 exported.retained(self.session_id)
             } else {
-                self.meter_exported_response(&exported)
+                self.meter_exported_response(&exported, needs_helper)
             };
-            if let Some(metered) = metered {
+            if let Some(mut metered) = metered {
                 exported.response.log_read_for_price();
+                self.observe_helper_response(&exported, &mut metered, needs_helper)
+                    .await;
                 usage.push(metered);
             }
         }
         self.record_usage(usage).await;
     }
 
-    fn meter_exported_response(&self, exported: &CodexExportedResponse) -> Option<MeteredUsage> {
+    /// Remember only named, metered intervals on a verified helper run.
+    pub(super) async fn observe_helper_stream(&mut self, reading: &MeteredUsage) {
+        let (MeteredUsageOwner::HelperRun { subagent_id, .. }, Some(turn), Some(binding)) = (
+            &reading.owner,
+            &reading.delta.attributed_turn_id,
+            &reading.binding_id,
+        ) else {
+            return;
+        };
+        if reading.delta.request.web_search_requests.is_some()
+            || reading.delta.thread_id != subagent_id.as_str()
+        {
+            return;
+        }
+        let observed = || Evidence::Stream {
+            turn: turn.clone(),
+            owner: reading.owner.clone(),
+            binding: binding.clone(),
+        };
+        if let Some(Evidence::Export {
+            turn: expected,
+            report,
+        }) = self.helper_requests.pair(reading, observed)
+            && expected.as_ref().is_none_or(|id| id == turn)
+        {
+            self.report_helper_request(reading, report).await;
+        }
+    }
+
+    async fn observe_helper_response(
+        &mut self,
+        exported: &CodexExportedResponse,
+        metered: &mut MeteredUsage,
+        needs_helper: bool,
+    ) {
+        let response = &exported.response;
+        let report = || Report {
+            model: response
+                .request_model
+                .then(|| ProviderToken::new(response.model_id.as_str().to_owned()).ok())
+                .flatten(),
+            effort: response.effort.clone(),
+            rollout: exported.rollout.is_some(),
+        };
+        if response.turn_id.is_some()
+            && matches!(metered.owner, MeteredUsageOwner::HelperRun { .. })
+        {
+            self.report_helper_request(metered, report()).await;
+        } else if needs_helper && exported.rollout.is_none() && exported.placed.is_none() {
+            // An export seen first is session spend until its stream sighting
+            // counts that same charge toward the named run.
+            metered.owner = MeteredUsageOwner::Session;
+            metered.binding_id = None;
+            metered.delta.attributed_turn_id = None;
+            if let Some(Evidence::Stream {
+                turn,
+                owner,
+                binding,
+            }) = self.helper_requests.pair(metered, || Evidence::Export {
+                turn: response.turn_id.clone(),
+                report: report(),
+            }) && response.turn_id.as_ref().is_none_or(|id| id == &turn)
+            {
+                metered.owner = owner;
+                metered.binding_id = Some(binding);
+                metered.delta.billing_turn =
+                    compose_billing_turn(&response.conversation_id, Some(&turn));
+                metered.delta.attributed_turn_id = Some(turn);
+                self.report_helper_request(metered, report()).await;
+            }
+        }
+    }
+
+    async fn report_helper_request(&self, metered: &MeteredUsage, report: Report) {
+        let (
+            Some(record),
+            Some(binding_id),
+            MeteredUsageOwner::HelperRun {
+                run_id,
+                subagent_id,
+            },
+        ) = (&self.record, &metered.binding_id, &metered.owner)
+        else {
+            return;
+        };
+        if metered.delta.thread_id != subagent_id.as_str()
+            || metered.provider_account_id.as_ref() != Some(&record.provider_account_id)
+            || (report.model.is_none() && report.effort.is_none())
+        {
+            return;
+        }
+        let effort_source = if report.rollout {
+            RunSettingSource::Configured
+        } else {
+            RunSettingSource::Execution
+        };
+        let delivery = InboundDelivery::RunMarker {
+            binding: DeliveryBinding {
+                binding_id: binding_id.clone(),
+                operation: None,
+            },
+            marker: RunMarker::EffortReported {
+                run_id: *run_id,
+                setting_sources: RunSettingSources {
+                    model: report.model.as_ref().map(|_| RunSettingSource::Execution),
+                    effort: report.effort.as_ref().map(|_| effort_source),
+                },
+                model_id: report.model,
+                effort: report.effort,
+            },
+        };
+        self.parts
+            .delivery
+            .send(
+                record,
+                delivery,
+                if report.rollout {
+                    "token_usage_record"
+                } else {
+                    "response.completed"
+                },
+            )
+            .await;
+    }
+
+    fn meter_exported_response(
+        &self,
+        exported: &CodexExportedResponse,
+        needs_helper: bool,
+    ) -> Option<MeteredUsage> {
         let response = &exported.response;
         let record = self.record.as_ref()?;
         let account = response.provider_account_id.clone()?;
@@ -88,7 +294,15 @@ impl CodexSessionIntake {
         let mut usage = attribute_codex_usage(
             &Self::routed_frames_intake(&self.parts),
             record,
-            exported.owner_thread(),
+            CodexUsageOwner::read(
+                record,
+                exported.owner_thread(),
+                response
+                    .turn_id
+                    .as_deref()
+                    .filter(|_| exported.owner_thread() == response.conversation_id),
+                needs_helper,
+            ),
             delta,
             filing_run,
             account,

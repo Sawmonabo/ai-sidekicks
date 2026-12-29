@@ -4,7 +4,6 @@ import {
   CAPTURES_LEFT_BEHIND_LABEL,
   CHILDREN_INTERRUPTED_LABEL,
   CHILDREN_STOPPED_LABEL,
-  COMPACTION_LABEL,
   CONVERTED_TO_PROJECT_LABEL,
   CONVERSATION_RELOADED_LABEL,
   CREATED_OFF_LABEL,
@@ -59,10 +58,7 @@ import {
   AGENT_PROVIDER_BINDING_CHANGED_EVENT,
 } from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
-import type {
-  AgentTurnReroutedPayload,
-  SessionContextCompactedPayload,
-} from "@ai-sidekicks/contracts/event/usage";
+import type { AgentTurnReroutedPayload } from "@ai-sidekicks/contracts/event/usage";
 import type {
   AgentRunRecoveryStepsAddedPayload,
   ProcessExit,
@@ -117,6 +113,7 @@ import { reviewerWords } from "../rows/tool-heading.js";
 import { SEND_FAILED_ROW_TYPE, type SystemMessageContent } from "./content.js";
 import { bindingChanged, bindingChangeFailed, type BindingMessageContext } from "./binding.js";
 import { gitSystemMessage } from "./git.js";
+import { providerCompaction, providerPrompt } from "./provider.js";
 import { readRestoreResult } from "../restore-result-reading.js";
 import { settingsIgnoredWords, homeRelativePath, type SettingsFilePlaces } from "./settings.js";
 
@@ -148,6 +145,7 @@ export type SystemMessageKind =
   | "forked-from"
   | "provider-switch"
   | "provider-switch-failed"
+  | "provider-prompt"
   | "compaction"
   | "restore"
   | "step-limit"
@@ -250,12 +248,14 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     tone: "caution",
     read: bindingChangeFailed,
   },
+  "provider-prompt": {
+    wireType: "session.providerStatus.reported",
+    tone: "quiet",
+    read: providerPrompt,
+  },
   compaction: {
     wireType: "session.context.compacted",
-    read: (row) => ({
-      label: COMPACTION_LABEL,
-      summary: (row.payload as unknown as SessionContextCompactedPayload).summary,
-    }),
+    read: providerCompaction,
   },
   restore: {
     wireType: "session.restore.completed",

@@ -56,7 +56,9 @@ export interface MessageDelivery {
   readonly undoEdit?: (() => void) | undefined;
   readonly ready?: () => Promise<DaemonReply<FirstSendDestination | undefined>>;
   /** A first slash line can only run once its new session is ready. */
-  readonly command?: (() => Promise<CommandOutcome>) | undefined;
+  readonly command?:
+    | ((firstSend: FirstSendDestination | undefined) => Promise<CommandOutcome>)
+    | undefined;
   readonly providerName: (provider: string) => string | undefined;
 }
 
@@ -86,7 +88,7 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
   const groups = message.copies.flatMap((pick) => (pick.siblings ? [pick.siblings] : []));
   const send = async (
     files: readonly (SessionAttachmentSummary | PendingCopy)[],
-    firstCommand?: () => Promise<CommandOutcome>,
+    firstCommand?: MessageDelivery["command"],
   ): Promise<void> => {
     let restored = taken;
     let sending: AgentQueueItemCreateRequest | undefined;
@@ -96,7 +98,7 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
           message.ready === undefined ? undefined : unwrapDaemonReply(await message.ready());
         const pending = files.filter((file): file is PendingCopy => "source" in file);
         if (firstCommand !== undefined) {
-          const command = await firstCommand();
+          const command = await firstCommand(firstSend);
           if (command.status === "compose") {
             content = command.content;
           } else if (command.status !== "send-as-typed") {

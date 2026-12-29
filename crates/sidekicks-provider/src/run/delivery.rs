@@ -1,6 +1,6 @@
 //! What a provider driver hands the run engine's inbound dispatch, on a binding in its delivery
 //! order or about a session or the machine on none, and what the dispatch did with it: the
-//! deliveries, the provider operation each belongs to, the marker a provider reports on a live run,
+//! deliveries, the provider operation each belongs to, the marker a provider reports on a run,
 //! and the rows a delivery carries, those that take the source-epoch stamp when late, those on a
 //! run that take none, and those about the session as a whole or the machine, each with the
 //! conversion that makes its event. A run's row that lands after its run, on that run's own
@@ -37,6 +37,7 @@ use sidekicks_contracts::run::provider_choice::{
     AgentRunUsageCreditsChoiceRequestedPayload, AgentRunUsageCreditsChoiceResolvedPayload,
 };
 use sidekicks_contracts::run::queue::{MessageContent, QueueItemId};
+use sidekicks_contracts::run::queued::{RunSettingSource, RunSettingSources};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::{
     SubagentId, SubagentLifecyclePayload, SubagentProgressPayload,
@@ -96,6 +97,16 @@ pub struct DirectHelperInput {
     pub root: String,
 }
 
+/// Provider evidence for one run, independent of any address or live controls.
+pub struct RunSettings {
+    /// The model named for this run.
+    pub model_id: Option<ProviderToken>,
+    /// The reasoning effort named for this run.
+    pub effort: Option<ProviderToken>,
+    /// How each value was observed.
+    pub setting_sources: RunSettingSources,
+}
+
 /// The helper a child run is for, as its provider names it at its start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChildRunSubagent {
@@ -118,8 +129,35 @@ pub struct ChildRunSubagent {
     /// The reasoning effort its provider started it at, in the provider's own word, where the start
     /// names one.
     pub effort: Option<ProviderToken>,
+    /// Where the launch values came from.
+    pub setting_sources: RunSettingSources,
     /// The provider's call that started this run of the helper, where the provider names one.
     pub start_call_id: Option<ToolCallId>,
+}
+
+impl ChildRunSubagent {
+    /// A saved role can name defaults for either field. Preserve any more
+    /// specific request or native reading independently.
+    #[must_use]
+    pub fn with_saved_defaults(
+        mut self,
+        model: Option<&ProviderToken>,
+        effort: Option<&ProviderToken>,
+    ) -> Self {
+        if self.model_id.is_none()
+            && let Some(model) = model
+        {
+            self.model_id = Some(model.clone());
+            self.setting_sources.model = Some(RunSettingSource::SavedDefault);
+        }
+        if self.effort.is_none()
+            && let Some(effort) = effort
+        {
+            self.effort = Some(effort.clone());
+            self.setting_sources.effort = Some(RunSettingSource::SavedDefault);
+        }
+        self
+    }
 }
 
 /// The runtime binding a delivery arrived on, and the provider operation it belongs to, where it
@@ -195,7 +233,7 @@ pub enum InboundDelivery<'key> {
         /// The run whose call started it.
         parent_run_id: RunId,
     },
-    /// A marker the provider reported on a live run.
+    /// A marker the provider reported on a run.
     RunMarker {
         /// Where it arrived.
         binding: DeliveryBinding<'key>,
@@ -348,8 +386,7 @@ pub struct RunSetupRefusal {
     pub is_posture_rejection: bool,
 }
 
-/// A marker a provider reports on a live run, which changes no state; the engine reads the run's
-/// session and version when it records it. A turn's start is no marker: the engine numbers it.
+/// A marker changes no state. The engine reads the run's session and version when it records it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunMarker {
     /// The provider process reported its start for the run (`agent.run.providerInitialized`).
@@ -361,10 +398,15 @@ pub enum RunMarker {
         /// The model it runs, where it named one.
         model: Option<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>,
     },
-    /// The provider reported the reasoning effort the run works at (`agent.run.effortReported`).
+    /// The provider reported the reasoning effort the run used (`agent.run.effortReported`).
+    /// The report can arrive after the run ends.
     EffortReported {
         /// The run.
         run_id: RunId,
+        /// The evidence for each reported field.
+        setting_sources: RunSettingSources,
+        /// The model identified on this request, when reported.
+        model_id: Option<ProviderToken>,
         /// The effort, in the provider's own word; `None` where its model works at no effort level.
         effort: Option<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>,
     },

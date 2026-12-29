@@ -6,12 +6,15 @@
 import type { AgentBindingOverrides, AgentDefinitionId, AgentId } from "./agent/definition.js";
 import type { AgentTreeMember, ChildHandle } from "./agent/tree.js";
 import type { SourceEpoch } from "./event/envelope.js";
+import type { CompactionTrigger, ContextRequest } from "./event/usage.js";
 import type { WireInstant } from "./internal/wire-scalars.js";
 import type { ProviderId } from "./provider/id.js";
 import type { ToolCallAction, ToolCallId } from "./provider/tool-call.js";
+import type { Sha256Hex } from "./release-manifest.js";
 import type { StopTrigger } from "./run/control.js";
 import type { RunFailureCause } from "./run/failure-cause.js";
 import type { RunId } from "./run/id.js";
+import type { RunSettingSources } from "./run/queued.js";
 import type { RunState } from "./run/state.js";
 import type {
   SessionBudgetReadRequest,
@@ -124,6 +127,14 @@ export type ChildRunLink =
        * The agent it runs under.
        */
       agentId: AgentId;
+      /**
+       * The provider for commands now. The head describes the displayed run.
+       */
+      commandProvider: ProviderId;
+      /**
+       * Opaque revision of the provider conversation and payer selected for commands.
+       */
+      bindingRevision: Sha256Hex;
       /**
        * Its state.
        */
@@ -270,12 +281,70 @@ export interface HelperLaunch {
   sourceEpoch?: SourceEpoch;
 }
 /**
+ * The latest reduction of this run's context. Its summary belongs only in the transcript.
+ */
+export interface ChildCompaction {
+  /**
+   * How many reductions this run has completed.
+   */
+  count: number;
+  /**
+   * What prompted the latest reduction, when reported.
+   */
+  trigger?: CompactionTrigger;
+  /**
+   * The provider's elapsed milliseconds.
+   */
+  durationMs?: number;
+  /**
+   * The observed size before the reduction.
+   */
+  preCompactionTokens?: number;
+  /**
+   * The observed size after the reduction.
+   */
+  postCompactionTokens?: number;
+}
+/**
+ * Point-in-time readings from the current run of this child alone.
+ */
+export interface ChildContext {
+  /**
+   * Whether a reduction is in progress on the live run.
+   */
+  isCompacting: boolean;
+  /**
+   * Whether the provider indicated that the window was exceeded.
+   */
+  exceeded: boolean;
+  /**
+   * The provider's latest context size.
+   */
+  usedTokens?: number;
+  /**
+   * Capacity, only where known for this child.
+   */
+  windowTokens?: number;
+  /**
+   * The last request's breakdown before billing.
+   */
+  lastRequest?: ContextRequest;
+  /**
+   * The latest completed reduction on this run.
+   */
+  latestCompaction?: ChildCompaction;
+}
+/**
  * What a child's row and head read: its name, a helper's nickname, the ask it was dispatched
  * with, then the model, the effort as one word, its tool calls, tokens and spend, when it started
  * and ended, what it is doing, its result and why it failed, and its ancestry from the lead down
  * to its parent. Whether it waits on an approval is its link's state.
  */
 export interface ChildRunHead {
+  /**
+   * The current run's own context, absent without a reading or compaction.
+   */
+  context?: ChildContext;
   /**
    * Why this run stopped, when its final report named a trigger.
    */
@@ -309,9 +378,13 @@ export interface ChildRunHead {
    */
   task: string | null;
   /**
-   * The model.
+   * Where the model and effort on this run came from.
    */
-  modelId: string;
+  settingSources?: RunSettingSources;
+  /**
+   * The run's own model, omitted where unknown.
+   */
+  modelId?: string;
   /**
    * The effort, as one word.
    */

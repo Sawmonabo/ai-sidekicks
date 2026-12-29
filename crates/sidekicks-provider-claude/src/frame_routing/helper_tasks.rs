@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use super::{ClaudeConfirmedEnd, ClaudeRoutedObservation, complete_helper};
 use crate::session::state::{
-    ClaudeHelperTask, ClaudeRegisteredHelper, ClaudeRoutableFrame, ClaudeSessionRoutingBand,
+    ClaudeHelperLaunch, ClaudeHelperTask, ClaudeHelperWait, ClaudeRegisteredHelper,
+    ClaudeRoutableFrame, ClaudeSessionRoutingBand,
 };
 use crate::session::transport::declarations::{
     ClaudeHelperCounts, ClaudeHelperTaskRuns, ClaudeInboundFrameObservation,
@@ -26,11 +27,11 @@ impl ClaudeRegisteredHelper {
         !self.resumed
             && self.launcher == frame.thread_id
             && observation.completed_helper_id.as_deref() == Some(helper)
-            && matches!(observation.answered_call_ids.as_slice(), [call] if self.original_parent.as_ref() == Some(call))
+            && matches!(observation.answered_call_ids.as_slice(), [call] if self.launch.parent() == Some(call.as_str()))
     }
 
     // Message frames use the first parent. Task events instead name the current call.
-    fn matches_event(&self, run: Option<&str>, call: Option<&str>) -> bool {
+    pub(super) fn matches_event(&self, run: Option<&str>, call: Option<&str>) -> bool {
         if let (Some(call), Some(current)) = (call, self.current_call.as_deref())
             && call != current
         {
@@ -42,7 +43,7 @@ impl ClaudeRegisteredHelper {
                 !self.run.is_numbered()
                     && call.is_some()
                     && call == self.current_call.as_deref()
-                    && call != self.original_parent.as_deref()
+                    && call != self.launch.parent()
             }
             None => call.is_none() || self.current_call.is_some(),
         }
@@ -117,7 +118,9 @@ pub(super) fn accept(
     // Older CLIs may identify the notification by task alone. Any supplied
     // call must still match, including after an unnumbered resume.
     if notification && !task.latest.is_numbered() && run_id.is_none() && call_id.is_none() {
-        return true;
+        // A typed root's original notification has exactly this shape. Its
+        // wake has a new call, so a replay cannot be distinguished without it.
+        return !(matches!(start.launch, ClaudeHelperLaunch::Command) && start.resumed);
     }
     if !start.matches_event(run_id.as_deref(), call_id.as_deref())
         || (run_id.is_none() && start.run != task.latest)
@@ -199,6 +202,7 @@ fn confirm_end(
     frame_kind: &'static str,
     routed: &mut ClaudeRoutedObservation,
 ) {
+    let fork_owned = band.owns_fork_helper(id);
     let Some(start) = band
         .helper_tasks
         .get_mut(id)
@@ -209,10 +213,22 @@ fn confirm_end(
     let Some(end) = start.confirmed_end(frame_kind) else {
         return;
     };
-    if start.awaiting_foreground_outcome {
+    if start.wait == ClaudeHelperWait::Replay {
+        return;
+    }
+    if start.wait == ClaudeHelperWait::Outcome {
         // The matching foreground answer already retired the reader route.
-        start.awaiting_foreground_outcome = false;
+        start.wait = ClaudeHelperWait::None;
     } else if start.background_removed && band.router.child_attribution_for(id).is_some() {
+        if fork_owned
+            && !start.final_text
+            && end.outcome == crate::event_normalizer::ClaudeHelperOutcome::Completed
+            && let Some(fork) = &mut band.command_fork
+        {
+            start.wait = ClaudeHelperWait::Replay;
+            fork.defer_removal(id, end);
+            return;
+        }
         let call = start.current_call.clone();
         complete_helper(band, id, call, routed);
     } else {

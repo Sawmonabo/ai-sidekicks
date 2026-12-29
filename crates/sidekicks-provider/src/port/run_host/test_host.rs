@@ -10,6 +10,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde_json::Value;
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -90,6 +91,8 @@ pub enum EngineCall {
     CountStep(RunId),
     /// A turn's end that moves no run.
     RecordTurnEnd(RunId, TurnOutcome),
+    /// A late execution report for the settled version of one turn.
+    RecordTurnEffort(RunId, i64, ProviderToken),
     /// A lower-credit model offered on a settled run.
     OfferLowerCreditModel(RunId, LowerCreditModel),
     /// A turn's end the daemon wrote with no provider frame, by the turn's number.
@@ -143,6 +146,7 @@ impl RecordingRunEngine {
                 EngineCall::StartTurn(..)
                 | EngineCall::CountStep(_)
                 | EngineCall::RecordTurnEnd(..)
+                | EngineCall::RecordTurnEffort(..)
                 | EngineCall::OfferLowerCreditModel(..)
                 | EngineCall::RecordDaemonTurnEnd(..)
                 | EngineCall::StartDaemonTurn(_)
@@ -191,6 +195,7 @@ impl RecordingRunEngine {
             | EngineCall::StartTurn(..)
             | EngineCall::CountStep(_)
             | EngineCall::RecordTurnEnd(..)
+            | EngineCall::RecordTurnEffort(..)
             | EngineCall::OfferLowerCreditModel(..)
             | EngineCall::RecordDaemonTurnEnd(..)
             | EngineCall::EndTurnOnProcessExit(_)
@@ -382,6 +387,16 @@ impl RunHost for RecordingRunEngine {
             outcome,
         ));
         async { Ok(true) }.boxed()
+    }
+
+    fn record_turn_effort(
+        &self,
+        run_id: RunId,
+        version: i64,
+        effort: ProviderToken,
+    ) -> BoxFuture<'_, Result<(), RunHostError>> {
+        self.record(EngineCall::RecordTurnEffort(run_id, version, effort));
+        std::future::ready(Ok(())).boxed()
     }
 
     fn record_settled_output_speed(

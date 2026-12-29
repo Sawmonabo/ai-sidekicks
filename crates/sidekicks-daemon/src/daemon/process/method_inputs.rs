@@ -53,14 +53,11 @@ use crate::daemon::status_methods::StatusMethodsDeps;
 use crate::ipc::handlers::driver::{DriverMethodSources, rules};
 use crate::ipc::handlers::mcp::McpMethodSources;
 use crate::ipc::handlers::repo::diff::register_git_diff;
-use crate::ipc::handlers::session::controls::SessionControlMethods;
-use crate::ipc::handlers::session::fork::ParentResume;
-use crate::ipc::handlers::session::import::SessionImports;
-use crate::ipc::handlers::session::mcp_servers::McpServerMethods;
-use crate::ipc::handlers::session::restore::RestoreMethods;
-use crate::ipc::handlers::session::search::SessionSearchMethods;
 use crate::ipc::handlers::session::snapshots::SessionSnapshotSources;
 use crate::ipc::handlers::session::transfer::{self, TransferStart};
+use crate::ipc::handlers::session::{controls::SessionControlMethods, fork::ParentResume, recap};
+use crate::ipc::handlers::session::{import::SessionImports, mcp_servers::McpServerMethods};
+use crate::ipc::handlers::session::{restore::RestoreMethods, search::SessionSearchMethods};
 use crate::observability::diagnostic_buckets::recorders::provider_messages_folder;
 use crate::orchestration::goal_service::SessionGoals;
 use crate::orchestration::workflow::prepare_workflows;
@@ -409,7 +406,7 @@ pub(crate) async fn register_method_inputs(
     })
     .await;
     follow_quota(&mut accounts, &session.queue);
-    let limits = budget::register(builder, database, &configuration, &session)?;
+    let (budget, limits) = budget::register(builder, database, &configuration, &session)?;
     let switches = agent_switches::register_switches(
         database,
         &session,
@@ -612,6 +609,8 @@ pub(crate) async fn register_method_inputs(
             spawner: resource_copy_spawner.clone(),
         },
     )?;
+    let folders = &providers.ports.spawn_contexts;
+    recap::register(builder, &driver_methods, starts, budget, folders)?;
     crate::ipc::handlers::repo::generate::register(
         builder,
         Arc::clone(&review),

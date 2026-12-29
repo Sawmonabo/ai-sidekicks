@@ -8,14 +8,18 @@ use std::sync::LazyLock;
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::event::usage::{
+    SessionContextCompactedPayload, UsageContextWindowUpdatedPayload,
+};
 use sidekicks_contracts::orchestration::{
-    CHILD_RUN_RESULT_MAX_LEN, ChildRunFailureReason, HelperLaunch,
+    CHILD_RUN_RESULT_MAX_LEN, ChildCompaction, ChildContext, ChildRunFailureReason, HelperLaunch,
 };
 use sidekicks_contracts::provider::tool_call::ToolCallAction;
 use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::run::failure_cause::RunFailureCause;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageContent, MessageText, read_message_words};
+use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::{SubagentLifecyclePayload, SubagentProgressPayload};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -28,12 +32,55 @@ use sidekicks_store::database::stored_column::{
 };
 use sidekicks_store::events::content::codec::{StoredBodyColumns, stored_body_columns_sql};
 use sidekicks_store::events::session::read::{SessionEventReads, readable_event_sql};
+use sidekicks_store::events::session::usage::{COUNTED_SIGHTINGS_SQL, attributed_usage_sql};
 use sidekicks_store::transcript::rejoin::{RowReads, row_condition_sql};
 
 use crate::agent_tree::store::read_child_handle;
 use crate::transcript::tool::{Display, display_sql};
 
 use super::{CURRENT_HELPER_SQL, HELPER_ALIAS_JOIN};
+
+// Prefer each request's reported total, including a total without an input/output breakdown.
+// Without one, count the normalized input and output once. The budget tally is independent.
+static SELECT_TOKEN_COUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
+    let runs = "SELECT value FROM json_each(@run_ids)";
+    format!(
+        "WITH readings(run_id, payload, stored) AS (
+     SELECT token.run_id, token.payload, NULL
+       FROM session_events AS token
+      WHERE token.session_id = @session_id AND token.type = '{usage}'
+        AND token.run_id IN ({runs}) AND {readable}
+     UNION ALL
+     SELECT assigned.run_id, token.payload, NULL
+       FROM ({assigned}) AS assigned JOIN session_events AS token ON token.id = assigned.event_id
+      WHERE token.session_id = @session_id AND token.type = '{usage}'
+        AND token.run_id IS NULL AND assigned.run_id IN ({runs}) AND {readable}
+     UNION ALL
+     SELECT marked.run_id, NULL, COALESCE(usage.total_tokens, marked.token_count)
+       FROM ({COUNTED_SIGHTINGS_SQL}) AS marked LEFT JOIN provider_account_usage_turns AS usage
+         ON usage.turn_id = marked.usage_row_id AND usage.account_id = marked.account_id
+        AND usage.session_id IS NULL
+      WHERE marked.session_id = @session_id AND marked.token_count IS NOT NULL
+        AND marked.run_id IN ({runs})
+        AND EXISTS (SELECT 1 FROM session_events AS queued
+                     WHERE queued.session_id = @session_id AND queued.type = '{queued}'
+                       AND queued.run_id = marked.run_id AND {queued_readable})
+  )
+  SELECT run_id, SUM(COALESCE(stored, json_extract(payload, '$.tokenCount'),
+                              COALESCE(json_extract(payload, '$.inputTokens'), 0)
+                              + COALESCE(json_extract(payload, '$.outputTokens'), 0)))
+    FROM readings
+   WHERE COALESCE(stored, json_extract(payload, '$.tokenCount'),
+                  json_extract(payload, '$.inputTokens'),
+                  json_extract(payload, '$.outputTokens')) IS NOT NULL
+   GROUP BY run_id",
+        assigned = attributed_usage_sql("@session_id", true),
+        queued = SessionEventType::AgentRunQueued.as_str(),
+        queued_readable = readable_event_sql("queued"),
+        usage = SessionEventType::UsageTokenCountRecorded.as_str(),
+        readable = readable_event_sql("token"),
+    )
+});
 
 // Keep the original launch even after a new message opens another run. A late parent correction
 // changes which carrier can report progress from that point onward. Match it before taking the
@@ -89,6 +136,24 @@ pub(super) struct HelperHead {
 }
 
 impl HelperHead {
+    /// Preserve the original launch and clear any progress from before this start.
+    pub(super) fn started(&mut self, run_id: RunId, start: SubagentLifecyclePayload) {
+        if self.task.is_none() {
+            self.task = start.task;
+        }
+        if start.is_launch
+            && self.launch.is_none()
+            && let Some(call_id) = start.parent_tool_call_id
+        {
+            self.launch = Some(HelperLaunch {
+                run_id: start.run_id,
+                call_id,
+                source_epoch: start.source_epoch,
+            });
+        }
+        self.progress.insert(run_id, None);
+    }
+
     /// The newest snapshot since this run's last start, if measured.
     pub(super) fn progress(&self, run_id: RunId) -> Option<&SubagentProgressPayload> {
         self.progress.get(&run_id)?.as_ref()
@@ -116,20 +181,7 @@ pub(super) fn helper_heads(
                 serde_json::from_str::<SubagentLifecyclePayload>(&text)
                     .map_err(StoredJsonFault::from)
             })?;
-            if head.task.is_none() {
-                head.task = start.task;
-            }
-            if start.is_launch
-                && head.launch.is_none()
-                && let Some(call_id) = start.parent_tool_call_id
-            {
-                head.launch = Some(HelperLaunch {
-                    run_id: start.run_id,
-                    call_id,
-                    source_epoch: start.source_epoch,
-                });
-            }
-            head.progress.insert(run_id_column(row, 1)?, None);
+            head.started(run_id_column(row, 1)?, start);
         } else if let Some(snapshot) = head.progress.get_mut(&run_id_column(row, 1)?) {
             *snapshot = Some(text_column(row, 3, |text| {
                 serde_json::from_str::<SubagentProgressPayload>(&text)
@@ -138,6 +190,114 @@ pub(super) fn helper_heads(
         }
     }
     Ok(heads)
+}
+
+/// Each of `run_ids` that has usage rows with its token count.
+pub(super) fn read_token_counts(
+    reader: &Connection,
+    session_id: &SessionId,
+    read_bound: i64,
+    run_ids: &str,
+) -> rusqlite::Result<HashMap<RunId, SafeInt<0>>> {
+    reader
+        .prepare_cached(&SELECT_TOKEN_COUNTS_SQL)?
+        .query_map(
+            named_params! {
+                "@session_id": session_id.text().as_str(),
+                "@run_ids": run_ids,
+                "@read_bound": read_bound,
+            },
+            |row| {
+                Ok((
+                    text_column(row, 0, |text| RunId::new(&text))?,
+                    safe_int_column::<0>(row, 1)?,
+                ))
+            },
+        )?
+        .collect()
+}
+
+// SQLite takes the bare payload from the row with the greatest sequence in
+// each group. Keep the last reading and last boundary in their original order,
+// without loading a provider's full summary into the list of children.
+static SELECT_CONTEXT_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT reading.run_id, reading.type,
+                CASE WHEN reading.type = '{compacted}'
+                     THEN json_remove(reading.payload, '$.summary')
+                     WHEN reading.type = '{window}' THEN reading.payload END,
+                COUNT(*), MAX(reading.sequence)
+           FROM session_events AS reading
+          WHERE reading.session_id = @session_id
+            AND reading.type IN ('{window}', '{compacted}', '{paused}', '{interrupted}')
+            AND reading.run_id IN (SELECT value FROM json_each(@run_ids))
+            AND {readable}
+          GROUP BY reading.run_id, reading.type
+          ORDER BY MAX(reading.sequence)",
+        window = SessionEventType::UsageContextWindowUpdated.as_str(),
+        compacted = SessionEventType::SessionContextCompacted.as_str(),
+        paused = SessionEventType::AgentRunPaused.as_str(),
+        interrupted = SessionEventType::AgentRunInterrupted.as_str(),
+        readable = readable_event_sql("reading"),
+    )
+});
+
+fn read_contexts(
+    reader: &Connection,
+    session: &str,
+    head_ids: &str,
+    read_bound: i64,
+) -> rusqlite::Result<HashMap<RunId, ChildContext>> {
+    let mut statement = reader.prepare_cached(&SELECT_CONTEXT_SQL)?;
+    let mut rows = statement.query(named_params! {
+        "@session_id": session,
+        "@run_ids": head_ids,
+        "@read_bound": read_bound,
+    })?;
+    let mut contexts = HashMap::<RunId, ChildContext>::new();
+    while let Some(row) = rows.next()? {
+        let run = run_id_column(row, 0)?;
+        let kind = row.get::<_, String>(1)?;
+        // A resumed run may reuse its id. Never revive an abandoned start.
+        if kind == SessionEventType::AgentRunPaused.as_str()
+            || kind == SessionEventType::AgentRunInterrupted.as_str()
+        {
+            if let Some(context) = contexts.get_mut(&run) {
+                context.is_compacting = false;
+            }
+            continue;
+        }
+        let context = contexts.entry(run).or_default();
+        if kind == SessionEventType::UsageContextWindowUpdated.as_str() {
+            let window = text_column(row, 2, |text| {
+                serde_json::from_str::<UsageContextWindowUpdatedPayload>(&text)
+                    .map_err(StoredJsonFault::from)
+            })?;
+            context.used_tokens = window.window_used_tokens;
+            context.window_tokens = window.window_max_tokens;
+            context.is_compacting = window.is_compacting;
+            context.last_request = window.last_request;
+            context.exceeded = window.exceeded;
+        } else {
+            let boundary = text_column(row, 2, |text| {
+                serde_json::from_str::<SessionContextCompactedPayload>(&text)
+                    .map_err(StoredJsonFault::from)
+            })?;
+            context.latest_compaction = Some(ChildCompaction {
+                count: safe_int_column::<1>(row, 3)?,
+                trigger: boundary.trigger,
+                duration_ms: boundary.duration_ms,
+                pre_compaction_tokens: boundary.pre_compaction_tokens,
+                post_compaction_tokens: boundary.post_compaction_tokens,
+            });
+            // Nothing in the replaced history describes the new request.
+            context.last_request = None;
+            context.is_compacting = false;
+            context.exceeded = false;
+            context.used_tokens = boundary.post_compaction_tokens;
+        }
+    }
+    Ok(contexts)
 }
 
 // Each listed run's tool calls, counted over the same rows as its tokens.
@@ -257,8 +417,8 @@ static SELECT_ADMITTED_ASKS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// The six head reads, a message row's pieces, a piece's body and a run's structured answer.
-pub(super) const HEAD_LOG_STATEMENT_CAPACITY: usize = 9;
+/// The seven head reads, a message row's pieces, a piece's body and a run's structured answer.
+pub(super) const HEAD_LOG_STATEMENT_CAPACITY: usize = 10;
 
 // The most UTF-8 bytes a result of `CHILD_RUN_RESULT_MAX_LEN` code points takes.
 const RESULT_MAX_BYTES: usize = CHILD_RUN_RESULT_MAX_LEN * 4;
@@ -276,6 +436,7 @@ pub(super) struct RunEnd {
 /// What the heads read from each listed run's log, by run.
 #[derive(Default)]
 pub(super) struct HeadLog {
+    contexts: HashMap<RunId, ChildContext>,
     tool_counts: HashMap<RunId, SafeInt<0>>,
     activities: HashMap<RunId, ToolCallAction>,
     ends: HashMap<RunId, RunEnd>,
@@ -431,12 +592,20 @@ impl HeadLog {
             )?
             .collect::<rusqlite::Result<_>>()?;
         Ok(Self {
+            contexts: read_contexts(reader, &session_text, &head_ids, read_bound)?,
             tool_counts,
             activities,
             ends,
             results,
             admitted_asks,
         })
+    }
+
+    /// A turn ending during compaction clears its activity without inventing a boundary.
+    pub(super) fn context(&self, run_id: RunId, state: RunState) -> Option<ChildContext> {
+        let mut context = *self.contexts.get(&run_id)?;
+        context.is_compacting &= matches!(state, RunState::Running | RunState::Pausing);
+        Some(context)
     }
 
     /// The tool calls recorded for `run_id`, absent without any observations.

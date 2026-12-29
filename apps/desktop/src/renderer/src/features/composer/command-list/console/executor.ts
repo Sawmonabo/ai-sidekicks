@@ -1,6 +1,8 @@
 // Wait for a recognized command before clearing the line. A refusal stays beside the typed
 // words. The provider receives an unrecognized line.
 
+import type { FirstSendDestination } from "@ai-sidekicks/contracts/run/queue";
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -119,43 +121,53 @@ export function firstLineCommand(
   bridge: PlatformBridge,
   sessionId: SessionId,
   text: string,
-  lead: () => string | undefined,
+  lead: { readonly agentId: string; readonly providerName: ProviderId },
   target: Pick<ComposerProps, "frameStore" | "sessionStore">,
   provider: ProviderSection | undefined,
-): (() => Promise<CommandOutcome>) | undefined {
+): ((firstSend: FirstSendDestination | undefined) => Promise<CommandOutcome>) | undefined {
   const commandName = readSlashCommandName(text);
   if (commandName === undefined || commandName.length === 0) {
     return undefined;
   }
-  const resolve = (name: string) =>
-    resolveCommand(name, commandScope(provider?.provider, provider));
+  const resolve = (name: string) => resolveCommand(name, commandScope(lead.providerName, provider));
   const command = resolve(commandName);
   if (command.kind === "typed") return undefined;
   const refusal = firstLineRefusal(commandName, command);
   if (refusal) return () => Promise.resolve(refusal);
-  const handlers = new Map(
-    composerLineHandlers(
-      { operations: workflowStartOperationsOver(bridge), sessionId, target: { ...target, bridge } },
-      { bridge, sessionId },
-    ),
-  );
-  const actions = sessionActions({ bridge, sessionId, lead, sessionStore: target.sessionStore });
-  for (const [word, handler] of actions) handlers.set(word, handler);
-  const execute = createConsoleCommandExecutor({
-    resolve,
-    readCommands: () => {
-      const commands = readComposerCommands({ kind: "session", sessionId }, handlers);
-      return {
-        invoke: commands.invoke,
-        runnableCommands: [
-          compactCommandDefinition(bridge, sessionId),
-          { id: WORKFLOW_COMMAND_ROOT, title: WORKFLOW_COMMAND_TITLE },
-          ...commands.runnableCommands,
-        ],
-      };
-    },
-    readCommandLineHandlers: () => handlers,
-    lineReadingCommandIds: LINE_READING_COMMAND_IDS,
-  });
-  return () => execute({ commandName, text: text.trim() });
+  return (firstSend) => {
+    const handlers = new Map(
+      composerLineHandlers(
+        {
+          operations: workflowStartOperationsOver(bridge),
+          sessionId,
+          target: { ...target, bridge },
+        },
+        { bridge, sessionId },
+      ),
+    );
+    const actions = sessionActions({
+      bridge,
+      sessionId,
+      lead: () => ({ ...lead, firstSend }),
+      sessionStore: target.sessionStore,
+    });
+    for (const [word, handler] of actions) handlers.set(word, handler);
+    const execute = createConsoleCommandExecutor({
+      resolve,
+      readCommands: () => {
+        const commands = readComposerCommands({ kind: "session", sessionId }, handlers);
+        return {
+          invoke: commands.invoke,
+          runnableCommands: [
+            compactCommandDefinition(bridge, sessionId),
+            { id: WORKFLOW_COMMAND_ROOT, title: WORKFLOW_COMMAND_TITLE },
+            ...commands.runnableCommands,
+          ],
+        };
+      },
+      readCommandLineHandlers: () => handlers,
+      lineReadingCommandIds: LINE_READING_COMMAND_IDS,
+    });
+    return execute({ commandName, text: text.trim() });
+  };
 }

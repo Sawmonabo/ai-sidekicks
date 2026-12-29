@@ -12,6 +12,7 @@ use sidekicks_contracts::callback_tool::BROWSER_CALL_PAGE_TOOL;
 use sidekicks_contracts::event::declared_variants::{
     ProviderBlock, RunAgentOutputPayload, ToolActivityPayload,
 };
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::tool_call::{AppToolFamily, ToolCallActionKind, ToolCallId};
@@ -157,6 +158,19 @@ pub(crate) enum CodexProseRowType {
     Thinking,
 }
 
+impl CodexProseRowType {
+    /// The recorded row that covers this item's start, deltas and completion on replay.
+    pub(crate) const fn event_type(self) -> SessionEventType {
+        match self {
+            Self::Message => SessionEventType::AgentMessageSent,
+            Self::Thinking => SessionEventType::AgentThinkingUpdated,
+        }
+    }
+}
+
+/// Separates consecutive nonempty public summary parts, live and on the completed item.
+pub(crate) const SUMMARY_SEPARATOR: &str = "\n\n";
+
 /// The prose a finished item carries and the row it is written as.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexItemProse {
@@ -247,6 +261,9 @@ pub(crate) fn read_codex_tool_start_row(
     line_shells: &[PathBuf],
     method: &'static str,
 ) -> Option<CodexItemRow> {
+    if !is_codex_tool_item(item) {
+        return None;
+    }
     let payload = tool_activity(item, run, line_shells, ToolRowPhase::Opening)?;
     let tool_call_id = payload.tool_call_id.as_ref()?.as_str();
     let key = item_key(run.run_id, tool_call_id, item);
@@ -285,6 +302,9 @@ pub(crate) fn read_codex_item_completed_row(
     opening: Option<OpeningAction>,
     line_shells: &[PathBuf],
 ) -> Option<CodexItemRow> {
+    if !is_codex_tool_item(item) {
+        return None;
+    }
     let phase = ToolRowPhase::Ending(opening);
     let mut payload = tool_activity(item, run, line_shells, phase)?;
     let item_id = payload.tool_call_id.as_ref()?.as_str().to_owned();
@@ -455,15 +475,25 @@ pub(crate) fn read_codex_tool_trace(
     })
 }
 
+/// A recorded native send is a receipt. It neither opens a call nor starts a child turn.
+pub(crate) fn recorded_interaction(
+    item: &Map<String, Value>,
+    run: &CodexRowRun,
+    sender: &str,
+) -> Option<(ToolActivityPayload, String)> {
+    let call = read_non_empty_string(item, "id")?;
+    let receipt = super::children::later_runs::HelperReceipt::interaction(item, call, sender, run)?;
+    let mut payload = tool_activity(item, run, &[], ToolRowPhase::Ending(None))?;
+    payload.tool_word = tool_word(CODEX_INTERACTED_ACTIVITY_KIND);
+    Some((payload, receipt.path?))
+}
+
 fn tool_activity(
     item: &Map<String, Value>,
     run: &CodexRowRun,
     line_shells: &[PathBuf],
     phase: ToolRowPhase,
 ) -> Option<ToolActivityPayload> {
-    if !is_codex_tool_item(item) {
-        return None;
-    }
     // A truncated ID could close another call with the same prefix.
     let tool_call_id = ToolCallId::new(read_non_empty_string(item, "id")?.to_owned()).ok()?;
     let name = read_tool_name(item);
@@ -652,18 +682,16 @@ fn read_result_body(item: &Map<String, Value>, family: Option<AppToolFamily>) ->
     }
 }
 
-// The reasoning's text: its summaries, which are what the model gives, else its raw parts.
+// Only the public summary is displayable. The separate content field is private.
 fn read_reasoning_text(item: &Map<String, Value>) -> Option<String> {
-    ["summary", "content"].into_iter().find_map(|member| {
-        let parts: Vec<&str> = item
-            .get(member)?
-            .as_array()?
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|part| !part.is_empty())
-            .collect();
-        (!parts.is_empty()).then(|| parts.join("\n\n"))
-    })
+    let parts: Vec<&str> = item
+        .get("summary")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|part| !part.is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(SUMMARY_SEPARATOR))
 }
 
 /// A run on a fresh session, agent and binding, for a test's rows.

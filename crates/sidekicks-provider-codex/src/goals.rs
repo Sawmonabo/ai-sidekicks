@@ -15,7 +15,6 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -30,6 +29,7 @@ use sidekicks_provider::driver::session_control::{
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::run::posture::RunDelivery;
 use sidekicks_provider::run::start_request::DaemonTurnStartRequest;
+use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 
@@ -134,18 +134,15 @@ impl CodexSessionGoals {
         &self,
         params: SessionGoalParams,
     ) -> Result<DriverGoalResult, CodexError> {
-        let SessionGoalParams { target, action } = params;
-        let command = match action.resolve_status() {
-            SessionGoalAction::Set {
-                text,
-                is_saved: false,
-            } if text.trim().eq_ignore_ascii_case("edit") => Command::Edit(None),
+        let SessionGoalParams {
+            target,
+            action,
+            selected,
+        } = params;
+        let command = match action {
+            SessionGoalAction::OpenEditor => Command::Edit(None),
             SessionGoalAction::Edit(edit) => Command::Edit(Some(edit)),
-            SessionGoalAction::Set {
-                text,
-                is_saved: false,
-            } if text.trim().eq_ignore_ascii_case("clear") => Command::Clear,
-            SessionGoalAction::Set { text, .. } => return self.set(target, text).await,
+            SessionGoalAction::Set { text, .. } => return self.set(target, text, selected).await,
             SessionGoalAction::Clear => Command::Clear,
             // The driver checks a pause against the binding selected before the queue wait.
             SessionGoalAction::PauseSelected { .. } => {
@@ -153,7 +150,7 @@ impl CodexSessionGoals {
             }
             SessionGoalAction::Control(control) => Command::Control(control),
         };
-        self.control(target, command, None).await
+        self.control(target, command, selected.as_deref()).await
     }
 
     // A new objective has to reach a running turn. If its turn never starts, restore
@@ -162,6 +159,7 @@ impl CodexSessionGoals {
         &self,
         target: SessionGoalTarget,
         goal_text: String,
+        selected: Option<Arc<RuntimeBinding>>,
     ) -> Result<DriverGoalResult, CodexError> {
         // A slot no record or transition holds: the driver runs no process for the session.
         if self.slots.describe_holder(target.session_id).is_none() {
@@ -171,13 +169,13 @@ impl CodexSessionGoals {
                 ));
             }
             return self
-                .set_on_session_not_open(target.session_id, goal_text)
+                .set_on_session_not_open(target.session_id, goal_text, selected)
                 .await;
         }
         let has_turn = self
             .send(target.session_id, |inbound, reading| {
                 self.set_goal(
-                    target.session_id,
+                    selected.as_deref(),
                     inbound,
                     reading,
                     goal_text,
@@ -204,6 +202,7 @@ impl CodexSessionGoals {
         &self,
         session_id: SessionId,
         goal_text: String,
+        selected: Option<Arc<RuntimeBinding>>,
     ) -> Result<DriverGoalResult, CodexError> {
         let admission = self
             .daemon_turn_bindings
@@ -227,6 +226,7 @@ impl CodexSessionGoals {
                 let goals = goals.clone();
                 let set_answer = Arc::clone(&start_answer);
                 let goal_text = lock(&goal_text).take();
+                let selected = selected.clone();
                 async move {
                     let goal_text = goal_text.ok_or(CodexError::TurnWithdrawn { run_id })?;
                     let binding = goals
@@ -240,7 +240,7 @@ impl CodexSessionGoals {
                         .await?;
                     let delivery = binding.delivery.clone();
                     let set = goals
-                        .set_for_run(session_id, run_id, binding, goal_text)
+                        .set_for_run(session_id, run_id, binding, goal_text, selected.as_deref())
                         .await;
                     let (answer, started): (_, Result<(), Box<dyn Error + Send + Sync>>) = match set
                     {
@@ -326,6 +326,7 @@ impl CodexSessionGoals {
         run_id: RunId,
         binding: DaemonTurnBinding,
         goal_text: String,
+        selected: Option<&RuntimeBinding>,
     ) -> Result<CodexGoalRunTurn, CodexError> {
         let run_routes = &self.run_routes;
         let set = self
@@ -347,7 +348,7 @@ impl CodexSessionGoals {
                 let mut is_claim_held = false;
                 let set = self
                     .set_goal(
-                        session_id,
+                        selected,
                         inbound,
                         reading,
                         goal_text,
@@ -380,19 +381,25 @@ impl CodexSessionGoals {
     // running turn draws its row.
     async fn set_goal(
         &self,
-        session_id: SessionId,
+        selected: Option<&RuntimeBinding>,
         inbound: CodexSessionInboundSender,
         mut reading: CodexSessionReading,
         goal_text: String,
         opening: Option<(RunId, RunDelivery)>,
         turn_started: impl FnOnce(bool) -> bool,
     ) -> Result<bool, CodexError> {
+        let session_id = inbound.session_id();
         // The authorization check can withdraw automatic review and itself
         // require a fresh thread. Resolve that before touching the old goal.
         let mut repaired = false;
         let (connection, thread_id, _payer, _slot) = loop {
             let (current, slot) = self.slots.require_live_settled(session_id).await?;
             if !inbound.same_receiver(&current) {
+                return Err(no_live_session_refusal(session_id));
+            }
+            if let Some(leg) = selected
+                && !controls::matches_selection(leg, &reading)?
+            {
                 return Err(no_live_session_refusal(session_id));
             }
             let connection = reading.connection?;
@@ -566,10 +573,26 @@ impl CodexSessionGoals {
             {
                 return Ok(true);
             }
-            return Err(CodexError::Unanswered {
+            let error = CodexError::Unanswered {
                 method: THREAD_GOAL_SET_METHOD.to_owned(),
                 cause: CodexUnansweredCause::InvalidReply,
-            });
+            };
+            if !has_turn && previous.is_some() {
+                // The set may never have landed after the clear. Only a confirmed
+                // empty thread permits restoring the original goal here.
+                let paused = self
+                    .undo_replacement(
+                        &inbound,
+                        &connection,
+                        thread_id,
+                        previous.as_ref(),
+                        &objective,
+                        None,
+                    )
+                    .await?;
+                return Err(controls::restored_error(error, paused));
+            }
+            return Err(error);
         };
         if has_turn && waited.is_ok() {
             self.draw_applied_goal(session_id, &inbound, &thread_id, &answered_goal);
@@ -647,7 +670,7 @@ impl CodexSessionGoals {
             };
             if let Some(goal) = previous {
                 let (params, pause_reason) =
-                    held_goal_params(inbound, connection, &thread_id, goal).await?;
+                    controls::held_goal_params(inbound, connection, &thread_id, goal).await?;
                 if let Some(reason) = pause_reason {
                     // An active restore would start work before this thread is ready.
                     // Let the provider's paused update through and fail the request.
@@ -826,46 +849,6 @@ pub(crate) async fn stored_goal(
         }
         Err(error) => Err(error),
     }
-}
-
-// An active put-back can dispatch. Preserve a previous objective and budget
-// paused only if the current thread cannot safely start a new turn.
-async fn held_goal_params(
-    inbound: &CodexSessionInboundSender,
-    connection: &Arc<CodexAppServerConnection>,
-    thread_id: &str,
-    goal: &HeldGoal,
-) -> Result<(ThreadGoalSetParams, Option<&'static str>), CodexError> {
-    let pause_reason = if matches!(goal.status, ThreadGoalStatus::Active) {
-        match prepare_goal(inbound, connection, thread_id, None, true).await {
-            Ok(CodexTurnAuthority::Ready) => None,
-            Ok(CodexTurnAuthority::ForkOwed) => {
-                Some("Previous goal paused · Usage may have reset · Session settings pending")
-            }
-            Err(CodexError::Driver(DriverError::Refused(refusal)))
-                if refusal.code == RefusalCode::SessionPermissionLevelNotOffered =>
-            {
-                Some("Previous goal paused · Usage may have reset · Permission level unavailable")
-            }
-            Err(error) => return Err(error),
-        }
-    } else {
-        None
-    };
-    Ok((
-        ThreadGoalSetParams {
-            thread_id: thread_id.to_owned(),
-            origin: ThreadGoalMutationOrigin::User,
-            objective: Some(goal.objective.as_str().to_owned()),
-            status: if pause_reason.is_some() {
-                ThreadGoalStatus::Paused
-            } else {
-                goal.status
-            },
-            token_budget: GoalBudget::Restore(goal.token_budget),
-        },
-        pause_reason,
-    ))
 }
 
 // Check the exact conversation that would take the next active objective.

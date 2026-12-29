@@ -8,14 +8,20 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::SessionMessageUpdatedPayload;
+use sidekicks_provider::driver::record_reading::{ProviderStep, StepEffect};
+use sidekicks_store::events::session::insert::{
+    PROVIDER_MESSAGE_ID_PAYLOAD_KEY, TOOL_CALL_ID_PAYLOAD_KEY,
+};
 use sidekicks_store::events::session::read::{
     SELECTED_COLUMNS, SessionEventFilter, SessionEventReads, readable_event_sql,
 };
 use sidekicks_store::transcript::rejoin::stored_patch_part_sql;
 
 use super::{
-    ANCHOR_EVENT_TYPES, ConversationAnchorsReadError, RECOVERY_EVENT_TYPES, RecoveryPrefix,
-    SESSION_TOOL,
+    AGENT_MESSAGE_SENT_EVENT_TYPE, ANCHOR_EVENT_TYPES, BACKGROUNDED, COMPACTION, COMPLETED,
+    ConversationAnchorsReadError, FAILED, HELPER_END, HELPER_START, RECOVERY_EVENT_TYPES,
+    RecoveryPrefix, SESSION_TOOL, THINKING_EVENT_TYPE, TOOL_CALL_OPENING_EVENT_TYPE,
+    USER_MESSAGE_SENT_EVENT_TYPE,
 };
 use crate::messaging::paused_queue::{delivery_metadata_sql, receiver_opening};
 
@@ -93,6 +99,52 @@ pub(super) fn visit(
 }
 
 impl RecoveryPrefix {
+    /// Consume exactly the recorded number of steps in provider order. One message
+    /// can have several rows, or resume under the same id on either side of a tool call.
+    pub fn take_imported(&self, steps: &mut Vec<ProviderStep>) -> bool {
+        let Ok(count) = usize::try_from(self.added_steps) else {
+            return false;
+        };
+        let Some(saved) = steps.get(..count) else {
+            return false;
+        };
+        let mut rows = self.imported.iter();
+        for step in saved {
+            if !matches!(
+                step.effect,
+                StepEffect::ReadOnly | StepEffect::ReadOnlyCommand(_)
+            ) {
+                return false;
+            }
+            let mut matched = false;
+            for draft in &step.rows {
+                let kind = draft.event_type();
+                if step_id_key(kind.as_str()).is_none() {
+                    continue;
+                }
+                let Some((run_id, stored, id, block)) = rows.next() else {
+                    return false;
+                };
+                if *run_id != step.item.run_id
+                    || *stored != kind
+                    || *id != step.item.provider_id
+                    || *block != draft.provider_block()
+                {
+                    return false;
+                }
+                matched = true;
+            }
+            if !matched {
+                return false;
+            }
+        }
+        if rows.next().is_some() {
+            return false;
+        }
+        steps.drain(..count);
+        true
+    }
+
     /// The native record can precede repair of the local delivery state. A claim
     /// identifies only an exact echo, never a delivery on its own.
     pub(super) fn note_receiver(
@@ -112,5 +164,21 @@ impl RecoveryPrefix {
             self.first_openings.entry(run).or_default().push(id);
         }
         Ok(())
+    }
+}
+
+/// The provider identity retained on the prompt, invocation, result or message piece.
+pub(super) fn step_id_key(event_type: &str) -> Option<&'static str> {
+    match event_type {
+        USER_MESSAGE_SENT_EVENT_TYPE => Some("providerPromptDigest"),
+        COMPACTION => Some("providerOccurrence"),
+        HELPER_START | HELPER_END => Some("parentToolCallId"),
+        TOOL_CALL_OPENING_EVENT_TYPE | COMPLETED | FAILED | BACKGROUNDED => {
+            Some(TOOL_CALL_ID_PAYLOAD_KEY)
+        }
+        AGENT_MESSAGE_SENT_EVENT_TYPE | THINKING_EVENT_TYPE => {
+            Some(PROVIDER_MESSAGE_ID_PAYLOAD_KEY)
+        }
+        _ => None,
     }
 }

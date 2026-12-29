@@ -203,7 +203,7 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
     // The faces alone are walked; an arrow beside a face, and its open menu, keep their keys.
     const faces = [
       ...(actionRowRef.current?.querySelectorAll<HTMLElement>(
-        `.${APPROVAL_CARD_ACTION_CLASS}:enabled`,
+        `.${APPROVAL_CARD_ACTION_CLASS}:not(:disabled)`,
       ) ?? []),
     ];
     const focusedAt = faces.findIndex((face) => face === face.ownerDocument.activeElement);

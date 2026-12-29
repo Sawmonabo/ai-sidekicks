@@ -1,0 +1,52 @@
+.meridian-composer-recap {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--meridian-space-1);
+  min-inline-size: 0;
+  padding: var(--meridian-space-2) var(--meridian-space-3) var(--meridian-space-2)
+    var(--meridian-space-4);
+  border-block-end: 1px solid var(--meridian-edge);
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-composer-recap__body {
+  flex: 1;
+  min-inline-size: 0;
+  margin-inline-end: var(--meridian-space-1);
+  overflow-wrap: anywhere;
+}
+
+.meridian-composer-recap__body strong {
+  color: var(--meridian-text);
+  font-weight: 600;
+  margin-inline-end: var(--meridian-space-1);
+}
+
+.meridian-composer-recap__body[data-expanded="false"] {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.meridian-composer-recap__body[data-expanded="true"] {
+  max-block-size: min(10lh, 24vb);
+  overflow: auto;
+  overscroll-behavior: contain;
+  white-space: pre-wrap;
+}
+
+.meridian-composer-recap__body > span {
+  display: block;
+}
+
+.meridian-composer-recap__action {
+  justify-content: center;
+  min-inline-size: var(--meridian-space-5);
+  min-block-size: var(--meridian-space-5);
+}
+
+.meridian-composer-recap__action[aria-expanded="true"] {
+  rotate: 180deg;
+}

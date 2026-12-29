@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queued::{RunSettingSource, RunSettingSources};
 use sidekicks_contracts::run::subagent::{SubagentId, SubagentLifecyclePayload};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::run_control::HelperStopReason;
@@ -199,6 +200,12 @@ impl ClaudeDeliveryStream {
             None => ClaudeHelperStart::New,
         };
         let mut model = resume.and_then(|resume| resume.model.clone());
+        let role = signal
+            .and_then(|signal| signal.subagent_type.clone())
+            .or_else(|| resume.and_then(|resume| resume.role.clone()));
+        let defaults = role
+            .as_ref()
+            .and_then(|name| session.helper_defaults.get(name));
         // A dispatch failure leaves this invocation running in Claude Code without a
         // bound child. Deny tools until a later start is admitted.
         let unconfirmed = || {
@@ -253,10 +260,18 @@ impl ClaudeDeliveryStream {
                             .and_then(|role| FreeFormText::new(role.to_owned()).ok()),
                         provider_path: None,
                         ask: ask.or_else(|| signal.and_then(|start| start.prompt.clone())),
+                        setting_sources: RunSettingSources {
+                            model: model_id.as_ref().map(|_| RunSettingSource::Requested),
+                            effort: effort.as_ref().map(|_| RunSettingSource::Requested),
+                        },
                         model_id,
                         effort,
                         start_call_id: start_call_of(emission),
-                    },
+                    }
+                    .with_saved_defaults(
+                        defaults.and_then(|agent| agent.model.as_ref()),
+                        defaults.and_then(|agent| agent.effort.as_ref()),
+                    ),
                 };
                 match self.send(session, child, Some("system/task_started")).await {
                     Some(InboundOutcome::ChildRunStarted { run_id, .. }) => (Some(run_id), None),
@@ -278,13 +293,7 @@ impl ClaudeDeliveryStream {
             }
         };
         if let Some(run_id) = run_id {
-            let role = signal
-                .and_then(|signal| signal.subagent_type.clone())
-                .or_else(|| resume.and_then(|resume| resume.role.clone()));
-            let turn_cap = role
-                .as_ref()
-                .and_then(|name| session.helper_caps.get(name))
-                .copied();
+            let turn_cap = defaults.and_then(|agent| agent.cap);
             let turn_number = sidekicks_provider::port::run_host::AgentRounds::open_helper(
                 self.dependencies.engine.as_ref(),
                 run_id,
@@ -305,10 +314,13 @@ impl ClaudeDeliveryStream {
                     .and_then(|start| start.backgrounded.clone())
                     .unwrap_or_default(),
             };
-            session
-                .lock()
-                .helper_resumes
-                .record_start(parent_tool_call_id, run_id, &route, model);
+            {
+                let mut state = session.lock();
+                state.request_reports.clear_context(run_id);
+                state
+                    .helper_resumes
+                    .record_start(parent_tool_call_id, run_id, &route, model);
+            }
             routes.bind_child_run(run_id, route);
             // Its new own run clears a stop that is not final; refused again, it is stopped
             // again below.

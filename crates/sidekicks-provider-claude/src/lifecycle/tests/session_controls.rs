@@ -230,7 +230,7 @@ async fn the_frames_read_before_the_close_ended_the_process_end_their_run_as_int
             "session_id": SCRIPTED_PROVIDER_SESSION_ID,
         }),
     ] {
-        hand_scripted_frame(&*start.listener, routes, session_id, &frame);
+        hand_scripted_frame(&start, routes, session_id, &frame);
     }
     settle().await;
     drop(release_close);

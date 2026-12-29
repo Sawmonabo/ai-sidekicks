@@ -37,6 +37,7 @@ use crate::run::routes::ClaudeBoundRun;
 
 mod apart_run;
 mod channel;
+mod wakes;
 pub(crate) use channel::{
     ClaudeCommandChannel, ClaudeCommandChannels, ClaudeCommandPrograms, ClaudeSessionChannel,
 };
@@ -63,6 +64,8 @@ pub(crate) struct ClaudeTaskFrame {
     tool_use_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     parent_task_id: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    owned_by_subagent: Option<bool>,
     #[serde(default, deserialize_with = "read_lenient")]
     run_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -465,6 +468,7 @@ pub(crate) struct ClaudeCommandTasks {
     calls: VecDeque<(RunId, String, String)>,
     tasks: HashMap<String, ClaudeHeldCommand>,
     settled: LruCache<String, ClaudeTaskRun>,
+    wakes: LruCache<CommandId, wakes::WakeTarget>,
     listed_other_task_ids: Vec<(String, bool)>,
 }
 
@@ -474,6 +478,7 @@ impl Default for ClaudeCommandTasks {
             calls: VecDeque::new(),
             tasks: HashMap::new(),
             settled: LruCache::new(CLAUDE_SETTLED_CALLS_MAX),
+            wakes: LruCache::new(CLAUDE_SETTLED_CALLS_MAX),
             listed_other_task_ids: Vec::new(),
         }
     }
@@ -583,6 +588,9 @@ impl ClaudeCommandTasks {
             return None;
         }
         if *kind == ClaudeWireFrameKind::SystemTaskStarted {
+            // A helper can start a command after the lead released its turn. Such a
+            // start still identifies its notification even if no live row can bind.
+            self.observe_wake_target(frame, &report);
             return self
                 .start(&report, session_id, owner, frame.task_type.is_some())
                 .map(ClaudeCommandFact::Started);
@@ -663,6 +671,7 @@ impl ClaudeCommandTasks {
         self.calls.clear();
         self.tasks.clear();
         self.settled.clear();
+        self.wakes.clear();
         self.listed_other_task_ids.clear();
         starts
     }

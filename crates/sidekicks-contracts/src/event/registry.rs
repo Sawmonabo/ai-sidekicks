@@ -234,6 +234,7 @@ session_event_types! {
     /// The event types of the `usageTelemetry` category.
     USAGE_TELEMETRY_EVENT_TYPES = UsageTelemetry [
         UsageTokenCountRecorded = "usage.tokenCount.recorded",
+        UsageRunAttributed = "usage.run.attributed",
         UsageCostUpdated = "usage.cost.updated",
         UsageContextWindowUpdated = "usage.contextWindow.updated",
         UsageRateLimitUpdated = "usage.rateLimit.updated",

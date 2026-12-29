@@ -14,6 +14,7 @@ use crate::agent::definition::binding::AgentBindingOverrides;
 use crate::agent::definition::{AgentDefinitionId, AgentId};
 use crate::agent::tree::{AgentTreeMember, ChildHandle};
 use crate::event::envelope::SourceEpoch;
+use crate::event::usage::{CompactionTrigger, ContextRequest};
 use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::method::{KeyedRequest, methods};
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
@@ -22,9 +23,11 @@ use crate::provider::driver::methods::{
 };
 use crate::provider::id::ProviderId;
 use crate::provider::tool_call::{ToolCallAction, ToolCallId};
+use crate::release_manifest::Sha256Hex;
 use crate::run::failure_cause::RunFailureCause;
 use crate::run::id::RunId;
 use crate::run::queue::MessageContent;
+use crate::run::queued::RunSettingSources;
 use crate::run::state::RunState;
 use crate::session::cost::{
     SessionBudgetReadRequest, SessionBudgetState, SessionCostReceipt,
@@ -262,6 +265,88 @@ pub struct HelperLaunch {
     pub source_epoch: Option<SourceEpoch>,
 }
 
+/// The latest reduction of this run's context. Its summary belongs only in the transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChildCompaction {
+    /// How many reductions this run has completed.
+    pub count: SafeInt<1>,
+    /// What prompted the latest reduction, when reported.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "CompactionTrigger")]
+    pub trigger: Option<CompactionTrigger>,
+    /// The provider's elapsed milliseconds.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<0>")]
+    pub duration_ms: Option<SafeInt<0>>,
+    /// The observed size before the reduction.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<0>")]
+    pub pre_compaction_tokens: Option<SafeInt<0>>,
+    /// The observed size after the reduction.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<0>")]
+    pub post_compaction_tokens: Option<SafeInt<0>>,
+}
+
+/// Point-in-time readings from the current run of this child alone.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChildContext {
+    /// Whether a reduction is in progress on the live run.
+    pub is_compacting: bool,
+    /// Whether the provider indicated that the window was exceeded.
+    pub exceeded: bool,
+    /// The provider's latest context size.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<0>")]
+    pub used_tokens: Option<SafeInt<0>>,
+    /// Capacity, only where known for this child.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<0>")]
+    pub window_tokens: Option<SafeInt<0>>,
+    /// The last request's breakdown before billing.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ContextRequest")]
+    pub last_request: Option<ContextRequest>,
+    /// The latest completed reduction on this run.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ChildCompaction")]
+    pub latest_compaction: Option<ChildCompaction>,
+}
+
 /// What a child's row and head read: its name, a helper's nickname, the ask it was dispatched
 /// with, then the model, the effort as one word, its tool calls, tokens and spend, when it started
 /// and ended, what it is doing, its result and why it failed, and its ancestry from the lead down
@@ -270,6 +355,14 @@ pub struct HelperLaunch {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct ChildRunHead {
+    /// The current run's own context, absent without a reading or compaction.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ChildContext")]
+    pub context: Option<ChildContext>,
     /// Why this run stopped, when its final report named a trigger.
     #[serde(
         default,
@@ -306,8 +399,17 @@ pub struct ChildRunHead {
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<MessageContent>")]
     pub task: Option<MessageContent>,
-    /// The model.
-    pub model_id: FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>,
+    /// Where the model and effort on this run came from.
+    #[serde(default)]
+    pub setting_sources: RunSettingSources,
+    /// The run's own model, omitted where unknown.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>")]
+    pub model_id: Option<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>,
     /// The effort, as one word.
     #[serde(
         default,
@@ -391,6 +493,10 @@ pub enum ChildRunLink {
         parent_run_id: RunId,
         /// The agent it runs under.
         agent_id: AgentId,
+        /// The provider for commands now. The head describes the displayed run.
+        command_provider: ProviderId,
+        /// Opaque revision of the provider conversation and payer selected for commands.
+        binding_revision: Sha256Hex,
         /// Its state.
         state: RunState,
         /// Its head.
@@ -631,6 +737,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AgentChildRunLinkListRequest>(),
         Definition::read::<ChildRunFailureReason>(),
         Definition::read::<HelperLaunch>(),
+        Definition::read::<ChildCompaction>(),
+        Definition::read::<ChildContext>(),
         Definition::read::<ChildRunHead>(),
         Definition::read::<ChildRunLink>(),
         Definition::read::<ChildRunRejection>(),

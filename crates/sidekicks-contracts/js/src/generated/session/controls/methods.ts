@@ -750,6 +750,10 @@ export interface SessionProviderCommandList {
    */
   sessionId: SessionId;
   /**
+   * Whether a skill's exact name occupies the same slash namespace as a command.
+   */
+  skillsUseSlash: boolean;
+  /**
    * The provider's commands.
    */
   commands: ProviderCommandEntry[];

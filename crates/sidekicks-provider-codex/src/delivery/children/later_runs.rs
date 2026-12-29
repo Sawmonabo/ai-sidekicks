@@ -537,6 +537,10 @@ impl CodexFrameDelivery {
                 return Err(missing());
             }
             resting.hook_turn_id = None;
+            record.delivery.helper_settings.insert(
+                thread.to_owned(),
+                super::CodexHelperSettings::read(&reading),
+            );
             self.open_own_run(
                 record,
                 thread,
@@ -752,14 +756,18 @@ impl CodexFrameDelivery {
             parent_thread_id: sender_thread_id,
             ..resting
         };
-        // The helper's node already holds its names, path, model and effort.
+        // Keep the node's identity, but take this run's own settings.
         let helper_start = CodexHelperStart {
             name: None,
             role: None,
             provider_path: None,
             ask: None,
-            model_id: None,
-            effort: None,
+            settings: record
+                .delivery
+                .helper_settings
+                .get(helper_thread_id)
+                .cloned()
+                .unwrap_or_default(),
             multi_agent_version: child.multi_agent_version,
         };
         child.bound = self
@@ -802,20 +810,20 @@ impl CodexFrameDelivery {
         let Some(bound) = &child.bound else {
             return;
         };
-        if bound.parent_run_id == message.carrier.run_id {
-            return;
-        }
-        let correction = InboundDelivery::ChildRunParentCorrected {
-            binding: DeliveryBinding {
-                binding_id: child.binding_id.clone(),
-                operation: None,
-            },
-            child_run_id: bound.child_run_id,
-            parent_run_id: message.carrier.run_id,
-        };
-        let outcome = self.send(record, correction, method).await;
-        if !matches!(outcome, Some(InboundOutcome::Appended { .. })) {
-            return;
+        // Even the provisional parent's own receipt supplies a missing call id.
+        if bound.parent_run_id != message.carrier.run_id {
+            let correction = InboundDelivery::ChildRunParentCorrected {
+                binding: DeliveryBinding {
+                    binding_id: child.binding_id.clone(),
+                    operation: None,
+                },
+                child_run_id: bound.child_run_id,
+                parent_run_id: message.carrier.run_id,
+            };
+            let outcome = self.send(record, correction, method).await;
+            if !matches!(outcome, Some(InboundOutcome::Appended { .. })) {
+                return;
+            }
         }
         if let Some(child) = record
             .delivery

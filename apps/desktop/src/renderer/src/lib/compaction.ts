@@ -3,6 +3,8 @@
 // arms, a held compaction's end that carries the same arms, or a refusal from the service. The
 // provider's words and known causes use the same short form as any refused act.
 
+import type { SessionContextCompactedPayload } from "@ai-sidekicks/contracts/event/usage";
+import { formatCount, formatDuration } from "./wire/figures.js";
 import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
 import type { CompactionNotApplied } from "@ai-sidekicks/contracts/provider/driver/compaction";
 
@@ -55,3 +57,26 @@ const PROVIDER_CAPABILITY_UNSUPPORTED_CODE =
 
 /** The cause for a conversation with nothing in it to compact. */
 const CONVERSATION_TOO_SHORT = "Conversation too short";
+
+/** Only the measurements that arrived with this reduction of context. */
+export function compactionDetails({
+  trigger,
+  durationMs,
+  preCompactionTokens: before,
+  postCompactionTokens: after,
+}: Pick<
+  SessionContextCompactedPayload,
+  "trigger" | "durationMs" | "preCompactionTokens" | "postCompactionTokens"
+>): string {
+  const parts: string[] = [];
+  if (trigger !== undefined) parts.push(trigger === "auto" ? "Automatic" : "Manual");
+  if (before !== undefined && after !== undefined) {
+    parts.push(`${formatCount(before)} → ${formatCount(after)} tokens`);
+  } else if (before !== undefined) {
+    parts.push(`${formatCount(before)} tokens before`);
+  } else if (after !== undefined) {
+    parts.push(`${formatCount(after)} tokens after`);
+  }
+  if (durationMs !== undefined) parts.push(formatDuration(durationMs));
+  return parts.join(" · ");
+}

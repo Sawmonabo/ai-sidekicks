@@ -21,7 +21,7 @@ use sidekicks_store::database::statement::json_list_value;
 use sidekicks_store::database::stored_column::{
     closed_word, optional_safe_int_column, optional_text_column, safe_int_column, text_column,
 };
-use sidekicks_store::events::session::usage::request_charges_sql;
+use sidekicks_store::events::session::usage::{charged_run_sql, request_charges_sql};
 
 // Materialize only charges of sessions with agent steps on the requested page.
 // The second grouping gives one row per payer across the run, with a null position.
@@ -50,7 +50,8 @@ static COSTS: LazyLock<String> = LazyLock::new(|| {
         )
         SELECT * FROM shares WHERE ?2
         UNION ALL
-        SELECT workflow, NULL, charged_account, billing_mode, SUM(micros), SUM(pending), MIN(first_use)
+        SELECT workflow, NULL, charged_account, billing_mode,
+               SUM(micros), SUM(pending), MIN(first_use)
           FROM shares WHERE ?3 IS NULL GROUP BY workflow, charged_account, billing_mode
         ORDER BY first_use",
         openings = queued_steps_sql(),
@@ -191,12 +192,12 @@ static CHANGED_STEP: LazyLock<String> = LazyLock::new(|| {
         "WITH RECURSIVE charged(id) AS (
             SELECT ?2 WHERE ?2 IS NOT NULL
             UNION
-            SELECT token.run_id
+            SELECT {charged_run}
               FROM session_events AS cost
               JOIN json_each(cost.payload, '$.pricedEvents') AS pair
               JOIN session_events AS token ON token.session_id = cost.session_id
                    AND token.id = json_extract(pair.value, '$.eventId')
-             WHERE cost.session_id = ?1 AND cost.sequence = ?3 AND token.run_id IS NOT NULL
+             WHERE cost.session_id = ?1 AND cost.sequence = ?3
             UNION
             SELECT child.parent_run_id FROM charged
               JOIN runs AS child ON child.run_id = charged.id AND child.session_id = ?1
@@ -206,6 +207,7 @@ static CHANGED_STEP: LazyLock<String> = LazyLock::new(|| {
          WHERE session_id = ?1 AND run_id IN charged
            AND (workflow_run_id, execution_index) > (?4, ?5)
          ORDER BY workflow_run_id, execution_index LIMIT 1",
+        charged_run = charged_run_sql(),
         openings = queued_steps_sql(),
     )
 });

@@ -160,6 +160,8 @@ type ChildRunLink =
       runVersion: number; // child run version for control requests
       parentRunId: RunId;
       agentId: AgentId;
+      commandProvider: ProviderId; // Current provider for commands even if the displayed run used another.
+      bindingRevision: Sha256Hex; // Opaque command destination, including the payer and conversation.
       state: RunState;
       head: ChildRunHead;
     }
@@ -258,7 +260,10 @@ type SessionGoalStatus =
 interface SessionGoalUpdateRequest {
   sessionId: SessionId;
   agentId: AgentId; // the agent whose provider holds the goal
-  goal: SessionGoal;
+  expectedProviderId?: ProviderId; // Refuse a provider change while waiting behind earlier sends.
+  bindingRevision?: Sha256Hex; // Independent commands refuse later switches, including payer changes.
+  firstSend?: FirstSendDestination; // A draft or Try it must still address the selected lead and controls.
+  goal: SessionGoal; // A manual argument uses the addressed provider’s commands.
   editRevision?: Sha256Hex; // Only when saving the literal objective from an open edit.
 }
 interface SessionGoalEdit {
@@ -279,6 +284,9 @@ interface SessionGoalClearRequest {
 interface SessionGoalControlRequest {
   sessionId: SessionId;
   agentId: AgentId;
+  expectedProviderId?: ProviderId; // Same recipient check as an update.
+  bindingRevision?: Sha256Hex; // Same independent binding check as an update.
+  firstSend?: FirstSendDestination; // Same first-press check as an update.
   control: "read" | "pause" | "resume";
 }
 // The acknowledgment of a goal command, among other session acts. Clearing with no goal set
@@ -784,6 +792,21 @@ type SubagentProgressPayload = CarrierStamp & {
 // agent.run.create admits a child under an agent. A provider can start a helper itself or
 // open another run in response to a message on an existing helper. The daemon records
 // the parent, provenance and child identity on agent.run.queued for replay.
+
+// SessionRecap
+interface SessionRecapRequest {
+  sessionId: SessionId;
+  cursor: EventCursor; // Latest session event seen by this window.
+  awaySince: string; // ISO 8601 instant when the window lost focus.
+}
+interface SessionRecapResponse {
+  recap: {
+    turnCursor: EventCursor; // Most recent completed lead turn.
+    summary: string;
+    nextAction: string | null;
+  } | null;
+  checkAfterMs: number | null; // Only retry while still away. A null ends scheduling.
+}
 ```
 
 **Method-string registry — Plan-013** (daemon JSON-RPC; procedure types per [API Payload Contracts §Procedure Types](./api-payload-contracts.md#procedure-types)):
@@ -794,6 +817,7 @@ type SubagentProgressPayload = CarrierStamp & {
 | `agent.childRunLink.list` | `query` | `AgentChildRunLinkListRequest` → `AgentChildRunLinkListResponse` | A read of the daemon's parent-to-child index for the whole session: both kinds of child, their head facts, the badge counts, and event-folded `rejectedCreates` (zero-residue refusals, I-013-7) |
 | `session.budget.read` | `query` | `SessionBudgetReadRequest` → `SessionBudgetState` | Committed spend and the per-agent spend, in micro-dollars |
 | `session.costReceipt.read` | `query` | `SessionCostReceiptReadRequest` → `SessionCostReceipt` | Read-only decomposition of the committed-spend fold (D-013-16 — shapes below); served from the same accountant accessor as `session.budget.read`, so the two can never disagree |
+| `session.recap` | `mutation` | `SessionRecapRequest` → `SessionRecapResponse` | For an inactive window, check the selected lead, recent turns, account, provider preferences and spending limit. A summary uses a separate request with tools disabled. |
 | `session.goal.update` | `mutation` | `SessionGoalUpdateRequest` → `SessionGoalUpdateResponse` | [Spec-014 §Session Goals](../../specs/014-multi-agent-orchestration.md#session-goals). Codex opens an edit without a change. Provider events report accepted changes, including Claude Code’s clear aliases |
 | `session.goal.clear` | `mutation` | `SessionGoalClearRequest` → `SessionAcknowledgment` | An accepted clear emits `session.goal.cleared` (clearing is the distinct operation — an update without a goal is malformed) |
 | `session.goal.control` | `mutation` | `SessionGoalControlRequest` → `SessionAcknowledgment` | A read posts one `goalRead` notice with `sessionId`, `agentId` and `output`. Pause and resume change status on the existing Codex thread. |

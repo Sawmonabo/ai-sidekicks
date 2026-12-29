@@ -38,6 +38,13 @@ export const RUN_STATE_EVENT_TYPES = [
   "agent.run.failed",
 ] as const;
 
+/** Changes to a receipt that leave the conversation itself unchanged. */
+export const USAGE_RECEIPT_EVENT_TYPES = [
+  "usage.tokenCount.recorded",
+  "usage.cost.updated",
+  "usage.run.attributed",
+] as const;
+
 /** The type of a person's message, which is never a run's own event even when it steers one. */
 export const USER_MESSAGE_EVENT_TYPE = "user.message.sent" as const;
 

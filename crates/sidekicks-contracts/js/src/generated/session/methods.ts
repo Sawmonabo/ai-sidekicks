@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The session read and subscribe shapes, the frame a session's stream sends, the verbs called on one session, the two searches and the read of a conversion's skipped files.
+// Session reads, stream frames, actions, searches and conversion reports.
 
 import type { AgentId } from "../agent/definition.js";
 import type { EventEnvelope } from "../event/envelope.js";
@@ -28,6 +28,7 @@ import type {
 } from "./convert.js";
 import type { HeldSessionDraft, SessionAttachmentSummary } from "./draft.js";
 import type { EventCursor, SessionId } from "./id.js";
+import type { SessionRecapRequest, SessionRecapResponse } from "./recap.js";
 
 /** The words a chat with no name reads by where no first message stands in for one. */
 export const UNTITLED_CHAT_NAME = "New chat" as const;
@@ -627,6 +628,13 @@ export interface SessionMethodDescriptors {
     readonly keyed: false;
     readonly takesCallSlot: true;
   };
+  readonly "session.recap": {
+    readonly method: "session.recap";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+    readonly keyed: false;
+    readonly takesCallSlot: true;
+  };
   readonly "session.rename": {
     readonly method: "session.rename";
     readonly procedureType: "mutation";
@@ -736,6 +744,10 @@ export interface SessionMethodTypes {
     readonly params: SessionReadRequest;
     readonly result: SessionReadResponse;
   };
+  readonly "session.recap": {
+    readonly params: SessionRecapRequest;
+    readonly result: SessionRecapResponse;
+  };
   readonly "session.rename": {
     readonly params: SessionRenameRequest;
     readonly result: SessionRenameResponse;
@@ -800,6 +812,13 @@ export const SESSION_METHOD_DESCRIPTORS: SessionMethodDescriptors = /* @__PURE__
     method: "session.read",
     procedureType: "query",
     mutating: false,
+    keyed: false,
+    takesCallSlot: true,
+  }),
+  "session.recap": /* @__PURE__ */ Object.freeze({
+    method: "session.recap",
+    procedureType: "mutation",
+    mutating: true,
     keyed: false,
     takesCallSlot: true,
   }),

@@ -131,7 +131,12 @@ impl ClaudeSessionTask {
             }
             Some(ClaudeConversationReading::Taken) | None => {
                 self.take_held_arrivals().await;
-                self.take_routed_frame(*routed).await;
+                if !routed
+                    .frame
+                    .conflicts_with_session(&self.live.provider_session_id)
+                {
+                    self.take_routed_frame(routed).await;
+                }
             }
         }
     }
@@ -166,7 +171,7 @@ impl ClaudeSessionTask {
         let held = mem::take(&mut self.hold);
         for arrival in held.arrivals {
             match arrival {
-                ClaudeHeldArrival::Frame(routed) => self.take_routed_frame(*routed).await,
+                ClaudeHeldArrival::Frame(routed) => self.take_routed_frame(routed).await,
                 ClaudeHeldArrival::Terminal => self.take_turn_end().await,
                 ClaudeHeldArrival::Deliver(delivery) => self.take_delivery(delivery).await,
             }

@@ -453,7 +453,7 @@ impl CodexSessionEstablishment {
             Opening::Reopen(service),
         )?;
         let was_held = reservation.was_held();
-        let adoption = service.begin_request_adoption(std::slice::from_ref(&record.thread_id));
+        let _adoption = service.begin_request_adoption(std::slice::from_ref(&record.thread_id));
         drop(payer);
         let kind = if moved {
             ResumeKind::LoadedAdoption { was_held }
@@ -485,7 +485,7 @@ impl CodexSessionEstablishment {
         match read_resumed_thread(service, record, connection, accepted, was_held).await {
             Ok(resumed) => {
                 for listed in &resumed.listed_turns {
-                    adoption.reconcile(&record.thread_id, listed);
+                    service.reconcile_turn(&record.thread_id, listed);
                 }
                 Ok((resumed, reservation))
             }

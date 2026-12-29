@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, named_params};
+use sidekicks_contracts::event::declared_variants::ProviderBlock;
 use sidekicks_contracts::event::envelope::EventEnvelope;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::{SessionEvent, SessionEventReadError};
@@ -27,19 +28,17 @@ use sidekicks_contracts::transcript::turn_attribution::{
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::native_helpers::HelperRewind;
 use sidekicks_provider::driver::record_reading::{
-    ConversationAnchor, MessageReceipts, ProviderStep, RecordAnchor, StepEffect,
+    ConversationAnchor, MessageReceipts, RecordAnchor, RecordedActivity, RecordedHelper,
 };
 use sidekicks_provider::driver::session_control::CopiedPrompts;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, json_list_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::text_column;
-use sidekicks_store::events::session::insert::{
-    PROVIDER_MESSAGE_ID_PAYLOAD_KEY, TOOL_CALL_ID_PAYLOAD_KEY,
-};
+use sidekicks_store::events::session::insert::provider_block_of;
 use sidekicks_store::events::session::read::{SessionLogReadError, readable_event_sql};
 
-use self::events::{Pass, visit};
+use self::events::{Pass, step_id_key, visit};
 use crate::agent_tree::read::{AgentTreeReadError, SessionTree};
 use crate::checkpoints::store::kept::{fork_checkpoints, read_provider_message_id};
 use crate::messaging::paused_queue::dispatch_attempts;
@@ -55,6 +54,9 @@ const QUEUE_ITEM_ADMITTED_EVENT_TYPE: &str = SessionEventType::AgentQueueItemAdm
 const QUEUE_ITEM_CANCELED_EVENT_TYPE: &str = SessionEventType::AgentQueueItemCanceled.as_str();
 const TURN_STEERED_EVENT_TYPE: &str = SessionEventType::AgentTurnSteered.as_str();
 const AGENT_MESSAGE_SENT_EVENT_TYPE: &str = SessionEventType::AgentMessageSent.as_str();
+const COMPACTION: &str = SessionEventType::SessionContextCompacted.as_str();
+const HELPER_START: &str = SessionEventType::AgentSubagentStarted.as_str();
+const HELPER_END: &str = SessionEventType::AgentSubagentCompleted.as_str();
 const SESSION_TOOL: &str = SessionEventType::SessionToolUpdated.as_str();
 const COMPLETED: &str = SessionEventType::AgentToolCallCompleted.as_str();
 const FAILED: &str = SessionEventType::AgentToolCallFailed.as_str();
@@ -68,7 +70,10 @@ const RESOLVED_EVENT_TYPE: &str = SessionEventType::AgentRunRecoveryResolved.as_
 // The events an anchor or a turn's position comes from: the person's messages, the run that took
 // each and the ones canceled before delivery, the turn starts and steers that place them, the
 // rollbacks that cut them, and the steps.
-const ANCHOR_EVENT_TYPES: [&str; 13] = [
+const ANCHOR_EVENT_TYPES: [&str; 16] = [
+    COMPACTION,
+    HELPER_START,
+    HELPER_END,
     USER_MESSAGE_SENT_EVENT_TYPE,
     QUEUE_ITEM_ADMITTED_EVENT_TYPE,
     QUEUE_ITEM_CANCELED_EVENT_TYPE,
@@ -327,11 +332,15 @@ impl ActivePrompts {
 pub struct RecoveryPrefix {
     /// Hosted receipts and dispatches awaiting an exact native echo.
     pub received: MessageReceipts,
+    /// Activity seen on this exact conversation, independent of the local agreement.
+    pub observed: RecordedActivity,
+    /// Last live summary piece per run, excluding a pending import's own rows.
+    pub live_thinking: HashMap<RunId, i64>,
     /// Inputs admitted before their conversation existed, by the run they opened.
     pub first_openings: HashMap<RunId, Vec<QueueItemId>>,
     added_steps: u64,
     terminal_tip: Option<String>,
-    imported: Vec<(RunId, SessionEventType, String)>,
+    imported: Vec<(RunId, SessionEventType, String, Option<ProviderBlock>)>,
     unseen: HashMap<RunId, Vec<std::ops::Range<i64>>>,
 }
 
@@ -339,48 +348,6 @@ impl RecoveryPrefix {
     /// The last accepted terminal boundary on a finished desktop leg.
     pub fn terminal_tip(&self) -> Option<&str> {
         self.terminal_tip.as_deref()
-    }
-
-    /// Consume exactly the recorded number of steps in provider order. One message
-    /// can have several rows, or resume under the same id on either side of a tool call.
-    pub fn take_imported(&self, steps: &mut Vec<ProviderStep>) -> bool {
-        let Ok(count) = usize::try_from(self.added_steps) else {
-            return false;
-        };
-        let Some(saved) = steps.get(..count) else {
-            return false;
-        };
-        let mut rows = self.imported.iter();
-        for step in saved {
-            if !matches!(
-                step.effect,
-                StepEffect::ReadOnly | StepEffect::ReadOnlyCommand(_)
-            ) {
-                return false;
-            }
-            let mut matched = false;
-            for draft in &step.rows {
-                let kind = draft.event_type();
-                if step_id_key(kind.as_str()).is_none() {
-                    continue;
-                }
-                let Some((run_id, stored, id)) = rows.next() else {
-                    return false;
-                };
-                if *run_id != step.item.run_id || *stored != kind || *id != step.item.provider_id {
-                    return false;
-                }
-                matched = true;
-            }
-            if !matched {
-                return false;
-            }
-        }
-        if rows.next().is_some() {
-            return false;
-        }
-        steps.drain(..count);
-        true
     }
 
     /// The range was marked before the prefix. Marking it again would hide that prefix too.
@@ -441,6 +408,14 @@ fn opening_sequence(
         .optional()
 }
 
+/// The run being resumed and any pending comparison whose own writes must be excluded.
+pub struct RecoveryRead<'a> {
+    /// Only this run's open summary can be completed during recovery.
+    pub run_id: RunId,
+    /// The pending operation, if the person is already considering a recovery decision.
+    pub comparison: Option<&'a str>,
+}
+
 /// Read this conversation's anchors through the snapshot's last readable sequence, retaining
 /// the original run and log position. A pending comparison's own writes remain separate.
 /// Fails on an unreadable event, turn attribution or database error.
@@ -449,8 +424,10 @@ pub fn read_conversation_anchors(
     session_id: &SessionId,
     head: i64,
     owners: &ConversationRuns,
-    comparison: Option<&str>,
+    recovery: Option<RecoveryRead<'_>>,
 ) -> Result<(Vec<ConversationAnchor>, RecoveryPrefix), ConversationAnchorsReadError> {
+    let current = recovery.as_ref().map(|read| read.run_id);
+    let comparison = recovery.and_then(|read| read.comparison);
     let belongs = |event: &EventEnvelope| {
         comparison.is_some_and(|id| {
             event
@@ -554,7 +531,7 @@ pub fn read_conversation_anchors(
     let mut anchors = Vec::<ConversationAnchor>::new();
     let mut calls = HashMap::new();
     let mut openings = TurnOpenings::default();
-    let mut seen_provider_message_ids = HashSet::new();
+    let mut seen_prose_blocks = HashSet::new();
     visit(reader, session_id, head, Pass::Anchors, |event| {
         let sequence = i64::from(event.sequence);
         match event.event_type.as_str() {
@@ -638,6 +615,12 @@ pub fn read_conversation_anchors(
             || (stamp.unseen.is_some() && !prefix.marked(stamp.run_id, sequence));
         let event_type = event.event_type.as_str();
         if event_type == TURN_STARTED_EVENT_TYPE || event_type == TURN_STEERED_EVENT_TYPE {
+            if !outside_record
+                && event_type == TURN_STARTED_EVENT_TYPE
+                && current == Some(stamp.run_id)
+            {
+                prefix.observed.live_thinking.clear();
+            }
             // A steer names the message it took; a turn start takes its run's oldest waiting one.
             let taken = if event_type == TURN_STEERED_EVENT_TYPE {
                 let SessionEvent::AgentTurnSteered(steered) = strict_event_of(event, sequence)?
@@ -677,16 +660,49 @@ pub fn read_conversation_anchors(
         };
         let kind = SessionEventType::from_wire_name(event_type)
             .ok_or(ConversationAnchorsReadError::NotOfItsType { sequence })?;
+        let block = provider_block_of(kind, &event.payload).map_err(|cause| {
+            ConversationAnchorsReadError::StoredEvent {
+                sequence,
+                cause: cause.into(),
+            }
+        })?;
         if belongs(event) {
             prefix
                 .imported
-                .push((stamp.run_id, kind, provider_id.to_owned()));
+                .push((stamp.run_id, kind, provider_id.to_owned(), block));
+            return Ok(());
+        }
+        if event_type == COMPACTION {
+            prefix
+                .observed
+                .compactions
+                .insert(provider_id.to_owned(), stamp.run_id);
+            return Ok(());
+        }
+        if matches!(event_type, HELPER_START | HELPER_END) {
+            if let Some(helper) = event.payload.get("subagentId").and_then(|id| id.as_str()) {
+                let key = (kind, helper.to_owned(), provider_id.to_owned());
+                let owner = if event.payload.contains_key("childRunId") {
+                    RecordedHelper::Admitted
+                } else {
+                    RecordedHelper::Passive(stamp.run_id)
+                };
+                prefix.observed.helpers.insert(key, owner);
+            }
             return Ok(());
         }
         if matches!(
             event_type,
             TOOL_CALL_OPENING_EVENT_TYPE | COMPLETED | FAILED | BACKGROUNDED
         ) {
+            if event_type == COMPLETED
+                && let Some(name) = event.payload.get("toolName").and_then(|name| name.as_str())
+            {
+                prefix
+                    .observed
+                    .completed
+                    .insert((name.to_owned(), provider_id.to_owned()));
+            }
             let server = event
                 .payload
                 .get("mcpServerLabel")
@@ -732,17 +748,33 @@ pub fn read_conversation_anchors(
                     .is_some_and(|ids| ids.contains(id))
             })
         {
+            prefix.live_thinking.insert(stamp.run_id, sequence);
+            if current == Some(stamp.run_id)
+                && let Some(block) = block
+            {
+                prefix
+                    .observed
+                    .live_thinking
+                    .entry((provider_id.to_owned(), block.index.get()))
+                    .and_modify(|position| {
+                        if *position != Some(block) {
+                            *position = None;
+                        }
+                    })
+                    .or_insert(Some(block));
+            }
             return Ok(());
         }
         if matches!(
             event_type,
             AGENT_MESSAGE_SENT_EVENT_TYPE | THINKING_EVENT_TYPE
-        ) && !seen_provider_message_ids.insert((
+        ) && !seen_prose_blocks.insert((
             stamp.run_id,
             stamp.epoch.0.get(),
             stamp.position.0.get(),
             kind,
             provider_id.to_owned(),
+            block.map(|block| (block.index, block.attempt)),
         )) {
             return Ok(());
         }
@@ -750,6 +782,7 @@ pub fn read_conversation_anchors(
             anchor: RecordAnchor::Step {
                 kind,
                 id: provider_id.to_owned(),
+                block,
             },
             run_id: stamp.run_id,
             sequence,
@@ -858,20 +891,6 @@ fn strict_event_of(
 ) -> Result<SessionEvent, ConversationAnchorsReadError> {
     SessionEvent::from_envelope(event)
         .map_err(|cause| ConversationAnchorsReadError::StoredEvent { sequence, cause })
-}
-
-// The provider identity retained on the prompt, invocation, result or message piece.
-fn step_id_key(event_type: &str) -> Option<&'static str> {
-    match event_type {
-        USER_MESSAGE_SENT_EVENT_TYPE => Some("providerPromptDigest"),
-        TOOL_CALL_OPENING_EVENT_TYPE | COMPLETED | FAILED | BACKGROUNDED => {
-            Some(TOOL_CALL_ID_PAYLOAD_KEY)
-        }
-        AGENT_MESSAGE_SENT_EVENT_TYPE | THINKING_EVENT_TYPE => {
-            Some(PROVIDER_MESSAGE_ID_PAYLOAD_KEY)
-        }
-        _ => None,
-    }
 }
 
 #[cfg(test)]

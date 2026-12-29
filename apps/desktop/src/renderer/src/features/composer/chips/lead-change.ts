@@ -1,3 +1,11 @@
+import {
+  AGENT_PROVIDER_BINDING_CHANGED_EVENT,
+  AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT,
+} from "@ai-sidekicks/contracts/agent/provider-binding";
+import {
+  payloadOf,
+  type ProjectedSessionEvent,
+} from "#renderer/store/session/entities/vocabulary.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
@@ -16,6 +24,19 @@ const CHANGE = new HeldValueKey<LeadChange>();
 /** Sends and lead controls in every view of the same session share one pending write. */
 export function leadChangeFor(session: SessionStore): LeadChange {
   return session.heldValues.valueOf(CHANGE, () => new LeadChange());
+}
+
+/** A first-request refusal can restore the previous payer without a second switch. */
+export function leadBindingSequence(
+  standing: readonly ProjectedSessionEvent[],
+  agentId: string | undefined,
+): number | undefined {
+  return standing.findLast((event) => {
+    const change =
+      payloadOf(event, AGENT_PROVIDER_BINDING_CHANGED_EVENT) ??
+      payloadOf(event, AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT);
+    return change !== undefined && change.agentId === agentId;
+  })?.sequence;
 }
 
 class LeadChange {

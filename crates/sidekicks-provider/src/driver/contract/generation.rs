@@ -13,6 +13,10 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+mod recap;
+
+pub use recap::{AutoRecap, AutoRecapPolicy, RecapFormat, RecapText};
+
 /// The model and window of a generation request and the account for this pass.
 #[derive(Clone)]
 pub struct GenerationTarget {

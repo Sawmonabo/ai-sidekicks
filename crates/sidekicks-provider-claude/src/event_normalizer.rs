@@ -99,8 +99,8 @@ pub(crate) struct ClaudeSubagentLifecycleNormalization {
     pub(crate) subagent_id: String,
     /// The helper-tool call that started it, if known.
     pub(crate) parent_tool_use_id: Option<String>,
-    /// A start names the registered launcher or the session thread when its call or an earlier
-    /// registration confirms that linkage. The router refuses an unlinked start.
+    /// A call, typed command or earlier registration can establish the session as launcher.
+    /// The router refuses an unlinked start.
     pub(crate) announcement: Option<ChildThreadAnnouncement>,
 }
 
@@ -446,7 +446,7 @@ pub(crate) fn compose_claude_wire_frame_kind<'frame>(
 pub(crate) fn normalize_claude_subagent_lifecycle(
     lifecycle_signal: &ClaudeSubagentLifecycleSignal,
     session_thread_id: &str,
-    was_registered: bool,
+    has_session_parent: bool,
     is_registered_helper: impl Fn(&str) -> bool,
 ) -> ClaudeSubagentLifecycleNormalization {
     let ClaudeSubagentLifecycleSignal {
@@ -469,7 +469,7 @@ pub(crate) fn normalize_claude_subagent_lifecycle(
                 .filter(|parent| *parent != subagent_id && is_registered_helper(parent))
                 .cloned()
                 .or_else(|| {
-                    (parent_tool_use_id.is_some() || was_registered)
+                    (parent_tool_use_id.is_some() || has_session_parent)
                         .then(|| session_thread_id.to_owned())
                 });
             (

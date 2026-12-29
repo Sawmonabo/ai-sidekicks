@@ -17,7 +17,6 @@ use sidekicks_contracts::event::usage::ModelRerouteScope;
 use sidekicks_contracts::run::failure_cause::TooLongTurnCutFailureCause;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
-use sidekicks_contracts::session::events::SessionProviderStatusReportedPayload;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics,
@@ -55,6 +54,7 @@ use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::arrivals::ClaudeRoutedFrame;
 use crate::session::state::LiveClaudeSession;
+use crate::session::transport::declarations::ClaudeFrameSource;
 use crate::spent_retries_signal::classify_claude_spent_retries;
 
 mod backgrounded;
@@ -67,6 +67,8 @@ mod helper_messages;
 mod helper_runs;
 mod message_frames;
 mod notes;
+pub(crate) mod origin;
+pub(crate) mod request;
 pub(crate) mod resumed_conversation;
 pub(crate) mod resumes;
 mod rows;
@@ -132,15 +134,16 @@ impl ClaudeDeliveryStream {
         &self,
         session: &ClaudeSessionStream,
         live: &LiveClaudeSession,
-        routed: ClaudeRoutedFrame,
+        routed: Box<ClaudeRoutedFrame>,
         is_reviewed: bool,
     ) -> ClaudeFrameAfter {
+        // Keep the frame in its reader allocation while delivery awaits each consumer.
         let ClaudeRoutedFrame {
-            frame,
+            ref frame,
             routed,
             is_turn_ending,
             turn_at_read,
-        } = routed;
+        } = *routed;
         let mut after = ClaudeFrameAfter::default();
         self.land_continued(session).await;
         if let Some(settled) = routed.settled_output_speed
@@ -174,8 +177,20 @@ impl ClaudeDeliveryStream {
         if let Some(helper_id) = &frame.observation.backgrounded_helper_id {
             self.move_helper_to_background(session, helper_id).await;
         }
+        if let Some(row) = routed.matched {
+            lock(&session.result_pricing).confirm_waiting(row);
+        }
         self.record_metered(session, turn_at_read.lead.as_ref(), routed.metered)
             .await;
+        if let ThreadFrameRoute::ChildTranscript { child_thread_id } = &routed.route
+            && let Some(context) = routed.helper_context
+        {
+            self.take_helper_context(session, child_thread_id, context)
+                .await;
+        }
+        if frame.observation.source == ClaudeFrameSource::UsageOnly {
+            return after;
+        }
         let frame_kind = frame.observation.frame_kind.as_str();
         // The router quarantined every kind the census leaves out, but a `result`, before it came
         // here.
@@ -232,15 +247,19 @@ impl ClaudeDeliveryStream {
         else {
             return after;
         };
-        self.close_command_windows(session, &kind, message.as_ref(), &members);
-        self.read_resume_frame(
-            session,
-            &kind,
-            &routed.route,
-            message.as_ref(),
-            &turn_at_read,
-        )
-        .await;
+        if frame.observation.source.is_native() {
+            self.close_command_windows(session, &kind, message.as_ref(), &members);
+        }
+        if frame.observation.source.has_content() {
+            self.read_resume_frame(
+                session,
+                &kind,
+                &routed.route,
+                message.as_ref(),
+                &turn_at_read,
+            )
+            .await;
+        }
         if let ThreadFrameRoute::ChildTranscript { child_thread_id } = &routed.route {
             if let Some(message) = message {
                 self.take_helper_message(
@@ -254,6 +273,7 @@ impl ClaudeDeliveryStream {
             }
             return after;
         }
+        self.observe_turn_origin(session, &kind, frame, is_turn_ending);
         // Plugin installs can finish outside a turn. Their error text may contain private data.
         if kind == ClaudeWireFrameKind::SystemPluginInstall {
             if read_non_empty_string(&members, "status") == Some("failed") {
@@ -513,17 +533,7 @@ impl ClaudeDeliveryStream {
             }
             ClaudeWireFrameKind::SystemStatus => {
                 if let Some(status) = read_claude_provider_status(&members) {
-                    let row = LateAppendableRow::SessionProviderStatusReported(
-                        SessionProviderStatusReportedPayload {
-                            session_id: session.session_id,
-                            run_id: Some(lead.run_id),
-                            provider: DESCRIPTOR.provider_id(),
-                            status,
-                            detail: None,
-                            source_epoch: None,
-                            source_position: None,
-                        },
-                    );
+                    let row = rows::provider_status(session, &lead, status, None);
                     self.send_row(session, &lead, row, frame_kind).await;
                 }
             }
@@ -589,15 +599,7 @@ impl ClaudeDeliveryStream {
             ClaudeWireFrameKind::StreamEvent => self.stream_event(session, &lead, &frame.text),
             ClaudeWireFrameKind::Assistant => {
                 if let Some(mut message) = message {
-                    let usage = frame.observation.message_usage.as_ref();
-                    self.assistant(
-                        session,
-                        &lead,
-                        &mut message,
-                        usage,
-                        &frame.observation.mcp_tool_calls,
-                    )
-                    .await;
+                    self.assistant(session, &lead, &mut message, &frame.observation).await;
                 }
             }
             ClaudeWireFrameKind::User => {

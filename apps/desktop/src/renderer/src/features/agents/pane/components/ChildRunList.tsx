@@ -8,6 +8,7 @@ import { WorkingIndicator } from "#renderer/components/WorkingIndicator/WorkingI
 import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
 import {
   childActivityWords,
+  childTuningWords,
   childClockEnd,
   childClockStart,
   childFailureWords,
@@ -15,7 +16,6 @@ import {
 } from "#renderer/lib/child-run-words.js";
 import { WAITING_ON_YOU_WORDS } from "#renderer/lib/conversation-status.js";
 import { nextSecondMark, parseInstant } from "#renderer/lib/instant.js";
-import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { isRunSettled } from "#renderer/lib/run-state.js";
 import {
   formatCount,
@@ -119,10 +119,9 @@ export function ChildRunTuning({
   readonly head: ChildRunLink["head"];
 }): React.JSX.Element {
   const provider = useProviderName(head.providerName);
-  const effort = head.effort === undefined ? undefined : effortWord(head.effort);
   return (
     <span className="meridian-child-runs__tuning">
-      {[provider, head.modelId, effort].filter(Boolean).join(" · ")}
+      {[provider, childTuningWords(head)].filter(Boolean).join(" · ")}
     </span>
   );
 }

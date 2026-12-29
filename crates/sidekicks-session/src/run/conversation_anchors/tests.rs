@@ -133,6 +133,7 @@ fn two_turns_read_oldest_first_and_a_superseded_turn_is_left_out() {
             anchor(
                 RecordAnchor::Step {
                     kind: SessionEventType::AgentMessageSent,
+                    block: None,
                     id: "msg-1".to_owned()
                 },
                 first_message
@@ -141,6 +142,7 @@ fn two_turns_read_oldest_first_and_a_superseded_turn_is_left_out() {
             anchor(
                 RecordAnchor::Step {
                     kind: SessionEventType::AgentMessageSent,
+                    block: None,
                     id: "msg-3".to_owned()
                 },
                 third_message

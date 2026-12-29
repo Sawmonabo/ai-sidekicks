@@ -35,6 +35,9 @@ pub(crate) const NO_SETTING_SOURCES: [&str; 2] = [SETTING_SOURCES, ""];
 /// Keep project and local files above a neutral working folder out of an account read.
 pub(crate) const USER_SETTING_SOURCES: [&str; 2] = [SETTING_SOURCES, "user"];
 
+/// Ask a persistent process to report its transcript appends.
+pub(crate) const SESSION_MIRROR: &str = "--session-mirror";
+
 /// The flag that names a file of MCP servers Claude Code loads beside its own sources; given twice,
 /// the later file wins a name both hold.
 pub(crate) const CLAUDE_MCP_CONFIG_FLAG: &str = "--mcp-config";
@@ -45,6 +48,7 @@ pub(crate) const CLAUDE_SETTINGS_FLAG: &str = "--settings";
 
 /// How a spawn's conversation starts: a new one, a resume of one, one kept nowhere (a throwaway
 /// copy of a conversation or a new one), or a fork at one message.
+#[derive(Clone)]
 pub(crate) enum ClaudeConversationStart {
     /// A new conversation under the id the daemon chose.
     New {

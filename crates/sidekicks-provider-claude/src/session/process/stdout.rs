@@ -27,7 +27,7 @@ use sidekicks_provider::port::raw_provider_messages::{
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::io::AsyncRead;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio_util::codec::{AnyDelimiterCodec, AnyDelimiterCodecError, FramedRead};
+use tokio_util::codec::{AnyDelimiterCodec, AnyDelimiterCodecError, Decoder, FramedRead};
 use tokio_util::sync::CancellationToken;
 
 use super::ClaudeInputWriter;
@@ -91,6 +91,41 @@ impl ClaudeStreamFrame {
 /// The ceiling on one output line, in bytes; Claude Code publishes no limit. It stops a process
 /// from growing one line until the daemon runs out of memory.
 pub(crate) const CLAUDE_OUTPUT_LINE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+// The codec drains an overlong line through its next delimiter. Keep that recovery
+// inside the decoder for optional mirror batches. A framing error on an ordinary
+// message must still stop the process because it could have carried a control.
+struct OutputLines(AnyDelimiterCodec);
+
+enum OutputLine {
+    Frame(bytes::Bytes),
+    SkippedMirror,
+}
+
+impl Decoder for OutputLines {
+    type Item = OutputLine;
+    type Error = AnyDelimiterCodecError;
+
+    fn decode(&mut self, buffer: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        match self.0.decode(buffer) {
+            Err(AnyDelimiterCodecError::MaxChunkLengthExceeded)
+                if buffer.starts_with(br#"{"type":"transcript_mirror","#) =>
+            {
+                Ok(Some(OutputLine::SkippedMirror))
+            }
+            line => line.map(|line| line.map(OutputLine::Frame)),
+        }
+    }
+
+    fn decode_eof(
+        &mut self,
+        buffer: &mut bytes::BytesMut,
+    ) -> Result<Option<Self::Item>, Self::Error> {
+        self.0
+            .decode_eof(buffer)
+            .map(|line| line.map(OutputLine::Frame))
+    }
+}
 
 // A repeated initialize can replay an open request under the same wire id.
 struct OpenRequest {
@@ -226,21 +261,22 @@ impl ClaudeOutputReader {
         }
     }
 
-    /// Reads `output` to its end, or until a line passes the ceiling, which records the
-    /// diagnostic, or the output fails to read, which logs it; either asks the process to stop.
-    /// Each line that is not blank goes to `raw_messages` as read, before it is routed.
+    /// Mirror envelopes and unreadable frames never enter the raw message recorder.
+    /// A failed read or an oversized ordinary frame stops the process.
+    /// Returns true only for clean EOF without a single record.
     pub(crate) async fn read<Output: AsyncRead + Unpin>(
         mut self,
         output: Output,
         raw_messages: Arc<PortRegistration<Arc<dyn RawProviderMessages>>>,
         input: ClaudeInputWriter,
-    ) {
+    ) -> bool {
+        let mut empty = true;
         let codec = AnyDelimiterCodec::new_with_max_length(
             b"\n".to_vec(),
             Vec::new(),
             CLAUDE_OUTPUT_LINE_MAX_BYTES,
         );
-        let mut lines = FramedRead::new(output, codec);
+        let mut lines = FramedRead::new(output, OutputLines(codec));
         let mut running_hooks = HashSet::new();
         let mut replies = DirectReplies {
             input,
@@ -255,13 +291,21 @@ impl ClaudeOutputReader {
                         continue;
                     }
                     self.stop_reader(DriverDiagnosticKind::ControlAnswerFailed, "could not write a control error to Claude Code");
-                    return;
+                    return false;
                 }
                 line = lines.next() => line,
             };
-            let Some(line) = line else { return };
+            let Some(line) = line else { return empty };
+            empty = false;
             match line {
-                Ok(line) => {
+                Ok(OutputLine::SkippedMirror) => {
+                    self.unmapped_lines.report(&self.compose_record(
+                        DriverDiagnosticKind::ProviderFrameOversized,
+                        "oversized transcript batch skipped, some activity may be missing",
+                        Some(CLAUDE_OUTPUT_LINE_MAX_BYTES),
+                    ));
+                }
+                Ok(OutputLine::Frame(line)) => {
                     if self
                         .read_line(&line, &mut running_hooks, &raw_messages, &mut replies)
                         .await
@@ -271,7 +315,7 @@ impl ClaudeOutputReader {
                             DriverDiagnosticKind::ControlOnlyReadFailed,
                             "the Claude Code process exceeded its pending output limit",
                         );
-                        return;
+                        return false;
                     }
                 }
                 // The codec reads nothing more after its error, which is no clean end of output.
@@ -284,7 +328,7 @@ impl ClaudeOutputReader {
                     if let Some(ends) = self.ends.upgrade() {
                         ends.ask(ChildEnd::Stop);
                     }
-                    return;
+                    return false;
                 }
                 // A process whose output cannot be read sends the session nothing more, so it is
                 // ended rather than left running with its turn open.
@@ -298,7 +342,7 @@ impl ClaudeOutputReader {
                     if let Some(ends) = self.ends.upgrade() {
                         ends.ask(ChildEnd::Stop);
                     }
-                    return;
+                    return false;
                 }
             }
         }
@@ -324,20 +368,32 @@ impl ClaudeOutputReader {
             return ControlFlow::Continue(());
         }
         let text = decode_inbound_json(stripped);
-        let frame = ClaudeStreamFrameRead::read(&text);
-        if self.reset
-            && !frame
-                .as_ref()
-                .is_some_and(ClaudeStreamFrameRead::reports_lost_writes)
-        {
+        // A mirror includes unrelated history and local paths. Only the session's reader
+        // can select current helper messages. Never copy these batches into raw recording.
+        let Some(frame) = ClaudeStreamFrameRead::read(&text) else {
+            // An invalid routing field can hide a mirror from the normal classifier.
+            self.unmapped_lines.report(&self.compose_record(
+                DriverDiagnosticKind::UnmappedWireKind,
+                "an unreadable output frame was dropped at the read loop",
+                None,
+            ));
+            return ControlFlow::Continue(());
+        };
+        if frame.frame_type() == "transcript_mirror" {
+            if !self.reset && self.turn_holds.is_some() {
+                self.listener.take_frame(ClaudeStreamFrame {
+                    text: text.into_owned(),
+                    observation: frame.into_observation(),
+                    callback: None,
+                });
+            }
+            return ControlFlow::Continue(());
+        }
+        if self.reset && !frame.reports_lost_writes() {
             record_raw_provider_message(raw_messages, || DESCRIPTOR.provider_id(), line).await;
             return ControlFlow::Continue(());
         }
-        if self.turn_holds.is_some()
-            && frame
-                .as_ref()
-                .is_some_and(ClaudeStreamFrameRead::resets_conversation)
-        {
+        if self.turn_holds.is_some() && frame.resets_conversation() {
             // Never wait for recording or a busy session task before revoking the writer.
             // Continue draining final disk warnings but leave the old turn to recovery.
             self.reset = true;
@@ -347,21 +403,19 @@ impl ClaudeOutputReader {
             replies.input.close();
             replies.pending.clear();
         }
-        if let Some(frame) = &frame {
-            if let Some(reason) = frame.sandbox_refusal() {
-                self.requests.note_sandbox_refusal(reason);
-            }
-            frame.report_declarations(&*self.listener);
+        if let Some(reason) = frame.sandbox_refusal() {
+            self.requests.note_sandbox_refusal(reason);
         }
+        frame.report_declarations(&*self.listener);
         let output = self.listener.output();
         // Invalidate old answers before either raw recording or ordered delivery can wait.
-        let event = match frame.as_ref().map(ClaudeStreamFrameRead::frame_type) {
-            Some("control_response") => {
+        let event = match frame.frame_type() {
+            "control_response" => {
                 self.settle_answer(&text);
                 None
             }
-            Some("control_request") => self.control_frames.read_request(&text),
-            Some("control_cancel_request") => self.control_frames.read_cancel(&text),
+            "control_request" => self.control_frames.read_request(&text),
+            "control_cancel_request" => self.control_frames.read_cancel(&text),
             _ => None,
         };
         let request = if let Some(event) = event {
@@ -371,17 +425,6 @@ impl ClaudeOutputReader {
         };
         // Kept as read, a line's carriage return with it.
         let record = record_raw_provider_message(raw_messages, || DESCRIPTOR.provider_id(), line);
-        let Some(frame) = frame else {
-            record.await;
-            // Fails closed: a line that is no frame is never routed as one.
-            let record = self.compose_record(
-                DriverDiagnosticKind::UnmappedWireKind,
-                "an output line that is not a JSON object was dropped at the read loop",
-                None,
-            );
-            self.unmapped_lines.report(&record);
-            return ControlFlow::Continue(());
-        };
         match (frame.frame_type(), output) {
             // Direct replies never enter a second listener.
             ("control_response", _)

@@ -64,12 +64,17 @@ export interface CommandSources extends CommandScope {
 }
 
 /** Only the current provider's bindings and this project's files can contribute rows. */
-export function composeCommandList(input: CommandSources): readonly CommandListEntry[] {
+export function composeCommandList(
+  input: CommandSources,
+  typed?: string,
+): readonly CommandListEntry[] {
   const { list, projectId, providerName } = input;
   const commands: CommandListEntry[] = [];
   const names = new Set<string>();
   const providerAliases = new Map<string, string[]>();
   for (const alias of [
+    // Include the current spelling even for an open set of aliases like /gooal.
+    ...(typed ? [typed] : []),
     ...input.aliases.keys(),
     ...Object.keys(input.section?.commandRoutes ?? {}),
   ]) {
@@ -81,9 +86,16 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
   }
   for (const command of input.runnableCommands) {
     const name = consoleWord(command.id);
-    if (name === undefined || names.has(name)) continue;
-    const resolution = resolveCommand(name, input);
-    if (resolution.kind === "typed" || resolution.kind === "blocked") continue;
+    if (name === undefined || name !== command.id || names.has(name)) continue;
+    // If a project owns the primary word, offer the first surviving shortcut.
+    // Keep its action id separate from the actual spelling written into the line.
+    const [spelling, ...aliases] = [
+      ...new Set([name, ...aliasesOf(name), ...(providerAliases.get(name) ?? [])]),
+    ].filter((candidate) => {
+      const match = resolveCommand(candidate, input);
+      return (match.kind === "control" || match.kind === "answer") && match.word === name;
+    });
+    if (!spelling || names.has(spelling)) continue;
     if (name === "persistent" && !input.persistent) continue;
     const offered =
       name === "daybreak"
@@ -95,20 +107,15 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
           )
         : undefined;
     if (name === "daybreak" && offered === undefined) continue;
-    names.add(name);
+    names.add(spelling);
     commands.push({
       source: "console",
       key: "console:" + name,
-      name,
+      name: spelling,
       description:
         name === "persistent" ? input.persistent : (offered?.description ?? command.title),
-      commandId: command.id,
-      aliases: [...new Set([...aliasesOf(name), ...(providerAliases.get(name) ?? [])])].filter(
-        (alias) => {
-          const match = resolveCommand(alias, input);
-          return match.kind === "control" && match.word === name;
-        },
-      ),
+      commandId: name,
+      aliases,
     });
   }
   if (providerName === undefined) return commands;
@@ -157,8 +164,8 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
       resolveCommand(form.callForm.slice(1), input).kind !== "typed"
     )
       continue;
-    if (form !== undefined) nativeNames.add(form.callForm.slice(1));
-    if (skill.originProvider === providerName) nativeNames.add(skill.name);
+    if (form?.callForm.startsWith("/")) nativeNames.add(form.callForm.slice(1));
+    if (list?.skillsUseSlash && skill.originProvider === providerName) nativeNames.add(skill.name);
     if (
       isDisabledInProject(skill, projectId, providerName) ||
       !skill.availability.some((choice) => choice.provider === providerName && choice.available)
@@ -312,6 +319,14 @@ export function filterCommandList(
     }
     return words.some((word) => word.toLowerCase().startsWith(wanted));
   });
+}
+
+/** Complete a partial word, but keep the exact alias when it already names this action. */
+export function commandSpelling(
+  entry: Extract<CommandListEntry, { source: "console" | "provider" }>,
+  prefix: string,
+): string {
+  return entry.aliases?.includes(prefix) ? prefix : entry.name;
 }
 
 interface Row {

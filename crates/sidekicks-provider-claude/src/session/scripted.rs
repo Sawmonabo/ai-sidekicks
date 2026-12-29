@@ -51,7 +51,7 @@ use self::daemon_services::{
     RecordingPorts, RecordingUsage, ScriptedAttachments, test_callback_tool_binding,
 };
 use self::driver::{RecordedRelaunches, ScriptedDriver, create_params};
-use self::starts::{SCRIPTED_BUILD_VERSION, ScriptedStarts};
+use self::starts::{SCRIPTED_BUILD_VERSION, ScriptedStartRecord, ScriptedStarts};
 use crate::DESCRIPTOR;
 use crate::delivery::requests::ClaudeInboundRequests;
 use crate::delivery::stream::ClaudeSessionStream;
@@ -83,7 +83,7 @@ pub(crate) mod driver;
 pub(crate) mod held_calls;
 pub(crate) mod starts;
 
-/// The provider session every scripted process runs under.
+/// The current process's conversation in reusable frame fixtures.
 pub(crate) const SCRIPTED_PROVIDER_SESSION_ID: &str = "provider-session";
 
 /// One live session on a scripted process, opened through the driver's own create over a
@@ -129,7 +129,7 @@ pub(crate) struct ScriptedSession {
     pub(crate) starts: Arc<ScriptedStarts>,
     /// The relaunches the driver reported to the session directory.
     pub(crate) relaunches: Arc<RecordedRelaunches>,
-    listener: Arc<dyn ClaudeProcessListener>,
+    started: ScriptedStartRecord,
     control_frames: Mutex<ClaudeControlFrameReader>,
     // How many control requests the session's start wrote.
     start_requests: usize,
@@ -383,7 +383,7 @@ impl ScriptedSession {
             starts,
             relaunches,
             parts,
-            listener: started.listener,
+            started,
             control_frames: Mutex::new(control_frames),
             start_requests,
             _folder: folder,
@@ -400,24 +400,24 @@ impl ScriptedSession {
 
     /// Hands the reader's next stream frame over, as the process wrote it.
     pub(crate) fn frame(&self, frame: &Value) {
-        hand_scripted_frame(&*self.listener, &self.start.routes, self.session_id, frame);
+        hand_scripted_frame(&self.started, &self.start.routes, self.session_id, frame);
     }
 
     /// Ends the session's process, as its reader would on an exit nothing asked for.
     pub(crate) fn exit(&self) {
-        exit_scripted_process(&*self.listener);
+        exit_scripted_process(&*self.started.listener);
     }
 
     /// Hands over a `control_request` the process sent.
     pub(crate) fn request(&self, request_id: &str, request: &Value) {
         let event = self.read_request(request_id, request);
-        self.listener.take_request(event);
+        self.started.listener.take_request(event);
     }
 
     /// Hands over Claude Code's withdrawal of `request_id`.
     pub(crate) fn cancel(&self, request_id: &str) {
         let event = self.read_cancel(request_id);
-        self.listener.take_request(event);
+        self.started.listener.take_request(event);
     }
 
     /// A `control_request` the process sent, as the reader reads it.
@@ -495,15 +495,16 @@ fn scripted_staged_changes() -> StagedChangesWorktrees {
     )
 }
 
-/// Hands `listener` one stream frame as the reader would, releasing the turn's hold on
+/// Hands `start` one stream frame as the reader would, releasing the turn's hold on
 /// `session_id` first by the reader's own rule.
 pub(crate) fn hand_scripted_frame(
-    listener: &dyn ClaudeProcessListener,
+    start: &ScriptedStartRecord,
     routes: &ClaudeRunRoutes,
     session_id: SessionId,
     frame: &Value,
 ) {
-    let text = frame.to_string();
+    let listener = &*start.listener;
+    let text = start.frame_text(frame);
     let read = ClaudeStreamFrameRead::read(&text).expect("a test frame is an object");
     read.report_declarations(listener);
     let frame = ClaudeStreamFrame::read(text, read, listener);

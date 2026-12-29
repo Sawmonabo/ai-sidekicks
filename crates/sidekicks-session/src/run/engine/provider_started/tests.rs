@@ -117,12 +117,11 @@ async fn a_subagent_whose_sandboxed_root_is_gone_is_refused_and_ended() {
         .set_session_postures(Arc::downgrade(&session_postures) as Weak<_>)
         .expect("a new engine holds no posture source yet");
     let parent = start_ask_parent(&database, &engine, &session_postures, &git_folder).await;
+    let session_id = run_session(&database, parent);
 
     let moved = posture_at(PermissionLevel::Sandboxed, &git_folder);
     session_postures.move_to(moved.clone());
-    engine
-        .execution_postures
-        .move_session(&test_session_id(), moved);
+    engine.execution_postures.move_session(&session_id, moved);
     std::fs::remove_dir(&git_folder).expect("the git folder is removed");
     let started = engine
         .start_provider_subagent_run(parent, helper("helper-1", None, "call-1"))
@@ -511,6 +510,7 @@ fn helper(
         ask: None,
         model_id: None,
         effort: None,
+        setting_sources: sidekicks_contracts::run::queued::RunSettingSources::default(),
         start_call_id: Some(ToolCallId::new(start_call_id.to_owned()).expect("a call id")),
     }
 }
@@ -602,9 +602,18 @@ impl RunSetupGate for ParentRunGate {
     }
 }
 
+fn run_session(database: &TestDatabase, run_id: RunId) -> SessionId {
+    RunStateReader::new(&database.reader())
+        .read_run(&run_id)
+        .expect("the run reads")
+        .expect("the run is stored")
+        .session_id
+}
+
 // Writes `run_id`'s execution context, bound in a workspace of its own on a mount of its own, and
 // answers that workspace.
 fn bind_run_in_new_workspace(database: &TestDatabase, run_id: RunId) -> WorkspaceId {
+    let session_id = run_session(database, run_id);
     let workspace_id = WorkspaceId::try_from(mint_uuid_v7()).expect("a minted UUID is an id");
     let mount_id = mint_uuid_v7().to_string();
     let connection = database.reader();
@@ -628,7 +637,7 @@ fn bind_run_in_new_workspace(database: &TestDatabase, run_id: RunId) -> Workspac
              INSERT INTO branch_contexts (id, workspace_id, base_branch, head_branch, created_at, \
              updated_at) VALUES ('{workspace_id}', '{workspace_id}', 'main', 'main', \
              '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}')",
-            session_id = test_session_id().text().as_str(),
+            session_id = session_id.text().as_str(),
         ))
         .expect("the run's workspace is stored");
     connection
@@ -639,7 +648,7 @@ fn bind_run_in_new_workspace(database: &TestDatabase, run_id: RunId) -> Workspac
              '/checkout', '/checkout/.git', ?3, ?4, json_object())",
             params![
                 run_id.text().as_str(),
-                test_session_id().text().as_str(),
+                session_id.text().as_str(),
                 workspace_id.text().as_str(),
                 PARENT_ROWS_AT
             ],

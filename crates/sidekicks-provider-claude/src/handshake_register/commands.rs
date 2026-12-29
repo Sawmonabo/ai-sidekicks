@@ -16,13 +16,14 @@ use sidekicks_contracts::provider::driver::length_limits::{
 };
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::{ComposedText, FreeFormText};
+use sidekicks_contracts::wire::text::{ComposedText, FreeFormText, is_ecmascript_whitespace};
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
 use sidekicks_std::mutex_lock::lock;
 
 use crate::DESCRIPTOR;
+use crate::session::answered_commands::{ClaudeAnsweredCommand, read_claude_answered_command};
 use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
 use crate::session::state::LiveClaudeSession;
 use crate::spawn::launch::initialize_reply::{
@@ -142,21 +143,40 @@ impl ClaudeCommands {
         !held.terminal.contains(name) && held.exact(name).is_some_and(ClaudeListedCommand::builtin)
     }
 
-    /// A typed name can be ordinary text. Reject only a known restriction, with an
-    /// exact command or skill taking precedence over an alias on another command.
-    pub(crate) fn typed_refusal(&self, name: &str) -> Option<&'static str> {
-        lock(&self.current).typed_command(name).err()
+    /// Resolve the original spelling anew on every use, including just before writing stdin.
+    /// Exact project commands and skills take precedence over another command's aliases.
+    pub(crate) fn answered_command(
+        &self,
+        typed: &str,
+        styles: &[String],
+    ) -> Result<Option<ClaudeAnsweredCommand>, &'static str> {
+        let (name, arguments) = typed
+            .split_once(is_ecmascript_whitespace)
+            .unwrap_or((typed, ""));
+        let held = lock(&self.current);
+        let word = match held.typed_command(name)? {
+            Some(row) if is_custom(row) => return Ok(None),
+            Some(row) => row.name.as_str(),
+            None if held.skills.iter().any(|skill| skill == name) => return Ok(None),
+            // Only a complete declaration can withdraw the protected /config alias.
+            None if name == "settings" && held.rows.as_ref().is_some_and(|rows| rows.complete) => {
+                return Ok(None);
+            }
+            None => name,
+        };
+        match word {
+            "clear" | "reset" | "new" => Err("Start a new session instead of resetting this one."),
+            "goal" | "voice" => Err("Use the session control for this command."),
+            _ => Ok(read_claude_answered_command(word, arguments, styles)),
+        }
     }
 
-    /// Only a declared builtin alias can name another session operation. An exact
-    /// command or skill shadows every alias, just as it does on the typed route.
-    pub(crate) fn answer_word(&self, name: &str) -> Result<Option<String>, &'static str> {
-        let held = lock(&self.current);
-        match held.typed_command(name)? {
-            Some(row) if is_custom(row) => Ok(None),
-            Some(row) => Ok(Some(row.name.clone())),
-            None if held.skills.iter().any(|skill| skill == name) => Ok(None),
-            None => Ok(Some(name.to_owned())),
+    /// Reject a stale alias that now invokes a session-only operation, even on a held write.
+    pub(crate) fn typed_refusal(&self, typed: &str, styles: &[String]) -> Option<&'static str> {
+        match self.answered_command(typed, styles) {
+            Ok(None) => None,
+            Ok(Some(_)) => Some("Use the session control for this setting."),
+            Err(reason) => Some(reason),
         }
     }
 
@@ -183,7 +203,11 @@ impl ClaudeCommands {
     /// A bare name cannot prove that a custom command shadows a built-in reset alias.
     pub(crate) fn custom(&self, name: &str) -> bool {
         let held = lock(&self.current);
-        !held.terminal.contains(name) && held.exact(name).is_some_and(is_custom)
+        !held.terminal.contains(name)
+            && match held.exact(name) {
+                Some(row) => is_custom(row),
+                None => held.skills.iter().any(|skill| skill == name),
+            }
     }
 
     fn entries(

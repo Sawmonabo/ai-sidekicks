@@ -6,7 +6,11 @@ import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
 import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
-import { useSessionEntity } from "#renderer/store/session/hooks/useOpenSessionStore.js";
+import { selectIsStreamingReasoning } from "#renderer/store/session/selectors.js";
+import {
+  useSessionEntity,
+  useSessionStore,
+} from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import {
   childActivityWords,
   childClockEnd,
@@ -67,13 +71,19 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
     state: child.state,
     runVersion: child.runVersion,
   };
-  const controls = runControlCommandRows(run);
+  // An imported interruption has no held helper to interrupt again.
+  const controlRun =
+    child.kind === "providerChild" && child.state === "interrupted" && !props.isStopTarget
+      ? undefined
+      : run;
+  const controls = runControlCommandRows(controlRun);
   const { failure, refused, beginFeedback } = useRunControlFeedback(
     sessionStore,
     controls.length > 0 ? child.childRunId : undefined,
   );
   const canMoveHelpers = useCanMoveHelpers(bridge, sessionId, child.head.providerName);
   const sections = useContext(ProviderSectionsContext)?.state;
+  const commandProvider = child.kind === "run" ? child.commandProvider : child.head.providerName;
   const commands = useContext(RunningCommandsContext);
   const { isCommandTarget } = useSessionViews();
   const isWindowFocused = useWindowStore(
@@ -129,7 +139,7 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
       return undefined;
     });
   };
-  const input = { run, dispatchState, admitChild, beginFeedback };
+  const input = { run: controlRun, dispatchState, admitChild, beginFeedback };
   useRunControlCommands(input);
   const draftKey = steerDraftKey(sessionId, child.childHandle);
   const region = useRef<HTMLElement | null>(null);
@@ -163,6 +173,18 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
     isFocused && interrupt ? () => press(interrupt) : undefined,
   );
   const cause = childFailureWords(child.head, useClockLocale());
+  const words = childActivityWords(child.head.activity, child.state);
+  const isThinking = useSessionStore(
+    sessionStore,
+    (state) =>
+      child.state === "running" &&
+      child.head.stopTrigger !== "tokenLimit" &&
+      words !== undefined &&
+      !commands?.rows.some(
+        ({ command }) => command.runId === child.childRunId && command.waitingInForeground,
+      ) &&
+      selectIsStreamingReasoning(state, child.childRunId),
+  );
   const status =
     child.state === "failed"
       ? cause === undefined
@@ -170,8 +192,7 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
         : "Failed · " + cause
       : child.head.stopTrigger === "tokenLimit"
         ? "Token limit reached"
-        : (childActivityWords(child.head.activity, child.state) ??
-          (child.state === "running" ? "Thinking" : undefined));
+        : (words ?? (child.state === "running" ? "Thinking" : undefined));
   return (
     <footer ref={region} className="meridian-run-composer__foot">
       <WorkingLine
@@ -183,6 +204,7 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
         isChild
         childName={child.head.agentName ?? undefined}
         activity={status}
+        isThinking={isThinking}
         startedAt={childClockStart(child)}
         stoppedAt={childClockEnd(child, body?.["stateChangedAt"])}
         liveChildren={props.liveChildren ?? 0}
@@ -222,11 +244,20 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
           childHandle={child.childHandle}
           provider={
             sections?.status === "served"
-              ? sections.sections.find((section) => section.provider === child.head.providerName)
+              ? sections.sections.find((section) => section.provider === commandProvider)
               : undefined
           }
           onSteerQueued={props.onSteerQueued}
-          agent={child.kind === "run" ? { id: child.agentId, bridge } : undefined}
+          agent={
+            child.kind === "run"
+              ? {
+                  id: child.agentId,
+                  bridge,
+                  providerId: commandProvider,
+                  bindingRevision: child.bindingRevision,
+                }
+              : undefined
+          }
           agentName={child.head.agentName}
           dispatcher={dispatcher}
           draftStore={draftStore}

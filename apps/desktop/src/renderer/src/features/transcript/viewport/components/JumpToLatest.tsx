@@ -1,5 +1,7 @@
 // The "N new" pill: the way back to the tail the reading anchor shows a person.
 
+import { useDeferredValue } from "react";
+
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
@@ -14,7 +16,10 @@ export interface JumpToLatestProps {
 
 /** Offer a return when it can reveal more or resume following counted arrivals. */
 export function JumpToLatest(props: JumpToLatestProps): React.JSX.Element | null {
-  const { reading, hasLaterRows } = props.snapshot;
+  const { reading } = props.snapshot;
+  // Measuring a row can change how far the reader can scroll. Let that render finish before
+  // the pill takes or releases space in the same viewport. Following and counts stay current.
+  const hasLaterRows = useDeferredValue(props.snapshot.hasLaterRows);
   if (
     reading.mode === "following" ||
     (!hasLaterRows && reading.newRowCount === 0 && !props.hasLaterContent?.())

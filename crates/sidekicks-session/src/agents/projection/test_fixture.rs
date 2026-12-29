@@ -66,6 +66,7 @@ pub fn resolved_run_queued(
                     "toolAllowlist": null,
                     "turnCap": null,
                     "memoryScope": null,
+                    "memoryName": null,
                     "hooks": null,
                     "instructions": "Review the change.",
                     "goal": null,

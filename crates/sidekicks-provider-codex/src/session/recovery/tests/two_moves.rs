@@ -115,6 +115,10 @@ async fn a_helper_held_through_two_moves_reopens_on_the_last_service_alone() {
     }
 
     // Move two resumes on C and reopens the helper there once A reads it unloaded.
+    assert!(
+        last.service
+            .attach_session(session.task.record.inbound.clone())
+    );
     let second = resume_on(Arc::clone(&last.service), taken);
     let mut resumed_on_last = Vec::new();
     let (mut task, dependencies) = session.task.split();

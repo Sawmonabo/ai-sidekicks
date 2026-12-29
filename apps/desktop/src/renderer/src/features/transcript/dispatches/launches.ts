@@ -135,6 +135,7 @@ export function launchRowsOf(
 
 /** Only the child's conversation moves into its own view. */
 export function isChildBody(row: ProjectedTranscriptRow): boolean {
+  if (row.type === "session.context.compacted" || row.type === "agent.turn.rerouted") return true;
   const kind = classifyTranscriptRow(row)?.kind;
   return (
     kind === "tool-call" ||

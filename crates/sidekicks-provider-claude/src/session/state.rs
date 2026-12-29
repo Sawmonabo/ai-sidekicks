@@ -36,7 +36,7 @@ use crate::DESCRIPTOR;
 use crate::compaction::bound::ClaudeCompaction;
 use crate::delivery::mcp_tasks::ClaudeTaskRun;
 use crate::event_normalizer::ClaudeHelperOutcome;
-use crate::frame_routing::ClaudeThreadUsageTally;
+use crate::frame_routing::{ClaudeCommandFork, ClaudeThreadUsageTally};
 use crate::handshake_register::commands::ClaudeCommands;
 use crate::inbox::distribution::ProcessSocket;
 use crate::session::added_folders::ClaudeAddedFolderReports;
@@ -82,6 +82,8 @@ pub(crate) struct ClaudeHeldHandshake {
 /// every ordinary frame.
 #[derive(Clone, Debug)]
 pub(crate) struct ClaudeRoutableFrame {
+    /// Earlier entries waiting on the same registration in the transcript channel.
+    pub(crate) earlier_mirrors: usize,
     /// The helper's id, or the provider session id.
     pub(crate) thread_id: String,
     /// The frame's family.
@@ -108,11 +110,15 @@ pub(crate) struct ClaudeSessionRoutingBand {
     pub(crate) message_call_ids: HashSet<String>,
     /// Helpers registered in this process or named by its latest live task list.
     pub(crate) helper_tasks: HashMap<String, ClaudeHelperTask>,
+    /// One typed command can own a tree whose messages arrive after its terminal reports.
+    pub(crate) command_fork: Option<ClaudeCommandFork>,
 }
 
 /// The newest report can precede the corresponding start. Only registration binds a thread.
 #[derive(Default)]
 pub(crate) struct ClaudeHelperTask {
+    /// Only helpers with a mirrored compaction allocate transcript evidence.
+    pub(crate) compactions: Option<Box<crate::session::arrivals::mirror::HelperCompactions>>,
     /// The newest run reported on any frame of this helper.
     pub(crate) latest: ClaudeTaskRun,
     /// Native background evidence, independent of when delivery publishes a move.
@@ -121,16 +127,50 @@ pub(crate) struct ClaudeHelperTask {
     pub(crate) registered: Option<ClaudeRegisteredHelper>,
 }
 
+/// Which part of a helper's end still needs to arrive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaudeHelperWait {
+    /// No end has been deferred.
+    None,
+    /// The launcher answered its exact wait without a terminal outcome.
+    Outcome,
+    /// A native terminal report revoked controls while its transcript is still arriving.
+    Replay,
+}
+
+/// The first launch owns the message route across every later wake.
+#[derive(Clone)]
+pub(crate) enum ClaudeHelperLaunch {
+    /// A typed command starts its root without a forwarding tool call.
+    Command,
+    /// An ordinary start keeps the original Agent call when Claude supplied one.
+    Agent(Option<String>),
+}
+
+impl ClaudeHelperLaunch {
+    /// Only the original tool call can identify a message by its parent.
+    pub(crate) fn parent(&self) -> Option<&str> {
+        match self {
+            Self::Command => None,
+            Self::Agent(call) => call.as_deref(),
+        }
+    }
+}
+
 /// A resumed helper keeps its original parent on messages and gets a new native run.
 pub(crate) struct ClaudeRegisteredHelper {
+    /// The remaining evidence needed to settle this invocation.
+    pub(crate) wait: ClaudeHelperWait,
     /// The accepted start's background event, also held by its child route.
     pub(crate) backgrounded: Arc<OnceLock<()>>,
-    /// The first launching call, when known.
-    pub(crate) original_parent: Option<String>,
+    /// How this helper first started, independent of the call that woke it.
+    pub(crate) launch: ClaudeHelperLaunch,
     /// A resumed task can name a different call on its own events.
     pub(crate) current_call: Option<String>,
     /// A prior invocation makes an unnumbered report without a fresh call ambiguous.
     pub(crate) resumed: bool,
+    /// The mirror already recorded an end-turn reply for this exact invocation.
+    pub(crate) final_text: bool,
     /// Last native totals on this invocation, even after its foreground call answered.
     pub(crate) counts: Option<ClaudeHelperCounts>,
     /// The thread that can answer this start's foreground call, even if it registered later.
@@ -139,9 +179,6 @@ pub(crate) struct ClaudeRegisteredHelper {
     pub(crate) run: ClaudeTaskRun,
     /// A complete list omitted this invocation after it was known to be in the background.
     pub(crate) background_removed: bool,
-    /// The launcher answered this exact wait. The parent row is complete,
-    /// but the child still needs a terminal status or notification.
-    pub(crate) awaiting_foreground_outcome: bool,
     /// Claude Code's final status if its notification has not settled this invocation yet.
     pub(crate) terminal: Option<ClaudeHelperOutcome>,
 }
@@ -416,7 +453,8 @@ impl ClaudeSessionRoutingBand {
     pub(crate) fn active_helper(&self, agent: &str) -> Option<&ClaudeRegisteredHelper> {
         let task = self.helper_tasks.get(agent)?;
         let start = task.registered.as_ref()?;
-        (start.terminal.is_none()
+        (start.wait != ClaudeHelperWait::Replay
+            && start.terminal.is_none()
             && (!start.run.is_numbered() || start.run == task.latest)
             && self.router.child_attribution_for(agent).is_some())
         .then_some(start)
@@ -427,7 +465,7 @@ impl ClaudeSessionRoutingBand {
         let mut children = self.helper_tasks.iter().filter(|(child, task)| {
             task.registered
                 .as_ref()
-                .and_then(|start| start.original_parent.as_deref())
+                .and_then(|start| start.launch.parent())
                 == Some(call_id)
                 && self.router.child_attribution_for(child).is_some()
         });
@@ -447,6 +485,7 @@ impl ClaudeSessionRoutingBand {
             usage_tally: ClaudeThreadUsageTally::default(),
             message_call_ids: HashSet::new(),
             helper_tasks: HashMap::new(),
+            command_fork: None,
         }
     }
 }

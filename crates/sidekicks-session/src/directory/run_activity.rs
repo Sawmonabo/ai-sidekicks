@@ -178,6 +178,7 @@ pub(crate) fn run_outcome_of(
         | SessionEventType::PlanHandOffCompleted
         | SessionEventType::PlanHandOffFailed
         | SessionEventType::UsageTokenCountRecorded
+        | SessionEventType::UsageRunAttributed
         | SessionEventType::UsageCostUpdated
         | SessionEventType::UsageContextWindowUpdated
         | SessionEventType::UsageRateLimitUpdated

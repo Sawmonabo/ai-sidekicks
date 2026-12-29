@@ -29,9 +29,9 @@ use crate::app_server_protocol::{
     AGENT_MESSAGE_ITEM_TYPE, COLLAB_AGENT_TOOL_CALL_ITEM_TYPE, COMMAND_EXECUTION_ITEM_TYPE,
     EXITED_REVIEW_MODE_ITEM_TYPE, FILE_CHANGE_ITEM_TYPE, FUNCTION_CALL_OUTPUT_ITEM_TYPE,
     ITEM_AGENT_MESSAGE_DELTA_METHOD, ITEM_COMPLETED_METHOD, ITEM_PLAN_DELTA_METHOD,
-    ITEM_REASONING_SUMMARY_PART_ADDED_METHOD, ITEM_REASONING_SUMMARY_TEXT_DELTA_METHOD,
-    ITEM_REASONING_TEXT_DELTA_METHOD, ITEM_STARTED_METHOD, PLAN_ITEM_TYPE, REASONING_ITEM_TYPE,
-    SUB_AGENT_ACTIVITY_ITEM_TYPE, USER_MESSAGE_ITEM_TYPE, WEB_SEARCH_ITEM_TYPE,
+    ITEM_REASONING_SUMMARY_TEXT_DELTA_METHOD, ITEM_STARTED_METHOD, PLAN_ITEM_TYPE,
+    REASONING_ITEM_TYPE, SUB_AGENT_ACTIVITY_ITEM_TYPE, USER_MESSAGE_ITEM_TYPE,
+    WEB_SEARCH_ITEM_TYPE,
 };
 use crate::delivery::children::ChildRunLookup;
 use crate::delivery::children::background::is_codex_wait_call;
@@ -39,12 +39,12 @@ use crate::delivery::children::later_runs::HelperReceipt;
 use crate::delivery::frames::{
     CodexFrameDelivery, CodexFrameDispatch, CodexItemRun, CodexTakenMessage,
 };
-use crate::delivery::memory::{CodexRunningCommand, CodexStreamedProse};
+use crate::delivery::memory::{CodexProseKey, CodexRunningCommand, CodexStreamedProse};
 use crate::delivery::patches::CodexFileChange;
 use crate::delivery::rows::{
     CODEX_SPAWN_AGENT_TOOL, CODEX_SPAWNED_ACTIVITY_KIND, CodexItemRow, CodexProseRowType, CodexRow,
-    CodexRowRun, compose_codex_prose_piece, is_codex_tool_item, item_key, item_type,
-    read_codex_frame_item, read_codex_item_completed_row, read_codex_item_prose,
+    CodexRowRun, SUMMARY_SEPARATOR, compose_codex_prose_piece, is_codex_tool_item, item_key,
+    item_type, read_codex_frame_item, read_codex_item_completed_row, read_codex_item_prose,
     read_codex_tool_start_row, read_codex_tool_trace, read_duration_ms, read_tool_failure_status,
 };
 use crate::run::helper_move::is_codex_helper_move_note;
@@ -82,22 +82,14 @@ impl CodexFrameDelivery {
             return;
         }
         let run = self.item_run(record, members, ITEM_STARTED_METHOD);
-        if let Some(run) = &run {
-            let kind = match item_type(&item) {
-                Some(AGENT_MESSAGE_ITEM_TYPE | PLAN_ITEM_TYPE | EXITED_REVIEW_MODE_ITEM_TYPE) => {
-                    Some(SessionEventType::AgentMessageSent)
-                }
-                Some(REASONING_ITEM_TYPE) => Some(SessionEventType::AgentThinkingUpdated),
-                _ if is_codex_tool_item(&item) => Some(SessionEventType::AgentToolCallInvoked),
-                _ => None,
-            };
-            if let Some(kind) = kind
-                && record
-                    .delivery
-                    .take_written_row(&item_key(run.row.run_id, &item_id, &item), kind)
-            {
-                return;
-            }
+        if let Some(run) = &run
+            && is_codex_tool_item(&item)
+            && record.delivery.take_written_row(
+                &item_key(run.row.run_id, &item_id, &item),
+                SessionEventType::AgentToolCallInvoked,
+            )
+        {
+            return;
         }
         if is_codex_wait_call(&item)
             && let Some(turn_id) = read_non_empty_string(members, "turnId")
@@ -156,19 +148,21 @@ impl CodexFrameDelivery {
                 memory.changes_by_item_id.insert(item_id.clone(), change);
             }
             Some(AGENT_MESSAGE_ITEM_TYPE) => {
-                memory.reply_started_turn_ids.insert(run.turn_id.clone());
+                if thread_id == record.thread_id {
+                    memory.reply_started_turn_ids.insert(run.turn_id.clone());
+                }
                 // A reply's start can already carry its first words, which no delta repeats.
-                if let Some(text) = item.get("text").and_then(Value::as_str) {
-                    let text = text.to_owned();
+                if let Some(text) = read_non_empty_string(&item, "text") {
                     append_prose(
                         record,
-                        &run,
-                        &item_id,
+                        CodexProseKey::new(&thread_id, &run.turn_id, run.row.run_id, &item_id),
+                        &run.row,
                         CodexProseRowType::Message,
-                        &text,
+                        text,
                         ITEM_STARTED_METHOD,
+                        None,
                     );
-                    if !text.is_empty() {
+                    if thread_id == record.thread_id {
                         self.end_safety_hold(record, &run.turn_id).await;
                     }
                 }
@@ -433,51 +427,68 @@ impl CodexFrameDelivery {
                 CodexProseRowType::Thinking,
                 ITEM_REASONING_SUMMARY_TEXT_DELTA_METHOD,
             ),
-            ITEM_REASONING_SUMMARY_PART_ADDED_METHOD => (
-                CodexProseRowType::Thinking,
-                ITEM_REASONING_SUMMARY_PART_ADDED_METHOD,
-            ),
-            _ => (
-                CodexProseRowType::Thinking,
-                ITEM_REASONING_TEXT_DELTA_METHOD,
-            ),
+            _ => return,
         };
-        // A new summary part is set off from the one before, as the finished reasoning joins them.
-        let delta = if method == ITEM_REASONING_SUMMARY_PART_ADDED_METHOD {
-            let is_later_part = read_count(members, "summaryIndex").is_some_and(|index| index > 0);
-            Some(if is_later_part { "\n\n" } else { "" })
-        } else {
-            members.get("delta").and_then(Value::as_str)
+        let Some((item_id, delta)) =
+            read_non_empty_string(members, "itemId").zip(read_non_empty_string(members, "delta"))
+        else {
+            return;
         };
-        let Some((item_id, delta)) = read_non_empty_string(members, "itemId").zip(delta) else {
+        let Some(thread_id) = read_non_empty_string(members, "threadId") else {
             return;
         };
         let Some(run) = self.item_run(record, members, method) else {
             return;
         };
-        append_prose(record, &run, item_id, row_type, delta, method);
-        if method == ITEM_AGENT_MESSAGE_DELTA_METHOD && !delta.is_empty() {
+        let key = CodexProseKey::new(thread_id, &run.turn_id, run.row.run_id, item_id);
+        let part = if row_type == CodexProseRowType::Thinking {
+            read_count(members, "summaryIndex")
+        } else {
+            None
+        };
+        append_prose(record, key, &run.row, row_type, delta, method, part);
+        if method == ITEM_AGENT_MESSAGE_DELTA_METHOD && thread_id == record.thread_id {
             self.end_safety_hold(record, &run.turn_id).await;
         }
     }
 
-    /// Admits one streamed piece of the item `item_id` as its row.
+    /// Release even items whose last delta already went out on the timer.
+    pub(in crate::delivery) async fn finish_prose_turn(
+        &self,
+        record: &mut CodexSessionRecord,
+        thread_id: &str,
+        turn_id: &str,
+    ) {
+        let pieces = record
+            .delivery
+            .streamed_text
+            .end_turn(turn_id, |key| key.thread == thread_id);
+        for piece in pieces {
+            self.admit_prose_piece(record, &piece.key, piece.text).await;
+        }
+        record
+            .delivery
+            .streamed_prose
+            .retain(|key, _| key.thread != thread_id || key.turn != turn_id);
+    }
+
+    /// Admits one streamed piece on its originating run.
     pub(in crate::delivery) async fn admit_prose_piece(
         &self,
         record: &mut CodexSessionRecord,
-        item_id: &str,
+        key: &CodexProseKey,
         piece: String,
     ) {
-        let Some(prose) = record
-            .delivery
-            .streamed_prose_by_item_id
-            .get(item_id)
-            .cloned()
-        else {
+        let Some(prose) = record.delivery.streamed_prose.get(key) else {
             return;
         };
-        let row =
-            compose_codex_prose_piece(&prose.run, item_id, prose.row_type, piece, prose.method);
+        let row = compose_codex_prose_piece(
+            &prose.run,
+            &key.item.provider_id,
+            prose.row_type,
+            piece,
+            prose.method,
+        );
         self.admit_row(record, row).await;
     }
 
@@ -497,37 +508,47 @@ impl CodexFrameDelivery {
             duration_ms,
         } = finished;
         let prose = read_codex_item_prose(item);
-        if let Some(prose) = &prose {
-            record.delivery.streamed_prose_by_item_id.remove(item_id);
-            let completion = record.delivery.streamed_text.complete(item_id, &prose.text);
-            let (last_piece, is_whole) = match completion {
-                StreamedTextCompletion::Completed { last_piece } => (last_piece, true),
-                StreamedTextCompletion::Diverged { last_piece } => (last_piece, false),
-            };
-            if let Some(piece) = last_piece {
-                let row = compose_codex_prose_piece(
-                    run,
-                    item_id,
-                    prose.row_type,
-                    piece,
-                    ITEM_COMPLETED_METHOD,
-                );
-                self.admit_row(record, row).await;
-            }
-            if !is_whole {
-                CodexTransportDiagnostic::StreamedTextDiverged {
-                    provider_account_id: Some(record.provider_account_id.clone()),
-                    thread_id: thread_id.to_owned(),
-                    item_id: item_id.to_owned(),
+        if let Some((prose, turn)) = prose.as_ref().zip(turn_id) {
+            let key = CodexProseKey::new(thread_id, turn, run.run_id, item_id);
+            record.delivery.streamed_prose.remove(&key);
+            if record
+                .delivery
+                .take_written_row(&key.item, prose.row_type.event_type())
+            {
+                record.delivery.streamed_text.discard(&key);
+            } else {
+                let completion = record.delivery.streamed_text.complete(&key, &prose.text);
+                let (last_piece, is_whole) = match completion {
+                    StreamedTextCompletion::Completed { last_piece } => (last_piece, true),
+                    StreamedTextCompletion::Diverged { last_piece } => (last_piece, false),
+                };
+                if let Some(piece) = last_piece {
+                    let row = compose_codex_prose_piece(
+                        run,
+                        item_id,
+                        prose.row_type,
+                        piece,
+                        ITEM_COMPLETED_METHOD,
+                    );
+                    self.admit_row(record, row).await;
                 }
-                .report();
+                if !is_whole {
+                    CodexTransportDiagnostic::StreamedTextDiverged {
+                        provider_account_id: Some(record.provider_account_id.clone()),
+                        thread_id: thread_id.to_owned(),
+                        item_id: item_id.to_owned(),
+                    }
+                    .report();
+                }
             }
         }
         // A finished reply is answer text, which ends its turn's safety hold.
         if item_type(item) == Some(AGENT_MESSAGE_ITEM_TYPE)
             && let Some(turn_id) = turn_id
         {
-            self.end_safety_hold(record, turn_id).await;
+            if thread_id == record.thread_id {
+                self.end_safety_hold(record, turn_id).await;
+            }
             self.hand_async_questions(record, item, item_id, run);
         }
         if item_type(item) == Some(PLAN_ITEM_TYPE)
@@ -654,7 +675,19 @@ impl CodexFrameDelivery {
                     let kind = read_codex_frame_item(members).and_then(item_type);
                     let needs_owner = matches!(
                         kind,
-                        Some(COMMAND_EXECUTION_ITEM_TYPE | WEB_SEARCH_ITEM_TYPE)
+                        Some(
+                            COMMAND_EXECUTION_ITEM_TYPE
+                                | WEB_SEARCH_ITEM_TYPE
+                                | AGENT_MESSAGE_ITEM_TYPE
+                                | PLAN_ITEM_TYPE
+                                | EXITED_REVIEW_MODE_ITEM_TYPE
+                                | REASONING_ITEM_TYPE
+                        )
+                    ) || matches!(
+                        method,
+                        ITEM_AGENT_MESSAGE_DELTA_METHOD
+                            | ITEM_PLAN_DELTA_METHOD
+                            | ITEM_REASONING_SUMMARY_TEXT_DELTA_METHOD
                     ) || (method == ITEM_STARTED_METHOD
                         && kind == Some(FILE_CHANGE_ITEM_TYPE));
                     if needs_owner
@@ -735,27 +768,45 @@ fn now_ms() -> u64 {
         })
 }
 
-// Keeps a prose delta of `item_id` toward its next streamed piece, with the run its rows go on.
+// Insert a boundary only on the first nonempty text of a new part. Empty summary entries
+// and repeated part notifications contribute no text to the completed item either.
 fn append_prose(
     record: &mut CodexSessionRecord,
-    run: &CodexItemRun,
-    item_id: &str,
+    key: CodexProseKey,
+    run: &CodexRowRun,
     row_type: CodexProseRowType,
     delta: &str,
     method: &'static str,
+    summary_index: Option<u64>,
 ) {
     let memory = &mut record.delivery;
-    memory
-        .streamed_prose_by_item_id
-        .entry(item_id.to_owned())
-        .or_insert_with(|| CodexStreamedProse {
-            run: run.row.clone(),
-            row_type,
-            method,
-        });
-    // The deadline it arms is read back by the session's timer through `next_deadline`.
-    let _deadline =
-        memory
+    // History already wrote the text. Keep the live reply and plan effects, and consume
+    // the replay marker only when the item's final text arrives.
+    if memory.has_written_row(&key.item, row_type.event_type()) {
+        return;
+    }
+    let now = tokio::time::Instant::now();
+    let prose = memory.streamed_prose.get_mut(&key);
+    let opening = prose.is_none();
+    if let Some(prose) = prose
+        && let Some(index) = summary_index
+        && let Some(previous) = prose.summary_index.replace(index)
+        && previous != index
+    {
+        let _deadline = memory
             .streamed_text
-            .append(item_id, &run.turn_id, delta, tokio::time::Instant::now());
+            .append(&key, &key.turn, SUMMARY_SEPARATOR, now);
+    }
+    let _deadline = memory.streamed_text.append(&key, &key.turn, delta, now);
+    if opening {
+        memory.streamed_prose.insert(
+            key,
+            CodexStreamedProse {
+                run: run.clone(),
+                row_type,
+                method,
+                summary_index,
+            },
+        );
+    }
 }

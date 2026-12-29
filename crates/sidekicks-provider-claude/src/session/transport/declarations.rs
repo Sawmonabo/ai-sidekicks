@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use sidekicks_contracts::event::usage::CompactionTrigger;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::mcp::server::McpToolName;
@@ -103,6 +104,10 @@ pub(crate) struct ClaudeCumulativeUsageObservation {
 /// `compact_metadata` states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClaudeCompactionBoundaryObservation {
+    /// Whether Claude applied an automatic or a requested reduction.
+    pub(crate) trigger: Option<CompactionTrigger>,
+    /// Claude's own elapsed time.
+    pub(crate) duration_ms: Option<u64>,
     /// The tokens the context held before the compaction.
     pub(crate) pre_tokens: Option<u64>,
     /// The tokens it holds after.
@@ -232,11 +237,44 @@ pub(crate) struct ClaudeCommandLifecycle {
     pub(crate) state: ClaudeCommandState,
 }
 
+/// Native frames alone carry live effects. Only the first copy emits content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeFrameSource {
+    /// A normal incoming frame.
+    Native,
+    /// The first live copy of a previously mirrored message.
+    NativeReplay,
+    /// A historical row not yet seen on the live channel.
+    Mirror,
+    /// A subsequent reading can improve usage without reapplying any other effect.
+    UsageOnly,
+}
+
+impl ClaudeFrameSource {
+    /// Should this frame apply the live call and control observations?
+    pub(crate) fn is_native(self) -> bool {
+        matches!(self, Self::Native | Self::NativeReplay)
+    }
+
+    /// Should this frame produce transcript rows?
+    pub(crate) fn has_content(self) -> bool {
+        matches!(self, Self::Native | Self::Mirror)
+    }
+}
+
 /// The routing facts of one inbound stream frame, not the frame itself.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClaudeInboundFrameObservation {
     /// The `type/subtype` wire kind, as sent and untrusted.
     pub(crate) frame_kind: String,
+    /// Conversation explicitly named by a native frame, when present.
+    pub(crate) provider_session_id: Option<String>,
+    /// Which observations this copy may contribute.
+    pub(crate) source: ClaudeFrameSource,
+    /// The native block UUID when the frame carries one.
+    pub(crate) uuid: Option<Uuid>,
+    /// The model response identity shared by all its blocks, even before usage arrives.
+    pub(crate) request_id: Option<blake3::Hash>,
     /// Shared by turn admission, controls, goals, compaction and message receipts.
     pub(crate) command: Option<ClaudeCommandLifecycle>,
     /// The helper's id, or the parent call while waiting to resolve a parent-only frame.

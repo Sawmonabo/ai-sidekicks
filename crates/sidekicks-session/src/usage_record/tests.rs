@@ -316,8 +316,11 @@ impl Harness {
     // The lead run admitted with `token_limit`, its account registered at generation 1, and its
     // binding's cursor open unless `is_cursor_open` is false.
     async fn new(token_limit: Option<u64>, is_cursor_open: bool) -> Self {
-        let database =
-            TestDatabase::new(schema_parts().with_parts(crate::budget::schema::schema_parts()));
+        let database = TestDatabase::new(
+            schema_parts()
+                .with_parts(crate::budget::schema::schema_parts())
+                .with_parts(crate::agent_tree::schema::schema_parts()),
+        );
         let home = tempfile::tempdir().expect("the test makes a home folder");
         // The usage rows' projection runs in each append, so a sighting record is linked to the
         // row that priced it, as on the daemon.

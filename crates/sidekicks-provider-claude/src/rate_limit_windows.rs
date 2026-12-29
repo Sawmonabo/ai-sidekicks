@@ -171,6 +171,26 @@ fn read_reset(window: &Map<String, Value>) -> Option<Timestamp> {
     Timestamp::from_second(window.get("resetsAt")?.as_i64()?).ok()
 }
 
+fn reports_overage(info: &Map<String, Value>) -> bool {
+    ["isUsingOverage", "overageInUse"].iter().any(|field| {
+        info.get(*field)
+            .is_some_and(|value| value.as_bool() != Some(false))
+    })
+}
+
+/// Warnings and the option to buy extra usage are not evidence that this turn used it.
+pub(crate) fn blocks_automatic_recap(members: &Map<String, Value>) -> bool {
+    members
+        .get("rate_limit_info")
+        .and_then(Value::as_object)
+        .is_some_and(|info| {
+            reports_overage(info)
+                || info.get("status").and_then(Value::as_str) == Some("rejected")
+                || info.get("rateLimitType").and_then(Value::as_str) == Some("overage")
+                || info.get("errorCode").and_then(Value::as_str) == Some("credits_required")
+        })
+}
+
 /// Evidence from the lead's current request. A warning, a full window or an API
 /// retry alone cannot establish that Claude refused the request on this plan.
 #[derive(Clone, Debug, Default)]
@@ -196,10 +216,7 @@ impl ClaudeRequestAllowance {
             || ["errorCode", "limitScope"]
                 .iter()
                 .any(|field| info.get(*field).is_some_and(|v| !v.is_null()))
-            || ["isUsingOverage", "overageInUse"].iter().any(|field| {
-                info.get(*field)
-                    .is_some_and(|value| value.as_bool() != Some(false))
-            })
+            || reports_overage(info)
             || info.get("overageStatus").and_then(Value::as_str) == Some("rejected")
             || matches!(
                 info.get("overageDisabledReason").and_then(Value::as_str),

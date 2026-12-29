@@ -45,10 +45,10 @@ import { childStateWords, runGroupHeadingOf, runGroupHeadingText } from "../runs
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import {
   childActivityWords,
+  childTuningWords,
   childFailureWords,
   childUsageWords,
 } from "#renderer/lib/child-run-words.js";
-import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { systemMessageLinesOf } from "../system-messages/classifier.js";
 import { type TranscriptWindowModel } from "../window/transcript-window.js";
 import { type CopyFlavor } from "#renderer/components/Markdown/drawn-text.js";
@@ -189,11 +189,10 @@ function readRowTextAtOnce(rowKey: string, sources: RowTextSources): SelectedPar
         const child = sources.childrenByRunId?.get(id);
         if (!child) return [];
         const { head, state } = child;
-        const effort = head.effort === undefined ? undefined : effortWord(head.effort);
         const status =
           state === "failed" ? childFailureWords(head, sources.clockLocale) : head.result;
         return [
-          [head.agentName ?? "Sidekick", head.task, head.modelId, effort, childStateWords(state)]
+          [head.agentName ?? "Sidekick", head.task, childTuningWords(head), childStateWords(state)]
             .filter(Boolean)
             .join(" · "),
           childActivityWords(head.activity, state),

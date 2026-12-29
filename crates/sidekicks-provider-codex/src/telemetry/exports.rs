@@ -117,6 +117,8 @@ pub(super) fn collect_exec_response(
         conversation_id: billing_id(&response.conversation_id).unwrap_or_default(),
         turn_id: response.turn_id.as_deref().and_then(billing_id),
         model_id: response.model_id.clone(),
+        request_model: response.request_model,
+        effort: response.effort.clone(),
         service_tier: response.service_tier.clone(),
         counts: response.counts,
         observed_at_ms: response.observed_at_ms,

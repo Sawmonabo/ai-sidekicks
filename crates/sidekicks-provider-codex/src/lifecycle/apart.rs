@@ -300,6 +300,7 @@ impl CodexDriver {
             let result = parts
                 .goals
                 .run(SessionGoalParams {
+                    selected: None,
                     target,
                     action: SessionGoalAction::Set {
                         text: goal,

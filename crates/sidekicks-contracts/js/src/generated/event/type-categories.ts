@@ -133,6 +133,7 @@ export const SESSION_EVENT_CATEGORY_RECORD = {
   "plan.handOff.failed": "approvalFlow",
   "plan.handOff.completed": "approvalFlow",
   "usage.tokenCount.recorded": "usageTelemetry",
+  "usage.run.attributed": "usageTelemetry",
   "usage.cost.updated": "usageTelemetry",
   "usage.contextWindow.updated": "usageTelemetry",
   "usage.rateLimit.updated": "usageTelemetry",

@@ -81,7 +81,7 @@ pub(super) async fn holding_session(
             .map(|call_id| stand_in(call_id, "Running in the background")),
     );
     for frame in &frames {
-        hand_scripted_frame(&*start.listener, routes, session_id, frame);
+        hand_scripted_frame(&start, routes, session_id, frame);
     }
     settle().await;
     let logged = calls
@@ -185,7 +185,7 @@ async fn a_persons_close_stops_each_surviving_task_before_its_process_ends(
         assert_eq!(stopped_tasks(&channel), ["task-A"]);
         if !matches!(persons_close, PersonsClose::StopUnanswered) {
             hand_scripted_frame(
-                &*start.listener,
+                &start,
                 &parts.run_start.routes,
                 session_id,
                 &json!({

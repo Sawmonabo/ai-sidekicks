@@ -1,4 +1,7 @@
-import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
+import {
+  EXTENDED_GOAL_SPELLING_PATTERN,
+  type ProviderSection,
+} from "@ai-sidekicks/contracts/provider/settings";
 
 /** The primary words and their help lines. Only the primary spelling appears in the list. */
 export const CONSOLE_WORDS = [
@@ -45,13 +48,20 @@ export type ConsoleWord = (typeof CONSOLE_WORDS)[number][0];
 
 /** The word a typed spelling resolves to, excluding every other palette id. */
 export function consoleWord(spelling: string, provider?: ProviderSection): ConsoleWord | undefined {
-  if (provider?.allowsExtendedGoalSpelling && /^goo+al$/u.test(spelling)) return "goal";
+  if (provider?.allowsExtendedGoalSpelling && isExtendedGoalSpelling(spelling)) return "goal";
   return CONSOLE_WORDS.find(
     ([name, , ...aliases]) => name === spelling || aliases.some((alias) => alias === spelling),
   )?.[0];
+}
+
+/** A provider-dependent spelling that needs a confirmed command scope before sending. */
+export function isExtendedGoalSpelling(spelling: string): boolean {
+  return extendedGoal.test(spelling);
 }
 
 /** Alternate spellings stay searchable without introducing additional rows. */
 export function aliasesOf(name: string): readonly string[] {
   return CONSOLE_WORDS.find(([word]) => word === name)?.slice(2) ?? [];
 }
+
+const extendedGoal = new RegExp(EXTENDED_GOAL_SPELLING_PATTERN, "u");

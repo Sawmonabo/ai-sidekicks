@@ -8,7 +8,9 @@ import type { ContextWindowSource } from "../context-window.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { CredentialGeneration, ProviderAccountId } from "../provider/account/record.js";
 import type { ProviderId } from "../provider/id.js";
+import type { Sha256Hex } from "../release-manifest.js";
 import type { RunId } from "../run/id.js";
+import type { RunSettingSource } from "../run/queued.js";
 import type { SubagentId } from "../run/subagent.js";
 import type { UsdMicros } from "../session/cost.js";
 import type { SessionId } from "../session/id.js";
@@ -46,6 +48,10 @@ export type ApiRetryErrorKind =
   | "verificationRequired"
   | "cloudCredentialError"
   | "unknown";
+/**
+ * How the provider says this compaction began.
+ */
+export type CompactionTrigger = "auto" | "manual";
 /**
  * How long a provider's move onto another model holds.
  */
@@ -137,6 +143,10 @@ export interface UsageTokenCountRecordedPayload {
    */
   modelId?: string;
   /**
+   * Evidence for the model apart from its use for pricing.
+   */
+  modelSource?: RunSettingSource;
+  /**
    * The subagent the provider attributes the reading to, paired with its start on the
    * run, the provider and this id.
    */
@@ -182,6 +192,24 @@ export interface UsageTokenCountRecordedPayload {
    * a later sighting of the same request marks this row's record and is passed over.
    */
   sighting?: UsageSighting;
+}
+/**
+ * A later reading identified the run of a request already recorded on the session.
+ * This links to its original tokens and price without adding another charge.
+ */
+export interface UsageRunAttributedPayload {
+  /**
+   * The session that owns both the event and the run.
+   */
+  sessionId: SessionId;
+  /**
+   * The run identified by the later reading.
+   */
+  runId: RunId;
+  /**
+   * The original `usage.tokenCount.recorded` event.
+   */
+  eventId: string;
 }
 /**
  * One sighting of a provider's request: the key two sightings of one request share, which
@@ -266,9 +294,34 @@ export interface UsageCostUpdatedPayload {
   sourcePosition?: SourcePosition;
 }
 /**
- * The `usage.contextWindow.updated` payload: the context window's reading. The two counts
- * travel together, absent only where the provider gave none (a bare signal that the window is
- * exceeded), and are never estimated.
+ * The provider's last request, before billing normalization. Cache and reasoning
+ * figures can be included in input and output. They must never be added to a bill.
+ */
+export interface ContextRequest {
+  /**
+   * Input as reported.
+   */
+  inputTokens?: number;
+  /**
+   * Input read from cache.
+   */
+  cachedInputTokens?: number;
+  /**
+   * Input written to cache.
+   */
+  cacheWriteTokens?: number;
+  /**
+   * Output as reported.
+   */
+  outputTokens?: number;
+  /**
+   * Output spent on reasoning.
+   */
+  reasoningTokens?: number;
+}
+/**
+ * The `usage.contextWindow.updated` payload. A child can report its context
+ * usage without a capacity. No size is inferred from the parent conversation.
  */
 export interface UsageContextWindowUpdatedPayload {
   /**
@@ -280,13 +333,21 @@ export interface UsageContextWindowUpdatedPayload {
    */
   runId?: RunId;
   /**
-   * The tokens the conversation uses; comes with `windowMaxTokens`.
+   * The tokens the conversation uses.
    */
   windowUsedTokens?: number;
   /**
    * The tokens the window holds; comes with `windowUsedTokens`.
    */
   windowMaxTokens?: number;
+  /**
+   * The latest request's raw breakdown, where available.
+   */
+  lastRequest?: ContextRequest;
+  /**
+   * The child is reducing its context. Its next boundary or a new reading ends this signal.
+   */
+  isCompacting?: boolean;
   /**
    * Where the window's figures came from.
    */
@@ -440,6 +501,18 @@ export interface SessionContextCompactedPayload {
    */
   provider: ProviderId;
   /**
+   * Stable digest of the provider occurrence within this conversation, when recoverable.
+   */
+  providerOccurrence?: Sha256Hex;
+  /**
+   * What prompted compaction, when the provider identifies it.
+   */
+  trigger?: CompactionTrigger;
+  /**
+   * Elapsed time in milliseconds measured by the provider.
+   */
+  durationMs?: number;
+  /**
    * The tokens the context held before the compaction.
    */
   preCompactionTokens?: number;
@@ -521,6 +594,8 @@ export interface AgentTurnReroutedPayload {
 export {
   validateAgentTurnReroutedPayload,
   validateApiRetryErrorKind,
+  validateCompactionTrigger,
+  validateContextRequest,
   validateModelRerouteCause,
   validateModelRerouteScope,
   validateSessionContextCompactedPayload,
@@ -533,6 +608,7 @@ export {
   validateUsagePricedEvent,
   validateUsageRateLimitUpdatedPayload,
   validateUsageRateLimitWindowKey,
+  validateUsageRunAttributedPayload,
   validateUsageSighting,
   validateUsageSightingSource,
   validateUsageTokenCountRecordedPayload,

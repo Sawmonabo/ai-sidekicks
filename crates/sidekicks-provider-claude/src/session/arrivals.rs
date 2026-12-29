@@ -24,7 +24,10 @@ use crate::delivery::claude_delivery_origin;
 use crate::delivery::stream::daemon_ends::ClaudeDaemonEndSettlement;
 use crate::delivery::stream::{ClaudeSessionStream, ClaudeSessionStreams};
 use crate::event_normalizer::is_claude_result_frame_kind;
-use crate::frame_routing::{ClaudeFrameRouting, ClaudeRoutedFrames, ClaudeRoutedObservation};
+use crate::frame_routing::{
+    ClaudeConfirmedEnd, ClaudeForkEnd, ClaudeFrameRouting, ClaudeReleasedFrame, ClaudeRoutedFrames,
+    ClaudeRoutedObservation,
+};
 use crate::run::routes::ClaudeBoundRun;
 use crate::run::routes::continuation::ClaudeContinuationOpening;
 use crate::session::process::account::ClaudeProcessAccount;
@@ -33,8 +36,12 @@ use crate::session::state::ClaudeSessionRoutingBand;
 use crate::session::transport::control::ClaudeControlSubtype;
 use crate::session::transport::inbound::{ClaudeControlAnswer, ClaudeInboundRequestEvent};
 use crate::spawn::launch::initialize_reply::read_reloaded_commands;
+use sidekicks_provider::thread_frame_router::SubagentLifecycleEmission;
 
+pub(crate) mod mirror;
 pub(crate) mod task;
+
+pub(crate) use mirror::MirroredRequest;
 
 /// The depth past which a session's queue is logged, then again at each doubling.
 const CLAUDE_SESSION_ARRIVALS_DEPTH_MARK: usize = 1_024;
@@ -85,6 +92,18 @@ pub(crate) struct ClaudeTurnAtRead {
 
 /// A delivery a caller off a session's task hands the task.
 pub(crate) enum ClaudeOwnDelivery {
+    /// A prompt written by this process to its main transcript.
+    RecordedPrompt(uuid::Uuid),
+    /// The reason for a turn Claude Code started itself, never a sender's receipt.
+    ProviderPrompt(mirror::ProviderPrompt),
+    /// An agent wake Claude removed without delivering.
+    BackgroundWake(mirror::BackgroundWake),
+    /// The usage and effort Claude reported for a specific request.
+    MirroredRequest(MirroredRequest),
+    /// A helper's boundary and any summary joined through the transcript parent chain.
+    HelperCompaction(mirror::HelperCompaction),
+    /// A completed task that left the background list without a final notification.
+    RemovedHelper(SubagentLifecycleEmission, ClaudeConfirmedEnd),
     /// A delivery dispatched in its place; `outcome` takes what the dispatch answered.
     Dispatch {
         /// The delivery, boxed since it is far larger than the other arrivals.
@@ -378,6 +397,138 @@ impl ClaudeSessionListener {
             turn_ending: Mutex::new(None),
         }
     }
+
+    fn flush_fork_boundary(&self, starts: bool, ends: bool) {
+        if starts {
+            loop {
+                let start = lock(&self.band).take_fork_start();
+                let Some(frame) = start else { break };
+                self.route_frame(frame);
+            }
+        }
+        if ends {
+            loop {
+                let held = lock(&self.band).take_woken_end(None);
+                let Some(end) = held else { break };
+                self.release_fork_end(end);
+            }
+        }
+    }
+
+    fn release_fork_end(&self, end: ClaudeForkEnd) {
+        match end {
+            ClaudeForkEnd::Notification(frame) => self.route_frame(*frame),
+            ClaudeForkEnd::Removed(id, end) => {
+                let emission = lock(&self.band).finish_removed_helper(&id, &end);
+                if let Some(emission) = emission {
+                    self.flush_helper_compaction(&id);
+                    self.arrivals.push(ClaudeSessionArrival::Deliver(
+                        ClaudeOwnDelivery::RemovedHelper(emission, end),
+                    ));
+                    self.stream.helper_changed();
+                }
+            }
+        }
+    }
+
+    fn route_frame(&self, frame: ClaudeStreamFrame) {
+        let ClaudeRoutedFrames {
+            frame,
+            routed,
+            released_helper_frames,
+        } = {
+            let mut band = lock(&self.band);
+            self.routing
+                .route_frame(&mut band, self.session_id, &self.provider_session_id, frame)
+        };
+        if !routed.helper_lifecycle.is_empty() || frame.observation.helper_task_runs.is_some() {
+            self.stream.helper_changed();
+        }
+        let is_lead_result = frame.observation.subagent_id.is_none()
+            && is_claude_result_frame_kind(&frame.observation.frame_kind);
+        // A result belongs to the turn at read time, even if a new turn has taken the route.
+        let decided = if is_lead_result {
+            lock(&self.turn_ending).take()
+        } else {
+            // A held notification released by this result still belongs to its turn.
+            lock(&self.turn_ending)
+                .as_ref()
+                .map(|(_, turn)| (false, turn.clone()))
+        };
+        let (is_turn_ending, turn_at_read) = decided.unwrap_or_else(|| {
+            let at_read = self.stream.turn_at_read();
+            let ending = is_lead_result
+                && self.stream.is_turn_ending(
+                    &frame.text,
+                    frame.observation.result_input_uuid,
+                    at_read.lead.as_ref(),
+                );
+            (ending, at_read)
+        });
+        let started = frame
+            .observation
+            .subagent_lifecycle
+            .as_ref()
+            .filter(|start| start.backgrounded.is_some())
+            .map(|start| start.subagent_id.clone());
+        self.flush_ended_compactions(&routed);
+        self.arrivals
+            .push(ClaudeSessionArrival::Frame(Box::new(ClaudeRoutedFrame {
+                frame,
+                routed,
+                is_turn_ending,
+                turn_at_read: turn_at_read.clone(),
+            })));
+        // Both channels can have rows before registration. A native result needs
+        // its earlier mirrored opening before it can close the tool on screen.
+        let entries = started
+            .as_deref()
+            .map_or_else(Vec::new, |id| lock(&self.band).take_fork_entries(id));
+        let mut pending = entries.iter();
+        for ClaudeReleasedFrame {
+            earlier_mirrors,
+            frame,
+            routed,
+        } in released_helper_frames
+        {
+            let consumed = entries.len() - pending.len();
+            for raw in pending
+                .by_ref()
+                .take(earlier_mirrors.saturating_sub(consumed))
+            {
+                self.release_fork_entry(raw);
+            }
+            self.flush_ended_compactions(&routed);
+            self.arrivals
+                .push(ClaudeSessionArrival::Frame(Box::new(ClaudeRoutedFrame {
+                    frame,
+                    routed,
+                    is_turn_ending: false,
+                    turn_at_read: turn_at_read.clone(),
+                })));
+        }
+        for raw in pending {
+            self.release_fork_entry(raw);
+        }
+        if is_turn_ending {
+            self.arrivals.push(ClaudeSessionArrival::Terminal);
+        }
+    }
+}
+
+impl ClaudeStreamFrame {
+    fn conflicts_with_session(&self, session: &str) -> bool {
+        let observed = &self.observation;
+        (matches!(observed.frame_kind.as_str(), "user" | "assistant")
+            || observed.command.is_some()
+            || observed.helper_task_runs.is_some()
+            || observed.subagent_lifecycle.is_some()
+            || is_claude_result_frame_kind(&observed.frame_kind))
+            && observed
+                .provider_session_id
+                .as_deref()
+                .is_some_and(|id| id != session)
+    }
 }
 
 impl ClaudeProcessListener for ClaudeSessionListener {
@@ -411,62 +562,94 @@ impl ClaudeProcessListener for ClaudeSessionListener {
         }
     }
 
-    fn take_frame(&self, frame: ClaudeStreamFrame) {
-        let ClaudeRoutedFrames {
-            frame,
-            routed,
-            released_helper_frames,
-        } = {
-            let mut band = lock(&self.band);
-            self.routing
-                .route_frame(&mut band, self.session_id, &self.provider_session_id, frame)
-        };
-        self.stream.note_helper_frame(&routed, &frame.observation);
-        let is_lead_result = frame.observation.subagent_id.is_none()
-            && is_claude_result_frame_kind(&frame.observation.frame_kind);
-        // A result belongs to the turn at read time, even if a new turn has taken the route.
-        let decided = lock(&self.turn_ending).take();
-        let (is_turn_ending, turn_at_read) = decided.unwrap_or_else(|| {
-            let at_read = self.stream.turn_at_read();
-            let ending = is_lead_result
-                && self.stream.is_turn_ending(
-                    &frame.text,
-                    frame.observation.result_input_uuid,
-                    at_read.lead.as_ref(),
-                );
-            (ending, at_read)
-        });
-        self.arrivals
-            .push(ClaudeSessionArrival::Frame(Box::new(ClaudeRoutedFrame {
-                frame,
-                routed,
-                is_turn_ending,
-                turn_at_read: turn_at_read.clone(),
-            })));
-        // A helper's frames its start released follow the start, which binds the helper's run.
-        for (frame, routed) in released_helper_frames {
-            self.arrivals
-                .push(ClaudeSessionArrival::Frame(Box::new(ClaudeRoutedFrame {
-                    frame,
-                    routed,
-                    is_turn_ending: false,
-                    turn_at_read: turn_at_read.clone(),
-                })));
+    fn take_frame(&self, mut frame: ClaudeStreamFrame) {
+        let session = &self.provider_session_id;
+        let observation = &frame.observation;
+        if observation.frame_kind == "transcript_mirror" {
+            self.take_mirror(&frame.text);
+            return;
         }
-        if is_turn_ending {
-            self.arrivals.push(ClaudeSessionArrival::Terminal);
+        if frame.conflicts_with_session(session) {
+            // A conflicting first reply must still fail the pending resume. It cannot
+            // close a turn, consume a prompt receipt or alter any child registration.
+            if observation.subagent_id.is_none()
+                && observation
+                    .provider_session_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+            {
+                self.arrivals
+                    .push(ClaudeSessionArrival::Frame(Box::new(ClaudeRoutedFrame {
+                        frame,
+                        routed: ClaudeRoutedObservation::quarantined(Instant::now()),
+                        is_turn_ending: false,
+                        turn_at_read: self.stream.turn_at_read(),
+                    })));
+            }
+            return;
+        }
+        self.flush_fork_boundary(
+            observation.frame_kind != "system/task_started",
+            observation.subagent_id.is_none()
+                && (is_claude_result_frame_kind(&observation.frame_kind)
+                    || observation.command.is_some()),
+        );
+        if observation.frame_kind == "system/task_started" {
+            let prior = lock(&self.band).take_replaced_end(observation);
+            if let Some(end) = prior {
+                self.release_fork_end(end);
+            }
+        }
+        if observation.subagent_id.is_none()
+            && (observation.command.is_some()
+                || is_claude_result_frame_kind(&observation.frame_kind))
+        {
+            let input = ClaudeSessionRoutingBand::read_command_start(&frame, session).and_then(
+                |(uuid, input)| {
+                    self.stream
+                        .lock_prompts()
+                        .take_typed_command(self.session_id, uuid)
+                        .then_some(input)
+                },
+            );
+            let held = lock(&self.band).advance_command(Some(&frame), input);
+            for end in held {
+                self.release_fork_end(end);
+            }
+        }
+        let ready = {
+            let mut band = lock(&self.band);
+            if !band.accepts_fork_row(session, &mut frame) {
+                return;
+            }
+            band.defer_fork_frame(frame, session)
+        };
+        if let Some(frame) = ready {
+            self.route_frame(frame);
+        } else {
+            self.stream.helper_changed();
         }
     }
 
     fn take_request(&self, event: ClaudeInboundRequestEvent) {
+        self.flush_fork_boundary(true, false);
         self.arrivals.push(ClaudeSessionArrival::Request(event));
     }
 
     fn take_exit(&self, end: ClaudeProcessEnd) {
+        self.flush_fork_boundary(true, true);
+        let held = lock(&self.band).advance_command(None, None);
+        for notification in held {
+            self.release_fork_end(notification);
+        }
+        self.flush_pending_compactions();
         self.arrivals.push(ClaudeSessionArrival::Exit(end));
     }
 
     fn is_turn_ending(&self, frame: &ClaudeStreamFrame) -> bool {
+        if frame.conflicts_with_session(&self.provider_session_id) {
+            return false;
+        }
         let before_release = self.stream.turn_at_read();
         let is_turn_ending = self.stream.is_turn_ending(
             &frame.text,

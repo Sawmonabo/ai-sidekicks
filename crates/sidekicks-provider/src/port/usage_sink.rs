@@ -146,6 +146,13 @@ pub enum MeteredUsageOwner {
     Run,
     /// The helper the provider attributes the reading to on the binding's run.
     Helper(SubagentId),
+    /// A delayed reading of an identified helper run, even if the helper has since resumed.
+    HelperRun {
+        /// The provider's helper identity.
+        subagent_id: SubagentId,
+        /// The helper's original own run.
+        run_id: RunId,
+    },
     /// The session's own spend beside its runs, counted toward no run: a throwaway copy of its
     /// conversation (a side question, or the summary a hand-over to another provider asks for), or
     /// a pass that names the session.

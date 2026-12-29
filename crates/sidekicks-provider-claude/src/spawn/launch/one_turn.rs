@@ -28,9 +28,7 @@ use crate::delivery::commands::ClaudeCommandChannel;
 use crate::delivery::messages::ClaudeMessageFrame;
 use crate::delivery::requests::answers::compose_claude_ask_deny;
 use crate::delivery::stream::read_frame_members;
-use crate::delivery::streamed_blocks::{
-    ClaudeFrameBlocks, ClaudeStreamedResponses, read_stream_event,
-};
+use crate::delivery::streamed_blocks::{ClaudeFrameBlocks, ClaudeStreamedResponses};
 use crate::delivery::system::read_claude_refusal_without_fallback;
 use crate::delivery::turn_end::{ClaudeTerminalReason, result_failure_detail, result_succeeded};
 use crate::event_normalizer::{ClaudeWireFrameKind, is_claude_result_frame_kind};
@@ -508,9 +506,7 @@ fn read_lead_frame(frame: &ClaudeStreamFrame, reading: &mut OneTurnReading) {
             }
         }
         "stream_event" => {
-            if let Some(event) = read_stream_event(&frame.text) {
-                reading.responses.observe(&event);
-            }
+            let _event = reading.responses.observe(&frame.text);
         }
         "rate_limit_event" => {
             if let Ok(value) = serde_json::from_str::<Value>(&frame.text)

@@ -681,11 +681,10 @@ impl CodexDriver {
         params: ReadRecordParams,
     ) -> Result<RecordReading, DriverError> {
         let session_id = params.session_id;
-        let (service, connection, thread_id) = if params.subagent_id.is_none()
+        let (service, connection, thread_id, inbound) = if params.subagent_id.is_none()
             && self.sessions.slots.describe_holder(session_id).is_none()
         {
-            // A failed hand-over has already closed the interrupted lead. Recheck
-            // that exact conversation without adopting a turn or waking its helpers.
+            // Recheck the closed lead without adopting a turn or waking helpers.
             let leg = self
                 .read_session_leg(session_id)
                 .await?
@@ -697,7 +696,7 @@ impl CodexDriver {
                 .ok_or_else(|| no_live_session_refusal(session_id))?;
             self.sessions.slots.check_free(session_id)?;
             let connection = service.connection()?;
-            (service, connection, id)
+            (service, connection, id, None)
         } else {
             let inbound = self.sessions.slots.require_live(session_id)?;
             let helper = params.subagent_id.as_ref().map(|id| id.as_str().to_owned());
@@ -713,10 +712,12 @@ impl CodexDriver {
                 reading.service,
                 reading.connection?,
                 helper.unwrap_or(reading.thread_id),
+                Some(inbound),
             )
         };
         read_codex_record_after(
             &connection,
+            inbound.as_ref(),
             &thread_id,
             service.conversation_reference(&thread_id),
             params,

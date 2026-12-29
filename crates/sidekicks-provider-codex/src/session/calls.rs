@@ -444,6 +444,18 @@ pub(crate) async fn run_codex_session_call(
                 .await;
             let _unheard = reply.send(result);
         }
+        CodexSessionCall::FinishHistoryScan {
+            connection,
+            thread_id,
+            reply,
+        } => {
+            let mut launches = task
+                .routing
+                .resumed_delivery_hold
+                .finish_history_scan(&connection, &thread_id);
+            launches.retain(|(child, _)| !task.routing.is_metered_thread(child));
+            let _unheard = reply.send(launches);
+        }
         CodexSessionCall::ReadSession { thread_id, reply } => {
             let _unheard = reply.send(read_codex_session(task, thread_id.as_deref()));
         }

@@ -337,7 +337,8 @@ pub fn selected_binding_guard(
 }
 
 /// Selects the newest binding for an agent on one provider within the caller's snapshot.
-pub(crate) fn read_agent_runtime_binding(
+/// Fails if SQLite cannot read the agent's runs or the selected binding.
+pub fn read_agent_runtime_binding(
     reader: &Connection,
     session_id: &SessionId,
     agent_id: &AgentId,

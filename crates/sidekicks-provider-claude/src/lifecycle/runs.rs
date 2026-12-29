@@ -26,10 +26,12 @@ use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::{
     DriverGoalResult, SessionGoalAction, SessionGoalParams, SessionGoalTarget,
 };
+use sidekicks_provider::driver::session_messages::TerminalSessionQueries as _;
 use sidekicks_provider::outbound_text::OutboundText;
 
 use super::{ClaudeDriver, ClaudeSessionParts};
 use crate::compaction::compact_claude_context;
+use crate::goals::ClaudeGoalCommand;
 use crate::session::context_reading::read_claude_delivered_tool_names;
 use crate::session::state::LiveClaudeSession;
 use crate::spawn::launch::control_only::read_claude_context_usage;
@@ -80,6 +82,7 @@ impl ClaudeDriver {
         if let Some(goal) = self.agents.take_goal(params.run_id) {
             let result = self
                 .send_goal(SessionGoalParams {
+                    selected: None,
                     target: SessionGoalTarget {
                         session_id,
                         independent_agent: Some(params.opening.agent_id),
@@ -309,20 +312,34 @@ impl ClaudeDriver {
         &self,
         params: SessionGoalParams,
     ) -> Result<DriverGoalResult, DriverError> {
-        let SessionGoalParams { target, action } = params;
+        let SessionGoalParams {
+            target,
+            action,
+            selected,
+        } = params;
         let session_id = target.session_id;
         let parts = self.agents.goal_conversation(target, self.parts()?)?;
         let live = parts.run_start.slots.live_session(session_id);
-        if let Some(agent) = target.independent_agent
+        let selected = match selected {
+            Some(leg) => {
+                let home = self
+                    .conversation_home(&leg)
+                    .ok_or_else(|| session_process_unavailable(session_id))?;
+                Some((leg, home))
+            }
+            None => None,
+        };
+        let command = ClaudeGoalCommand { target, selected };
+        if (target.independent_agent.is_some() || command.selected.is_some())
             && live
                 .as_ref()
-                .is_none_or(|session| session.agent_id != agent)
+                .is_none_or(|session| !command.addresses(session))
         {
             return Err(session_process_unavailable(session_id).into());
         }
         parts
             .goals
-            .send(target, live.as_deref(), &parts.run_controls, action)
+            .send(command, live.as_deref(), &parts.run_controls, action)
             .await
     }
 }

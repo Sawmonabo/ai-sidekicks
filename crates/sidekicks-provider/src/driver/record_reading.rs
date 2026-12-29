@@ -1,11 +1,15 @@
 //! The provider-neutral shapes a record compare reads on its two sides: the daemon's anchors, read
 //! from the session's own log, and the reading a driver answers from the provider's active record.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::event::declared_variants::{
+    AgentOutputPayload, ProviderBlock, RunAgentOutputPayload,
+};
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -15,6 +19,7 @@ use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventDraftError};
 
 use crate::driver::import::RecordedPrompt;
+use crate::driver::streamed_text::split_reasoning_text;
 use crate::run::delivery::LateAppendableRow;
 
 /// The resumed run and the anchors in its own conversation.
@@ -32,8 +37,34 @@ pub struct ReadRecordParams {
     pub subagent_id: Option<SubagentId>,
     /// Session message receipts and outstanding handoffs to check against native echoes.
     pub received: Arc<MessageReceipts>,
+    /// Provider observations already present on this conversation, independent of call order.
+    pub observed: Arc<RecordedActivity>,
     /// The session's anchors, oldest first.
     pub anchors: Arc<[ConversationAnchor]>,
+}
+
+/// Display-only observations. A helper may complete independently of the parent’s next item.
+/// Neither these rows nor a compaction authorizes cutting the conversation.
+#[derive(Debug, Default)]
+pub struct RecordedActivity {
+    /// The resumed run's live thought blocks by message and index. Multiple response
+    /// attempts at the same index leave no unique block for an unstamped record.
+    pub live_thinking: HashMap<(String, u64), Option<ProviderBlock>>,
+    /// Opaque compaction occurrence to carrying run.
+    pub compactions: HashMap<String, RunId>,
+    /// Completed operations by native name and call, including receipts without an opening.
+    pub completed: HashSet<(String, String)>,
+    /// Start or completion, native helper and opening call to its lifecycle owner.
+    pub helpers: HashMap<(SessionEventType, String, String), RecordedHelper>,
+}
+
+/// Who can report the end of a helper invocation.
+#[derive(Clone, Copy, Debug)]
+pub enum RecordedHelper {
+    /// A real child run owns its end, including a turn settled during reattachment.
+    Admitted,
+    /// A display-only observation can be completed on its original carrying run.
+    Passive(RunId),
 }
 
 /// The daemon's delivery evidence. An outstanding attempt or a receipt without
@@ -86,10 +117,16 @@ impl ReorderItemId {
 
 /// Exact rows accounted for on resume, by import or by a pending recovery decision.
 /// Live delivery skips only those same rows.
-pub type WrittenItems = BTreeMap<ReorderItemId, BTreeSet<SessionEventType>>;
+#[derive(Debug, Default)]
+pub struct WrittenItems {
+    /// Items listed during the live delivery hold.
+    pub rows: BTreeMap<ReorderItemId, BTreeSet<SessionEventType>>,
+    /// Earlier boundaries that can precede the notifications held during resume.
+    pub prior_compactions: HashSet<(RunId, String)>,
+}
 
 /// A point both the daemon's log and the provider's record name by the same id.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecordAnchor {
     /// A turn's opening, by the daemon's queued message id the provider keeps as its own prompt
     /// id.
@@ -109,6 +146,8 @@ pub enum RecordAnchor {
         kind: SessionEventType,
         /// The native id associated with this event.
         id: String,
+        /// Sibling prose blocks and response attempts can share both kind and id.
+        block: Option<ProviderBlock>,
     },
 }
 
@@ -197,6 +236,24 @@ pub struct RecordReading {
     pub missing_turn_openings: Vec<QueueItemId>,
 }
 
+/// Which parts of a prose block's identity survive in the native record.
+#[derive(Clone, Copy)]
+pub enum RecordedBlockIdentity {
+    /// The record contains final blocks but omits the stream's response starts.
+    Index,
+    /// The native item identifies the response as well as its block.
+    IndexAndAttempt,
+}
+
+impl RecordedBlockIdentity {
+    fn agrees(self, stored: Option<ProviderBlock>, recorded: Option<ProviderBlock>) -> bool {
+        match self {
+            Self::Index => stored.map(|block| block.index) == recorded.map(|block| block.index),
+            Self::IndexAndAttempt => stored == recorded,
+        }
+    }
+}
+
 /// Compares in delivery order. Once the records differ, a later match cannot
 /// erase the intervening steps or choose another occurrence of a repeated id.
 pub struct RecordComparison<'a> {
@@ -266,9 +323,11 @@ impl<'a> RecordComparison<'a> {
     /// A non-queued prompt remains external on later reads. Matching it
     /// cannot authorize automatic recovery of the activity it opened.
     pub fn imported_prompt(&mut self, prompt: &RecordedPrompt) -> bool {
-        self.step(
+        self.match_step(
             prompt.digest.as_str(),
             Some(SessionEventType::UserMessageSent),
+            None,
+            RecordedBlockIdentity::IndexAndAttempt,
         )
     }
 
@@ -301,17 +360,37 @@ impl<'a> RecordComparison<'a> {
         None
     }
 
-    /// Whether the next position names this step. Live thinking fragments are
-    /// not anchors of their own, but committed thinking imports can be.
-    pub fn step(&mut self, id: &str, kind: Option<SessionEventType>) -> bool {
+    /// Compare once per native block, even when a long thought spans several drafts.
+    pub fn step(
+        &mut self,
+        id: &str,
+        first: Option<&SessionEventDraft>,
+        identity: RecordedBlockIdentity,
+    ) -> bool {
+        self.match_step(
+            id,
+            first.map(SessionEventDraft::event_type),
+            first.and_then(SessionEventDraft::provider_block),
+            identity,
+        )
+    }
+
+    // Live thinking fragments are not anchors of their own, but committed imports can be.
+    fn match_step(
+        &mut self,
+        id: &str,
+        kind: Option<SessionEventType>,
+        block: Option<ProviderBlock>,
+        identity: RecordedBlockIdentity,
+    ) -> bool {
         if self.diverged {
             return false;
         }
         if !id.is_empty()
             && matches!(
                 self.anchors.get(self.through).map(|item| &item.anchor),
-                Some(RecordAnchor::Step { id: expected, kind: event })
-                    if expected == id && Some(*event) == kind
+                Some(RecordAnchor::Step { id: expected, kind: event, block: stored })
+                    if expected == id && Some(*event) == kind && identity.agrees(*stored, block)
             )
         {
             self.through += 1;
@@ -348,4 +427,22 @@ pub fn recorded_row(
         Some(body) => draft.with_content_body(body),
         None => draft,
     })
+}
+
+/// Recreates the consecutive pieces of one recorded summary with the live entry bound.
+/// All pieces retain the same message and block. Fails if the event payload is invalid.
+pub fn recorded_thinking(
+    payload: RunAgentOutputPayload,
+    body: &str,
+) -> Result<Vec<SessionEventDraft>, SessionEventDraftError> {
+    if body.is_empty() {
+        return Ok(Vec::new());
+    }
+    let session_id = payload.session_id;
+    let event = SessionEvent::AgentThinkingUpdated(AgentOutputPayload::Run(payload));
+    let draft = SessionEventDraft::of_session(session_id, &event)?;
+    Ok(split_reasoning_text(body)
+        .into_iter()
+        .map(|part| draft.clone().with_content_body(part.to_owned()))
+        .collect())
 }

@@ -53,7 +53,12 @@ import {
   useQuestionForMessage,
   useQuestionAccess,
 } from "#renderer/features/composer/question-card/QueuedQuestions.js";
-import { leadChangeFor } from "#renderer/features/composer/chips/lead-change.js";
+import { selectStandingEvents } from "#renderer/store/session/selectors.js";
+import { readSlashCommandName } from "#renderer/features/composer/slash-command-syntax.js";
+import {
+  leadBindingSequence,
+  leadChangeFor,
+} from "#renderer/features/composer/chips/lead-change.js";
 import { hasMissingFiles } from "#renderer/features/composer/held-draft/files.js";
 import type { SendController, SendControllerDependencies } from "../controller-contract.js";
 
@@ -345,6 +350,17 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     if (isBlocked()) {
       return;
     }
+    // A completed switch can change a slash word's meaning while picking files
+    // or checking earlier receipts, even if the same provider is selected again.
+    const commandTarget =
+      (staging?.picking !== undefined || heldDraft.unanswered.length > 0) &&
+      readSlashCommandName(readDraftText())
+        ? readTarget()
+        : undefined;
+    const bindingSequence = (target: ComposerTarget) =>
+      leadBindingSequence(selectStandingEvents(sessionStore.snapshot()), target.agentId);
+    const beforeSwitch = commandTarget && bindingSequence(commandTarget);
+    const beforeWrite = commandTarget && leadChangeFor(sessionStore).snapshot();
     if (staging?.picking !== undefined) {
       const before = draftStore.read(draftKey);
       const editing = sessionStore.composerRequests.editSnapshot();
@@ -460,6 +476,25 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
         : undefined;
     if (retry !== undefined && !("childHandle" in retry.request)) {
       await sendMessage(body, retry.request, draftExtras, retry.rowKey);
+      return;
+    }
+    if (
+      commandTarget &&
+      edit === undefined &&
+      !draftExtras.recipients?.length &&
+      heldDraft.unansweredWorkflow?.entry !== draftStore.read(draftKey) &&
+      (commandTarget.agentId !== target.agentId ||
+        commandTarget.providerName !== target.providerName ||
+        beforeSwitch !== bindingSequence(target) ||
+        beforeWrite !== leadChangeFor(sessionStore).snapshot())
+    ) {
+      settle(
+        issueSettlementIdentity("send"),
+        composerRefusal(
+          "stale-session",
+          "Session settings changed · Check the command and send again",
+        ),
+      );
       return;
     }
     const extras = extrasWithEdit(draftExtras, edit);

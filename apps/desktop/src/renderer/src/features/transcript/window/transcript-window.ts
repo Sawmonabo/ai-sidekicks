@@ -481,11 +481,13 @@ class WindowAccumulation {
       row = { ...row, hasSessionOpening: true };
     if (row.kind === "run" && messageContext.childRunId === undefined) {
       this.#deliveries.admit(row);
-      // A native helper owns its messages even before the child list arrives. The run
-      // facts also identify earlier turns on pages that start after their creation.
+      // Imports have no live handle. Their creation still names the provider child,
+      // and paged reads retain that ownership in the run facts.
       if (
         (runEntities[row.runId]?.runFacts?.providerChildHandle ?? queuedHelperHandle(row)) !==
-        undefined
+          undefined ||
+        (row.type === "agent.run.queued" &&
+          projectedPayload(row)["reachedBy"] === "providerSubagent")
       )
         this.#childRuns.add(row.runId);
       if (this.#childRuns.has(row.runId) && isChildBody(row)) row = { ...row, isChildBody: true };

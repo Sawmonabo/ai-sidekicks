@@ -9,7 +9,7 @@ use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::SubagentPolicy;
 use sidekicks_provider::run::delivery::{DirectHelperInput, DirectHelperSource};
 
-use super::CodexHelperStart;
+use super::{CodexHelperSettings, CodexHelperStart};
 use crate::app_server_protocol::TURN_START_METHOD;
 use crate::delivery::frames::CodexFrameDelivery;
 use crate::delivery::memory::CodexChildRun;
@@ -108,8 +108,7 @@ impl CodexFrameDelivery {
             resting.role.clone(),
             None,
             None,
-            None,
-            None,
+            CodexHelperSettings::read(reading),
             resting.multi_agent_version,
         );
         let direct = DirectHelperInput {
@@ -119,6 +118,10 @@ impl CodexFrameDelivery {
             account: target.provider_account_id.clone(),
             root: target.root_thread_id.clone(),
         };
+        record
+            .delivery
+            .helper_settings
+            .insert(thread.to_owned(), start.settings.clone());
         let mut child = record
             .delivery
             .resting_helper_by_thread_id

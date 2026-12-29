@@ -31,6 +31,7 @@ use crate::agent_tree::read::head::{HEAD_LOG_STATEMENT_CAPACITY, HeadLog, run_id
 use crate::agent_tree::read::invocation::Invocations;
 use crate::agent_tree::store::{AgentTreeNode, read_node, read_session_nodes};
 use crate::budget::spend::SessionSpend;
+use crate::run::agent::command::CommandBindings;
 use crate::run::agent::{
     RUN_AGENT_STATEMENT_CAPACITY, RunAgentReadError, RunAgentReader, read_session_lead,
 };
@@ -44,6 +45,7 @@ use super::{
 mod ancestry;
 pub mod delegation;
 pub mod head;
+pub(crate) mod history;
 pub(crate) mod interruptions;
 pub mod invocation;
 
@@ -89,7 +91,15 @@ static SELECT_HELPER_STARTS_SQL: LazyLock<String> = LazyLock::new(|| {
         "SELECT json_extract(started.payload, '$.childRunId'),
        json_extract(started.payload, '$.provider'),
        {CURRENT_HELPER_SQL},
-       started.type
+       started.type,
+       CASE WHEN started.historical AND started.type = '{started}'
+                  AND EXISTS (SELECT 1 FROM session_events AS queued
+                    WHERE queued.session_id = started.session_id AND queued.historical
+                      AND queued.type = '{queued}'
+                      AND queued.run_id = json_extract(started.payload, '$.childRunId')
+                      AND json_extract(queued.payload, '$.providerChild') IS NULL
+                      AND {queued_readable})
+            THEN started.payload END
   FROM session_events AS started
   {HELPER_ALIAS_JOIN}
   WHERE started.session_id = @session_id
@@ -97,33 +107,13 @@ static SELECT_HELPER_STARTS_SQL: LazyLock<String> = LazyLock::new(|| {
     AND json_extract(started.payload, '$.childRunId') IS NOT NULL
     AND {readable}
   ORDER BY started.sequence",
+        queued = SessionEventType::AgentRunQueued.as_str(),
+        queued_readable = readable_event_sql("queued"),
         started = SessionEventType::AgentSubagentStarted.as_str(),
         stopped = SessionEventType::AgentSubagentStopped.as_str(),
         backgrounded = SessionEventType::AgentSubagentBackgrounded.as_str(),
         foregrounded = SessionEventType::AgentSubagentForegrounded.as_str(),
         readable = readable_event_sql("started"),
-    )
-});
-
-// Prefer each request's reported total, including a total without an input/output breakdown.
-// Without one, count the normalized input and output once. The budget tally is independent.
-static SELECT_TOKEN_COUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT recorded.run_id,
-          SUM(COALESCE(json_extract(recorded.payload, '$.tokenCount'),
-                       COALESCE(json_extract(recorded.payload, '$.inputTokens'), 0)
-                       + COALESCE(json_extract(recorded.payload, '$.outputTokens'), 0)))
-  FROM session_events AS recorded
-  WHERE recorded.session_id = @session_id
-    AND recorded.type = '{usage}'
-    AND COALESCE(json_extract(recorded.payload, '$.tokenCount'),
-                 json_extract(recorded.payload, '$.inputTokens'),
-                 json_extract(recorded.payload, '$.outputTokens')) IS NOT NULL
-    AND recorded.run_id IN (SELECT value FROM json_each(@run_ids))
-    AND {readable}
-  GROUP BY recorded.run_id",
-        usage = SessionEventType::UsageTokenCountRecorded.as_str(),
-        readable = readable_event_sql("recorded"),
     )
 });
 
@@ -258,9 +248,9 @@ pub fn resolve_child(
 /// depth, oldest first, each with its head; the badge's figures; and the refused creates that name
 /// a parent run. What the log reports is read from its events before `read_bound` outside its
 /// skipped ranges. A run shows its provider's reports before the choices admitted for that run.
-/// Each helper inherits missing model and effort from its nearest parent through the carrying
-/// invocation. A report of no effort overrides the requested effort. A helper's name is its node's
-/// role, its nickname kept apart, and its ask its node's; each head's spend is
+/// Missing helper settings stay unknown. A report of no effort overrides the requested effort.
+/// A helper's name is its node's role, its nickname kept apart, and its ask its node's.
+/// Each head's spend is
 /// its member's own in `session_spend`, absent without its own price. Counts cover the child's own
 /// runs. Elapsed time, activity, failure and result describe its newest run.
 /// Fails as a run's agent read does, with [`AgentTreeReadError::RunMissing`] when a run the tree
@@ -271,7 +261,16 @@ pub fn read_agent_tree(
     read_bound: i64,
     session_spend: &SessionSpend,
 ) -> Result<AgentChildRunLinkListResponse, AgentTreeReadError> {
-    let tree = SessionTree::read(reader, session_id, read_bound)?;
+    let mut history = history::ImportedChildren::default();
+    let mut tree =
+        SessionTree::read_with_history(reader, session_id, read_bound, Some(&mut history))?;
+    let stored_nodes = tree.nodes.len();
+    let mut helpers = if stored_nodes == 0 {
+        HashMap::new()
+    } else {
+        head::helper_heads(reader, session_id, read_bound)?
+    };
+    history.add_to(&mut tree, &mut helpers);
     let drafts = tree.link_drafts()?;
     let interrupted_turns = tree
         .interrupted_turns(reader, read_bound, &drafts)?
@@ -279,10 +278,13 @@ pub fn read_agent_tree(
         .collect();
 
     let invocations = Invocations::read(reader, &tree, read_bound, &drafts)?;
-    let standalone = if invocations.admitted_runs.is_empty() {
-        HashMap::new()
+    let (standalone, commands) = if invocations.admitted_runs.is_empty() {
+        (HashMap::new(), CommandBindings::default())
     } else {
-        latest_child_runs(reader, *session_id, read_bound)?
+        (
+            latest_child_runs(reader, *session_id, read_bound)?,
+            CommandBindings::read(reader, *session_id, read_bound)?,
+        )
     };
     let lead = if tree.nodes.is_empty() {
         None
@@ -295,7 +297,7 @@ pub fn read_agent_tree(
         .flat_map(|draft| draft.own_runs.iter().copied())
         .collect();
     let own_ids = run_ids_json(&own_runs);
-    let token_counts = read_token_counts(reader, session_id, read_bound, &own_ids)?;
+    let token_counts = head::read_token_counts(reader, session_id, read_bound, &own_ids)?;
     let ended_runs: Vec<RunId> = drafts
         .iter()
         .filter(|draft| draft.subject.state().is_terminal())
@@ -309,11 +311,6 @@ pub fn read_agent_tree(
         (&head_runs, &ended_runs, &invocations.admitted_runs),
     )?;
 
-    let mut helpers = if tree.nodes.is_empty() {
-        HashMap::new()
-    } else {
-        head::helper_heads(reader, session_id, read_bound)?
-    };
     let mut ancestry = AncestryWalk {
         tree: &tree,
         agents: RunAgentReader::new(reader),
@@ -379,6 +376,7 @@ pub fn read_agent_tree(
             LinkSubject::Run { .. } => standalone
                 .get(&run_agent.agent_id)
                 .is_some_and(|run| run.can_steer),
+            LinkSubject::Node { place, .. } if place >= stored_nodes => false,
             // Once a helper ends, its next message needs a conversation to carry it.
             LinkSubject::Node { state, .. } if !state.is_terminal() => true,
             LinkSubject::Node { state, .. } => {
@@ -414,6 +412,7 @@ pub fn read_agent_tree(
                 .max(helper.progress(run).map(|p| p.tokens))
         });
         let head = ChildRunHead {
+            context: head_log.context(draft.head_run, draft.subject.state()),
             stop_trigger,
             provider_name: run_agent.binding.provider_name,
             can_steer,
@@ -421,8 +420,9 @@ pub fn read_agent_tree(
             nickname,
             ask,
             task: helper.task,
-            model_id: run_agent.binding.model_id,
-            effort: run_agent.binding.effort,
+            model_id: invocation.sources.model.map(|_| run_agent.binding.model_id),
+            effort: invocation.sources.effort.and(run_agent.binding.effort),
+            setting_sources: invocation.sources,
             tool_count,
             tokens,
             spend_usd_micros: spend,
@@ -448,6 +448,12 @@ pub fn read_agent_tree(
                 child_run_id,
                 parent_run_id,
                 agent_id: run_agent.agent_id,
+                binding_revision: commands.revision(
+                    *session_id,
+                    run_agent.agent_id,
+                    &invocation.command_provider,
+                ),
+                command_provider: invocation.command_provider,
                 child_handle: agent_queue_handle(run_agent.agent_id),
                 run_version: tree.run(child_run_id)?.version,
                 state,
@@ -480,7 +486,12 @@ pub fn read_agent_tree(
     });
     let children: Vec<ChildRunLink> = links.into_iter().map(|(_, _, link)| link).collect();
 
-    let (counts, stop_targets) = interruptions::child_counts(&children);
+    let (counts, mut stop_targets) = interruptions::child_counts(&children);
+    stop_targets.retain(|id| {
+        tree.node_of_run
+            .get(id)
+            .is_none_or(|&place| place < stored_nodes)
+    });
     Ok(AgentChildRunLinkListResponse {
         children,
         stop_targets,
@@ -587,6 +598,15 @@ impl SessionTree {
         session_id: &SessionId,
         read_bound: i64,
     ) -> Result<Self, AgentTreeReadError> {
+        Self::read_with_history(reader, session_id, read_bound, None)
+    }
+
+    fn read_with_history(
+        reader: &Connection,
+        session_id: &SessionId,
+        read_bound: i64,
+        mut history: Option<&mut history::ImportedChildren>,
+    ) -> Result<Self, AgentTreeReadError> {
         let session = session_id.text();
         let mut runs = reader
             .prepare_cached(&SELECT_SESSION_RUNS_SQL)?
@@ -635,12 +655,21 @@ impl SessionTree {
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
+                    optional_text_column(row, 4, |text| {
+                        serde_json::from_str(&text).map_err(StoredJsonFault::from)
+                    })?,
                 ))
             },
         )?;
         let mut backgrounded_runs = HashSet::new();
         for start in starts {
-            let (run_id, provider, subagent_id, event_type) = start?;
+            let (run_id, provider, subagent_id, event_type, imported) = start?;
+            if let Some(payload) = imported {
+                if let Some(history) = &mut history {
+                    history.record(run_id, payload);
+                }
+                continue;
+            }
             if event_type == SessionEventType::AgentSubagentStopped.as_str() {
                 if let Some(run) = runs.get_mut(&run_id) {
                     run.state = own_run_state_with_held_stop(run.state, true);
@@ -809,31 +838,6 @@ impl LinkSubject {
             Self::Run { state, .. } | Self::Node { state, .. } => *state,
         }
     }
-}
-
-// Each of `run_ids` that has usage rows with its token count.
-fn read_token_counts(
-    reader: &Connection,
-    session_id: &SessionId,
-    read_bound: i64,
-    run_ids: &str,
-) -> rusqlite::Result<HashMap<RunId, SafeInt<0>>> {
-    reader
-        .prepare_cached(&SELECT_TOKEN_COUNTS_SQL)?
-        .query_map(
-            named_params! {
-                "@session_id": session_id.text().as_str(),
-                "@run_ids": run_ids,
-                "@read_bound": read_bound,
-            },
-            |row| {
-                Ok((
-                    text_column(row, 0, |text| RunId::new(&text))?,
-                    safe_int_column::<0>(row, 1)?,
-                ))
-            },
-        )?
-        .collect()
 }
 
 // The readable refused creates that name a parent run, in log order; one naming none belongs to

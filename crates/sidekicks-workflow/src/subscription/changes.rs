@@ -11,6 +11,7 @@ use sidekicks_contracts::event::envelope::EventCategory;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::streaming::{STREAM_BEHIND_MAX_BYTES, STREAM_BEHIND_MAX_EVENTS};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::transcript::operations::USAGE_RECEIPT_EVENT_TYPES;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::definition::document::{WorkflowDefinitionId, WorkflowNodeId};
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
@@ -140,12 +141,9 @@ impl Listener {
             return Ok(());
         }
         let kind = envelope.event_type();
-        if matches!(
-            kind,
-            SessionEventType::UsageTokenCountRecorded
-                | SessionEventType::UsageCostUpdated
-                | SessionEventType::AgentRunParentCorrected
-        ) {
+        if USAGE_RECEIPT_EVENT_TYPES.contains(&kind)
+            || kind == SessionEventType::AgentRunParentCorrected
+        {
             if let Some(run) = envelope.run() {
                 self.row(Row::Charge(
                     envelope.session_id(),

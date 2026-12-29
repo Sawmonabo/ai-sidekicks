@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::mcp::server::McpToolName;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -77,13 +78,20 @@ pub(crate) struct ClaudeTurnBeforeContinue {
 // continued turn lands go ahead of the answer's first frame; released as it drops.
 struct ClaudeContinueFramesHold(Arc<watch::Sender<bool>>);
 
+/// The saved role's defaults as supplied to this process.
+pub(super) struct ClaudeHelperDefaults {
+    pub(super) cap: Option<SafeInt<1>>,
+    pub(super) model: Option<ProviderToken>,
+    pub(super) effort: Option<ProviderToken>,
+}
+
 /// One session's stream while its process runs: its readings, behind one lock never held across
 /// an await, and its queue.
 pub(crate) struct ClaudeSessionStream {
     pub(super) session_id: SessionId,
     pub(super) is_independent_agent: bool,
     pub(super) turn_cap: Option<SafeInt<1>>,
-    pub(super) helper_caps: HashMap<String, SafeInt<1>>,
+    pub(super) helper_defaults: HashMap<String, ClaudeHelperDefaults>,
     // The account the process runs on, shared with its readers.
     account: ClaudeProcessAccount,
     pub(super) step_bound: Option<SafeInt<1>>,
@@ -173,17 +181,24 @@ impl ClaudeSessionStream {
             turn_cap: legs.agent_settings.as_ref().and_then(|agent| {
                 TurnLimit::of(agent.turn_cap, crate::tools::native_access(agent)).application
             }),
-            helper_caps: legs
+            helper_defaults: legs
                 .subagent_policy
                 .iter()
                 .flat_map(sidekicks_provider::driver::session_control::SubagentPolicy::definitions)
-                .filter_map(|agent| {
-                    TurnLimit::of(
+                .map(|agent| {
+                    let cap = TurnLimit::of(
                         agent.turn_cap,
                         agent.native.as_ref().map(|native| &native.access),
                     )
-                    .application
-                    .map(|cap| (agent.name.clone(), cap))
+                    .application;
+                    (
+                        agent.name.clone(),
+                        ClaudeHelperDefaults {
+                            cap,
+                            model: agent.model.clone(),
+                            effort: agent.effort.clone(),
+                        },
+                    )
                 })
                 .collect(),
             readings: Mutex::new(ClaudeStreamSession::new()),
@@ -687,9 +702,13 @@ impl ClaudeSessionStream {
         Ok(())
     }
 
-    /// Attach the same check to an input waiting on a full pipe. An ordinary turn
-    /// needs no extra guard.
-    pub(crate) fn guard_turn_speed(self: &Arc<Self>, frame: &mut ClaudeUserFrame) {
+    /// Record a typed command before its echo can arrive and guard a temporary speed
+    /// override while the input waits on a full pipe.
+    pub(crate) fn prepare_input(self: &Arc<Self>, frame: &mut ClaudeUserFrame) {
+        if frame.is_typed_command() {
+            self.lock_prompts()
+                .mark_typed_command(self.session_id, &frame.uuid);
+        }
         if lock(&self.temporary_speed).is_some() {
             let stream = Arc::clone(self);
             frame.require_until_written(move |_| {
@@ -800,15 +819,9 @@ impl ClaudeSessionStream {
         ))
     }
 
-    /// A new native invocation retires pending decisions before the run is bound.
-    pub(crate) fn note_helper_frame(
-        &self,
-        routed: &crate::frame_routing::ClaudeRoutedObservation,
-        observation: &crate::session::transport::declarations::ClaudeInboundFrameObservation,
-    ) {
-        if !routed.helper_lifecycle.is_empty() || observation.helper_task_runs.is_some() {
-            self.routes.helper_changed();
-        }
+    /// Recheck native callbacks when a helper invocation changes or becomes read-only.
+    pub(crate) fn helper_changed(&self) {
+        self.routes.helper_changed();
     }
 
     /// When the stream's timed work next comes due: a streamed piece's interval or a held tool
@@ -828,7 +841,8 @@ impl ClaudeSessionStream {
         lock(&self.readings)
     }
 
-    pub(super) fn lock_prompts(&self) -> MutexGuard<'_, ClaudeSentPrompts> {
+    /// Match reader observations to outstanding writes before queued delivery can retire them.
+    pub(crate) fn lock_prompts(&self) -> MutexGuard<'_, ClaudeSentPrompts> {
         lock(&self.prompts)
     }
 }

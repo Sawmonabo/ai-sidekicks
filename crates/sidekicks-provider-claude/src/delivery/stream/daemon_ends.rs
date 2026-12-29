@@ -456,6 +456,43 @@ impl ClaudeDeliveryStream {
         is_bound: bool,
     ) -> Option<RunId> {
         match delivery {
+            ClaudeOwnDelivery::BackgroundWake(wake) => {
+                if is_bound {
+                    let warnings = wake.warnings(&mut session.lock().command_tasks);
+                    for warning in warnings {
+                        self.send_warning(session, warning, "transcript_mirror")
+                            .await;
+                    }
+                }
+            }
+            ClaudeOwnDelivery::RecordedPrompt(uuid) => {
+                if is_bound {
+                    self.report_recorded_prompt(session, uuid).await;
+                }
+            }
+            ClaudeOwnDelivery::ProviderPrompt(prompt) => {
+                if is_bound {
+                    self.report_provider_prompt(session, prompt).await;
+                }
+            }
+            ClaudeOwnDelivery::RemovedHelper(emission, end) => {
+                if is_bound {
+                    let id = emission.subagent_id.clone();
+                    self.deliver_helper_lifecycle(session, None, None, Some(&end), emission)
+                        .await;
+                    self.finish_confirmed_helper(session, &id, &end).await;
+                }
+            }
+            ClaudeOwnDelivery::HelperCompaction(compaction) => {
+                if is_bound {
+                    self.take_helper_compaction(session, compaction).await;
+                }
+            }
+            ClaudeOwnDelivery::MirroredRequest(report) => {
+                if is_bound {
+                    self.take_mirrored_request(session, report).await;
+                }
+            }
             ClaudeOwnDelivery::Dispatch { delivery, outcome } => {
                 let answered = self.send(session, *delivery, None).await;
                 // A caller that stopped waiting needs no outcome.

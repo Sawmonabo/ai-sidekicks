@@ -49,12 +49,12 @@ use crate::run::epochs::{DeliveryAttribution, EpochBinding, EpochCursorError, Ex
 use crate::run::inbound::absorb::absorb;
 use crate::run::inbound::work::RunWork;
 use crate::run::provider_choice::ProviderChoiceResolver;
-use crate::transcript::reasoning::split_reasoning_text;
 use crate::transcript::turn_attribution::CallOccurrence;
-use crate::usage_record::UsageFiling;
 use crate::waiting_changes::waiting_changes_change_statement;
+use sidekicks_provider::driver::streamed_text::split_reasoning_text;
 
 mod absorb;
+mod usage;
 mod work;
 
 /// Why a delivery was neither written, routed nor absorbed; nothing of it is kept.
@@ -244,19 +244,6 @@ impl RunInboundDispatch {
                 } => self.run(&binding, attribution, *work).await,
             }
         }
-    }
-
-    /// Keep the original payer's charge on this computer. Only metering and pricing
-    /// can pass the transfer freeze, including every preceding account in the same write.
-    /// Fails if attribution, validation or the append fails.
-    pub(crate) async fn file_usage(
-        &self,
-        filing: UsageFiling<'_>,
-    ) -> Result<InboundOutcome, InboundDispatchError> {
-        let Attributed::Append(append) = self.attribute(filing.into_delivery())? else {
-            return Err(SessionEventDraftError::InvalidUsage.into());
-        };
-        self.append(*append, SessionEventDraft::local_usage).await
     }
 
     // A piece whose run and every turn of it ended is absorbed instead.

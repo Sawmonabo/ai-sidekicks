@@ -4,7 +4,9 @@
 // An agent's native goal, its commands and the events recording each change.
 
 import type { AgentId } from "../agent/definition.js";
+import type { ProviderId } from "../provider/id.js";
 import type { Sha256Hex } from "../release-manifest.js";
+import type { FirstSendDestination } from "../run/queue.js";
 import type { SessionAcknowledgment } from "./controls/methods.js";
 import type { SessionId } from "./id.js";
 
@@ -77,7 +79,7 @@ export interface SessionGoalEdit {
   revision: Sha256Hex;
 }
 /**
- * Sets or replaces one agent's goal, or edits the goal the person opened.
+ * Resolves a manual goal argument or saves a literal edit on the addressed provider.
  */
 export interface SessionGoalUpdateRequest {
   /**
@@ -88,6 +90,18 @@ export interface SessionGoalUpdateRequest {
    * The agent.
    */
   agentId: AgentId;
+  /**
+   * The provider selected before this command waited for earlier sends.
+   */
+  expectedProviderId?: ProviderId;
+  /**
+   * The independent conversation and payer selected at the press.
+   */
+  bindingRevision?: Sha256Hex;
+  /**
+   * A draft's first command requires its original lead and controls.
+   */
+  firstSend?: FirstSendDestination;
   /**
    * The goal.
    */
@@ -135,6 +149,18 @@ export interface SessionGoalControlRequest {
    * The addressed agent.
    */
   agentId: AgentId;
+  /**
+   * The provider selected before this command waited for earlier sends.
+   */
+  expectedProviderId?: ProviderId;
+  /**
+   * The independent conversation and payer selected at the press.
+   */
+  bindingRevision?: Sha256Hex;
+  /**
+   * A draft's first command requires its original lead and controls.
+   */
+  firstSend?: FirstSendDestination;
   /**
    * The requested operation.
    */

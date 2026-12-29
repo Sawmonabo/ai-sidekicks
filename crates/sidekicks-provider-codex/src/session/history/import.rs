@@ -1,5 +1,6 @@
 //! Copy the person's active and archived conversations through the app-server's paged reads.
 
+pub(super) mod children;
 mod timeline;
 
 use std::collections::HashMap;
@@ -26,6 +27,7 @@ use sidekicks_provider::wsl::GuestHome;
 use sidekicks_store::database::stored_column::StoredJsonFault;
 use sidekicks_workspace::wsl::{distribution_place, placed_path};
 
+use super::record::activity::Activity;
 use super::record::{RecordedItems, is_helper_move_note, recorded_codex_item, recorded_prompt};
 use super::{CODEX_TURNS_PAGE_LIMIT, read_turns_page};
 use crate::app_server_protocol::{
@@ -58,6 +60,7 @@ struct ListedConversation {
 struct RecordedTurn {
     #[serde(flatten)]
     recorded: RecordedItems,
+    root_turn_id: Option<String>,
     started_at: Option<i64>,
     status: String,
     error: Option<Value>,
@@ -90,6 +93,7 @@ impl ConversationReader for CodexDriver {
                 .await?;
             // The ordinary mapper needs a lead and binding. No run or event is stored.
             let speech = timeline::terminal(&connection, &native, &selected.recorded).await?;
+            let mut activity = Activity::new(&connection, &native, None);
             let turn = mapped_turn(
                 &mut selected,
                 speech,
@@ -97,7 +101,9 @@ impl ConversationReader for CodexDriver {
                 AgentId::try_from(mint_uuid_v7()).expect("a minted UUID identifies a lead"),
                 mint_runtime_binding_id(),
                 &self.shells.snapshot().line_shells,
-            )?;
+                &mut activity,
+            )
+            .await?;
             request
                 .page(&selected.recorded.id, following.as_deref(), turn)
                 .map(Some)
@@ -323,20 +329,29 @@ async fn terminal_turn(
     Ok(oldest)
 }
 
-fn mapped_turn(
+impl RecordedTurn {
+    fn turn(&self) -> ImportedTurn {
+        let at = self
+            .started_at
+            .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
+            .and_then(WireInstant::from_timestamp);
+        let mut turn = ImportedTurn::new(at);
+        turn.end = recorded_codex_turn_end(turn.run_id, &self.status, self.error.as_ref());
+        turn
+    }
+}
+
+async fn mapped_turn(
     source: &mut RecordedTurn,
     mut speech: HashMap<usize, Vec<ImportedRow>>,
     session_id: SessionId,
     agent_id: AgentId,
     binding_id: RuntimeBindingId,
     shells: &Arc<[PathBuf]>,
+    activity: &mut Activity<'_>,
 ) -> Result<ImportedTurn, CodexError> {
-    let at = source
-        .started_at
-        .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
-        .and_then(WireInstant::from_timestamp);
-    let mut turn = ImportedTurn::new(at);
-    turn.end = recorded_codex_turn_end(turn.run_id, &source.status, source.error.as_ref());
+    let mut turn = source.turn();
+    activity.begin_turn(&source.recorded.id);
     let run = CodexRowRun {
         session_id,
         agent_id,
@@ -347,20 +362,22 @@ fn mapped_turn(
         if let Some(rows) = speech.remove(&index) {
             turn.rows.extend(rows);
         } else {
-            map_item(&mut turn, &item, &run, shells)?;
+            map_item(&mut turn, &item, &run, shells, activity).await?;
         }
     }
     Ok(turn)
 }
 
-fn map_item(
+async fn map_item(
     turn: &mut ImportedTurn,
     item: &Map<String, Value>,
     run: &CodexRowRun,
     shells: &Arc<[PathBuf]>,
+    activity: &mut Activity<'_>,
 ) -> Result<(), CodexError> {
     if item_type(item) == Some(USER_MESSAGE_ITEM_TYPE) {
-        if !is_helper_move_note(item)
+        if turn.parent_run_id.is_none()
+            && !is_helper_move_note(item)
             && let Some(prompt) =
                 recorded_prompt(item, turn.occurred_at.clone()).map_err(CodexError::Driver)?
         {
@@ -370,6 +387,9 @@ fn map_item(
         let rows = recorded_codex_item(item, run, shells).map_err(CodexError::Driver)?;
         for (row, timestamp) in rows {
             turn.record(row, timestamp);
+        }
+        for event in activity.read(item, run).await.map_err(CodexError::Driver)? {
+            turn.rows.push(ImportedRow::Event(Box::new(event.row)));
         }
     }
     Ok(())

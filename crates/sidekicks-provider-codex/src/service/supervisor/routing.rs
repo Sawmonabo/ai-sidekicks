@@ -141,9 +141,9 @@ pub(crate) struct CodexSpawnedHelper {
     /// The ask it was spawned with: v1's `prompt`, or for v2, whose item carries no ask, the task
     /// name its `agentPath` ends in, in words (`fix_parser` reads `Fix parser`).
     pub(crate) ask: Option<String>,
-    /// The model it runs on, the item's `model`.
+    /// The spawn item model, requested in V1 or resolved at launch in V2.
     pub(crate) model: Option<String>,
-    /// The effort it runs at, the item's `reasoningEffort`.
+    /// The spawn item effort, with the same provenance as the model.
     pub(crate) reasoning_effort: Option<String>,
 }
 
@@ -503,13 +503,14 @@ impl CodexService {
         let route = self.lock_threads().route_or_hold(frame, Instant::now());
         let pushed_out = match route {
             CodexThreadFrameRoute::Session(session_id, frame) => {
-                self.register_spawned_helpers(
+                let held = self.register_spawned_helpers(
                     &mut routing,
                     session_id,
                     &frame.thread_id,
                     spawned_helpers,
                 );
                 self.deliver_thread_frame(&routing, &session_id, frame);
+                self.replay_frames(&mut routing, held, session_id);
                 return;
             }
             CodexThreadFrameRoute::Held(pushed_out) => pushed_out,
@@ -568,21 +569,21 @@ impl CodexService {
     }
 
     // A spawned helper's conversation belongs to the session of the parent whose turn spawned it,
-    // registered before the spawn item itself is delivered; one already registered, as v2's second
-    // item finds it, stays as it is.
+    // registered before the spawn item itself is delivered. Queue the spawn before any held
+    // descendant so the session can bind each run beneath its actual parent.
     fn register_spawned_helpers(
         &self,
         routing: &mut CodexServiceRouting,
         session_id: SessionId,
         parent_thread_id: &str,
         spawned_helpers: Vec<CodexSpawnedHelper>,
-    ) {
-        for helper in spawned_helpers {
-            let is_registered = self.lock_threads().session_for(&helper.thread_id).is_some();
-            if !is_registered {
-                self.route_helper(routing, parent_thread_id, helper.thread_id, session_id);
-            }
-        }
+    ) -> Vec<CodexHeldThreadFrame> {
+        spawned_helpers
+            .into_iter()
+            .flat_map(|helper| {
+                self.register_helper_frames(routing, parent_thread_id, helper.thread_id, session_id)
+            })
+            .collect()
     }
 
     /// Reserve a helper on its parent's queue, returning the original dial only for a new
@@ -697,13 +698,14 @@ impl CodexService {
         while let Some(frame) = pending.pop_front() {
             let threads =
                 read_codex_frame_threads(&frame.notification.method, &frame.notification.params);
-            for helper in threads.spawned_helpers {
-                pending.extend(self.register_helper_frames(
-                    routing,
-                    &frame.thread_id,
-                    helper.thread_id,
-                    session_id,
-                ));
+            let children = self.register_spawned_helpers(
+                routing,
+                session_id,
+                &frame.thread_id,
+                threads.spawned_helpers,
+            );
+            for child in children.into_iter().rev() {
+                pending.push_front(child);
             }
             self.deliver_thread_frame(routing, &session_id, frame);
         }
@@ -765,9 +767,8 @@ fn frame_thread_id(method: &str, conversation: FrameConversation) -> Option<Stri
         .and_then(read_codex_given_text)
 }
 
-// The helpers a spawn item names; `is_completed` when it rides `item/completed`, the only frame
-// v1's names its receivers on. Any other item names none.
-fn read_spawned_helpers(is_completed: bool, item: &RawValue) -> Vec<CodexSpawnedHelper> {
+/// The helpers a spawn item names. V1 only names receivers at completion.
+pub(crate) fn read_spawned_helpers(is_completed: bool, item: &RawValue) -> Vec<CodexSpawnedHelper> {
     let Some(item) = crate::transport::connection::read_codex_object::<SpawnItem>(item.get())
     else {
         return Vec::new();

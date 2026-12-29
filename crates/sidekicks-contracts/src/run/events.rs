@@ -21,6 +21,7 @@ use crate::run::failure_cause::RunFailureCause;
 use crate::run::id::RunId;
 use crate::run::intervention::{InterventionId, InterventionType};
 use crate::run::queue::QueueItemId;
+use crate::run::queued::RunSettingSources;
 use crate::run::state::RunState;
 use crate::session::id::SessionId;
 use crate::trust_statement::DeviceId;
@@ -392,8 +393,15 @@ run_event_payloads! {
     /// The `agent.run.effortReported` payload: the reasoning effort the provider reported the run
     /// working at, in the provider's own word, after any change the provider made for its model.
     pub struct AgentRunEffortReportedPayload {
-        /// The effort, as the provider spells it; absent where the run's model works at no effort
-        /// level.
+        /// Each observed value has its own source. A missing effort with an effort
+        /// source states that the provider reported no level.
+        #[serde(default)]
+        pub setting_sources: RunSettingSources,
+        /// The model when identified on the same request.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+        #[schemars(with = "FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>")]
+        pub model_id: Option<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>,
+        /// The effort in the provider's own words.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",

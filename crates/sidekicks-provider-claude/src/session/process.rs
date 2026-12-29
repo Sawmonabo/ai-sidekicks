@@ -172,6 +172,7 @@ pub(crate) trait ClaudeProcessListener: Send + Sync {
 }
 
 /// The session turn and exports held through the lead's result.
+#[derive(Clone)]
 pub(crate) struct ClaudeTurnHolds {
     /// A single interrupted turn's validated settings, taken before spawning.
     pub(crate) resume_environment: Vec<(String, String)>,
@@ -201,6 +202,12 @@ pub(crate) fn release_ended_turn(
     }
 }
 
+#[derive(Clone)]
+struct ProcessConclusion {
+    end: ClaudeProcessEnd,
+    mirror_unsupported: bool,
+}
+
 /// One live Claude Code process.
 pub(crate) struct ClaudeCodeProcess {
     identity: ProviderProcessIdentity,
@@ -209,7 +216,7 @@ pub(crate) struct ClaudeCodeProcess {
     input: ClaudeInputWriter,
     requests: ClaudeControlRequests,
     ends: Arc<ChildEnds>,
-    end: watch::Receiver<Option<ClaudeProcessEnd>>,
+    end: watch::Receiver<Option<ProcessConclusion>>,
     startup_hooks: watch::Receiver<usize>,
     // The `env` of the settings document the process started with, which a flag-settings patch
     // replaces whole.
@@ -238,10 +245,12 @@ struct StartedChild {
 
 // What the owner settles once the process exited.
 struct ProcessExitSettlement {
-    reading: tokio::task::JoinHandle<()>,
+    reading: tokio::task::JoinHandle<bool>,
+    requested_mirror: bool,
+    continued: Option<ContinueDispatch>,
     requests: ClaudeControlRequests,
     input: ClaudeInputWriter,
-    end: watch::Sender<Option<ClaudeProcessEnd>>,
+    end: watch::Sender<Option<ProcessConclusion>>,
     listener: Arc<dyn ClaudeProcessListener>,
 }
 
@@ -331,6 +340,10 @@ impl ClaudeCodeProcess {
         };
         let settings_document = settings_document.expect("the settings document always serializes");
         let mut arguments = launch.arguments;
+        let requested_mirror = turn_holds.is_some()
+            && arguments
+                .iter()
+                .any(|arg| arg == crate::spawn::arguments::SESSION_MIRROR);
         let ClaudeLaunchToken {
             value,
             selection,
@@ -340,6 +353,7 @@ impl ClaudeCodeProcess {
             launch.environment.append(&mut holds.resume_environment);
             holds.continuation.take()
         });
+        let continued = continuation.clone();
         let child = if let Some(guest) = &launch.guest {
             let mut files = Vec::with_capacity(2);
             if let Some(servers) = &launch.project_tool_servers {
@@ -557,6 +571,8 @@ impl ClaudeCodeProcess {
         let (end_sender, end) = watch::channel(None);
         let settlement = ProcessExitSettlement {
             reading,
+            requested_mirror,
+            continued,
             requests: requests.clone(),
             input: input.clone(),
             end: end_sender,
@@ -644,12 +660,22 @@ impl ClaudeCodeProcess {
         let mut end = self.end.clone();
         match end.wait_for(Option::is_some).await {
             Ok(ended) => ended
-                .clone()
-                .expect("the wait answers only once the end is set"),
+                .as_ref()
+                .expect("the wait answers only once the end is set")
+                .end
+                .clone(),
             Err(_owner_ended) => Err(Arc::new(io::Error::other(
                 "the Claude Code process's owner ended before reading its exit",
             ))),
         }
+    }
+
+    /// Only an explicit command-line rejection with empty stdout permits fallback.
+    pub(crate) fn mirror_unsupported(&self) -> bool {
+        self.end
+            .borrow()
+            .as_ref()
+            .is_some_and(|end| end.mirror_unsupported)
     }
 
     async fn wait_for_exit(&self) {
@@ -805,9 +831,10 @@ async fn wait_out_startup_deadline(mut running_hooks: watch::Receiver<usize>) {
 
 impl ProcessExitSettlement {
     async fn settle(self, read: Result<(ProcessExit, ChildExit), Arc<io::Error>>) {
-        if let Err(error) = self.reading.await {
+        let reading = self.reading.await;
+        if let Err(error) = &reading {
             tracing::warn!(
-                error = &error as &(dyn Error + 'static),
+                error = error as &(dyn Error + 'static),
                 "the Claude Code process's output reader ended without finishing"
             );
         }
@@ -818,8 +845,21 @@ impl ProcessExitSettlement {
         self.requests.close_on_exit(detail);
         self.input.close();
         let end = read.map(|(exit, _)| exit);
-        self.end.send_replace(Some(end.clone()));
-        self.listener.take_exit(end);
+        let mirror_unsupported = self.requested_mirror
+            && matches!(reading, Ok(true))
+            && matches!(&end, Ok(ProcessExit::Code(exit)) if exit.exit_code.get() != 0
+                && exit.output_tail.as_str().trim() == "error: unknown option '--session-mirror'");
+        // Only a command-line refusal proves the process never took its resume input.
+        if mirror_unsupported && let Some(dispatch) = self.continued {
+            dispatch.refused();
+        }
+        self.end.send_replace(Some(ProcessConclusion {
+            end: end.clone(),
+            mirror_unsupported,
+        }));
+        if !mirror_unsupported {
+            self.listener.take_exit(end);
+        }
     }
 }
 

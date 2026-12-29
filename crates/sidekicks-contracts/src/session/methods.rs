@@ -1,5 +1,4 @@
 //! Session reads, subscriptions and actions, including search and conversion reports.
-//! The events those actions append are in the session events module.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -24,6 +23,7 @@ use crate::session::event_cursor::EventCursor;
 use crate::session::id::SessionId;
 use crate::session::live_run::SessionLiveRun;
 use crate::session::name::SESSION_NAME_MAX_LEN;
+use crate::session::recap::{SessionRecapRequest, SessionRecapResponse};
 use crate::session::search::{
     SESSION_SEARCH_HIT_LINE_MAX_LEN, SESSION_SEARCH_PAGE_LIMIT_MAX, SESSION_SEARCH_QUERY_MAX_LEN,
 };
@@ -731,6 +731,13 @@ methods! {
             result: SessionReadResponse,
             refusals: [SessionNotFound],
         },
+        /// Checks whether a session left unfocused is due for a recap.
+        SessionRecap = mutation "session.recap" {
+            mutating: true,
+            params: SessionRecapRequest,
+            result: SessionRecapResponse,
+            refusals: [],
+        },
         /// Renames a session, or clears its name.
         SessionRename = mutation "session.rename" {
             mutating: true,
@@ -858,8 +865,7 @@ methods! {
 /// The module's TypeScript face.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "session/methods",
-    doc: "The session read and subscribe shapes, the frame a session's stream sends, the verbs \
-          called on one session, the two searches and the read of a conversion's skipped files.",
+    doc: "Session reads, stream frames, actions, searches and conversion reports.",
     definitions: &[
         Definition::read::<SessionState>(),
         Definition::read::<SessionShape>(),

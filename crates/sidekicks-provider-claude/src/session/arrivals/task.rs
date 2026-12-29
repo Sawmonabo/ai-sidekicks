@@ -8,6 +8,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
+use sidekicks_contracts::run::queued::{RunSettingSource, RunSettingSources};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
@@ -20,16 +21,16 @@ use sidekicks_provider::pricing::receiver::bearers::TelemetryHolderId;
 use sidekicks_provider::process_registry::ProviderProcessRegistry;
 use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, RunMarker};
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
-use sidekicks_provider::thread_frame_router::SubagentLifecycleEventType;
+use sidekicks_provider::thread_frame_router::{
+    SubagentLifecycleEmission, SubagentLifecycleEventType,
+};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::Scheduler;
 use tokio::time::Instant;
 
 use self::conversation_hold::{ClaudeConversationHold, ClaudeHeldArrival};
-use super::{
-    ClaudeOwnDelivery, ClaudeRoutedFrame, ClaudeSessionArrival, ClaudeSessionArrivalHandler,
-};
+use super::{ClaudeRoutedFrame, ClaudeSessionArrival, ClaudeSessionArrivalHandler};
 use crate::compaction::bound::reapply_claude_compaction_bound;
 use crate::delivery::claude_delivery_origin;
 use crate::delivery::dialogs::ClaudeProviderDialogs;
@@ -77,6 +78,7 @@ use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::telemetry::ClaudeExports;
 
 mod conversation_hold;
+mod delivery;
 
 /// What every session's task shares.
 pub(crate) struct ClaudeSessionTaskServices {
@@ -199,7 +201,7 @@ impl ClaudeSessionTask {
             && slots.binds_channel(self.live.session_id, &self.live.channel)
     }
 
-    async fn take_routed_frame(&mut self, routed: ClaudeRoutedFrame) {
+    async fn take_routed_frame(&mut self, routed: Box<ClaudeRoutedFrame>) {
         if self.is_bound() {
             self.stream.settle_turn_speed(&self.live, &routed).await;
         }
@@ -232,36 +234,22 @@ impl ClaudeSessionTask {
             .start_moves_waiting_for_turn(&self.live);
     }
 
-    // A run's end the daemon settled or a cut's answer delivered, or one a withdrawn steer left,
-    // may let its hold go with no turn's settlement after it, which a move parked waits for; a
-    // process the slot no longer binds still answers a dispatch's caller, but starts no move and
-    // sends no cut.
-    async fn take_delivery(&self, delivery: ClaudeOwnDelivery) {
-        let can_release_hold = matches!(
-            delivery,
-            ClaudeOwnDelivery::DaemonEnd { .. }
-                | ClaudeOwnDelivery::CarriedRelease { .. }
-                | ClaudeOwnDelivery::TooLongEnd { .. }
-        );
-        let too_long_run = self
-            .services
-            .delivery
-            .take_own_delivery(&self.stream, delivery, self.is_bound())
-            .await;
-        if let Some(run_id) = too_long_run {
-            self.services
-                .cuts
-                .hand_back_too_long_turn(Arc::clone(&self.live), run_id);
+    fn close_ended_commands(&self, emission: &SubagentLifecycleEmission) {
+        if emission.event_type == SubagentLifecycleEventType::Completed {
+            self.close_remaining_commands(&ClaudeCommandOwner::Helper(
+                emission.subagent_id.clone(),
+            ));
         }
-        if can_release_hold && self.is_bound() {
-            self.services
-                .restarts
-                .start_moves_waiting_for_turn(&self.live);
+    }
+
+    fn release_background_hold(&self, had_background: bool) {
+        if had_background && !self.stream.has_background_work() {
+            self.services.idle_sleep.hold_released(self.live.session_id);
         }
     }
 
     // Takes one frame, answering whether it was a turn-ending `result` the stream set aside.
-    async fn take_frame(&self, routed: ClaudeRoutedFrame) -> bool {
+    async fn take_frame(&self, routed: Box<ClaudeRoutedFrame>) -> bool {
         let services = &self.services;
         let live = &self.live;
         let session_id = live.session_id;
@@ -271,9 +259,11 @@ impl ClaudeSessionTask {
         let observation = &routed.frame.observation;
         let is_turn_ending = routed.is_turn_ending;
         let (frame_kind, text) = (observation.frame_kind.as_str(), routed.frame.text.as_str());
-        services
-            .idle_sleep
-            .observe_frame(session_id, frame_kind, text);
+        if observation.source.is_native() {
+            services
+                .idle_sleep
+                .observe_frame(session_id, frame_kind, text);
+        }
         if observation.subagent_id.is_none() {
             observe_claude_title(live, &services.restarts.ports, frame_kind, text).await;
             let is_run_held_at_read = routed.turn_at_read.lead.is_some();
@@ -299,12 +289,11 @@ impl ClaudeSessionTask {
                     .keep_memory_stores(live, handshake.memory_stores.clone());
             }
         }
-        live.observe_mcp_tool_calls(&routed, &services.self_started.start);
+        if observation.source.is_native() {
+            live.observe_mcp_tool_calls(&routed, &services.self_started.start);
+        }
         for emission in &routed.routed.helper_lifecycle {
-            if emission.event_type == SubagentLifecycleEventType::Completed {
-                let helper = ClaudeCommandOwner::Helper(emission.subagent_id.clone());
-                self.close_remaining_commands(&helper);
-            }
+            self.close_ended_commands(emission);
         }
         let is_lead_result =
             observation.subagent_id.is_none() && is_claude_result_frame_kind(frame_kind);
@@ -321,9 +310,7 @@ impl ClaudeSessionTask {
             .delivery
             .take_frame(&self.stream, live, routed, is_reviewed)
             .await;
-        if had_background && !self.stream.has_background_work() {
-            services.idle_sleep.hold_released(session_id);
-        }
+        self.release_background_hold(had_background);
         if after.reports_billed_checks {
             exports.billed_checks(holder, &services.delivery);
         }
@@ -437,7 +424,8 @@ impl ClaudeSessionTask {
         else {
             return;
         };
-        if route.is_refused || route.is_effort_reported {
+        // An omitted level does not establish that the model used no reasoning.
+        if route.is_refused || route.is_effort_reported || helper_effort.effort.is_none() {
             return;
         }
         let delivery = InboundDelivery::RunMarker {
@@ -447,6 +435,11 @@ impl ClaudeSessionTask {
             },
             marker: RunMarker::EffortReported {
                 run_id: child_run_id,
+                model_id: None,
+                setting_sources: RunSettingSources {
+                    model: None,
+                    effort: Some(RunSettingSource::Configured),
+                },
                 effort: helper_effort.effort,
             },
         };

@@ -41,14 +41,15 @@ struct ScriptedReader {
 }
 
 impl ScriptedService {
+    /// A service handling requests until retirement can see an orderly disconnect.
+    pub(crate) async fn receive(&mut self) -> Option<Value> {
+        let text = self.sent.recv().await?;
+        Some(serde_json::from_str(&text).expect("the connection sends JSON"))
+    }
+
     /// The next message the connection sent, as JSON; panics when the connection ended first.
     pub(crate) async fn next_sent(&mut self) -> Value {
-        let text = self
-            .sent
-            .recv()
-            .await
-            .expect("the connection sent a message");
-        serde_json::from_str(&text).expect("the connection sends JSON")
+        self.receive().await.expect("the connection sent a message")
     }
 
     /// The next message the connection sent within `wait`, as JSON; `None` when it sent none.

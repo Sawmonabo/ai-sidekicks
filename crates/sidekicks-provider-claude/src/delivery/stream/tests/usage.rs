@@ -40,7 +40,10 @@ async fn a_helpers_usage_records_on_the_helper_and_the_lead_result_confirms_the_
         .map(|metered| {
             (
                 match metered.owner {
-                    MeteredUsageOwner::Helper(subagent_id) => Some(subagent_id.as_str().to_owned()),
+                    MeteredUsageOwner::Helper(subagent_id)
+                    | MeteredUsageOwner::HelperRun { subagent_id, .. } => {
+                        Some(subagent_id.as_str().to_owned())
+                    }
                     MeteredUsageOwner::Run | MeteredUsageOwner::Session => None,
                 },
                 metered.binding_id.expect("the request's run has a binding"),
@@ -177,4 +180,147 @@ fn usage_message(message_id: &str, agent_id: Option<&str>, input: u64, output: u
         frame.insert("agent_id".to_owned(), Value::from(agent_id));
     }
     frame
+}
+
+// A typed skill has no tool launch. The helper's notification can precede every
+// forwarded message. The first two blocks share one request, whose final usage
+// can arrive before stdout or after the second request has already opened.
+#[rstest::rstest]
+#[case::mirror_first(true)]
+#[case::stdout_first(false)]
+#[tokio::test(start_paused = true)]
+async fn a_typed_fork_keeps_its_replayed_rows_and_final_usage_on_the_helper(
+    #[case] mirror_first: bool,
+) {
+    use sidekicks_contracts::run::queue::MessageText;
+    use sidekicks_contracts::wire::id::mint_uuid_v7;
+    use sidekicks_provider::driver::run_control::{ResumeRunParams, WaitingMessage};
+    use sidekicks_provider::driver::test_registry::new_message_id;
+    use sidekicks_provider::outbound_text::OutboundTextOrigin;
+    use sidekicks_provider::run::delivery::LateAppendableRow;
+
+    let session = ScriptedSession::new().await;
+    let lead = session.hold_lead_turn("lead");
+    session
+        .parts
+        .run_controls
+        .resume_run(ResumeRunParams {
+            independent_owner: None,
+            session_id: session.session_id,
+            run_id: lead,
+            messages: vec![WaitingMessage {
+                origin: OutboundTextOrigin::HumanText,
+                id: new_message_id(),
+                content: MessageText::new("/forkagent blue".to_owned()).expect("a typed skill"),
+                attachments: Vec::new(),
+                skills: Vec::new(),
+            }],
+            is_continuation_owed: false,
+        })
+        .await
+        .expect("the slash command is sent");
+    let input = session.channel.user_frames()[0]["uuid"].clone();
+    let id = &session.live.provider_session_id;
+    session.frame(&json!({
+        "type":"command_lifecycle", "session_id":id, "command_uuid":input, "state":"started"
+    }));
+    session.frame(&json!({
+        "type":"system", "subtype":"task_started", "session_id":id, "task_id":"fork",
+        "task_type":"local_agent", "run_id":"1", "description":"/renamed",
+        "is_backgrounded":false, "skip_transcript":true, "ambient":true, "spawn_depth":1
+    }));
+    settle().await;
+    let child = session
+        .start
+        .routes
+        .child_run_for(session.session_id, "fork")
+        .expect("a typed fork is visible before its transcript arrives");
+    let mut forwarded = Vec::new();
+    let mut entries = Vec::new();
+    for (message, input_tokens, output_tokens, content) in [
+        ("first", 37, 12, json!({"type":"text","text":"checking"})),
+        (
+            "first",
+            37,
+            12,
+            json!({"type":"tool_use","id":"read","name":"Read","input":{}}),
+        ),
+        ("second", 43, 19, json!({"type":"text","text":"done"})),
+    ] {
+        let mut row = usage_message(message, Some("fork"), input_tokens, 1);
+        row["session_id"] = json!(id);
+        row["uuid"] = json!(mint_uuid_v7().to_string());
+        row["parent_tool_use_id"] = json!("forked-command-forkagent");
+        row["message"]["content"] = json!([content]);
+        forwarded.push(row.clone());
+        row["message"]["usage"]["output_tokens"] = json!(output_tokens);
+        entries.push(json!({
+            "type":"assistant", "uuid":row["uuid"], "message":row["message"],
+            "agentId":"fork", "isSidechain":true, "sessionId":id
+        }));
+    }
+    let mirror = |entries: &[Value]| {
+        session.frame(&json!({
+            "type":"transcript_mirror",
+            "filePath":format!("{id}/subagents/agent-fork.jsonl"),
+            "entries":entries,
+        }));
+    };
+    let split = if mirror_first { 2 } else { 0 };
+    if mirror_first {
+        mirror(&entries[..split]);
+        settle().await;
+        assert!(session.engine.deliveries().iter().any(|delivery| {
+            matches!(&delivery.row, Some(LateAppendableRow::AgentToolCallInvoked(tool)) if tool.run_id == child)
+        }));
+    }
+    session.frame(&json!({
+        "type":"system", "subtype":"task_notification", "session_id":id, "task_id":"fork",
+        "run_id":"1", "status":"completed", "summary":"finished"
+    }));
+    let mut initialized = init();
+    initialized["session_id"] = json!(id);
+    session.frame(&initialized);
+    for row in &forwarded {
+        session.frame(row);
+    }
+    mirror(&entries[split..]);
+    session.frame(&result(
+        &json!({"user_message_uuid":input, "local_command":"custom", "session_id":id}),
+    ));
+    settle().await;
+
+    let rows: Vec<_> = session
+        .engine
+        .deliveries()
+        .into_iter()
+        .filter_map(|delivery| {
+            let row = delivery.row?;
+            if let LateAppendableRow::AgentMessageSent(text) = row {
+                Some((text.run_id, "text"))
+            } else if let LateAppendableRow::AgentToolCallInvoked(tool) = row {
+                Some((tool.run_id, "tool"))
+            } else if let LateAppendableRow::AgentSubagentCompleted(end) = row {
+                Some((end.child_run_id?, "end"))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (child, "text"),
+            (child, "tool"),
+            (child, "text"),
+            (child, "end")
+        ]
+    );
+    let mut total = (0, 0);
+    for row in session.usage.metered() {
+        assert!(matches!(row.owner, MeteredUsageOwner::Helper(agent) if agent.as_str() == "fork"));
+        total.0 += row.delta.axis_deltas.input.unwrap_or(0);
+        total.1 += row.delta.axis_deltas.output.unwrap_or(0);
+    }
+    assert_eq!(total, (80, 31));
 }

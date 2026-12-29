@@ -148,6 +148,7 @@ impl RunEngine {
             ask: subagent.ask,
             model_id: subagent.model_id,
             effort: subagent.effort,
+            setting_sources: subagent.setting_sources,
             start_call_id: subagent.start_call_id,
         };
         let queued = HelperQueue {

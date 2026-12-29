@@ -2,6 +2,7 @@
 
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs};
 use serde_json::Map;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::event::usage::{UsageSighting, UsageSightingSource};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -51,6 +52,10 @@ pub(crate) struct CodexCompletedResponse {
     pub(crate) turn_id: Option<String>,
     /// The model the request was sent at.
     pub(crate) model_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
+    /// A model read on the completed request is stronger than a pricing fallback.
+    pub(crate) request_model: bool,
+    /// Reasoning level on this response or the exact rollout turn, when present.
+    pub(crate) effort: Option<ProviderToken>,
     /// The tier word the request was sent at, `None` where the record names none.
     pub(crate) service_tier: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
     /// The counts, input with its cached and written share inside it, as Codex's usage counts it.
@@ -213,6 +218,11 @@ fn read_completed_response(
             .filter(|turn| !turn.is_empty())
             .map(str::to_owned),
         model_id,
+        request_model: true,
+        effort: read_text(&record.attributes, "model_reasoning_effort")
+            .ok()
+            .flatten()
+            .and_then(|value| ProviderToken::new(value.to_owned()).ok()),
         service_tier,
         counts,
         observed_at_ms: record_time_ms(record),

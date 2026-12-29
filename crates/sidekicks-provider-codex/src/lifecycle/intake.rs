@@ -75,6 +75,8 @@ pub(crate) struct CodexSessionIntake {
     // The live turn of each thread the session's stream carries, whose settle feeds its launch's
     // export status and which an exported response is filed on.
     thread_turns: CodexThreadTurns,
+    // Native responses without a turn id can match a named stream reading in either order.
+    helper_requests: exported_responses::HelperRequests,
     // Meter readings in order with payment changes, including late handovers.
     usage_recorder: Option<mpsc::Sender<UsageRecorderItem>>,
     // The service context that survives releasing this session's last record.
@@ -160,6 +162,7 @@ impl CodexSessionIntake {
             parts,
             context_readings: CodexSessionContextReadings::new(session_id, context_start),
             thread_turns: CodexThreadTurns::default(),
+            helper_requests: exported_responses::HelperRequests::default(),
             usage_recorder: None,
             released_place,
         }
@@ -213,14 +216,22 @@ impl CodexSessionIntake {
         // A metered delta is a request its thread's live turn made, or the turn that settled
         // before its reading was released, whose export check is armed again; a replay or a
         // reading that changed nothing meters none.
-        for delta in &routed.metered_usage {
-            if let Some(settled) = self.thread_turns.request_made(&delta.thread_id) {
+        for usage in &routed.metered_usage {
+            if let Some(settled) = self.thread_turns.request_made(&usage.delta) {
                 arm_export_check(record, &settled);
             }
         }
+        let recovered = std::mem::take(&mut routed.recovered_turns);
         let usage =
             apply_codex_routed_frames(&Self::routed_frames_intake(parts), record, routed).await;
+        for reading in &usage {
+            self.observe_helper_stream(reading).await;
+        }
         self.record_usage(usage).await;
+        for (thread, turn) in recovered {
+            let settled = self.thread_turns.settle(thread, turn);
+            self.settle_turn(settled);
+        }
     }
 
     // Hands `usage` to the session's recorder, which records each delta in metering order on the
@@ -471,10 +482,9 @@ impl CodexSessionIntake {
         {
             if let Some(usage) = diverted.usage {
                 // The copy's turn made the request, so its settle below arms an export check.
-                if let (Some(settled), Some(record)) = (
-                    self.thread_turns.request_made(&usage.delta.thread_id),
-                    &self.record,
-                ) {
+                if let (Some(settled), Some(record)) =
+                    (self.thread_turns.request_made(&usage.delta), &self.record)
+                {
                     arm_export_check(record, &settled);
                 }
                 self.record_usage(vec![usage]).await;
@@ -738,7 +748,7 @@ impl CodexSessionInboundHandler for CodexSessionIntake {
 
     fn lifecycle(&mut self, call: CodexLifecycleCall) -> BoxFuture<'_, ()> {
         async move {
-            self.handle_lifecycle(call).await;
+            Box::pin(self.handle_lifecycle(call)).await;
             self.settle().await;
         }
         .boxed()

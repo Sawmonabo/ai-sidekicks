@@ -509,11 +509,6 @@ pub(super) fn append_entry(
     if entry.links.is_compact_summary == Some(true) {
         return Ok(ResponseMatch::Ignored);
     }
-    if entry.is_system_prompt()
-        && let Some(positions) = positions.as_deref_mut()
-    {
-        positions.new_message();
-    }
     let prompt = entry.is_person_prompt();
     let command = is_command(entry);
     if prompt || command {

@@ -4,7 +4,7 @@
 // slice at a time, each slice a task of its own ending by the wall clock, and a table read in
 // pieces a piece at a time, its sample rows held while they are drawn. It ends, in a task of its
 // own, with what the table window draws from: the columns automatic layout gives the whole table,
-// the cells' type, and every row's height estimated at those columns.
+// the cells' type, the first body row's measured height and the rest estimated at those columns.
 
 import { queueTaskIn } from "#renderer/lib/queued-task.js";
 import type { Table, TableRow } from "mdast";
@@ -22,8 +22,8 @@ import { WidestCells } from "./widest-cells.js";
 
 /**
  * What a measurement needs drawn hidden, as the table's cells draw: a row of each inline kind,
- * whose fonts rank the rows; then the head and the body rows holding each column's widest cells,
- * in automatic layout.
+ * whose fonts rank the rows; then the head, the first body row and the rows holding each
+ * column's widest cells, in automatic layout.
  */
 export type TableMeasuringFrame =
   | { readonly kind: "cell-type" }
@@ -129,7 +129,7 @@ export class TableMeasurement {
         this.#rankRows();
         return;
       }
-      this.#estimateRows(measureTableColumns(table), frame.sampleRowIndexes);
+      this.#estimateRows(table, frame.sampleRowIndexes);
     } catch (error) {
       // A frame that cannot be read ends the measurement: whoever waits on it is told, and the
       // error goes on to the page.
@@ -179,15 +179,22 @@ export class TableMeasurement {
     });
   }
 
-  /** Estimates every row's height at `columns` in slices, then holds the geometry. */
-  #estimateRows(columns: HeldTableColumns, sampleRowIndexes: readonly number[]): void {
+  /** Reads the first body row and estimates the rest at the measured widths in slices. */
+  #estimateRows(table: HTMLTableElement, sampleRowIndexes: readonly number[]): void {
+    const columns = measureTableColumns(table);
     const cellMeasurer = this.#requireCellMeasurer();
     const rowHeightsPx = new Float32Array(bodyRowCountOf(this.#table));
+    // Only the first row shares the head's thicker collapsed border. A leading spacer
+    // needs that row's actual height even before the window draws it.
+    const firstRowHeightPx = table.tBodies[0]?.rows[0]?.getBoundingClientRect().height;
+    if (firstRowHeightPx !== undefined) {
+      rowHeightsPx[0] = firstRowHeightPx;
+    }
     this.#run(async () => {
       const isEstimated = await passRowsInSlices(
         this.#view,
         this.#table,
-        { firstIndex: 0, lastIndex: rowHeightsPx.length - 1 },
+        { firstIndex: firstRowHeightPx === undefined ? 0 : 1, lastIndex: rowHeightsPx.length - 1 },
         (row, index) => {
           rowHeightsPx[index] = estimatedRowHeightPx(row, columns, cellMeasurer);
         },

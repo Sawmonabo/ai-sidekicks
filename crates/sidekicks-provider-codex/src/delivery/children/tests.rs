@@ -11,16 +11,13 @@ use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
 use sidekicks_provider::port::reviewer_denial::recording::RecordingReviewerDenials;
 use sidekicks_provider::run::delivery::{LateAppendableRow, RunSetupRefusal};
 use sidekicks_provider::run::state_entry::RunStateEntry;
-use tokio_util::sync::CancellationToken;
 
 use super::{ChildRunLookup, CodexHelperStart};
 use crate::DESCRIPTOR;
 use crate::delivery::rows::{CodexRowRun, test_row_run};
-use crate::hooks::collaboration::CollaborationTools;
-use crate::hooks::server::{
-    CodexHookAnswer, CodexHookAnswerer as _, CodexHookEvent, CodexHookInput, CodexHookOwner,
-};
+use crate::hooks::server::{CodexHookAnswer, CodexHookEvent};
 use crate::run::routes::CodexRunBinding;
+use crate::run::stopped_helpers::tests::hook_call;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::inbound::{CodexNotification, CodexSessionInbound};
 use crate::session::test_fixture::messages::turn_completed;
@@ -76,8 +73,7 @@ async fn a_refused_helpers_running_turn_is_interrupted() {
                 role: None,
                 provider_path: None,
                 ask: None,
-                model_id: None,
-                effort: None,
+                settings: super::CodexHelperSettings::default(),
                 multi_agent_version: CodexMultiAgentVersion::V2,
             },
         )
@@ -102,15 +98,13 @@ async fn a_refused_helpers_running_turn_is_interrupted() {
         panic!("the refused helper keeps its ended run");
     };
     assert_eq!(run.run_id, refused);
-    let answer = delivery
-        .dependencies
-        .stopped_helpers
-        .answer(
-            &pre_tool_call(session.task.record.session_id, HELPER_THREAD),
-            &CancellationToken::new(),
-        )
-        .await
-        .expect("the stopped helpers never fail");
+    let answer = hook_call(
+        &delivery.dependencies.stopped_helpers,
+        session.task.record.session_id,
+        CodexHookEvent::PreToolUse,
+        HELPER_THREAD,
+    )
+    .await;
     assert_eq!(
         answer,
         Some(CodexHookAnswer::Deny {
@@ -281,13 +275,13 @@ async fn a_followup_runs_a_helper_stopped_at_its_token_limit_again(
         assert_eq!(child_run_parents(&session, HELPER_THREAD), [lead_run]);
         CodexHookAnswer::Deny { reason: sentence }
     };
-    let answer = stopped_helpers
-        .answer(
-            &pre_tool_call(session.task.record.session_id, HELPER_THREAD),
-            &CancellationToken::new(),
-        )
-        .await
-        .expect("the stopped helpers never fail");
+    let answer = hook_call(
+        stopped_helpers,
+        session.task.record.session_id,
+        CodexHookEvent::PreToolUse,
+        HELPER_THREAD,
+    )
+    .await;
     assert_eq!(answer, Some(expected_answer));
 }
 
@@ -342,31 +336,9 @@ async fn helper_usage_deltas(
     routed
         .metered_usage
         .iter()
-        .filter(|delta| delta.thread_id == HELPER_THREAD)
-        .map(|delta| delta.axis_deltas.total)
+        .filter(|usage| usage.delta.thread_id == HELPER_THREAD)
+        .map(|usage| usage.delta.axis_deltas.total)
         .collect()
-}
-
-/// A pre-tool call on `thread_id`.
-fn pre_tool_call(
-    session_id: sidekicks_contracts::session::id::SessionId,
-    thread_id: &str,
-) -> CodexHookInput {
-    CodexHookInput {
-        owner: CodexHookOwner {
-            session_id,
-            is_side_question: false,
-        },
-        event: CodexHookEvent::PreToolUse,
-        thread_id: thread_id.to_owned(),
-        root_thread_id: None,
-        turn_id: None,
-        collaboration: CollaborationTools::default(),
-        tool_name: None,
-        tool_use_id: None,
-        tool_input: None,
-        cwd: None,
-    }
 }
 
 /// Spawns the v2 helper `helper_thread` at `agent_path` by the call `call_id` on [`LEAD_TURN`].

@@ -13,7 +13,7 @@ use super::{
     read_raw_value, take_raw_value,
 };
 use crate::delivery::commands::ClaudeTaskFrame;
-use crate::delivery::mcp_tasks::{ClaudeCallEvidence, ClaudeToolServerTasks};
+use crate::delivery::mcp_tasks::{ClaudeCallEvidence, ClaudeHeldCalls, ClaudeToolServerTasks};
 
 /// The raw trace of a helper call whose opening had no accepted child run.
 pub(crate) struct ClaudeHelperToolCall {
@@ -60,6 +60,8 @@ impl ClaudeHelperToolCall {
 #[derive(Default)]
 pub(crate) struct ClaudeHelperToolCalls {
     open: HashMap<String, HelperOpenings>,
+    // Historical pairs can close a row but cannot compete for hooks, MCP tasks or traces.
+    projected: HashMap<String, HashMap<String, ClaudeOpenToolCall>>,
     held: HashMap<String, ClaudeHelperToolCall>,
 }
 
@@ -78,20 +80,46 @@ impl HelperOpenings {
 }
 
 impl ClaudeHelperToolCalls {
-    /// The live reader sees only this helper's openings. An unbound trace cannot be
-    /// reassigned to a later run.
-    pub(crate) fn bound(
+    /// Choose the map for this channel. If an opening appeared only on the other
+    /// channel, a result can still reuse its heading. Live arguments never move
+    /// to a historical entry. A native pair still owns its own trace.
+    pub(crate) fn openings(
         &mut self,
         helper_id: &str,
+        native: bool,
+        message: &ClaudeMessageFrame,
+        held: &ClaudeHeldCalls<'_>,
     ) -> Option<&mut HashMap<String, ClaudeOpenToolCall>> {
-        match self
+        let HelperOpenings::Bound(live) = self
             .open
             .entry(helper_id.to_owned())
             .or_insert_with(|| HelperOpenings::Bound(HashMap::new()))
-        {
-            HelperOpenings::Bound(open) => Some(open),
-            HelperOpenings::Unbound(_) => None,
+        else {
+            return None;
+        };
+        if native {
+            if let Some(history) = self.projected.get_mut(helper_id) {
+                for (id, _) in message.tool_results() {
+                    if let Some(call) = history.remove(id)
+                        && !held.holds_call(id)
+                    {
+                        live.entry(id.to_owned()).or_insert(call);
+                    }
+                }
+            }
+            return Some(live);
         }
+        let history = self.projected.entry(helper_id.to_owned()).or_default();
+        for (id, _) in message.tool_results() {
+            if held.holds_call(id) {
+                history.remove(id);
+            } else if let Some(call) = live.get(id) {
+                history
+                    .entry(id.to_owned())
+                    .or_insert_with(|| call.without_arguments());
+            }
+        }
+        Some(history)
     }
 
     /// An existing opening for a hook or a daemon call to enrich.
@@ -283,11 +311,13 @@ impl ClaudeHelperToolCalls {
     /// Drop a helper's open calls when it ends. Background calls follow their tasks.
     pub(crate) fn end_helper(&mut self, helper_id: &str) {
         self.open.remove(helper_id);
+        self.projected.remove(helper_id);
     }
 
     /// The session's process is gone. Take out its unbound traces and drop its openings.
     pub(crate) fn take_held(&mut self) -> Vec<(String, ClaudeHelperToolCall)> {
         self.open.clear();
+        self.projected.clear();
         self.held.drain().collect()
     }
 }

@@ -6,12 +6,10 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use strum::IntoStaticStr;
 
 use crate::agent::definition::AgentId;
 use crate::agent::definition::binding::ProviderToken;
-use crate::context_window::ContextWindowSource;
 use crate::event::envelope::{
     SourceEpoch, SourcePosition, check_epoch_stamp, epoch_stamp_dependent_required,
 };
@@ -22,6 +20,7 @@ use crate::provider::account::record::{
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::id::ProviderId;
 use crate::run::id::RunId;
+use crate::run::queued::RunSettingSource;
 use crate::run::subagent::SubagentId;
 use crate::session::cost::UsdMicros;
 use crate::session::id::SessionId;
@@ -31,6 +30,12 @@ use crate::wire::integer::{SafeInt, SafeSignedInt};
 use crate::wire::list::BoundedVec;
 use crate::wire::number::Number;
 use crate::wire::text::{BoundedText, FreeFormText};
+
+mod compaction;
+mod context;
+
+pub use compaction::{CompactionTrigger, SessionContextCompactedPayload};
+pub use context::{ContextRequest, UsageContextWindowUpdatedPayload};
 
 /// Whether a usage row's input figure has the cache's read and written tokens taken out of it:
 /// taken out where the provider's breakdown showed them inside its input, else left in.
@@ -159,6 +164,14 @@ pub struct UsageTokenCountRecordedPayload {
     )]
     #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
     pub model_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    /// Evidence for the model apart from its use for pricing.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "RunSettingSource")]
+    pub model_source: Option<RunSettingSource>,
     /// The subagent the provider attributes the reading to, paired with its start on the
     /// run, the provider and this id.
     #[serde(
@@ -294,6 +307,19 @@ pub enum UsageCostSource {
     DerivedExact,
 }
 
+/// A later reading identified the run of a request already recorded on the session.
+/// This links to its original tokens and price without adding another charge.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UsageRunAttributedPayload {
+    /// The session that owns both the event and the run.
+    pub session_id: SessionId,
+    /// The run identified by the later reading.
+    pub run_id: RunId,
+    /// The original `usage.tokenCount.recorded` event.
+    pub event_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
+}
+
 /// One token event's share of a priced request: the `usage.tokenCount.recorded` event and its
 /// figure in whole millionths of a US dollar.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -342,87 +368,6 @@ pub struct UsageCostUpdatedPayload {
     /// The helper every one of the account's rows of the request was attributed to; absent where
     /// they name different helpers or none. Each row's own helper is on the token event
     /// `pricedEvents` names.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "SubagentId")]
-    pub subagent_id: Option<SubagentId>,
-    /// The execution epoch a late row is attributed to; comes with `sourcePosition` and
-    /// `runId`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "SourceEpoch")]
-    #[garde(custom(|epoch: &Option<SourceEpoch>, (): &()| {
-        check_epoch_stamp(*epoch, self.source_position, self.run_id.is_some())
-    }))]
-    pub source_epoch: Option<SourceEpoch>,
-    /// The run position the row occupies within its epoch; comes with `sourceEpoch`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "SourcePosition")]
-    pub source_position: Option<SourcePosition>,
-}
-
-/// The `usage.contextWindow.updated` payload: the context window's reading. The two counts
-/// travel together, absent only where the provider gave none (a bare signal that the window is
-/// exceeded), and are never estimated.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-#[schemars(extend("dependentRequired" = window_dependent_required()))]
-pub struct UsageContextWindowUpdatedPayload {
-    /// The session.
-    pub session_id: SessionId,
-    /// The run, absent on a turn no run owns.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "RunId")]
-    pub run_id: Option<RunId>,
-    /// The tokens the conversation uses; comes with `windowMaxTokens`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "SafeInt<0>")]
-    #[garde(custom(|used: &Option<SafeInt<0>>, (): &()| {
-        check_window_counts(used.is_some(), self.window_max_tokens.is_some())
-    }))]
-    pub window_used_tokens: Option<SafeInt<0>>,
-    /// The tokens the window holds; comes with `windowUsedTokens`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "SafeInt<0>")]
-    pub window_max_tokens: Option<SafeInt<0>>,
-    /// Where the window's figures came from.
-    pub window_source: ContextWindowSource,
-    /// Whether the provider's own reading shows the conversation past the window.
-    pub exceeded: bool,
-    /// The model the provider attributes the reading to, absent when it attributes only
-    /// the run.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
-    pub model_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
-    /// The subagent the provider attributes the reading to, paired with its start on the
-    /// run, the provider and this id.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -672,73 +617,6 @@ pub struct UsageApiRequestRetriedPayload {
     pub source_position: Option<SourcePosition>,
 }
 
-/// The `session.context.compacted` payload: the provider shrank the session's conversation
-/// context, and no stored event changed. `runId` names the run where one held the turn the
-/// compaction ran in; `summary` is the summary the provider kept, in its own words and unchanged.
-/// It takes the epoch stamp only with its run.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-#[schemars(extend("dependentRequired" = epoch_stamp_dependent_required()))]
-pub struct SessionContextCompactedPayload {
-    /// The session.
-    pub session_id: SessionId,
-    /// The run whose turn the compaction ran in, absent where no run held it.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "RunId")]
-    pub run_id: Option<RunId>,
-    /// The provider.
-    pub provider: ProviderId,
-    /// The tokens the context held before the compaction.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "SafeInt<0>")]
-    pub pre_compaction_tokens: Option<SafeInt<0>>,
-    /// The tokens the context holds after it; when present it replaces the session's last
-    /// used-tokens reading.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "SafeInt<0>")]
-    pub post_compaction_tokens: Option<SafeInt<0>>,
-    /// The summary the provider kept, absent when it kept none.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "FreeFormText<{ usize::MAX }>")]
-    pub summary: Option<FreeFormText<{ usize::MAX }>>,
-    /// The execution epoch a late row is attributed to; comes with `sourcePosition` and `runId`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "SourceEpoch")]
-    #[garde(custom(|epoch: &Option<SourceEpoch>, (): &()| {
-        check_epoch_stamp(*epoch, self.source_position, self.run_id.is_some())
-    }))]
-    pub source_epoch: Option<SourceEpoch>,
-    /// The run position the row occupies within its epoch; comes with `sourceEpoch`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "SourcePosition")]
-    pub source_position: Option<SourcePosition>,
-}
-
 /// How long a provider's move onto another model holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -839,33 +717,6 @@ pub struct AgentTurnReroutedPayload {
     pub source_position: Option<SourcePosition>,
 }
 
-/// Refuses one window count without the other.
-fn check_window_counts(has_used: bool, has_max: bool) -> garde::Result {
-    if has_used == has_max {
-        Ok(())
-    } else {
-        Err(garde::Error::new(
-            "windowUsedTokens and windowMaxTokens travel together",
-        ))
-    }
-}
-
-/// The context window reading's `dependentRequired`: the epoch stamp's pairs and the two counts.
-fn window_dependent_required() -> Value {
-    let mut dependent_required = epoch_stamp_dependent_required();
-    if let Value::Object(members) = &mut dependent_required {
-        members.insert(
-            "windowUsedTokens".to_owned(),
-            serde_json::json!(["windowMaxTokens"]),
-        );
-        members.insert(
-            "windowMaxTokens".to_owned(),
-            serde_json::json!(["windowUsedTokens"]),
-        );
-    }
-    dependent_required
-}
-
 /// The TypeScript module of the usage telemetry payloads.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "event/usage",
@@ -876,16 +727,19 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<UsageContainment>(),
         Definition::read::<UsageBillingTurn>(),
         Definition::read::<UsageTokenCountRecordedPayload>(),
+        Definition::read::<UsageRunAttributedPayload>(),
         Definition::read::<UsageSighting>(),
         Definition::read::<UsageSightingSource>(),
         Definition::read::<UsageCostSource>(),
         Definition::read::<UsagePricedEvent>(),
         Definition::read::<UsageCostUpdatedPayload>(),
+        Definition::read::<ContextRequest>(),
         Definition::read::<UsageContextWindowUpdatedPayload>(),
         Definition::read::<UsageRateLimitWindowKey>(),
         Definition::read::<UsageRateLimitUpdatedPayload>(),
         Definition::read::<ApiRetryErrorKind>(),
         Definition::read::<UsageApiRequestRetriedPayload>(),
+        Definition::read::<CompactionTrigger>(),
         Definition::read::<SessionContextCompactedPayload>(),
         Definition::read::<ModelRerouteScope>(),
         Definition::read::<ModelRerouteCause>(),

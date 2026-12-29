@@ -29,7 +29,7 @@ use sidekicks_provider::run::state_entry::StructuredRunOutput;
 use sidekicks_provider::run::turn_end::StartedTurn;
 
 use crate::DESCRIPTOR;
-use crate::compaction::item::CodexCompactionItem;
+use crate::compaction::item::{ChildContexts, CodexCompactionItem, CompactionOccurrences};
 use crate::compaction::turn::CodexCompaction;
 use crate::delivery::children::background::CodexHelperWaits;
 use crate::delivery::file_tool_writes::CodexOpenFileChanges;
@@ -176,6 +176,28 @@ pub(crate) struct CodexRunningCommand {
     pub(crate) terminal_process_id: Option<String>,
 }
 
+/// A helper and its lead may reuse both turn and item IDs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CodexProseKey {
+    /// Native conversation that owns the turn.
+    pub(crate) thread: String,
+    /// Turn within that conversation.
+    pub(crate) turn: String,
+    /// Run and provider item being written.
+    pub(crate) item: ReorderItemId,
+}
+
+impl CodexProseKey {
+    /// The native item within the owning run and turn.
+    pub(crate) fn new(thread: &str, turn: &str, run: RunId, item: &str) -> Self {
+        Self {
+            thread: thread.to_owned(),
+            turn: turn.to_owned(),
+            item: ReorderItemId::new(run, item),
+        }
+    }
+}
+
 /// An item whose prose is being streamed: the run its pieces go on and the row each is written as.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexStreamedProse {
@@ -185,6 +207,8 @@ pub(crate) struct CodexStreamedProse {
     pub(crate) row_type: CodexProseRowType,
     /// The frame that opened it.
     pub(crate) method: &'static str,
+    /// Last nonempty summary part, independent of empty boundary frames.
+    pub(crate) summary_index: Option<u64>,
 }
 
 /// A turn's requested output and any messages it took at its start, in send order.
@@ -283,8 +307,8 @@ pub(crate) struct CodexDeliveryMemory {
     pub(crate) pending_reroute_by_thread_id: HashMap<String, CodexRowDelivery>,
     /// Helpers' child runs, by the helper's thread id.
     pub(crate) child_run_by_thread_id: HashMap<String, CodexChildRun>,
-    /// Model reported for each spawned or restored helper, kept between its runs.
-    pub(crate) helper_models: HashMap<String, String>,
+    /// Latest settings of each registered helper, retained between its runs.
+    pub(crate) helper_settings: HashMap<String, crate::delivery::children::CodexHelperSettings>,
     /// Helpers whose own run ended, by the helper's thread id, kept for the session's life so a
     /// later message opens a new own run on each; it leaves as that run starts.
     pub(crate) resting_helper_by_thread_id: HashMap<String, CodexChildRun>,
@@ -330,15 +354,19 @@ pub(crate) struct CodexDeliveryMemory {
     written_items: WrittenItems,
     /// The tool rows waiting for their start.
     pub(crate) reorder_buffer: NormalizedEventReorderBuffer<CodexRowDelivery>,
-    /// The replies, reasoning and plans being streamed, by item id, sent as stored pieces.
-    pub(crate) streamed_text: StreamedText,
-    /// What each streamed item's pieces go out as, by item id.
-    pub(crate) streamed_prose_by_item_id: HashMap<String, CodexStreamedProse>,
+    /// The replies, reasoning and plans being streamed, sent as stored pieces.
+    pub(crate) streamed_text: StreamedText<CodexProseKey>,
+    /// What each streamed item's pieces go out as.
+    pub(crate) streamed_prose: HashMap<CodexProseKey, CodexStreamedProse>,
     /// The person's compaction, from its request to its turn's end; it leaves with that turn.
     pub(crate) compaction: Option<CodexCompaction>,
     /// The compaction item open on the session's own conversation; it leaves with its completion
     /// or its turn's terminal.
     pub(crate) compaction_item: Option<CodexCompactionItem>,
+    /// Independent readings and compactions of each native helper.
+    pub(crate) child_contexts: ChildContexts,
+    /// The common live and history boundary ordinals, isolated by conversation.
+    pub(crate) compaction_occurrences: CompactionOccurrences,
 }
 
 /// The `message` of an error object Codex sent, as written; `None` where it carries none as text.
@@ -400,7 +428,7 @@ impl CodexDeliveryMemory {
             ),
             pending_reroute_by_thread_id: HashMap::new(),
             child_run_by_thread_id: HashMap::new(),
-            helper_models: HashMap::new(),
+            helper_settings: HashMap::new(),
             resting_helper_by_thread_id: HashMap::new(),
             helper_message_by_thread_id: HashMap::new(),
             uncarried_helper_thread_ids: HashSet::new(),
@@ -417,22 +445,24 @@ impl CodexDeliveryMemory {
             safety_hold_run_by_turn_id: HashMap::new(),
             turn_readings: CodexTurnReadings::default(),
             spent_safety_hold_turn_ids: HashSet::new(),
-            written_items: WrittenItems::new(),
+            written_items: WrittenItems::default(),
             reorder_buffer: NormalizedEventReorderBuffer::new(
                 DESCRIPTOR.provider_id(),
                 REORDER_MAX_BUFFERED_EVENTS,
                 REORDER_PAIRING_TIMEOUT,
             ),
             streamed_text: StreamedText::default(),
-            streamed_prose_by_item_id: HashMap::new(),
+            streamed_prose: HashMap::new(),
             compaction: None,
             compaction_item: None,
+            child_contexts: ChildContexts::default(),
+            compaction_occurrences: CompactionOccurrences::default(),
         }
     }
 
     /// Only an invocation without an end needs the next live completion to pair.
     pub(crate) fn restore_written_items(&mut self, written: WrittenItems) {
-        for (id, rows) in &written {
+        for (id, rows) in &written.rows {
             if rows.contains(&SessionEventType::AgentToolCallInvoked) {
                 if rows.contains(&SessionEventType::AgentToolCallCompleted)
                     || rows.contains(&SessionEventType::AgentToolCallFailed)
@@ -446,14 +476,43 @@ impl CodexDeliveryMemory {
         self.written_items = written;
     }
 
+    /// Start at the end of known history, allowing the held completions to
+    /// overlap the freshly imported suffix but never the durable prefix.
+    pub(crate) fn prior_compactions(&self, run_id: RunId, turn_id: &str, held: usize) -> usize {
+        let prior = &self.written_items.prior_compactions;
+        let mut ordinal = 0;
+        let mut prefix = 0;
+        while ordinal < prior.len() + self.written_items.rows.len() {
+            let key = crate::session::history::record::compaction_occurrence(turn_id, ordinal);
+            if prior.contains(&(run_id, key.as_str().to_owned())) {
+                prefix = ordinal + 1;
+            } else if !self.has_written_row(
+                &ReorderItemId::new(run_id, key.as_str()),
+                SessionEventType::SessionContextCompacted,
+            ) {
+                break;
+            }
+            ordinal += 1;
+        }
+        prefix.max(ordinal.saturating_sub(held))
+    }
+
+    /// Prose replay is covered through item completion, including every delta in between.
+    pub(crate) fn has_written_row(&self, id: &ReorderItemId, kind: SessionEventType) -> bool {
+        self.written_items
+            .rows
+            .get(id)
+            .is_some_and(|rows| rows.contains(&kind))
+    }
+
     /// Consumes one matching replay. Either half of a tool call can be delivered first.
     pub(crate) fn take_written_row(&mut self, id: &ReorderItemId, kind: SessionEventType) -> bool {
-        let Some(rows) = self.written_items.get_mut(id) else {
+        let Some(rows) = self.written_items.rows.get_mut(id) else {
             return false;
         };
         let written = rows.remove(&kind);
         if rows.is_empty() {
-            self.written_items.remove(id);
+            self.written_items.rows.remove(id);
         }
         written
     }
@@ -577,6 +636,8 @@ impl CodexDeliveryMemory {
     /// Forgets the helper on `helper_thread_id` whole, once Codex no longer holds it.
     pub(crate) fn forget_resting_helper(&mut self, helper_thread_id: &str) {
         self.forget_helper_run_marks(helper_thread_id);
+        self.child_contexts.forget(helper_thread_id);
+        self.compaction_occurrences.forget(helper_thread_id);
         self.resting_helper_by_thread_id.remove(helper_thread_id);
     }
 
@@ -638,6 +699,7 @@ impl CodexDeliveryMemory {
     /// Releases only this conversation's item starts and unfinished calls. A helper turn can
     /// have the same id as a lead turn, whose bookkeeping remains on the lead.
     pub(crate) fn forget_turn_items(&mut self, thread_id: &str, turn_id: &str) {
+        self.child_contexts.finish_turn(thread_id, turn_id);
         for item in self
             .item_starts
             .remove(&(thread_id.to_owned(), turn_id.to_owned()))

@@ -197,6 +197,7 @@ import type {
   UsageContextWindowUpdatedPayload,
   UsageCostUpdatedPayload,
   UsageRateLimitUpdatedPayload,
+  UsageRunAttributedPayload,
   UsageTokenCountRecordedPayload,
 } from "./usage.js";
 
@@ -277,6 +278,7 @@ export const SESSION_EVENT_TYPES = [
   "relay.pin.refused",
   "agent.command.ended",
   "usage.tokenCount.recorded",
+  "usage.run.attributed",
   "usage.cost.updated",
   "usage.contextWindow.updated",
   "usage.rateLimit.updated",
@@ -693,6 +695,10 @@ export type SessionEvent =
   | {
       type: "usage.tokenCount.recorded";
       payload: UsageTokenCountRecordedPayload;
+    }
+  | {
+      type: "usage.run.attributed";
+      payload: UsageRunAttributedPayload;
     }
   | {
       type: "usage.cost.updated";

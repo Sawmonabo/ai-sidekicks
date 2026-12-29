@@ -49,6 +49,7 @@ mod helper_calls;
 mod text;
 
 pub(crate) use self::helper_calls::{ClaudeHelperToolCall, ClaudeHelperToolCalls};
+pub(crate) use self::text::read_content_text;
 
 /// A field of a transcript row, as the event's cap holds it.
 type EventText = FreeFormText<EVENT_FIELD_MAX_LEN>;
@@ -687,7 +688,7 @@ pub(crate) fn read_claude_user_rows(
         let Some(call_id) = block.tool_use_id.as_ref().filter(|id| !id.is_empty()) else {
             continue;
         };
-        let text = text::read_tool_result_text(block.content.as_deref());
+        let text = read_content_text(block.content.as_deref(), "\n");
         if !open_tool_calls.contains_key(call_id)
             && live.is_some_and(|(tasks, _, _)| tasks.holds_call(call_id))
         {
@@ -816,8 +817,8 @@ pub(crate) fn close_opened_call(
     })
 }
 
-// A provider's id or name as a row's field; one the field cannot hold reads as absent.
-fn event_text(text: &str) -> Option<EventText> {
+/// A provider id or name that fits the transcript field.
+pub(crate) fn event_text(text: &str) -> Option<EventText> {
     EventText::new(text.to_owned()).ok()
 }
 

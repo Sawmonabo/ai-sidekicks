@@ -7,7 +7,7 @@
 //! item before the next, so the session's events keep their order, and the driver's calls on the
 //! session's record take their place among its frames.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -349,6 +349,15 @@ pub(crate) enum CodexSessionCall {
         reply: oneshot::Sender<
             Result<Option<crate::delivery::children::later_runs::HelperOpening>, CodexError>,
         >,
+    },
+    /// Freeze the overlap with one history scan and return its pending native admissions.
+    FinishHistoryScan {
+        /// Physical connection the history came from.
+        connection: Arc<CodexAppServerConnection>,
+        /// The lead or helper whose history was listed.
+        thread_id: String,
+        /// Pairs of native child thread and call id.
+        reply: oneshot::Sender<HashSet<(String, String)>>,
     },
     /// Reads what a turn the daemon starts and `Allow once` act on.
     ReadSession {

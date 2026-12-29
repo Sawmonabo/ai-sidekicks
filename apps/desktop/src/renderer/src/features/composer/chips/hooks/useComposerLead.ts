@@ -1,5 +1,6 @@
 import { createContext, useContext } from "react";
 import type { AgentConfigUpdateRequest } from "@ai-sidekicks/contracts/agent/methods";
+import type { CatalogAccount } from "#renderer/lib/provider-accounts/listing.js";
 
 import type {
   findSessionLead,
@@ -11,6 +12,7 @@ import type { LeadChangeReading } from "../lead-change.js";
 
 interface ComposerLead {
   readonly lead: ReturnType<typeof findSessionLead>;
+  readonly account: CatalogAccount | undefined;
   readonly feed: SessionAgentListFeed;
   readonly agents: SessionAgentListState;
   readonly controls: ReturnType<typeof readLeadControls>;

@@ -131,6 +131,8 @@ pub enum SessionCommandAnswer {
 pub struct SessionProviderCommandList {
     /// The session.
     pub session_id: SessionId,
+    /// Whether a skill's exact name occupies the same slash namespace as a command.
+    pub skills_use_slash: bool,
     /// The provider's commands.
     pub commands: Vec<ProviderCommandEntry>,
     /// The working servers' prompts.

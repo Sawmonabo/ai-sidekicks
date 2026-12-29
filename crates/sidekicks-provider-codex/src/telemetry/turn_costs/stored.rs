@@ -5,8 +5,11 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use rusqlite::{OptionalExtension as _, params};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
-use sidekicks_contracts::provider::account::record::ProviderAuthMode;
+use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::account::usage_turns::unpriced::UnpricedUsageKey;
@@ -17,8 +20,9 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, text_column, unsigned_integer_column,
 };
+use sidekicks_store::events::session::usage::COUNTED_SIGHTINGS_SQL;
 
-use super::{BillingKey, Worker};
+use super::{BillingKey, TurnEffort, Worker};
 use crate::DESCRIPTOR;
 
 pub(super) const PAGE: usize = 16;
@@ -70,6 +74,53 @@ static LIST_ROWS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+// Never ask for the latest run on a thread. The turn's original token
+// rows must all identify one helper invocation and its exact native launch.
+static TURN_OWNER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH native AS (
+          SELECT turn_id, run_id, session_id, subagent_id, account_id
+            FROM provider_account_usage_turns
+           WHERE provider = ?1 AND billing_thread_id = ?2 AND billing_turn_id = ?3),
+        marked AS (
+          SELECT * FROM ({COUNTED_SIGHTINGS_SQL})
+           WHERE usage_row_id IN (SELECT turn_id FROM native WHERE run_id IS NULL)),
+        owners AS (
+          SELECT COALESCE(native.run_id, marked.run_id) AS run_id,
+                 COALESCE(native.session_id, marked.session_id) AS session_id,
+                 native.account_id,
+                 COALESCE(native.subagent_id, marked.billing_thread_id) AS subagent_id
+            FROM native LEFT JOIN marked ON marked.usage_row_id = native.turn_id
+             AND marked.account_id = native.account_id
+             AND (native.session_id IS NULL OR native.session_id = marked.session_id)
+             AND marked.billing_thread_id = ?2 AND marked.billing_turn_id = ?3),
+        matched AS (
+        SELECT MIN(run_id) AS run_id, MIN(session_id) AS session_id,
+               COUNT(*) > 0 AND COUNT(*) = COUNT(run_id) AS assigned,
+               COUNT(*) = COUNT(run_id) AND MIN(run_id) = MAX(run_id)
+                AND COUNT(*) = COUNT(session_id) AND MIN(session_id) = MAX(session_id)
+                AND COUNT(*) = COUNT(*) FILTER (WHERE subagent_id = ?2)
+                AND COUNT(*) = COUNT(*) FILTER (WHERE ?4 IS NULL OR account_id = ?4)
+                   AS exact
+          FROM owners)
+     SELECT matched.assigned, run.run_id, run.run_version, run.state
+       FROM matched LEFT JOIN runs AS run
+         ON matched.exact AND run.run_id = matched.run_id AND run.session_id = matched.session_id
+        AND EXISTS (SELECT 1 FROM session_events AS opening
+                     WHERE opening.session_id = run.session_id AND opening.run_id = run.run_id
+                       AND opening.type = '{}'
+                       AND json_extract(opening.payload, '$.providerChild.provider') = ?1
+                       AND json_extract(opening.payload, '$.providerChild.subagentId') = ?2)
+        AND NOT EXISTS (SELECT 1 FROM provider_account_usage_turns AS other
+                         WHERE other.provider = ?1 AND other.billing_thread_id = ?2
+                           AND other.run_id = run.run_id AND other.billing_turn_id IS NOT ?3)
+        AND NOT EXISTS (SELECT 1 FROM ({COUNTED_SIGHTINGS_SQL}) AS other
+                         WHERE other.run_id = run.run_id AND other.billing_thread_id = ?2
+                           AND other.billing_turn_id IS NOT ?3)",
+        SessionEventType::AgentRunQueued.as_str(),
+    )
+});
+
 pub(super) enum StoredTurn {
     Charged,
     ByRequest,
@@ -92,6 +143,53 @@ pub(super) struct Coverage {
 }
 
 impl Worker {
+    /// A missing reading can still land. A conflicting assignment cannot identify the run.
+    pub(super) async fn record_effort(
+        &self,
+        key: &BillingKey,
+        effort: &TurnEffort,
+    ) -> Result<bool, BoxedError> {
+        let key = key.clone();
+        let account = effort.account.clone();
+        let (assigned, owner) = self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let mut statement = reader.prepare(&TURN_OWNER)?;
+                Ok::<_, BoxedError>(statement.query_row(
+                    params![
+                        DESCRIPTOR.provider_id().as_str(),
+                        key.thread_id.as_str(),
+                        key.turn_id.as_str(),
+                        account.as_ref().map(ProviderAccountId::as_str),
+                    ],
+                    |row| {
+                        let owner = optional_text_column(row, 1, |id| RunId::new(&id))?
+                            .map(|id| {
+                                Ok::<_, rusqlite::Error>((
+                                    id,
+                                    row.get::<_, i64>(2)?,
+                                    text_column(row, 3, closed_word::<RunState>)?,
+                                ))
+                            })
+                            .transpose()?;
+                        Ok((row.get::<_, bool>(0)?, owner))
+                    },
+                )?)
+            })
+            .await?;
+        let Some((run_id, version, state)) = owner else {
+            return Ok(assigned);
+        };
+        if !state.is_terminal() {
+            return Ok(false);
+        }
+        self.engine
+            .require_port()?
+            .record_turn_effort(run_id, version, effort.value.clone())
+            .await?;
+        Ok(true)
+    }
+
     pub(super) async fn pending(
         &self,
         after: Option<BillingKey>,

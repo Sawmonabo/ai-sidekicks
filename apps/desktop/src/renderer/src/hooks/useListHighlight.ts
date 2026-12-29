@@ -11,6 +11,8 @@ export function useListHighlight<Entry extends { readonly key: string }>(
   rows: readonly Entry[],
   choices: readonly Entry[],
   pending?: readonly Entry[],
+  // An exact match takes priority over the first choice. Null requires explicit selection.
+  preferred?: Entry | null,
 ): ListHighlight<Entry> {
   const id = useId();
   const container = useRef<HTMLDivElement>(null);
@@ -23,7 +25,8 @@ export function useListHighlight<Entry extends { readonly key: string }>(
   );
   const active = pending?.some((row) => row.key === selected)
     ? undefined
-    : (choices.find((row) => row.key === selected) ?? choices[0]);
+    : (choices.find((row) => row.key === selected) ??
+      (preferred === null ? undefined : (preferred ?? choices[0])));
   const rowId = (index: number) => id + "-row-" + String(index);
   const current = active && rowId(rows.indexOf(active));
   const reveal = useCallback(() => {

@@ -50,19 +50,15 @@ export function useCommandHandling(options: {
         current.sections?.status === "served"
           ? current.sections.sections.find((entry) => entry.provider === providerName)
           : undefined;
-      const state = current.commandEnumeration.snapshot();
-      const list =
-        state.phase === "served" && state.list.sessionId === target?.sessionId
-          ? state.list
-          : undefined;
-      const result = resolveCommand(
+      return resolveCommand(
         name,
-        commandScope(providerName, section, list, current.controls?.read("fast")),
+        commandScope(
+          providerName,
+          section,
+          target && { sessionId: target.sessionId, reading: current.commandEnumeration.snapshot() },
+          current.controls?.read("fast"),
+        ),
       );
-      // Opening a new session must not swallow an exact custom /new on a pending read.
-      if (name === "new" && target && !list)
-        return { kind: "blocked", reason: "Wait for this session’s commands to load" };
-      return result;
     },
     [providerRef],
   );

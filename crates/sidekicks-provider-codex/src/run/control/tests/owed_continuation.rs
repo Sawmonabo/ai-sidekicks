@@ -12,13 +12,11 @@ use crate::session::establishment::continuation::CODEX_CONTINUATION_TEXT;
 use crate::session::test_fixture::messages::turn_reply;
 use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
-// A continue owed its continuation starts the run's next turn with Codex's continuation words, then
-// the waiting message, under that message's id; Codex's echo of the turn's input tells the queue
-// nothing and its words, the continuation's among them, reach no row: the person's message reads as
-// the queue wrote it. Killed by the flag ignored (the turn holds the message alone), and by the
-// echo's words written to the run (the continuation reaches the engine).
+// A continued turn starts with the continuation words and then the waiting message.
+// Only the provider's echo confirms that message to the queue. Its words must stay
+// as the person sent them, without an extra row containing the continuation.
 #[tokio::test]
-async fn a_continue_owed_its_continuation_starts_with_it() {
+async fn a_continue_owed_its_continuation_starts_with_it_and_confirms_the_message_on_echo() {
     let mut session = TestCodexSession::start().await;
     let (control, run_id) = live_run(&mut session).await;
     session.task.record.remove_active_turn("turn-1");
@@ -67,6 +65,10 @@ async fn a_continue_owed_its_continuation_starts_with_it() {
         sent["params"]["clientUserMessageId"],
         message_id.to_string()
     );
+    assert!(
+        lock(&session.queue.taken).is_empty(),
+        "a turn start alone cannot confirm delivery"
+    );
 
     session.scripted.script.send(&json!({
         "jsonrpc": "2.0",
@@ -89,9 +91,10 @@ async fn a_continue_owed_its_continuation_starts_with_it() {
         .await
         .expect("the echo is handled");
 
-    assert!(
-        !lock(&session.queue.taken).contains(&message_id.to_string()),
-        "the echo settles again a message the continue's answer settled"
+    assert_eq!(
+        *lock(&session.queue.taken),
+        vec![message_id.to_string()],
+        "the echo confirms the selected waiting message exactly once"
     );
     let engine_calls = format!("{:?}", session.engine.calls());
     assert!(

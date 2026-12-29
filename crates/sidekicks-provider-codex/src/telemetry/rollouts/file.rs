@@ -1,7 +1,7 @@
 //! Codex's rollout file read for price while its service's export is absent: each completed
 //! response's `token_usage_record` of the file's own thread, with its `response_id`, which the
-//! usage record passes over where it was read before, at the model of the `turn_context` carrying
-//! the record's turn and the tier of the file's own last settings snapshot before it, a spawned
+//! usage record passes over where it was read before. Its own model takes precedence over the
+//! turn context. The tier comes from the file's own latest settings snapshot before it, a spawned
 //! helper's at its root thread's tier; running totals and `token_count` lines are never read.
 //! Each `web_search_call` response item with a `search` action after the file's own first
 //! settings snapshot is read as one billed search, by its own id, at the model and tier of the
@@ -22,6 +22,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_provider::bounded_queue::remember;
 use sidekicks_provider::pricing::receiver::records::RecordRefusal;
@@ -84,8 +85,12 @@ pub(crate) struct CodexRolloutRequest {
     pub(crate) turn_id: String,
     /// What is charged.
     pub(crate) charge: CodexRolloutCharge,
-    /// The model the turn ran at.
+    /// The model on this request, or the turn's model where needed for pricing.
     pub(crate) model: String,
+    /// Whether the completed response itself supplied the model.
+    pub(crate) request_model: bool,
+    /// The corresponding turn's configured effort, where given.
+    pub(crate) effort: Option<ProviderToken>,
     /// The tier it was sent at.
     pub(crate) tier: CodexRolloutTier,
     /// When Codex wrote the line, in Unix milliseconds.
@@ -125,7 +130,7 @@ pub(crate) enum CodexRolloutCharge {
 #[derive(Debug, Default)]
 pub(crate) struct CodexRolloutFile {
     thread: Option<CodexRolloutThread>,
-    turn_models: VecDeque<(String, String)>,
+    turn_models: VecDeque<(String, String, Option<ProviderToken>)>,
     tier: Option<String>,
     is_own_settings_seen: bool,
     recorded_turns: VecDeque<String>,
@@ -219,6 +224,7 @@ pub(crate) fn read_helper_role(
 
 #[derive(Deserialize)]
 struct TurnContextPayload {
+    effort: Option<Box<RawValue>>,
     turn_id: Option<String>,
     model: Option<String>,
 }
@@ -247,6 +253,7 @@ struct ItemMetadataPayload {
 
 #[derive(Deserialize)]
 struct UsageRecordPayload {
+    model: Option<Box<RawValue>>,
     thread_id: Option<String>,
     turn_id: Option<String>,
     response_id: Option<String>,
@@ -302,7 +309,7 @@ impl CodexRolloutFile {
 
     /// Reads one line of the file, answering the request it states where it is a record of the
     /// file's own thread, or a billed search, stamped at or after `since_ms`. A record or search
-    /// that cannot be read, or whose turn no `turn_context` names, is refused and logged.
+    /// that cannot be read, or whose model cannot be established, is refused and logged.
     pub(crate) fn read_line(&mut self, line: &[u8], since_ms: u64) -> Option<CodexRolloutRequest> {
         // A line cut short as Codex writes it is read whole by the next pass.
         let line = serde_json::from_slice::<RolloutLine>(line).ok()?;
@@ -319,9 +326,11 @@ impl CodexRolloutFile {
                 if let Some(TurnContextPayload {
                     turn_id: Some(turn_id),
                     model: Some(model),
+                    effort,
                 }) = read_payload(&payload)
                 {
-                    remember(&mut self.turn_models, (turn_id, model), TURNS_KEPT);
+                    let effort = effort.and_then(|value| serde_json::from_str(value.get()).ok());
+                    remember(&mut self.turn_models, (turn_id, model, effort), TURNS_KEPT);
                 }
                 None
             }
@@ -335,6 +344,8 @@ impl CodexRolloutFile {
                         return Some(CodexRolloutRequest {
                             turn_id: guardian.parent_turn_id,
                             model: guardian.model,
+                            request_model: false,
+                            effort: None,
                             at_ms,
                             tier: CodexRolloutTier::Snapshot(None),
                             charge: CodexRolloutCharge::Guardian {
@@ -364,6 +375,7 @@ impl CodexRolloutFile {
             thread_id: Some(thread_id),
             turn_id: Some(turn_id),
             response_id: Some(response_id),
+            model,
             usage: Some(usage),
         }) = read_payload(payload)
         else {
@@ -404,6 +416,7 @@ impl CodexRolloutFile {
                 counts,
             },
             &turn_id,
+            model.and_then(|value| serde_json::from_str::<ProviderToken>(value.get()).ok()),
             at_ms,
         )
     }
@@ -453,6 +466,7 @@ impl CodexRolloutFile {
                 return self.price_on_turn(
                     CodexRolloutCharge::Search { search_id },
                     &turn_id,
+                    None,
                     at_ms,
                 );
             }
@@ -465,21 +479,25 @@ impl CodexRolloutFile {
         None
     }
 
-    // `charge` priced at the model of the `turn_context` naming `turn_id` and the tier the file's
-    // thread runs at; refused where no turn context names the turn.
+    // Price at the request model when present. A context on this turn can supply
+    // a missing price input, but never establish the request's own model.
     fn price_on_turn(
         &self,
         charge: CodexRolloutCharge,
         turn_id: &str,
+        request: Option<ProviderToken>,
         at_ms: u64,
     ) -> Option<CodexRolloutRequest> {
         let thread = self.thread.as_ref()?;
-        let Some(model) = self
+        let context = self
             .turn_models
             .iter()
             .rev()
-            .find(|(turn, _model)| turn == turn_id)
-            .map(|(_turn, model)| model.clone())
+            .find(|(turn, _, _)| turn == turn_id);
+        let request_model = request.is_some();
+        let Some(model) = request
+            .map(ProviderToken::into_string)
+            .or_else(|| context.map(|(_, model, _)| model.clone()))
         else {
             let key = match &charge {
                 CodexRolloutCharge::Guardian { response_id, .. }
@@ -503,8 +521,14 @@ impl CodexRolloutFile {
         };
         Some(CodexRolloutRequest {
             turn_id: turn_id.to_owned(),
+            effort: context
+                .filter(|(_, selected, _)| {
+                    *selected == model && matches!(charge, CodexRolloutCharge::Response { .. })
+                })
+                .and_then(|(_, _, effort)| effort.clone()),
             charge,
             model,
+            request_model,
             tier,
             at_ms,
         })

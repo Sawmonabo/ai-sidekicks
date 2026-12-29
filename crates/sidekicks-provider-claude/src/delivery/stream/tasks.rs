@@ -279,9 +279,6 @@ impl ClaudeDeliveryStream {
         lead: Option<&ClaudeBoundRun>,
         metered: Vec<ClaudeMeteredReading>,
     ) {
-        let Some(sink) = self.dependencies.usage.port() else {
-            return;
-        };
         let routes = &self.dependencies.routes;
         let lead_binding = || {
             lead.cloned()
@@ -322,11 +319,44 @@ impl ClaudeDeliveryStream {
                 delta: reading.delta,
                 provider_account_id: None,
             };
-            match record_for_price(&**sink, metered).await {
-                Ok(Some(kept)) => lock(&session.result_pricing).keep(kept),
-                Ok(None) => {}
-                Err(error) => report_engine_failure(session, "metered usage", &*error),
+            self.record_usage(session, metered, reading.is_residual)
+                .await;
+        }
+    }
+
+    /// Streamed rows and late corrections both reduce the model's unassigned result spend.
+    pub(super) async fn record_usage(
+        &self,
+        session: &ClaudeSessionStream,
+        mut reading: MeteredUsage,
+        is_residual: bool,
+    ) {
+        let Some(sink) = self.dependencies.usage.port() else {
+            return;
+        };
+        if matches!(
+            reading.owner,
+            MeteredUsageOwner::Helper(_) | MeteredUsageOwner::HelperRun { .. }
+        ) {
+            let account = reading
+                .provider_account_id
+                .clone()
+                .unwrap_or_else(|| session.provider_account_id());
+            lock(&session.result_pricing).deduct_booked(&account, &mut reading.delta);
+            if reading.delta.is_unchanged() {
+                return;
             }
+        }
+        match record_for_price(&**sink, reading).await {
+            Ok(Some(kept)) => {
+                let mut pricing = lock(&session.result_pricing);
+                if is_residual {
+                    pricing.note_residual(&kept);
+                }
+                pricing.keep(kept);
+            }
+            Ok(None) => {}
+            Err(error) => report_engine_failure(session, "metered usage", &*error),
         }
     }
 
@@ -345,6 +375,7 @@ impl ClaudeDeliveryStream {
         let readings = unshown
             .into_iter()
             .map(|delta| ClaudeMeteredReading {
+                is_residual: true,
                 subagent_id: None,
                 delta,
             })

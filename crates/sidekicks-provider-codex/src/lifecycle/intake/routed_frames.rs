@@ -24,7 +24,9 @@ use sidekicks_provider::usage_delta_accountant::{MeteredUsageDelta, WindowTeleme
 
 use crate::app_server_protocol::{HOOK_COMPLETED_METHOD, THREAD_TOKEN_USAGE_UPDATED_METHOD};
 use crate::delivery::frames::{CodexFrameDelivery, CodexTurnEnding, find_turn_run_id};
-use crate::notification_routing::{CodexContextWindowReading, CodexRoutedFrames};
+use crate::notification_routing::{
+    CodexContextWindowReading, CodexMeteredUsage, CodexRoutedFrames, CodexUsageOwner,
+};
 use crate::rate_limits::offer_lower_credit_model;
 use crate::run::control::CodexRunControl;
 use crate::run::routes::CodexRunRoutes;
@@ -73,20 +75,22 @@ pub(crate) async fn apply_codex_routed_frames(
         file_context_window(intake, record, reading).await;
     }
     let mut metered_usage = Vec::with_capacity(routed.metered_usage.len());
-    for delta in routed.metered_usage {
+    for CodexMeteredUsage { delta, owner } in routed.metered_usage {
         // Count live model readings only, excluding hosted searches and replayed receipts.
         if delta.normalized_input_tokens != 0 || delta.normalized_output_tokens != 0 {
-            if let Some(child) = record.delivery.child_run_by_thread_id.get(&delta.thread_id) {
-                if let (Some(bound), Some(cap)) = (&child.bound, child.turn_cap) {
-                    intake
-                        .engine
-                        .count_agent_round(bound.child_run_id, cap, None);
-                }
-            } else if let Some(cap) = record
-                .thread_settings
-                .agent_settings
-                .as_ref()
-                .and_then(|agent| agent.turn_cap)
+            if let CodexUsageOwner::Helper {
+                run_id,
+                turn_cap: Some(cap),
+                ..
+            } = &owner
+            {
+                intake.engine.count_agent_round(*run_id, *cap, None);
+            } else if matches!(owner, CodexUsageOwner::Lead)
+                && let Some(cap) = record
+                    .thread_settings
+                    .agent_settings
+                    .as_ref()
+                    .and_then(|agent| agent.turn_cap)
                 && let Some(turn_id) = delta.attributed_turn_id.as_deref()
                 && let Some(run_id) = record.active_turn_run(turn_id)
             {
@@ -94,7 +98,6 @@ pub(crate) async fn apply_codex_routed_frames(
             }
         }
         publish_turn_usage(intake, record, &delta);
-        let owner_thread = delta.thread_id.clone();
         // The provider can release a request before its tool wait and report its usage
         // after a login. Only a metered model interval can claim that receipt.
         let account = record
@@ -102,12 +105,7 @@ pub(crate) async fn apply_codex_routed_frames(
             .stream_account(&delta)
             .unwrap_or_else(|| record.provider_account_id.clone());
         metered_usage.push(attribute_codex_usage(
-            intake,
-            record,
-            &owner_thread,
-            delta,
-            None,
-            account,
+            intake, record, owner, delta, None, account,
         ));
     }
     for dispatch in routed.dispatches {
@@ -231,39 +229,49 @@ pub(crate) async fn apply_codex_routed_frames(
     metered_usage
 }
 
-/// The usage record's entry for a metered delta spent on `owner_thread` under
+/// The usage record's entry for a metered delta spent by `owner` under
 /// `provider_account_id`, the account its turn ran on: a helper's conversation's on its child
 /// run's binding as that helper's own, any other on the binding of `filing_run` where one is known,
 /// else of the run its turn belongs to. No binding means session spend on the known payer.
 pub(super) fn attribute_codex_usage(
     intake: &CodexRoutedFramesIntake<'_>,
     record: &CodexSessionRecord,
-    owner_thread: &str,
+    owner: CodexUsageOwner,
     delta: MeteredUsageDelta,
     filing_run: Option<RunId>,
     account: ProviderAccountId,
 ) -> MeteredUsage {
     let provider_account_id = Some(account);
-    if let Some(child) = record.delivery.child_run_by_thread_id.get(owner_thread) {
-        return MeteredUsage {
-            session_id: record.session_id,
-            binding_id: Some(child.binding_id.clone()),
-            owner: MeteredUsageOwner::Helper(child.subagent_id.clone()),
-            delta,
-            provider_account_id,
-        };
-    }
-    let (_run_id, binding_id) = match filing_run {
-        Some(run_id) => (Some(run_id), find_run_binding(intake, record, run_id)),
-        None => find_filing_binding(intake, record, delta.attributed_turn_id.as_deref()),
+    let (binding_id, owner) = match owner {
+        CodexUsageOwner::Helper {
+            binding_id,
+            subagent_id,
+            run_id,
+            ..
+        } => (
+            Some(binding_id),
+            MeteredUsageOwner::HelperRun {
+                subagent_id,
+                run_id,
+            },
+        ),
+        CodexUsageOwner::Unbound => (None, MeteredUsageOwner::Session),
+        CodexUsageOwner::Lead => {
+            let binding_id = match filing_run {
+                Some(run_id) => find_run_binding(intake, record, run_id),
+                None => find_filing_binding(intake, record, delta.attributed_turn_id.as_deref()).1,
+            };
+            let owner = if binding_id.is_some() {
+                MeteredUsageOwner::Run
+            } else {
+                MeteredUsageOwner::Session
+            };
+            (binding_id, owner)
+        }
     };
     MeteredUsage {
         session_id: record.session_id,
-        owner: if binding_id.is_some() {
-            MeteredUsageOwner::Run
-        } else {
-            MeteredUsageOwner::Session
-        },
+        owner,
         binding_id,
         delta,
         provider_account_id,
@@ -417,6 +425,8 @@ async fn file_context_window(
         } => (window_source, exceeded, None),
     };
     let row = LateAppendableRow::UsageContextWindowUpdated(UsageContextWindowUpdatedPayload {
+        is_compacting: false,
+        last_request: None,
         session_id: record.session_id,
         run_id,
         window_used_tokens: counts.map(|(used, _max)| used),

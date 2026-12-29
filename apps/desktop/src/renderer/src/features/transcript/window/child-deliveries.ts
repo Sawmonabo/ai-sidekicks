@@ -1,3 +1,4 @@
+import { USAGE_RECEIPT_EVENT_TYPES } from "@ai-sidekicks/contracts/transcript/operations";
 import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
 import type { AgentQueueItemAdmittedPayload } from "@ai-sidekicks/contracts/run/queue";
 import type {
@@ -210,6 +211,7 @@ function dedicatedTurn(rows: readonly RunRow[], live: boolean) {
   for (const row of rows) {
     if (row.superseded || row.unseen || row.isChildBody || row.epoch !== rows[0]!.epoch)
       return undefined;
+    if (USAGE_RECEIPT_EVENT_TYPES.some((event) => event === row.type)) continue;
     switch (row.type) {
       case "agent.queueItem.admitted":
         if (start || admission) return undefined;
@@ -265,8 +267,6 @@ function dedicatedTurn(rows: readonly RunRow[], live: boolean) {
       case "agent.run.effortReported":
       case "agent.run.workerShuttingDown":
       case "session.providerStatus.reported":
-      case "usage.tokenCount.recorded":
-      case "usage.cost.updated":
       case "usage.contextWindow.updated":
       case "usage.rateLimit.updated":
         break;

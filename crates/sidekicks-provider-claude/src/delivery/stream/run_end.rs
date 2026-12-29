@@ -40,7 +40,9 @@ use crate::delivery::turn_end::{
 };
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::hooks::peer_send::ClaudeTurnSenders;
-use crate::rate_limit_windows::{ClaudeRequestAllowance, read_claude_quota_windows};
+use crate::rate_limit_windows::{
+    ClaudeRequestAllowance, blocks_automatic_recap, read_claude_quota_windows,
+};
 use crate::run::routes::{ClaudeBoundRun, ClaudeTurnOpener};
 
 impl ClaudeDeliveryStream {
@@ -270,6 +272,9 @@ impl ClaudeDeliveryStream {
                     generation,
                     model.as_deref(),
                 );
+                if blocks_automatic_recap(members) {
+                    session.account().block_recap(&account, lead.run_id);
+                }
             }
         }
         let Some(sink) = self.dependencies.usage.port() else {

@@ -14,7 +14,6 @@ use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSumma
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::artifacts::manifest::ArtifactManifest;
 use sidekicks_contracts::artifacts::operations::ArtifactPictureSize;
-use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::plan::PlanId;
@@ -26,6 +25,7 @@ use sidekicks_contracts::session::events::SessionCreatedParent;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{SessionShape, SessionState};
 use sidekicks_contracts::session::transfer::{SessionTransferMode, SessionTransferPlan};
+use sidekicks_contracts::transcript::operations::USAGE_RECEIPT_EVENT_TYPES;
 use sidekicks_contracts::workflow::definition::item::WorkflowBinaryRef;
 use sidekicks_contracts::workflow::run::events::WorkflowResultsPostedPayload;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
@@ -37,6 +37,7 @@ use sidekicks_provider::runtime_binding::store::RuntimeBindingStoreError;
 use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::data_folder::transfer::MoveMarker;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
+use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::projection::SessionProjectionFold;
 use sidekicks_store::events::session::appender::SessionEventAppendError;
@@ -393,17 +394,13 @@ pub fn frozen_head(
         &format!(
             "SELECT CASE WHEN MIN(sequence)=?2 AND COUNT(*)=MAX(sequence)-?2+1
                 AND COUNT(*) FILTER (WHERE sequence>?2 AND
-                    (historical OR type NOT IN (?3,?4)))=0
+                    (historical OR type NOT IN ({})))=0
                 THEN MAX(sequence) END
              FROM session_events WHERE session_id=?1 AND sequence>=?2 AND NOT ({})",
+            sql_list_of(USAGE_RECEIPT_EVENT_TYPES.iter().map(|kind| kind.as_str())),
             writable_sql("?1")
         ),
-        rusqlite::params![
-            session.text().as_str(),
-            revision,
-            SessionEventType::UsageTokenCountRecorded.as_str(),
-            SessionEventType::UsageCostUpdated.as_str(),
-        ],
+        rusqlite::params![session.text().as_str(), revision,],
         |row| row.get(0),
     )
 }

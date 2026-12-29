@@ -197,8 +197,9 @@ impl RunEngine {
                         role: None,
                         provider_path: None,
                         ask: None,
-                        model_id: None,
-                        effort: None,
+                        model_id: subagent.model_id,
+                        effort: subagent.effort,
+                        setting_sources: subagent.setting_sources,
                         start_call_id: None,
                     },
                 };

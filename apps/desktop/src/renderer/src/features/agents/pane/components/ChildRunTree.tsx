@@ -203,6 +203,7 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
         parentStore={props.models.subject.sessionStore}
         disclosure={disclosure}
         row={shown}
+        isStopTarget={shownTree?.stopTargets.includes(shown.link.childRunId) === true}
         stopFailure={stopFailures.get(shown.link.childRunId)}
         runs={links.filter((link) => link.childHandle === shown.link.childHandle)}
         rows={rows}

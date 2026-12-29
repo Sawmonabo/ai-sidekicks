@@ -47,7 +47,14 @@ fn an_item_the_reading_listed_and_codex_sent_live_is_written_once_and_pairs() {
         )
     });
     let released = hold
-        .release(WrittenItems::from(written), &mut delivery, opened_at)
+        .release(
+            WrittenItems {
+                rows: written.into(),
+                ..WrittenItems::default()
+            },
+            &mut delivery,
+            opened_at,
+        )
         .expect("the hold stayed within its bounds");
     let released_params: Vec<&str> = released
         .iter()
@@ -111,7 +118,7 @@ fn a_hold_past_its_count_bound_or_its_deadline_fails_the_resume() {
     assert_eq!(
         over_count
             .release(
-                WrittenItems::new(),
+                WrittenItems::default(),
                 &mut CodexDeliveryMemory::new(),
                 opened_at
             )
@@ -126,7 +133,7 @@ fn a_hold_past_its_count_bound_or_its_deadline_fails_the_resume() {
     assert_eq!(
         over_deadline
             .release(
-                WrittenItems::new(),
+                WrittenItems::default(),
                 &mut CodexDeliveryMemory::new(),
                 opened_at + DEADLINE
             )

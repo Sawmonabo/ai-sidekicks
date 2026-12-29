@@ -32,6 +32,7 @@ export function recordingBridge(recorded: RecordedDaemonCall[]): PlatformBridge 
       if (open)
         deliver({
           sessionId,
+          skillsUseSlash: true,
           serverPrompts: [],
           commands: [
             {

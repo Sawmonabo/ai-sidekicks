@@ -2,6 +2,7 @@
 
 pub mod history;
 mod outcome;
+mod reasoning;
 pub mod resolve;
 mod terminal;
 
@@ -45,7 +46,8 @@ use sidekicks_session::checkpoints::command_windows::CommandWindows;
 use sidekicks_session::checkpoints::store::restores::{AcceptedRestore, RestoreIdentity};
 use sidekicks_session::run::agent::{RunAgentReadError, RunAgentReader};
 use sidekicks_session::run::conversation_anchors::{
-    ConversationAnchorsReadError, ConversationRuns, RecoveryPrefix, read_conversation_anchors,
+    ConversationAnchorsReadError, ConversationRuns, RecoveryPrefix, RecoveryRead,
+    read_conversation_anchors,
 };
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::errors::RunEngineError;
@@ -436,7 +438,10 @@ impl RecoveryDecisions {
                     &session_id,
                     head,
                     &owners,
-                    comparison.as_ref().map(FreeFormText::as_str),
+                    Some(RecoveryRead {
+                        run_id,
+                        comparison: comparison.as_ref().map(FreeFormText::as_str),
+                    }),
                 )?;
                 if !is_lead && !owners.covers_prior_runs(run_id, &anchors) {
                     return Err(RecoveryDecisionError::Stale);
@@ -459,6 +464,7 @@ impl RecoveryDecisions {
                         subagent_id,
                         anchors: anchors.into(),
                         received: Arc::new(std::mem::take(&mut prefix.received)),
+                        observed: Arc::new(std::mem::take(&mut prefix.observed)),
                     },
                     prefix,
                     guard: match &helper {
@@ -548,6 +554,7 @@ impl RecoveryDecisions {
         {
             return Err(RecoveryDecisionError::Stale);
         }
+        let (mut reading, covered) = self.reconcile_reasoning(reading, params, &prefix).await?;
         // The read starts at the original agreement, even after a restart. A changed
         // prefix cannot be reconciled by deleting matching ids elsewhere in the record.
         if !prefix.take_imported(&mut reading.provider_steps) {
@@ -581,7 +588,7 @@ impl RecoveryDecisions {
                 step.effect = StepEffect::ReadOnly;
             }
         }
-        Ok(Outcome::compare(&params.anchors, reading, &prefix))
+        Ok(Outcome::compare(&params.anchors, reading, &prefix, covered))
     }
 
     /// A deferred resume leaves an earlier question and its waiting run exactly where they were.
@@ -730,7 +737,14 @@ impl RecoveryDecisions {
             RunWriteCompanions::default()
         };
         write.statements.push(guard);
-        let mut imported = WrittenItems::new();
+        let mut imported = WrittenItems::default();
+        for item in outcome.covered.drain() {
+            imported
+                .rows
+                .entry(item)
+                .or_default()
+                .insert(SessionEventType::AgentThinkingUpdated);
+        }
         // A held echo of the exact item under review would settle it
         // before the person answers. Keep reads it again from native history.
         // Release these keys only after the question or import is durable.
@@ -738,7 +752,7 @@ impl RecoveryDecisions {
             if step.rows.is_empty() {
                 continue;
             }
-            let written = imported.entry(step.item.clone()).or_default();
+            let written = imported.rows.entry(step.item.clone()).or_default();
             written.extend(step.rows.iter().map(SessionEventDraft::event_type));
             if written.contains(&SessionEventType::AgentToolCallCompleted)
                 || written.contains(&SessionEventType::AgentToolCallFailed)
@@ -794,8 +808,13 @@ impl RecoveryDecisions {
                 )
                 .await?;
         }
-        for (id, rows) in imported {
-            written_items.entry(id).or_default().extend(rows);
+        for (key, &owner) in &params.observed.compactions {
+            if owner == run_id {
+                written_items.prior_compactions.insert((owner, key.clone()));
+            }
+        }
+        for (id, rows) in imported.rows {
+            written_items.rows.entry(id).or_default().extend(rows);
         }
         if halt {
             if let Some(approvals) = self.approvals.upgrade() {

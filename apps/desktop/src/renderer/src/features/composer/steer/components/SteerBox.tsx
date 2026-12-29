@@ -11,6 +11,8 @@
 // editor and the identity of the queued row it was meant to replace.
 
 import { useCallback, useSyncExternalStore } from "react";
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
+import type { Sha256Hex } from "@ai-sidekicks/contracts/release-manifest";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { AgentChildRunSteerRequest } from "@ai-sidekicks/contracts/run/children";
 import { readSendReceipts } from "../../draft-line/send/dispatch.js";
@@ -51,7 +53,14 @@ export interface SteerBoxProps {
   readonly childHandle: string;
   readonly onSteerQueued?: (() => void) | undefined;
   /** A provider's own helper shares its parent's process and has no agent of its own. */
-  readonly agent?: { readonly id: string; readonly bridge: PlatformBridge } | undefined;
+  readonly agent?:
+    | {
+        readonly id: string;
+        readonly bridge: PlatformBridge;
+        readonly providerId: ProviderId;
+        readonly bindingRevision: Sha256Hex;
+      }
+    | undefined;
   readonly provider?: ProviderSection | undefined;
   /** The agent the box steers, as the transcript names it: `Steer <name>`. */
   readonly agentName: string | null;
@@ -176,7 +185,7 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
       const command =
         prior || agent === undefined
           ? undefined
-          : goalCommand(agent.bridge, sessionStore, agent.id, content, provider);
+          : goalCommand(agent.bridge, sessionStore, agent.id, content, provider, agent);
       const key = edit?.rowKey ?? retry?.rowKey ?? clientIdempotencyKey;
       let sending: AgentChildRunSteerRequest | undefined;
       const sentAt = instantOf(clock);

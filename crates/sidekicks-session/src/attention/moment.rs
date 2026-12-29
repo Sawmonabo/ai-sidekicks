@@ -629,6 +629,7 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         | SessionEvent::RelayPinRefused(_)
         | SessionEvent::AgentCommandEnded(_)
         | SessionEvent::UsageTokenCountRecorded(_)
+        | SessionEvent::UsageRunAttributed(_)
         | SessionEvent::UsageCostUpdated(_)
         | SessionEvent::UsageContextWindowUpdated(_)
         | SessionEvent::UsageRateLimitUpdated(_)

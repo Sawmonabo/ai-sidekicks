@@ -302,10 +302,9 @@ mod tests {
         `profile = \"work\"` config is no longer supported; use `--profile work` with \
         `work.config.toml` instead";
 
-    // A settings file Codex refuses starts the session Read-only in Build with Codex's whole
-    // message as its warning, while an overloaded service still fails the read. Killed by the
-    // refusal raised as the failure it was, by Codex's words dropped or cut, and by the branch
-    // taking every error answer.
+    // A refused settings file starts the session Read-only in Build. The warning must
+    // retain the refusal without exposing private configuration echoed in the answer.
+    // An overloaded service still fails the read.
     #[rstest]
     #[case::codex_refuses_the_file(
         json!({"code": -32603, "message": LEGACY_PROFILE_REFUSAL}),
@@ -316,7 +315,7 @@ mod tests {
         false
     )]
     #[tokio::test]
-    async fn a_settings_file_codex_refuses_starts_the_session_read_only_with_codexs_words(
+    async fn a_settings_file_codex_refuses_starts_the_session_read_only_with_a_private_warning(
         #[case] answer: Value,
         #[case] is_refusal: bool,
     ) {
@@ -341,7 +340,7 @@ mod tests {
             assert_eq!(starting.session_mode, SessionMode::Build);
             assert_eq!(
                 starting.provider_warning.as_ref().map(FreeFormText::as_str),
-                Some(LEGACY_PROFILE_REFUSAL)
+                Some("Codex refused the private request.")
             );
         } else {
             let error = starting.expect_err("an overloaded service fails the read");

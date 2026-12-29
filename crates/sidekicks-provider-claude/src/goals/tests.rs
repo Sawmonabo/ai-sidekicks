@@ -79,7 +79,10 @@ fn set_goal(session: &Arc<ScriptedSession>) -> JoinHandle<Result<DriverGoalResul
             .task_services
             .goals
             .send(
-                SessionGoalTarget::lead(session.session_id),
+                super::ClaudeGoalCommand {
+                    target: SessionGoalTarget::lead(session.session_id),
+                    selected: None,
+                },
                 Some(&session.live),
                 &session.parts.run_controls,
                 SessionGoalAction::Set {

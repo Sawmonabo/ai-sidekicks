@@ -570,6 +570,7 @@ fn sessions_named(event: &CommittedEvent) -> Result<Vec<SessionId>, serde_json::
         | SessionEventType::ApprovalDenialOverridden
         | SessionEventType::ApprovalReviewerFlagged
         | SessionEventType::UsageTokenCountRecorded
+        | SessionEventType::UsageRunAttributed
         | SessionEventType::UsageCostUpdated
         | SessionEventType::UsageContextWindowUpdated
         | SessionEventType::UsageRateLimitUpdated

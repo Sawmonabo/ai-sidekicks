@@ -1,3 +1,4 @@
+import type { FirstSendDestination } from "@ai-sidekicks/contracts/run/queue";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { ComposerControls } from "#renderer/hooks/useComposerControls.js";
 import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
@@ -14,7 +15,7 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
 import { readCanMoveToBackground, requestMoveToBackground } from "../../background-requests.js";
 import { splitFirstWord } from "../../slash-command-syntax.js";
-import { readComposerTarget } from "../../target.js";
+import { readComposerTarget, type ComposerTarget } from "../../target.js";
 import type { CommandExecutor, CommandOutcome } from "../../types.js";
 import type { CompactionInput } from "../compaction.js";
 import { runGoalCommand } from "../goal.js";
@@ -54,9 +55,15 @@ export function sessionActions({
     }
     return commandUnavailable(line.commandName, "This voice action isn’t available");
   });
-  actions.set("goal", async (line) =>
-    settled(await runGoalCommand(bridge, sessionStore, lead(), line.text)),
-  );
+  actions.set("goal", async (line) => {
+    const { agentId, providerName, firstSend } = lead();
+    return settled(
+      await runGoalCommand(bridge, sessionStore, agentId, line.text, {
+        providerId: providerName,
+        firstSend,
+      }),
+    );
+  });
   actions.set("btw", async (line) => {
     const question = splitFirstWord(line.text).rest.trim();
     return question === ""
@@ -115,7 +122,7 @@ export function mountedActions(
     sessionStore,
     bridge,
     controls,
-    lead: () => readComposerTarget(sessionStore).agentId,
+    lead: () => readComposerTarget(sessionStore),
   });
   const press = (word: ConsoleWord, act: () => boolean): void => {
     actions.set(word, async (line) =>
@@ -257,7 +264,9 @@ interface SessionActions {
   readonly bridge: PlatformBridge;
   readonly sessionStore: ComposerProps["sessionStore"];
   readonly sessionId: SessionId;
-  readonly lead: () => string | undefined;
+  readonly lead: () => Pick<ComposerTarget, "agentId" | "providerName"> & {
+    readonly firstSend?: FirstSendDestination | undefined;
+  };
 }
 
 function settled(reply: DaemonReply<unknown>): CommandOutcome {

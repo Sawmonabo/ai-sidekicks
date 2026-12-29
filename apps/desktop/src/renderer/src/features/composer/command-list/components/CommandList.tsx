@@ -57,7 +57,12 @@ import { draftLineIn } from "../../draft-line/caret.js";
 import { composerDraftKey } from "../../draft-line/draft-key.js";
 import { readComposerCommands } from "../registry-view.js";
 import { useCommandListTrigger, type LineChoice } from "../hooks/useCommandListTrigger.js";
-import { composeCommandList, filterCommandList, type CommandListEntry } from "../entries.js";
+import {
+  commandSpelling,
+  composeCommandList,
+  filterCommandList,
+  type CommandListEntry,
+} from "../entries.js";
 import { useProviderCommandEnumeration } from "../hooks/useProviderCommandEnumeration.js";
 import type { ComposerCommandLineHandlers } from "../line-handlers.js";
 import { type ProviderCommandEnumeration } from "../provider/enumeration.js";
@@ -221,13 +226,15 @@ function CommandResults(
   const [selected, setSelected] = useState<{ prompt: SessionServerPrompt; line: string }>();
   const isOpen = prefix !== undefined;
   const { rest } = splitFirstWord(text);
-  const list =
-    reading.phase === "served" && reading.list.sessionId === target?.sessionId
-      ? reading.list
-      : undefined;
   const controls = useContext(ComposerControlsContext);
   const speed = controls?.read("fast");
-  const scope = commandScope(props.providerName, props.section, list, speed);
+  const scope = commandScope(
+    props.providerName,
+    props.section,
+    target && { sessionId: target.sessionId, reading },
+    speed,
+  );
+  const { list } = scope;
   const resolved =
     prefix === undefined || spelling === undefined ? undefined : resolveCommand(spelling, scope);
   const argumentWord = rest !== "" && resolved?.kind === "control" ? resolved.word : undefined;
@@ -399,13 +406,14 @@ function CommandResults(
         );
         return;
       case "provider":
-        insert("/" + entry.name + " ");
+        insert("/" + commandSpelling(entry, prefix) + " ");
         return;
       case "prompt":
         if (entry.prompt.invocation.kind === "insert") insert(entry.prompt.invocation.text + " ");
         else setSelected({ prompt: entry.prompt, line: text });
         return;
       case "console": {
+        const word = commandSpelling(entry, prefix);
         if (entry.name === "workflow") {
           draftStore.write(draftKey, "/" + WORKFLOW_COMMAND_ROOT + " ");
           return;
@@ -427,12 +435,12 @@ function CommandResults(
             "worktree",
             "review",
             "voice",
-          ].includes(entry.name)
+          ].includes(entry.commandId)
         ) {
-          draftStore.write(draftKey, "/" + entry.name + " ");
+          draftStore.write(draftKey, "/" + word + " ");
           return;
         }
-        draftStore.write(draftKey, "/" + entry.name);
+        draftStore.write(draftKey, "/" + word);
         dismiss();
         void sendLine();
       }
@@ -557,21 +565,26 @@ function CommandResults(
     target === undefined && drafts.status === "served"
       ? drafts.projects.find((entry) => entry.projectId === projectId)
       : undefined;
-  const entries = composeCommandList({
-    persistent: spelling !== undefined ? control?.description : undefined,
-    place: session?.place ?? project?.place,
-    runnableCommands: readComposerCommands(route, commandLineHandlers).runnableCommands,
-    ...scope,
-    skills: skills.state.status === "served" ? skills.state.skills : [],
-    definitions: agents.state.status === "served" ? agents.state.definitions : [],
-    accounts: accounts.state,
-    payer:
-      target === undefined
-        ? null
-        : (list?.commands[0]?.binding.providerAccountId ??
-          (lead && lead.providerName === props.providerName ? lead.providerAccountId : undefined)),
-    projectId,
-  });
+  const entries = composeCommandList(
+    {
+      persistent: spelling !== undefined ? control?.description : undefined,
+      place: session?.place ?? project?.place,
+      runnableCommands: readComposerCommands(route, commandLineHandlers).runnableCommands,
+      ...scope,
+      skills: skills.state.status === "served" ? skills.state.skills : [],
+      definitions: agents.state.status === "served" ? agents.state.definitions : [],
+      accounts: accounts.state,
+      payer:
+        target === undefined
+          ? null
+          : (list?.commands[0]?.binding.providerAccountId ??
+            (lead && lead.providerName === props.providerName
+              ? lead.providerAccountId
+              : undefined)),
+      projectId,
+    },
+    prefix,
+  );
   const matches = onlySkills
     ? filterCommandList(
         entries.filter((entry) => entry.source === "skill"),
@@ -584,7 +597,7 @@ function CommandResults(
     agents.state.status === "failed" ||
     skills.state.status === "failed";
   return (
-    <CommandListPopover {...navigation} entries={matches}>
+    <CommandListPopover {...navigation} entries={matches} blocked={resolved?.kind === "blocked"}>
       {hasErrors ? (
         <>
           <EnumerationState enumeration={reading} />

@@ -26,7 +26,6 @@ import { cancelQueueItem } from "#renderer/services/daemon/session/turn-input.js
 import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
 import { useSharedFeedState } from "#renderer/store/hooks/useSharedFeedState.js";
-import { StreamedText } from "#renderer/store/session/apply/streamed-rows.js";
 import { listedSessionName } from "#renderer/store/session/directory/display-title.js";
 import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
 import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
@@ -34,7 +33,11 @@ import {
   payloadOf,
   type SessionEventPayload,
 } from "#renderer/store/session/entities/vocabulary.js";
-import { selectStandingEvents, selectTranscript } from "#renderer/store/session/selectors.js";
+import {
+  selectIsStreamingReasoning,
+  selectStandingEvents,
+  selectTranscript,
+} from "#renderer/store/session/selectors.js";
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
 import { ComposerLeadContext } from "../chips/hooks/useComposerLead.js";
 import type { FollowedSessionContext } from "../followed-session-context.js";
@@ -50,6 +53,7 @@ import { providerWarnings } from "../provider-notices.js";
 import { useMainProcessState } from "#renderer/store/window/hooks/useMainProcessState.js";
 import { serviceBootStageOf } from "#renderer/store/window/main-process-state.js";
 import { WorkingLine } from "./WorkingLine.js";
+import { SessionRecap } from "./SessionRecap.js";
 
 const CONTINUATION_WAIT = "Usage limit reached · Waiting to continue";
 
@@ -159,19 +163,7 @@ export function LeadWorkingLine(
   });
   const isThinking = useSessionStore(sessionStore, (state) => {
     if (run?.state !== "running" || !words || compacting || running) return false;
-    const last = selectTranscript(state).findLast(
-      (event) =>
-        event.payload?.["runId"] === run.runId &&
-        (event.kind === "agent.thinking.updated" ||
-          event.kind === "agent.message.sent" ||
-          event.kind === "agent.toolCall.invoked"),
-    );
-    const content = last?.kind === "agent.thinking.updated" ? last.content : undefined;
-    return (
-      content?.status === "available" &&
-      content.body instanceof StreamedText &&
-      !content.body.isComplete
-    );
+    return selectIsStreamingReasoning(state, run.runId);
   });
   const activity = hold
     ? "Giving this request a little extra thought"
@@ -188,23 +180,30 @@ export function LeadWorkingLine(
             : words === undefined
               ? "Thinking"
               : words.slice(0, 1).toUpperCase() + words.slice(1);
-  if (
+  const quiet =
     stage === "answered" &&
     (remote === undefined || remote.state === "connected") &&
     question === undefined &&
     !pending &&
-    warnings.length === 0 &&
     providerSwitch === undefined &&
     activity === undefined &&
     failure === undefined &&
     everything.failures.length === 0 &&
     everything.summary === undefined &&
-    !rows?.length
-  ) {
-    return null;
-  }
+    !rows?.length;
+  // Keep the focus transition while work finishes. A recap yields to every live control.
+  const recap = (
+    <SessionRecap
+      bridge={bridge}
+      sessionStore={sessionStore}
+      frameStore={props.frameStore}
+      idle={quiet && !locked && !run && !isSending && !liveChildren}
+    />
+  );
+  if (quiet && warnings.length === 0) return <>{recap}</>;
   return (
     <>
+      {recap}
       <WorkingLine
         connectionStage={stage}
         remote={remote}

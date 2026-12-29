@@ -266,6 +266,13 @@ impl<Frame: RoutableProviderFrame + Clone> ThreadFrameRouter<Frame> {
         self.held_thread_ids.remove(thread_id);
     }
 
+    /// Only the current root and a previous root still finishing a command
+    /// project onto the session, including while a child awaits registration.
+    pub fn projects_on_session(&self, thread_id: &str) -> bool {
+        self.session_thread_id.as_deref() == Some(thread_id)
+            || self.held_thread_ids.contains(thread_id)
+    }
+
     /// Admits a child announcement whose declared parent is the session's own thread or a
     /// registered child, returning the frames held pending the child in arrival order for the
     /// caller to route again. Any other announcement is refused with a diagnostic.
@@ -417,9 +424,7 @@ impl<Frame: RoutableProviderFrame + Clone> ThreadFrameRouter<Frame> {
             );
         };
 
-        if self.session_thread_id.as_deref() == Some(thread_id)
-            || self.held_thread_ids.contains(thread_id)
-        {
+        if self.projects_on_session(thread_id) {
             return ThreadFrameRoute::Project;
         }
 

@@ -14,7 +14,9 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::{RequestUnanswered, actionable_refusal};
 use sidekicks_provider::driver::ports::{GoalConversation, StartAccount};
-use sidekicks_provider::driver::session_control::{DriverGoalResult, SessionGoalTarget};
+use sidekicks_provider::driver::session_control::{
+    DriverGoalResult, GoalCommands, SessionGoalAction, SessionGoalTarget,
+};
 use sidekicks_provider::run::delivery::GoalObservation;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use tokio::time::Instant;
@@ -30,7 +32,7 @@ use crate::lifecycle::{CodexDriver, CodexDriverParts};
 use crate::run::routes::{CodexGoalReplace, CodexGoalReplaceEnd};
 use crate::run::start::record::CodexTurnAuthority;
 use crate::service::home::CodexConversationHome;
-use crate::session::calls::call_codex_session;
+use crate::session::calls::{CodexSessionReading, call_codex_session};
 use crate::session::errors::{CodexError, CodexUnansweredCause};
 use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 use crate::session::slots::no_live_session_refusal;
@@ -38,6 +40,18 @@ use crate::transport::connection::{
     CODEX_REQUEST_TIMEOUT, CodexAnswerHook, CodexAppServerConnection, CodexRequests,
     read_codex_object, unreadable_reply, unreadable_reply_detail,
 };
+
+impl GoalCommands for CodexDriver {
+    fn native_goal_command(&self, argument: &str) -> Option<SessionGoalAction> {
+        if argument.eq_ignore_ascii_case("clear") {
+            Some(SessionGoalAction::Clear)
+        } else if argument.eq_ignore_ascii_case("edit") {
+            Some(SessionGoalAction::OpenEditor)
+        } else {
+            None
+        }
+    }
+}
 
 /// Codex distinguishes an omitted budget (keep) from a null edit budget (use current policy).
 #[derive(Clone, Serialize)]
@@ -115,6 +129,19 @@ impl HeldGoal {
         .expect("a native goal revision contains only strings and integers");
         Some(GoalObservation::new(&goal, &revision))
     }
+}
+
+/// Verify the original destination against the settled slot before a goal write.
+pub(super) fn matches_selection(
+    leg: &RuntimeBinding,
+    reading: &CodexSessionReading,
+) -> Result<bool, CodexError> {
+    Ok(
+        leg.resume_handle.as_deref() == Some(reading.thread_id.as_str())
+            && leg.spawn_config.provider_account_id == reading.provider_account_id
+            && CodexConversationHome::checked(&leg.runtime_metadata).map_err(CodexError::Driver)?
+                == CodexConversationHome::of_service(reading.service.home()),
+    )
 }
 
 impl CodexDriver {
@@ -281,18 +308,18 @@ impl CodexSessionGoals {
             if !inbound.same_receiver(&current) {
                 return Err(no_live_session_refusal(session_id));
             }
+            if let Some(leg) = selected
+                && !matches_selection(leg, &reading)?
+            {
+                return Ok(not_applied("Session settings changed".to_owned()));
+            }
             let connection = reading.connection?;
             let _payer = reading
                 .service
                 .hold_payer(&reading.provider_account_id, &connection)?;
             let thread_id = reading.thread_id;
             if let Some(leg) = selected
-                && (leg.resume_handle.as_deref() != Some(thread_id.as_str())
-                    || leg.spawn_config.provider_account_id != reading.provider_account_id
-                    || CodexConversationHome::checked(&leg.runtime_metadata)
-                        .map_err(CodexError::Driver)?
-                        != CodexConversationHome::of_service(reading.service.home())
-                    || !self.same_leg(target, leg).await?)
+                && !self.same_leg(target, leg).await?
             {
                 return Ok(not_applied("Session settings changed".to_owned()));
             }
@@ -672,4 +699,44 @@ pub(super) fn restored_error(error: CodexError, paused: Option<&'static str>) ->
     } else {
         refusal.into()
     })
+}
+
+/// An active put-back can dispatch. Preserve a previous objective and budget
+/// paused only if the current thread cannot safely start a new turn.
+pub(super) async fn held_goal_params(
+    inbound: &CodexSessionInboundSender,
+    connection: &Arc<CodexAppServerConnection>,
+    thread_id: &str,
+    goal: &HeldGoal,
+) -> Result<(ThreadGoalSetParams, Option<&'static str>), CodexError> {
+    let pause_reason = if matches!(goal.status, ThreadGoalStatus::Active) {
+        match prepare_goal(inbound, connection, thread_id, None, true).await {
+            Ok(CodexTurnAuthority::Ready) => None,
+            Ok(CodexTurnAuthority::ForkOwed) => {
+                Some("Previous goal paused · Usage may have reset · Session settings pending")
+            }
+            Err(CodexError::Driver(DriverError::Refused(refusal)))
+                if refusal.code == RefusalCode::SessionPermissionLevelNotOffered =>
+            {
+                Some("Previous goal paused · Usage may have reset · Permission level unavailable")
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    Ok((
+        ThreadGoalSetParams {
+            thread_id: thread_id.to_owned(),
+            origin: ThreadGoalMutationOrigin::User,
+            objective: Some(goal.objective.as_str().to_owned()),
+            status: if pause_reason.is_some() {
+                ThreadGoalStatus::Paused
+            } else {
+                goal.status
+            },
+            token_budget: GoalBudget::Restore(goal.token_budget),
+        },
+        pause_reason,
+    ))
 }

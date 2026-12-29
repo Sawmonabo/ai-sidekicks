@@ -114,6 +114,8 @@ const LEAD_AGENT_ID = "5e6f7a8b-9c0d-4e4f-8a5b-7c8d9e0f1a2b" as AgentId;
 /** A child run of the lead, whose own helpers are its own and never the lead's. */
 const CHILD_RUN: ChildRunLink = {
   kind: "run",
+  commandProvider: "claude" as ChildRunHead["providerName"],
+  bindingRevision: "a".repeat(64),
   runVersion: 1,
   childHandle: "docs" as ChildHandle,
   childRunId: CHILD_RUN_ID,

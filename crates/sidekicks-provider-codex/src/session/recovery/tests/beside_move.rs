@@ -106,7 +106,6 @@ async fn a_session_busy_through_two_build_moves_moves_to_the_newest_service_once
         engine,
         ..
     } = session;
-    tokio::spawn(let_conversations_go(scripted.script));
     let services = Arc::clone(&recovery.dependencies.services);
     let home_service = || {
         services
@@ -134,7 +133,16 @@ async fn a_session_busy_through_two_build_moves_moves_to_the_newest_service_once
             .await;
         (second, third, resumed)
     };
-    let (second, third, resumed) = tokio::time::timeout(Duration::from_secs(60), Box::pin(flow))
+    // Keep script failures on the test task. The first service may retire
+    // before the new one posts the final notice.
+    let moves = async {
+        let mut flow = Box::pin(flow);
+        tokio::select! {
+            moved = &mut flow => moved,
+            () = let_conversations_go(scripted.script) => flow.await,
+        }
+    };
+    let (second, third, resumed) = tokio::time::timeout(Duration::from_secs(60), moves)
         .await
         .expect("the busy session moves once its turn ends");
 
@@ -310,8 +318,7 @@ async fn run_a_busy_session(
 
 // Answers, as the first service, a conversation's let-go with nothing loaded there any more.
 async fn let_conversations_go(mut script: ScriptedService) {
-    loop {
-        let sent = script.next_sent().await;
+    while let Some(sent) = script.receive().await {
         match sent["method"].as_str() {
             Some("thread/loaded/list") => script.answer(&sent, &json!({"data": []})),
             _ => script.answer(&sent, &json!({})),

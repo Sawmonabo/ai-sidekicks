@@ -22,15 +22,15 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::mcp::server::McpToolName;
 use sidekicks_contracts::run::queue::MessageContent;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::command_sandbox::{SandboxReadiness, SandboxRefusal};
 use sidekicks_provider::lenient_json::{Lenient, LenientElement, LenientList, read_lenient};
 use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use sidekicks_provider::record_readers::filter_non_empty;
-use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use sidekicks_provider::{lenient_object, skip_other_shapes};
 use uuid::Uuid;
 
+use self::usage::{read_count, read_model_cost, read_token_counts};
 use crate::delivery::commands::{CLAUDE_HELPER_TASK_TYPE, ClaudeListedTask};
 use crate::event_normalizer::{
     ClaudeHelperOutcome, ClaudeSubagentLifecycleSignal, ClaudeSubagentSignal,
@@ -41,16 +41,13 @@ use crate::session::process::ClaudeProcessListener;
 use crate::session::transport::declarations::{
     ClaudeCommandDrop, ClaudeCommandLifecycle, ClaudeCommandState,
     ClaudeCompactionBoundaryObservation, ClaudeCumulativeUsageObservation,
-    ClaudeFastModeDeclaration, ClaudeHandshakeDeclaration, ClaudeHelperCounts,
+    ClaudeFastModeDeclaration, ClaudeFrameSource, ClaudeHandshakeDeclaration, ClaudeHelperCounts,
     ClaudeHelperTaskRuns, ClaudeInboundFrameObservation, ClaudeMcpTool, ClaudeMcpToolCalls,
-    ClaudeMessageRequestFacts, ClaudeMessageUsageObservation, ClaudeModelCost,
 };
 use crate::spawn::launch::initialize_reply::{ClaudeCommandRows, read_command_rows};
 use crate::tools::normalize_claude_mcp_server_init_census;
 
-// The `inference_geo` words that name no region: `global`, and `not_available`, which Claude Code
-// sends on most requests and prices at the base rate.
-const CLAUDE_NO_REGION_WORDS: [&str; 2] = ["global", "not_available"];
+mod usage;
 
 // The hook events whose run Claude Code reports while it starts, which `initialize`'s wait does
 // not count.
@@ -70,6 +67,22 @@ pub(crate) enum ClaudeStartupHookChange {
 pub(crate) struct ClaudeStreamFrameRead {
     #[serde(rename = "type", default, deserialize_with = "read_lenient")]
     frame_type: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    uuid: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    effort: Option<String>,
+    #[serde(
+        rename = "isApiErrorMessage",
+        default,
+        deserialize_with = "read_lenient"
+    )]
+    is_api_error: Option<bool>,
+    #[serde(rename = "isSynthetic", default, deserialize_with = "read_lenient")]
+    is_synthetic: Option<bool>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    error: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     subtype: Option<String>,
     #[serde(rename = "permissionMode", default, deserialize_with = "read_lenient")]
@@ -142,7 +155,7 @@ pub(crate) struct ClaudeStreamFrameRead {
     fast_mode_state: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     fast_mode_disabled_reason: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
+    #[serde(default, alias = "compactMetadata", deserialize_with = "read_lenient")]
     compact_metadata: Option<ClaudeCompactMetadata>,
     #[serde(default, deserialize_with = "read_lenient")]
     hook_id: Option<String>,
@@ -195,6 +208,8 @@ fn read_cost_basis<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<
 // blocks of either.
 #[derive(Deserialize)]
 struct ClaudeFrameMessage {
+    #[serde(default, deserialize_with = "read_lenient")]
+    stop_reason: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -266,8 +281,12 @@ struct ClaudeMemoryPaths {
 #[derive(Deserialize)]
 struct ClaudeCompactMetadata {
     #[serde(default)]
+    trigger: Option<Box<RawValue>>,
+    #[serde(default, alias = "durationMs")]
+    duration_ms: Option<Box<RawValue>>,
+    #[serde(default, alias = "preTokens")]
     pre_tokens: Option<Box<RawValue>>,
-    #[serde(default)]
+    #[serde(default, alias = "postTokens")]
     post_tokens: Option<Box<RawValue>>,
 }
 
@@ -436,6 +455,20 @@ impl ClaudeStreamFrameRead {
         Some(frame)
     }
 
+    /// Only fresh final text can close an already completed task's transcript.
+    pub(crate) fn final_assistant_text(&self) -> bool {
+        self.frame_type() == "assistant"
+            && self.message.as_ref().is_some_and(|message| {
+                message.stop_reason.as_deref() == Some("end_turn")
+                    && message.content.as_ref().is_some_and(|blocks| {
+                        blocks
+                            .0
+                            .iter()
+                            .any(|block| block.block_type.as_deref() == Some("text"))
+                    })
+            })
+    }
+
     fn is_lead(&self) -> bool {
         self.agent_id.is_none() && self.parent_tool_use_id.is_none()
     }
@@ -508,20 +541,6 @@ impl ClaudeStreamFrameRead {
         }
     }
 
-    /// One assistant message's reported figures, shared by live delivery and history.
-    pub(crate) fn message_usage(&self) -> Option<ClaudeMessageUsageObservation> {
-        if self.frame_type() != "assistant" || self.subtype.is_some() {
-            return None;
-        }
-        let message = self.message.as_ref()?;
-        let usage = message.usage.as_ref()?;
-        Some(ClaudeMessageUsageObservation {
-            message_id: filter_non_empty(message.id.clone())?,
-            counts: read_token_counts(usage)?,
-            request: read_request_facts(message.model.as_deref(), usage),
-        })
-    }
-
     /// The observation the session routes the frame by. A helper's own frames carry its id as
     /// `agent_id`, the id its `task_started` registered. A frame naming only the parent call
     /// needs that registration to identify the helper. A `result` reports its turn's own
@@ -537,6 +556,7 @@ impl ClaudeStreamFrameRead {
                 cumulative,
                 declared_per_turn: None,
             });
+        let request_id = self.request_id();
         let message_usage = self.message_usage();
         let subagent_lifecycle = self.read_helper_lifecycle(&frame_kind);
         let helper_task_runs = self.read_helper_task_runs(&frame_kind);
@@ -598,6 +618,10 @@ impl ClaudeStreamFrameRead {
             .then_some(self.compact_metadata)
             .flatten()
             .map(|metadata| ClaudeCompactionBoundaryObservation {
+                trigger: metadata
+                    .trigger
+                    .and_then(|word| serde_json::from_str(word.get()).ok()),
+                duration_ms: read_count(metadata.duration_ms.as_deref()),
                 pre_tokens: read_count(metadata.pre_tokens.as_deref()),
                 post_tokens: read_count(metadata.post_tokens.as_deref()),
             });
@@ -628,6 +652,13 @@ impl ClaudeStreamFrameRead {
             None
         };
         ClaudeInboundFrameObservation {
+            source: ClaudeFrameSource::Native,
+            provider_session_id: self.session_id,
+            uuid: self
+                .uuid
+                .as_deref()
+                .and_then(|text| Uuid::parse_str(text).ok()),
+            request_id,
             command,
             unresolved_parent: self.agent_id.is_none() && self.parent_tool_use_id.is_some(),
             subagent_id: self.agent_id.or(self.parent_tool_use_id),
@@ -797,76 +828,6 @@ fn helper_counts(tokens: Option<u64>, tools: Option<u64>) -> Option<ClaudeHelper
         tokens: SafeInt::new(tokens?)?,
         tools: SafeInt::new(tools?)?,
     })
-}
-
-// The counts a message's or a turn's `usage` carries; `None` where it carries none.
-fn read_token_counts(usage: &ClaudeTokenUsage) -> Option<UsageAxisCounts> {
-    let counts = UsageAxisCounts {
-        input: read_count(usage.input_tokens.as_deref()),
-        cached_input: read_count(usage.cache_read_input_tokens.as_deref()),
-        cache_write_input: read_count(usage.cache_creation_input_tokens.as_deref()),
-        output: read_count(usage.output_tokens.as_deref()),
-        reasoning_output: None,
-        total: None,
-    };
-    (counts != UsageAxisCounts::default()).then_some(counts)
-}
-
-// What prices a message's request: its exact model and speed,
-// its region where it names one other than `global` or `not_available`, and its longer-lifetime
-// cache write and web searches so far. A text that does not fit its type reads as absent.
-fn read_request_facts(model: Option<&str>, usage: &ClaudeTokenUsage) -> ClaudeMessageRequestFacts {
-    ClaudeMessageRequestFacts {
-        model_id: model.and_then(|model| FreeFormText::new(model.to_owned()).ok()),
-        speed: usage.speed.clone().and_then(BoundedText::new),
-        processing_region: usage
-            .inference_geo
-            .clone()
-            .filter(|region| !CLAUDE_NO_REGION_WORDS.contains(&region.as_str()))
-            .and_then(BoundedText::new),
-        cache_write_extended_tokens: usage.cache_creation.as_ref().and_then(|cache_creation| {
-            read_count(cache_creation.ephemeral_1h_input_tokens.as_deref())
-        }),
-        web_search_requests: usage
-            .server_tool_use
-            .as_ref()
-            .and_then(|server_tool_use| read_count(server_tool_use.web_search_requests.as_deref())),
-    }
-}
-
-// Use the exact model key to match streamed usage, even when two keys share one price.
-fn read_model_cost(
-    model: &str,
-    entry: ClaudeModelUsageEntry,
-    canonical: Option<&str>,
-) -> Option<ClaudeModelCost> {
-    let pricing_model_id = entry
-        .canonical_model
-        .as_deref()
-        .into_iter()
-        .chain(canonical)
-        .filter(|id| !id.trim().is_empty())
-        .find_map(|id| FreeFormText::new(id.to_owned()).ok());
-    Some(ClaudeModelCost {
-        model_id: FreeFormText::new(model.to_owned()).ok()?,
-        pricing_model_id,
-        counts: UsageAxisCounts {
-            input: read_count(entry.input_tokens.as_deref()),
-            cached_input: read_count(entry.cache_read_input_tokens.as_deref()),
-            cache_write_input: read_count(entry.cache_creation_input_tokens.as_deref()),
-            output: read_count(entry.output_tokens.as_deref()),
-            reasoning_output: None,
-            total: None,
-        },
-        web_search_requests: read_count(entry.web_search_requests.as_deref()),
-        cost_usd: entry.cost_usd,
-        cost_basis: entry.cost_basis,
-    })
-}
-
-// One member's count; a member that is no whole count reads as absent.
-fn read_count(member: Option<&RawValue>) -> Option<u64> {
-    member.and_then(|member| serde_json::from_str::<u64>(member.get()).ok())
 }
 
 // Only an actual empty list clears a declaration. A malformed row cannot erase

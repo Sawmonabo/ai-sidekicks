@@ -120,7 +120,7 @@ impl SwitchFixture {
             .expect("composed")
             .run_start
             .routes;
-        hand_scripted_frame(&*start.listener, routes, self.session_id, frame);
+        hand_scripted_frame(start, routes, self.session_id, frame);
     }
 }
 
@@ -177,7 +177,7 @@ async fn a_login_refusal_after_the_move_hands_the_previous_account_back() {
             "type": "command_lifecycle",
             "command_uuid": opening["uuid"],
             "state": "started",
-            "session_id": relaunched.frame_session_id(),
+            "session_id": relaunched.provider_session_id,
         }),
     );
 
@@ -191,7 +191,7 @@ async fn a_login_refusal_after_the_move_hands_the_previous_account_back() {
             "retry_delay_ms": 500,
             "error_status": 401,
             "error": "authentication_failed",
-            "session_id": relaunched.frame_session_id(),
+            "session_id": relaunched.provider_session_id,
         }),
     );
     settle().await;

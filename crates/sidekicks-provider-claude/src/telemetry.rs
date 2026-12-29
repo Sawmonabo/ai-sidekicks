@@ -209,6 +209,8 @@ impl ClaudeExports {
             let first_reviewed = is_reviewed && !requests.reviewed_request;
             requests.reviewed_request |= is_reviewed;
             requests.streamed(
+                (delta.thread_id != process.provider_session_id)
+                    .then_some(delta.thread_id.as_str()),
                 delta.request.request_key.as_ref().map(BoundedText::as_str),
                 delta.request.model_id.as_ref(),
                 &delta.axis_deltas,
@@ -447,6 +449,7 @@ impl ClaudeProcessExport {
         let provider_account_id = Some(account);
         let facts = UsageRequestFacts {
             model_id: Some(request.model_id),
+            model_source: None,
             request_key: BoundedText::new(request.request_id),
             speed: request.speed,
             processing_region: region,

@@ -14,6 +14,7 @@ use std::sync::{Arc, OnceLock};
 use garde::Validate as _;
 use serde::ser::Error as _;
 use serde_json::{Map, Value};
+use sidekicks_contracts::event::declared_variants::ProviderBlock;
 use sidekicks_contracts::event::envelope::{EventCategory, EventOccurredAt};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
@@ -347,6 +348,7 @@ impl SessionEventDraft {
         event: &SessionEvent,
     ) -> Result<Self, SessionEventDraftError> {
         if !matches!(event, SessionEvent::UsageTokenCountRecorded(row) if row.session_id == session_id)
+            && !matches!(event, SessionEvent::UsageRunAttributed(row) if row.session_id == session_id)
             && !matches!(event, SessionEvent::UsageCostUpdated(row) if row.session_id == session_id)
         {
             return Err(SessionEventDraftError::InvalidUsage);
@@ -421,6 +423,35 @@ impl SessionEventDraft {
     /// The event's registered type before the append assigns it a sequence.
     pub fn event_type(&self) -> SessionEventType {
         self.event_type
+    }
+
+    /// The block and response attempt carried by a typed prose draft.
+    pub fn provider_block(&self) -> Option<ProviderBlock> {
+        super::insert::provider_block_of(self.event_type, &self.payload)
+            .expect("a typed output event serializes a valid provider block")
+    }
+
+    /// A summary draft's text and the open row it would continue, if any. Recovery
+    /// must compare against that row before appending a completed provider block.
+    /// Fails if the database cannot look up the row.
+    pub fn open_thinking_piece(
+        &self,
+        reader: &rusqlite::Connection,
+    ) -> rusqlite::Result<Option<(i64, &str)>> {
+        let (Some(run), Some(body)) = (self.run, self.content_body.as_deref()) else {
+            return Ok(None);
+        };
+        if self.event_type != SessionEventType::AgentThinkingUpdated {
+            return Ok(None);
+        }
+        let sequence = super::insert::joined_row(
+            reader,
+            &self.session_id.text(),
+            &run.run_id.text(),
+            self.event_type,
+            &super::insert::prose_key(&self.payload),
+        )?;
+        Ok(sequence.map(|sequence| (sequence, body)))
     }
 
     /// Consume a mapped provider row for a read without minting an event or appending it.

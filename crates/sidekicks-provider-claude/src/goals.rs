@@ -18,17 +18,18 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::goal::SessionGoalControl;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::wire::text::{FreeFormText, is_ecmascript_whitespace};
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_provider::driver::error_causes::{
     RequestUnanswered, actionable_refusal, provider_failure_refusal,
 };
 use sidekicks_provider::driver::session_control::{
-    DriverGoalResult, SessionGoalAction, SessionGoalTarget,
+    DriverGoalResult, GoalCommands, SessionGoalAction, SessionGoalTarget,
 };
 use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
+use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
@@ -40,8 +41,9 @@ use self::endings::{
 use crate::DESCRIPTOR;
 use crate::delivery::messages::ClaudeMessageFrame;
 use crate::event_normalizer::ClaudeWireFrameKind;
+use crate::lifecycle::ClaudeDriver;
 use crate::run::controls::{ClaudeRunControls, cancel_written_message};
-use crate::run::start::ClaudeDaemonTurnOpening;
+use crate::run::start::{ClaudeCommandCheck, ClaudeDaemonTurnOpening};
 use crate::session::errors::{ClaudeSessionUnavailableReason::CommandAbsent, is_unavailable_for};
 use crate::session::process::ClaudeStreamFrame;
 use crate::session::state::LiveClaudeSession;
@@ -52,12 +54,51 @@ pub(crate) mod endings;
 pub(crate) mod file;
 pub(crate) mod records;
 
-// Bare, as `system/init` lists `slash_commands`.
-const CLAUDE_GOAL_COMMAND_NAME: &str = "goal";
+/// Bare, as `system/init` lists `slash_commands`.
+pub(crate) const CLAUDE_GOAL_COMMAND_NAME: &str = "goal";
+const STATUS_REFUSAL: &str = "Claude Code doesn’t support pausing or resuming goals";
+
+impl GoalCommands for ClaudeDriver {
+    fn native_goal_command(&self, argument: &str) -> Option<SessionGoalAction> {
+        clears_goal(argument).then_some(SessionGoalAction::Clear)
+    }
+
+    fn goal_status_refusal(&self) -> Option<&'static str> {
+        Some(STATUS_REFUSAL)
+    }
+}
+
+/// Destination retained across a turn wait, a relaunch and a confirming read.
+#[derive(Clone)]
+pub(crate) struct ClaudeGoalCommand {
+    /// Only an independent agent may steer its own existing turn.
+    pub(crate) target: SessionGoalTarget,
+    /// The original conversation and its configuration folder, when already open.
+    pub(crate) selected: Option<(Arc<RuntimeBinding>, std::path::PathBuf)>,
+}
+
+impl ClaudeGoalCommand {
+    /// Recheck the live recipient at admission and again at the physical write.
+    pub(crate) fn addresses(&self, live: &LiveClaudeSession) -> bool {
+        self.target.session_id == live.session_id
+            && self
+                .target
+                .independent_agent
+                .is_none_or(|agent| agent == live.agent_id)
+            && self.selected.as_ref().is_none_or(|(leg, home)| {
+                leg.resume_handle.as_deref() == Some(live.provider_session_id.as_str())
+                    && live.spawn_bound_legs.config_folder().as_ref() == Some(home)
+                    && live
+                        .account
+                        .admission()
+                        .is_some_and(|(account, _)| account == leg.spawn_config.provider_account_id)
+            })
+    }
+}
 
 fn clears_goal(text: &str) -> bool {
     matches!(
-        text.trim(),
+        text.trim_matches(is_ecmascript_whitespace),
         "clear" | "stop" | "off" | "reset" | "none" | "cancel"
     )
 }
@@ -140,16 +181,15 @@ impl ClaudeGoalCommands {
     /// new process. A change with no conclusive answer is checked once with a bare command.
     pub(crate) async fn send(
         &self,
-        target: SessionGoalTarget,
+        command: ClaudeGoalCommand,
         live: Option<&LiveClaudeSession>,
         controls: &ClaudeRunControls,
         action: SessionGoalAction,
     ) -> Result<DriverGoalResult, DriverError> {
-        let session_id = target.session_id;
-        let action = action.resolve_status();
+        let session_id = command.target.session_id;
         let reading = matches!(action, SessionGoalAction::Control(SessionGoalControl::Read));
         let goal_text = match &action {
-            SessionGoalAction::Edit(_) => {
+            SessionGoalAction::OpenEditor | SessionGoalAction::Edit(_) => {
                 return Ok(DriverGoalResult::Degraded {
                     fallback_action: bound_provider_words(
                         "This conversation doesn’t support editing a goal",
@@ -159,9 +199,7 @@ impl ClaudeGoalCommands {
             SessionGoalAction::PauseSelected { .. }
             | SessionGoalAction::Control(SessionGoalControl::Pause | SessionGoalControl::Resume) => {
                 return Ok(DriverGoalResult::Degraded {
-                    fallback_action: bound_provider_words(
-                        "Claude Code doesn’t support pausing or resuming goals",
-                    ),
+                    fallback_action: bound_provider_words(STATUS_REFUSAL),
                 });
             }
             SessionGoalAction::Control(SessionGoalControl::Read) | SessionGoalAction::Clear => None,
@@ -169,7 +207,7 @@ impl ClaudeGoalCommands {
                 if *is_saved {
                     check_saved_goal(text, live, controls)?;
                 }
-                (!clears_goal(text)).then_some(text.trim())
+                Some(text.trim_matches(is_ecmascript_whitespace))
             }
         };
         let _command = self.commands.acquire(session_id).await;
@@ -214,7 +252,7 @@ impl ClaudeGoalCommands {
                     session_id,
                     text(),
                     message_uuid.clone(),
-                    Some((CLAUDE_GOAL_COMMAND_NAME, target.independent_agent)),
+                    Some(command.clone()),
                 )
                 .await
         } else {
@@ -222,7 +260,7 @@ impl ClaudeGoalCommands {
                 .start_daemon_turn(
                     session_id,
                     ClaudeDaemonTurnOpening::Command {
-                        name: CLAUDE_GOAL_COMMAND_NAME,
+                        check: ClaudeCommandCheck::Goal(command.clone()),
                         text: text(),
                         message_id: message_uuid.clone(),
                     },
@@ -248,7 +286,7 @@ impl ClaudeGoalCommands {
                                     session_id,
                                     text(),
                                     message_uuid.clone(),
-                                    Some((CLAUDE_GOAL_COMMAND_NAME, target.independent_agent)),
+                                    Some(command.clone()),
                                 )
                                 .await
                         }
@@ -312,7 +350,7 @@ impl ClaudeGoalCommands {
             return Ok(DriverGoalResult::Applied {});
         }
         self.read_back(
-            target,
+            command,
             controls,
             goal_text,
             goal_before.as_deref(),
@@ -329,13 +367,13 @@ impl ClaudeGoalCommands {
     // unanswered then is taken back, so Claude Code never runs it later.
     async fn read_back(
         &self,
-        target: SessionGoalTarget,
+        command: ClaudeGoalCommand,
         controls: &ClaudeRunControls,
         goal_asked: Option<&str>,
         goal_before: Option<&str>,
         set_mark: GoalSetMark,
     ) -> Result<DriverGoalResult, DriverError> {
-        let session_id = target.session_id;
+        let session_id = command.target.session_id;
         let message_uuid = mint_uuid_v7().to_string();
         let (started, reply) = self.wait_for(session_id, &message_uuid);
         let text = OutboundText {
@@ -343,12 +381,7 @@ impl ClaudeGoalCommands {
             origin: OutboundTextOrigin::HumanText,
         };
         if let Err(error) = controls
-            .write_to_lead(
-                session_id,
-                text,
-                message_uuid.clone(),
-                Some((CLAUDE_GOAL_COMMAND_NAME, target.independent_agent)),
-            )
+            .write_to_lead(session_id, text, message_uuid.clone(), Some(command))
             .await
         {
             self.let_go(session_id, &message_uuid);

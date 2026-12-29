@@ -49,6 +49,27 @@ pub(crate) struct ClaudeUserFrame {
 }
 
 impl ClaudeUserFrame {
+    /// The person's slash command can launch a fork without a parent tool call.
+    pub(crate) fn is_typed_command(&self) -> bool {
+        if self.origin != Some(ClaudeMessageOrigin::Human) {
+            return false;
+        }
+        let text = match &self.message.content {
+            ClaudeUserContent::Text(text) => text,
+            ClaudeUserContent::Blocks(blocks) => {
+                let Some(ClaudeUserContentBlock::Text { text }) = blocks.first() else {
+                    return false;
+                };
+                text
+            }
+        };
+        matches!(
+            crate::run::start::ClaudeCommandCheck::read(text, false),
+            crate::run::start::ClaudeCommandCheck::Typed(_)
+                | crate::run::start::ClaudeCommandCheck::CustomNew
+        )
+    }
+
     /// Check ownership before the first byte, without making a steer withdrawable.
     /// On a guarded turn the same checks also see the number of bytes accepted.
     pub(crate) fn require_current(

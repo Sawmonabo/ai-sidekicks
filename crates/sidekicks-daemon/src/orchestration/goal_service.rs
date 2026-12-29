@@ -9,6 +9,9 @@ use serde_json::json;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FALLBACK_ACTION_MAX_LEN;
+use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::release_manifest::Sha256Hex;
+use sidekicks_contracts::run::queue::FirstSendDestination;
 use sidekicks_contracts::session::controls::events::SessionNotice;
 use sidekicks_contracts::session::controls::methods::SessionAcknowledgment;
 use sidekicks_contracts::session::goal::{
@@ -16,14 +19,14 @@ use sidekicks_contracts::session::goal::{
     SessionGoalEditResult, SessionGoalUpdateRequest, SessionGoalUpdateResponse,
 };
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::wire::text::{FreeFormText, is_ecmascript_whitespace};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::agent::agent_not_found;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
-use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::ports::{GoalConversation, LeadFreeRunner, LeadWake};
 use sidekicks_provider::driver::registry::ProviderRegistry;
@@ -31,17 +34,19 @@ use sidekicks_provider::driver::session_control::{
     DriverGoalResult, SessionGoalAction, SessionGoalParams, SessionGoalTarget,
 };
 use sidekicks_provider::driver::session_messages::WriterRead;
-use sidekicks_provider::runtime_binding::store::{RuntimeBinding, RuntimeBindingStoreError};
+use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_queue::error::{QueueError, driver_failure_answer};
 use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_queue::provider_session::controls::NoticeWriteError;
 use sidekicks_session::agents::projection::{AgentRow, read_agent_row};
 use sidekicks_session::directory::lookups::session_exists;
-use sidekicks_session::run::agent::read_session_lead;
-use sidekicks_session::run::stored_leg::read_agent_leg;
+use sidekicks_session::run::agent::command::command_binding_matches;
+use sidekicks_session::run::agent::{FirstSendAction, first_send_guard, read_session_lead};
+use sidekicks_session::run::stored_leg::read_agent_runtime_binding;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::database::statement::run_statement;
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 
 /// Routes goal changes to their provider, waking a sleeping lead when needed.
@@ -71,9 +76,6 @@ pub(crate) enum SessionGoalError {
     /// The session's or the agent's row could not be read.
     #[error("the session's rows could not be read")]
     Query(#[from] rusqlite::Error),
-    /// The session's leg could not be read.
-    #[error(transparent)]
-    Leg(#[from] RuntimeBindingStoreError),
     /// The sleeping session could not be woken.
     #[error("the session could not be woken for its goal")]
     Wake(#[source] Box<dyn Error + Send + Sync>),
@@ -92,6 +94,9 @@ impl SessionGoals {
         let SessionGoalUpdateRequest {
             session_id,
             agent_id,
+            expected_provider_id,
+            binding_revision,
+            first_send,
             goal,
             edit_revision,
         } = request;
@@ -102,7 +107,18 @@ impl SessionGoals {
                 is_saved: false,
             },
         };
-        let result = self.run(session_id, agent_id, action).await?;
+        let result = self
+            .run(
+                session_id,
+                agent_id,
+                Selection {
+                    expected_provider_id,
+                    binding_revision,
+                    first_send,
+                },
+                action,
+            )
+            .await?;
         let edit = match result {
             DriverGoalResult::Edit(edit) => Some(edit),
             DriverGoalResult::Applied {} => None,
@@ -119,8 +135,13 @@ impl SessionGoals {
         request: SessionGoalClearRequest,
     ) -> Result<SessionAcknowledgment, SessionGoalError> {
         let session_id = request.session_id;
-        self.run(session_id, request.agent_id, SessionGoalAction::Clear)
-            .await?;
+        self.run(
+            session_id,
+            request.agent_id,
+            Selection::default(),
+            SessionGoalAction::Clear,
+        )
+        .await?;
         Ok(SessionAcknowledgment { session_id })
     }
 
@@ -133,10 +154,22 @@ impl SessionGoals {
         let SessionGoalControlRequest {
             session_id,
             agent_id,
+            expected_provider_id,
+            binding_revision,
+            first_send,
             control,
         } = request;
         if let DriverGoalResult::Read { output } = self
-            .run(session_id, agent_id, SessionGoalAction::Control(control))
+            .run(
+                session_id,
+                agent_id,
+                Selection {
+                    expected_provider_id,
+                    binding_revision,
+                    first_send,
+                },
+                SessionGoalAction::Control(control),
+            )
             .await?
         {
             let notice = SessionNotice::GoalRead {
@@ -155,9 +188,12 @@ impl SessionGoals {
         &self,
         session_id: SessionId,
         agent_id: AgentId,
+        selection: Selection,
         action: SessionGoalAction,
     ) -> Result<DriverGoalResult, SessionGoalError> {
-        let (row, is_lead) = self.read_agent_of_session(session_id, agent_id).await?;
+        let Recipient { row, is_lead, leg } = self
+            .read_agent_of_session(session_id, agent_id, selection.clone())
+            .await?;
         if row.pending_switch.is_some() {
             return Err(settings_changed());
         }
@@ -169,17 +205,22 @@ impl SessionGoals {
             session_id,
             independent_agent: (!is_lead).then_some(agent_id),
         };
-        let action = action.resolve_status();
-        let reading = matches!(action, SessionGoalAction::Control(SessionGoalControl::Read));
-        let direct = matches!(
+        let action = resolve_command(action, driver.as_ref());
+        if matches!(
             action,
-            SessionGoalAction::Set {
-                is_saved: false,
-                ..
-            }
-        );
+            SessionGoalAction::Control(SessionGoalControl::Pause | SessionGoalControl::Resume)
+        ) && let Some(reason) = driver.goal_status_refusal()
+        {
+            return Err(not_applied(bound_provider_words(reason)).into());
+        }
+        let reading = matches!(action, SessionGoalAction::Control(SessionGoalControl::Read));
+        let opening = matches!(action, SessionGoalAction::OpenEditor);
         let editing = matches!(action, SessionGoalAction::Edit(_));
-        let mut params = SessionGoalParams { target, action };
+        let mut params = SessionGoalParams {
+            target,
+            action,
+            selected: leg,
+        };
         let pausing = matches!(
             params.action,
             SessionGoalAction::Control(SessionGoalControl::Pause)
@@ -187,16 +228,16 @@ impl SessionGoals {
         let answer = if is_lead || pausing {
             // Waking can itself resume the work the person wants to pause.
             let wake = if pausing {
-                let selected = match self.agent_leg(&row).await? {
+                let selected = match params.selected.clone() {
                     None => GoalConversation::Missing,
-                    Some(leg) if !is_lead => GoalConversation::Independent(Arc::new(leg)),
+                    Some(leg) if !is_lead => GoalConversation::Independent(leg),
                     Some(leg)
                         if driver.session_process_state(&session_id)
                             == SessionProcessState::Down =>
                     {
-                        GoalConversation::Stored(Arc::new(leg))
+                        GoalConversation::Stored(leg)
                     }
-                    Some(leg) => GoalConversation::Live(Arc::new(leg)),
+                    Some(leg) => GoalConversation::Live(leg),
                 };
                 params.action = SessionGoalAction::PauseSelected {
                     agent_id,
@@ -220,7 +261,10 @@ impl SessionGoals {
                             {
                                 *start = account;
                             }
-                            *result = Some(self.run_held(&row, driver.as_ref(), params).await);
+                            *result = Some(
+                                self.dispatch(&row, driver.as_ref(), selection, params)
+                                    .await,
+                            );
                         }
                         .boxed()
                     }),
@@ -229,13 +273,14 @@ impl SessionGoals {
                 .map_err(SessionGoalError::Wake)?;
             answer.expect("the queue completed the goal operation")?
         } else {
-            driver.run_session_goal(params).await?
+            self.dispatch(&row, driver.as_ref(), selection, params)
+                .await?
         };
         match answer {
             DriverGoalResult::Read { .. } if reading => Ok(answer),
-            DriverGoalResult::Edit(SessionGoalEditResult::Draft { .. }) if direct => Ok(answer),
+            DriverGoalResult::Edit(SessionGoalEditResult::Draft { .. }) if opening => Ok(answer),
             DriverGoalResult::Edit(SessionGoalEditResult::Saved { .. }) if editing => Ok(answer),
-            DriverGoalResult::Applied {} if !reading && !editing => Ok(answer),
+            DriverGoalResult::Applied {} if !reading && !editing && !opening => Ok(answer),
             DriverGoalResult::Degraded { fallback_action } => {
                 Err(not_applied(fallback_action).into())
             }
@@ -246,14 +291,19 @@ impl SessionGoals {
     }
 
     // A provider or account change while waiting for the lead must not redirect this press.
-    async fn run_held(
+    async fn dispatch(
         &self,
         row: &AgentRow,
         driver: &dyn ProviderDriver,
-        params: SessionGoalParams,
+        selection: Selection,
+        mut params: SessionGoalParams,
     ) -> Result<DriverGoalResult, SessionGoalError> {
-        let (current, is_lead) = self
-            .read_agent_of_session(row.session_id, row.agent_id)
+        let Recipient {
+            row: current,
+            is_lead,
+            leg,
+        } = self
+            .read_agent_of_session(row.session_id, row.agent_id, selection)
             .await?;
         if is_lead != params.target.independent_agent.is_none()
             || current.binding != row.binding
@@ -261,44 +311,39 @@ impl SessionGoals {
         {
             return Err(settings_changed());
         }
-        let current_leg = self.agent_leg(row).await?;
-        if is_lead && let Some(leg) = &current_leg {
-            driver
-                .require_leg_writer(row.session_id, leg, WriterRead::Current)
-                .await?;
-        }
-        if let SessionGoalAction::PauseSelected { selected, .. } = &params.action {
-            let original = match selected {
-                GoalConversation::Missing => None,
-                GoalConversation::Live(leg)
-                | GoalConversation::Stored(leg)
-                | GoalConversation::Independent(leg) => Some(leg.as_ref()),
-            };
-            if current_leg.as_ref() != original
-                || original.is_some_and(|leg| {
-                    row.binding
+        match (params.selected.as_deref(), leg.as_deref()) {
+            (Some(original), Some(current)) => {
+                // Waking can record a fresh binding for the same thread. A pause
+                // never wakes it and still requires the exact original binding.
+                let payer = &current.spawn_config.provider_account_id;
+                if original.resume_handle != current.resume_handle
+                    || &original.spawn_config.provider_account_id != payer
+                    || row
+                        .binding
                         .provider_account_id
                         .as_ref()
-                        .is_some_and(|pinned| pinned != &leg.spawn_config.provider_account_id)
-                })
-            {
-                return Err(settings_changed());
+                        .is_some_and(|pin| pin != payer)
+                    || driver.conversation_home(original) != driver.conversation_home(current)
+                    || (matches!(params.action, SessionGoalAction::PauseSelected { .. })
+                        && original != current)
+                {
+                    return Err(settings_changed());
+                }
+                if is_lead {
+                    driver
+                        .require_leg_writer(row.session_id, current, WriterRead::Current)
+                        .await?;
+                }
+                params.selected = leg;
             }
-        } else if matches!(params.action, SessionGoalAction::Clear) && current_leg.is_none() {
-            return Ok(DriverGoalResult::Applied {});
+            (None, None) => {
+                if is_lead && matches!(params.action, SessionGoalAction::Clear) {
+                    return Ok(DriverGoalResult::Applied {});
+                }
+            }
+            _ => return Err(settings_changed()),
         }
         Ok(driver.run_session_goal(params).await?)
-    }
-
-    async fn agent_leg(&self, row: &AgentRow) -> Result<Option<RuntimeBinding>, SessionGoalError> {
-        Ok(read_agent_leg(
-            &self.pool,
-            &*self.read_damaged_from_sequence,
-            row.session_id,
-            row.agent_id,
-            row.binding.provider_name.clone(),
-        )
-        .await?)
     }
 
     // The row of `agent_id` in `session_id`, refused `session.notFound` for a session with no row
@@ -307,22 +352,96 @@ impl SessionGoals {
         &self,
         session_id: SessionId,
         agent_id: AgentId,
-    ) -> Result<(AgentRow, bool), SessionGoalError> {
+        selection: Selection,
+    ) -> Result<Recipient, SessionGoalError> {
         let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
         self.pool
             .read(ReadLength::Short, move |reader| {
-                if !session_exists(reader, &session_id)? {
+                let snapshot = reader.unchecked_transaction()?;
+                if !session_exists(&snapshot, &session_id)? {
                     return Err(session_not_found(&session_id).into());
                 }
-                let row = read_agent_row(reader, &agent_id)?
+                let row = read_agent_row(&snapshot, &agent_id)?
                     .filter(|row| row.session_id == session_id)
                     .ok_or_else(|| agent_not_found(&agent_id))?;
                 // Workflow sessions have independent agents and no lead.
-                let lead = read_session_lead(reader, &session_id, bound)?;
-                Ok((row, lead.is_some_and(|lead| lead.agent_id == agent_id)))
+                let lead = read_session_lead(&snapshot, &session_id, bound)?;
+                let is_lead = lead.is_some_and(|lead| lead.agent_id == agent_id);
+                if selection
+                    .expected_provider_id
+                    .is_some_and(|provider| provider != row.binding.provider_name)
+                {
+                    return Err(settings_changed());
+                }
+                if let Some(expected) = selection.first_send {
+                    // Match the first message, including a retained Try it session.
+                    let guard = first_send_guard(&session_id, &expected, FirstSendAction::Enqueue);
+                    if !is_lead || run_statement(&snapshot, &guard)?.row_count != 1 {
+                        return Err(settings_changed());
+                    }
+                }
+                let leg = read_agent_runtime_binding(
+                    &snapshot,
+                    &session_id,
+                    &agent_id,
+                    bound,
+                    &row.binding.provider_name,
+                    true,
+                )?;
+                if let Some(expected) = selection.binding_revision.as_ref()
+                    && (is_lead
+                        || !command_binding_matches(
+                            &snapshot,
+                            &row,
+                            leg.as_ref(),
+                            bound,
+                            expected,
+                        )?)
+                {
+                    return Err(settings_changed());
+                }
+                Ok(Recipient {
+                    row,
+                    is_lead,
+                    leg: leg.map(Arc::new),
+                })
             })
             .await
     }
+}
+
+// A press can wait for earlier sends or for its new session to finish opening.
+#[derive(Clone, Default)]
+struct Selection {
+    expected_provider_id: Option<ProviderId>,
+    binding_revision: Option<Sha256Hex>,
+    first_send: Option<FirstSendDestination>,
+}
+
+struct Recipient {
+    row: AgentRow,
+    is_lead: bool,
+    leg: Option<Arc<RuntimeBinding>>,
+}
+
+// A saved definition and an editor save always carry literal text. Resolve only
+// a manual argument, once, before deciding whether to wake this conversation.
+fn resolve_command(action: SessionGoalAction, driver: &dyn ProviderDriver) -> SessionGoalAction {
+    let SessionGoalAction::Set {
+        text,
+        is_saved: false,
+    } = &action
+    else {
+        return action;
+    };
+    let argument = text.trim_matches(is_ecmascript_whitespace);
+    if argument.eq_ignore_ascii_case("pause") {
+        return SessionGoalAction::Control(SessionGoalControl::Pause);
+    }
+    if argument.eq_ignore_ascii_case("resume") {
+        return SessionGoalAction::Control(SessionGoalControl::Resume);
+    }
+    driver.native_goal_command(argument).unwrap_or(action)
 }
 
 impl From<SessionGoalError> for HandlerError {
@@ -339,9 +458,9 @@ impl From<SessionGoalError> for HandlerError {
             },
             SessionGoalError::Notice(NoticeWriteError::Refused(refusal)) => Self::Refused(*refusal),
             SessionGoalError::Notice(NoticeWriteError::Emit(error)) => Self::Internal(error),
-            fault @ (SessionGoalError::Read(_)
-            | SessionGoalError::Query(_)
-            | SessionGoalError::Leg(_)) => Self::Internal(Box::new(fault)),
+            fault @ (SessionGoalError::Read(_) | SessionGoalError::Query(_)) => {
+                Self::Internal(Box::new(fault))
+            }
         }
     }
 }
@@ -606,6 +725,9 @@ mod tests {
                 session_id,
                 agent_id,
                 goal: goal(),
+                expected_provider_id: None,
+                binding_revision: None,
+                first_send: None,
                 edit_revision: None,
             })
             .await;
@@ -650,6 +772,9 @@ mod tests {
                 session_id: fixture.session_id,
                 agent_id: fixture.lead,
                 goal: goal(),
+                expected_provider_id: None,
+                binding_revision: None,
+                first_send: None,
                 edit_revision: None,
             })
             .await;
@@ -686,7 +811,22 @@ mod tests {
         } else {
             fixture.lead
         };
+        let selected = if has_leg && !independent && damaged_from.is_none() {
+            sidekicks_session::run::stored_leg::read_agent_leg(
+                &DatabaseReadPool::new(fixture.database.path(), 8),
+                &|_| None,
+                fixture.session_id,
+                agent_id,
+                first_provider(),
+            )
+            .await
+            .expect("the test lead has a binding")
+            .map(Arc::new)
+        } else {
+            None
+        };
         let expected = SessionGoalParams {
+            selected,
             target: SessionGoalTarget {
                 session_id: fixture.session_id,
                 independent_agent: independent.then_some(fixture.helper),
@@ -713,6 +853,9 @@ mod tests {
                 session_id: fixture.session_id,
                 agent_id,
                 goal: goal(),
+                expected_provider_id: None,
+                binding_revision: None,
+                first_send: None,
                 edit_revision: None,
             })
             .await

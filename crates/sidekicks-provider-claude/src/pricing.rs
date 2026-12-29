@@ -50,11 +50,14 @@ use sidekicks_provider::usage_delta_accountant::{
 };
 use sidekicks_std::port_registration::PortRegistration;
 
+use self::residual::BookedSpend;
 use crate::DESCRIPTOR;
 use crate::capabilities::without_larger_window_mark;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::transport::declarations::ClaudeModelCost;
 use crate::spawn::launch::one_turn::ClaudeOneTurnSpend;
+
+mod residual;
 
 // The figures a result states per model that a row records: input, cached input, cache write,
 // output and web searches.
@@ -84,6 +87,7 @@ pub(crate) struct ClaudeRequestPricer;
 #[derive(Default)]
 pub(crate) struct ClaudeResultPricing {
     kept: Vec<ClaudeModelRows>,
+    booked: BookedSpend,
     // Each model's spend its rows showed past what its results have stated, as each figure's
     // shortfall, zero or below.
     balances: HashMap<ModelId, [i128; SPEND_FIGURES]>,
@@ -109,6 +113,7 @@ pub(crate) struct ClaudeModelRows {
 /// A recorded row kept for its price: its model, the row, its input, cached input, cache write,
 /// output and web searches, and its region.
 pub(crate) struct ClaudeKeptRow {
+    account: ProviderAccountId,
     model_id: ModelId,
     row: LiveUsageRow,
     spent: [u64; SPEND_FIGURES],
@@ -183,6 +188,7 @@ pub(crate) fn recorded_for_price(
         delta.request.web_search_requests,
     ];
     Some(ClaudeKeptRow {
+        account: recorded.provider_account_id.clone(),
         model_id,
         row: LiveUsageRow::new(&recorded, session_id, delta),
         spent: spent.map(|figure| figure.unwrap_or(0)),

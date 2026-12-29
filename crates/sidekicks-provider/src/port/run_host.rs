@@ -235,6 +235,15 @@ pub trait RunHost: Send + Sync {
         outcome: TurnOutcome,
     ) -> BoxFuture<'_, Result<bool, RunHostError>>;
 
+    /// Fill a missing execution effort on an exact, settled invocation. A newer
+    /// version or a request that already reported effort wins. Fails on a store error.
+    fn record_turn_effort(
+        &self,
+        run_id: RunId,
+        version: i64,
+        effort: ProviderToken,
+    ) -> BoxFuture<'_, Result<(), RunHostError>>;
+
     /// Records the output speed `run_id`'s process settled at. Fails as its write fails.
     fn record_settled_output_speed(
         &self,

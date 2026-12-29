@@ -132,6 +132,7 @@ export async function sendFirstMessage(
   messages.press(row);
   let delivery: Promise<void> | undefined;
   const ready: ReturnType<typeof start> = start((sessionStore, agentId, provider) => {
+    const selectedProvider = props.providerName ?? provider;
     const sessionId = heldIdAsWireId<SessionId>(sessionStore.sessionId);
     const session = sessionComposition(bridge, sessionStore, draftStore, clock);
     sessionStore.sentMessages.press(row);
@@ -152,9 +153,9 @@ export async function sendFirstMessage(
         sessionId,
         content,
         // The create reply names the lead before its standing events reach the store.
-        () => agentId,
+        { agentId, providerName: selectedProvider },
         { frameStore: props.frameStore, sessionStore },
-        providerSection(provider),
+        providerSection(selectedProvider),
       ),
       providerName,
     });

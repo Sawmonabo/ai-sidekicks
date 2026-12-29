@@ -42,14 +42,14 @@ export function registerComposerView(
           sessionStore: props.sessionStore,
           children: createElement(MessageComposer, { ...props, scratch: props }),
         }),
-      command: (bridge, session, agent, line, provider) => {
+      command: (bridge, session, agent, line, provider, selection) => {
         const refusal = blockedSecondaryCommand(
           line,
           provider,
           "This command isn’t available in Try it",
         );
         if (refusal) return () => Promise.resolve({ status: "refused" as const, refusal });
-        return goalCommand(bridge, session, agent, line, provider);
+        return goalCommand(bridge, session, agent, line, provider, selection);
       },
     },
   });

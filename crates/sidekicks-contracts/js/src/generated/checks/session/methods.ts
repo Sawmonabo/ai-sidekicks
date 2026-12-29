@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The session read and subscribe shapes, the frame a session's stream sends, the verbs called on one session, the two searches and the read of a conversion's skipped files.
+// Session reads, stream frames, actions, searches and conversion reports.
 
 import { type CompiledSchemaCheck, deepEqual, ucs2length } from "../../../schema-check.js";
 import type {
@@ -24,10 +24,10 @@ import {
 import { validateEventCursor } from "./id.js";
 
 // prettier-ignore
-const schema350: any = {"description":"Where a session is in its lifecycle.","type":"string","enum":["provisioning","active","archived","closed","purgeRequested"]};
+const schema355: any = {"description":"Where a session is in its lifecycle.","type":"string","enum":["provisioning","active","archived","closed","purgeRequested"]};
 /** Checks that a value is a {@link SessionState}. */
 // prettier-ignore
-export const validateSessionState: CompiledSchemaCheck<SessionState> = /* @__PURE__ */ Object.assign(function (this: any, data: any, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}: any = {}): data is SessionState {let vErrors: any = null;let errors: any = 0;const evaluated0: any = validateSessionState.evaluated;if(evaluated0.dynamicProps){evaluated0.props = undefined;}if(evaluated0.dynamicItems){evaluated0.items = undefined;}if(typeof data !== "string"){validateSessionState.errors = [{instancePath,schemaPath:"#/type",keyword:"type",params:{type: "string"}}];return false;}if(!(((((data === "provisioning") || (data === "active")) || (data === "archived")) || (data === "closed")) || (data === "purgeRequested"))){validateSessionState.errors = [{instancePath,schemaPath:"#/enum",keyword:"enum",params:{allowedValues: schema350.enum}}];return false;}validateSessionState.errors = vErrors;return errors === 0;}, { evaluated: {"dynamicProps":false,"dynamicItems":false} as any });
+export const validateSessionState: CompiledSchemaCheck<SessionState> = /* @__PURE__ */ Object.assign(function (this: any, data: any, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}: any = {}): data is SessionState {let vErrors: any = null;let errors: any = 0;const evaluated0: any = validateSessionState.evaluated;if(evaluated0.dynamicProps){evaluated0.props = undefined;}if(evaluated0.dynamicItems){evaluated0.items = undefined;}if(typeof data !== "string"){validateSessionState.errors = [{instancePath,schemaPath:"#/type",keyword:"type",params:{type: "string"}}];return false;}if(!(((((data === "provisioning") || (data === "active")) || (data === "archived")) || (data === "closed")) || (data === "purgeRequested"))){validateSessionState.errors = [{instancePath,schemaPath:"#/enum",keyword:"enum",params:{allowedValues: schema355.enum}}];return false;}validateSessionState.errors = vErrors;return errors === 0;}, { evaluated: {"dynamicProps":false,"dynamicItems":false} as any });
 // prettier-ignore
 const schema124: any = {"description":"A managed chat or a project in an attached repository, read anew after conversion.","type":"string","enum":["chat","project"]};
 /** Checks that a value is a {@link SessionShape}. */

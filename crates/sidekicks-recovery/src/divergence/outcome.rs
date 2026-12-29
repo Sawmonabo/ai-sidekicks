@@ -11,7 +11,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::event_cursor::{START_OF_LOG_POSITION, encode_event_cursor};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::record_reading::{
-    ConversationAnchor, ProviderStep, ReadRecordParams, RecordReading, StepEffect,
+    ConversationAnchor, ProviderStep, ReadRecordParams, RecordReading, ReorderItemId, StepEffect,
 };
 use sidekicks_session::run::conversation_anchors::RecoveryPrefix;
 use sidekicks_session::run::state_change::RunWriteCompanions;
@@ -33,6 +33,9 @@ pub(super) fn unseen_ranges(
 
 /// Only the prefix that could not change anything can be added without an answer.
 pub(super) struct Outcome {
+    /// Live summary blocks already compared. Suppress their held echoes without
+    /// counting empty steps or making the fragments anchors of execution.
+    pub(super) covered: HashSet<ReorderItemId>,
     pub(super) question: Option<RunRecoveryQuestion>,
     pub(super) surplus: Vec<ProviderStep>,
     pub(super) missing_turns: Option<SafeInt<1>>,
@@ -46,6 +49,7 @@ impl Outcome {
         anchors: &[ConversationAnchor],
         reading: RecordReading,
         imported: &RecoveryPrefix,
+        covered: HashSet<ReorderItemId>,
     ) -> Self {
         let through = reading
             .agreed_anchor
@@ -83,6 +87,7 @@ impl Outcome {
         };
         let unseen = unseen_ranges(&anchors[through..], imported);
         Self {
+            covered,
             question,
             surplus,
             missing_turns,

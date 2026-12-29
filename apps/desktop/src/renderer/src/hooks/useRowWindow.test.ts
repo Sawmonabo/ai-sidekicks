@@ -70,7 +70,9 @@ describe("a list window's scroll writes", () => {
     // The row sat far below the box; the reveal's write is the one that brought the box to it.
     const [revealCaller, revealOffsetPx] = glideTo.mock.calls[0] ?? [];
     expect(revealCaller).toBe("row-reveal");
-    expect(revealOffsetPx).toBeGreaterThanOrEqual(revealedRowIndex * ROW_HEIGHT_PX);
+    // The shortest reveal aligns the row's bottom with the bottom of the viewport.
+    const rowBottomPx = (revealedRowIndex + 1) * ROW_HEIGHT_PX + grownByPx;
+    expect(revealOffsetPx).toBe(rowBottomPx - VIEWPORT_HEIGHT_PX);
     expect(scrollContainer.scrollTop).toBe(revealOffsetPx);
 
     // A drawn row above the target measures before the reveal settles: the library re-aims on its

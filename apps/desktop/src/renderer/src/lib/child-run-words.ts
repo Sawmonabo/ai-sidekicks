@@ -1,5 +1,6 @@
 import type { ChildRunHead, ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import type { ToolCallActionKind } from "@ai-sidekicks/contracts/provider/tool-call";
+import type { RunSettingSource } from "@ai-sidekicks/contracts/run/queued";
 import type { RunFailureCause } from "@ai-sidekicks/contracts/run/failure-cause";
 import {
   RUNNING_CHILD_LABEL,
@@ -7,14 +8,42 @@ import {
 } from "@ai-sidekicks/contracts/transcript/search";
 import { readWireString } from "./wire/strings.js";
 import { parseInstant } from "./instant.js";
+import { effortWord } from "./provider-binding/effort.js";
 import { isRunSettled } from "./run-state.js";
 import {
   UNREADABLE_FIGURE,
   formatClockTime,
   formatCompactCount,
   formatCount,
+  formatPercent,
   formatUsdMicros,
 } from "./wire/figures.js";
+
+const SETTING_SOURCE: Readonly<Record<RunSettingSource, string>> = {
+  savedDefault: "Saved",
+  requested: "Requested",
+  resolvedAtLaunch: "Launched with",
+  configured: "Configured",
+  rerouted: "Rerouted to",
+  execution: "Used",
+};
+
+/** Keep the provenance with its value in both the visible row and copied text. */
+export function childTuningWords(head: ChildRunHead): string {
+  const model = head.settingSources?.model;
+  const effort = head.settingSources?.effort;
+  const level =
+    head.effort === undefined ? (effort ? "No effort" : undefined) : effortWord(head.effort);
+  if (model && model === effort && head.modelId && level) {
+    return [SETTING_SOURCE[model] + " " + head.modelId, level].join(" · ");
+  }
+  const withSource = (source: RunSettingSource | undefined, value: string | undefined) =>
+    source && value ? SETTING_SOURCE[source] + " " + value : value;
+  return [
+    withSource(model, head.modelId) ?? "Model unknown",
+    withSource(effort, level) ?? "Effort unknown",
+  ].join(" · ");
+}
 
 /** The live count on an interruption or the working line. */
 export function runningChildrenWords(count: number): string {
@@ -27,11 +56,25 @@ export function childUsageWords(head: ChildRunHead, locale: string): string {
     const figure = value === null ? UNREADABLE_FIGURE : formatCompactCount(value, locale);
     return `${figure} ${unit}${value === 1 ? "" : "s"}`;
   };
-  return [
+  const facts = [
     count(head.toolCount, "tool"),
     count(head.tokens, "token"),
     head.spendUsdMicros === null ? UNREADABLE_FIGURE : formatUsdMicros(head.spendUsdMicros),
-  ].join(" · ");
+  ];
+  if (head.context) {
+    const { usedTokens, windowTokens, isCompacting, latestCompaction, exceeded } = head.context;
+    if (isCompacting) facts.push("Compacting…");
+    else if (exceeded) facts.push("Window exceeded");
+    else if (usedTokens !== undefined) {
+      const figure =
+        windowTokens === undefined || windowTokens === 0
+          ? formatCompactCount(usedTokens, locale)
+          : formatPercent(usedTokens / windowTokens, locale);
+      facts.push(`${figure} context`);
+    }
+    if (latestCompaction) facts.push(count(latestCompaction.count, "compaction"));
+  }
+  return facts.join(" · ");
 }
 
 /** The head records the last invocation, without saying whether that tool succeeded. */

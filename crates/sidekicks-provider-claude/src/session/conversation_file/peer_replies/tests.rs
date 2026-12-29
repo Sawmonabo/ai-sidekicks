@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use sidekicks_provider::driver::session_messages::{TerminalTurn, conversation_reference};
 use sidekicks_provider::port::session_message_reading_publisher::{
     SessionMessageReading, SessionMessageReadingPublisher,
 };
@@ -176,15 +177,18 @@ async fn a_watched_transcript_answers_the_turn_each_message_started_and_no_other
     for notice_id in ["n-m", "n-b"] {
         assert!(replies.take_idle_notice(notice_id).await);
     }
+    let provider = crate::DESCRIPTOR.provider_id();
+    let reference = conversation_reference(&provider, None, &config_folder, session_id);
+    let turn = TerminalTurn::record(provider, reference, session_id, MESSAGE_M);
     assert_eq!(
         recording.message_readings(),
         vec![
-            delivered(MESSAGE_M, Some(MESSAGE_M)),
+            delivered(MESSAGE_M, Some(&turn)),
             delivered(MESSAGE_B, None),
             SessionMessageReading::NotDelivered {
                 message_id: MESSAGE_C.to_owned(),
             },
-            answered(MESSAGE_M, MESSAGE_M, "ours"),
+            answered(MESSAGE_M, &turn, "ours"),
         ]
     );
 }

@@ -7,8 +7,14 @@
 //! Claude Code's words for a compaction that did not compact; a drop of that command before its
 //! turn started frees its hold and ends its wait at once, as no turn of it follows.
 
+use std::sync::Arc;
+
 use serde_json::{Map, Value};
-use sidekicks_contracts::event::usage::SessionContextCompactedPayload;
+use sidekicks_contracts::context_window::ContextWindowSource;
+use sidekicks_contracts::event::usage::{
+    ContextRequest, SessionContextCompactedPayload, UsageContextWindowUpdatedPayload,
+};
+use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::compaction_wait::CompactionTurnEnd;
 use sidekicks_provider::driver::contract::error::{bound_provider_words, read_provider_words};
@@ -24,7 +30,9 @@ use crate::compaction::summary::{read_compaction_summary, strip_claude_framing};
 use crate::compaction::{CLAUDE_COMPACTION_COMMAND_NAME, names_compaction_command};
 use crate::delivery::messages::ClaudeMessageFrame;
 use crate::event_normalizer::ClaudeWireFrameKind;
+use crate::frame_routing::ClaudeHelperContext;
 use crate::run::routes::ClaudeBoundRun;
+use crate::session::arrivals::mirror::HelperCompaction;
 use crate::session::transport::declarations::{
     ClaudeCommandLifecycle, ClaudeCommandState, ClaudeCompactionBoundaryObservation,
     ClaudeInboundFrameObservation,
@@ -338,13 +346,121 @@ impl ClaudeDeliveryStream {
             observation,
         } = pending;
         lock(&session.compaction).last_landed_boundary = uuid;
+        self.send_compaction(session, run.as_ref(), &frame_kind, observation, summary)
+            .await;
+    }
+
+    /// Claude reports separate input, cache read and cache creation counts.
+    /// Its assistant frame carries no helper window capacity. A partial request
+    /// keeps its reported axes but cannot establish the full input size.
+    pub(super) async fn take_helper_context(
+        &self,
+        session: &ClaudeSessionStream,
+        helper: &str,
+        observation: ClaudeHelperContext,
+    ) {
+        let Some((run_id, route)) = session.bound_helper(helper) else {
+            return;
+        };
+        if !Arc::ptr_eq(&observation.invocation, &route.backgrounded) {
+            return;
+        }
+        let run = ClaudeBoundRun {
+            run_id,
+            binding_id: route.binding_id,
+        };
+        self.send_helper_context(session, &run, route.agent_id, observation)
+            .await;
+    }
+
+    pub(super) async fn send_helper_context(
+        &self,
+        session: &ClaudeSessionStream,
+        run: &ClaudeBoundRun,
+        helper: SubagentId,
+        observation: ClaudeHelperContext,
+    ) {
+        if !session.lock().request_reports.accepts_context(
+            run.run_id,
+            observation.response,
+            observation.is_first,
+        ) {
+            return;
+        }
+        let counts = observation.counts;
+        let request = ContextRequest::from(counts);
+        if request == ContextRequest::default() {
+            return;
+        }
+        let used = counts
+            .input
+            .zip(counts.cached_input)
+            .zip(counts.cache_write_input)
+            .and_then(|((input, read), write)| input.checked_add(read)?.checked_add(write));
+        let row = LateAppendableRow::UsageContextWindowUpdated(UsageContextWindowUpdatedPayload {
+            session_id: session.session_id,
+            run_id: Some(run.run_id),
+            subagent_id: Some(helper),
+            model_id: observation.model_id,
+            window_used_tokens: used.and_then(SafeInt::new),
+            window_max_tokens: None,
+            window_source: ContextWindowSource::ProviderReported,
+            last_request: Some(request),
+            is_compacting: false,
+            exceeded: false,
+            source_epoch: None,
+            source_position: None,
+        });
+        self.send_row(session, run, row, "assistant").await;
+    }
+
+    /// A helper boundary updates only its own run, never a lead command or context read.
+    pub(super) async fn take_helper_compaction(
+        &self,
+        session: &ClaudeSessionStream,
+        row: HelperCompaction,
+    ) {
+        let Some((run_id, route)) = session.bound_helper(&row.helper) else {
+            return;
+        };
+        if !Arc::ptr_eq(&row.invocation, &route.backgrounded) {
+            return;
+        }
+        session.lock().request_reports.clear_context(run_id);
+        let child = ClaudeBoundRun {
+            run_id,
+            binding_id: route.binding_id,
+        };
+        self.send_compaction(
+            session,
+            Some(&child),
+            "system/compact_boundary",
+            row.counts,
+            row.summary.as_deref(),
+        )
+        .await;
+    }
+
+    async fn send_compaction(
+        &self,
+        session: &ClaudeSessionStream,
+        run: Option<&ClaudeBoundRun>,
+        frame_kind: &str,
+        observation: Option<ClaudeCompactionBoundaryObservation>,
+        summary: Option<&str>,
+    ) {
         let summary = summary
             .map(strip_claude_framing)
             .and_then(|summary| bound_provider_words(&summary));
         let payload = SessionContextCompactedPayload {
             session_id: session.session_id,
-            run_id: run.as_ref().map(|run| run.run_id),
+            run_id: run.map(|run| run.run_id),
             provider: DESCRIPTOR.provider_id(),
+            provider_occurrence: None,
+            trigger: observation.and_then(|o| o.trigger),
+            duration_ms: observation
+                .and_then(|o| o.duration_ms)
+                .and_then(SafeInt::new),
             pre_compaction_tokens: observation
                 .and_then(|observation| observation.pre_tokens)
                 .and_then(SafeInt::new),
@@ -357,12 +473,12 @@ impl ClaudeDeliveryStream {
         };
         if let Some(run) = run {
             let row = LateAppendableRow::SessionContextCompacted(payload);
-            self.send_row(session, &run, row, &frame_kind).await;
+            self.send_row(session, run, row, frame_kind).await;
         } else {
             let delivery = InboundDelivery::SessionEvent {
                 row: SessionScopedRow::ContextCompacted(payload),
             };
-            self.send(session, delivery, Some(&frame_kind)).await;
+            self.send(session, delivery, Some(frame_kind)).await;
         }
     }
 }

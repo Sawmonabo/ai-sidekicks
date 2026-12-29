@@ -10,12 +10,27 @@
 use std::borrow::Borrow;
 use std::time::Duration;
 
+use sidekicks_contracts::transcript::operations::REASONING_ENTRY_CONTENT_MAX_LEN;
 use tokio::time::Instant;
 
 /// The longest a streamed delta waits before it goes out as a piece. A reply of about 1,000 tokens
 /// written over 10 s, which a provider may send as about 1,000 deltas, becomes at most 100 stored
 /// pieces.
 pub(crate) const STREAMED_TEXT_PIECE_INTERVAL: Duration = Duration::from_millis(100);
+
+/// `text` cut into consecutive parts of at most one reasoning entry's length in Unicode scalar
+/// values, cut on scalar boundaries; an empty text is one empty part.
+pub fn split_reasoning_text(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while let Some((cut, _)) = rest.char_indices().nth(REASONING_ENTRY_CONTENT_MAX_LEN) {
+        let (part, after) = rest.split_at(cut);
+        parts.push(part);
+        rest = after;
+    }
+    parts.push(rest);
+    parts
+}
 
 /// One piece of a message, to be stored as one row of the message `key`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,12 +185,16 @@ impl<K: Eq + Clone> StreamedText<K> {
             .is_some_and(|index| !self.messages.remove(index).sent.is_empty())
     }
 
-    /// Ends every message of `turn_id`, which ended without finishing them, and returns what still
-    /// waited on each.
-    pub fn end_turn(&mut self, turn_id: &str) -> Vec<StreamedTextPiece<K>> {
+    /// Flushes unfinished messages of `turn_id` on its owning conversation. Different
+    /// conversations can stream turns with the same native id at the same time.
+    pub fn end_turn(
+        &mut self,
+        turn_id: &str,
+        owns: impl Fn(&K) -> bool,
+    ) -> Vec<StreamedTextPiece<K>> {
         let (ended, open) = std::mem::take(&mut self.messages)
             .into_iter()
-            .partition(|message| message.turn_id == turn_id);
+            .partition(|message| message.turn_id == turn_id && owns(&message.key));
         self.messages = open;
         last_pieces(ended)
     }

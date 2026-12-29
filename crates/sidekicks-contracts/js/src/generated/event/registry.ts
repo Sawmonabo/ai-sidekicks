@@ -137,6 +137,7 @@ export type SessionEventType =
   | "plan.handOff.failed"
   | "plan.handOff.completed"
   | "usage.tokenCount.recorded"
+  | "usage.run.attributed"
   | "usage.cost.updated"
   | "usage.contextWindow.updated"
   | "usage.rateLimit.updated"

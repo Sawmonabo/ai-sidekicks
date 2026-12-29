@@ -49,7 +49,7 @@ use crate::pricing::{ClaudeOneTurnCharge, ClaudeOneTurnPricing};
 use crate::run::start::ClaudeRunStart;
 use crate::session::answered_commands::{
     ClaudeAnsweredCommand, ClaudeAttachedAdvisor, ClaudeCommandOutcome, answer_claude_advisor,
-    answer_claude_output_style, read_claude_answered_command, read_claude_attached_advisor,
+    answer_claude_output_style, read_claude_attached_advisor,
 };
 use crate::session::arrivals::deliver_in_session_order;
 use crate::session::errors::ClaudeSessionError;
@@ -280,13 +280,11 @@ impl ClaudeSessionControls {
         let Some(typed) = text.strip_prefix('/') else {
             return Ok(SessionCommandAnswer::NotAnswered {});
         };
-        let (word, arguments) = typed
-            .split_once(sidekicks_contracts::wire::text::is_ecmascript_whitespace)
-            .unwrap_or((typed, ""));
-        let Some(name) = live.commands.answer_word(word).map_err(refused)? else {
-            return Ok(SessionCommandAnswer::NotAnswered {});
-        };
-        let Some(command) = read_claude_answered_command(&name, arguments) else {
+        let Some(command) = live
+            .commands
+            .answered_command(typed, &live.initialize.output_styles)
+            .map_err(refused)?
+        else {
             return Ok(SessionCommandAnswer::NotAnswered {});
         };
         let line = match command {
@@ -306,17 +304,16 @@ impl ClaudeSessionControls {
                     .clone()
                     .or_else(|| live.initialize.output_style.clone());
                 match answer_claude_output_style(
-                    &argument,
+                    argument,
                     &live.initialize.output_styles,
                     current.as_deref(),
                     &choices.output_styles,
                 ) {
-                    None => return Ok(SessionCommandAnswer::NotAnswered {}),
-                    Some(ClaudeCommandOutcome::Apply(style)) => self
+                    ClaudeCommandOutcome::Apply(style) => self
                         .set_output_style(live, &style)
                         .await?
                         .then(|| format!("Output style set to {style}.")),
-                    Some(ClaudeCommandOutcome::Listing(answer)) => return Ok(answer),
+                    ClaudeCommandOutcome::Listing(answer) => return Ok(answer),
                 }
             }
             ClaudeAnsweredCommand::Advisor { argument } => {

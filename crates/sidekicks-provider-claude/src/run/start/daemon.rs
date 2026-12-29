@@ -288,11 +288,11 @@ impl ClaudeRunStart {
                 (text, message_id, attachment_blocks)
             }
             ClaudeDaemonTurnOpening::Command {
-                name,
+                check,
                 text,
                 message_id,
             } => {
-                source = OpeningSource::Daemon(&binding.delivery, Some(name));
+                source = OpeningSource::Daemon(&binding.delivery, Some(check));
                 (text, message_id, Vec::new())
             }
             ClaudeDaemonTurnOpening::Narration {

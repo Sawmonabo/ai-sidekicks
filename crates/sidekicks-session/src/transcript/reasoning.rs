@@ -33,20 +33,6 @@ use crate::run::refusals::RunRefusal;
 use crate::transcript::projector::TranscriptProjectionError;
 use crate::transcript::window::{TranscriptReadError, read_transcript_head};
 
-/// `text` cut into consecutive parts of at most one reasoning entry's length in Unicode scalar
-/// values, cut on scalar boundaries; an empty text is one empty part.
-pub(crate) fn split_reasoning_text(text: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut rest = text;
-    while let Some((cut, _)) = rest.char_indices().nth(REASONING_ENTRY_CONTENT_MAX_LEN) {
-        let (part, after) = rest.split_at(cut);
-        parts.push(part);
-        rest = after;
-    }
-    parts.push(rest);
-    parts
-}
-
 // The run's readable reasoning pieces after a position, in log order, each with the id of the row
 // it belongs to: its row's first event, or the row's first readable piece when that one is not.
 static REASONING_PIECES_SQL: LazyLock<String> = LazyLock::new(|| {

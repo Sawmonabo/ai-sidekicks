@@ -70,6 +70,8 @@ pub(super) const SCRIPTED_BUILD_VERSION: &str = "2.1.0";
 
 /// One session start the driver asked for.
 pub(crate) struct ScriptedStartRecord {
+    /// The provider conversation this specific start runs, including a new fork's own id.
+    pub(crate) provider_session_id: String,
     /// The conversation it asked to start.
     pub(crate) conversation: ClaudeConversationStart,
     /// Where its frames, requests and exit go.
@@ -81,15 +83,14 @@ pub(crate) struct ScriptedStartRecord {
 }
 
 impl ScriptedStartRecord {
-    /// The session its frames name, as Claude Code's name the conversation the process runs: the
-    /// one a resume brought it up on, else the scripted session.
-    pub(crate) fn frame_session_id(&self) -> &str {
-        match &self.conversation {
-            ClaudeConversationStart::Resume { resume_handle, .. } => resume_handle,
-            ClaudeConversationStart::New { .. }
-            | ClaudeConversationStart::Unkept { .. }
-            | ClaudeConversationStart::Fork { .. } => SCRIPTED_PROVIDER_SESSION_ID,
+    /// Resolve only the fixture's placeholder. A missing or conflicting id is wire evidence.
+    pub(crate) fn frame_text(&self, frame: &Value) -> String {
+        if frame.get("session_id").and_then(Value::as_str) != Some(SCRIPTED_PROVIDER_SESSION_ID) {
+            return frame.to_string();
         }
+        let mut frame = frame.clone();
+        frame["session_id"] = Value::String(self.provider_session_id.clone());
+        frame.to_string()
     }
 }
 
@@ -314,6 +315,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
                 tables.next_process_id += 1;
                 channel.hand_exit_to(Arc::clone(&request.listener));
                 tables.started.push(ScriptedStartRecord {
+                    provider_session_id: request.provider_session_id,
                     conversation: request.conversation,
                     listener: request.listener,
                     account: request.account,

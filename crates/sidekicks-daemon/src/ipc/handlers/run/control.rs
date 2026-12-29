@@ -65,7 +65,7 @@ pub(crate) fn register_run_control(
         let recovery = Arc::clone(&recovery);
         async move {
             let device = context.calling_device(AgentRunRecoveryResolve::DESCRIPTOR.method)?;
-            Ok(recovery.resolve(request, device).await?)
+            Ok(Box::pin(recovery.resolve(request, device)).await?)
         }
         .boxed()
     })?;

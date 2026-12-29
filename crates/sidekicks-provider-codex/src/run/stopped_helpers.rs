@@ -283,7 +283,7 @@ impl CodexHookAnswerer for CodexStoppedHelpers {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use rstest::rstest;
@@ -298,12 +298,10 @@ mod tests {
     use crate::hooks::server::{
         CodexHookAnswer, CodexHookCall, CodexHookDispatch, CodexHookEvent, CodexHookOwner,
     };
+    use crate::session::test_fixture::TEST_THREAD as LEAD_THREAD;
 
     /// The helper's own conversation, which is its id.
     const HELPER_THREAD: &str = "helper-thread";
-
-    /// The lead's own conversation.
-    const LEAD_THREAD: &str = "lead-thread";
 
     // A stopped helper's every pre-tool call is denied with its stop's sentence, which names the
     // session's level only for a posture rejection, while the lead's calls and the helper's
@@ -431,10 +429,9 @@ mod tests {
         );
     }
 
-    // One hook call of `event` on `thread_id`, through a dispatch point whose only answerer is
-    // the stopped helpers; the arguments name the lead's conversation as the session, so only
-    // `_meta` tells a helper's call.
-    async fn hook_call(
+    /// Dispatch one hook with only the stopped helpers as an answerer. The arguments
+    /// name the lead's conversation, so only `_meta` identifies a helper's call.
+    pub(crate) async fn hook_call(
         stopped: &Arc<CodexStoppedHelpers>,
         session_id: sidekicks_contracts::session::id::SessionId,
         event: CodexHookEvent,

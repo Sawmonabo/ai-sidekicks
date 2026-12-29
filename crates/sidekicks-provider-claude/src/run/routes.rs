@@ -60,7 +60,7 @@ pub(crate) struct ClaudeChildRunRoute {
     /// Whether the daemon refused the run, which ended at its setup and only absorbs the helper's
     /// frames, so no helper it launches is started beneath it.
     pub(crate) is_refused: bool,
-    /// Whether the effort the helper's own hook reported is recorded on the run, done once.
+    /// The run already has an effort report, so its hook has no fallback reading to supply.
     pub(crate) is_effort_reported: bool,
     /// This invocation's background event, retained for outstanding move requests.
     pub(crate) backgrounded: Arc<OnceLock<()>>,

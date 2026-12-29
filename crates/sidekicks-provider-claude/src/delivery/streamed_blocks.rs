@@ -17,6 +17,7 @@ use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::turn::TurnUsageUpdate;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
@@ -33,6 +34,7 @@ use uuid::Uuid;
 use crate::DESCRIPTOR;
 use crate::delivery::messages::{ClaudeMessageBody, ClaudeMessageFrame, ClaudeMessageRow};
 use crate::delivery::run_readings::ClaudeRow;
+use crate::delivery::turn_readings::ClaudeTurnReadings;
 
 /// The run a streamed block's rows belong to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,8 +86,8 @@ struct ProseRow {
 pub(crate) enum ClaudeStreamEvent {
     /// A response under the id opened.
     MessageStarted {
-        /// The response's API message id.
-        message_id: String,
+        /// An unidentified start still ends the prior retry and clears its stream identity.
+        message_id: Option<String>,
     },
     /// A block of the response opened.
     BlockStarted {
@@ -105,6 +107,13 @@ pub(crate) enum ClaudeStreamEvent {
         /// The piece's text.
         piece: String,
     },
+    /// Cumulative output count on a message delta.
+    OutputTokens {
+        /// Message carrying this reading.
+        message_id: String,
+        /// Tokens received so far.
+        count: u64,
+    },
     /// The response ended.
     MessageStopped {
         /// The response's API message id.
@@ -118,6 +127,8 @@ pub(crate) enum ClaudeStreamEvent {
 struct StreamEventFrame {
     #[serde(default, deserialize_with = "read_lenient")]
     api_message_id: Option<String>,
+    #[serde(default)]
+    parent_tool_use_id: Option<serde::de::IgnoredAny>,
     #[serde(default, deserialize_with = "read_lenient")]
     event: Option<StreamEvent>,
     // Claude Code puts the cut-short blocks beside the event, on the frame itself.
@@ -129,10 +140,26 @@ struct StreamEventFrame {
 struct StreamEvent {
     #[serde(rename = "type", default, deserialize_with = "read_lenient")]
     event_type: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    message: Option<StreamMessage>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    usage: Option<StreamUsage>,
     #[serde(default)]
     index: Option<Value>,
     #[serde(default, deserialize_with = "read_lenient")]
     delta: Option<StreamDelta>,
+}
+
+#[derive(Deserialize)]
+struct StreamMessage {
+    #[serde(default, deserialize_with = "read_lenient")]
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StreamUsage {
+    #[serde(default, deserialize_with = "read_lenient")]
+    output_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -151,7 +178,14 @@ struct AbandonedBlocks {
     from_block_index: Option<Value>,
 }
 
-lenient_object!(StreamEventFrame, StreamEvent, StreamDelta, AbandonedBlocks);
+lenient_object!(
+    StreamEventFrame,
+    StreamEvent,
+    StreamDelta,
+    StreamMessage,
+    StreamUsage,
+    AbandonedBlocks
+);
 
 /// Where an assistant frame's blocks sit in their response.
 pub(crate) enum ClaudeFrameBlocks {
@@ -171,6 +205,9 @@ pub(crate) enum ClaudeFrameBlocks {
 /// process's `stream_event` frames say, and how many blocks each response's frames carried.
 #[derive(Debug, Default)]
 pub(crate) struct ClaudeStreamedResponses {
+    // Frames without an envelope id may follow an identified message_start. Never infer
+    // their owner from an assistant frame or a forwarded helper response.
+    open_message: Option<String>,
     // Which response under each id is streaming, from 1: a `message_start` under an id already
     // seen opens the id's next response, as Claude Code may send two under one id.
     attempt_by_message: HashMap<String, u64>,
@@ -199,26 +236,68 @@ pub(crate) struct ClaudeStreamedBlocks {
 
 // Claude Code forwards whole helper blocks. Sibling frames share a response id but
 // have distinct UUIDs. Keep only recent positions, never the text itself.
+const RECENT_BLOCKS: NonZeroUsize = NonZeroUsize::new(256).expect("256 is nonzero");
+
 struct ForwardedBlocks {
     seen: LruCache<(RunId, Uuid), ()>,
-    positions: LruCache<(RunId, FreeFormText<EVENT_FIELD_MAX_LEN>), u64>,
+    positions: ClaudeBlockPositions,
 }
 
 impl Default for ForwardedBlocks {
     fn default() -> Self {
-        const RECENT: NonZeroUsize = NonZeroUsize::new(256).expect("256 is nonzero");
         Self {
-            seen: LruCache::new(RECENT),
-            positions: LruCache::new(RECENT),
+            seen: LruCache::new(RECENT_BLOCKS),
+            positions: ClaudeBlockPositions::default(),
         }
     }
 }
 
+/// Whole assistant frames from a helper or a conversation file may carry only part of
+/// their message. Keep a bounded count of native blocks per response, including tools.
+pub(crate) struct ClaudeBlockPositions {
+    positions: LruCache<(RunId, FreeFormText<EVENT_FIELD_MAX_LEN>), u64>,
+}
+
+impl Default for ClaudeBlockPositions {
+    fn default() -> Self {
+        Self {
+            positions: LruCache::new(RECENT_BLOCKS),
+        }
+    }
+}
+
+impl ClaudeBlockPositions {
+    /// Place this frame's prose after every preceding sibling block under the same message.
+    pub(crate) fn stamp(
+        &mut self,
+        run: RunId,
+        frame: &ClaudeMessageFrame,
+        rows: Vec<ClaudeMessageRow>,
+    ) -> Vec<ClaudeMessageRow> {
+        let Some(message_id) = frame
+            .provider_message_id()
+            .and_then(|id| FreeFormText::new(id.to_owned()).ok())
+        else {
+            return rows;
+        };
+        let carried = self.positions.get_or_insert_mut((run, message_id), || 0);
+        let offset = *carried;
+        *carried += frame.block_count();
+        rows.into_iter()
+            .map(|row| stamp_block(row, offset, 1))
+            .collect()
+    }
+}
+
 impl ClaudeStreamedResponses {
-    /// Takes a response's opening or end or a block's start; a piece changes nothing.
-    pub(crate) fn observe(&mut self, event: &ClaudeStreamEvent) {
-        match event {
-            ClaudeStreamEvent::MessageStarted { message_id } => {
+    /// Resolve each frame once for both the live session and one-turn readers.
+    pub(crate) fn observe(&mut self, text: &str) -> Option<ClaudeStreamEvent> {
+        let frame: StreamEventFrame = serde_json::from_str(text).ok()?;
+        let event = read_stream_event(frame, &mut self.open_message)?;
+        match &event {
+            ClaudeStreamEvent::MessageStarted {
+                message_id: Some(message_id),
+            } => {
                 *self
                     .attempt_by_message
                     .entry(message_id.clone())
@@ -242,8 +321,11 @@ impl ClaudeStreamedResponses {
             ClaudeStreamEvent::MessageStopped { message_id, .. } => {
                 self.closed_messages.insert(message_id.clone());
             }
-            ClaudeStreamEvent::ProsePiece { .. } => {}
+            ClaudeStreamEvent::MessageStarted { message_id: None }
+            | ClaudeStreamEvent::ProsePiece { .. }
+            | ClaudeStreamEvent::OutputTokens { .. } => {}
         }
+        Some(event)
     }
 
     /// The response under `message_id` streaming now, from 1; one whose `message_start` was
@@ -287,6 +369,7 @@ impl ClaudeStreamedResponses {
 
     /// Forgets every response.
     fn clear(&mut self) {
+        self.open_message = None;
         self.attempt_by_message.clear();
         self.started_block_by_message.clear();
         self.closed_messages.clear();
@@ -307,21 +390,24 @@ impl ClaudeStreamedBlocks {
         }
     }
 
-    /// Takes one `stream_event` frame's text of the run's turn at `now`, on the process running on
-    /// `provider_account_id`'s account; answers the deadline a piece it began waiting goes out by,
-    /// for the session's one timer.
-    pub(crate) fn observe(
+    /// Buffer each prose delta until the session timer fires. The working line receives
+    /// cumulative token counts immediately under the same response identity.
+    pub(super) fn observe(
         &mut self,
         frame: &str,
         run: ClaudeStreamedRun,
         provider_account_id: &ProviderAccountId,
         now: Instant,
-    ) -> Option<Instant> {
-        let event = read_stream_event(frame)?;
-        self.responses.observe(&event);
-        match event {
-            ClaudeStreamEvent::MessageStarted { .. } | ClaudeStreamEvent::BlockStarted { .. } => {
+        readings: &mut ClaudeTurnReadings,
+    ) -> Option<TurnUsageUpdate> {
+        match self.responses.observe(frame)? {
+            ClaudeStreamEvent::MessageStarted { .. } => {
+                readings.clear_request();
                 None
+            }
+            ClaudeStreamEvent::BlockStarted { .. } => None,
+            ClaudeStreamEvent::OutputTokens { message_id, count } => {
+                readings.observe_output_tokens(message_id, count)
             }
             ClaudeStreamEvent::ProsePiece {
                 message_id,
@@ -357,7 +443,8 @@ impl ClaudeStreamedBlocks {
                             content_encoding: None,
                         },
                     });
-                self.text.append(&key, &run.run_id.to_string(), &piece, now)
+                let _deadline = self.text.append(&key, &run.run_id.to_string(), &piece, now);
+                None
             }
             ClaudeStreamEvent::MessageStopped {
                 message_id,
@@ -409,20 +496,7 @@ impl ClaudeStreamedBlocks {
             });
             return rows;
         }
-        let Some(message_id) = frame
-            .provider_message_id()
-            .and_then(|id| FreeFormText::new(id.to_owned()).ok())
-        else {
-            return rows;
-        };
-        let carried = forwarded
-            .positions
-            .get_or_insert_mut((run, message_id), || 0);
-        let offset = *carried;
-        *carried += frame.block_count();
-        rows.into_iter()
-            .map(|row| stamp_block(row, offset, 1))
-            .collect()
+        forwarded.positions.stamp(run, frame, rows)
     }
 
     /// Finishes, with an assistant frame's text or thinking `rows`, the block it was streamed as:
@@ -509,7 +583,7 @@ impl ClaudeStreamedBlocks {
 
     /// Answers what still waits of the blocks `run_id`'s turn left unfinished, as the turn ends.
     pub(crate) fn end_turn(&mut self, run_id: RunId) -> Vec<ClaudeStreamedPiece> {
-        let pieces = self.text.end_turn(&run_id.to_string());
+        let pieces = self.text.end_turn(&run_id.to_string(), |_| true);
         self.responses.clear();
         self.unfinished_blocks_by_message.clear();
         let rows = self.rows_of(pieces);
@@ -650,15 +724,35 @@ fn report(
     });
 }
 
-/// What one `stream_event` frame says; `None` for an event no reader takes, or one naming no
-/// response.
-pub(crate) fn read_stream_event(frame: &str) -> Option<ClaudeStreamEvent> {
-    let frame: StreamEventFrame = serde_json::from_str(frame).ok()?;
-    let message_id = frame.api_message_id.filter(|id| !id.is_empty())?;
+// A stream_event normally carries its own id. Some streams identify the response only
+// in message_start. End that association on stop, an unidentified start or a conflicting
+// response. Never attach a forwarded helper delta to the lead.
+fn read_stream_event(
+    frame: StreamEventFrame,
+    open: &mut Option<String>,
+) -> Option<ClaudeStreamEvent> {
+    if frame.parent_tool_use_id.is_some() {
+        return None;
+    }
     let event = frame.event?;
+    let kind = event.event_type.as_deref()?;
+    let envelope = frame.api_message_id.filter(|id| !id.is_empty());
+    if kind == "message_start" {
+        *open = envelope.or_else(|| event.message?.id.filter(|id| !id.is_empty()));
+        return Some(ClaudeStreamEvent::MessageStarted {
+            message_id: open.clone(),
+        });
+    }
+    let message_id = envelope.or_else(|| open.clone())?;
+    if kind == "message_stop" || open.as_ref().is_some_and(|id| id != &message_id) {
+        *open = None;
+    }
     let block_index = event.index.as_ref().and_then(read_block_index);
-    match event.event_type.as_deref()? {
-        "message_start" => Some(ClaudeStreamEvent::MessageStarted { message_id }),
+    match kind {
+        "message_delta" => Some(ClaudeStreamEvent::OutputTokens {
+            message_id,
+            count: event.usage?.output_tokens?,
+        }),
         "content_block_start" => Some(ClaudeStreamEvent::BlockStarted {
             message_id,
             block_index: block_index?,

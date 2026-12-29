@@ -36,7 +36,6 @@ use crate::delivery::frames::{
 use crate::delivery::memory::{
     CodexTurnErrorReading, read_codex_error_kind, read_codex_error_message,
 };
-use crate::delivery::notices::release_reroute;
 use crate::delivery::reviewer::end_codex_review_turn;
 use crate::delivery::rows::{CodexRow, CodexRowDelivery, CodexRowRun};
 use crate::run::routes::CodexRunBinding;
@@ -169,17 +168,12 @@ impl CodexFrameDelivery {
             return;
         }
         self.withdraw_ended_turn_asks(record, &thread_id, &turn_id);
-        let pieces = record.delivery.streamed_text.end_turn(&turn_id);
-        for piece in pieces {
-            self.admit_prose_piece(record, &piece.key, piece.text).await;
-        }
+        self.finish_prose_turn(record, &thread_id, &turn_id).await;
         let turn_run = self.turn_run_for(record, &turn_id);
         if let Some(turn_run) = &turn_run {
             self.flush_run_rows(record, turn_run.run_id).await;
         }
-        if let Some(reroute) = release_reroute(&mut record.delivery, &thread_id) {
-            self.send_row(record, reroute).await;
-        }
+        self.finish_reroute(record, &thread_id).await;
         record.delivery.spawn_calls_by_thread_id.remove(&thread_id);
         let status = read_turn_status(members).and_then(CodexTurnStatus::read);
         let turn_run = turn_run.map(|turn_run| CodexTurnRun {
@@ -330,6 +324,8 @@ impl CodexFrameDelivery {
             },
             ending: CodexTurnEnding::Live,
         };
+        self.finish_prose_turn(record, helper_thread_id, &turn_id)
+            .await;
         self.flush_run_rows(record, turn_run.run_id).await;
         self.end_held_continuation(record, &turn_id, &turn_run)
             .await;

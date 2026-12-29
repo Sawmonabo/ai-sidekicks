@@ -319,11 +319,20 @@ export class BlockWindowLayout implements TableBodyPlacement {
 
   /** The blocks drawn for the library's `range`: on screen, and `bandScreenHeights` past them. */
   public drawnIndexesOf(range: Range, bandScreenHeights: DrawnBandScreenHeights): number[] {
-    return this.#scroller.drawnIndexesOf(
-      range,
-      bandScreenHeights,
-      (index) => this.#virtualizer?.measurementsCache[index]?.size ?? this.estimateSize(index),
-    );
+    const sizeAtPx = (index: number): number =>
+      this.#virtualizer?.measurementsCache[index]?.size ?? this.estimateSize(index);
+    const indexes = this.#scroller.drawnIndexesOf(range, bandScreenHeights, sizeAtPx);
+    const lastIndex = range.count - 1;
+    // A tall table can leave just one short block outside the band. Draw it now so measuring
+    // the table doesn't swap a trailing spacer for the final block and resize the row again.
+    if (
+      indexes[0] === 0 &&
+      indexes.length === lastIndex &&
+      sizeAtPx(lastIndex) <= (this.#viewport.scrollController.geometry?.viewportHeight ?? 0)
+    ) {
+      indexes.push(lastIndex);
+    }
+    return indexes;
   }
 
   /** Takes the virtualizer this layout's members were given to, which a new width re-measures. */

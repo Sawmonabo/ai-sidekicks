@@ -1,3 +1,4 @@
+import { USAGE_RECEIPT_EVENT_TYPES } from "@ai-sidekicks/contracts/transcript/operations";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
 import type { SessionCostReceipt } from "@ai-sidekicks/contracts/session/cost";
@@ -68,12 +69,7 @@ export function CostSection({
         subscribe: (refresh) => {
           const release = subscribeToSessionEventKinds(
             session,
-            [
-              "usage.tokenCount.recorded",
-              "usage.cost.updated",
-              "session.notice.posted",
-              "session.spendLimit.reached",
-            ],
+            [...USAGE_RECEIPT_EVENT_TYPES, "session.notice.posted", "session.spendLimit.reached"],
             refresh,
           );
           let seen = feed.state?.costChange;

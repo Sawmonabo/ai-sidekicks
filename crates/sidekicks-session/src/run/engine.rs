@@ -6,14 +6,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::run::events::{
-    AgentRunContextWindowExceededPayload, AgentRunEffortReportedPayload,
-    AgentRunProviderInitializedPayload, AgentRunWorkerShuttingDownPayload, TurnEndOrigin,
-};
+use sidekicks_contracts::run::events::TurnEndOrigin;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::RunLimit;
 use sidekicks_contracts::run::state::RunState;
@@ -25,7 +21,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::run_host::RunHost as _;
-use sidekicks_provider::run::delivery::{RunMarker, RunSetupRefusal};
+use sidekicks_provider::run::delivery::RunSetupRefusal;
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
@@ -75,6 +71,7 @@ mod interrupt_hands;
 mod limits;
 mod live;
 mod lower_credit;
+mod markers;
 mod model_reroute;
 mod parent_correction;
 mod provider_started;
@@ -585,30 +582,6 @@ impl RunEngine {
         }
     }
 
-    /// Records `marker` on its run at the run's current version and returns the id of the event
-    /// written, or `None` with nothing written when the run has ended. Fails with
-    /// [`RunRefusal::NotFound`] for a run the daemon has no row for.
-    pub(crate) async fn append_run_marker(
-        &self,
-        marker: RunMarker,
-    ) -> Result<Option<FreeFormText<EVENT_FIELD_MAX_LEN>>, RunEngineError> {
-        let run_id = marker.run_id();
-        let recorded = self
-            .append_while_live(run_id, |run| {
-                Ok(LiveAppend {
-                    draft: SessionEventDraft::of_session(
-                        run.session_id,
-                        &run_marker_event(marker.clone(), run),
-                    )?,
-                    preceding_events: Vec::new(),
-                    statements: Vec::new(),
-                    occurred_at: None,
-                })
-            })
-            .await?;
-        Ok(recorded.map(|(_run, receipt)| receipt.id))
-    }
-
     /// Compare only the first declared speed with the requested level.
     /// Fails if a mismatch notice cannot be appended.
     pub(crate) async fn record_settled_output_speed(
@@ -663,19 +636,31 @@ impl RunEngine {
         run_id: RunId,
         mut build: impl FnMut(&RunRead) -> Result<LiveAppend, RunEngineError>,
     ) -> Result<Option<(RunRead, EventLogAppendReceipt)>, RunEngineError> {
+        self.append_at_version(run_id, |run| {
+            (!run.state.is_terminal()).then(|| build(run)).transpose()
+        })
+        .await
+    }
+
+    // The caller decides which states admit its event on every guarded attempt.
+    async fn append_at_version(
+        &self,
+        run_id: RunId,
+        mut build: impl FnMut(&RunRead) -> Result<Option<LiveAppend>, RunEngineError>,
+    ) -> Result<Option<(RunRead, EventLogAppendReceipt)>, RunEngineError> {
         self.wait_while_continuing(&run_id).await;
         let mut attempt = 1;
         loop {
             let run = self.require_run(run_id).await?;
-            if run.state.is_terminal() {
-                return Ok(None);
-            }
-            let LiveAppend {
+            let Some(LiveAppend {
                 draft,
                 preceding_events,
                 statements,
                 occurred_at,
-            } = build(&run)?;
+            }) = build(&run)?
+            else {
+                return Ok(None);
+            };
             let mut transactional_prelude = vec![run_at_version_statement(&run_id, run.version)];
             transactional_prelude.extend(statements);
             let linkage = SessionEventLinkage {
@@ -848,51 +833,6 @@ fn settled(
             SettleFailures::One(failure) => failure,
             many @ SettleFailures::Many { .. } => RunEngineError::Several(Box::new(many)),
         })
-}
-
-// The event a provider's marker on a live run is recorded as, at the session and version `run`
-// read.
-fn run_marker_event(marker: RunMarker, run: &RunRead) -> SessionEvent {
-    let session_id = run.session_id;
-    let run_version = safe_run_version(run.version);
-    match marker {
-        RunMarker::ProviderInitialized {
-            run_id,
-            provider,
-            model,
-        } => SessionEvent::AgentRunProviderInitialized(AgentRunProviderInitializedPayload {
-            session_id,
-            run_id,
-            run_version,
-            provider,
-            model,
-        }),
-        RunMarker::EffortReported { run_id, effort } => {
-            SessionEvent::AgentRunEffortReported(AgentRunEffortReportedPayload {
-                session_id,
-                run_id,
-                run_version,
-                effort,
-            })
-        }
-        RunMarker::WorkerShuttingDown { run_id, reason } => {
-            SessionEvent::AgentRunWorkerShuttingDown(AgentRunWorkerShuttingDownPayload {
-                session_id,
-                run_id,
-                run_version,
-                reason,
-            })
-        }
-        RunMarker::ContextWindowExceeded {
-            run_id,
-            cut_target_id,
-        } => SessionEvent::AgentRunContextWindowExceeded(AgentRunContextWindowExceededPayload {
-            session_id,
-            run_id,
-            run_version,
-            cut_target_id,
-        }),
-    }
 }
 
 #[cfg(test)]

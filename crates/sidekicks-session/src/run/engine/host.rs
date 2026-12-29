@@ -7,11 +7,13 @@
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::RunLimit;
 use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::queued::{RunSettingSource, RunSettingSources};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -21,6 +23,7 @@ use sidekicks_provider::port::run_host::{
     AgentRounds, DaemonTurnHeld, LowerCreditModelOffer, RunHost, RunHostError, UsageLead,
     UsageReading, UsageWrite,
 };
+use sidekicks_provider::run::delivery::RunMarker;
 use sidekicks_provider::run::start_request::DaemonTurnStartRequest;
 use sidekicks_provider::run::state_entry::ProviderProcessExit;
 use sidekicks_provider::run::turn_end::{ProviderTurnEnd, StartedTurn, TurnOutcome};
@@ -92,6 +95,28 @@ impl RunHost for RunEngine {
     ) -> BoxFuture<'_, Result<bool, RunHostError>> {
         async move {
             Ok(RunEngine::record_daemon_turn_end(self, run_id, turn_number, outcome).await?)
+        }
+        .boxed()
+    }
+
+    fn record_turn_effort(
+        &self,
+        run_id: RunId,
+        version: i64,
+        effort: ProviderToken,
+    ) -> BoxFuture<'_, Result<(), RunHostError>> {
+        async move {
+            let marker = RunMarker::EffortReported {
+                run_id,
+                model_id: None,
+                effort: Some(effort),
+                setting_sources: RunSettingSources {
+                    model: None,
+                    effort: Some(RunSettingSource::Execution),
+                },
+            };
+            self.append_run_marker(marker, Some(version)).await?;
+            Ok(())
         }
         .boxed()
     }

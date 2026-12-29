@@ -199,6 +199,7 @@ export function TranscriptRow(props: TranscriptRowProps): React.JSX.Element {
                   label={rowKind.label}
                   footnotes={footnotes}
                   holdRowInPlace={holdRow}
+                  opening={outputOpening}
                   isReasoning
                 />
               )}

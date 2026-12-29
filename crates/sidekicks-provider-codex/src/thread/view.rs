@@ -218,7 +218,7 @@ pub(crate) struct CodexThreadReading {
     pub(crate) agent_role: Option<String>,
     /// The model the thread runs on, `None` where it names none or a blank one.
     pub(crate) model: Option<String>,
-    /// A loaded model's current effort. Native null represents the model default.
+    /// A loaded model's current effort. Native null provides no specific level.
     pub(crate) reasoning_effort: Option<RequestedEffort>,
     /// Whether Codex takes direct input to the thread, an approval of a reviewer's block among it:
     /// a loaded helper needs an explicit grant, a cold V1 helper can be resumed first.

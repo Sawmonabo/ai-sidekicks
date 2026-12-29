@@ -1,14 +1,12 @@
 //! Claude Code's stored message frames, limited to the chain that reaches the current tip.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::Path;
 
 use jiff::Timestamp;
 use serde::Deserialize;
-use sidekicks_contracts::event::declared_variants::{AdvisorOutcome, AgentOutputPayload};
-use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::event::declared_variants::AdvisorOutcome;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
@@ -19,19 +17,21 @@ use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::import::RecordedPrompt;
 use sidekicks_provider::driver::record_reading::{
-    ProviderStep, ReadRecordParams, RecordComparison, RecordReading, ReorderItemId, SharedCall,
-    StepBoundary, StepEffect, recorded_row,
+    ProviderStep, ReadRecordParams, RecordComparison, RecordReading, RecordedActivity,
+    RecordedBlockIdentity, ReorderItemId, SharedCall, StepBoundary, StepEffect, recorded_row,
+    recorded_thinking,
 };
 use sidekicks_provider::driver::reorder_buffer::ReorderPairingRole;
 use sidekicks_provider::run::delivery::LateAppendableRow;
 use sidekicks_store::events::session::appender::SessionEventDraft;
 
-use super::ConversationEntry;
 use super::chain::active_chain;
+use super::{ConversationEntry, MessageContent};
 use crate::delivery::messages::{
     ClaudeMessageFrame, ClaudeOpenToolCall, read_claude_assistant_rows, read_claude_user_rows,
 };
 use crate::delivery::run_readings::{ClaudeRow, ClaudeRowDelivery};
+use crate::delivery::streamed_blocks::ClaudeBlockPositions;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::frame_observation::mcp_tool_calls;
 
@@ -40,6 +40,7 @@ pub(super) struct ClaudeRecordRows {
     session_id: SessionId,
     run: ClaudeBoundRun,
     open: HashMap<String, ClaudeOpenToolCall>,
+    blocks: ClaudeBlockPositions,
 }
 
 /// A server-side result can arrive in an assistant message, even beside its own opening.
@@ -61,6 +62,7 @@ impl ClaudeRecordRows {
             session_id,
             run,
             open: HashMap::new(),
+            blocks: ClaudeBlockPositions::default(),
         }
     }
 
@@ -82,7 +84,7 @@ impl ClaudeRecordRows {
                 frame.tool_uses().map(|(id, name, _)| (id, name)),
                 entry.tool_use_meta.as_ref(),
             );
-            read_claude_assistant_rows(
+            let rows = read_claude_assistant_rows(
                 frame,
                 self.session_id,
                 &self.run,
@@ -90,83 +92,104 @@ impl ClaudeRecordRows {
                 None,
                 &names,
                 at,
-            )
+            );
+            self.blocks.stamp(self.run.run_id, frame, rows)
         } else {
             read_claude_user_rows(frame, self.session_id, &mut self.open, None, at, false).rows
         };
-        rows.into_iter()
-            .map(|row| {
-                let mut delivery = ClaudeRowDelivery::of_message(&self.run.binding_id, row, None);
-                let mut invocation = None;
-                let mut shared = false;
-                let call = delivery.tool_call_id.map(|id| id.provider_id);
-                if let Some(positions) = positions.as_deref_mut()
-                    && let Some(id) = call.as_deref()
-                {
-                    match &mut delivery.event.row {
-                        ClaudeRow::Late(LateAppendableRow::AgentToolCallInvoked(open)) => {
-                            let server = open.mcp_server_label.as_ref().map(FreeFormText::as_str);
-                            if let Some(owner) = positions.comparison.tool(id, server) {
-                                positions.calls.insert(id.to_owned(), owner);
-                                invocation = Some(owner);
-                                shared = true;
-                            }
+        let mut recorded = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut delivery = ClaudeRowDelivery::of_message(&self.run.binding_id, row, None);
+            let mut invocation = None;
+            let mut shared = false;
+            let mut call = delivery.tool_call_id.map(|id| id.provider_id);
+            if let Some(positions) = positions.as_deref_mut()
+                && let Some(id) = call.as_deref()
+            {
+                match &mut delivery.event.row {
+                    ClaudeRow::Late(LateAppendableRow::AgentToolCallInvoked(open)) => {
+                        let server = open.mcp_server_label.as_ref().map(FreeFormText::as_str);
+                        if let Some(owner) = positions.comparison.tool(id, server) {
+                            positions.calls.insert(id.to_owned(), owner);
+                            invocation = Some(owner);
+                            shared = true;
                         }
-                        ClaudeRow::Late(LateAppendableRow::AgentToolCallCompleted(result)) => {
-                            if let Some(owner) = positions.calls.remove(id) {
-                                result.run_id = owner.run_id;
-                                invocation = Some(owner);
-                                shared = owner.settled;
-                            }
-                        }
-                        ClaudeRow::Late(LateAppendableRow::AgentToolCallFailed(result)) => {
-                            if let Some(owner) = positions.calls.remove(id) {
-                                result.run_id = owner.run_id;
-                                invocation = Some(owner);
-                                shared = owner.settled;
-                            }
-                        }
-                        ClaudeRow::Late(_) | ClaudeRow::AfterRun(_) | ClaudeRow::Thinking(_) => {}
                     }
+                    ClaudeRow::Late(LateAppendableRow::AgentToolCallCompleted(result)) => {
+                        if let Some(owner) = positions.calls.remove(id) {
+                            result.run_id = owner.run_id;
+                            invocation = Some(owner);
+                            shared = owner.settled;
+                        }
+                    }
+                    ClaudeRow::Late(LateAppendableRow::AgentToolCallFailed(result)) => {
+                        if let Some(owner) = positions.calls.remove(id) {
+                            result.run_id = owner.run_id;
+                            invocation = Some(owner);
+                            shared = owner.settled;
+                        }
+                    }
+                    ClaudeRow::Late(_) | ClaudeRow::AfterRun(_) | ClaudeRow::Thinking(_) => {}
                 }
-                let advisor_outcome =
-                    if let ClaudeRow::Late(LateAppendableRow::AgentToolCallCompleted(activity)) =
-                        &delivery.event.row
-                    {
-                        activity.advisor.as_ref().and_then(|call| call.outcome)
-                    } else {
-                        None
-                    };
-                let body = delivery.event.body;
-                let draft = match delivery.event.row {
-                    ClaudeRow::Late(row) | ClaudeRow::AfterRun(row) => {
-                        recorded_row(row, body).map_err(internal)?
-                    }
-                    ClaudeRow::Thinking(payload) => SessionEventDraft::of_session(
-                        self.session_id,
-                        &SessionEvent::AgentThinkingUpdated(AgentOutputPayload::Run(payload)),
-                    )
-                    .map_err(internal)?
-                    .with_content_body(body.unwrap_or_default()),
+            }
+            if let ClaudeRow::Thinking(payload) = &mut delivery.event.row
+                && let Some(block) = payload.provider_block
+                && let Some(live) = positions.as_ref().and_then(|positions| positions.live)
+                && let Some(position) = live.live_thinking.get(&(
+                    payload.provider_message_id.as_str().to_owned(),
+                    block.index.get(),
+                ))
+            {
+                // A file has no response counter. Restore a known block before splitting
+                // the summary, or leave distinct stored attempts untouched.
+                let Some(position) = position else {
+                    continue;
                 };
-                if call.is_none()
-                    && let Some(positions) = positions.as_deref_mut()
+                payload.provider_block = Some(*position);
+            }
+            let advisor_outcome =
+                if let ClaudeRow::Late(LateAppendableRow::AgentToolCallCompleted(activity)) =
+                    &delivery.event.row
                 {
-                    shared = positions.message(
+                    activity.advisor.as_ref().and_then(|call| call.outcome)
+                } else {
+                    None
+                };
+            let body = delivery.event.body;
+            let mut prose = positions.as_deref_mut().filter(|_| call.is_none());
+            let mut record = |draft: SessionEventDraft| {
+                if let Some(positions) = prose.take() {
+                    // The file has the assistant blocks but no message_start count. Its
+                    // first saved block may have arrived on a later live attempt.
+                    shared = positions.comparison.step(
                         frame.provider_message_id().unwrap_or_default(),
-                        draft.event_type(),
+                        Some(&draft),
+                        RecordedBlockIdentity::Index,
                     );
                 }
-                Ok(RecordedRow {
-                    call,
+                recorded.push(RecordedRow {
+                    call: call.take(),
                     shared,
                     invocation,
                     role: delivery.pairing_role,
                     advisor_outcome,
                     draft,
-                })
-            })
-            .collect()
+                });
+            };
+            match delivery.event.row {
+                ClaudeRow::Late(row) | ClaudeRow::AfterRun(row) => {
+                    record(recorded_row(row, body).map_err(internal)?);
+                }
+                ClaudeRow::Thinking(payload) => {
+                    for draft in recorded_thinking(payload, body.as_deref().unwrap_or_default())
+                        .map_err(internal)?
+                    {
+                        record(draft);
+                    }
+                }
+            }
+        }
+        Ok(recorded)
     }
 }
 
@@ -175,7 +198,7 @@ pub(super) struct Positions<'a> {
     /// The shared prefix of this branch.
     pub(super) comparison: RecordComparison<'a>,
     calls: HashMap<String, SharedCall>,
-    messages: HashSet<(SessionEventType, String)>,
+    live: Option<&'a RecordedActivity>,
 }
 
 impl<'a> Positions<'a> {
@@ -184,30 +207,12 @@ impl<'a> Positions<'a> {
         Self {
             comparison,
             calls: HashMap::new(),
-            messages: HashSet::new(),
+            live: None,
         }
-    }
-
-    fn message(&mut self, id: &str, kind: SessionEventType) -> bool {
-        let key = (kind, id.to_owned());
-        if !self.comparison.diverged() && self.messages.contains(&key) {
-            return true;
-        }
-        if !self.comparison.step(id, Some(kind)) {
-            return false;
-        }
-        self.messages.insert(key);
-        true
-    }
-
-    /// A system or peer input separates otherwise repeated message ids.
-    pub(super) fn new_message(&mut self) {
-        self.messages.clear();
     }
 
     /// Claude stores merged sends under the last id and names the parent of a copy.
     pub(super) fn opening(&mut self, entry: &ConversationEntry) -> Option<RunId> {
-        self.new_message();
         self.comparison.expected_opening()?;
         let mut owner = None;
         if let Some(earlier) = &entry.merged_send_uuids {
@@ -242,6 +247,35 @@ pub(super) fn is_command(entry: &ConversationEntry) -> bool {
         .attachment
         .as_ref()
         .is_some_and(|attachment| attachment.attachment_type.as_deref() == Some("queued_command"))
+}
+
+/// A main transcript prompt holds earlier merged sends followed by the final send.
+/// Return only physical IDs, without interpreting tags in the person's words.
+pub(crate) fn recorded_prompt_inputs(text: &str) -> Option<Vec<String>> {
+    let entry = serde_json::from_str::<ConversationEntry>(text).ok()?;
+    let message = entry.message.as_ref()?;
+    if !entry.is_person_prompt()
+        || entry.is_synthetic == Some(true)
+        || entry.parent_tool_use_id.is_some()
+        || entry.forked_from.is_some()
+        || entry.attachment.is_some()
+        || message.role.as_deref() != Some("user")
+        || !matches!(
+            message.content,
+            Some(
+                MessageContent::Text
+                    | MessageContent::Blocks {
+                        has_prompt: true,
+                        ..
+                    }
+            )
+        )
+    {
+        return None;
+    }
+    let mut ids = entry.merged_send_uuids.map_or_default(|earlier| earlier.0);
+    ids.push(entry.uuid?);
+    Some(ids)
 }
 
 /// Read words only from an actual prompt or an admitted mid-turn command.
@@ -324,6 +358,7 @@ pub(crate) async fn read_claude_record_after(
     };
     let mut mapper = ClaudeRecordRows::new(params.session_id, run);
     let mut positions = Positions::new(RecordComparison::new(&params.anchors));
+    let live = params.observed.as_ref();
     let mut opened = false;
     let mut on_current_run = opened;
     let mut shared = HashMap::<i64, Call>::new();
@@ -338,7 +373,6 @@ pub(crate) async fn read_claude_record_after(
                 return ControlFlow::Continue(());
             }
             if entry.is_system_prompt() {
-                positions.new_message();
                 opened = false;
                 on_current_run = false;
             }
@@ -348,7 +382,6 @@ pub(crate) async fn read_claude_record_after(
                     && positions.comparison.expected_opening().is_none()
                 {
                     // The assignment is sent by the spawning agent.
-                    positions.new_message();
                     opened = false;
                     on_current_run = false;
                     return ControlFlow::Continue(());
@@ -397,6 +430,13 @@ pub(crate) async fn read_claude_record_after(
             if frame.is_synthetic() || frame.is_meta() {
                 return ControlFlow::Continue(());
             }
+            // A lead turn Claude started itself has no queued opening. Only use its
+            // live block evidence after the entire prior record agrees. This does
+            // not grant an opening for importing or undoing the turn.
+            let follows_record = params.subagent_id.is_none()
+                && !positions.comparison.diverged()
+                && positions.comparison.through() == params.anchors.len();
+            positions.live = (on_current_run || follows_record).then_some(live);
             let rows =
                 match mapper.read(&mut frame, &entry, entry.timestamp(), Some(&mut positions)) {
                     Ok(rows) => rows,
@@ -468,12 +508,13 @@ pub(crate) async fn read_claude_record_after(
                         Call::read(&frame, id, boundary)
                     }
                     ReorderPairingRole::Unpaired => {
+                        // A later sibling must stay outside an already imported step.
                         if let Some(last) = steps.last_mut().filter(|step| {
                             step.item.provider_id == id
-                                && step
-                                    .rows
-                                    .last()
-                                    .is_some_and(|prior| prior.event_type() == draft.event_type())
+                                && step.rows.last().is_some_and(|prior| {
+                                    prior.event_type() == draft.event_type()
+                                        && prior.provider_block() == draft.provider_block()
+                                })
                         }) {
                             last.rows.push(draft);
                             continue;

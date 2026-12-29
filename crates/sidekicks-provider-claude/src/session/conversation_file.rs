@@ -121,6 +121,10 @@ struct ConversationEntry {
     sidechain: Option<bool>,
     #[serde(rename = "isMeta", default, deserialize_with = "read_lenient")]
     is_meta: Option<bool>,
+    #[serde(rename = "isSynthetic", default, deserialize_with = "read_lenient")]
+    is_synthetic: Option<bool>,
+    #[serde(default, alias = "parentToolUseId")]
+    parent_tool_use_id: Option<de::IgnoredAny>,
     #[serde(rename = "turnOrigin", default, deserialize_with = "read_lenient")]
     turn_origin: Option<String>,
     #[serde(rename = "promptSource", default, deserialize_with = "read_lenient")]
@@ -170,6 +174,8 @@ struct ConversationAttachment {
 #[derive(Deserialize)]
 struct ConversationMessage {
     #[serde(default, deserialize_with = "read_lenient")]
+    role: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
     id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     content: Option<MessageContent>,
@@ -180,6 +186,7 @@ enum MessageContent {
     Text,
     Blocks {
         has_tool_result: bool,
+        has_prompt: bool,
         calls: Vec<String>,
         results: Vec<String>,
     },
@@ -790,6 +797,7 @@ impl<'de> Visitor<'de> for MessageContentVisitor {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut blocks: A) -> Result<Self::Value, A::Error> {
         let mut has_tool_result = false;
+        let mut has_prompt = false;
         let mut calls = Vec::new();
         let mut results = Vec::new();
         while let Some(block) = blocks.next_element::<LenientElement<ContentBlock>>()? {
@@ -800,11 +808,14 @@ impl<'de> Visitor<'de> for MessageContentVisitor {
                     results.extend(block.tool_use_id);
                 }
                 Some("tool_use") => calls.extend(block.id),
+                Some("text") if block.text.is_some() => has_prompt = true,
+                Some("image") => has_prompt = true,
                 _ => {}
             }
         }
         Ok(Some(MessageContent::Blocks {
             has_tool_result,
+            has_prompt,
             calls,
             results,
         }))

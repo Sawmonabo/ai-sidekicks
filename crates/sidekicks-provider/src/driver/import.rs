@@ -21,6 +21,7 @@ use sidekicks_store::events::session::appender::SessionEventDraft;
 
 use crate::driver::contract::error::DriverError;
 use crate::driver::record_reading::ConversationAnchor;
+use crate::run::delivery::RunSettings;
 use crate::run::state_entry::{RunStateEntry, RunStateReport};
 use crate::runtime_binding::store::RuntimeBinding;
 use crate::voice::call::SpokenMessage;
@@ -131,6 +132,10 @@ pub enum ImportedRow {
 
 /// A historical turn, reported in the same row format as a live run.
 pub struct ImportedTurn {
+    /// The carrying run when a provider’s own history verifies a nested turn.
+    pub parent_run_id: Option<RunId>,
+    /// Settings recorded at this exact launch, without any current defaults.
+    pub launch_settings: Option<RunSettings>,
     /// The run shared by this turn's events.
     pub run_id: RunId,
     /// The provider's timestamp when known.
@@ -146,6 +151,8 @@ impl ImportedTurn {
     pub fn new(occurred_at: Option<WireInstant>) -> Self {
         let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
         Self {
+            parent_run_id: None,
+            launch_settings: None,
             run_id,
             occurred_at,
             rows: Vec::new(),

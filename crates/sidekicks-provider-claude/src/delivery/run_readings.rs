@@ -41,6 +41,8 @@ use crate::delivery::messages::{
 };
 use crate::delivery::peer_arrival::ClaudePeerTurn;
 use crate::delivery::stream::daemon_ends::ClaudeDaemonEndedRun;
+use crate::delivery::stream::origin::TurnOrigins;
+use crate::delivery::stream::request::RequestReports;
 use crate::delivery::stream::resumes::ClaudeHelperResumes;
 use crate::delivery::streamed_blocks::{ClaudeStreamedBlockKey, ClaudeStreamedBlocks};
 use crate::delivery::turn_end::ClaudeTurnEnd;
@@ -253,6 +255,10 @@ pub(crate) struct ClaudeStreamSession {
     pub(crate) event_ids_by_message_key: HashMap<ClaudeMessageKey, Vec<ClaudeEventId>>,
     /// The lead's messages of the open turn already counted as a step, by message id.
     pub(crate) counted_step_messages: HashSet<String>,
+    /// Mirrored request readings and routed blocks can arrive in either order.
+    pub(crate) request_reports: RequestReports,
+    /// Native command ownership and the window for a Monitor wake.
+    pub(crate) turn_origins: TurnOrigins,
     /// The text and thinking the process is streaming.
     pub(crate) streamed_blocks: ClaudeStreamedBlocks,
     /// The steers written `now` that no `result` has yet named taken.
@@ -364,6 +370,8 @@ impl ClaudeStreamSession {
             continuable_run: None,
             event_ids_by_message_key: HashMap::new(),
             counted_step_messages: HashSet::new(),
+            request_reports: RequestReports::default(),
+            turn_origins: TurnOrigins::default(),
             streamed_blocks: ClaudeStreamedBlocks::new(),
             now_steers: HashSet::new(),
             reader_carried_run: None,

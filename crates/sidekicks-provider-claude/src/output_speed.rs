@@ -178,7 +178,7 @@ impl ClaudeRunStart {
         }
         live.guard_writer(&mut frame);
         if let Some(stream) = stream {
-            stream.guard_turn_speed(&mut frame);
+            stream.prepare_input(&mut frame);
         }
         live.channel.write_user_frame(frame).await
     }

@@ -1,3 +1,4 @@
+import { USAGE_RECEIPT_EVENT_TYPES } from "@ai-sidekicks/contracts/transcript/operations";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 import { StreamedText } from "#renderer/store/session/apply/streamed-rows.js";
 import { payloadOf } from "#renderer/store/session/entities/vocabulary.js";
@@ -77,7 +78,6 @@ const READINGS: ReadonlySet<string> = new Set<SessionEventType>([
   "session.renamed",
   "usage.contextWindow.updated",
   "usage.rateLimit.updated",
-  "usage.tokenCount.recorded",
-  "usage.cost.updated",
+  ...USAGE_RECEIPT_EVENT_TYPES,
   "usage.apiRequest.retried",
 ]);

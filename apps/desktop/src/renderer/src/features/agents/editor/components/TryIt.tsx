@@ -101,6 +101,7 @@ export function TryIt(props: {
         scratch.agentId,
         message.content,
         providers.find((section) => section.provider === scratch.lead.providerName),
+        { providerId: scratch.lead.providerName, firstSend: message.firstSend },
       );
       if (command !== undefined) {
         const reply = await command();

@@ -677,8 +677,8 @@ impl Default for CodexModelCatalogReader {
 /// within a turn; an asked compaction announces itself as an unasked one does; the skill list is
 /// read and announces its changes; the service tier rides each thread and turn, which declare it
 /// back, each model's tiers read from the catalog; a helper is moved to the background by a steer
-/// that wakes its lead's wait. This transport carries no reasoning tokens, and moves no command to
-/// the background: a command keeps running past an interrupt.
+/// that wakes its lead's wait. Reasoning summaries arrive as deltas. A command keeps running past
+/// an interrupt, but the transport cannot move it to the background.
 const fn is_codex_flag_declared(flag: DriverCapabilityFlag) -> bool {
     match flag {
         DriverCapabilityFlag::Resume
@@ -696,8 +696,9 @@ const fn is_codex_flag_declared(flag: DriverCapabilityFlag) -> bool {
         | DriverCapabilityFlag::ContextCompaction
         | DriverCapabilityFlag::ProviderCommands
         | DriverCapabilityFlag::OutputSpeed
-        | DriverCapabilityFlag::HelperBackground => true,
-        DriverCapabilityFlag::ReasoningStream | DriverCapabilityFlag::CommandBackground => false,
+        | DriverCapabilityFlag::HelperBackground
+        | DriverCapabilityFlag::ReasoningStream => true,
+        DriverCapabilityFlag::CommandBackground => false,
     }
 }
 

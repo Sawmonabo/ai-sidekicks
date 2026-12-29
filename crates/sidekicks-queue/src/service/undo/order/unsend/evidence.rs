@@ -224,6 +224,7 @@ impl Candidate {
                         | SessionEvent::UsageContextWindowUpdated(_)
                         | SessionEvent::UsageRateLimitUpdated(_)
                         | SessionEvent::UsageTokenCountRecorded(_)
+                        | SessionEvent::UsageRunAttributed(_)
                         | SessionEvent::UsageCostUpdated(_)
                         | SessionEvent::SessionActivated(_)
                         | SessionEvent::SessionRenamed(_)

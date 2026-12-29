@@ -14,10 +14,11 @@ use crate::app_server_protocol::{
     MODEL_REROUTED_METHOD, MODEL_VERIFICATION_METHOD, TURN_MODERATION_METADATA_METHOD,
     WARNING_METHOD, WINDOWS_WORLD_WRITABLE_WARNING_METHOD,
 };
+use crate::delivery::children::ChildRunLookup;
 use crate::delivery::frames::CodexFrameDelivery;
 use crate::delivery::notices::{
     CodexWarningReading, hold_reroute, read_codex_config_warning, read_codex_deprecation_notice,
-    read_codex_warning,
+    read_codex_warning, release_reroute,
 };
 use crate::session::state::CodexSessionRecord;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
@@ -92,22 +93,40 @@ impl CodexFrameDelivery {
                 }
             }
             MODEL_REROUTED_METHOD => {
-                let to_model = read_non_empty_string(members, "toModel");
-                // Marked in use first, so a model the price list lacks is fetched at the reroute.
-                if let Some(to_model) = to_model {
-                    self.dependencies.pricing.mark_in_use(&[to_model]).await;
-                }
-                // The turn runs on the model it moved to, whether or not its row has a run.
-                if let (Some(turn_id), Some(to_model)) =
-                    (read_non_empty_string(members, "turnId"), to_model)
-                    && let Some(input) = record.turn_input_by_turn_id.get_mut(turn_id)
-                {
-                    to_model.clone_into(&mut input.model);
-                }
-                let Some(run) = self.row_run_for(record, members, method) else {
+                let (Some(thread), Some(turn), Some(model)) = (
+                    read_non_empty_string(members, "threadId"),
+                    read_non_empty_string(members, "turnId"),
+                    read_non_empty_string(members, "toModel"),
+                ) else {
                     return;
                 };
-                if let Some(replaced) = hold_reroute(&mut record.delivery, members, &run.row) {
+                // A turn id is scoped to its thread. A helper cannot change the lead's input.
+                let run = if thread == record.thread_id {
+                    if let Some(input) = record.turn_input_by_turn_id.get_mut(turn) {
+                        model.clone_into(&mut input.model);
+                    }
+                    self.dependencies.pricing.mark_in_use(&[model]).await;
+                    let Some(run) = self.row_run_for(record, members, method) else {
+                        return;
+                    };
+                    run.row
+                } else {
+                    let Some(child) = record.delivery.child_run_by_thread_id.get(thread) else {
+                        return;
+                    };
+                    if child.hook_turn_id.as_deref() != Some(turn) {
+                        return;
+                    }
+                    let ChildRunLookup::Bound { run, .. } = record.child_run_on(thread) else {
+                        return;
+                    };
+                    if let Some(settings) = record.delivery.helper_settings.get_mut(thread) {
+                        settings.rerouted = Some((turn.to_owned(), model.to_owned()));
+                    }
+                    self.dependencies.pricing.mark_in_use(&[model]).await;
+                    run
+                };
+                if let Some(replaced) = hold_reroute(&mut record.delivery, members, &run) {
                     self.send_row(record, replaced).await;
                 }
             }
@@ -119,6 +138,17 @@ impl CodexFrameDelivery {
                 .report();
             }
             _ => {}
+        }
+    }
+
+    /// An unpaired reroute still belongs to the run whose turn just ended.
+    pub(in crate::delivery) async fn finish_reroute(
+        &self,
+        record: &mut CodexSessionRecord,
+        thread: &str,
+    ) {
+        if let Some(reroute) = release_reroute(&mut record.delivery, thread) {
+            self.send_row(record, reroute).await;
         }
     }
 

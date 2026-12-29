@@ -673,7 +673,7 @@ impl ClaudeTaskRun {
     }
 
     /// Order an incoming run against this task's most recent number.
-    pub(super) fn compare_report(&self, run_id: &str) -> Ordering {
+    pub(crate) fn compare_report(&self, run_id: &str) -> Ordering {
         self.0
             .as_deref()
             .map_or(Ordering::Greater, |previous| run_id.cmp(previous))

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sidekicks_provider::lenient_json::read_lenient;
+use sidekicks_provider::usage_delta_accountant::MeteredUsageDelta;
 use tokio::time::Instant;
 
 use crate::app_server_protocol::{TURN_COMPLETED_METHOD, TURN_STARTED_METHOD};
@@ -102,6 +103,15 @@ impl CodexThreadTurns {
             );
             return None;
         }
+        self.settle(thread_id, turn_id)
+    }
+
+    /// Settle only the named turn, including a missing end recovered from its parent.
+    pub(crate) fn settle(
+        &mut self,
+        thread_id: String,
+        turn_id: String,
+    ) -> Option<CodexSettledTurn> {
         if self
             .live
             .get(&thread_id)
@@ -160,13 +170,17 @@ impl CodexThreadTurns {
     /// A request was metered on `thread_id`: its live turn made a model request, else the turn
     /// that settled last there did, its reading released after its completion. Answers that
     /// settled turn where its settle was already handed off without a request, to hand off again.
-    pub(crate) fn request_made(&mut self, thread_id: &str) -> Option<CodexSettledTurn> {
+    pub(crate) fn request_made(&mut self, delta: &MeteredUsageDelta) -> Option<CodexSettledTurn> {
+        let thread_id = delta.thread_id.as_str();
+        let turn = delta.attributed_turn_id.as_deref();
         if let Some(live) = self.live.get_mut(thread_id) {
-            live.made_request = true;
+            if turn.is_none_or(|id| id == live.turn_id) {
+                live.made_request = true;
+            }
             return None;
         }
         let settled = self.last_settled.get_mut(thread_id)?;
-        if settled.made_request {
+        if settled.made_request || turn.is_some_and(|id| id != settled.turn_id) {
             return None;
         }
         settled.made_request = true;

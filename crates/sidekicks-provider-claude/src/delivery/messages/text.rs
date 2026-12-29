@@ -84,8 +84,8 @@ impl ClaudeMessageFrame {
     }
 }
 
-/// A tool result's content is a string or a list of blocks, whose text blocks are joined.
-pub(super) fn read_tool_result_text(content: Option<&RawValue>) -> String {
+/// Join the text of a tool result or queue entry. A queued notification can span blocks.
+pub(crate) fn read_content_text(content: Option<&RawValue>, separator: &str) -> String {
     let Some(content) = content else {
         return String::new();
     };
@@ -105,6 +105,6 @@ pub(super) fn read_tool_result_text(content: Option<&RawValue>) -> String {
             .filter(|block| block.block_type.as_deref() == Some("text"))
             .filter_map(|block| block.text)
             .collect::<Vec<_>>()
-            .join("\n")
+            .join(separator)
     })
 }

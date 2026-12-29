@@ -176,5 +176,9 @@ export const scratchControls: SingleEntryRegistry<{
     agentId: AgentId,
     line: string,
     provider: ProviderSection | undefined,
+    selection: {
+      readonly providerId: ProviderId;
+      readonly firstSend: FirstSendDestination | undefined;
+    },
   ) => (() => Promise<DaemonReply<unknown>>) | undefined;
 }> = new SingleEntryRegistry("scratch controls", "one composer controls a scratch turn");

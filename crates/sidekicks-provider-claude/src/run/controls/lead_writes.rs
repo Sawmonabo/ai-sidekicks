@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -16,6 +15,7 @@ use sidekicks_provider::driver::session_control::held_run_continue::ContinueDisp
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_std::mutex_lock::lock;
 
+use crate::goals::ClaudeGoalCommand;
 use crate::run::controls::ClaudeRunControls;
 use crate::run::routes::continuation::ClaudeContinuationOpening;
 use crate::run::start::{
@@ -176,7 +176,7 @@ impl ClaudeRunControls {
         session_id: SessionId,
         text: OutboundText,
         message_uuid: String,
-        command: Option<(&'static str, Option<AgentId>)>,
+        command: Option<ClaudeGoalCommand>,
     ) -> Result<(), DriverError> {
         self.start
             .retry_after_turn_change(session_id, move || {
@@ -185,7 +185,7 @@ impl ClaudeRunControls {
                     text.clone(),
                     message_uuid.clone(),
                     None,
-                    command,
+                    command.clone(),
                 )
             })
             .await
@@ -201,9 +201,11 @@ impl ClaudeRunControls {
         text: OutboundText,
         message_uuid: String,
         target: Option<ClaudeNarrationTarget>,
-        command: Option<(&'static str, Option<AgentId>)>,
+        command: Option<ClaudeGoalCommand>,
     ) -> Result<(), DriverError> {
-        let independent = command.and_then(|(_, agent)| agent);
+        let independent = command
+            .as_ref()
+            .and_then(|command| command.target.independent_agent);
         let lead = if let Some(lead) = self.start.routes.lead_run_on(session_id) {
             lead
         } else {
@@ -216,9 +218,9 @@ impl ClaudeRunControls {
                     text: text.clone(),
                     message_id: message_uuid.clone(),
                 }
-            } else if let Some((name, _)) = command {
+            } else if let Some(command) = &command {
                 ClaudeDaemonTurnOpening::Command {
-                    name,
+                    check: ClaudeCommandCheck::Goal(command.clone()),
                     text: text.clone(),
                     message_id: message_uuid.clone(),
                 }
@@ -258,13 +260,9 @@ impl ClaudeRunControls {
         text: &OutboundText,
         message_uuid: String,
         target: Option<ClaudeNarrationTarget>,
-        command: Option<(&'static str, Option<AgentId>)>,
+        command: Option<ClaudeGoalCommand>,
     ) -> Result<(), DriverError> {
-        let independent = command.and_then(|(_, agent)| agent);
         let live = self.start.live_session(session_id)?;
-        if independent.is_some_and(|agent| agent != live.agent_id) {
-            return Err(session_process_unavailable(session_id).into());
-        }
         let mut frame = compose_claude_user_frame(text, message_uuid, Vec::new());
         let is_approval = target
             .as_ref()
@@ -277,8 +275,8 @@ impl ClaudeRunControls {
                 move || target.owns_turn(&start, session_id, run_id),
                 self.settle_guarded_message(session_id, &frame.uuid),
             ));
-        } else if let Some((name, _)) = command {
-            let required = ClaudeCommandCheck::Builtin(name);
+        } else if let Some(command) = command {
+            let required = ClaudeCommandCheck::Goal(command);
             required.check(&live)?;
             frame.continuation = required.guard(
                 &self.start,

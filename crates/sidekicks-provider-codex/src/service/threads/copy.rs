@@ -15,6 +15,7 @@ use crate::app_server_protocol::{
     COLLAB_AGENT_TOOL_CALL_ITEM_TYPE, ITEM_COMPLETED_METHOD, ITEM_STARTED_METHOD,
     SUB_AGENT_ACTIVITY_ITEM_TYPE,
 };
+use crate::delivery::children::activity::helper_endings;
 use crate::delivery::rows::{
     CODEX_INTERACTED_ACTIVITY_KIND, item_type, read_codex_frame_item, read_tool_failure_status,
 };
@@ -149,22 +150,14 @@ impl SideQuestionThread {
                 let Some(id) = read_non_empty_string(item, "agentThreadId") else {
                     return;
                 };
-                match read_non_empty_string(item, "kind") {
-                    Some("completed" | "interrupted") => self
+                if read_non_empty_string(item, "kind") == Some(CODEX_INTERACTED_ACTIVITY_KIND)
+                    && let Some(entry) = self
                         .openings
-                        .retain(|entry| entry.thread.as_deref() != Some(id)),
-                    Some(CODEX_INTERACTED_ACTIVITY_KIND) => {
-                        if let Some(entry) = self
-                            .openings
-                            .iter_mut()
-                            .find(|entry| Some(entry.call.as_str()) == call)
-                        {
-                            entry.thread = Some(id.to_owned());
-                            entry.path =
-                                read_non_empty_string(item, "agentPath").map(str::to_owned);
-                        }
-                    }
-                    _ => {}
+                        .iter_mut()
+                        .find(|entry| Some(entry.call.as_str()) == call)
+                {
+                    entry.thread = Some(id.to_owned());
+                    entry.path = read_non_empty_string(item, "agentPath").map(str::to_owned);
                 }
             }
             Some(COLLAB_AGENT_TOOL_CALL_ITEM_TYPE) => {
@@ -179,20 +172,12 @@ impl SideQuestionThread {
                 {
                     entry.thread = Some(id.clone());
                 }
-                if let Some(states) = item.get("agentsStates").and_then(Value::as_object) {
-                    self.openings.retain(|entry| {
-                        let state = entry
-                            .thread
-                            .as_ref()
-                            .and_then(|id| states.get(id)?.get("status")?.as_str());
-                        !matches!(
-                            state,
-                            Some("interrupted" | "completed" | "errored" | "shutdown" | "notFound")
-                        )
-                    });
-                }
             }
             _ => {}
+        }
+        for ending in helper_endings(item) {
+            self.openings
+                .retain(|entry| entry.thread.as_deref() != Some(ending.thread));
         }
     }
 }

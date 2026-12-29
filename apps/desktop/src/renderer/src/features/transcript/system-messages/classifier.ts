@@ -79,7 +79,7 @@ export class SystemMessageClassifier {
   }
 
   #kindOf(row: ProjectedTranscriptRow): SystemMessageKind | undefined {
-    if (row.kind === "rollbackBoundary") {
+    if (row.isChildBody || row.kind === "rollbackBoundary") {
       return undefined;
     }
     if (row.type === SEND_FAILED_ROW_TYPE) {

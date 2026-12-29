@@ -1,6 +1,6 @@
 //! The engine call a delivery on a binding makes once the inbound dispatch has attributed it: a
-//! run's move, a continue, a child run's start, a marker or a steer, each absorbed when its run has
-//! ended, or a child run's parent correction, which lands on an ended run too. A steer's row moves
+//! run's move, a continue, a child run's start, a marker, a steer or a parent correction.
+//! Only parent corrections and effort readings can land on an ended run. A steer's row moves
 //! its binding to the next run position once it is written.
 
 use std::error::Error;
@@ -78,8 +78,7 @@ impl RunWork {
 }
 
 impl RunInboundDispatch {
-    // Makes a delivery's engine call; a run that has ended absorbs it, but for a parent correction,
-    // which moves an ended run too.
+    // Apply a delivery after binding and cut checks.
     pub(super) async fn run(
         &self,
         binding: &EpochBinding,
@@ -191,10 +190,12 @@ impl RunInboundDispatch {
                     .correct_parent_run(child_run_id, parent_run_id)
                     .await?,
             },
-            RunWork::Marker { marker } => match self.engine.append_run_marker(marker).await? {
-                Some(event_id) => InboundOutcome::Appended { event_id },
-                None => run_ended().await?,
-            },
+            RunWork::Marker { marker } => {
+                match self.engine.append_run_marker(marker, None).await? {
+                    Some(event_id) => InboundOutcome::Appended { event_id },
+                    None => run_ended().await?,
+                }
+            }
             RunWork::Steered {
                 run_id,
                 turn_number,

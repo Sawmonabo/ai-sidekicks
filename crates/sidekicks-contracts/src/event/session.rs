@@ -36,7 +36,7 @@ use crate::event::registry::SessionEventType;
 use crate::event::usage::{
     AgentTurnReroutedPayload, SessionContextCompactedPayload, UsageApiRequestRetriedPayload,
     UsageContextWindowUpdatedPayload, UsageCostUpdatedPayload, UsageRateLimitUpdatedPayload,
-    UsageTokenCountRecordedPayload,
+    UsageRunAttributedPayload, UsageTokenCountRecordedPayload,
 };
 use crate::git::local::GitSettledPayload;
 use crate::mcp::governance::McpServerSignInCompletedPayload;
@@ -428,6 +428,8 @@ session_events! {
     /// Emitted when a turn's own token figures are recorded; it takes the epoch stamp.
     UsageTokenCountRecorded(#[garde(dive)] UsageTokenCountRecordedPayload)
         = "usage.tokenCount.recorded" => optional,
+    /// A later sighting identified the run of a request already counted on the session.
+    UsageRunAttributed(UsageRunAttributedPayload) = "usage.run.attributed" => required,
     /// Emitted when a request is priced; it takes the epoch stamp.
     UsageCostUpdated(#[garde(dive)] UsageCostUpdatedPayload) = "usage.cost.updated" => optional,
     /// Emitted when the context window's reading changes; it takes the epoch stamp.

@@ -20,7 +20,9 @@ use crate::run::queue::{
     QueueItemId,
 };
 use crate::run::state::RunState;
-use crate::session::event_cursor::{EventCursor, decode_event_cursor};
+use crate::session::event_cursor::{
+    EventCursor, SessionEventCursorUnresolvable, decode_event_cursor,
+};
 use crate::session::id::SessionId;
 use crate::transcript::child_run_summary::refuse_self_parenting_run;
 use crate::transcript::content::{
@@ -308,6 +310,12 @@ ts_constants! {
     pub const REASONING_ENTRY_CONTENT_MAX_LEN: usize = 16_384;
     /// Every `agent.run.<state>` event type, in the order the states are declared.
     RUN_STATE_EVENT_TYPES = RUN_STATE_EVENT_TYPES;
+    /// Changes to a receipt that leave the conversation itself unchanged.
+    pub const USAGE_RECEIPT_EVENT_TYPES: [SessionEventType; 3] = [
+        SessionEventType::UsageTokenCountRecorded,
+        SessionEventType::UsageCostUpdated,
+        SessionEventType::UsageRunAttributed,
+    ];
     /// The type of a person's message, which is never a run's own event even when it steers one.
     USER_MESSAGE_EVENT_TYPE = USER_MESSAGE_EVENT_TYPE;
 }
@@ -496,20 +504,21 @@ pub fn child_queue_outcome(entry: &TranscriptReadRow) -> Option<(SessionId, Queu
             if row.category == admitted.category()
                 && matches!(row.content, TranscriptRowContent::Unavailable { .. }) =>
         {
-            let (session, item) = match SessionEventType::from_wire_name(row.event_type.as_str())? {
-                SessionEventType::AgentQueueItemCanceled => {
-                    let canceled = AgentQueueItemCanceledPayload::deserialize(&row.payload).ok()?;
-                    (canceled.session_id, canceled.queue_item_id)
-                }
-                SessionEventType::AgentQueueItemSuperseded => {
-                    let edited = AgentQueueItemSupersededPayload::deserialize(&row.payload).ok()?;
-                    (edited.session_id, edited.queue_item_id)
-                }
-                _ => return None,
+            let kind = row.event_type.as_str();
+            let (session, item) = if kind == SessionEventType::AgentQueueItemCanceled.as_str() {
+                let canceled = AgentQueueItemCanceledPayload::deserialize(&row.payload).ok()?;
+                (canceled.session_id, canceled.queue_item_id)
+            } else if kind == SessionEventType::AgentQueueItemSuperseded.as_str() {
+                let edited = AgentQueueItemSupersededPayload::deserialize(&row.payload).ok()?;
+                (edited.session_id, edited.queue_item_id)
+            } else {
+                return None;
             };
             (row.session_id == session).then_some((session, item))
         }
-        _ => None,
+        TranscriptReadRow::RollbackBoundary(_)
+        | TranscriptReadRow::Run(_)
+        | TranscriptReadRow::General(_) => None,
     }
 }
 
@@ -672,10 +681,13 @@ impl TranscriptChildRunExpandContinuing {
         for item in entries.iter().filter_map(child_queue_outcome) {
             waiting.remove(&item);
         }
-        let mut after = decode_event_cursor(&self.next_cursor)
-            .map_err(|_| garde::Error::new("invalid child page cursor"))?;
-        let head = decode_event_cursor(&self.joined_through)
-            .map_err(|_| garde::Error::new("invalid child page head"))?;
+        let mut after =
+            decode_event_cursor(&self.next_cursor).map_err(|SessionEventCursorUnresolvable| {
+                garde::Error::new("invalid child page cursor")
+            })?;
+        let head = decode_event_cursor(&self.joined_through).map_err(
+            |SessionEventCursorUnresolvable| garde::Error::new("invalid child page head"),
+        )?;
         for row in outcomes {
             let sequence = i64::from(row.sequence());
             if sequence <= after

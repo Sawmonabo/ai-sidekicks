@@ -118,7 +118,7 @@ async fn check_restarted_titles(
 ) {
     let report = |title: &str| {
         hand_scripted_frame(
-            &*restart.listener,
+            restart,
             &session.start.routes,
             session.session_id,
             &json!({"type": "system", "subtype": "session_title_changed",

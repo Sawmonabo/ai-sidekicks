@@ -20,6 +20,7 @@ import type { RunFailureCause } from "./failure-cause.js";
 import type { RunId } from "./id.js";
 import type { InterventionId, InterventionType } from "./intervention.js";
 import type { QueueItemId } from "./queue.js";
+import type { RunSettingSources } from "./queued.js";
 import type { RunState } from "./state.js";
 
 /** The actor of an intervention the daemon made itself, such as a stop at a spend limit. */
@@ -523,8 +524,16 @@ export interface AgentRunEffortReportedPayload {
    */
   runVersion: number;
   /**
-   * The effort, as the provider spells it; absent where the run's model works at no effort
-   * level.
+   * Each observed value has its own source. A missing effort with an effort
+   * source states that the provider reported no level.
+   */
+  settingSources?: RunSettingSources;
+  /**
+   * The model when identified on the same request.
+   */
+  modelId?: string;
+  /**
+   * The effort in the provider's own words.
    */
   effort?: string;
 }

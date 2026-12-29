@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
+import type { ChildContext, ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
+import { compactionDetails } from "#renderer/lib/compaction.js";
 import { childUsageWords } from "#renderer/lib/child-run-words.js";
 import { parseInstant } from "#renderer/lib/instant.js";
 import { dateTimeFormatFor } from "#renderer/lib/intl-formatter-cache.js";
@@ -29,6 +30,7 @@ export function ChildRunView(props: {
   readonly disclosure: ChildRunDisclosure;
   readonly row: ChildRunTreeRow;
   readonly runs: readonly ChildRunLink[];
+  readonly isStopTarget: boolean;
   readonly stopFailure: string | undefined;
   readonly rows: readonly ChildRunTreeRow[];
   readonly hueTokenName: string | undefined;
@@ -167,7 +169,7 @@ export function ChildRunView(props: {
         )}
         <HelperMoveFailure child={child} />
         <ChildRunTuning head={head} />
-        <div className="meridian-child-runs__foot">
+        <ChildUsage key={childRunId} context={head.context} locale={locale}>
           {childUsageWords(head, locale)}
           {started === undefined ? null : (
             <>
@@ -179,7 +181,7 @@ export function ChildRunView(props: {
               </HoverLabel>
             </>
           )}
-        </div>
+        </ChildUsage>
         <nav
           aria-label="Ancestry"
           className="meridian-child-runs__bar meridian-child-view__ancestry"
@@ -273,9 +275,60 @@ export function ChildRunView(props: {
         ? null
         : childControls.renderer()?.({
             ...conversation,
+            isStopTarget: props.isStopTarget,
             liveChildren: liveChildren.size,
             onSteerQueued: followSteer,
           })}
     </div>
   );
+}
+
+/** Keep the same compact figures as the tree. Open them for this run's exact evidence. */
+function ChildUsage({
+  context,
+  locale,
+  children,
+}: {
+  readonly context: ChildContext | undefined;
+  readonly locale: string;
+  readonly children: React.ReactNode;
+}): React.JSX.Element {
+  const details = context === undefined ? [] : contextDetails(context, locale);
+  if (details.length === 0) return <div className="meridian-child-runs__foot">{children}</div>;
+  return (
+    <details className="meridian-child-runs__foot">
+      <summary className="meridian-disclosure-trigger">{children}</summary>
+      {details.map((line) => (
+        <div key={line}>{line}</div>
+      ))}
+    </details>
+  );
+}
+
+function contextDetails(context: ChildContext, locale: string): string[] {
+  const { usedTokens, windowTokens, lastRequest, latestCompaction } = context;
+  const lines: string[] = [];
+  if (usedTokens !== undefined) {
+    const capacity = windowTokens === undefined ? "" : ` / ${formatCount(windowTokens, locale)}`;
+    lines.push(`Context · ${formatCount(usedTokens, locale)}${capacity} tokens`);
+  } else if (windowTokens !== undefined) {
+    lines.push(`Context window · ${formatCount(windowTokens, locale)} tokens`);
+  }
+  if (lastRequest !== undefined) {
+    const figures: string[] = [];
+    const add = (value: number | undefined, label: string): void => {
+      if (value !== undefined) figures.push(`${formatCount(value, locale)} ${label}`);
+    };
+    add(lastRequest.inputTokens, "input");
+    add(lastRequest.cachedInputTokens, "cache read");
+    add(lastRequest.cacheWriteTokens, "cache write");
+    add(lastRequest.outputTokens, "output");
+    add(lastRequest.reasoningTokens, "reasoning");
+    if (figures.length > 0) lines.push(`Last request · ${figures.join(" · ")}`);
+  }
+  if (latestCompaction) {
+    const detail = compactionDetails(latestCompaction);
+    if (detail !== "") lines.push(`Last compaction · ${detail}`);
+  }
+  return lines;
 }

@@ -19,6 +19,9 @@ import type {
 } from "./declaration.js";
 import type { ProviderId } from "./id.js";
 
+/** Additional spellings accepted by drivers with extended goal spelling enabled. */
+export const EXTENDED_GOAL_SPELLING_PATTERN = "^goo+al$" as const;
+
 /** The step in percentage points between provider compaction choices. */
 export const PROVIDER_COMPACT_PERCENT_STEP = 5 as const;
 

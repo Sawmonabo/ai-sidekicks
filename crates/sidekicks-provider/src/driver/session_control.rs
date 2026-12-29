@@ -460,6 +460,8 @@ pub struct SessionGoalTarget {
 /// A native goal operation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionGoalAction {
+    /// Open the provider's current objective for editing.
+    OpenEditor,
     /// Save a literal objective in place on the goal opened for editing.
     Edit(SessionGoalEdit),
     /// A new or replacement objective.
@@ -484,32 +486,29 @@ pub enum SessionGoalAction {
     },
 }
 
-impl SessionGoalAction {
-    /// Direct updates and slash commands address the same status controls. Saved conditions
-    /// are always literals. Provider-specific aliases are left to the driver.
-    #[must_use]
-    pub fn resolve_status(self) -> Self {
-        if let Self::Set {
-            text,
-            is_saved: false,
-        } = &self
-        {
-            if text.trim().eq_ignore_ascii_case("pause") {
-                return Self::Control(SessionGoalControl::Pause);
-            }
-            if text.trim().eq_ignore_ascii_case("resume") {
-                return Self::Control(SessionGoalControl::Resume);
-            }
-        }
-        self
+/// Native commands the provider recognizes in a person's goal argument.
+pub trait GoalCommands {
+    /// The whole trimmed argument, after shared status controls. None means a condition.
+    fn native_goal_command(&self, _argument: &str) -> Option<SessionGoalAction> {
+        None
+    }
+
+    /// Why an explicit pause or resume must stop before waking this conversation.
+    fn goal_status_refusal(&self) -> Option<&'static str> {
+        None
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+impl GoalCommands for super::contract::MockProviderDriver {}
 
 /// The operation and original conversation addressed by a goal command.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionGoalParams {
     /// The addressed conversation.
     pub target: SessionGoalTarget,
+    /// The person's original destination, absent on a first goal or saved definition.
+    pub selected: Option<Arc<crate::runtime_binding::store::RuntimeBinding>>,
     /// The requested operation.
     pub action: SessionGoalAction,
 }

@@ -11,6 +11,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { ApprovalResolveRequest } from "@ai-sidekicks/contracts/approval";
 import { describe, expect, it } from "vitest";
 
+import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import { approvalCommandRows, type ApprovalCommandInput } from "../contributions/commands.js";
 import { isAcceptedAnswer, pendingRecord } from "../record.test-support.js";
@@ -105,7 +106,9 @@ describe("Decline's why not line", () => {
         refusal: undefined,
         onResolve: (request: ApprovalResolveRequest) => requests.push(request),
       });
-    const { rerender } = render(cardFor("3f6b1c2d-4e5f-4061-8273-9a4b5c6d7e8f"));
+    const { rerender } = render(cardFor("3f6b1c2d-4e5f-4061-8273-9a4b5c6d7e8f"), {
+      wrapper: LiveAnnouncerProvider,
+    });
     fireEvent.click(screen.getByRole("button", { name: "Decline" }));
     typeWhyNot("not this file");
 

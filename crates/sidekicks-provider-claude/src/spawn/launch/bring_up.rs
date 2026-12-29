@@ -67,6 +67,7 @@ use crate::spawn::settings::{
 use crate::tools::ClaudeAgentTools;
 
 /// What every process of one session is spawned from.
+#[derive(Clone)]
 pub(crate) struct ClaudeSessionSpawn<'a> {
     /// The legs the process starts with.
     pub(crate) legs: &'a ClaudeSpawnBoundLegs,
@@ -85,6 +86,7 @@ pub(crate) struct ClaudeSessionSpawn<'a> {
 }
 
 /// What one session process is brought up from.
+#[derive(Clone)]
 pub(crate) struct ClaudeBringUpRequest<'a> {
     /// Whether this process can ask for a fresh copy of its plan after compaction.
     pub(crate) has_hand_off_plan: bool,
@@ -224,6 +226,29 @@ pub(crate) async fn bring_up_claude_process(
     launcher: &ClaudeProcessLauncher,
     executable: &ResolvedProviderExecutable,
     request: ClaudeBringUpRequest<'_>,
+) -> Result<ClaudeBroughtUp, ClaudeLaunchError> {
+    // An option rejection precedes the stream entirely. Never resubmit a
+    // continuation or retry a failed handshake, hook or provider request.
+    let persistent = request.turn_holds.is_some()
+        && !matches!(request.conversation, ClaudeConversationStart::Unkept { .. });
+    if persistent {
+        match launch_session(launcher, executable, request.clone(), true).await {
+            Err(ClaudeLaunchError::MirrorUnsupported) => {
+                tracing::warn!(
+                    "Claude Code rejected transcript mirroring, using native events only"
+                );
+            }
+            result => return result,
+        }
+    }
+    launch_session(launcher, executable, request, false).await
+}
+
+async fn launch_session(
+    launcher: &ClaudeProcessLauncher,
+    executable: &ResolvedProviderExecutable,
+    request: ClaudeBringUpRequest<'_>,
+    mirror: bool,
 ) -> Result<ClaudeBroughtUp, ClaudeLaunchError> {
     let mut spawn = request.spawn;
     let legs = spawn.legs;
@@ -380,6 +405,10 @@ pub(crate) async fn bring_up_claude_process(
         messaging_socket: request.messaging_socket,
         offers_tools,
     });
+    // Only a persistent, interactive session can run a typed skill in its own helper tree.
+    if mirror {
+        arguments.push(crate::spawn::arguments::SESSION_MIRROR.to_owned());
+    }
     if tool_free_worker {
         settings.hooks = None;
     }
@@ -437,6 +466,9 @@ pub(crate) async fn bring_up_claude_process(
             && let Err(error) = channel.follow_guest(key).await
         {
             process.terminate().await;
+            if mirror && process.mirror_unsupported() {
+                return Err(ClaudeLaunchError::MirrorUnsupported);
+            }
             return Err(ClaudeLaunchError::Spawn(error));
         }
     }
@@ -512,7 +544,11 @@ pub(crate) async fn bring_up_claude_process(
         }),
         Err(error) => {
             process.terminate().await;
-            Err(error)
+            if mirror && process.mirror_unsupported() {
+                Err(ClaudeLaunchError::MirrorUnsupported)
+            } else {
+                Err(error)
+            }
         }
     }
 }

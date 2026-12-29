@@ -106,7 +106,7 @@ impl ResumedRunsFinalize {
             })
             .await?;
         let being_opened = self.read_unbound_runs_being_opened(&resumed).await?;
-        let mut written = WrittenItems::new();
+        let mut written = WrittenItems::default();
         let binding = resumed.binding_id.map(|binding_id| ResumedBinding {
             session_id,
             binding_id,

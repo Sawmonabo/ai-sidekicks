@@ -182,14 +182,26 @@ pub(crate) fn unreadable_claude_command_choices(detail: &str) -> ClaudeCommandCh
 pub(crate) fn read_claude_answered_command(
     command: &str,
     arguments: &str,
+    styles: &[String],
 ) -> Option<ClaudeAnsweredCommand> {
     let words = arguments
         .split(is_ecmascript_whitespace)
         .filter(|word| !word.is_empty());
     match command {
-        "output-style" => Some(ClaudeAnsweredCommand::OutputStyle {
-            argument: words.collect::<Vec<_>>().join(" "),
-        }),
+        "output-style" => {
+            let requested = words.collect::<Vec<_>>().join(" ").to_lowercase();
+            let argument = if requested.is_empty() {
+                requested
+            } else if matches!(requested.as_str(), "list" | "show") {
+                return None;
+            } else {
+                styles
+                    .iter()
+                    .find(|name| name.to_lowercase() == requested)?
+                    .clone()
+            };
+            Some(ClaudeAnsweredCommand::OutputStyle { argument })
+        }
         "advisor" => Some(ClaudeAnsweredCommand::Advisor {
             argument: words.collect::<Vec<_>>().join(" "),
         }),
@@ -229,24 +241,15 @@ pub(crate) fn read_claude_answered_command(
     }
 }
 
-/// Known output styles apply only to this session. An empty argument lists its styles and every other
-/// argument is left to Claude Code.
+/// Apply a resolved style only to this session, or list its choices on a bare command.
 pub(crate) fn answer_claude_output_style(
-    argument: &str,
+    argument: String,
     styles: &[String],
     current: Option<&str>,
     descriptions: &ClaudeOutputStyleDescriptions,
-) -> Option<ClaudeCommandOutcome<String>> {
+) -> ClaudeCommandOutcome<String> {
     if !argument.is_empty() {
-        let requested = argument.to_lowercase();
-        if matches!(requested.as_str(), "list" | "show") {
-            return None;
-        }
-        return styles
-            .iter()
-            .find(|name| name.to_lowercase() == requested)
-            .cloned()
-            .map(ClaudeCommandOutcome::Apply);
+        return ClaudeCommandOutcome::Apply(argument);
     }
     let mut lines = Vec::with_capacity(styles.len() + 7);
     if let Some(current) = current {
@@ -273,11 +276,9 @@ pub(crate) fn answer_claude_output_style(
         lines.extend([line.clone(), String::new()]);
     }
     lines.push("Usage: /output-style <style>".to_owned());
-    Some(ClaudeCommandOutcome::Listing(
-        SessionCommandAnswer::Answered {
-            line: Some(lines.join("\n")),
-        },
-    ))
+    ClaudeCommandOutcome::Listing(SessionCommandAnswer::Answered {
+        line: Some(lines.join("\n")),
+    })
 }
 
 /// Apply an exact advisor name or show the available choices, marking the model that attaches.

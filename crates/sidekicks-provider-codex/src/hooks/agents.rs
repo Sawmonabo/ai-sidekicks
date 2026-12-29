@@ -777,9 +777,9 @@ impl AgentHookTarget {
             .and_then(|(role, thread)| {
                 record
                     .delivery
-                    .helper_models
+                    .helper_settings
                     .get(thread)
-                    .cloned()
+                    .and_then(|settings| settings.model.clone())
                     .or_else(|| {
                         let definition = record.thread_settings.helper_definition(Some(role))?;
                         Some(definition.model.as_ref()?.as_str().to_owned())

@@ -69,8 +69,8 @@ pub(crate) struct CodexRestoredHelper {
     pub(crate) newest_turn: CodexListedTurn,
     /// The spend already metered on it; zero until the caller reads it.
     pub(crate) prior_emitted: UsageAxisCounts,
-    /// The model its reopen named, `None` for one only listed or a reply naming none.
-    pub(crate) model: Option<String>,
+    /// The current settings reported at recovery.
+    pub(crate) settings: crate::delivery::children::CodexHelperSettings,
 }
 
 /// A live helper run, with the run it was started beneath, whether the service holds its
@@ -92,7 +92,7 @@ struct AdoptedHelper {
     has_lost_hook: bool,
     newest_turn: Option<CodexListedTurn>,
     open_wait: Option<String>,
-    model: Option<String>,
+    settings: crate::delivery::children::CodexHelperSettings,
 }
 
 impl CodexSessionEstablishment {
@@ -713,7 +713,7 @@ fn find_live_helpers(live_runs: &[LiveRunResume], loaded: &[String]) -> Vec<Adop
                 multi_agent_version: CodexMultiAgentVersion::V1,
                 newest_turn: None,
                 open_wait: None,
-                model: run.model_id.as_ref().map(|model| model.as_str().to_owned()),
+                settings: crate::delivery::children::CodexHelperSettings::default(),
             })
         })
         .collect()
@@ -765,7 +765,7 @@ async fn read_helper_newest_turns(
                 helper.open_wait = newest_turn.as_ref().and_then(read_codex_open_wait);
                 helper.newest_turn = newest_turn;
                 helper.multi_agent_version = reopened.multi_agent_version;
-                helper.model = reopened.model.or(helper.model.take());
+                helper.settings = reopened.settings;
             }
             Err(error) => {
                 tracing::warn!(
@@ -895,6 +895,6 @@ fn restore_helper(
         thread_id,
         newest_turn,
         prior_emitted: UsageAxisCounts::default(),
-        model: helper.model,
+        settings: helper.settings,
     })
 }

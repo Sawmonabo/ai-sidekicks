@@ -8,7 +8,10 @@ import type {
 } from "@ai-sidekicks/contracts/orchestration";
 
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
-import { RUN_STATE_EVENT_TYPES } from "@ai-sidekicks/contracts/transcript/operations";
+import {
+  RUN_STATE_EVENT_TYPES,
+  USAGE_RECEIPT_EVENT_TYPES,
+} from "@ai-sidekicks/contracts/transcript/operations";
 
 import type { Clock } from "#renderer/lib/clock.js";
 import { sessionAgentLists } from "#renderer/store/agents/list.js";
@@ -140,9 +143,11 @@ const CHILD_RUN_LINK_EVENT_KINDS: readonly SessionEventType[] = [
   "agent.run.effortReported",
   "agent.turn.completed",
   "agent.turn.interrupted",
+  "agent.turn.rerouted",
   "session.exchange.ended",
-  "usage.tokenCount.recorded",
-  "usage.cost.updated",
+  ...USAGE_RECEIPT_EVENT_TYPES,
+  "usage.contextWindow.updated",
+  "session.context.compacted",
   "agent.subagent.progress",
   "agent.subagent.backgrounded",
   "agent.subagent.foregrounded",

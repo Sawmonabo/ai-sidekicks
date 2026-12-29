@@ -13,9 +13,11 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::ports::MessageReceipt;
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReading;
 use sidekicks_provider::run::delivery::InboundDelivery;
+use uuid::Uuid;
 
 use super::{ClaudeDeliveryStream, ClaudeSessionStream};
 use crate::delivery::run_readings::ClaudeTakenMessage;
+use crate::run::prompts::ClaudeTakenPrompt;
 use crate::session::transport::declarations::{
     ClaudeCommandDrop, ClaudeCommandLifecycle, ClaudeCommandState,
 };
@@ -83,6 +85,19 @@ impl ClaudeDeliveryStream {
         }
     }
 
+    // The transcript records delivery only. It cannot start a turn, answer a
+    // request or confirm a resumed process that has not named its conversation.
+    pub(super) async fn report_recorded_prompt(&self, session: &ClaudeSessionStream, uuid: Uuid) {
+        if sidekicks_std::mutex_lock::lock(&session.resumed_conversation).is_some() {
+            return;
+        }
+        let id = uuid.to_string();
+        let taken = session
+            .lock_prompts()
+            .record_taken(session.session_id, &id, None);
+        self.report_receipt(session, &id, taken).await;
+    }
+
     // Only a prompt this session actually wrote can authorize a receipt.
     // Enqueue it before any await and keep the reader free to settle choices.
     pub(super) async fn report_taken(&self, session: &ClaudeSessionStream, uuid: &str) {
@@ -101,6 +116,15 @@ impl ClaudeDeliveryStream {
             }
             prompts.record_taken(session.session_id, uuid, lead)
         };
+        self.report_receipt(session, uuid, taken).await;
+    }
+
+    async fn report_receipt(
+        &self,
+        session: &ClaudeSessionStream,
+        uuid: &str,
+        taken: Option<ClaudeTakenPrompt>,
+    ) {
         let Some(taken) = taken else {
             return;
         };

@@ -12,6 +12,7 @@ use sidekicks_provider::driver::import::{ConversationRead, ImportedRow, Imported
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_provider::voice::call::SpokenMessage;
 
+use super::children::Children;
 use super::{RecordedItems, RecordedTurn, internal, map_item};
 use crate::app_server_protocol::{
     THREAD_REALTIME_LIST_METHOD, THREAD_TIMELINE_LIST_METHOD, ThreadRealtimeListParams,
@@ -20,6 +21,7 @@ use crate::app_server_protocol::{
 use crate::delivery::rows::{CodexRowRun, item_type};
 use crate::realtime::delegation;
 use crate::session::errors::{CODEX_INVALID_REQUEST_CODE, CodexError};
+use crate::session::history::record::activity::Activity;
 use crate::session::history::{CODEX_TURNS_PAGE_LIMIT, PageCursor, read_page};
 use crate::transport::connection::{
     CodexAppServerConnection, CodexPageCursors, unreadable_json_reply, unreadable_reply,
@@ -182,7 +184,9 @@ pub(super) async fn read(
         Receipts::default()
     };
     entries.reverse();
-    map_entries(request, shells, &entries, receipts).map(Some)
+    map_entries(connection, request, shells, &entries, receipts)
+        .await
+        .map(Some)
 }
 
 // Accepted model input has a different id from the displayed user item.
@@ -373,7 +377,7 @@ pub(super) async fn from_turns(
             .into_iter()
             .map(|item| Entry::Realtime { item }),
     );
-    map_entries(request, shells, &entries, history.receipts)
+    map_entries(connection, request, shells, &entries, history.receipts).await
 }
 
 fn item_time(item: &Map<String, Value>) -> Option<i64> {
@@ -630,7 +634,8 @@ pub(super) async fn terminal(
         .collect()
 }
 
-fn map_entries(
+async fn map_entries(
+    connection: &CodexAppServerConnection,
     request: &ConversationRead,
     shells: &Arc<[PathBuf]>,
     entries: &[Entry],
@@ -638,6 +643,7 @@ fn map_entries(
 ) -> Result<Vec<ImportedTurn>, CodexError> {
     let binding_id = mint_runtime_binding_id();
     let mut turns = Vec::<ImportedTurn>::new();
+    let mut children = Children::default();
     let mut open = None;
     let mut origins = Origins {
         receipts,
@@ -649,9 +655,12 @@ fn map_entries(
             Entry::Item { turn_id, item } if item_type(item) == Some(USER_MESSAGE_ITEM_TYPE) => {
                 origins.user(index, turn_id, item);
             }
-            Entry::TurnStarted { .. } | Entry::TurnCompleted { .. } | Entry::Item { .. } => {}
+            Entry::Item { item, .. } => children.note(&request.provider_session_id, item),
+            Entry::TurnStarted { .. } | Entry::TurnCompleted { .. } => {}
         }
     }
+    let mut activity = Activity::new(connection, &request.provider_session_id, None);
+    activity.descendants(&mut children, None);
     for (index, entry) in entries.iter().enumerate() {
         match entry {
             Entry::TurnStarted {
@@ -665,6 +674,7 @@ fn map_entries(
                 turn.end = recorded_codex_turn_end(turn.run_id, "inProgress", None);
                 turns.push(turn);
                 open = Some(turn_id);
+                activity.begin_turn(turn_id);
             }
             Entry::Realtime { item } => {
                 if origins
@@ -696,7 +706,7 @@ fn map_entries(
                     run_id: turn.run_id,
                     binding_id: binding_id.clone(),
                 };
-                map_item(turn, item, &run, shells)?;
+                map_item(turn, item, &run, shells, &mut activity).await?;
             }
             Entry::TurnCompleted {
                 turn_id,
@@ -711,5 +721,8 @@ fn map_entries(
             }
         }
     }
+    children
+        .append(connection, request, shells, &mut turns)
+        .await?;
     Ok(turns)
 }

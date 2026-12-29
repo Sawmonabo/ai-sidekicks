@@ -163,6 +163,8 @@ impl CodexExportedResponse {
                 conversation_id: thread_id.to_owned(),
                 turn_id: (!guardian).then_some(request.turn_id),
                 model_id,
+                request_model: request.request_model,
+                effort: request.effort,
                 service_tier,
                 counts,
                 observed_at_ms: request.at_ms,

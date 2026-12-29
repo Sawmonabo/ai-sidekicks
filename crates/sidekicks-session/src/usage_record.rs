@@ -21,7 +21,8 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, join_all};
 use sidekicks_contracts::event::usage::{
-    UsageCostSource, UsageCostUpdatedPayload, UsagePricedEvent, UsageTokenCountRecordedPayload,
+    UsageCostSource, UsageCostUpdatedPayload, UsagePricedEvent, UsageRunAttributedPayload,
+    UsageTokenCountRecordedPayload,
 };
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -37,7 +38,8 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::account::usage_turns::sightings::{
-    counted_record, is_sighting_passed_over, mark_sighting_statements, read_sighting_passed_over,
+    counted_record, is_sighting_passed_over, mark_sighting_statements, read_run_sighting_mark,
+    read_sighting_passed_over,
 };
 use sidekicks_provider::driver::run_control::HelperStopParams;
 use sidekicks_provider::port::usage_sink::{
@@ -71,9 +73,9 @@ pub(crate) mod reads;
 /// credential generation and its stored quota windows, a helper's run, a run's state, its admitted
 /// token limit and its token count, the turn a provider's turn id opened with the run's rollbacks
 /// and turns before it, a thread's prior counts, a session's thread tier and run at an instant,
-/// whether a sighting is passed over, the tokens of a record's row and a session limit changed
-/// after admission.
-pub const USAGE_RECORD_STATEMENT_CAPACITY: usize = 16;
+/// whether a sighting is passed over, its run assignment, the tokens of a record's row and
+/// a session limit changed after admission.
+pub const USAGE_RECORD_STATEMENT_CAPACITY: usize = 17;
 
 /// Why a usage reading or a quota window was not recorded.
 #[derive(Debug, thiserror::Error)]
@@ -235,7 +237,9 @@ impl UsageRecord {
             MeteredUsageOwner::Helper(subagent_id) => binding_id
                 .as_ref()
                 .and_then(|id| self.engine.helper_run(id, subagent_id)),
-            MeteredUsageOwner::Run | MeteredUsageOwner::Session => None,
+            MeteredUsageOwner::HelperRun { .. }
+            | MeteredUsageOwner::Run
+            | MeteredUsageOwner::Session => None,
         };
         let (target, is_passed_over, changed_limit) = self
             .pool
@@ -276,6 +280,7 @@ impl UsageRecord {
                 }
                 Some(subagent_id)
             }
+            MeteredUsageOwner::HelperRun { subagent_id, .. } => Some(subagent_id),
             MeteredUsageOwner::Run | MeteredUsageOwner::Session => None,
         };
         let mut payload = usage_row(session_id, &target, helper.clone(), &delta)?;
@@ -389,8 +394,8 @@ impl UsageRecord {
     }
 
     // Writes a usage row's sighting in one write, as the store was read: one `is_passed_over`
-    // writes only its mark, seen on the session's run where the row goes on one, passed over where
-    // it marked the request's record or its source's id was recorded already; any other writes
+    // writes its mark and, if the run first claims a session row, the immutable receipt beside it.
+    // A changed match refuses both statements and sends the reader around again. Any other writes
     // the row `delivery` builds with its record opened in the row's own write, which the row's
     // prelude refuses where the record holds the request by now. Either answers moved where the
     // store changed since it was read.
@@ -404,19 +409,69 @@ impl UsageRecord {
         if let Some(sighting) = sighting
             && is_passed_over
         {
-            let marked = self
-                .writer
-                .write(Vec::from(mark_sighting_statements(
+            let statements = if let Some(run_id) = payload.run_id {
+                let session_id = payload.session_id;
+                let account = payload.provider_account_id.clone();
+                let billing = payload.billing_turn.clone();
+                let sighting = sighting.clone();
+                let pending = self
+                    .pool
+                    .read(ReadLength::Short, move |reader| {
+                        read_run_sighting_mark(
+                            reader,
+                            &sighting,
+                            &account,
+                            session_id,
+                            run_id,
+                            billing.as_ref(),
+                        )
+                        .map_err(UsageRecordError::from)
+                    })
+                    .await?;
+                let [mark, replay] = pending.statements;
+                if let Some((event_id, record_id)) = pending.attribution {
+                    let assignment = UsageRunAttributedPayload {
+                        session_id,
+                        run_id,
+                        event_id,
+                    };
+                    return match self
+                        .dispatch
+                        .attribute_usage(assignment, pending.guard, mark)
+                        .await
+                    {
+                        Ok(()) => Ok(SightingWrite::PassedOver {
+                            counted_record: Some(record_id),
+                        }),
+                        Err(InboundDispatchError::Append(error))
+                            if error.refused_statement_index() == Some(SIGHTING_GUARD_INDEX) =>
+                        {
+                            Ok(SightingWrite::Moved)
+                        }
+                        Err(error) => Err(error.into()),
+                    };
+                }
+                vec![pending.guard, mark, replay]
+            } else {
+                Vec::from(mark_sighting_statements(
                     sighting,
                     &payload.provider_account_id,
                     Some(payload.session_id),
-                    payload.run_id,
+                    None,
                     payload.billing_turn.as_ref(),
-                )))
-                .await?;
-            return Ok(if is_sighting_passed_over(&marked) {
+                ))
+            };
+            let results = match self.writer.write(statements).await {
+                Ok(results) => results,
+                Err(error) if error.refused_statement_index() == Some(SIGHTING_GUARD_INDEX) => {
+                    return Ok(SightingWrite::Moved);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let marked = &results[usize::from(payload.run_id.is_some())..];
+            return Ok(if is_sighting_passed_over(marked) {
                 SightingWrite::PassedOver {
-                    counted_record: counted_record(&marked),
+                    counted_record: counted_record(marked),
                 }
             } else {
                 SightingWrite::Moved
@@ -641,9 +696,15 @@ impl UsageSink for UsageRecord {
         thread_id: String,
     ) -> BoxFuture<'_, Result<UsageAxisCounts, Box<dyn Error + Send + Sync>>> {
         async move {
+            let read_damaged_from_sequence = Arc::clone(&self.read_damaged_from_sequence);
             self.pool
                 .read(ReadLength::Short, move |reader| {
-                    read_prior_emitted(reader, session_id, &thread_id)
+                    read_prior_emitted(
+                        reader,
+                        read_damaged_from_sequence.as_ref(),
+                        session_id,
+                        &thread_id,
+                    )
                 })
                 .await
                 .map_err(Into::into)
@@ -711,6 +772,7 @@ fn usage_row(
         provider_account_id: target.provider_account_id.clone(),
         credential_generation: target.credential_generation,
         model_id: delta.request.model_id.clone(),
+        model_source: delta.request.model_source,
         subagent_id: helper,
         request_key: delta.request.request_key.clone(),
         speed: delta.request.speed.clone(),

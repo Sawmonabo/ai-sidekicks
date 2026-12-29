@@ -2,7 +2,7 @@ import { Fragment, useLayoutEffect } from "react";
 import { useListHighlight } from "#renderer/hooks/useListHighlight.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import { draftLineIn } from "../../draft-line/caret.js";
-import { type CommandListEntry, isDeclaredUnavailable } from "../entries.js";
+import { commandSpelling, type CommandListEntry, isDeclaredUnavailable } from "../entries.js";
 import type { LineChoice } from "../hooks/useCommandListTrigger.js";
 import { CommandListRow } from "./CommandListRow.js";
 
@@ -19,21 +19,30 @@ export function CommandListPopover(props: {
   };
   readonly text: string;
   readonly label?: string;
+  readonly blocked?: boolean;
   readonly onPick: (entry: CommandListEntry, completeOnly: boolean) => void;
   readonly children: React.ReactNode;
 }): React.JSX.Element | null {
   const { region, lineChoice, text, onPick, mention } = props;
   const pendingEntries = mention?.pendingEntries;
-  const scope = mention
-    ? structuralKey([mention.draftKey, String(mention.start)])
-    : (props.label ?? "Commands");
   const entries = pendingEntries ? [...props.entries, ...pendingEntries] : props.entries;
   const choices = props.entries.filter((entry) => !isDeclaredUnavailable(entry));
+  // Keep the catalog order and arrow traversal, even when a longer match comes first.
+  const exact = choices.find((entry) =>
+    entry.source === "skill"
+      ? entry.callForm === text
+      : (entry.source === "provider" || entry.source === "console") &&
+        "/" + commandSpelling(entry, text.slice(1)) === text,
+  );
+  const scope = mention
+    ? structuralKey([mention.draftKey, String(mention.start)])
+    : structuralKey([props.label ?? "Commands", exact?.key ?? "", props.blocked ? "blocked" : ""]);
   const { id, scroll, active, current, rowId, highlight, move } = useListHighlight(
     scope,
     entries,
     choices,
     pendingEntries,
+    props.blocked ? null : exact,
   );
   const choose = (event: Pick<KeyboardEvent, "key">): boolean => {
     if (event.key === "Enter" || event.key === "Tab") {
@@ -43,9 +52,8 @@ export function CommandListPopover(props: {
         !mention &&
         event.key === "Enter" &&
         ((active.source === "argument" && active.text.trimEnd() === text.trimEnd()) ||
-          (active.source === "provider" &&
-            [active.name, ...(active.aliases ?? [])].some((name) => text === "/" + name)) ||
-          (active.source === "console" && text === "$" + active.name))
+          (active.source === "provider" && active === exact) ||
+          (active.source === "console" && text === "$" + commandSpelling(active, text.slice(1))))
       )
         return false;
       onPick(active, event.key === "Tab");

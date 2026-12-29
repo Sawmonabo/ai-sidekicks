@@ -53,6 +53,46 @@ pub enum ChildRunProvenance {
     WorkflowStep,
 }
 
+/// What the provider or caller established about one model or effort value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum RunSettingSource {
+    /// From the agent's saved binding.
+    SavedDefault,
+    /// Asked for by the caller.
+    Requested,
+    /// Resolved by the provider at creation.
+    ResolvedAtLaunch,
+    /// Observed in the conversation's settings.
+    Configured,
+    /// The provider redirected the turn to this model.
+    Rerouted,
+    /// Reported for a completed model request.
+    Execution,
+}
+
+/// Model and effort can come from different observations. Omit an unknown source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunSettingSources {
+    /// Evidence for the model.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "RunSettingSource")]
+    pub model: Option<RunSettingSource>,
+    /// Evidence for the reasoning effort, including an explicit report of no level.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "RunSettingSource")]
+    pub effort: Option<RunSettingSource>,
+}
+
 literal! {
     /// The state a run is created in, which `agent.run.queued` enters.
     pub enum AgentRunQueuedNewState = "queued";
@@ -184,6 +224,9 @@ pub struct ProviderChildStart {
     )]
     #[schemars(with = "ProviderToken")]
     pub effort: Option<ProviderToken>,
+    /// Where the launch values came from.
+    #[serde(default)]
+    pub setting_sources: RunSettingSources,
     /// The provider's call that started this run of the helper, where the provider names one.
     #[serde(
         default,
@@ -358,6 +401,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           came to be.",
     definitions: &[
         Definition::read::<ChildRunProvenance>(),
+        Definition::read::<RunSettingSource>(),
+        Definition::read::<RunSettingSources>(),
         Definition::read::<WorkflowTeamMember>(),
         Definition::read::<WorkflowAgentOpening>(),
         Definition::read::<ProviderChildStart>(),

@@ -480,8 +480,13 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                 .await
             {
                 Ok(executable) => {
-                    run_claude_one_turn(&self.launcher, &executable, &self.shell_lines, request)
-                        .await
+                    Box::pin(run_claude_one_turn(
+                        &self.launcher,
+                        &executable,
+                        &self.shell_lines,
+                        request,
+                    ))
+                    .await
                 }
                 Err(error) => ClaudeOneTurnOutcome {
                     reply: Err(error.into()),
