@@ -1,5 +1,5 @@
 .meridian-keymap__filter {
-  flex: 1 1 30ch;
+  flex: 1 1 24ch;
   min-inline-size: 0;
 }
 
@@ -14,6 +14,7 @@
   --meridian-settings-description-measure: 84ch;
   display: flex;
   flex: 2 1 48ch;
+  min-inline-size: 0;
   flex-direction: column;
   gap: var(--meridian-space-1);
 }
@@ -36,14 +37,24 @@
   --meridian-refusal-inline-margin-block-start: 0;
   --meridian-refusal-quiet-color: var(--meridian-red-text);
   --meridian-refusal-quiet-font-size: var(--meridian-text-sm);
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-1);
   padding: var(--meridian-space-2);
-  border-block-start: 1px solid var(--meridian-edge);
   border-radius: var(--meridian-radius-md);
   overflow-wrap: anywhere;
   transition: background var(--meridian-motion-quick) var(--meridian-ease-settle);
+}
+
+/* The rule follows the text edges while the rounded hover extends into the gutter. */
+.meridian-keymap__row::before {
+  content: "";
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: var(--meridian-space-2);
+  border-block-start: 1px solid var(--meridian-edge);
+  pointer-events: none;
 }
 
 .meridian-keymap__row:is(:hover, :focus-within) {
@@ -71,7 +82,7 @@
 
 .meridian-keymap__text {
   --meridian-settings-description-measure: none;
-  flex: 1 1 18ch;
+  flex: 1 1 32ch;
   min-inline-size: 0;
 }
 
@@ -82,7 +93,8 @@
 }
 
 .meridian-keymap__keys {
-  flex: 0 1 clamp(12rem, 44%, 22rem);
+  min-inline-size: 0;
+  max-inline-size: 100%;
   margin-inline-start: auto;
   justify-content: flex-end;
   min-block-size: var(--meridian-space-6);
@@ -91,6 +103,7 @@
 }
 
 .meridian-keymap__controls {
+  justify-content: flex-end;
   gap: var(--meridian-space-1);
 }
 

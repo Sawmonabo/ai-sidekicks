@@ -18,7 +18,7 @@ import type { ComposerHeldDraft } from "../../held-draft/holder.js";
 import { leadChangeFor } from "../../chips/lead-change.js";
 import { carriesNothing } from "../send/router.js";
 import { composerDraftKey } from "../draft-key.js";
-import { useComposerDraftText } from "../../hooks/useComposerDraftText.js";
+import { useComposerDraft } from "../../hooks/useComposerDraft.js";
 import { SendIconButton } from "../../components/SendIconButton.js";
 import type { SendController } from "../send/controller-contract.js";
 import { useSendControllerReading } from "../hooks/useSendControllerReading.js";
@@ -48,11 +48,12 @@ export function SendButton(props: SendButtonProps): React.JSX.Element {
   const change = leadChangeFor(props.sessionStore);
   const { isWriting } = useSyncExternalStore(change.subscribe, change.snapshot);
   // Subscribed so the circle dims and lights as the line empties and fills.
-  const draft = useComposerDraftText(
+  const held = useSyncExternalStore(props.heldDraft.subscribe, props.heldDraft.snapshot);
+  const empty = useComposerDraft(
     props.draftStore,
     composerDraftKey(props.sessionStore.sessionId),
+    (entry) => props.hasPendingFiles !== true && carriesNothing(entry?.text ?? "", held.extras),
   );
-  const held = useSyncExternalStore(props.heldDraft.subscribe, props.heldDraft.snapshot);
   useSendKeybinding(props.region, controller.send);
   const failed: ExtendedRefusal | undefined = lateRefusal ?? refusal;
   const command =
@@ -66,7 +67,7 @@ export function SendButton(props: SendButtonProps): React.JSX.Element {
       <SendIconButton
         type="button"
         size="regular"
-        isEmpty={props.hasPendingFiles !== true && carriesNothing(draft.text, held.extras)}
+        isEmpty={empty}
         isSending={isSending}
         isDisabled={isWriting || props.waitingForFiles === true}
         onPress={() => {

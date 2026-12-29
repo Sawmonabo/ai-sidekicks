@@ -1,17 +1,30 @@
-/* Keep the same wrap point for the pending slot and the longest installed editor name. */
-.meridian-settings-row[data-settings-control="editor"] > .meridian-settings-row__choice {
-  box-sizing: border-box;
-  inline-size: min(34ch, 100%);
-  min-block-size: max(
-    var(--meridian-touch-floor, 0px),
-    var(--meridian-settings-action-height, var(--meridian-space-6))
-  );
-  font-size: var(--meridian-text-sm);
-  font-weight: 500;
-  white-space: normal;
-  overflow-wrap: anywhere;
+/* Keep the same trailing column and wrap point from the first read through later picks. */
+.meridian-settings-row:is(
+  [data-settings-control="editor"],
+  [data-settings-control="commit-text-model"],
+  [data-settings-control="default-checkout"]
+) {
+  /* The settings file can still be pending before the delayed loading line appears. */
+  &:has(> .meridian-settings-row__text:only-child)::after {
+    content: "";
+  }
 
-  &:is(span) {
+  &:has(> .meridian-settings-row__text:only-child)::after,
+  & > :is(.meridian-settings-row__choice, .meridian-loading-notice) {
+    box-sizing: border-box;
+    flex: none;
+    inline-size: min(34ch, 100%);
+    min-block-size: max(
+      var(--meridian-touch-floor, 0px),
+      var(--meridian-settings-action-height, var(--meridian-space-6))
+    );
+    font-size: var(--meridian-text-sm);
+    font-weight: 500;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  & > span:is(.meridian-settings-row__choice, .meridian-loading-notice) {
     display: flex;
     align-items: center;
   }

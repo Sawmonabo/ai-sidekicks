@@ -23,7 +23,7 @@ import { commandControlId, renewalControlId, voiceControlId } from "#renderer/ro
 import type { SettingsControl, SettingsControlWith } from "../../types.js";
 import { hasPastedCredential } from "./account-readout.js";
 import { placeName } from "#renderer/lib/place.js";
-import { installationState, installationWords } from "./command/place.js";
+import { installationState } from "./command/place.js";
 import type { VoiceKind } from "@ai-sidekicks/contracts/voice";
 import { readinessForProvider } from "./quota-rows.js";
 
@@ -39,18 +39,15 @@ export function sectionControls(section: ProviderSection): Readonly<{
   protected: Required<SettingsControl>;
 }> {
   const { provider, name, autoCompactPercent } = section;
-  const state = installationState(section);
-  const reason =
-    state === "notInstalled"
-      ? `Install the ${name} command to turn this on.`
-      : installationWords(state);
   const heading = name;
   return {
     available: {
       id: provider + "-available",
       label: "Available for new sessions",
       heading,
-      ...(state === "installed" ? {} : { hint: reason }),
+      ...(installationState(section) === "notInstalled"
+        ? { hint: `Install the ${name} command to turn this on` }
+        : {}),
     },
     settings: { id: `${provider}-settings`, label: "Session settings", heading },
     parallel: {
@@ -99,10 +96,9 @@ export function commandControl(
     id: commandControlId(section.provider, place),
     heading: section.name,
     label: place === undefined ? "Command" : `Command · ${placeName(place)}`,
-    hint:
-      place === undefined
-        ? "The command is checked again when the path changes."
-        : "Sessions use the command installed where the project folder lives.",
+    ...(place === undefined
+      ? {}
+      : { hint: "Sessions use the command where the project folder lives" }),
   };
 }
 

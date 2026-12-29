@@ -23,9 +23,7 @@ export function AccountMaintenance({
     preferences.settings;
   const starting = keepAccountsFresh && startUsageWindowsAutomatically;
   const wakeLines = [
-    starting
-      ? wake.hint
-      : `Turn on “${keepAccountsFresh ? start.label : fresh.label}” first to wake this computer when a window resets.`,
+    starting ? wake.hint : `Turn on “${keepAccountsFresh ? start.label : fresh.label}” first`,
   ];
   const helper = bridge.app.wakeHelper;
   if (helper !== undefined) {
@@ -46,10 +44,7 @@ export function AccountMaintenance({
         preferences={preferences}
         member="keepAccountsFresh"
         control={fresh}
-        descriptionLines={[
-          fresh.hint,
-          "For some token accounts, each check sends a short, billable message. Check now still works when this is off.",
-        ]}
+        descriptionLines={[fresh.hint]}
         isPastLoadingDelay={isPastLoadingDelay}
       />
       <div className="meridian-settings-provider-group__nested">

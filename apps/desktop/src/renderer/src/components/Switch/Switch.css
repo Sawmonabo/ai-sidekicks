@@ -8,19 +8,31 @@
   display: inline-flex;
   flex: 0 0 auto;
   align-items: center;
+  justify-content: center;
+  inline-size: max-content;
+  block-size: max-content;
+  border-radius: var(--meridian-space-4);
+  cursor: pointer;
+}
+
+/* The touch target can grow in either direction. The thumb travels inside the track alone. */
+.meridian-switch__track {
+  box-sizing: border-box;
+  display: flex;
+  flex: none;
+  align-items: center;
   inline-size: calc(var(--meridian-space-4) * 2);
   block-size: var(--meridian-space-4);
   padding: 1px;
   background: var(--meridian-surface-sunken);
   border: 1px solid var(--meridian-edge-strong);
-  border-radius: var(--meridian-space-4);
-  cursor: pointer;
+  border-radius: inherit;
   transition:
     background-color var(--meridian-motion-quick) var(--meridian-ease-settle),
     border-color var(--meridian-motion-quick) var(--meridian-ease-settle);
 }
 
-.meridian-switch[data-checked] {
+.meridian-switch[data-checked] .meridian-switch__track {
   background: color-mix(in oklab, var(--meridian-accent) 20%, var(--meridian-surface));
   border-color: var(--meridian-accent-text);
 }

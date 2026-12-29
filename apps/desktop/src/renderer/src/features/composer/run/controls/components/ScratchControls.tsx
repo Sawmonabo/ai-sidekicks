@@ -20,7 +20,7 @@ import {
   type RunControlCommandRow,
 } from "../contributions/commands.js";
 import type { RunControlDispatchState } from "../hooks/useRunControlDispatch.js";
-import { useComposerDraftText } from "#renderer/features/composer/hooks/useComposerDraftText.js";
+import { useComposerDraft } from "#renderer/features/composer/hooks/useComposerDraft.js";
 import { composerDraftKey } from "#renderer/features/composer/draft-line/draft-key.js";
 import { leadRunOf, runForControls } from "../lead-run.js";
 import { RUN_CONTROL_PRESENTATION } from "../presentation.js";
@@ -36,8 +36,11 @@ export function ScratchControls(
 ): React.JSX.Element {
   const { bridge, sessionStore, item, interrupt } = props;
   const { dispatchState } = props;
-  const draft = useComposerDraftText(props.draftStore, composerDraftKey(sessionStore.sessionId));
-  const composing = props.needsLine || draft.text.length !== 0;
+  const composing = useComposerDraft(
+    props.draftStore,
+    composerDraftKey(sessionStore.sessionId),
+    (entry) => props.needsLine || entry !== undefined,
+  );
   const target = useComposerAddress(sessionStore);
   const runs = useSessionPartition(sessionStore, "run");
   const admitted = useSessionStore(sessionStore, (state) =>

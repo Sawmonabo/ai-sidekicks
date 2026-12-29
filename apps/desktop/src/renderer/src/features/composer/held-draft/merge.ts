@@ -72,6 +72,11 @@ export function orderedAttachments(
   return ordered;
 }
 
+/** Whether a change to the line can affect an existing pick. */
+export function hasPickedMentions(extras: SessionDraftExtras | undefined): boolean {
+  return Boolean(extras?.recipients || extras?.mentions || extras?.fileMentions || extras?.agents);
+}
+
 /** Retain picks with their words, including the address of a partly edited recipient ID. */
 export function withPickedMentions(
   extras: SessionDraftExtras,
@@ -79,12 +84,7 @@ export function withPickedMentions(
   ...added: readonly (SessionDraftExtras | undefined)[]
 ): SessionDraftExtras {
   const sources = [extras, ...added];
-  if (
-    !sources.some(
-      (source) => source?.recipients || source?.mentions || source?.fileMentions || source?.agents,
-    )
-  )
-    return extras;
+  if (!sources.some(hasPickedMentions)) return extras;
   const recipients = sessionPicks(text, sources, "recipients");
   const mentions = sessionPicks(text, sources, "mentions");
   const paths = sources.flatMap((source) => source?.fileMentions ?? []);

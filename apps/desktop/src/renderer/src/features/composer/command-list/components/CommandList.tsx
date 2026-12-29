@@ -5,7 +5,14 @@ import type {
   SessionCommandChoice,
   SessionServerPrompt,
 } from "@ai-sidekicks/contracts/session/controls/methods";
-import { useCallback, useContext, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useContext,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import {
@@ -36,14 +43,20 @@ import { listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
 import { useSkillListState } from "#renderer/store/skills/hooks/useSkillListState.js";
 import type { ComposerHeldDraft } from "../../held-draft/holder.js";
+import { hasPickedMentions } from "../../held-draft/merge.js";
+import { useComposerDraft } from "../../hooks/useComposerDraft.js";
 import { ComposerLeadContext } from "../../chips/hooks/useComposerLead.js";
-import { readSlashCommandName, splitFirstWord } from "../../slash-command-syntax.js";
+import {
+  readSlashCommandName,
+  splitFirstWord,
+  startsCommandOrSkill,
+} from "../../slash-command-syntax.js";
 import { useComposerAddress } from "../../hooks/useComposerAddress.js";
 import type { ComposerTarget } from "../../target.js";
 import { draftLineIn } from "../../draft-line/caret.js";
 import { composerDraftKey } from "../../draft-line/draft-key.js";
 import { readComposerCommands } from "../registry-view.js";
-import { useCommandListTrigger } from "../hooks/useCommandListTrigger.js";
+import { useCommandListTrigger, type LineChoice } from "../hooks/useCommandListTrigger.js";
 import { composeCommandList, filterCommandList, type CommandListEntry } from "../entries.js";
 import { useProviderCommandEnumeration } from "../hooks/useProviderCommandEnumeration.js";
 import type { ComposerCommandLineHandlers } from "../line-handlers.js";
@@ -118,8 +131,72 @@ type CommandChoicesProps = PickerProps &
     readonly target: ComposerTarget | undefined;
   };
 
-function CommandPicker(
-  props: CommandChoicesProps & { readonly section: ProviderSection | undefined },
+type CommandPickerProps = CommandChoicesProps & { readonly section: ProviderSection | undefined };
+
+function CommandPicker(props: CommandPickerProps): React.JSX.Element | null {
+  const { region, bridge, target, commandEnumeration, draftStore, draftKey, heldDraft } = props;
+  // Editing an existing pick can drop it even when the new text has no marker.
+  const hasPicks = useSyncExternalStore(heldDraft.subscribe, () =>
+    hasPickedMentions(heldDraft.snapshot().extras),
+  );
+  const text = useComposerDraft(draftStore, draftKey, (entry) => {
+    const value = entry?.text ?? "";
+    return hasPicks ||
+      props.choices !== undefined ||
+      startsCommandOrSkill(value) ||
+      value.includes("@")
+      ? value
+      : "";
+  });
+  const lineChoice = useRef<((event: KeyboardEvent) => boolean) | undefined>(undefined);
+  const trigger = useCommandListTrigger(
+    region,
+    draftStore,
+    draftKey,
+    text,
+    lineChoice,
+    props.choices === undefined ? undefined : props.dismissAnswer,
+  );
+  useLayoutEffect(() => {
+    if (hasPicks) heldDraft.updateMentions(text);
+  }, [hasPicks, heldDraft, text]);
+  // Sending still resolves slash commands and mentions with the list closed.
+  const isOpen = trigger.prefix !== undefined;
+  const spelling = readSlashCommandName(text);
+  const reading = useProviderCommandEnumeration({
+    enumeration: commandEnumeration,
+    sessionStore: props.sessionStore,
+    bridge,
+    target,
+    isOpen: isOpen || spelling !== undefined,
+  });
+  const directory = useSessionDirectory(
+    sessionDirectoryFeedFor(bridge),
+    text.includes("@") || (isOpen && target !== undefined),
+  );
+  if (!isOpen && trigger.mention === undefined && props.choices === undefined) return null;
+  return (
+    <CommandResults
+      {...props}
+      {...trigger}
+      text={text}
+      lineChoice={lineChoice}
+      reading={reading}
+      directory={directory}
+      spelling={spelling}
+    />
+  );
+}
+
+function CommandResults(
+  props: CommandPickerProps &
+    ReturnType<typeof useCommandListTrigger> & {
+      readonly text: string;
+      readonly spelling: string | undefined;
+      readonly lineChoice: LineChoice;
+      readonly reading: ReturnType<typeof useProviderCommandEnumeration>;
+      readonly directory: ReturnType<typeof useSessionDirectory>;
+    },
 ): React.JSX.Element | null {
   const {
     region,
@@ -132,28 +209,18 @@ function CommandPicker(
     commandLineHandlers,
     route,
     sendLine,
-  } = props;
-  const lineChoice = useRef<((event: KeyboardEvent) => boolean) | undefined>(undefined);
-  const { prefix, text, dismiss, mention } = useCommandListTrigger(
-    region,
-    draftStore,
-    draftKey,
+    prefix,
+    text,
+    dismiss,
+    mention,
     lineChoice,
-    props.choices === undefined ? undefined : props.dismissAnswer,
-  );
+    reading,
+    directory,
+    spelling,
+  } = props;
   const [selected, setSelected] = useState<{ prompt: SessionServerPrompt; line: string }>();
-  useLayoutEffect(() => {
-    heldDraft.updateMentions(text);
-  }, [heldDraft, text]);
   const isOpen = prefix !== undefined;
   const { rest } = splitFirstWord(text);
-  const reading = useProviderCommandEnumeration({
-    enumeration: commandEnumeration,
-    sessionStore: props.sessionStore,
-    bridge,
-    target,
-    isOpen: isOpen || readSlashCommandName(text) !== undefined,
-  });
   const list =
     reading.phase === "served" && reading.list.sessionId === target?.sessionId
       ? reading.list
@@ -161,7 +228,6 @@ function CommandPicker(
   const controls = useContext(ComposerControlsContext);
   const speed = controls?.read("fast");
   const scope = commandScope(props.providerName, props.section, list, speed);
-  const spelling = readSlashCommandName(text);
   const resolved =
     prefix === undefined || spelling === undefined ? undefined : resolveCommand(spelling, scope);
   const argumentWord = rest !== "" && resolved?.kind === "control" ? resolved.word : undefined;
@@ -178,10 +244,6 @@ function CommandPicker(
     projectLists,
     projectListFeedFor(bridge),
     (isOpen || mention !== undefined) && target === undefined && props.projectId !== undefined,
-  );
-  const directory = useSessionDirectory(
-    sessionDirectoryFeedFor(bridge),
-    text.includes("@") || (isOpen && target !== undefined),
   );
   const mentions = useMentionEntries(
     bridge,
@@ -496,7 +558,7 @@ function CommandPicker(
       ? drafts.projects.find((entry) => entry.projectId === projectId)
       : undefined;
   const entries = composeCommandList({
-    persistent: readSlashCommandName(text) !== undefined ? control?.description : undefined,
+    persistent: spelling !== undefined ? control?.description : undefined,
     place: session?.place ?? project?.place,
     runnableCommands: readComposerCommands(route, commandLineHandlers).runnableCommands,
     ...scope,

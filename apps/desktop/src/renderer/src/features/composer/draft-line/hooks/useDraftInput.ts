@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useRef } from "react";
 import type { DraftEntry, DraftStore } from "#renderer/store/drafts.js";
-import { useComposerDraftText } from "../../hooks/useComposerDraftText.js";
+import { useComposerDraft } from "../../hooks/useComposerDraft.js";
 import { lineSelection, restoreSelection } from "../caret.js";
 
 /** Capture the actual selection before paste, typing or deletion, including identical lines.
@@ -14,7 +14,8 @@ export function useDraftInput(
   onChange: React.ChangeEventHandler<HTMLTextAreaElement>;
 } {
   const fieldRef = useRef<HTMLTextAreaElement | null>(null);
-  const { entry: rendered, text } = useComposerDraftText(store, draftKey);
+  // Equal text can belong to separate edits with different selections.
+  const rendered = useComposerDraft(store, draftKey, (entry) => entry);
   useLayoutEffect(() => {
     const field = fieldRef.current;
     if (field && rendered && field.value === rendered.text)
@@ -64,5 +65,5 @@ export function useDraftInput(
     },
     [store, draftKey, remember],
   );
-  return { fieldRef, onChange, value: text };
+  return { fieldRef, onChange, value: rendered?.text ?? "" };
 }

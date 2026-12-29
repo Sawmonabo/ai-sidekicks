@@ -32,36 +32,29 @@ export function ReadinessRow({
   return (
     <div className="meridian-settings-provider__identity">
       <h3 className="meridian-settings-provider__title">{section.name}</h3>
-      <span
-        className="meridian-settings-provider__installation"
-        data-installed={state === "installed"}
-      >
-        {installationWords(state)}
-      </span>
+      <span>{installationWords(state)}</span>
       {status !== undefined && (
-        <>
-          {" · "}
-          <HoverLabel
-            textRole="description"
-            text={
-              readiness?.observedAt === undefined
-                ? undefined
-                : `Last checked ${formatZonedDateTime(readiness.observedAt, clockLocale)}`
+        <HoverLabel
+          textRole="description"
+          text={
+            readiness?.observedAt === undefined
+              ? undefined
+              : `Last checked ${formatZonedDateTime(readiness.observedAt, clockLocale)}`
+          }
+        >
+          <span
+            className={
+              hasAccounts && readiness?.state !== "authenticated"
+                ? "meridian-settings-provider__attention"
+                : undefined
             }
           >
-            <span
-              className={
-                hasAccounts && readiness?.state !== "authenticated"
-                  ? "meridian-settings-provider__attention"
-                  : undefined
-              }
-            >
-              {status}
-            </span>
-          </HoverLabel>
-        </>
+            {"· "}
+            {readiness?.state === "indeterminate" && "Sign-in · "}
+            {status}
+          </span>
+        </HoverLabel>
       )}
-      {state === "installed" && !section.availableForNewSessions && " · Off for new sessions"}
     </div>
   );
 }

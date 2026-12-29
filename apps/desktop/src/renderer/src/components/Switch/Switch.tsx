@@ -39,7 +39,9 @@ export function Switch(props: SwitchProps): React.JSX.Element {
         props.onCheckedChange(checked);
       }}
     >
-      <BaseSwitch.Thumb className="meridian-switch__thumb" />
+      <span className="meridian-switch__track">
+        <BaseSwitch.Thumb className="meridian-switch__thumb" />
+      </span>
     </BaseSwitch.Root>
   );
   if (props.label === undefined) {

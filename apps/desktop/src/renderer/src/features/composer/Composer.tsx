@@ -79,7 +79,7 @@ import {
 } from "./run/controls/hooks/useLeadRunControls.js";
 import { useServeComposerRequests } from "./hooks/useServeComposerRequests.js";
 import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
-import { useComposerDraftText } from "./hooks/useComposerDraftText.js";
+import { useComposerDraft } from "./hooks/useComposerDraft.js";
 import { SendIconButton } from "./components/SendIconButton.js";
 import { ComposerMeterStrip } from "./components/ComposerMeterStrip.js";
 import {
@@ -548,7 +548,16 @@ function FirstMessage(
     );
   }, [props, composition, lineCaret, clock, sections, controls, draftStore, draftId]);
   useSendKeybinding(region, send);
-  const draft = useComposerDraftText(draftStore, draftId);
+  const empty = useComposerDraft(
+    draftStore,
+    draftId,
+    (entry) => (staging?.snapshot.pending.length ?? 0) === 0 && !entry?.text.trim(),
+  );
+  const showFailure = useComposerDraft(
+    draftStore,
+    draftId,
+    (entry) => failure !== undefined && entry === failure.line,
+  );
   return (
     <ComposerControlsContext value={controls}>
       <section
@@ -576,7 +585,7 @@ function FirstMessage(
             {...staging}
           />
         )}
-        {failure !== undefined && failure.line === draftStore.read(draftId) ? (
+        {failure !== undefined && showFailure ? (
           <InlineRefusal {...failure.refusal} isQuiet attempt={failure} />
         ) : null}
         <MessageLine
@@ -588,9 +597,7 @@ function FirstMessage(
             <SendIconButton
               type="button"
               size="regular"
-              isEmpty={
-                draft.text.trim().length === 0 && (staging?.snapshot.pending.length ?? 0) === 0
-              }
+              isEmpty={empty}
               isSending={sending}
               isDisabled={props.start === undefined && props.chooseModel === undefined}
               onPress={() => {

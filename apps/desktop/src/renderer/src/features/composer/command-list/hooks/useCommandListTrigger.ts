@@ -6,7 +6,6 @@ import type { DraftStore } from "#renderer/store/drafts.js";
 import { mentionAtCaret } from "#renderer/store/session/mentions.js";
 import { draftLineIn } from "../../draft-line/caret.js";
 import { readCommandListPrefix } from "../../slash-command-syntax.js";
-import { useComposerDraftText } from "../../hooks/useComposerDraftText.js";
 
 /** The popup can handle a draft keystroke without moving focus off the line. */
 export type LineChoice = React.RefObject<((event: KeyboardEvent) => boolean) | undefined>;
@@ -16,15 +15,14 @@ export function useCommandListTrigger(
   region: React.RefObject<HTMLElement | null>,
   draftStore: DraftStore,
   draftKey: string,
+  text: string,
   lineChoice: LineChoice,
   dismissAnswer: (() => void) | undefined,
 ): {
-  readonly text: string;
   readonly prefix: string | undefined;
   readonly mention: ReturnType<typeof mentionAtCaret>;
   readonly dismiss: () => void;
 } {
-  const { text, read } = useComposerDraftText(draftStore, draftKey);
   const controls = useContext(ComposerControlsContext);
   const [dismissed, setDismissed] = useState<Dismissed>();
   const closed = useMemo(
@@ -34,21 +32,40 @@ export function useCommandListTrigger(
   useLayoutEffect(() => {
     if (closed !== dismissed) setDismissed(closed);
   }, [closed, dismissed]);
-  const [selection, setSelection] = useState<{ text: string; end: number }>();
+  const [selection, setSelection] = useState<MentionSelection>();
   useEffect(() => {
     const line = region.current === null ? null : draftLineIn(region.current);
     if (line === null) return;
-    const changed = () => setSelection({ text: line.value, end: line.selectionStart });
+    // End of line is the default. An override either opens a midline mention
+    // or suppresses the final word's picker while the caret is elsewhere.
+    let previous: MentionSelection | undefined;
+    const changed = () => {
+      const value = line.value;
+      const end = line.selectionStart;
+      let next: MentionSelection | undefined;
+      if (end !== value.length && value.includes("@")) {
+        if (mentionAtCaret(value, end)) next = { text: value, end };
+        else if (mentionAtCaret(value, value.length)) next = { text: value, end: 0 };
+      }
+      if (previous?.text === next?.text && previous?.end === next?.end) return;
+      previous = next;
+      setSelection(next);
+    };
+    changed();
+    line.addEventListener("input", changed);
     line.addEventListener("selectionchange", changed);
-    return () => line.removeEventListener("selectionchange", changed);
+    return () => {
+      line.removeEventListener("input", changed);
+      line.removeEventListener("selectionchange", changed);
+    };
   }, [region]);
   const end = selection?.text === text ? selection.end : text.length;
-  const candidate = mentionAtCaret(text, end);
+  const candidate = text.includes("@") ? mentionAtCaret(text, end) : undefined;
   const start = candidate?.start;
   const mention = start !== undefined && closed?.starts.includes(start) ? undefined : candidate;
   const prefix = closed?.command || candidate ? undefined : readCommandListPrefix(text);
   const dismiss = useCallback(() => {
-    const value = read();
+    const value = draftStore.read(draftKey)?.text ?? "";
     setDismissed((previous) => {
       const starts = [...(afterEdit(previous, draftStore, draftKey, value)?.starts ?? [])];
       const command = readCommandListPrefix(value) !== undefined;
@@ -58,7 +75,7 @@ export function useCommandListTrigger(
       return { draftStore, draftKey, text: value, starts, command };
     });
     dismissAnswer?.();
-  }, [read, draftStore, draftKey, start, dismissAnswer]);
+  }, [draftStore, draftKey, start, dismissAnswer]);
   const isOpen = mention !== undefined || prefix !== undefined || dismissAnswer !== undefined;
   useBrowserBack(
     "list",
@@ -115,7 +132,12 @@ export function useCommandListTrigger(
       line.removeEventListener("blur", blur);
     };
   }, [isOpen, region, lineChoice, dismiss]);
-  return { prefix, text, dismiss, mention };
+  return { prefix, dismiss, mention };
+}
+
+interface MentionSelection {
+  readonly text: string;
+  readonly end: number;
 }
 
 interface Dismissed {

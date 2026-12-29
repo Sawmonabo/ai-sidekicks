@@ -28,7 +28,7 @@ export function applyComposerControl(
   }
   if (name === "voice" && argument.toLowerCase() === "settings")
     return Promise.resolve(commandUnavailable(name, "Voice settings aren’t available here"));
-  if (name === "fast" || name === "level" || name === "plan")
+  if (name === "account" || name === "fast" || name === "level" || name === "plan")
     return Promise.resolve(commandUnavailable(name));
   if (name !== "model" && name !== "effort" && name !== "persistent") return undefined;
   const cause =

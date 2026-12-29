@@ -51,7 +51,7 @@ export const MAC_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   wakeHelper: {
     ...WAKE_HELPER,
     turnedOff:
-      "The wake helper is turned off in System Settings › General › Login Items & Extensions, so this Mac starts the window at the next wake.",
+      "Wake helper off in System Settings › General › Login Items & Extensions · Window starts when this Mac wakes",
   },
   requestMicrophone: async () => {
     const status = systemPreferences.getMediaAccessStatus("microphone");

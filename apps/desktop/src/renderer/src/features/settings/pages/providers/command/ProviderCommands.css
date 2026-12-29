@@ -57,18 +57,22 @@
 
 .meridian-provider-command__summary {
   justify-content: space-between;
-  padding-block-end: var(--meridian-space-3);
-  border-block-end: 1px solid var(--meridian-edge);
+}
+
+.meridian-provider-command__summary:not(:last-child) {
+  margin-block-end: var(--meridian-space-2);
 }
 
 .meridian-provider-command__availability {
   min-inline-size: 0;
+  margin-inline-start: auto;
 }
 
-.meridian-provider-command__hint {
-  margin: var(--meridian-space-2) 0;
-  color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-sm);
+/* Keep the switch on the trailing edge when the status needs its own line. */
+@container provider (width < 34rem) {
+  .meridian-provider-command__availability {
+    flex-basis: 100%;
+  }
 }
 
 .meridian-provider-command__places {
@@ -144,7 +148,7 @@
   }
 
   .meridian-provider-command__columns {
-    margin-block-end: var(--meridian-space-2);
+    margin-block: var(--meridian-space-2);
   }
 
   .meridian-provider-command__version {

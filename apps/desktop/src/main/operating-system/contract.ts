@@ -68,7 +68,7 @@ export interface ApplicationMenuParts {
 /** Both hosts that require an administrator use the same wake switch. */
 export const WAKE_HELPER = {
   disclosure:
-    "Turning this on asks once for administrator approval to install a helper that only schedules wakes. Turning it off asks for approval to remove it.",
+    "The helper only schedules wakes · Administrator approval required once to install and again to remove it",
   missing: "The wake helper is missing. Turn this off and on to install it again.",
 } as const;
 

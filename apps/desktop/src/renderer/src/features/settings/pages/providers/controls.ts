@@ -17,17 +17,17 @@ export const ACCOUNT_MAINTENANCE: Readonly<
   fresh: {
     id: "keep-accounts-fresh",
     label: "Keep accounts fresh",
-    hint: "Checks limits every five minutes for all eligible accounts, even when you’re not using them. Providers can renew supported sign-ins during a check.",
+    hint: "Checks limits every 5 minutes, even when idle · Sign-ins may renew · Some token checks send a billable message",
   },
   start: {
     id: "start-usage-windows",
     label: "Start usage windows automatically",
-    hint: "Starting a window sends a short message on a low-cost model. It counts toward that account’s usage and spend.",
+    hint: "A low-cost message counts toward usage and spend",
   },
   wake: {
     id: "wake-for-window-start",
     label: "Wake this computer for it",
-    hint: "If a window resets while this computer sleeps, it starts at the reset instead of waiting until the next wake.",
+    hint: "Starts the next window at reset even during sleep",
   },
 };
 

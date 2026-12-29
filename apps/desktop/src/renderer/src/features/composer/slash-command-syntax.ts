@@ -13,6 +13,11 @@ export const SLASH_COMMAND_TRIGGER = "/";
 /** The prefix that opens the command list and leaves the line to the provider. */
 const SKILL_MENTION_TRIGGER = "$";
 
+/** The provider still needs a slash command after dismissal or a newline. */
+export function startsCommandOrSkill(text: string): boolean {
+  return opensCommandLine(text) || text.startsWith(SKILL_MENTION_TRIGGER);
+}
+
 /** Splits a draft on its first run of whitespace, to read the command word. */
 const FIRST_WHITESPACE = /\s/u;
 

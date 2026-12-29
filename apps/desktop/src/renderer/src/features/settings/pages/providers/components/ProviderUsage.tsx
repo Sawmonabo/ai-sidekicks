@@ -42,8 +42,7 @@ export function ProviderUsage(props: {
   if (accounts.length === 0) {
     return (
       <p className="meridian-settings-provider__empty">
-        {PROVIDER_READINESS_STATE_WORDS.noAccount(section.name)}. Sign in to run work on this
-        provider.
+        {PROVIDER_READINESS_STATE_WORDS.noAccount(section.name)}
       </p>
     );
   }

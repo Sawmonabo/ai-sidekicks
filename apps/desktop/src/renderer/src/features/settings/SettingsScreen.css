@@ -196,6 +196,11 @@
   max-inline-size: calc(var(--meridian-settings-page-measure) + 17rem + var(--meridian-space-4));
 }
 
+/* Keyboard pairs each shortcut with space for Rebind and Reset beside it. */
+.meridian-settings__page[data-page="keyboard"] {
+  max-inline-size: calc(var(--meridian-settings-page-measure) + 16ch + var(--meridian-space-2));
+}
+
 /* The heading and, close under it, the one line saying what the page is and where its values
    are kept. */
 .meridian-settings__page-head {

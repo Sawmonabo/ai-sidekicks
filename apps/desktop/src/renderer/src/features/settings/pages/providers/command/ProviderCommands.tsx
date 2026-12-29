@@ -139,18 +139,20 @@ export function ProviderCommands({
         </div>
         {showsCommands(section) && (
           <>
-            <p className="meridian-provider-command__hint">
-              {commandControl(section, first.place).hint}
-            </p>
             {first.place !== undefined && (
-              <div
-                className="meridian-provider-command__columns meridian-form__label"
-                aria-hidden="true"
-              >
-                <span>Location</span>
-                <span>Command</span>
-                <span>Version</span>
-              </div>
+              <>
+                <p className="meridian-settings-page__aside">
+                  {commandControl(section, first.place).hint}
+                </p>
+                <div
+                  className="meridian-provider-command__columns meridian-form__label"
+                  aria-hidden="true"
+                >
+                  <span>Location</span>
+                  <span>Command</span>
+                  <span>Version</span>
+                </div>
+              </>
             )}
             <div className="meridian-provider-command__places">
               {places.map((reading) => {
